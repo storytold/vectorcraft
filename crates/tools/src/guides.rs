@@ -11,10 +11,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::kurbo::{ParamCurveDeriv, ParamCurveNearest};
+use craft_geom::{Affine, BezPath, Line, ParamCurve, PathSeg, Point, Rect, Shape, SubPath, Vec2, constrain_angle_from};
 use vectorcraft_doc::hit::{HitOptions, hit_test};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, Selection};
-use vectorcraft_geom::kurbo::{ParamCurveDeriv, ParamCurveNearest};
-use vectorcraft_geom::{Affine, BezPath, Line, ParamCurve, PathSeg, Point, Rect, Shape, SubPath, Vec2, constrain_angle_from};
 use vectorcraft_text::{FontDb, layout as layout_text};
 
 use crate::bbox::Handle;

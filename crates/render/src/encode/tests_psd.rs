@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use vectorcraft_color::{BlendMode, Color};
 use vectorcraft_doc::{Document, LayerColor, Node, NodeId, Slice, SliceKind, SliceOptions};
-use vectorcraft_geom::Rect;
 use vectorcraft_testkit::fixtures::DocBuilder;
 
 use super::jpeg::ColorModel;
@@ -466,7 +466,7 @@ fn engine_string(s: &str) -> Vec<u8> {
 fn type_node(b: &mut DocBuilder, origin: (f64, f64), text: &str, f: impl FnOnce(&mut vectorcraft_doc::TextObject)) -> Node {
     use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
     let style = CharStyle { size: 12.0, fill: vectorcraft_color::Paint::solid(Color::rgb8(0, 0, 0)), ..CharStyle::default() };
-    let mut t = TextObject::point(vectorcraft_geom::Point::new(origin.0, origin.1), text, style);
+    let mut t = TextObject::point(craft_geom::Point::new(origin.0, origin.1), text, style);
     f(&mut t);
     Node::new(b.alloc(), NodeKind::Text(Box::new(t)))
 }
@@ -535,11 +535,11 @@ fn preserve_text_writes_point_type_as_a_type_layer_between_pixel_layers() {
 
 #[test]
 fn type_a_type_layer_cant_draw_stays_pixels() {
+    use craft_geom::PathData;
     use vectorcraft_doc::{NodeKind, TextKind};
-    use vectorcraft_geom::PathData;
     let mut b = DocBuilder::new(100.0, 60.0);
     let area = type_node(&mut b, (10.0, 20.0), "Area", |t| {
-        t.kind = TextKind::Area { frame: PathData::from_bezpath(&vectorcraft_geom::Shape::to_path(&Rect::new(5.0, 5.0, 60.0, 50.0), 0.1)) };
+        t.kind = TextKind::Area { frame: PathData::from_bezpath(&craft_geom::Shape::to_path(&Rect::new(5.0, 5.0, 60.0, 50.0), 0.1)) };
     });
     b.add(area);
     let stroked = type_node(&mut b, (10.0, 50.0), "Stroked", |t| {
@@ -586,13 +586,13 @@ fn type_a_type_layer_cant_draw_stays_pixels() {
     assert_eq!(with(PsdOptions { preserve_text: true, ..PsdOptions::default() }), with(PsdOptions::default()), "one pixel layer either way");
 
     // An empty point type object has no text to edit.
-    let empty = Node::new(
-        doc.alloc_id(),
-        NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "", Default::default()))),
-    );
+    let empty =
+        Node::new(doc.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", Default::default()))));
     doc.insert(Some(doc.layers[0].id), usize::MAX, empty).unwrap();
     let file = export(&doc, &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
-    assert!(parse(&file).records.iter().all(|r| r.type_tool.is_none()));
+    let records = parse(&file).records;
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|r| r.type_tool.is_none()));
 }
 
 #[test]
@@ -824,8 +824,8 @@ fn slices_are_cut_to_the_exported_region_in_its_pixels() {
 
 #[test]
 fn an_html_text_slice_writes_one_break_for_each_line_ending() {
+    use craft_geom::Point;
     use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
-    use vectorcraft_geom::Point;
     let mut d = DocBuilder::new(100.0, 60.0).build();
     let t = TextObject::point(Point::new(10.0, 30.0), "A\r\nB\rC\nD\u{2029}E", CharStyle { size: 12.0, ..CharStyle::default() });
     let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));

@@ -5,11 +5,11 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
+use craft_geom::{Affine, Rect, shapes};
 use image::DynamicImage;
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Artboard, Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use crate::encrypt::{Lexer, Obj};
 use crate::syntax::{Indirect, indirect};

@@ -374,6 +374,36 @@ mod tests {
         assert!(matches!(Unpacked::within(&gz, json.len() as u64 - 1), Err(FormatError::TooBig)));
     }
 
+    /// A compressed file with data after its JSON is refused past its budget on both paths: the
+    /// JSON before the marker where the writer puts it, and the whole file when the marker is
+    /// elsewhere and the file is unpacked whole.
+    #[test]
+    fn a_compressed_file_with_data_is_capped_on_both_paths() {
+        let with_data = |json: &[u8]| {
+            let mut file = json.to_vec();
+            file.extend(crate::BLOB_MAGIC);
+            file.extend([1u8; 64]);
+            file
+        };
+        let mut json = br#"{"pad":""#.to_vec();
+        json.extend(std::iter::repeat_n(b'x', 4096));
+        json.extend(br#""}"#);
+        let streamed = gzip(&with_data(&json));
+        let max_json = json.len() as u64;
+        let opened = Unpacked::within(&streamed, max_json).unwrap();
+        assert!(matches!(opened.tail, Tail::Stream { .. }), "read as a stream");
+        assert_eq!(opened.json(), json.as_slice());
+        assert!(matches!(Unpacked::within(&streamed, max_json - 1), Err(FormatError::TooBig)));
+        // No `}` before the marker: unpacked whole, within the whole-file cap and not one byte past it.
+        let plain = with_data(b"1");
+        let whole = gzip(&plain);
+        let max_whole = plain.len() as u64;
+        let opened = Unpacked::within_capped(&whole, 64, max_whole, MAX_BLOBS).unwrap();
+        assert!(matches!(opened.tail, Tail::Whole(_)), "unpacked whole");
+        assert_eq!(opened.json(), b"1");
+        assert!(matches!(Unpacked::within_capped(&whole, 64, max_whole - 1, MAX_BLOBS), Err(FormatError::TooBig)));
+    }
+
     #[test]
     fn entries_sharing_bytes_obey_the_limits_in_memory_too() {
         // Each entry within MAX_BLOB, together past MAX_BLOBS: many references to the same bytes.

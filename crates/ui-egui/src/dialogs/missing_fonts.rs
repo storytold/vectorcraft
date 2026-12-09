@@ -226,7 +226,7 @@ impl StackDialog for MissingFontsDialog {
             .ok_label(tl!("Add Fonts"))
             .cancel_label(tl!("Close"))
             .ok_enabled(can_add)
-            .extra_buttons([FooterButton::new(tl!("Find Fonts"), DialogRole::Other)])
+            .extra_buttons([FooterButton::new(tl!("Find Fonts"), DialogRole::Other).stays_open(true)])
             .show(ui, |ui, _, chosen| {
                 Stack::new().show(ui, |ui, _| {
                     Text::new(tl!("These fonts aren't available. Their text shows in another font.")).shade(Shade::Muted).show(ui);
