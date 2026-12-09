@@ -28,7 +28,10 @@ jobs:
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
-      # A failed pass warns; the next run's prune deletes what it missed.
+      # The gate's `cache replace` job (ci.yml's `cache-replace`) deletes the replaced rolling entry
+      # as soon as the new one is saved; this pass deletes the other replaced entries and any rolling
+      # entry that job missed, and skips an entry that is already gone. A failed pass warns; the next
+      # run's prune deletes what it missed.
       - name: Prune replaced cache entries
         uses: storytold/craft-common-actions/actions/cache-prune@main
         continue-on-error: true
