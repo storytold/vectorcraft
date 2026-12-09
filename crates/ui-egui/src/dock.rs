@@ -289,12 +289,27 @@ impl ObjectStyle {
             opacity: node.opacity,
             blend: node.blend,
             text: match &node.kind {
-                vectorcraft_doc::NodeKind::Text(t) => Some(t.clone()),
+                vectorcraft_doc::NodeKind::Text(t) => Some(Box::new(Self::unplaced(t))),
                 _ => None,
             },
         }));
         for child in node.children().into_iter().flatten() {
             Self::of_tree(child, out);
+        }
+    }
+
+    /// A copy of `t` without what a move changes: the offset of its transform, the wrap shapes resolved from the
+    /// objects around it, and its cached bounds, baselines and ink. A scale or rotation keeps its transform's other
+    /// coefficients, so it still compares different.
+    fn unplaced(t: &vectorcraft_doc::TextObject) -> vectorcraft_doc::TextObject {
+        let [a, b, c, d, ..] = t.xf.as_coeffs();
+        vectorcraft_doc::TextObject {
+            xf: craft_geom::Affine::new([a, b, c, d, 0.0, 0.0]),
+            wrap: Vec::new(),
+            cached_bounds: None,
+            cached_baselines: Vec::new(),
+            cached_ink: None,
+            ..t.clone()
         }
     }
 }
@@ -542,6 +557,43 @@ mod tests {
     #[test]
     fn a_canvas_drag_runs_the_color_panel_when_a_member_of_the_selected_group_changes_paint() {
         drag_then_paint(true);
+    }
+
+    /// The Selection tool dragging selected type moves its transform on every pointer move: the Character panel
+    /// replays in the frames that only move it.
+    #[test]
+    fn a_canvas_drag_of_type_replays_the_character_panel() {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let mut panel = panel("character");
+        let at = {
+            let mut app = panel.app();
+            app.run("text.create", json!({"x": 100, "y": 140, "text": "HHHH", "size": 36})).unwrap();
+            app.select_tool("selection");
+            app.selection_bounds().unwrap().center()
+        };
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Character panel");
+        let drag = |panel: &mut Panel, kind: PointerKind, d: f64| {
+            let mut app = panel.app();
+            let view = app.view_info();
+            app.session.pointer(&PointerEvent::new(kind, at.x + d, at.y + d), view).unwrap();
+        };
+        drag(&mut panel, PointerKind::Down, 0.0);
+        for d in [4.0, 8.0, 12.0] {
+            drag(&mut panel, PointerKind::Drag, d);
+        }
+        assert!(panel.app().session.interaction_joined_by_tool(), "the drag previews a move");
+        runs_in(&mut panel, 1);
+        let mut moves = 0;
+        for k in 0..10 {
+            drag(&mut panel, PointerKind::Drag, 14.0 + 2.0 * k as f64);
+            moves += runs_in(&mut panel, 1);
+        }
+        let moved = panel.app().selection_bounds().unwrap().center();
+        assert!(moved.x > at.x + 20.0, "the type moved: {at:?} to {moved:?}");
+        assert_eq!(moves, 0, "frames that only move the type replay the Character panel");
+        drag(&mut panel, PointerKind::Up, 34.0);
+        assert!(runs_in(&mut panel, 1) > 0, "the drag's end runs the Character panel");
     }
 
     /// The pointer moving outside the Appearance panel, as it does over the canvas while a tool draws, replays the
