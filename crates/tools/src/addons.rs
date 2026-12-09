@@ -1,7 +1,7 @@
 //! The tools of VectorCraft's built-in add-ons. They aren't in the toolbars as they ship: the All
 //! Tools drawer lists them (under their add-on's heading) so they can be added, and each add-on's
-//! submenu selects them. Tool gestures emit engine commands. Four tools are the exceptions: the
-//! Trim at Crossings Tool is in the Scissors tool's group, the Enclosing Lasso and Polygonal Lasso
+//! submenu selects them. Tool gestures emit engine commands. Five tools are the exceptions: the
+//! Trim at Crossings Tool and the Trim Tool are in the Scissors tool's group, the Enclosing Lasso and Polygonal Lasso
 //! tools are in the Lasso tool's group and the Smart Pen Tool is in the Pen tool's group
 //! ([`crate::TOOL_GROUPS`]), where the toolbars and the All Tools drawer show them. The Trim at
 //! Crossings and Smart Pen tools are also in their add-ons' submenus; the Enclosing Lasso and
@@ -19,6 +19,7 @@ pub mod polygonal_lasso;
 pub mod shared_edge;
 pub mod slide_anchor;
 pub mod smart_pen;
+pub mod swipe_trim;
 pub mod tangent_circle;
 pub mod trim;
 
@@ -66,6 +67,7 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
         smart_pen::ID => Box::new(smart_pen::SmartPenTool::default()),
         tangent_circle::ID => Box::new(tangent_circle::TangentCircleTool::default()),
         trim::ID => Box::new(trim::TrimTool::default()),
+        swipe_trim::ID => Box::new(swipe_trim::TrimTool::default()),
         enclosing_lasso::ID => Box::new(enclosing_lasso::EnclosingLassoTool::default()),
         contour::ID => Box::new(contour::ContourTool::default()),
         box3d::ID => Box::new(box3d::Box3dTool::default()),

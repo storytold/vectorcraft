@@ -108,6 +108,7 @@ const ROWS: &[Row] = &[
     // The add-ons' tools (`crate::addons`).
     (&[crate::addons::anchor_eraser::ID], None, &["size", "tolerance", "pressure"]),
     (&[crate::addons::extend_path::ID], None, &["mode"]),
+    (&[crate::addons::swipe_trim::ID], None, &["color", "preferSelected", "join", "sameLayer", "sameStyle", "splitProfiles", "weldProfiles"]),
     (&[crate::addons::corner_tool::ID], None, &["radius", "kind"]),
     (&[crate::addons::shared_edge::ID], None, &["diameter", "tolerance", "together"]),
     (

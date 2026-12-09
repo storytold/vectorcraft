@@ -126,6 +126,11 @@ pub fn slice(sp: &SubPath, (from, to): Span) -> SubPath {
 /// added where a stretch that stays meets another. `None` when no stretch is marked, and no piece
 /// when all are.
 pub fn without_spans(sp: &SubPath, stretches: &[Span], remove: &[bool]) -> Option<Vec<SubPath>> {
+    Some(pieces_where(sp, stretches, remove)?.into_iter().map(|(piece, _)| piece).collect())
+}
+
+/// [`without_spans`], each piece with the stretch of `sp` it is.
+pub fn pieces_where(sp: &SubPath, stretches: &[Span], remove: &[bool]) -> Option<Vec<(SubPath, Span)>> {
     let n = stretches.len();
     let gone = |i: usize| remove.get(i).copied().unwrap_or(false);
     let first_gone = (0..n).find(|&i| gone(i))?;
@@ -133,12 +138,12 @@ pub fn without_spans(sp: &SubPath, stretches: &[Span], remove: &[bool]) -> Optio
     // A closed subpath is walked from its first removed stretch, so the stretches left on both
     // sides of its first anchor are one piece.
     let start = if sp.closed { first_gone } else { 0 };
-    let mut out = vec![];
+    let mut runs = vec![];
     let mut run: Option<Span> = None;
     for k in 0..n {
         let i = (start + k) % n;
         let Some(&(from, to)) = stretches.get(i).filter(|_| !gone(i)) else {
-            out.extend(run.take().map(|r| slice(sp, r)));
+            runs.extend(run.take());
             continue;
         };
         run = Some(match run {
@@ -147,7 +152,6 @@ pub fn without_spans(sp: &SubPath, stretches: &[Span], remove: &[bool]) -> Optio
             None => (from, to),
         });
     }
-    out.extend(run.map(|r| slice(sp, r)));
-    out.retain(|p| p.anchors.len() >= 2);
-    Some(out)
+    runs.extend(run);
+    Some(runs.into_iter().map(|r| (slice(sp, r), r)).filter(|(p, _)| p.anchors.len() >= 2).collect())
 }

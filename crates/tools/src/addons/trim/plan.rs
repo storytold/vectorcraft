@@ -68,6 +68,8 @@ pub struct Trimmed {
     /// What takes its place: a path per piece for a path of one subpath, one path holding the
     /// pieces for a path of more, nothing when no piece is left.
     pub pieces: Vec<PathData>,
+    /// For a path of one subpath, the stretch of it each piece is, in the order of `pieces`.
+    pub spans: Vec<pt::Span>,
     /// The stretches removed, each an open subpath.
     pub removed: Vec<SubPath>,
     /// How many stretches were removed.
@@ -162,18 +164,19 @@ fn touches(piece: &SubPath, pick: &Pick, budget: &mut usize) -> Result<bool, Too
     }
 }
 
-/// What a trim leaves of a path: its subpaths, the stretches removed and how many.
-type Cut = (Vec<SubPath>, Vec<SubPath>, usize);
+/// What a trim leaves of a path: its subpaths (each piece with the stretch of its subpath it is),
+/// the stretches removed and how many.
+type Cut = (Vec<(SubPath, Option<pt::Span>)>, Vec<SubPath>, usize);
 
 /// `sp` without the stretches of `stretches` that `remove` marks, each stretch left a piece of its
 /// own: what [`pt::without_spans`] leaves, divided at every place the subpath is crossed. `None`
 /// when no stretch is marked.
-fn apart(sp: &SubPath, stretches: &[pt::Span], remove: &[bool]) -> Option<Vec<SubPath>> {
+fn apart(sp: &SubPath, stretches: &[pt::Span], remove: &[bool]) -> Option<Vec<(SubPath, pt::Span)>> {
     if !remove.iter().any(|m| *m) {
         return None;
     }
-    let left = stretches.iter().zip(remove).filter(|(_, m)| !**m).map(|(s, _)| pt::slice(sp, *s));
-    Some(left.filter(|p| p.anchors.len() >= 2).collect())
+    let left = stretches.iter().zip(remove).filter(|(_, m)| !**m).map(|(s, _)| (pt::slice(sp, *s), *s));
+    Some(left.filter(|(p, _)| p.anchors.len() >= 2).collect())
 }
 
 /// What trimming `path` by `pick` leaves (`on`: the place of `Pick::At` on it): its subpaths then,
@@ -249,14 +252,14 @@ fn trimmed<'a>(
             }
             _ => spans.iter().map(|s| touches(&pt::slice(sp, *s), pick, budget)).collect::<Result<_, _>>()?,
         };
-        let left = if join { pt::without_spans(sp, spans, &marks) } else { apart(sp, spans, &marks) };
+        let left = if join { pt::pieces_where(sp, spans, &marks) } else { apart(sp, spans, &marks) };
         match left {
             Some(pieces) => {
                 count += marks.iter().filter(|m| **m).count();
                 removed.extend(spans.iter().zip(&marks).filter(|(_, m)| **m).map(|(s, _)| pt::slice(sp, *s)).filter(|p| p.anchors.len() >= 2));
-                subs.extend(pieces);
+                subs.extend(pieces.into_iter().map(|(piece, span)| (piece, Some(span))));
             }
-            None => subs.push(sp.clone()),
+            None => subs.push((sp.clone(), None)),
         }
     }
     Ok((count > 0).then_some((subs, removed, count)))
@@ -328,12 +331,12 @@ pub fn plan_joined(
         let others = || parts.iter().enumerate().filter(|(j, (_, _, ob))| *j != i && reach.overlaps(*ob)).map(|(_, (_, o, _))| *o).collect();
         let Some((subs, removed, count)) = trimmed(*id, path, &others, pick, on, join, &mut budget, &mut work, stretches)? else { continue };
         // A path of one subpath becomes a path per piece; the pieces of one with more stay its subpaths.
-        let pieces = match (path.subpaths.len(), subs.is_empty()) {
-            (_, true) => vec![],
-            (1, false) => subs.into_iter().map(PathData::single).collect(),
-            _ => vec![PathData::new(subs)],
+        let (pieces, spans) = match (path.subpaths.len(), subs.is_empty()) {
+            (_, true) => (vec![], vec![]),
+            (1, false) => subs.into_iter().filter_map(|(sp, span)| Some((PathData::single(sp), span?))).unzip(),
+            _ => (vec![PathData::new(subs.into_iter().map(|(sp, _)| sp).collect())], vec![]),
         };
-        out.push(Trimmed { id: *id, pieces, removed, count });
+        out.push(Trimmed { id: *id, pieces, spans, removed, count });
     }
     Ok(out)
 }
