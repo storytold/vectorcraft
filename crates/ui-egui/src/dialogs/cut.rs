@@ -9,9 +9,10 @@
 //! `mirrorVertical`, `copies`, `columns` (unset: one row), `spacing` (mm), `mediaWidth` and
 //! `mediaLength` (mm; unset: the machine's), and `path` (set by automation: the file OK writes
 //! without asking). On the desktop, the Connection rows say where Send sends the job:
-//! `connection` (`usb` | `serial` | `network` | `file`), `usbDevice` (`first`, or a cutter's USB
-//! location as listed when the dialog opened), `serialPort` and `baud`, `address` (`host` or
-//! `host:port`; port 9100 by default) and `devicePath`. The `preview` row draws `cut.preview`'s
+//! `connection` (`usb` | `serial` | `network` | `file`), `usbDevice` (`first`: the one connected
+//! cutter with the machine's USB ids, or a cutter's USB location as listed when the dialog opened),
+//! `serialPort` and `baud`, `address` (`host` or `host:port`; port 9100 by default) and
+//! `devicePath`. The `preview` row draws `cut.preview`'s
 //! toolpaths, which [`pump`] runs again whenever the fields, the selection or the document change,
 //! and shows the program text of the last Dry Run and the progress or result of Send.
 //!
@@ -44,6 +45,7 @@ use vectorcraft_engine::cmd::fileio;
 use super::dxf_options::{check_param, choice_param};
 use super::form;
 use super::host::open_held;
+use crate::panels::actions::WriteSnapshot;
 use crate::{VectorcraftApp, io};
 
 /// The dialog kind of Cut.
@@ -57,7 +59,8 @@ const SEND: &str = "send";
 const SENDING: &str = "__sending";
 /// How the last send ended: `{ok, message}`.
 const SENT: &str = "__sent";
-/// The `usbDevice` value that sends to the first cutter found.
+/// The `usbDevice` value that sends to the one connected cutter with the chosen machine's USB ids
+/// ([`vectorcraft_cut::device::default_usb_cutter`]).
 #[cfg(not(target_arch = "wasm32"))]
 const FIRST_CUTTER: &str = "first";
 /// The serial speed by default, bits per second.
@@ -228,7 +231,7 @@ impl Catalog {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|f| match f.connection {
-                Connection::Usb { location: Some(at) } => Some((at, f.name)),
+                Connection::Usb { location: Some(at), .. } => Some((at, f.name)),
                 _ => None,
             })
             .collect();
@@ -404,7 +407,7 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
 #[cfg(not(target_arch = "wasm32"))]
 fn connection_rows(catalog: &Catalog, fields: &DialogFields) -> Vec<Param> {
     let kind = connection_kind(fields);
-    let mut cutters = vec![(FIRST_CUTTER.to_string(), Label::from(tl!("First Cutter Found").to_string()))];
+    let mut cutters = vec![(FIRST_CUTTER.to_string(), Label::from(tl!("Cutter for This Machine").to_string()))];
     cutters.extend(catalog.usb.iter().map(|(at, name)| (at.clone(), Label::from(name.clone()))));
     let usb = if vectorcraft_cut::device::USB { "USB" } else { "USB (unavailable)" };
     let kinds = [("usb", usb), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")];
@@ -437,15 +440,19 @@ fn connection_rows(_: &Catalog, _: &DialogFields) -> Vec<Param> {
     Vec::new()
 }
 
-/// Where `fields` send the job. An error names a value that is missing or out of range.
+/// Where `fields` send the job: over USB with no cutter chosen, to the cutter of the machine the job
+/// is written for. An error names a value that is missing or out of range.
 #[cfg(not(target_arch = "wasm32"))]
-fn connection(fields: &DialogFields) -> Result<vectorcraft_cut::device::Connection, String> {
+fn connection(catalog: &Catalog, fields: &DialogFields) -> Result<vectorcraft_cut::device::Connection, String> {
     use vectorcraft_cut::device::{BAUDS, Connection};
     let text = |key: &str| fields.text(key).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
     match connection_kind(fields) {
         // A saved choice of USB, in a build without it, until another connection is chosen.
         "usb" if !vectorcraft_cut::device::USB => Err("USB cutters are not available on this system: choose another connection".to_string()),
-        "usb" => Ok(Connection::Usb { location: text("usbDevice").filter(|at| at != FIRST_CUTTER) }),
+        "usb" => Ok(Connection::Usb {
+            location: text("usbDevice").filter(|at| at != FIRST_CUTTER),
+            machine: catalog.machine(fields).map(|m| m.id.clone()),
+        }),
         "serial" => {
             let path = text("serialPort").ok_or("enter the serial port the cutter is on")?;
             let baud = fields.int("baud").unwrap_or(DEFAULT_BAUD);
@@ -661,19 +668,28 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         // now are the ones written: the panel and the question can answer after another document,
         // or another selection, is active.
         let uid = app.session.active().map(|st| st.uid).ok_or("no document")?;
+        let at = app.session.journal.len();
         let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
+        // The cutter language comes from the job settings. The picked file's extension does not select it.
+        let recorded = io::export::take_back_step(app, at, "cut.export", None);
         let bytes = io::export::take_output(&mut reply)?;
         io::save::target_path(app, None, &ext, move |app, picked| {
-            let write = move |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value| {
+            let write = |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, WriteSnapshot)>| {
+                let step = io::export::written_step(app, recorded.as_ref(), &picked)?;
                 io::save::write_reporting(app, &picked, bytes)?;
-                exported(app, picked, reply)
+                let r = exported(app, picked, reply);
+                // After the status: a recording whose steps no longer fit names its limit there.
+                if let Some(step) = step {
+                    step.journal(app);
+                }
+                r
             };
-            let (later, path) = ((bytes.clone(), reply.clone()), picked.clone());
-            let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, &later.0, later.1));
+            let (later, path) = ((bytes.clone(), reply.clone(), recorded.clone()), picked.clone());
+            let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, &later.0, later.1, later.2));
             if let Some(asked) = io::save::ask_before_losing_then(app, uid, &picked, &p, then) {
                 return Ok(asked);
             }
-            write(app, picked, &bytes, reply)
+            write(app, picked, &bytes, reply, recorded)
         })?;
     }
     remember(app, catalog, fields);
@@ -736,7 +752,7 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
         return Err("a job is being sent already".into());
     }
     let fields = fields_of(app).ok_or("Cut is not open")?;
-    let connection = connection(&fields)?;
+    let connection = connection(&catalog, &fields)?;
     let p = params(&catalog, &fields);
     let file = match &connection {
         vectorcraft_cut::device::Connection::File { path } => Some(path.to_string_lossy().into_owned()),

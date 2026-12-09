@@ -21,14 +21,25 @@ variable, not `-j` or `build.jobs`; without the variable, a large compile keeps 
 A negative value counts back from the number of CPUs, as in Cargo.
 
 The wrapper uses `.rustc-wrapper.lock` in CARGO_TARGET_DIR when it is an absolute path.
-It uses `/tmp/.rustc-wrapper.lock` when CARGO_TARGET_DIR is unset, empty, or relative.
+When CARGO_TARGET_DIR is unset, empty, or relative, it uses `.rustc-wrapper.lock` in the folder
+`rustc-wrapper-<uid>` inside TMPDIR when that is an absolute path to a folder the user can write
+to, and inside /tmp otherwise. The wrapper creates the folder with mode 0700 less the umask. It
+stops with an error if the path is a symbolic link, the path does not name a folder, another user
+owns the folder, or the folder has any group or other permission bits. The wrapper creates the
+lock file there with mode 0600. In CARGO_TARGET_DIR the lock file is created with mode 0666 less the umask, so
+other accounts that build in the same folder can take the lock. The wrapper opens the lock file
+with O_NOFOLLOW in both places. Builds that use different lock files do not wait for each other:
+two builds with different absolute CARGO_TARGET_DIR values, or with different TMPDIR values and no
+absolute CARGO_TARGET_DIR, can run large compiles at the same time.
 Do not rewrite the wrapper as a /bin/sh script: dash drops environment variables
 whose names are not shell names, such as CARGO_BIN_EXE_vectorcraft-cli, and the integration tests
 that read them then fail to compile.
 """
+import errno
 import fcntl
 import os
 from pathlib import Path
+import stat
 import sys
 
 LARGE_CRATES = frozenset({"vectorcraft_engine", "vectorcraft_ui_egui"})
@@ -43,17 +54,74 @@ def crate_name(args):
     return None
 
 
-def lock_path(environ):
+def private_folder(environ):
+    """The folder `rustc-wrapper-<uid>` in a usable absolute TMPDIR, or in /tmp otherwise."""
+    temp = Path(environ.get("TMPDIR", ""))
+    try:
+        usable = temp.is_absolute() and temp.is_dir() and os.access(temp, os.W_OK | os.X_OK)
+    except OSError:
+        usable = False
+    if not usable:
+        temp = Path("/tmp")
+    return temp / f"rustc-wrapper-{os.geteuid()}"
+
+
+def lock_folder(environ):
+    """The folder of the lock file, and whether it is the private folder.
+
+    The folder is CARGO_TARGET_DIR when that is an absolute path, and the private folder otherwise.
+    """
     directory = Path(environ.get("CARGO_TARGET_DIR", ""))
-    if not directory.is_absolute():
-        directory = Path("/tmp")
-    return directory / LOCK_NAME
+    if directory.is_absolute():
+        return directory, False
+    return private_folder(environ), True
 
 
-def take_lock(path, exclusive):
-    """Open and lock `path`; the descriptor stays open across exec, so rustc holds the lock."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDONLY | os.O_CREAT, 0o666)
+def lock_path(environ):
+    """The lock file in CARGO_TARGET_DIR when that is absolute, else in the private folder."""
+    return lock_folder(environ)[0] / LOCK_NAME
+
+
+def open_private_folder(path):
+    """Create `path` with mode 0700 less the umask when missing and return an open descriptor.
+
+    Raise OSError if the path is a symbolic link or does not name a folder.
+    Check the open folder's owner and reject any group or other permission bits.
+    """
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            raise OSError(f"{path} is a symbolic link or not a folder") from error
+        raise
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid():
+        os.close(fd)
+        raise OSError(f"{path} belongs to user {info.st_uid}, not {os.geteuid()}")
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o077:
+        os.close(fd)
+        raise OSError(f"{path} has mode {mode:04o}, which grants group or other permissions")
+    return fd
+
+
+def take_lock(environ, exclusive):
+    """Open and lock the lock file; the descriptor stays open across exec, so rustc holds the lock."""
+    folder, private = lock_folder(environ)
+    flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    if private:
+        folder_fd = open_private_folder(folder)
+        try:
+            fd = os.open(LOCK_NAME, flags, 0o600, dir_fd=folder_fd)
+        finally:
+            os.close(folder_fd)
+    else:
+        folder.mkdir(parents=True, exist_ok=True)
+        fd = os.open(folder / LOCK_NAME, flags, 0o666)
     fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
     os.set_inheritable(fd, True)
     return fd
@@ -110,7 +178,11 @@ def main(argv, environ):
         except ValueError as error:
             print(f"rustc-wrapper.py: {error}", file=sys.stderr)
             return 2
-        take_lock(lock_path(environ), large)
+        try:
+            take_lock(environ, large)
+        except OSError as error:
+            print(f"rustc-wrapper.py: cannot take the lock: {error}", file=sys.stderr)
+            return 2
         if jobs is not None:
             env = own_jobserver(environ, jobs)
     os.execvpe(command[0], command, env)
