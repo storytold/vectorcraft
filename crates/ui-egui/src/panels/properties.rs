@@ -9,7 +9,7 @@ use craft::ui::patterns::panels::Inspector;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::sections::{HeaderStrength, Panel};
 use egui::Ui;
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind};
 
 use super::{first_selected, section};
@@ -33,6 +33,23 @@ pub struct PropertiesUi {
     revision: Option<(u64, u64)>,
     /// An edit made during a drag whose sections are not measured yet.
     measure_pending: bool,
+    /// The selection whose Transform field should take the focus when the panel shows it.
+    focus_selection: Option<u64>,
+}
+
+/// Reveal Properties and focus the Rotate field of the selected artwork once it is drawn.
+pub(crate) fn focus_selection(app: &mut VectorcraftApp) -> Result<Value, String> {
+    if app.session.tool_id() == "artboard" || first_selected(app).is_none() || app.selection_box().is_none() {
+        app.ui.properties_panel.focus_selection = None;
+        return Err("select artwork with editable transform properties first".into());
+    }
+    if crate::panel_docking::visible(app, "properties") {
+        app.run("window.panel.activate", json!({"panel": "properties"}))?;
+    } else {
+        crate::panel_docking::reveal_panel(app, "properties")?;
+    }
+    app.ui.properties_panel.focus_selection = Some(content_key(app));
+    Ok(json!({"field": "rotate"}))
 }
 
 /// The key of [`PropertiesUi::edited_profiled`]: (document uid, revision, active Appearance row).
@@ -70,6 +87,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let guides = super::transform::selected_guides(app);
     let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
     let content = content_key(app);
+    if app.ui.properties_panel.focus_selection.is_some_and(|target| target != content) {
+        app.ui.properties_panel.focus_selection = None;
+    }
     let revision = app.session.active().map(|st| (st.uid, st.revision));
     let content_changed = app.ui.properties_panel.content.replace(content) != Some(content);
     let edited = std::mem::replace(&mut app.ui.properties_panel.revision, revision) != revision;

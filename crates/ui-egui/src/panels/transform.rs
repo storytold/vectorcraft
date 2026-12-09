@@ -484,10 +484,14 @@ fn previewed_angle(app: &VectorcraftApp) -> Option<f64> {
 /// Rotate: the bounding box's angle, and a new value turns the selection to it about the reference point
 /// (Alt+Enter turns a copy). While the field's preview runs it shows the previewed angle. With no `presets` the field
 /// is plain: no step arrows and no preset list.
-pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64]) {
+pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64], focus: bool) {
     let bx = app.selection_box();
     let angle = previewed_angle(app).or(bx.as_ref().map(|b| b.angle)).unwrap_or(0.0);
     let Some(out) = angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), angle, -360.0..=f64::INFINITY, presets, bx.is_some()) else { return };
+    if focus {
+        use craft::ui::runtime::focus::{self, FocusTarget};
+        focus::request(ui.ctx(), FocusTarget::Id(out.edit.response.id));
+    }
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
         // The angle shown is the preview's while the gesture runs: its release keeps it.
@@ -677,7 +681,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     object_fields(app, ui, panel_groups());
     Row::new().show(ui, |ui, _| {
-        rotate_field(app, ui, &ANGLE_PRESETS);
+        rotate_field(app, ui, &ANGLE_PRESETS, false);
         shear_field(app, ui, ShearAxis::Horizontal);
     });
     shear_field(app, ui, ShearAxis::Vertical);

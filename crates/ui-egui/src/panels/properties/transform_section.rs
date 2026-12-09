@@ -39,7 +39,8 @@ pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         groups.size = true;
         transform::object_fields(app, ui, groups);
         Row::new().show(ui, |ui, _| {
-            transform::rotate_field(app, ui, &[]);
+            let focus = !ui.is_sizing_pass() && app.ui.properties_panel.focus_selection.take().is_some();
+            transform::rotate_field(app, ui, &[], focus);
             // The left-right flip is the one the Properties panel calls Flip Along Horizontal Axis (#1910);
             // its icon follows the selection's turned box ([`transform::flip_icons`]).
             let [horizontal, vertical] = transform::flip_icons(app);

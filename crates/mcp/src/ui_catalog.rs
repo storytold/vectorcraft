@@ -801,6 +801,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{panel, anchor, zone?: tab|center|left|right|top|bottom|above|below, before?: panel, group?: bool, placement?} move a panel (with `group`, its whole group) into the group holding `anchor`: as a tab (before the `before` panel; null appends), a split beside it, or (`above` / `below`) a group of its own above or below it in its dock column or floating window; `placement` (a serialized Placement) replaces zone and before",
     ),
     ("window.panel.activate", "Activate Panel", "", "{panel} show and select a panel in its current group"),
+    (
+        "window.focusSelectionProperties",
+        "Focus Selection Properties",
+        "Alt+Shift+F9",
+        "{} show the Properties panel and give the selected artwork's Rotate field keyboard focus → {field: \"rotate\"}; requires selected artwork with editable transform properties",
+    ),
     ("window.panel.close", "Close Panel", "", "{panel} hide a panel"),
     (
         "window.panel.collapse",

@@ -10,6 +10,31 @@ use crate::i18n::LangExt;
 use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
+#[test]
+fn selection_properties_focus_accepts_keyboard_input_and_discards_stale_requests() {
+    let mut app = new_app();
+    let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
+    let other = rect(&mut app, 120.0, 20.0, 80.0, 40.0);
+    app.run("select.set", json!({"ids": [selected.clone()]})).unwrap();
+    let mut panel = Panel::new(app, show);
+
+    let command = "window.focusSelectionProperties";
+    assert_eq!(panel.app().run(command, json!({})), Ok(json!({"field": "rotate"})));
+    panel.frame();
+    panel.frame();
+    panel.type_text("90");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let bounds = panel.app().run("document.node", json!({"id": selected, "summary": true})).unwrap()["bounds"].clone();
+    assert!((bounds["width"].as_f64().unwrap() - 40.0).abs() < 0.01, "{bounds}");
+
+    panel.app().run(command, json!({})).unwrap();
+    panel.app().run("select.set", json!({"ids": [other]})).unwrap();
+    panel.frame();
+    assert!(panel.app().ui.properties_panel.focus_selection.is_none());
+    panel.app().run("select.none", json!({})).unwrap();
+    assert!(panel.app().run(command, json!({})).is_err());
+}
+
 /// Two selected groups offer Ungroup and not Isolate Group. The same holds when a path is
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
 #[test]
