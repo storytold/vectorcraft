@@ -80,7 +80,15 @@ impl<'a> Reader<'a> {
                 return Ok(());
             }
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
-                self.symbols_own_size = v.trim_ascii() == crate::ai_editing::CREATOR_TEXT.as_bytes();
+                let creator = v.trim_ascii();
+                self.symbols_own_size = creator == crate::ai_editing::CREATOR_TEXT.as_bytes();
+                // `Adobe Illustrator(R) 24.0` and the like.
+                const ILLUSTRATOR: &[u8] = b"Adobe Illustrator"; // brand-ok: the creator line the files have
+                self.illustrator_creator = creator.strip_prefix(ILLUSTRATOR).is_some_and(|rest| matches!(rest, [] | [b' ' | b'(', ..]));
+                return Ok(());
+            }
+            if bytes == crate::ai_editing::PATTERN_RASTER_CANVAS.as_bytes() {
+                self.pattern_raster_canvas = true;
                 return Ok(());
             }
             if bytes == b"%EndComments" {
@@ -394,6 +402,7 @@ impl<'a> Reader<'a> {
         sub.names = super::obj::Names::new(self.names.encoding);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead::default());
+        sub.tile_images_about_canvas = self.illustrator_creator || (self.symbols_own_size && self.pattern_raster_canvas);
         // The gradients and art styles defined so far and the names given, lent (and the gradients
         // it defines kept).
         sub.gradients = std::mem::take(&mut self.gradients);
