@@ -12,7 +12,7 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
         && params.get("color").is_none()
         && params.get("artboard").is_none_or(Value::is_null)
         && !params.get("stroke").and_then(Value::as_bool).unwrap_or(!app.session.fill_active)
-        && let Some(color) = selected_solid_fill(app)
+        && let Some(color) = selected_solid_fill(app)?
     {
         let mut params = params.clone();
         params["color"] = color_json(&color);
@@ -21,16 +21,25 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
     super::color_picker::open(app, params)
 }
 
-fn selected_solid_fill(app: &VectorcraftApp) -> Option<Color> {
-    let (_, start, end) = character::text_editing(app)?;
+fn selected_solid_fill(app: &mut VectorcraftApp) -> Result<Option<Color>, String> {
+    // The tool's range can extend into unapplied text. Reading the committed text first can turn it into a caret.
+    let options = app.session.tool_options();
+    let range = options["start"].as_u64().zip(options["end"].as_u64());
+    if options["editing"].as_u64().is_none() || !range.is_some_and(|(start, end)| start < end) {
+        return Ok(None);
+    }
     // A gradient proxy may choose its own stop or freeform target.
+    if matches!(current_paints(app).0, Paint::Gradient(_)) {
+        return Ok(None);
+    }
+    let Some((_, start, end)) = character::text_editing_kept(app)? else { return Ok(None) };
     if start >= end || matches!(current_paints(app).0, Paint::Gradient(_)) {
-        return None;
+        return Ok(None);
     }
-    match character::shared(app, |style| style.fill.clone())? {
-        Paint::Solid { color, .. } => Some(color),
+    Ok(match character::shared(app, |style| style.fill.clone()) {
+        Some(Paint::Solid { color, .. }) => Some(color),
         _ => None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -78,7 +87,8 @@ mod tests {
     }
 
     fn frame(app: &mut VectorcraftApp, ctx: &egui::Context) {
-        let _ = ctx.run_ui(Default::default(), |ui| super::super::color_picker::pump(app, ui.ctx()));
+        let mut out = ctx.run_ui(Default::default(), |ui| super::super::color_picker::pump(app, ui.ctx()));
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -104,6 +114,54 @@ mod tests {
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len + 1);
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(runs(&app, id), before, "one Undo restores both runs");
+    }
+
+    #[test]
+    fn implicit_fill_picker_uses_the_selected_pending_type_and_keeps_its_undo() {
+        let (mut app, ctx, id) = fixture();
+        app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+        select(&mut app, 9, 9);
+        let view = app.view_info();
+        app.session.tool_text("CC", view).unwrap();
+        select(&mut app, 9, 11);
+        let pending = app.session.tool_options();
+        assert_eq!(pending["typing"], json!(true));
+        assert_eq!((pending["start"].as_u64(), pending["end"].as_u64()), (Some(9), Some(11)));
+        assert_eq!(character::text_editing(&app), Some((id, 9, 9)), "the old document clamps the requested range");
+        let stored = runs(&app, id).to_vec();
+        assert_eq!(stored.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["AAAA ", "BBBB"]);
+        let undo_before_typing = app.session.doc().unwrap().history.undo.len();
+
+        // An explicitly supplied color still takes precedence and does not commit the pending range.
+        open_fill(&mut app, json!({"stroke": false, "color": "#205ea0"}), "#205ea0");
+        let picker = app.color_dialogs.pickers.last().unwrap().id;
+        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, picker)));
+        frame(&mut app, &ctx);
+        assert_eq!(app.session.tool_options()["typing"], json!(true));
+        assert_eq!(runs(&app, id), stored);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_before_typing);
+
+        open_fill(&mut app, json!({"stroke": false}), "#8030c0");
+        assert_eq!(character::text_editing(&app), Some((id, 9, 11)));
+        let committed = runs(&app, id).to_vec();
+        assert_eq!(committed.iter().map(|run| run.text.as_str()).collect::<String>(), "AAAA BBBBCC");
+        let undo_after_typing = app.session.doc().unwrap().history.undo.len();
+        assert_eq!(undo_after_typing, undo_before_typing + 1);
+
+        let picker = app.color_dialogs.pickers.last().unwrap().id;
+        app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, picker, "color", json!("#30c03e")).unwrap());
+        frame(&mut app, &ctx);
+        let recolored = runs(&app, id).to_vec();
+        let green = Paint::solid(Color::from_hex("#30c03e").unwrap());
+        assert_eq!(recolored.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["AAAA ", "BBBB", "CC"]);
+        assert_eq!(&recolored[..2], stored.as_slice(), "the earlier white and purple text stays unchanged");
+        assert_eq!(recolored[2].style.fill, green);
+        assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, picker)));
+        frame(&mut app, &ctx);
+        assert_eq!(runs(&app, id), recolored);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_after_typing + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(runs(&app, id), committed, "undoing the color keeps the committed typing");
     }
 
     #[test]
