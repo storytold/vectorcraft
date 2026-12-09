@@ -12,10 +12,10 @@ use crate::images::ImageKey;
 use crate::placed_document::LayerMode;
 use crate::{Ink, RenderOptions, Renderer, kurbo};
 
-/// The most pixels a frame reads making stacks' pixels ([`crate::images::stacked`] reads each
-/// pixel of each image of a stack) and finding whether stacked images are black and white, once
-/// it has read some.
-pub(crate) const STACK_WORK_BUDGET: u64 = 1 << 28;
+/// The most pixels a frame of a view that draws again reads making stacks' pixels
+/// ([`crate::images::stacked`] reads each pixel of each image of a stack) and finding whether
+/// stacked images are black and white, once it has read some ([`Renderer::set_stack_budget`]).
+pub const STACK_WORK_BUDGET: u64 = 1 << 28;
 
 /// An image of a stack: the images of its stack, bottom first, and where it is among them.
 #[derive(Clone)]
@@ -167,7 +167,7 @@ impl Renderer {
     /// The keys of `stack`'s pixels ([`StackKeys`]), from its memo ([`Self::stack_memo`]) when
     /// they were found for the document's images as they are; `None` while one of the images is
     /// still to be decoded. Kept only when every image's pixels are the document's or the image's
-    /// own: the pixels of a recoloured image ([`Self::adjusted_image`]) are named by this renderer.
+    /// own: the pixels of a recolored image ([`Self::adjusted_image`]) are named by this renderer.
     pub(crate) fn stack_keys(&mut self, doc: &Document, stack: &Stack) -> Option<Arc<StackKeys>> {
         if let Some(keys) = self.stack_memo(stack).and_then(|m| m.keys.clone()) {
             return Some(keys);

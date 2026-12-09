@@ -287,6 +287,7 @@ impl Renderer {
             Some(images::ImageKey { tint: Some(rgb), mip: level, stack: *above, ..own.clone() })
         };
         // Kept: found by the keys of the decoded pixels, without decoding or touching them.
+        let mut charged = false;
         if let Some(keys) = self.stack_keys(f.doc, stack) {
             let &(_, (w, h)) = keys.own.get(stack.at)?;
             let level = mip_level(m, w, h).max(1);
@@ -297,6 +298,12 @@ impl Renderer {
             if let Some(pm) = lookup(&key(&keys, stack.at, rgb, level)?, true) {
                 return Some(pm);
             }
+            // Past the budget, nothing is decoded either.
+            if !self.charge_stack_work(u64::from(w) * u64::from(h) * keys.own.len() as u64) {
+                self.stats.stacks_deferred += 1;
+                return None;
+            }
+            charged = true;
         } else if f.opts.kept_images_only {
             return None;
         }
@@ -318,7 +325,7 @@ impl Renderer {
             return Some(pm);
         }
         let work = u64::from(w) * u64::from(h) * pixels.len() as u64;
-        if !self.charge_stack_work(work) {
+        if !charged && !self.charge_stack_work(work) {
             self.stats.stacks_deferred += 1;
             return None;
         }
@@ -353,6 +360,10 @@ impl Renderer {
                 Some((k, _)) => Some(k.clone()),
                 None => self.image_key(f.doc, &shown.key, shown.pixels.as_deref(), false).map(|(k, _)| k),
             };
+            #[cfg(test)]
+            {
+                self.stack_bilevel_lookups += 1;
+            }
             let bilevel = match key.as_ref().and_then(|k| self.bilevel.get_mut(k)) {
                 Some(entry) => {
                     entry.1 = stamp;

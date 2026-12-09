@@ -251,36 +251,43 @@ fn a_warm_frame_looks_up_each_image_of_a_large_stack_once() {
         let opts = RenderOptions::default();
         let _ = mean_by(&mut r, &d, px, &opts);
         let _ = mean_by(&mut r, &d, px, &opts);
-        r.stack_member_keys = 0;
+        (r.stack_member_keys, r.stack_bilevel_lookups) = (0, 0);
         let got = mean_by(&mut r, &d, px, &opts);
         assert!(r.stack_member_keys <= N, "{px} px/pt: {} lookups for {N} images", r.stack_member_keys);
+        assert!(r.stack_bilevel_lookups <= N, "{px} px/pt: {} black-and-white lookups for {N} images", r.stack_bilevel_lookups);
         assert!(got[1] <= 0.35 * 255.0 + 4.0, "{px} px/pt: the gray band shows {got:?}");
     }
 }
 
-/// Making stacks' pixels shares one budget a frame: past it a stack is drawn image by image and
-/// its images counted ([`FrameStats::stacks_deferred`]), and the next frame makes its pixels.
-#[test]
-fn stacks_past_the_frames_budget_are_made_in_the_next_frame() {
-    let red = Color::rgb(0.9, 0.1, 0.2);
-    let blue = Color::rgb(0.1, 0.2, 0.9);
-    let yellow = Color::rgb(1.0, 1.0, 0.0);
-    let cyan = Color::rgb(0.0, 1.0, 1.0);
-    // A stack of red and blue on a 64-pixel grid, and over it one of yellow and cyan on a 32-pixel one.
-    let mut d = stacked(64, &[(red, 0), (blue, 1)]);
-    let top = stacked(32, &[(yellow, 0), (cyan, 1)]);
+/// A stack of `bottom` colors on a 64-pixel grid ([`stacked`]), and over it one of `top`
+/// colors on a 32-pixel one.
+fn two_stacks(bottom: [Color; 2], top: [Color; 2]) -> Document {
+    let mut d = stacked(64, &[(bottom[0], 0), (bottom[1], 1)]);
+    let upper = stacked(32, &[(top[0], 0), (top[1], 1)]);
     let layer = Some(d.layers[0].id);
-    let NodeKind::Layer { children, .. } = &top.layers[0].kind else { panic!("a layer") };
+    let NodeKind::Layer { children, .. } = &upper.layers[0].kind else { panic!("a layer") };
     for (i, image) in children[1..].iter().enumerate() {
         let NodeKind::Image(im) = &image.kind else { panic!("an image") };
         let key = format!("top{i}");
-        d.images.insert(key.clone(), top.images[&im.key].clone());
+        d.images.insert(key.clone(), upper.images[&im.key].clone());
         let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(ImageObject { key, ..(**im).clone() })));
         n.extras_mut().colorize = image.extras().colorize.clone();
         d.insert(layer, 3 + i, n).unwrap();
     }
+    d
+}
+
+/// Making stacks' pixels shares one budget a frame, for a view that sets one: past it a stack is
+/// drawn image by image, its images counted ([`FrameStats::stacks_deferred`]), and the next frame
+/// makes its pixels. A renderer that sets none (an export) makes every stack in its one frame.
+#[test]
+fn stacks_past_the_frames_budget_are_made_in_the_next_frame() {
+    let yellow = Color::rgb(1.0, 1.0, 0.0);
+    let cyan = Color::rgb(0.0, 1.0, 1.0);
+    // Colors of their own in each document, so neither finds the other's pixels kept.
+    let d = two_stacks([Color::rgb(0.9, 0.1, 0.2), Color::rgb(0.1, 0.2, 0.9)], [yellow, cyan]);
     let mut r = Renderer::new();
-    r.stack_budget = 1;
+    r.set_stack_budget(1);
     let opts = RenderOptions::default();
     let first = mean_by(&mut r, &d, 1.0, &opts);
     assert_eq!(r.stats.stacks_deferred, 2, "both images of the second stack are past the budget");
@@ -288,4 +295,41 @@ fn stacks_past_the_frames_budget_are_made_in_the_next_frame() {
     assert_eq!(r.stats.stacks_deferred, 0, "the next frame makes it");
     assert!(close(next, [127.5, 255.0, 127.5], 4.0), "yellow and cyan share each pixel: {next:?}");
     assert!(!close(first, next, 8.0), "drawn image by image, what is below shows: {first:?}");
+
+    let d = two_stacks([Color::rgb(0.8, 0.15, 0.25), Color::rgb(0.15, 0.25, 0.8)], [yellow, Color::rgb(0.0, 0.98, 1.0)]);
+    let mut r = Renderer::new();
+    let out = r.render_region(&d, Rect::new(0.0, 0.0, 16.0, 16.0), 1.0, true);
+    assert_eq!(r.stats.stacks_deferred, 0, "an export makes every stack");
+    let got = mean_of(&out);
+    assert!(close(got, [127.5, 252.5, 127.5], 4.0), "yellow and cyan share each pixel in one frame: {got:?}");
+}
+
+/// On the ink planes, the K plane's stacks past the frame's budget are counted too, and a renderer
+/// with no budget (a CMYK export) makes them on both planes.
+#[test]
+fn stacks_deferred_on_the_k_plane_are_counted() {
+    let planes = |c: f32, k: f32, budget: Option<u64>| {
+        let mut d = stacked(64, &[(Color::cmyk(c, 0.0, 0.0, 0.0), 0), (Color::cmyk(0.0, 0.0, 0.0, k), 1)]);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let mut r = Renderer::new();
+        if let Some(b) = budget {
+            r.set_stack_budget(b);
+        }
+        let inks = r.render_region_inks(&d, Rect::new(0.0, 0.0, 16.0, 16.0), 1.0, &RenderOptions::default());
+        let mut sum = [0.0f64; 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                for (s, &v) in sum.iter_mut().zip(&inks[(y * 16 + x) * 4..][..4]) {
+                    *s += f64::from(v);
+                }
+            }
+        }
+        (sum.map(|s| s / 64.0), r.stats.stacks_deferred)
+    };
+    // Room for one plane's stack: the K plane's is past it. Colors of their own in each document.
+    let ([_, _, _, k], deferred) = planes(0.9, 0.6, Some(64 * 64 * 2));
+    assert!(deferred > 0, "the K plane's stack is past the budget and counted (K {k:.1})");
+    let ([c, _, _, k], deferred) = planes(0.85, 0.7, None);
+    assert_eq!(deferred, 0, "no budget, nothing deferred");
+    assert!((c - 0.85 * 127.5).abs() <= 4.0 && (k - 0.7 * 127.5).abs() <= 4.0, "both planes stacked: C {c:.1} K {k:.1}");
 }

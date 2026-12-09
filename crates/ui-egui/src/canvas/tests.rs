@@ -2521,7 +2521,17 @@ fn cached_frames_keep_their_scale() {
         let img = app.canvas.renderer.render(&job.doc, job.w, job.h, job.view, &job.opts);
         let expected = job.key.clone();
         completed
-            .send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 1.0, moved: 0, reused: false, view_sized: false })
+            .send(crate::render_worker::Done {
+                key: job.key,
+                doc: job.doc,
+                opts: job.opts,
+                img,
+                ms: 1.0,
+                moved: 0,
+                reused: false,
+                view_sized: false,
+                deferred: false,
+            })
             .unwrap();
         frame(&mut app, size, new_ppp);
         assert_eq!(app.canvas.key.as_ref(), Some(&expected), "the worker's frame arrived");
@@ -2663,7 +2673,7 @@ fn a_pan_fills_the_area() {
     let img = app.canvas.renderer.render(&fill_job.doc, fill_job.w, fill_job.h, fill_job.view, &fill_job.opts);
     let (doc, opts) = (fill_job.doc, fill_job.opts);
     fill_completed
-        .send(crate::render_worker::Done { key: fill_job.key, doc, opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false })
+        .send(crate::render_worker::Done { key: fill_job.key, doc, opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false, deferred: false })
         .unwrap();
     let (meshes, pixels) = frame(&mut app);
     assert!(fill_jobs.try_recv().is_err(), "the fill covers the canvas");
@@ -2710,13 +2720,33 @@ fn a_pan_fills_the_area() {
     // That fill finishes after the worker's frame: it is taken and not kept.
     let img = app.canvas.renderer.render(&next.doc, next.w, next.h, next.view, &next.opts);
     fill_completed
-        .send(crate::render_worker::Done { key: next.key, doc: next.doc, opts: next.opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false })
+        .send(crate::render_worker::Done {
+            key: next.key,
+            doc: next.doc,
+            opts: next.opts,
+            img,
+            ms: 5.0,
+            moved: 0,
+            reused: false,
+            view_sized: false,
+            deferred: false,
+        })
         .unwrap();
     // The worker's frame arrives: it covers the canvas, and the fill is no longer drawn or kept.
     let img = app.canvas.renderer.render(&job.doc, job.w, job.h, job.view, &job.opts);
     let expected = job.key.clone();
     completed
-        .send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 50.0, moved: 0, reused: false, view_sized: false })
+        .send(crate::render_worker::Done {
+            key: job.key,
+            doc: job.doc,
+            opts: job.opts,
+            img,
+            ms: 50.0,
+            moved: 0,
+            reused: false,
+            view_sized: false,
+            deferred: false,
+        })
         .unwrap();
     let (meshes, _) = frame(&mut app);
     assert_eq!(app.canvas.key.as_ref(), Some(&expected), "the worker's frame is shown");
@@ -5910,6 +5940,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            deferred: false,
         })
         .unwrap();
 
@@ -5934,6 +5965,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            deferred: false,
         })
         .unwrap();
 
@@ -5957,6 +5989,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            deferred: false,
         })
         .unwrap();
 
@@ -5980,6 +6013,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            deferred: false,
         })
         .unwrap();
 
@@ -6049,6 +6083,7 @@ fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
         moved: 0,
         reused: false,
         view_sized: false,
+        deferred: false,
     }
 }
 
@@ -6516,7 +6551,17 @@ fn a_pan_after_the_settling_frame() {
         let f = render_job(&mut r, &mut kept, &job);
         assert_eq!(f.reused, copies, "{name}");
         let (key, doc, opts, img) = (job.key, job.doc, job.opts, f.img);
-        let done = crate::render_worker::Done { key, doc, opts, img, ms: 40.0, moved: f.moved, reused: f.reused, view_sized: f.view_sized };
+        let done = crate::render_worker::Done {
+            key,
+            doc,
+            opts,
+            img,
+            ms: 40.0,
+            moved: f.moved,
+            reused: f.reused,
+            view_sized: f.view_sized,
+            deferred: f.deferred,
+        };
         done_tx.send(done).unwrap();
     };
     frame(&mut app, 1.0);

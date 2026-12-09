@@ -112,9 +112,11 @@ impl Renderer {
             stacked_page: 0,
             bilevel: HashMap::new(),
             stack_work: 0,
-            stack_budget: crate::stacked::STACK_WORK_BUDGET,
+            stack_budget: u64::MAX,
             #[cfg(test)]
             stack_member_keys: 0,
+            #[cfg(test)]
+            stack_bilevel_lookups: 0,
         }
     }
 
@@ -230,7 +232,10 @@ impl Renderer {
             let cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
             let stats = self.stats;
             let k = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+            // The K plane's stacks drawn image by image count too: the frame is not whole.
+            let deferred = self.stats.stacks_deferred;
             self.stats = stats;
+            self.stats.stacks_deferred = deferred;
             if inks {
                 ink::amounts(&cmy, &k)
             } else {
@@ -248,6 +253,15 @@ impl Renderer {
         self.stats.symbol_art = symbols.art_measured();
         self.stats.micros = now().saturating_sub(start);
         Rendered { width: w as u32, height: h as u32, pixels }
+    }
+
+    /// Limit the pixels each frame reads making the pixels of stacked colorized images (and
+    /// finding whether they are black and white) to `budget` once it has read some, such as
+    /// [`crate::STACK_WORK_BUDGET`]: the stacks past it are drawn image by image, counted in
+    /// [`FrameStats::stacks_deferred`], and made in the frames after. For a view that draws again;
+    /// a renderer starts without a limit, so an export draws every stack whole.
+    pub fn set_stack_budget(&mut self, budget: u64) {
+        self.stack_budget = budget;
     }
 
     /// Start a frame: cache entries used from now on are marked with its stamp.

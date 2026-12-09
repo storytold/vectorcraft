@@ -124,6 +124,7 @@ fn web_patch_renderer(slot: &mut Option<Box<vectorcraft_render::Renderer>>) -> &
     slot.get_or_insert_with(|| {
         let mut renderer = vectorcraft_render::Renderer::new();
         renderer.threads = 0;
+        renderer.set_stack_budget(vectorcraft_render::STACK_WORK_BUDGET);
         Box::new(renderer)
     })
 }
@@ -163,6 +164,9 @@ pub(crate) struct WorkerFrame {
     /// The frame drew art in a way that depends on its size
     /// ([`vectorcraft_render::FrameStats::view_sized`]).
     pub(crate) view_sized: bool,
+    /// The frame drew stacked images each on its own, past the frame's budget for making their
+    /// pixels ([`vectorcraft_render::FrameStats::stacks_deferred`]): it is rendered again.
+    pub(crate) deferred: bool,
 }
 
 /// Nothing but the position of the view differs between the frame `kept` and the job `job`, in
@@ -230,7 +234,8 @@ fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u8> 
 
 /// The frame of `job` from `pixels`, the last frame's moved by the pan, and the exposed `parts`
 /// rendered on their own, with its [`vectorcraft_render::FrameStats::moved`]. None when a part draws
-/// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`]).
+/// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`])
+/// or leaves stacked images for a later frame ([`vectorcraft_render::FrameStats::stacks_deferred`]).
 fn composed_frame(
     r: &mut vectorcraft_render::Renderer,
     mut pixels: Vec<u8>,
@@ -242,7 +247,8 @@ fn composed_frame(
     for [x0, y0, x1, y1] in parts {
         let view = Affine::translate((-f64::from(x0), -f64::from(y0))) * job.view;
         let part = r.render(&job.doc, x1 - x0, y1 - y0, view, &job.opts);
-        if r.stats.view_sized > 0 {
+        // A part that left stacks for a later frame would keep their wrong pixels in the next pans.
+        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 {
             return None;
         }
         moved += r.stats.moved;
@@ -282,14 +288,20 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     });
     // A copied frame's parts draw nothing that depends on the frame's size ([`composed_frame`]).
     let view_sized = !reused && r.stats.view_sized > 0;
-    let keeps =
-        job.may_keep && moved == 0 && r.stats.view_sized == 0 && img.pixels.len() <= MAX_KEPT_BYTES && (img.width, img.height) == (job.w, job.h);
+    // A copied frame's parts leave no stacks for later ([`composed_frame`]).
+    let deferred = !reused && r.stats.stacks_deferred > 0;
+    let keeps = job.may_keep
+        && moved == 0
+        && r.stats.view_sized == 0
+        && !deferred
+        && img.pixels.len() <= MAX_KEPT_BYTES
+        && (img.width, img.height) == (job.w, job.h);
     *kept =
         keeps.then(|| KeptFrame { key: job.key.clone(), opts: job.opts.clone(), view: job.view, pixels: holds_pixels.then(|| img.pixels.clone()) });
     // The kept frame stays sRGB, so the next frame's copied pixels are converted only once.
     let width = img.width;
     crate::display_profile::convert_over(job.display.as_deref(), &mut img.pixels, width, job.view, job.key.over());
-    WorkerFrame { img, moved, reused, view_sized }
+    WorkerFrame { img, moved, reused, view_sized, deferred }
 }
 
 /// Upload the art's raster directly into the canvas texture without reallocating or copying pixels;
@@ -635,7 +647,8 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     if !done.reused {
         app.canvas.last_ms = done.ms;
     }
-    app.canvas.reused = done.reused.then(|| frame::clock(ctx));
+    // Copied pixels, or stacks left for a later frame: rendered whole again once still.
+    app.canvas.reused = (done.reused || done.deferred).then(|| frame::clock(ctx));
     app.canvas.moved = done.moved > 0;
     app.canvas.from_worker = true;
     app.canvas.whole_frames = done.view_sized;
@@ -794,7 +807,11 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
             app.canvas.view_sized_bounds = None;
             return false;
         };
-        if renderer.stats.view_sized > 0 || renderer.stats.previewed > 0 || app.canvas.from_worker && renderer.stats.moved > 0 {
+        if renderer.stats.view_sized > 0
+            || renderer.stats.previewed > 0
+            || renderer.stats.stacks_deferred > 0
+            || app.canvas.from_worker && renderer.stats.moved > 0
+        {
             app.canvas.whole_frames = true;
             app.canvas.view_sized_bounds = None;
             return false;
@@ -929,7 +946,8 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
                 app.canvas.web_patch_renderer = None;
             }
             app.canvas.from_worker = false;
-            app.canvas.reused = None;
+            // Stacks left for a later frame: rendered whole again once still.
+            app.canvas.reused = (stats.stacks_deferred > 0).then(|| frame::clock(ui.ctx()));
         }
     }
     if let Some(done) = landed {

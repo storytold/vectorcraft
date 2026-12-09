@@ -54,6 +54,9 @@ pub struct Done {
     /// The frame drew art in a way that depends on its size
     /// ([`vectorcraft_render::FrameStats::view_sized`]): a part of it drawn on its own may differ.
     pub view_sized: bool,
+    /// The frame drew stacked images each on its own ([`vectorcraft_render::FrameStats::stacks_deferred`]):
+    /// it is rendered again once the view is still.
+    pub deferred: bool,
 }
 
 /// Render `job` as the worker thread does: inside the job's automation roots and deferred
@@ -62,7 +65,17 @@ pub(crate) fn render(r: &mut Renderer, kept: &mut Option<crate::canvas::KeptFram
     let t0 = monotonic_ms();
     let frame = job.scope.clone().run(|| job.effects.view(|| crate::canvas::render_job(r, kept, &job)));
     let ms = monotonic_ms() - t0;
-    Done { key: job.key, doc: job.doc, opts: job.opts, img: frame.img, ms, moved: frame.moved, reused: frame.reused, view_sized: frame.view_sized }
+    Done {
+        key: job.key,
+        doc: job.doc,
+        opts: job.opts,
+        img: frame.img,
+        ms,
+        moved: frame.moved,
+        reused: frame.reused,
+        view_sized: frame.view_sized,
+        deferred: frame.deferred,
+    }
 }
 
 pub struct Worker {
@@ -83,6 +96,8 @@ impl Worker {
             .name("vectorcraft-render".into())
             .spawn(move || {
                 let mut r = Renderer::new();
+                // A canvas draws again: stacks past a frame's budget are made in the next frames.
+                r.set_stack_budget(vectorcraft_render::STACK_WORK_BUDGET);
                 let mut kept = None;
                 while let Ok(mut job) = jobs.recv() {
                     // Skip stale jobs: only the newest matters.

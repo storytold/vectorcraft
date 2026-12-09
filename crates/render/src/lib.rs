@@ -47,6 +47,7 @@ pub use fx::pinned_appearance_for_geometry_edit;
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
 pub use pattern::render_pattern_swatch;
+pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
 
@@ -286,13 +287,17 @@ pub struct Renderer {
     bilevel: HashMap<images::ImageKey, (bool, u64)>,
     /// The pixels read this frame making stacks' pixels and finding whether stacked images are
     /// black and white, shared by all of the frame's stacks, and the most a frame reads once it
-    /// has read some ([`stacked::STACK_WORK_BUDGET`]): the stacks past it are drawn image by image
-    /// ([`FrameStats::stacks_deferred`]) and made in the frames after.
+    /// has read some ([`Self::set_stack_budget`], no limit unless set): the stacks past it are drawn
+    /// image by image ([`FrameStats::stacks_deferred`]) and made in the frames after.
     stack_work: u64,
     stack_budget: u64,
     /// How many times the key of a stacked image's pixels was looked up ([`Self::stack_member_key`]).
     #[cfg(test)]
     stack_member_keys: usize,
+    /// How many times whether a stacked image's pixels are black and white was looked up
+    /// ([`Self::stack_bilevel`]).
+    #[cfg(test)]
+    stack_bilevel_lookups: usize,
 }
 
 impl Default for Renderer {
