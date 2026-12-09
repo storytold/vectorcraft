@@ -482,7 +482,9 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
         .filter_map(|(at, c)| match c {
             Content::Made(node, Some(_), false) => match &node.kind {
                 NodeKind::Text(t) if !t.vertical && !matches!(t.kind, TextKind::OnPath { .. }) => {
-                    Some((at, (t.xf, own_box(t)?), word_pieces(&shown_text(t)).map(str::to_string).collect()))
+                    let chars = t.runs.iter().fold(0usize, |n, r| n.saturating_add(r.text.len()));
+                    budget = budget.checked_sub(chars.max(1))?;
+                    Some((at, (t.xf, single_line_box(t)?), word_pieces(&shown_text(t)).map(str::to_string).collect()))
                 }
                 _ => None,
             },
@@ -556,14 +558,11 @@ fn turn(xf: Affine) -> f64 {
     b.atan2(a)
 }
 
-/// Where made type `t` draws in its text space, as its box on the document measures it
-/// ([`drawn_box`]): area type its frame, point type laid out for its box.
-fn own_box(t: &vectorcraft_doc::TextObject) -> Option<Rect> {
-    match &t.kind {
-        TextKind::Area { frame } => frame.bounds(),
-        TextKind::Point => Some(t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds)),
-        TextKind::OnPath { .. } => None,
-    }
+/// Where made type draws one line in its own space. An aggregate box for stacked or overflowing
+/// text does not establish that its words lie along the page's line.
+fn single_line_box(t: &vectorcraft_doc::TextObject) -> Option<Rect> {
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    (laid.lines.len() == 1 && !laid.overflow && !laid.glyphs.is_empty()).then_some(laid.bounds)
 }
 
 /// Can made type that draws at `made` take any word of the page's text object `o`
@@ -588,13 +587,13 @@ fn reaches(o: &[Arc<Node>], made: Placed) -> bool {
 /// out, as on any other.
 fn in_its_own_font(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return true };
-    t.file_fonts.is_some()
-        || t.runs.iter().all(|r| {
-            matches!(
-                vectorcraft_text::FontDb::global().resolve(&r.style.font_family, &r.style.font_style),
-                Some((_, vectorcraft_text::FontMatch::Exact))
-            )
-        })
+    let db = vectorcraft_text::FontDb::global();
+    let carried = db.file_faces(t);
+    t.runs.iter().enumerate().all(|(i, r)| {
+        r.text.is_empty()
+            || carried.get(i).is_some_and(Option::is_some)
+            || matches!(db.resolve(&r.style.font_family, &r.style.font_style), Some((_, vectorcraft_text::FontMatch::Exact)))
+    })
 }
 
 /// Is `page` (a word of the page's type) `made` (a made text object's word, as it shows)? Written the
@@ -1181,5 +1180,110 @@ mod tests {
         // Set in a font that isn't installed, the line isn't looked at: where the page draws its
         // words would be where the fallback font draws them.
         assert_eq!(case("No Such Font Family", 20, false, 0), Some(2), "a line in a missing font was looked at");
+    }
+
+    #[test]
+    fn the_line_pass_requires_each_nonempty_page_run_to_have_its_own_font() {
+        use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, TextRun};
+        use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font, layout};
+
+        const CARRIED: &str = "Carried Page Line Regression";
+        const MISSING: &str = "Missing Page Line Regression";
+        const SANS: &str = "Source Sans 3";
+        let db = vectorcraft_text::FontDb::global();
+        let glyphs = ['A', 'B', ' '].map(|ch| FileGlyph {
+            ch,
+            outline: if ch == ' ' {
+                craft_geom::BezPath::new()
+            } else {
+                craft_geom::shapes::rectangle(Rect::new(40.0, 0.0, 550.0, 700.0)).to_bezpath()
+            },
+            advance: if ch == ' ' { 320.0 } else { 600.0 },
+        });
+        let info = FileFontInfo { family: CARRIED.into(), style: "Regular".into(), ..Default::default() };
+        let font = ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &glyphs).unwrap());
+        let carried = FileFont { family: CARRIED.into(), style: "Regular".into(), key: "carried".into() };
+        let missing = FileFont { family: MISSING.into(), style: "Regular".into(), key: "unbound".into() };
+        let style = |family: &str| CharStyle { font_family: family.into(), font_style: "Regular".into(), size: 14.0, ..Default::default() };
+        let node = |id, t| Node::new(NodeId(id), NodeKind::Text(Box::new(t)));
+        let at = Point::new(100.0, 100.0);
+        let cases = [
+            (CARRIED, MISSING, vec![carried.clone()], 1, 1),
+            (CARRIED, MISSING, vec![carried.clone(), missing], 1, 1),
+            (CARRIED, CARRIED, vec![carried.clone()], 2, 0),
+            (CARRIED, SANS, vec![carried], 1, 0),
+            (SANS, SANS, vec![], 0, 0),
+            (MISSING, MISSING, vec![], 0, 1),
+        ];
+        for (first, second, refs, bound, left) in cases {
+            let mut page = TextObject::point(at, "A", style(first));
+            page.runs.push(TextRun::new(format!("{}B", " ".repeat(20)), style(second)));
+            // An unused empty run doesn't require an available font.
+            page.runs.push(TextRun::new("", style(MISSING)));
+            if !refs.is_empty() {
+                page.file_fonts = Some(Box::new(FileFonts::new(refs, &page.plain_text())));
+                db.bind_file_fonts(&mut page, |key| (key == "carried").then_some(&font));
+            }
+            assert_eq!(db.file_faces(&page).iter().flatten().count(), bound, "{first} / {second}");
+            page.cached_bounds = Some(layout(db, &page).bounds);
+            let shown = [vec![Arc::new(node(1, page))]];
+            let glyph_words = words_drawn(&shown[0]);
+            let [(a, (_, a_box)), (b, (_, b_box))] = glyph_words.as_slice() else { panic!("two positioned words: {glyph_words:?}") };
+            assert_eq!((a.as_str(), b.as_str()), ("A", "B"));
+            assert!(b_box.x0 > a_box.x1 + 30.0, "the words are far enough apart to need the line pass");
+            let mut content = [("A", a_box.x0), ("B", b_box.x0)].map(|(word, x)| {
+                let mut t = TextObject::point(Point::new(at.x + x, at.y), word, style(SANS));
+                t.cached_bounds = Some(layout(db, &t).bounds);
+                let n = node(if word == "A" { 2 } else { 3 }, t);
+                let region = n.visual_bounds();
+                Content::Made(Box::new(n), region, false)
+            });
+            assert_eq!(see_page_type(&mut content, &shown, true), Some(left), "{first} / {second}, {bound} bound");
+            assert_eq!(content.each_ref().map(|c| matches!(c, Content::Made(_, _, true))), [left == 0; 2]);
+        }
+    }
+
+    #[test]
+    fn a_made_object_must_lay_out_on_one_line_to_take_page_words() {
+        let at = Point::ZERO;
+        let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 14.0, ..CharStyle::default() };
+        let db = vectorcraft_text::FontDb::global();
+        let page = Arc::new(text(1, &format!("A LONG{}Z", " ".repeat(30))));
+        let shown = [vec![page]];
+        let words = words_drawn(&shown[0]);
+        let [(_, (xf, a)), (_, (_, long)), (_, (_, z))] = words.as_slice() else { panic!("three positioned words: {words:?}") };
+        let mut area = TextObject::point(at, "A    LONG", style.clone());
+        area.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 38.0, 100.0)) };
+        let stacked = TextObject::point(at, "A\nLONG", style.clone());
+        for text in [stacked, area] {
+            let laid = vectorcraft_text::layout(db, &text);
+            assert_eq!(laid.lines.len(), 2);
+            assert!(!laid.overflow);
+            assert!(single_line_box(&text).is_none(), "the aggregate box hides the change in baseline");
+        }
+        let level = TextObject::point(at, "A LONG", style);
+        let laid = vectorcraft_text::layout(db, &level);
+        assert_eq!(laid.lines.len(), 1);
+        assert_eq!(single_line_box(&level), Some(laid.bounds));
+        let combined = a.union(*long);
+        let aggregate = Rect::new(combined.x0, combined.y0, combined.x1, combined.y1 + 7.0);
+        let mut left = object_words(&shown[0]);
+        let mut claimed = [false; 3];
+        assert!(take_words_drawn_at(&words, &mut claimed, &mut left, &["A".into(), "LONG".into()], (*xf, aggregate)));
+        assert_eq!(left, ["z"], "the aggregate box alone would claim the horizontal words");
+
+        let node = |id, mut t: TextObject, bounds: Rect| {
+            t.xf = *xf * t.xf;
+            t.cached_bounds = Some(bounds);
+            let region = t.xf.transform_rect_bbox(bounds);
+            let n = Node::new(NodeId(id), NodeKind::Text(Box::new(t)));
+            Content::Made(Box::new(n), Some(region), false)
+        };
+        let stacked = TextObject::point(at, "A\nLONG", level.runs[0].style.clone());
+        let trailing = TextObject::point(Point::new(z.x0, 0.0), "Z", level.runs[0].style.clone());
+        let trailing_box = vectorcraft_text::layout(db, &trailing).bounds;
+        let mut content = [node(2, stacked, aggregate), node(3, trailing, trailing_box)];
+        assert_eq!(see_page_type(&mut content, &shown, true), Some(1), "the page's unmatched line must remain visible to the loss check");
+        assert_eq!(content.each_ref().map(|c| matches!(c, Content::Made(_, _, true))), [false; 2]);
     }
 }
