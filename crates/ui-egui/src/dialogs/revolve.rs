@@ -441,6 +441,7 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
         rows.length("offset", tl!("Offset"), (0.0, 100000.0)),
         cap,
         Param::section(tl!("View")),
+        presets_row(),
         rows.degrees("rotationX", tl!("Rotation X"), (-360.0, 360.0), 1),
         rows.degrees("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 1),
         rows.degrees("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 1),

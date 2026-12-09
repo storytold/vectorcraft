@@ -318,6 +318,53 @@ fn a_highlighted_bevel_shape_applies_only_once_it_is_chosen() {
     assert_eq!(undo, before.1 + 1, "the choice is one undo step");
 }
 
+/// Revolve's view picker is reachable without the pointer, previews no merely highlighted entry, returns focus on
+/// Escape, and commits a chosen view in one undo step.
+#[test]
+fn revolve_rotation_presets_select_by_keyboard_and_undo_as_one_step() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    set_type(&mut app, "revolve").unwrap();
+    app.three_d.page = "rotation".into();
+    app.session.doc_mut().unwrap().mark_saved();
+    let before = app.session.doc().unwrap().doc.clone();
+    let history = undo_len(&app);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows_role("Presets", Role::COMBO_BOX));
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    panel.focus("Presets");
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(panel.app().session.doc().unwrap().doc, before, "highlighting a view edits nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX), "Escape returns focus to the picker");
+    assert_eq!(panel.app().session.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&panel.app()), history);
+
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Back"));
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+    let changed = panel.app().session.doc().unwrap().doc.clone();
+    assert_ne!(changed, before);
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.app().session.doc().unwrap().doc, before);
+    assert!(!panel.app().session.doc().unwrap().is_dirty());
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    panel.app().run("edit.redo", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.app().session.doc().unwrap().doc, changed);
+}
+
 #[test]
 fn a_change_reaches_each_selected_3d_effect_and_no_other_effect() {
     let mut app = app();
