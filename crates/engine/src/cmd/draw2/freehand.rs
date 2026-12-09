@@ -118,6 +118,24 @@ fn heading(pts: &[Point], reach: f64) -> Option<kurbo::Vec2> {
     (v.hypot() > 1e-9).then_some(v)
 }
 
+/// Direction to a fixed distance along a closed-path redraw stroke, independent of sample spacing.
+fn carve_heading(mut pts: impl Iterator<Item = Point>, reach: f64) -> Option<kurbo::Vec2> {
+    let start = pts.next()?;
+    let mut from = start;
+    let mut remaining = reach.max(1e-6);
+    for to in pts {
+        let segment = to.distance(from);
+        if segment >= remaining {
+            from = from.lerp(to, remaining / segment);
+            break;
+        }
+        remaining -= segment;
+        from = to;
+    }
+    let direction = from - start;
+    (direction.hypot() > 1e-9).then_some(direction)
+}
+
 /// `stroke` (its first point moved onto anchor `a` of the path it leaves) fitted at `tol`: its
 /// anchors, the first of which is at `a`.
 fn fit_from(a: Point, pts: &[Point], tol: Option<f64>, reach: f64) -> Vec<Anchor> {
@@ -295,23 +313,16 @@ fn redraw_loop(mut sp: SubPath, k: usize, pts: &[Point], tol: Option<f64>, withi
 /// heads along both alike, as straight across a smooth outline.
 fn flow_at(sp: &SubPath, k: usize, dir: kurbo::Vec2) -> Option<bool> {
     let n = sp.anchors.len();
-    let fwd = forward_at(sp, k)?;
-    // Backward: the way the outline leaves `k` towards the anchor before it.
     let a = sp.anchors.get(k)?;
+    let next = sp.anchors.get((k + 1) % n)?;
     let prev = sp.anchors.get((k + n - 1) % n)?;
-    let toward = if a.h_in != a.p {
-        a.h_in
-    } else if prev.h_out != prev.p && prev.h_out != a.p {
-        prev.h_out
-    } else {
-        prev.p
+    // A cubic's endpoint tangent follows the first control point distinct from that endpoint.
+    let tangent = |controls: [Point; 3]| {
+        controls.into_iter().map(|p| p - a.p).find(|v| v.hypot() > 1e-9).map(|v| v / v.hypot())
     };
-    let back = toward - a.p;
-    if back.hypot() <= 1e-9 {
-        return None;
-    }
-    let unit = |v: kurbo::Vec2| v / v.hypot().max(1e-12);
-    let (d, f, b) = (unit(dir), unit(fwd), unit(back));
+    let f = tangent([a.h_out, next.h_in, next.p])?;
+    let b = tangent([a.h_in, prev.h_out, prev.p])?;
+    let d = dir / dir.hypot();
     let (along_f, along_b) = (d.dot(f), d.dot(b));
     if (along_f - along_b).abs() < 1e-9 { None } else { Some(along_f > along_b) }
 }
@@ -501,9 +512,8 @@ fn redraw_section(pd: &PathData, pts: &[Point], tol: Option<f64>, within: f64) -
         // that leaves or meets the outline squarely follows the other end; when both do, the
         // bigger of the two shapes the stroke could make stays.
         let reach = within.max(tol.unwrap_or(0.0) * 2.0);
-        let leaves = heading(pts, reach).and_then(|d| flow_at(&sp, from, d));
-        let rev: Vec<Point> = pts.iter().rev().copied().collect();
-        let lands = heading(&rev, reach).and_then(|d| flow_at(&sp, to, -d));
+        let leaves = carve_heading(pts.iter().copied(), reach).and_then(|d| flow_at(&sp, from, d));
+        let lands = carve_heading(pts.iter().rev().copied(), reach).and_then(|d| flow_at(&sp, to, -d));
         let forward = match (leaves, lands) {
             // Meeting the outline against its flow: it can't join, so the shape stays open.
             (Some(s), Some(e)) if s != e => return redraw_extend(pd, pts, tol, within, Some(s)),

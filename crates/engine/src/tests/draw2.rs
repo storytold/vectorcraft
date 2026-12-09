@@ -7989,6 +7989,44 @@ fn a_stroke_across_a_shape_keeps_the_side_the_outline_flows_on_from() {
     assert!(ends_at(sp, Point::new(60.0, 0.0), Point::new(80.0, 100.0), 0.5), "from where the stroke starts to where it is lifted: {sp:?}");
 }
 
+#[test]
+fn closed_path_redraw_keeps_the_same_outline_with_collinear_extra_samples() {
+    let sparse = vec![[60.0, 0.0], [62.0, 2.0], [56.0, 10.0], [70.0, 90.0], [80.0, 100.0]];
+    let mut dense = sparse.clone();
+    dense.insert(2, [60.5, 4.0]);
+    for points in [sparse, dense] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 300.0, 100.0);
+        s.execute("path.freehand", &json!({"points": points, "fit": false, "redraw": {"id": id.0, "within": 4}})).unwrap();
+        let pd = path(&s, id);
+        let sp = &pd.subpaths[0];
+        assert!(!sp.closed, "the opposing headings open the outline: {sp:?}");
+        assert!(ends_at(sp, Point::new(60.0, 0.0), Point::new(80.0, 100.0), 0.5), "{sp:?}");
+        let bounds = kurbo::Shape::bounding_box(&pd.to_bezpath());
+        assert!(bounds.x0 < 1.0 && bounds.x1 > 299.0, "the whole outline remains: {bounds:?}");
+    }
+}
+
+#[test]
+fn closed_path_redraw_reads_both_directions_of_a_cubic_with_coincident_controls() {
+    let contours = [
+        "M60 0 C60 0 60 0 300 0 L300 100 L0 100 L0 0 Z",
+        "M60 0 L0 0 L0 100 L300 100 L300 0 C60 0 60 0 60 0 Z",
+    ];
+    for d in contours {
+        let mut s = session();
+        let id = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+        let points = [[60.0, 0.0], [62.0, 8.0], [78.0, 92.0], [80.0, 100.0]];
+        s.execute("path.freehand", &json!({"points": points, "fit": false, "redraw": {"id": id.0, "within": 4}})).unwrap();
+        let pd = path(&s, id);
+        let sp = &pd.subpaths[0];
+        assert!(!sp.closed, "the cubic leaves its collapsed controls heading right: {sp:?}");
+        assert!(ends_at(sp, Point::new(60.0, 0.0), Point::new(80.0, 100.0), 0.5), "{sp:?}");
+        let bounds = kurbo::Shape::bounding_box(&pd.to_bezpath());
+        assert!(bounds.x0 < 1.0 && bounds.x1 > 299.0, "winding changes no geometry: {bounds:?}");
+    }
+}
+
 /// A stroke that comes back near the path, within Edit selected paths within but not on it, joins
 /// it again: the shape stays one closed path, and the stroke's end bends onto it, so no anchor
 /// lies off the stroke's way back.
