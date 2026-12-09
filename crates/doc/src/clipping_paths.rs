@@ -131,10 +131,33 @@ fn placed(n: &Arc<Node>, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Mo
         }
     }
     let mut changed = vec![];
+    let mut starts = vec![];
     for (i, c) in out.as_ref().unwrap_or(n).children().into_iter().flatten().enumerate() {
         path.push(u32::try_from(i).unwrap_or(u32::MAX));
-        if let Some(c) = placed(c, at, path, moves) {
-            changed.push((i, c));
+        let start = match &n.kind {
+            NodeKind::Blend { spec, .. } => spec.starts.get(i).copied().flatten(),
+            _ => None,
+        };
+        if let Some(start) = start {
+            // Only an explicit key start needs its moves isolated. These are the same moves
+            // used for symbol overrides, including moves inside a group used as a key.
+            let mut key_moves = Moves::new();
+            if let Some(after) = placed(c, at, &mut vec![], &mut key_moves) {
+                if !key_moves.is_empty() {
+                    let remapped = crate::blend::moved_start(c, &after, start as usize, |p, i| {
+                        key_moves.get(p).map_or(i, |&(from, to)| moved_index(i, from, to))
+                    });
+                    starts.push((i, u32::try_from(remapped).unwrap_or(start)));
+                }
+                changed.push((i, after));
+            }
+            for (suffix, movement) in key_moves {
+                let mut full = path.clone();
+                full.extend(suffix);
+                moves.insert(full, movement);
+            }
+        } else if let Some(after) = placed(c, at, path, moves) {
+            changed.push((i, after));
         }
         path.pop();
     }
@@ -145,6 +168,15 @@ fn placed(n: &Arc<Node>, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Mo
                 if let Some(slot) = children.get_mut(i) {
                     *slot = Arc::new(c);
                 }
+            }
+        }
+    }
+    if !starts.is_empty()
+        && let Some(Node { kind: NodeKind::Blend { spec, .. }, .. }) = out.as_mut()
+    {
+        for (i, start) in starts {
+            if let Some(slot) = spec.starts.get_mut(i) {
+                *slot = Some(start);
             }
         }
     }
@@ -361,6 +393,113 @@ mod tests {
         assert_eq!(ids(&clip), [3, 2]);
         assert_eq!(clip.clipping_path().map(|c| c.id), Some(NodeId(2)));
         assert!(!clip.children().unwrap()[0].is_clipping_path());
+    }
+
+    #[test]
+    fn persisted_blend_starts_follow_direct_and_nested_clip_moves() {
+        use crate::BlendSpec;
+        use crate::blend::{Lerp, start_paths, start_point};
+
+        let key = |x: f64, mask_index: usize, wrap: bool| {
+            // All IDs repeat. Mask and art have coincident first anchors but different contours.
+            let leaf = |y: f64, width: f64| {
+                let mut p = craft_geom::shapes::rectangle(Rect::new(x, y, x + width, y + 10.0));
+                p.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(x, y + 20.0, x + width, y + 30.0)).subpaths);
+                Arc::new(Node::path(NodeId(0), p, crate::Appearance::default_art()))
+            };
+            let clip = |mut children: Vec<Arc<Node>>, mut mask: Arc<Node>, index| {
+                Arc::make_mut(&mut mask).set_clipping_path(true);
+                children.insert(index, mask);
+                Arc::new(Node::new(NodeId(0), NodeKind::Group { children, clip: true }))
+            };
+            let inner = clip(vec![leaf(50.0, 30.0)], leaf(50.0, 60.0), mask_index % 2);
+            let outer = clip(vec![leaf(0.0, 20.0), inner], leaf(0.0, 80.0), mask_index);
+            if wrap { Arc::new(Node::group(NodeId(0), vec![outer])) } else { outer }
+        };
+        let parts = |n: &Node| match &n.kind {
+            NodeKind::Blend { children, spec } => (children.clone(), spec.clone()),
+            _ => panic!("expected a blend"),
+        };
+        // Include the owning contour and local anchor index, so coincident points alone cannot
+        // make the selection check pass after a start has moved to another contour.
+        let selected = |n: &Node, mut s: usize| {
+            for (p, _) in start_paths(n) {
+                let count = p.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>();
+                if s < count {
+                    return Some((serde_json::to_value(p).unwrap(), s));
+                }
+                s -= count;
+            }
+            None
+        };
+        for wrap in [false, true] {
+            for mask_index in 0..3 {
+                // Cover every anchor, including later subpaths, in both an earlier and a later
+                // key. The middle key has no explicit start; the trailing reference is malformed.
+                for s in 0..32 {
+                    let starts = vec![Some(s), None, Some((s + 13) % 32), Some(77)];
+                    let mut blend = Node::new(
+                        NodeId(0),
+                        NodeKind::Blend {
+                            children: vec![key(0.0, mask_index, wrap), key(100.0, 0, wrap), key(200.0, (mask_index + 1) % 3, wrap)],
+                            spec: Box::new(BlendSpec { starts: starts.clone(), ..Default::default() }),
+                        },
+                    );
+                    let (before, spec) = parts(&blend);
+                    let expected = Lerp::new(&before[0], &before[2], (spec.start(0), spec.start(2)));
+                    for at in [ClippingPathAt::Top, ClippingPathAt::First] {
+                        blend.put_clipping_paths(at);
+                        let (after, remapped) = parts(&blend);
+                        for i in [0, 2] {
+                            assert_eq!(selected(&before[i], spec.start(i).unwrap()), selected(&after[i], remapped.start(i).unwrap()));
+                            assert_eq!(start_point(&before[i], spec.start(i).unwrap()), start_point(&after[i], remapped.start(i).unwrap()));
+                        }
+                        assert_eq!(remapped.starts[1], None);
+                        assert_eq!(remapped.starts[3], Some(77));
+                        let actual = Lerp::new(&after[0], &after[2], (remapped.start(0), remapped.start(2)));
+                        for t in [0.0, 0.5, 1.0] {
+                            assert_eq!(
+                                serde_json::to_value(actual.at(t)).unwrap(),
+                                serde_json::to_value(expected.at(t)).unwrap(),
+                                "{at:?}, start {s}, t {t}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blend_start_normalization_keeps_missing_invalid_and_collapsed_references() {
+        use crate::BlendSpec;
+        use crate::blend::{Lerp, start_point};
+
+        let clip = Arc::new(Node::new(NodeId(0), NodeKind::Group { children: vec![marked(0), rect(0)], clip: true }));
+        // The second child of this plain group has no counterpart and is interpolated against
+        // its collapsed copy. Its explicit start must follow the nested clip just the same.
+        let a = Arc::new(Node::group(NodeId(0), vec![rect(0), clip.clone()]));
+        let b = Arc::new(Node::group(NodeId(0), vec![rect(0)]));
+        for starts in [vec![], vec![None], vec![Some(u32::MAX), Some(4)], vec![Some(9), None]] {
+            let mut blend = Node::new(
+                NodeId(0),
+                NodeKind::Blend { children: vec![a.clone(), b.clone()], spec: Box::new(BlendSpec { starts: starts.clone(), ..Default::default() }) },
+            );
+            let spec = BlendSpec { starts: starts.clone(), ..Default::default() };
+            let expected = Lerp::new(&a, &b, (spec.start(0), spec.start(1)));
+            for at in [ClippingPathAt::Top, ClippingPathAt::First] {
+                blend.put_clipping_paths(at);
+                let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+                assert_eq!(spec.starts.len(), starts.len());
+                if starts.first().copied().flatten() == Some(9) {
+                    assert_eq!(start_point(&children[0], spec.start(0).unwrap()), start_point(&a, 9));
+                } else {
+                    assert_eq!(spec.starts, starts);
+                }
+                let actual = Lerp::new(&children[0], &children[1], (spec.start(0), spec.start(1)));
+                assert_eq!(serde_json::to_value(actual.at(0.5)).unwrap(), serde_json::to_value(expected.at(0.5)).unwrap());
+            }
+        }
     }
 
     /// A clip group's first member, unmarked, goes on top marked, and back first; a layer's
