@@ -57,7 +57,8 @@
 //!   `Instant`. It checks `timed_out()` on condition variable waits and error checks such as
 //!   `is_err()` or a `Timeout` variant on channel and future waits. It skips Tokio timeouts in
 //!   `#[tokio::test(start_paused = true)]` tests. An assertion may read the value directly or
-//!   through a local in scope. A reading passed as an argument to a call other than a time
+//!   through a local in scope, including a value assigned to it in a branch, loop or closure that
+//!   may have run. A reading passed as an argument to a call other than a time
 //!   conversion or an `unwrap` is input to the code under test and is left out, as are failure
 //!   messages and `duration_since` between two times that read no clock;
 //! * `reads-source`: test code that reads Rust source (`include_str!` of a `.rs` file,
@@ -7226,7 +7227,7 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
             let mut lets: Vec<_> = checked
                 .iter()
                 .flat_map(|&(f, t)| {
-                    let available = bindings.partition_point(|((_, _, _, end), _)| *end < f);
+                    let available = bindings.partition_point(|((_, _, _, end), _, _)| *end < f);
                     let locals = bound_locals(operands, &bindings[..available], &reads, &|name, decl, f, t| reads_local(operands, name, decl, f, t));
                     locals
                         .into_iter()
@@ -7606,10 +7607,13 @@ impl TupleBinding {
 /// A statement's start, the names it binds, the offset of its value and its end.
 type ValueStatement = (usize, BindingNames, usize, usize);
 
-/// A value statement and the offset of the declaration it binds.
-type ValueBinding = (ValueStatement, usize);
+/// A value statement, the offset of the declaration it binds, and whether it is an assignment in a
+/// branch, loop or closure body that ends before the assertion, so that it may not have run.
+type ValueBinding = (ValueStatement, usize, bool);
 
 /// Locals whose values `reads` accepts directly or that trace to a visible local with such a value.
+/// An assignment that may not have run adds its sources to the local's earlier ones instead of
+/// replacing them.
 fn bound_locals(
     m: &[u8],
     bindings: &[ValueBinding],
@@ -7617,7 +7621,7 @@ fn bound_locals(
     reads_local: &dyn Fn(&str, usize, usize, usize) -> bool,
 ) -> Vec<Bound> {
     let mut out: Vec<Bound> = vec![];
-    for ((at, names, value, end), decl) in bindings {
+    for ((at, names, value, end), decl, conditional) in bindings {
         let tuple = if names.iter().any(|(_, pos)| pos.is_some()) { tuple_elements(m, *value, *end) } else { vec![] };
         let next: Vec<_> = names
             .iter()
@@ -7639,7 +7643,9 @@ fn bound_locals(
                 Some((name.clone(), *decl, spans))
             })
             .collect();
-        out.retain(|(local, source, _)| source != decl || !names.iter().any(|(name, _)| name == local));
+        if !conditional {
+            out.retain(|(local, source, _)| source != decl || !names.iter().any(|(name, _)| name == local));
+        }
         out.extend(next);
     }
     out
@@ -7719,7 +7725,7 @@ fn tuple_elements(m: &[u8], mut from: usize, mut to: usize) -> Vec<(usize, usize
 }
 
 /// Declarations and assignments before `to`, in order of completion. A declaration without an
-/// initializer has an empty value span.
+/// initializer has an empty value span. An assignment ends at its `;` or at the end of its block.
 fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBinding> {
     let body = &m[open..=close];
     let declarations = value_declarations(m, open, to);
@@ -7731,24 +7737,24 @@ fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBi
         if n == 0 || lhs[at].is_ascii_digit() || !at_statement_start(m, at) {
             continue;
         }
-        let end = statement_end(m, eq);
+        let end = statement_end(m, eq).min(block_close(m, at));
         if end >= to {
             continue;
         }
         let name = String::from_utf8_lossy(&lhs[at..]);
         let target = declarations.iter().rev().find(|((_, names, _, end), close)| *end < at && at < *close && names.iter().any(|(n, _)| n == &*name));
         if let Some(((decl, ..), close)) = target
-            && assignment_reaches(m, at, to.min(*close))
             && shadow_binding(body, &name, at - open).is_none_or(|inner| inner + open <= *decl)
         {
-            out.push(((at, vec![(name.into_owned(), None)], eq + 1, end), *decl));
+            let conditional = !assignment_reaches(m, at, to.min(*close));
+            out.push(((at, vec![(name.into_owned(), None)], eq + 1, end), *decl, conditional));
         }
     }
     out.extend(declarations.into_iter().map(|(binding, _)| {
         let decl = binding.0;
-        (binding, decl)
+        (binding, decl, false)
     }));
-    out.sort_by_key(|&((_, _, _, end), _)| end);
+    out.sort_by_key(|&((_, _, _, end), _, _)| end);
     out
 }
 
@@ -7853,7 +7859,7 @@ fn timeout_sources(
     clock: WaitClock<'_>,
 ) -> Option<Vec<(usize, usize)>> {
     let mut locals = Vec::new();
-    for ((at, names, from, to), decl) in bindings {
+    for ((at, names, from, to), decl, _) in bindings.iter().filter(|(_, _, conditional)| !conditional) {
         let mut spans = vec![];
         let (from, value_end) = block_tail(m, *from, *to);
         let value = wait_value(&m[from..value_end], &mut |name| lookup_wait(m, &locals, name, &mut spans, visible), 0, clock);
@@ -12138,6 +12144,13 @@ mod tests {
             "#[test]\nfn t() {\n    let took = start.elapsed();\n    counts.iter().for_each(|took| { let took = start.elapsed(); assert!(took < LIMIT); });\n}\n",
             "#[test]\nfn t() {\n    let result = rx.recv_timeout(WAIT);\n    assert!(matches!(result, Err(RecvTimeoutError::Timeout)));\n}\n",
             "#[test]\nfn t() {\n    use tokio::time::Instant;\n    assert!(std::time::Instant::now() < deadline);\n}\n",
+            // A clock reading assigned in a branch, loop or closure may reach the assertion.
+            "#[test]\nfn t() {\n    let mut took = Duration::ZERO; if ready() { took = start.elapsed(); }\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let mut took = Duration::ZERO; if ready() { took = start.elapsed() }\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let took; if ready() { took = FIXED; } else { took = start.elapsed(); }\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let mut took = Duration::ZERO; match state { State::Done => { took = start.elapsed(); } _ => {} }\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let mut took = Duration::ZERO; for _ in counts { took = start.elapsed(); }\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let mut took = start.elapsed(); if c { took = Duration::ZERO }\n    assert!(took < LIMIT);\n}\n",
         ];
         for src in cases {
             assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [4], "{src}");
@@ -12212,6 +12225,9 @@ mod tests {
             "#[tokio::test(start_paused = true)]\nasync fn t() {\n    assert!(tokio::time::timeout(D, f()).await.is_err());\n}\n\
              #[tokio::test(flavor = \"current_thread\", start_paused = true)]\nasync fn u() {\
              \n    assert!(tokio::time::timeout(D, f()).await.is_err());\n}\n",
+            "#[test]\nfn t() {\n    let mut took = Duration::ZERO; if ready() { took = FIXED; }\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let took; if ready() { took = FIXED; } else { took = Duration::ZERO }\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let mut took = start.elapsed(); if ready() { took = start.elapsed(); }\n    took = FIXED;\n    assert!(took < LIMIT);\n}\n",
         ];
         for src in cases {
             assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), Vec::<usize>::new(), "{src}");
