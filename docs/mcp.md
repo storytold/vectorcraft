@@ -1696,6 +1696,11 @@ exporter plug-in's parameters. Other formats are written at once. OK writes the 
 OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text Export Options: `{path}`). Any
 option skips the options dialog, but without `path` the save panel still picks the file. To write without a
 dialog, pass `path`. `file.exportAs {path, exportSelection: true, …options}` writes the selection the same way.
+
+For TXT, `file.exportAs` with `selectionOnly: true` writes text from the selected objects. Set `selectionOnly: false` or
+omit it to write text from the whole document unless `selectedOnly` or `exportSelection` is true. Recorded
+`document.export` steps apply `selectionOnly` to the selection at playback.
+
 In the Save PDF dialog, `ui.dialogReset {}` (Cancel while Alt, or Option on macOS, is held) puts every option back to
 the chosen preset's settings, clears the passwords, and leaves the dialog open with its preset, path, artboard range and
 section; `answer_dialog {action: "cancel"}` still closes it without saving. If the chosen saved preset was deleted

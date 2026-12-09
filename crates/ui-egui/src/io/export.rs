@@ -82,7 +82,7 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     let doc = if selection {
         std::sync::Arc::new(fileio::selection_doc(st, "document.exportSelection", f.id == "txt").map_err(|e| e.to_string())?.0)
     } else {
-        match fileio::export_doc(st, f, &params).map_err(|e| e.to_string())? {
+        match fileio::export_doc(st, f, &params, "file.exportAs").map_err(|e| e.to_string())? {
             std::borrow::Cow::Borrowed(_) => st.doc.clone(),
             std::borrow::Cow::Owned(d) => std::sync::Arc::new(d),
         }

@@ -114,10 +114,14 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }))
 }
 
-/// The document an export of `st` in format `f` writes ([`export_source`]): a `.ai` or `.ait`
-/// file names the view's active artboard ([`DocState::active_artboard`]) as its active one, as a
-/// save does. The open document is unchanged.
-pub fn export_doc<'a>(st: &'a DocState, f: &Format, p: &Value) -> Result<Cow<'a, Document>> {
+/// Prepares the document to export in format `f` (see [`export_source`]). For TXT,
+/// `selectionOnly: true` uses the selected artwork's text. A `.ai` or `.ait` file uses the view's
+/// active artboard ([`DocState::active_artboard`]), as a save does. The open document is unchanged.
+pub fn export_doc<'a>(st: &'a DocState, f: &Format, p: &Value, cmd: &str) -> Result<Cow<'a, Document>> {
+    check_switches(p, &["selectedOnly"], cmd)?;
+    if switch_or(p, "selectionOnly", false, cmd)? && f.id == "txt" {
+        return selection_doc(st, cmd, true).map(|(doc, _)| Cow::Owned(doc));
+    }
     let mut doc = export_source(st, p)?;
     if let Some(id) = super::save::moved_active_artboard(st, &doc, f) {
         doc.to_mut().opened_artboard = Some(id);
@@ -283,32 +287,20 @@ pub fn expand_export_presets<'a>(s: &Session, cmd: &str, f: &Format, p: &'a Valu
     }
 }
 
-/// The document an export of `f` writes: the active one (see [`export_source`]), or for text
-/// with `selectionOnly` the selected objects alone.
+/// Prepares the export document and its PDF title setting.
 fn source<'a>(s: &'a mut Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'a, Document>, bool)> {
-    check_switches(p, &["selectedOnly"], cmd)?;
-    if switch_or(p, "selectionOnly", false, cmd)? && f.id == "txt" {
-        let doc = selection(s, cmd, true)?.0;
-        let display_doc_title = super::has_own_title(&doc);
-        return Ok((Cow::Owned(doc), display_doc_title));
-    }
     let st = s.doc()?;
-    let doc = export_doc(st, f, p)?;
+    let doc = export_doc(st, f, p, cmd)?;
     // The objects written (all, or with selectedOnly the selected ones) are checked.
     check_images_in(cmd, f.id, &doc, crate::cmd::links::LinkBase::of(st), p)?;
     let display_doc_title = super::has_own_title(&doc);
     Ok((super::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, Cow::Owned), display_doc_title))
 }
 
-/// The selected objects (not on template layers) in the layers and groups that hold them
-/// ([`isolated`]), with one artboard: their crop. With `text`, the objects alone on one layer, so a
-/// text export holds the type of the selected objects and not that of a clipping path around them.
-fn selection(s: &mut Session, cmd: &str, text: bool) -> Result<(Document, craft_geom::Rect)> {
-    selection_doc(s.doc()?, cmd, text)
-}
-
-/// The document an Export Selection of `st` writes and its crop, as `document.exportSelection`
-/// writes it ([`selection`]); `cmd` names the command in the error when nothing selected draws.
+/// Returns the selected artwork in its original layers and groups (see [`isolated`]) with one
+/// artboard sized to its crop. The output excludes template layers. With `text`, the output holds
+/// the selected objects on one layer and omits enclosing clipping paths. `cmd` names the command
+/// in the error when the selection contains no exportable artwork.
 pub fn selection_doc(st: &DocState, cmd: &str, text: bool) -> Result<(Document, craft_geom::Rect)> {
     let ids = artwork_of(st);
     let doc = &st.doc;
@@ -381,7 +373,7 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let p = with_black_output(s, C, &expanded)?;
     // The selection is written on one artboard of its own: every artboard, whatever `p` picks.
     check_linked_scripts(C, f.id, s.doc()?, &without_artboards(&p))?;
-    let (d, bounds) = selection(s, C, f.id == "txt")?;
+    let (d, bounds) = selection_doc(s.doc()?, C, f.id == "txt")?;
     // The selected objects' links are looked for from the document they are in.
     check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &without_artboards(&p))?;
     // The encoder's warnings (options accepted but not applied, features approximated or left

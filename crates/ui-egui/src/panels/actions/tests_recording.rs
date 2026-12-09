@@ -513,6 +513,70 @@ fn exports_while_recording_are_steps_that_write_the_files_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn recorded_text_exports_write_the_same_text_as_export_as() {
+    let dir = scratch_folder("text-selection");
+    let mut app = with_disk(app_with_sets());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("text.create", json!({"x": 10, "y": 20, "text": "Unselected"})).unwrap();
+    let selected = app.run("text.create", json!({"x": 10, "y": 50, "text": "Selected"})).unwrap();
+    app.run("select.set", json!({"ids": [selected["id"]]})).unwrap();
+
+    let whole: &[u8] = b"Unselected\nSelected\n";
+    let part: &[u8] = b"Selected\n";
+    for (name, switches, command, expected) in [
+        ("enabled.txt", json!({"selectionOnly": true, "selectedOnly": false}), "document.export", part),
+        ("disabled.txt", json!({"selectionOnly": false}), "document.export", whole),
+        ("default.txt", json!({}), "document.export", whole),
+        ("generic.txt", json!({"selectionOnly": false, "selectedOnly": true}), "document.export", part),
+        ("cropped.txt", json!({"selectionOnly": false, "exportSelection": true}), "document.exportSelection", part),
+    ] {
+        let path = dir.join(name);
+        let mut params = switches.clone();
+        params["path"] = json!(path.to_string_lossy());
+        params["encoding"] = json!("utf8");
+        params["lineEndings"] = json!("lf");
+        app.run(START_RECORDING, json!({})).unwrap();
+        app.run("file.exportAs", params).unwrap();
+        app.run(STOP_RECORDING, json!({})).unwrap();
+
+        let steps = recorded_steps(&app);
+        assert_eq!(steps.len(), 1, "{name}");
+        assert_eq!(steps[0].command, command, "{name}");
+        assert_eq!(steps[0].params["format"], "txt", "{name}");
+        assert_eq!(steps[0].params.get("selectionOnly"), switches.get("selectionOnly"), "{name}");
+        assert_eq!(steps[0].params.get("selectedOnly"), switches.get("selectedOnly"), "{name}");
+        assert!(steps[0].params.get("exportSelection").is_none(), "{name}");
+
+        let written = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let last = set_actions(&app, 0).len() - 1;
+        play(&mut app, 0, last).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), expected, "action playback with {switches}");
+        assert_eq!(written, expected, "direct Export As with {switches}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_as_refuses_invalid_text_selection_without_writing_or_recording() {
+    let dir = scratch_folder("invalid-text-selection");
+    let path = dir.join("Art.txt");
+    let mut app = with_disk(app_with_sets());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("text.create", json!({"x": 10, "y": 20, "text": "Unselected"})).unwrap();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+
+    for (selection_only, message) in [(json!("true"), "selectionOnly"), (json!(true), "select something to export")] {
+        let error = app.run("file.exportAs", json!({"path": path.to_string_lossy(), "selectionOnly": selection_only})).unwrap_err();
+        assert!(error.contains(message), "{error}");
+        assert!(!path.exists());
+        assert!(recorded_steps_now(&app).is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A recorded Save As and PNG export played by Batch with Override Save and Override Export write
 /// each source file's copy and image into the destination folder, under the source file's name.
 #[test]
