@@ -1157,13 +1157,20 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
         .show(ui);
     let chip = out.edit.response.id;
     if let Some(mods) = out.clicked {
-        app.run("paint.toggleActive", json!({ "fill": !stroke })).ok();
         let view = match (mods.shift, gradient) {
             (true, _) => ChipView::Mixer,
             (false, true) => ChipView::Gradient,
             (false, false) => ChipView::Swatches,
         };
-        app.ui.paint_popover = Some(PaintPopover { chip, view });
+        // A click that asks for the panel this chip's open popover already shows closes it (#11338); a click asking
+        // for another panel, or on the other chip, switches to that one.
+        let wanted = PaintPopover { chip, view };
+        if app.ui.paint_popover == Some(wanted) {
+            app.ui.paint_popover = None;
+        } else {
+            app.run("paint.toggleActive", json!({ "fill": !stroke })).ok();
+            app.ui.paint_popover = Some(wanted);
+        }
     }
     let mut open = app.ui.paint_popover.is_some_and(|p| p.chip == chip);
     if !open {
