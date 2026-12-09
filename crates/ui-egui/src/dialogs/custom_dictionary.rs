@@ -101,8 +101,9 @@ fn apply(app: &mut VectorcraftApp, ctx: &egui::Context, choice: &ListManagerChoi
         return import(app, ctx, draft.opening);
     }
     if choice.action == EXPORT {
-        let result = crate::io::save_command_output_named(
+        let result = crate::io::export::save_command_output_named_for(
             app,
+            Owner::Free,
             "text.spelling.exportDictionary",
             "Custom Dictionary.txt",
             json!({ "words": draft.words }),
@@ -327,6 +328,45 @@ mod tests {
         crate::file_asks::poll(&mut panel.app());
         assert!(words(&panel.app(), &[word]).is_empty(), "a reply belongs to the opening that requested it");
         assert!(!has(&mut panel.app(), word));
+    }
+
+    #[test]
+    fn a_dictionary_export_survives_the_active_drawing_being_closed() {
+        use craft::host::{Files, PickKind};
+        use std::sync::Mutex;
+
+        let _dictionary = crate::testing::custom_dictionary();
+        let word = "zqvdictexportafterclose";
+        let mut app = app();
+        forget(&mut app, &[word]);
+        app.run("file.new", json!({ "width": 100, "height": 100 })).unwrap();
+        let written = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let output = written.clone();
+        app.services.write = Some(Box::new(move |path, bytes| {
+            output.lock().unwrap().push((path.to_owned(), bytes.to_vec()));
+            Ok(())
+        }));
+        let mut panel = Panel::new(app, draw);
+        let files = Arc::new(ScriptedFiles::held());
+        crate::tests_picks::install_files(&mut panel.app(), files.clone());
+        super::open(&mut panel.app()).unwrap();
+        enter(&mut panel, word);
+        panel.click("Add");
+        assert_eq!(words(&panel.app(), &[word]), [word]);
+        panel.click("Export…");
+        assert_eq!(files.pending_pick().unwrap().request.kind, PickKind::Save);
+
+        panel.app().session.execute("file.close", &json!({ "index": 0 })).unwrap();
+        assert!(panel.app().session.active().is_none());
+        files.answer(Picked::Saved { path: "dictionary-output.txt".into(), file_type: None });
+        crate::file_asks::poll(&mut panel.app());
+
+        let written = written.lock().unwrap();
+        assert_eq!(written.len(), 1, "the dictionary export is independent of the closed drawing");
+        assert_eq!(written[0].0, "dictionary-output.txt");
+        let text = std::str::from_utf8(&written[0].1).unwrap();
+        assert!(text.lines().any(|line| line == word), "the exported file keeps the unsaved dictionary entry");
+        assert!(!has(&mut panel.app(), word), "exporting the draft does not accept its edits");
     }
 
     /// Add and Delete change only the dialog's list; Cancel leaves the dictionary as it was; Done
