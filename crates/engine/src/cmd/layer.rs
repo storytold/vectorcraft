@@ -1015,7 +1015,8 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // An empty compound path takes the paint of the first path that goes into it: the path's own,
     // or the paint of the compound path it leaves, which is what painted it.
-    let from_compound = d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));
+    let from = d.parent_of(id);
+    let from_compound = from.and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));
     let shown = from_compound.map_or(&n.appearance, |p| &p.appearance);
     let paint = compound.filter(|c| c.children().is_some_and(Vec::is_empty)).map(|c| (c.id, shown.clone()));
     let into = compound.map(|c| c.id);
