@@ -129,19 +129,18 @@ impl skrifa::outline::OutlinePen for Commands {
 }
 
 /// Thai marks are placed by the face's GSUB and GPOS features, which subsets leave out: a face
-/// that sets Thai goes whole. Skipped without a Thai font (craft-fonts, or an installed one).
+/// asked for Thai characters goes whole. The bundled Source Sans 3 stands in as a subsettable face
+/// with GPOS (the choice depends on the characters asked for, not on the face covering them), so
+/// the test needs no Thai font and runs everywhere.
 #[test]
-fn a_face_that_sets_thai_is_embedded_whole_with_its_layout_features() {
-    let db = FontDb::global();
-    let Some(face) = layout(db, &super::point("ก้", super::style(20.0))).glyphs.first().and_then(|g| db.face_by_id(g.font_id)) else {
-        return eprintln!("skipping: no Thai font (set CRAFT_FONTS_DIR to a craft-fonts checkout that has one)");
-    };
-    let font = skrifa::FontRef::new(face.data()).unwrap();
-    if face.embedding() != Embedding::Subset || font.table_data(Tag::new(b"GPOS")).is_none() {
-        return eprintln!("skipping: the Thai face {} has no layout features or can't be embedded as a subset", face.family);
-    }
+fn a_face_embedded_for_thai_goes_whole_with_its_layout_features() {
+    let face = FontDb::global().face("Source Sans 3", "Regular").unwrap();
+    assert_eq!(face.embedding(), Embedding::Subset);
+    let has_gpos = |data: &[u8]| skrifa::FontRef::new(data).unwrap().table_data(Tag::new(b"GPOS")).is_some();
+    assert!(has_gpos(face.data()), "the fixture has mark positioning");
     let e = face.embed(&['ก', '\u{0e49}']).unwrap();
     assert!(!e.subset, "Thai is embedded whole");
-    assert!(skrifa::FontRef::new(&e.data).unwrap().table_data(Tag::new(b"GPOS")).is_some(), "mark positioning kept");
-    assert!(face.embed(&['H']).unwrap().subset, "without Thai it is still a subset");
+    assert!(has_gpos(&e.data), "mark positioning kept");
+    let latin = face.embed(&['H']).unwrap();
+    assert!(latin.subset && !has_gpos(&latin.data), "without Thai it is still a subset");
 }

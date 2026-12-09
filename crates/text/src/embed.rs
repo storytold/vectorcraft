@@ -62,7 +62,9 @@ impl FontFace {
     /// subsetting, else the whole face. Ligatures, kerning and other layout features are left out
     /// of subsets (viewers draw each character's own glyph), so a face that sets Thai is embedded
     /// whole when its licence allows it: Thai tone marks and vowels sit by the glyph variants and
-    /// mark positioning of those features, and without them they overlap the consonant. A named instance of a variable font
+    /// mark positioning of those features, and without them they overlap the consonant. (Named
+    /// instances of variable fonts take the instance path below instead, whatever the characters.)
+    /// A named instance of a variable font
     /// ([`FontFace::variations`]) is embedded as a static font of that instance (the variable file
     /// would show its default instance), CFF2 outlines becoming TrueType ones. `None` when the
     /// licence forbids embedding or the font can't be read.
