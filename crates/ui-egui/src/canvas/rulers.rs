@@ -56,6 +56,12 @@ fn unit_of(kind: UnitKind) -> Option<Unit> {
     Unit::ALL.iter().rev().copied().find(|unit| unit_kind(*unit) == kind)
 }
 
+/// The most decimals a length field shows in `kind`: the document unit's ([`Unit::decimals`]), so a 100 pt side reads
+/// 35.2778 mm and 100.123 pt; the framework's own for a kind no document unit counts.
+pub(crate) fn length_decimals(kind: UnitKind) -> usize {
+    unit_of(kind).map_or(*kind.decimals().end(), Unit::decimals)
+}
+
 /// The units the rulers' menu lists.
 pub(crate) fn units() -> &'static [UnitKind] {
     &UNITS
