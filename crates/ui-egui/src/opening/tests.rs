@@ -544,7 +544,7 @@ fn a_queued_reopen_that_asks_holds_back_files_ready_to_open() {
     let question = show_question(&mut app);
     crate::io::open_reporting(&mut app, &doc).unwrap();
     crate::io::open_reporting(&mut app, &other).unwrap();
-    assert_eq!(app.opening.activate.len(), 2);
+    assert_eq!(app.opening.queued_paths.len(), 2);
     app.session.execute("file.close", &json!({"index": 1})).unwrap();
     app.session.execute("file.close", &json!({"index": 0})).unwrap();
     start(&mut app, "/art/Other.vectorcraft", vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false));
@@ -555,7 +555,7 @@ fn a_queued_reopen_that_asks_holds_back_files_ready_to_open() {
     poll(&mut app);
     assert!(asks_fonts(&mut app));
     assert_eq!(app.session.doc().unwrap().path.as_deref(), Some(&*doc), "the dialog's document stays active");
-    assert_eq!(app.opening.activate.first().map(|(p, _)| p), Some(&other), "the later activation waits");
+    assert_eq!(app.opening.queued_paths.front().map(|(path, ..)| path), Some(&other), "the later activation waits");
     assert_eq!(app.opening.pending.len(), 1, "the other file waits");
 }
 

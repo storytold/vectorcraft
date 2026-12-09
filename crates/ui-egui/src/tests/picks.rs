@@ -363,7 +363,7 @@ fn a_command_asks_for_a_file_and_goes_on_with_the_answer() {
     let rows: [(&str, PickKind, Answer, Then); 3] = [
         (
             "file.open",
-            PickKind::Open,
+            PickKind::OpenMany,
             |p| p.answer(&["/art/a.svg"]),
             |app, _| {
                 assert_eq!(app.session.documents().len(), 2);
@@ -414,6 +414,73 @@ fn a_command_asks_for_a_file_and_goes_on_with_the_answer() {
         assert!(!a.file_dialog_open(), "{command}");
         assert!(a.session.documents().len() == 1 && open_dialogs(&a).is_empty() && picker.written().is_empty(), "{command}: {}", a.ui.status);
     }
+}
+
+#[test]
+fn file_open_keeps_later_paths_after_one_file_fails() {
+    let mut app = app();
+    let a = "/art/a.svg";
+    let b = "/art/b.svg";
+    let missing = "/art/missing.svg";
+    app.services.read = Some(Box::new(move |path| match path {
+        path if path == a || path == b => Ok(SVG.to_vec()),
+        _ => Err("the file is missing".into()),
+    }));
+    let picker = scripted(&mut app);
+    asks(&mut app, "file.open");
+    picker.answer(&[a, missing, b]);
+    settle(&mut app);
+    crate::opening::poll(&mut app);
+    assert_eq!(app.session.documents()[0].path.as_deref(), Some(a));
+    assert_eq!(app.session.documents().len(), 1, "the later file waits while the error is shown");
+    assert!(app.ui.status.contains("the file is missing"));
+    let error = top(&app);
+    answer_dialog(&mut app, error, &[], true);
+    crate::opening::poll(&mut app);
+    let paths: Vec<_> = app.session.documents().iter().map(|doc| doc.path.as_deref()).collect();
+    assert_eq!(paths, [Some(a), Some(b)]);
+}
+
+#[test]
+fn file_open_keeps_each_pdf_import_question_with_its_file() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let mut app = app();
+    let a = "/art/a.pdf";
+    let b = "/art/b.pdf";
+    let make = |width| pdf(&[PdfPage::new(width, 100.0, "0 0 10 10 re f"), PdfPage::new(width + 20.0, 100.0, "0 0 10 10 re f")], None);
+    let first = make(100.0);
+    let second = make(200.0);
+    app.services.read = Some(Box::new(move |path| match path {
+        path if path == a => Ok(first.clone()),
+        path if path == b => Ok(second.clone()),
+        _ => Err("unexpected test path".into()),
+    }));
+    let picker = scripted(&mut app);
+    asks(&mut app, "file.open");
+    picker.answer(&[a, b]);
+    settle(&mut app);
+    crate::opening::poll(&mut app);
+
+    let first_dialog = find(&app, "importPdf").expect("the first PDF asks");
+    assert_eq!(open_dialogs(&app).len(), 1);
+    assert!(app.session.documents().is_empty());
+    answer_dialog(&mut app, first_dialog, &[("allPages", json!(false)), ("range", json!("1"))], true);
+    let doc = app.session.active().expect("the first PDF opened");
+    assert_eq!(doc.path.as_deref(), Some(a));
+    assert_eq!(doc.doc.artboards.len(), 1);
+    assert_eq!(doc.doc.artboards[0].rect.width(), 100.0);
+
+    crate::opening::poll(&mut app);
+    let second_dialog = find(&app, "importPdf").expect("the second PDF asks after the first");
+    assert_ne!(second_dialog, first_dialog);
+    assert_eq!(open_dialogs(&app).len(), 1);
+    answer_dialog(&mut app, second_dialog, &[("allPages", json!(false)), ("range", json!("2"))], true);
+    let doc = app.session.active().expect("the second PDF opened");
+    assert_eq!(doc.path.as_deref(), Some(b));
+    assert_eq!(doc.doc.artboards.len(), 1);
+    assert_eq!(doc.doc.artboards[0].rect.width(), 220.0);
+    assert_eq!(app.session.documents().len(), 2);
 }
 
 /// Save as PDF with View PDF after Saving, asked for by automation without a path: the save panel
