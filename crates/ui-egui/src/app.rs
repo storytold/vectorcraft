@@ -1047,7 +1047,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // The wheel steps a focused number field only while the pointer is over it; elsewhere it scrolls what is under the
     // pointer.
     root.pointer_scoped_field_wheel = true;
-    root
+    theme::apply_scheme(root, prefs)
 }
 
 /// The toast tone of an engine message's level.
