@@ -699,7 +699,7 @@ mod tests {
         }
         i18n::set_current(i18n::Lang::from_code("cs").expect("cs registered"));
         let mut panel = setup_panel("Color");
-        let field = "Barevný režim:";
+        let field = "Barevný režim";
         let convert = "Převést na CMYK";
         assert_eq!(panel.value_role(field, Role::COMBO_BOX).as_deref(), Some("Barvy RGB"));
         assert_eq!(panel_values(&panel)["colorMode"], json!("rgb"));
