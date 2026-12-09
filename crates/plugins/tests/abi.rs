@@ -1352,9 +1352,10 @@ fn folder_loading_skips_heavy_filters() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A live effect may show an overlay with its geometry or instead of it (the geometry then stays as
-/// it was). It comes from the same run, which `effect::cached` finds once the effect was drawn and
-/// never makes; a bad one fails the run, and `last_error` says why.
+/// A live effect at the API level that adds overlays may show one with its geometry or instead of
+/// it (the geometry then stays as it was). It comes from the same run, which `effect::cached` finds
+/// once the effect was drawn and never makes; a bad one, or one from an effect below that level,
+/// fails the run, and `last_error` says why.
 #[test]
 fn a_live_effect_shows_an_overlay_with_or_instead_of_its_geometry() {
     use craft_geom::{FillRule, PathData, Point, SubPath};
@@ -1364,9 +1365,10 @@ fn a_live_effect_shows_an_overlay_with_or_instead_of_its_geometry() {
     let shown = json!({"format": FORMAT, "data": craft_vectorcraft_format::base64::encode(&overlay.encode())});
     let poly = |pts: &[(f64, f64)]| PathData::single(SubPath::polyline(&pts.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true));
     let (square, triangle) = (poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), poly(&[(0.0, 0.0), (30.0, 0.0), (15.0, 20.0)]));
-    let install = |id: &str, output: Value| {
-        registry::install_bytes(&build(&tpl::returning(&tpl::manifest(id, "effect", "{}"), &output.to_string()))).unwrap();
+    let install_as = |manifest: String, output: Value| {
+        registry::install_bytes(&build(&tpl::returning(&manifest, &output.to_string()))).unwrap();
     };
+    let install = |id: &str, output: Value| install_as(tpl::showing_effect(id), output);
     let b = square.bounds().unwrap();
     let cached = |id: &str| effect::cached(id, &json!({}), &square, b, FillRule::NonZero, Paints::default());
     let run = |id: &str| {
@@ -1391,7 +1393,13 @@ fn a_live_effect_shows_an_overlay_with_or_instead_of_its_geometry() {
     assert_eq!(run("test.overlay.bad"), (None, None), "the run fails: the caller keeps the geometry");
     let why = effect::last_error("test.overlay.bad").unwrap_or_default();
     assert!(why.contains("`overlay`"), "{why}");
-    for id in ["test.overlay.only", "test.overlay.both", "test.overlay.none", "test.overlay.bad"] {
+    // Below the level that adds overlays, an overlay fails the run, and the error names the level.
+    install_as(tpl::manifest("test.overlay.early", "effect", "{}"), json!({"objects": [{"path": triangle}], "overlay": shown}));
+    assert_eq!(run("test.overlay.early"), (None, None), "the run fails: the caller keeps the geometry");
+    let why = effect::last_error("test.overlay.early").unwrap_or_default();
+    let level = vectorcraft_plugins::permissions::OVERLAY_API;
+    assert!(why.contains("`overlay`") && why.contains(&format!("`api` {level}")), "{why}");
+    for id in ["test.overlay.only", "test.overlay.both", "test.overlay.none", "test.overlay.bad", "test.overlay.early"] {
         registry::remove(id);
     }
 }

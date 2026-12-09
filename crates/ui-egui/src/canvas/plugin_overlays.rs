@@ -10,7 +10,9 @@
 //!
 //! An object whose results aren't in the cache (the view hasn't reached it, or the cache has let
 //! them go) shows nothing, and is looked for again when the cache next changes
-//! ([`vectorcraft_plugins::effect::cache_generation`]). An object that hasn't changed keeps its
+//! ([`vectorcraft_plugins::effect::cache_generation`]). Until then it keeps what its other effects
+//! made ([`Steps`]), so looking again repeats only its plug-ins' lookups: the interface doesn't run
+//! its built-in effects on every change of the cache. An object that hasn't changed keeps its
 //! overlays from frame to frame, whatever the cache lets go: drawing keeps such an object's
 //! geometry, so it won't run its plug-ins again.
 //!
@@ -22,6 +24,7 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, Node};
 use vectorcraft_plugins::overlay::Overlay;
 use vectorcraft_render::RenderOptions;
+use vectorcraft_render::effects::Steps;
 
 /// The overlays of one frame.
 pub struct PluginOverlays {
@@ -35,6 +38,9 @@ pub struct PluginOverlays {
     waiting: Option<u64>,
     /// The objects shown and their overlays, in stacking order.
     objects: Vec<(Arc<Node>, Shown)>,
+    /// The objects whose results weren't all in the cache, with what their other effects made
+    /// meanwhile.
+    looked: Vec<(Arc<Node>, Steps)>,
 }
 
 /// What an object shows: its overlays, in the order drawing runs its plug-ins.
@@ -55,8 +61,9 @@ impl Plugins {
     }
 }
 
-/// What an object shows, from the plug-ins' cache: `None` while a result isn't there.
-type Look<'a> = &'a dyn Fn(&Node) -> Option<Vec<Arc<Overlay>>>;
+/// What an object shows, from the plug-ins' cache: `None` while a result isn't there. The steps are
+/// the object's own ([`vectorcraft_render::plugin_overlays`]).
+type Look<'a> = &'a dyn Fn(&Node, &mut Steps) -> Option<Vec<Arc<Overlay>>>;
 
 impl PluginOverlays {
     /// The overlays of the frame that drew `doc` with `opts`, until they reach `max_points` points:
@@ -67,7 +74,7 @@ impl PluginOverlays {
         let now = Plugins::now();
         match old {
             Some(o) if o.stands(doc, opts, now) => o,
-            old => Self::collect(old.as_ref(), doc, opts, max_points, now, &vectorcraft_render::plugin_overlays),
+            old => Self::collect(old, doc, opts, max_points, now, &vectorcraft_render::plugin_overlays),
         }
     }
 
@@ -79,31 +86,39 @@ impl PluginOverlays {
 
     /// The overlays of the frame that drew `doc` with `opts`, as `look` finds them, until they
     /// reach `max_points` points; `old`'s for the objects in it, unless other plug-ins were
-    /// installed then.
-    fn collect(old: Option<&Self>, doc: &Arc<Document>, opts: &RenderOptions, max_points: usize, now: Plugins, look: Look<'_>) -> Self {
-        let kept: BTreeMap<*const Node, &Shown> = old
-            .filter(|o| o.plugins == now.revision)
-            .map(|o| o.objects.iter().map(|(n, shown)| (Arc::as_ptr(n), shown)).collect())
-            .unwrap_or_default();
-        let (mut objects, mut points, mut missing) = (Vec::new(), 0usize, false);
+    /// installed then. An object `old` looked for keeps what its other effects made.
+    fn collect(old: Option<Self>, doc: &Arc<Document>, opts: &RenderOptions, max_points: usize, now: Plugins, look: Look<'_>) -> Self {
+        // Each object by its address: the map holds it, so no other object takes that address.
+        let (mut kept, mut looked) = (BTreeMap::new(), BTreeMap::new());
+        if let Some(o) = old {
+            if o.plugins == now.revision {
+                kept = o.objects.into_iter().map(|(n, shown)| (Arc::as_ptr(&n), (n, shown))).collect();
+            }
+            looked = o.looked.into_iter().map(|(n, steps)| (Arc::as_ptr(&n), (n, steps))).collect();
+        }
+        let (mut objects, mut points, mut waiting) = (Vec::new(), 0usize, Vec::new());
         for n in vectorcraft_render::plugin_effect_objects(doc, opts) {
             if points >= max_points {
                 break;
             }
             let shown = match kept.get(&Arc::as_ptr(&n)) {
-                Some(shown) => Arc::clone(shown),
-                None => match look(&n) {
-                    Some(shown) => Arc::from(shown),
-                    None => {
-                        missing = true;
-                        continue;
+                Some((_, shown)) => Arc::clone(shown),
+                None => {
+                    let mut steps = looked.remove(&Arc::as_ptr(&n)).map(|(_, steps)| steps).unwrap_or_default();
+                    match look(&n, &mut steps) {
+                        Some(shown) => Arc::from(shown),
+                        None => {
+                            waiting.push((n, steps));
+                            continue;
+                        }
                     }
-                },
+                }
             };
             points = points.saturating_add(shown.iter().map(|o| o.points()).sum());
             objects.push((n, shown));
         }
-        Self { doc: doc.clone(), opts: opts.clone(), plugins: now.revision, waiting: missing.then_some(now.generation), objects }
+        let waiting_since = (!waiting.is_empty()).then_some(now.generation);
+        Self { doc: doc.clone(), opts: opts.clone(), plugins: now.revision, waiting: waiting_since, objects, looked: waiting }
     }
 
     /// The overlays to draw, in stacking order.
@@ -167,7 +182,7 @@ mod tests {
     fn unchanged_objects_keep_their_overlays() {
         let (d1, [a, b, c]) = three_squares();
         let opts = RenderOptions::default();
-        let cached = |n: &Node| Some(line_at(n.id.0 as f32, 2));
+        let cached = |n: &Node, _: &mut Steps| Some(line_at(n.id.0 as f32, 2));
         let first = PluginOverlays::collect(None, &d1, &opts, 100, NOW, &cached);
         let ids = |ids: &[NodeId]| ids.iter().map(|id| id.0 as f32).collect::<Vec<_>>();
         assert_eq!((starts(&first), first.waiting), (ids(&[a, b, c]), None), "stacking order");
@@ -175,17 +190,46 @@ mod tests {
         d2.node_mut(b).unwrap().appearance.effects[0].params = json!({"changed": true});
         let d2 = Arc::new(d2);
         assert!(std::ptr::eq(d1.node(a).unwrap(), d2.node(a).unwrap()), "the other squares are the same objects");
-        let let_go = |_: &Node| None;
-        let second = PluginOverlays::collect(Some(&first), &d2, &opts, 100, NOW, &let_go);
+        let let_go = |_: &Node, _: &mut Steps| None;
+        let second = PluginOverlays::collect(Some(first), &d2, &opts, 100, NOW, &let_go);
         assert_eq!((starts(&second), second.waiting), (ids(&[a, c]), Some(NOW.generation)));
         assert!(second.stands(&d2, &opts, NOW));
         let later = Plugins { generation: 2, ..NOW };
         assert!(!second.stands(&d2, &opts, later), "the cache has changed: look again");
-        let third = PluginOverlays::collect(Some(&second), &d2, &opts, 100, later, &cached);
+        let third = PluginOverlays::collect(Some(second), &d2, &opts, 100, later, &cached);
         assert_eq!((starts(&third), third.waiting), (ids(&[a, b, c]), None));
         // Other plug-ins: nothing is kept.
         let reinstalled = Plugins { revision: 2, ..later };
-        assert!(PluginOverlays::collect(Some(&third), &d2, &opts, 100, reinstalled, &let_go).lines().next().is_none());
+        assert!(PluginOverlays::collect(Some(third), &d2, &opts, 100, reinstalled, &let_go).lines().next().is_none());
+    }
+
+    /// An object whose plug-in's result isn't in the cache keeps what its other effects made, and
+    /// the next look is given it: when the cache changes, only the plug-in's lookup is repeated.
+    /// Once the object shows its overlays, or has changed, it is let go (#3807's review).
+    #[test]
+    fn a_waiting_object_keeps_what_its_other_effects_made() {
+        const ID: &str = "test.ui.overlays.steps";
+        let module = wat::parse_str(vectorcraft_plugins::wat::returning(&vectorcraft_plugins::wat::showing_effect(ID), r#"{"objects":[]}"#)).unwrap();
+        vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+        let (mut d, [a, ..]) = three_squares();
+        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 4.0}), visible: true };
+        Arc::make_mut(&mut d).node_mut(a).unwrap().appearance.effects =
+            vec![offset, Effect { id: vectorcraft_plugins::effect::effect_id(ID), params: json!({}), visible: true }];
+        let opts = RenderOptions::default();
+        // The real look: the Offset Path runs, and the plug-in, which hasn't, has no result.
+        let first = PluginOverlays::collect(None, &d, &opts, 100, NOW, &vectorcraft_render::plugin_overlays);
+        assert_eq!(first.waiting, Some(NOW.generation));
+        let given = std::cell::Cell::new(None);
+        let later = Plugins { generation: 2, ..NOW };
+        let second = PluginOverlays::collect(Some(first), &d, &opts, 100, later, &|n, steps| {
+            if n.id == a {
+                given.set(Some(steps.is_empty()));
+            }
+            Some(Vec::new())
+        });
+        assert_eq!(given.get(), Some(false), "the look is given what the Offset Path made");
+        assert!(second.looked.is_empty(), "it shows its overlays: nothing more to keep");
+        vectorcraft_plugins::registry::remove(ID);
     }
 
     /// Collecting stops once the overlays reach the points drawn: those past them aren't kept, nor
@@ -193,7 +237,7 @@ mod tests {
     #[test]
     fn collecting_stops_at_the_points_drawn() {
         let (d, _) = three_squares();
-        let o = PluginOverlays::collect(None, &d, &RenderOptions::default(), 100, NOW, &|_| Some(line_at(0.0, 60)));
+        let o = PluginOverlays::collect(None, &d, &RenderOptions::default(), 100, NOW, &|_, _| Some(line_at(0.0, 60)));
         assert_eq!((o.objects.len(), o.waiting), (2, None), "60 points, then 120");
     }
 }

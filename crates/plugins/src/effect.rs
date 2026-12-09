@@ -18,8 +18,9 @@
 //! reported by [`last_error`]. The swatches and patterns a painted result names are checked
 //! against the document each time it is used. While a document is drawn on screen, its first view
 //! shares a time budget and stages without a result are deferred ([`crate::deferred`]). The cache
-//! starts over when it holds a few hundred results, or overlays of a few million points in all
-//! ([`cache_generation`] tells when it changes).
+//! starts over when it holds a few hundred results. Past overlays of a few million points in all,
+//! it lets the oldest results with an overlay go and keeps the others ([`cache_generation`] tells
+//! when it changes).
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -49,8 +50,8 @@ const CACHE_SIZE: usize = 512;
 /// hundred small inputs keep gigabytes. A result past a quarter of this isn't kept.
 const CACHE_ANCHORS: usize = 1 << 20;
 
-/// Overlay points the cached results hold in all before the cache starts over: four overlays as
-/// large as one may be.
+/// Overlay points the cached results hold in all: four overlays as large as one may be. Past them,
+/// the oldest results with an overlay go, and results without one stay ([`Cache::keep`]).
 const CACHE_POINTS: usize = 4 * crate::overlay::MAX_POINTS;
 
 /// The plug-in id of effect id `id` (`plugin.<id>`).
@@ -197,35 +198,62 @@ pub struct Ran {
 
 #[derive(Default)]
 struct Cache {
-    /// Each result, or why the run gave none ([`Reason::Timeout`] or [`Reason::Failed`]).
-    entries: HashMap<u64, (Key, std::result::Result<Out, Reason>)>,
+    /// Each result, or why the run gave none ([`Reason::Timeout`] or [`Reason::Failed`]), and
+    /// when it was kept ([`Cache::kept`]).
+    entries: HashMap<u64, (Key, std::result::Result<Out, Reason>, u64)>,
     /// The anchors of the entries' inputs and results ([`CACHE_ANCHORS`]).
     anchors: usize,
     /// The points of the entries' overlays ([`CACHE_POINTS`]).
     points: usize,
+    /// Counts the entries kept: the oldest overlays go first.
+    kept: u64,
 }
 
 impl Cache {
     /// The entry of `key` (whose hash is `h`).
     fn get(&self, h: u64, key: &Key) -> Option<std::result::Result<Out, Reason>> {
-        self.entries.get(&h).filter(|(k, _)| k == key).map(|(_, out)| out.clone())
+        self.entries.get(&h).filter(|(k, ..)| k == key).map(|(_, out, _)| out.clone())
     }
 
-    /// Keeps `out` under `key` (whose hash is `h`), an entry of `size` units ([`weight`]), first
-    /// starting over when the cache holds [`CACHE_SIZE`] entries, or `out` would take their units
-    /// past [`CACHE_ANCHORS`] or their overlays' points past `max_points`.
+    /// Keeps `out` under `key` (whose hash is `h`), an entry of `size` units ([`weight`]), in place
+    /// of what the key held. The cache first starts over when it holds [`CACHE_SIZE`] entries or
+    /// `out` would take their units past [`CACHE_ANCHORS`]. When `out`'s overlay would take their
+    /// points past `max_points`, the oldest entries with an overlay go until it fits: a large
+    /// overlay doesn't make every other effect run again.
     fn keep(&mut self, h: u64, key: Key, out: std::result::Result<Out, Reason>, size: usize, max_points: usize) {
         let points = out.as_ref().map_or(0, Out::points);
-        if self.entries.len() >= CACHE_SIZE || self.anchors + size > CACHE_ANCHORS || self.points.saturating_add(points) > max_points {
-            *self = Cache::default();
+        self.remove(h);
+        if self.entries.len() >= CACHE_SIZE || self.anchors + size > CACHE_ANCHORS {
+            *self = Cache { kept: self.kept, ..Cache::default() };
         }
-        if let Some((old, old_out)) = self.entries.insert(h, (key, out)) {
-            self.anchors = self.anchors.saturating_sub(weight(&old, old_out.as_ref().ok()));
-            self.points = self.points.saturating_sub(old_out.as_ref().map_or(0, Out::points));
+        if self.points.saturating_add(points) > max_points {
+            let mut shown: Vec<(u64, u64)> = self
+                .entries
+                .iter()
+                .filter(|(_, (_, out, _))| out.as_ref().is_ok_and(|o| o.points() > 0))
+                .map(|(&h, (.., kept))| (*kept, h))
+                .collect();
+            shown.sort_unstable();
+            for (_, h) in shown {
+                if self.points.saturating_add(points) <= max_points {
+                    break;
+                }
+                self.remove(h);
+            }
         }
+        self.kept += 1;
+        self.entries.insert(h, (key, out, self.kept));
         self.anchors += size;
         self.points = self.points.saturating_add(points);
         GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Lets the entry under hash `h` go, with its units and points.
+    fn remove(&mut self, h: u64) {
+        if let Some((old, old_out, _)) = self.entries.remove(&h) {
+            self.anchors = self.anchors.saturating_sub(weight(&old, old_out.as_ref().ok()));
+            self.points = self.points.saturating_sub(old_out.as_ref().map_or(0, Out::points));
+        }
     }
 }
 
@@ -586,17 +614,17 @@ fn run(
         let looks = plugin.manifest().appearance_output.then(painted::effect_check);
         return Ok(Out::Pieces(Arc::new(painted::decode_with(&output, scope, rule, looks)?)));
     }
-    read(&output, path)
+    read(&output, path, plugin.manifest().api)
 }
 
-/// A live effect's output: `{"objects": [...], "overlay"?: …}`, or an overlay alone, which leaves
-/// the geometry (`input`) as it is.
-fn read(bytes: &[u8], input: &PathData) -> Result<Out> {
+/// The output of a live effect at API level `api`: `{"objects": [...], "overlay"?: …}`, or an
+/// overlay alone, which leaves the geometry (`input`) as it is ([`Overlay::from_output`]).
+fn read(bytes: &[u8], input: &PathData, api: u32) -> Result<Out> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| Error::Output(format!("not JSON: {e}")))?;
     if let Some(e) = declined(&v) {
         return Err(e);
     }
-    let overlay = Overlay::from_output(&v)?.map(Arc::new);
+    let overlay = Overlay::from_output(&v, api)?.map(Arc::new);
     let path = match (v.get("objects").filter(|o| !o.is_null()), &overlay) {
         (None, Some(_)) => input.clone(),
         _ => output_geometry(decode_value(&v)?),
@@ -939,30 +967,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The key of a test entry, told apart by `serial`.
+    fn cache_key(serial: u64) -> Key {
+        Key { serial, params: String::new(), paints: String::new(), bounds: [0; 4], rule: FillRule::NonZero, path: PathData::default() }
+    }
+
+    /// A result that shows an overlay of `points` points (none for 0).
+    fn showing(points: usize) -> std::result::Result<Out, Reason> {
+        let line = crate::overlay::Line { color: [0; 4], width: 0.0, points: vec![[0.0, 0.0]; points] };
+        let overlay = (points > 0).then(|| Arc::new(Overlay { lines: vec![line] }));
+        Ok(Out::Path { path: PathData::default(), overlay })
+    }
+
     /// The cached overlays hold at most so many points: a result whose overlay would take them
-    /// further starts the cache over, a result kept again under its key gives back the points of
-    /// the one it replaces, and each result kept changes the generation.
+    /// further lets the oldest overlays go, a result kept again under its key gives back the points
+    /// of the one it replaces, and each result kept changes the generation.
     #[test]
     fn the_cache_holds_overlays_of_so_many_points() {
-        let key =
-            |serial| Key { serial, params: String::new(), paints: String::new(), bounds: [0; 4], rule: FillRule::NonZero, path: PathData::default() };
-        let ran = |points| {
-            let line = crate::overlay::Line { color: [0; 4], width: 0.0, points: vec![[0.0, 0.0]; points] };
-            Ok(Out::Path { path: PathData::default(), overlay: Some(Arc::new(Overlay { lines: vec![line] })) })
-        };
         let mut cache = Cache::default();
-        cache.keep(1, key(1), ran(60), 1, 100);
-        cache.keep(2, key(2), ran(30), 1, 100);
+        cache.keep(1, cache_key(1), showing(60), 1, 100);
+        cache.keep(2, cache_key(2), showing(30), 1, 100);
         assert_eq!((cache.entries.len(), cache.points), (2, 90));
-        cache.keep(3, key(3), ran(20), 1, 100);
-        assert_eq!((cache.entries.len(), cache.points), (1, 20), "past 100 points it starts over");
-        assert!(cache.get(1, &key(1)).is_none() && cache.get(3, &key(3)).is_some());
-        cache.keep(3, key(3), ran(5), 1, 100);
-        assert_eq!((cache.entries.len(), cache.points), (1, 5), "the same key kept again");
+        cache.keep(3, cache_key(3), showing(20), 1, 100);
+        assert_eq!((cache.entries.len(), cache.points), (2, 50), "past 100 points the oldest overlay goes");
+        assert!(cache.get(1, &cache_key(1)).is_none() && cache.get(2, &cache_key(2)).is_some() && cache.get(3, &cache_key(3)).is_some());
+        cache.keep(3, cache_key(3), showing(5), 1, 100);
+        assert_eq!((cache.entries.len(), cache.points), (2, 35), "the same key kept again");
         let before = cache_generation();
-        cache.keep(4, key(4), Err(Reason::Failed), 1, 100);
-        assert_eq!(cache.points, 5, "a failed run holds no points");
+        cache.keep(4, cache_key(4), Err(Reason::Failed), 1, 100);
+        assert_eq!(cache.points, 35, "a failed run holds no points");
         assert!(cache_generation() > before);
+    }
+
+    /// Results as large as an overlay may be, one more than the cache holds, let only the oldest
+    /// overlays go: results without an overlay stay, so their effects don't run again on every
+    /// frame (#3807's review).
+    #[test]
+    fn the_largest_overlays_let_only_overlays_go() {
+        let mut cache = Cache::default();
+        cache.keep(0, cache_key(0), showing(0), 1, CACHE_POINTS);
+        let fit = CACHE_POINTS / crate::overlay::MAX_POINTS;
+        let last = fit as u64 + 1;
+        for i in 1..=last {
+            cache.keep(i, cache_key(i), showing(crate::overlay::MAX_POINTS), 1, CACHE_POINTS);
+        }
+        assert!(cache.get(0, &cache_key(0)).is_some(), "the result without an overlay stays");
+        assert!(cache.get(1, &cache_key(1)).is_none(), "the oldest overlay went");
+        let newer: Vec<u64> = (2..=last).collect();
+        assert!(!newer.is_empty(), "more than one overlay of the largest size fits");
+        assert!(newer.iter().all(|&i| cache.get(i, &cache_key(i)).is_some()), "the newer ones stay");
+        assert!(cache.points <= CACHE_POINTS);
     }
 
     /// Looking an effect's result up for the canvas leaves a document view as it is: it runs no

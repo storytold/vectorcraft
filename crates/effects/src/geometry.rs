@@ -396,29 +396,83 @@ pub(crate) fn apply_geometry_carrying_within(
 /// [`apply_geometry_bez_carrying`], also gathering what its live-effect plug-ins show besides
 /// geometry into `overlays`, in the order they run. Their results come from their cache alone, as
 /// drawing the same geometry left it: this never runs a plug-in, and is `None` when one hasn't run
-/// on what it is given here, or the cache has let the result go since.
+/// on what it is given here, or the cache has let the result go since. What the other effects make
+/// is kept in `steps`, the object's own, so that looking again runs only what hasn't run.
 pub fn apply_geometry_bez_showing(
     effects: &[Effect],
     path: &BezPath,
     bounds: Rect,
     ctx: &GeomContext,
-    overlays: &mut Vec<Arc<Overlay>>,
+    (overlays, steps): (&mut Vec<Arc<Overlay>>, &mut Steps),
 ) -> Option<(BezPath, Carry)> {
     let mut carry = Carry::default();
-    let out = chain(effects, &PathData::from_bezpath(path), bounds, ctx, Budget::EFFECTS, (Some(&mut carry), Some(overlays)))?;
+    let out = chain(effects, &PathData::from_bezpath(path), bounds, ctx, Budget::EFFECTS, (Some(&mut carry), Some((overlays, steps))))?;
     Some((out.to_bezpath(), carry))
 }
 
+/// What the effects other than live-effect plug-ins made of one object while its overlays were
+/// looked for ([`apply_geometry_bez_showing`]). Kept with an object whose plug-ins' results aren't
+/// all in their cache yet, it lets the next look, when the cache changes, repeat only the plug-ins'
+/// lookups and the effects after a plug-in whose result has come. Each object has its own, and a
+/// changed object starts a new one.
+#[derive(Clone, Debug, Default)]
+pub struct Steps(Vec<Step>);
+
+/// One effect's result in [`Steps`], and what it was given.
+#[derive(Clone, Debug)]
+struct Step {
+    /// The list the effect is in (the object's, or the index of the fill or stroke whose effects
+    /// it is in, [`GeomContext::item`]) and its place among those the chain runs.
+    at: (Option<usize>, usize),
+    bounds: Rect,
+    limit: Budget,
+    input: PathData,
+    /// What it made: `None` when the result didn't fit `limit`.
+    made: Option<PathData>,
+}
+
+impl Steps {
+    /// Whether it holds no result yet.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// What the effect at `at` made of `input` with reference box `bounds` within `limit`, when it
+    /// was given just that last time; else it runs `make` and keeps what it makes.
+    fn made(
+        &mut self,
+        at: (Option<usize>, usize),
+        (input, bounds, limit): (&PathData, Rect, Budget),
+        make: impl FnOnce() -> Option<PathData>,
+    ) -> Option<PathData> {
+        let i = self.0.iter().position(|s| s.at == at);
+        if let Some(s) = i.and_then(|i| self.0.get(i)).filter(|s| s.bounds == bounds && s.limit == limit && s.input == *input) {
+            return s.made.clone();
+        }
+        let made = make();
+        let step = Step { at, bounds, limit, input: input.clone(), made: made.clone() };
+        match i.and_then(|i| self.0.get_mut(i)) {
+            Some(s) => *s = step,
+            None => self.0.push(step),
+        }
+        made
+    }
+}
+
+/// Where [`chain`] gathers what live-effect plug-ins show, and keeps what the other effects make.
+pub(crate) type Showing<'a> = (&'a mut Vec<Arc<Overlay>>, &'a mut Steps);
+
 /// [`apply_geometry_carrying_within`]. Given `showing`, it gathers what its live-effect plug-ins
-/// show besides geometry into it and takes their results from their cache alone
-/// ([`vectorcraft_plugins::effect::cached`]): `None` when one isn't there.
+/// show besides geometry into its overlays and takes their results from their cache alone
+/// ([`vectorcraft_plugins::effect::cached`]): `None` when one isn't there. The other effects' results
+/// then come from its [`Steps`] when they ran on the same input before.
 pub(crate) fn chain(
     effects: &[Effect],
     path: &PathData,
     bounds: Rect,
     ctx: &GeomContext,
     budget: Budget,
-    (mut carry, mut showing): (Option<&mut Carry>, Option<&mut Vec<Arc<Overlay>>>),
+    (mut carry, mut showing): (Option<&mut Carry>, Option<Showing<'_>>),
 ) -> Option<PathData> {
     // `budget` raised to what `path` costs, measured once, and only for a path that has geometry
     // effects.
@@ -437,7 +491,7 @@ pub(crate) fn chain(
     let mut cur = path.clone();
     let mut b = bounds;
     let mut first = true;
-    for e in fx {
+    for (at, e) in fx.into_iter().enumerate() {
         if !first {
             b = cur.bounds().unwrap_or(b);
         }
@@ -447,8 +501,8 @@ pub(crate) fn chain(
         }
         let p = merged_params(&e.id, &e.params);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
-        let next = match (showing.as_deref_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
-            (Some(out), Some(plugin)) => {
+        let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
+            (Some((out, _)), Some(plugin)) => {
                 let ran = vectorcraft_plugins::effect::cached(plugin, &p, &cur, b, ctx.rule, ctx.paints())?;
                 // Kept as `apply_one` keeps a plug-in's geometry: only when it fits. The overlay goes
                 // with it, so that the canvas shows nothing for geometry drawing left out.
@@ -459,7 +513,8 @@ pub(crate) fn chain(
                     None
                 }
             }
-            _ => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit),
+            (Some((_, steps)), None) => steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit)),
+            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit),
         };
         if let Some(next) = next {
             if let Some(c) = carry.as_deref_mut() {

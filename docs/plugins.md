@@ -653,9 +653,9 @@ capability model proposed for PhotoCraft plug-ins
   symbols](#reading-type-images-and-symbols)) and a live effect's [`paintOutput`](#painted-live-effects); `3`, which
   adds a filter's `writes` ([writing type, images and symbols](#writing-type-images-and-symbols)), a painted live
   effect's [`appearanceOutput`](#opacity-blending-and-effects-on-pieces) and `context` ([document
-  information](#document-information)); or `4`, which adds an importer's
-  [`outputKinds`](#importer-output-kinds). A higher one is refused. `plugin.list` and
-  `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
+  information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds); or
+  `5`, which adds a live effect's [overlay](#output). A higher one is refused. `plugin.list` and `plugin.info` give it
+  as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
   reads the document's settings, artboards, layers and swatches. A level 2 effect that declares `paintOutput` needs no
@@ -1490,8 +1490,9 @@ For a **live effect**, the geometry of every returned object's `path` (their sub
 object's; the rest is ignored (the object keeps its own appearance). An empty list removes the geometry. A live effect
 that declares `paintOutput` returns painted pieces instead ([below](#painted-live-effects)).
 
-A live effect may also show an **overlay**: lines on the canvas beside its geometry, or instead of it, such as a
-preview of how a machine will work the object (a pen's path, a cutter's passes) or construction lines. They are for
+A live effect whose manifest has `"api": 5` may also show an **overlay**: lines on the canvas beside its geometry, or
+instead of it, such as a preview of how a machine will work the object (a pen's path, a cutter's passes) or
+construction lines. They are for
 the eyes only: the canvas draws them above the artwork, and nothing exports, prints, measures or hit-tests them. The
 document doesn't hold them either: they are cached with the effect's result (`vectorcraft_plugins::overlay`). The canvas
 shows those of the frame on screen, from the runs that drawing it made: it never runs a plug-in for them, so a heavy
@@ -1501,7 +1502,8 @@ effects: not in Outline view nor in a layer whose Preview is off, but in a templ
 unless View › Hide Template hides it. The canvas shows the overlays of effects on paths
 and compound paths; effects on type, groups and symbols draw theirs nowhere yet, and an object with a [painted live
 effect](#painted-live-effects) shows none: its pieces are drawn as objects of their own, and a painted result can't carry an overlay. The cache keeps overlays of at most
-4,000,000 points in all, and starts over past them as it does past 512 results.
+4,000,000 points in all: past them it lets the oldest results with an overlay go, and keeps the others, so a large
+overlay doesn't make the other live effects run again. It starts over past 512 results.
 
 ```json
 {"objects": [...], "overlay": {"format": "f32-polylines", "data": "<base64>"}}
@@ -1514,15 +1516,15 @@ binary, 4 bytes a coordinate:
 |---|---|---|
 | count | `u32` | lines, at most 100,000 |
 | each line: colour | 4 × `u8` | red, green, blue, alpha, not premultiplied |
-| width | `f32` | in points, 0–1,000; 0 is one pixel wide at any zoom |
+| width | `f32` | in points, 0–1,000; 0 is one screen point wide at any zoom |
 | n | `u32` | points, at least 2 |
 | points | n × 2 × `f32` | x, y in the geometry's coordinates, finite and within ±4,000,000 pt |
 
 An overlay holds at most 1,000,000 points, and nothing may follow its last line. An overlay that breaks a rule fails
-the run as a bad `objects` would: the geometry is drawn unchanged and `plugin.info` says why (`lastError`). The key
-needs no `api` level: hosts from before overlays ignore it, and there an effect that returns an overlay alone fails its
-run, which draws the geometry unchanged too. The canvas draws at most 100,000 points of overlays at a time, as it does
-for selection outlines.
+the run as a bad `objects` would: the geometry is drawn unchanged and `plugin.info` says why (`lastError`). So does an
+overlay from an effect whose manifest gives an `api` below 5. Hosts from before level 5 refuse the manifest for its
+`api`, so an effect that returns an overlay, alone or with its objects, never runs where the overlay isn't read. The
+canvas draws at most 100,000 points of overlays at a time, as it does for selection outlines.
 
 #### Painted live effects
 

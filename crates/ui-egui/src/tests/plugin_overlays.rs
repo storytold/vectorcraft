@@ -28,7 +28,7 @@ fn app() -> VectorcraftApp {
 fn install_showing(app: &mut VectorcraftApp, id: &str) {
     let overlay = Overlay { lines: vec![Line { color: BLUE, width: 0.0, points: vec![[50.0, 50.0], [150.0, 50.0], [150.0, 120.0]] }] };
     let output = json!({"overlay": {"format": FORMAT, "data": vectorcraft_format::base64_encode(&overlay.encode())}});
-    let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "effect", "{}"), &output.to_string())).unwrap();
+    let module = wat::parse_str(tpl::returning(&tpl::showing_effect(id), &output.to_string())).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap();
 }
 

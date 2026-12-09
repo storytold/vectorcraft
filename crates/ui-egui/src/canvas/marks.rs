@@ -688,7 +688,7 @@ impl Component for ArtMarks<'_> {
 
 /// What live-effect plug-ins show besides their geometry, as they draw it: at most
 /// [`OVERLAY_MAX_ANCHORS`] points, in stacking order, as for selection outlines. Widths in points
-/// scale with the zoom, as strokes do, and 0 is one point wide at any zoom.
+/// scale with the zoom, as strokes do, and 0 is one screen point wide at any zoom.
 fn paint_plugin_lines(draw: &Draw<'_>, view: &CanvasView, overlays: &[Arc<PluginOverlay>]) {
     let mut left = OVERLAY_MAX_ANCHORS;
     for line in overlays.iter().flat_map(|o| &o.lines) {

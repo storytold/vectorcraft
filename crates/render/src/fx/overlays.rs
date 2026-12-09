@@ -18,14 +18,16 @@ use crate::placed_document::LayerMode;
 /// order drawing runs the plug-ins (its own effects, then those of each fill and stroke drawn).
 /// They are what drawing `n` made, from the plug-ins' cache: this never runs a plug-in, and is
 /// `None` while one of them hasn't run on what it is given now. Guides, objects with a live effect
-/// that paints its pieces (which shows none) and other objects show none.
-pub fn plugin_overlays(n: &Node) -> Option<Vec<Arc<effects::Overlay>>> {
+/// that paints its pieces (which shows none) and other objects show none. `steps` holds what the
+/// other effects made of `n` on earlier looks, and keeps what they make now
+/// ([`effects::Steps`]): give each object its own, kept while its overlays aren't all there.
+pub fn plugin_overlays(n: &Node, steps: &mut effects::Steps) -> Option<Vec<Arc<effects::Overlay>>> {
     let mut out = Vec::new();
     if !effects::has_plugin_effect(n) || effects::has_painted_plugin_effect(n) || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
         return Some(out);
     }
     let Some(bp) = node_bezpath(n) else { return Some(out) };
-    let (g, carry) = showing(&n.appearance.effects, &bp, &GeomContext::of(n), &mut out)?;
+    let (g, carry) = showing(&n.appearance.effects, &bp, &GeomContext::of(n), (&mut out, steps))?;
     if g.elements().is_empty() {
         return Some(out);
     }
@@ -34,17 +36,23 @@ pub fn plugin_overlays(n: &Node) -> Option<Vec<Arc<effects::Overlay>>> {
     let paints = carried.as_deref().unwrap_or(n);
     let ctx = GeomContext::of(paints);
     for item in paints.appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
-        showing(item_effects(item), &g, &ctx.item(item), &mut out)?;
+        showing(item_effects(item), &g, &ctx.item(item), (&mut out, steps))?;
     }
     Some(out)
 }
 
-/// `effects` on `bp` as drawing applies them, gathering what their plug-ins show into `out`.
-fn showing(effects: &[Effect], bp: &BezPath, ctx: &GeomContext, out: &mut Vec<Arc<effects::Overlay>>) -> Option<(BezPath, effects::Carry)> {
+/// `effects` on `bp` as drawing applies them, gathering what their plug-ins show into `out` and
+/// keeping what the other effects make in `steps`.
+fn showing(
+    effects: &[Effect],
+    bp: &BezPath,
+    ctx: &GeomContext,
+    (out, steps): (&mut Vec<Arc<effects::Overlay>>, &mut effects::Steps),
+) -> Option<(BezPath, effects::Carry)> {
     if !effects::has_geometry(effects) || bp.elements().is_empty() {
         return Some((bp.clone(), effects::Carry::default()));
     }
-    effects::apply_geometry_bez_showing(effects, bp, reference_box(bp), ctx, out)
+    effects::apply_geometry_bez_showing(effects, bp, reference_box(bp), ctx, (out, steps))
 }
 
 /// The objects that drawing `doc` with `opts` draws with their live-effect plug-ins, in stacking

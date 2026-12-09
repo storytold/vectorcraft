@@ -10,8 +10,13 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId
 use vectorcraft_plugins::overlay::{FORMAT, Line, Overlay};
 use vectorcraft_plugins::wat as tpl;
 
-use super::{plugin_effect_objects, plugin_overlays};
+use super::plugin_effect_objects;
 use crate::{RenderOptions, Renderer};
+
+/// What `n` shows ([`super::plugin_overlays`]), looked for afresh.
+fn plugin_overlays(n: &Node) -> Option<Vec<std::sync::Arc<Overlay>>> {
+    super::plugin_overlays(n, &mut crate::effects::Steps::default())
+}
 
 /// An overlay of one line from (`x`, 10) to (`x`, 90), in `color`, 2 pt wide.
 fn line_at(x: f32, color: [u8; 4]) -> Overlay {
@@ -22,7 +27,7 @@ fn line_at(x: f32, color: [u8; 4]) -> Overlay {
 /// → its effect record.
 fn showing(id: &str, overlay: &Overlay) -> Effect {
     let output = json!({"overlay": {"format": FORMAT, "data": craft_vectorcraft_format::base64::encode(&overlay.encode())}});
-    let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "effect", "{}"), &output.to_string())).unwrap();
+    let module = wat::parse_str(tpl::returning(&tpl::showing_effect(id), &output.to_string())).unwrap();
     vectorcraft_plugins::registry::install_bytes(&module).unwrap();
     plugin_effect(id)
 }

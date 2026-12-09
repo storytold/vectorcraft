@@ -752,15 +752,13 @@ fn an_overlay_is_left_out_with_geometry_past_the_budget() {
     let corners: Vec<Point> = (0..8).map(|i| Point::new(f64::from(i), f64::from(i % 2) * 5.0)).collect();
     let eight = PathData::single(SubPath::polyline(&corners, true));
     let output = json!({"objects": [{"path": eight}], "overlay": {"format": FORMAT, "data": base64(&overlay.encode())}});
-    let manifest = vectorcraft_plugins::wat::manifest(ID, "effect", "{}");
-    let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &output.to_string())).unwrap();
-    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    install_showing(ID, &output);
     let effects = [fx(&vectorcraft_plugins::effect::effect_id(ID), json!({}))];
     let square = PathData::single(SubPath::polyline(&[(0.0, 0.0), (9.0, 0.0), (9.0, 9.0), (0.0, 9.0)].map(|(x, y)| Point::new(x, y)), true));
     let (bounds, ctx) = (square.bounds().unwrap(), GeomContext::default());
     let shown = |budget: Budget| {
         let mut overlays = Vec::new();
-        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some(&mut overlays)));
+        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some((&mut overlays, &mut Steps::default()))));
         (path, overlays.iter().map(|o| (**o).clone()).collect::<Vec<Overlay>>())
     };
     // Drawing runs the plug-in, which leaves its result in the cache the canvas reads.
@@ -770,6 +768,51 @@ fn an_overlay_is_left_out_with_geometry_past_the_budget() {
     let tight = Budget { anchors: 4, lines: usize::MAX };
     assert_eq!(within(&effects, &square, tight), square, "drawing leaves the geometry out");
     assert_eq!(shown(tight), (Some(square.clone()), vec![]), "and the canvas shows no overlay for it");
+    vectorcraft_plugins::registry::remove(ID);
+}
+
+/// Installs live-effect plug-in `id` at the level that shows overlays, answering any run with
+/// `output`.
+fn install_showing(id: &str, output: &Value) {
+    let manifest = vectorcraft_plugins::wat::showing_effect(id);
+    let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &output.to_string())).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+}
+
+/// While a plug-in's result isn't in its cache, looking for an object's overlays again (when the
+/// cache changes) repeats only the plug-in's lookup: the Offset Path before it ran once, and its
+/// result comes from the object's steps. Without them it runs on every look (#3807's review).
+#[test]
+fn looking_again_repeats_only_the_plug_in_lookup() {
+    use vectorcraft_plugins::overlay::{FORMAT, Line, Overlay};
+    const ID: &str = "test.effects.overlay.steps";
+    let overlay = Overlay { lines: vec![Line { color: [0, 0, 255, 255], width: 0.0, points: vec![[1.0, 1.0], [9.0, 9.0]] }] };
+    install_showing(ID, &json!({"overlay": {"format": FORMAT, "data": base64(&overlay.encode())}}));
+    let effects = [fx("path.offsetPath", json!({"offset": 4.0, "joins": "round"})), fx(&vectorcraft_plugins::effect::effect_id(ID), json!({}))];
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let (bounds, ctx) = (square.bounds().unwrap(), GeomContext::default());
+    let offsets = || crate::geometry::OFFSET_SUBPATHS.with(std::cell::Cell::get);
+    let look = |steps: &mut Steps| {
+        let mut overlays = Vec::new();
+        let found = apply_geometry_bez_showing(&effects, &square.to_bezpath(), bounds, &ctx, (&mut overlays, steps)).is_some();
+        (found, overlays.len())
+    };
+    let mut steps = Steps::default();
+    let first = offsets();
+    assert_eq!(look(&mut steps), (false, 0), "the plug-in hasn't run");
+    let once = offsets();
+    assert!(once > first, "the first look offsets the square");
+    assert_eq!(look(&mut steps), (false, 0));
+    assert_eq!(offsets(), once, "looking again doesn't offset it again");
+    // Drawing runs the plug-in: the next look finds its result and its overlay, still without
+    // offsetting the square again.
+    apply_geometry(&effects, &square, bounds);
+    let drawn = offsets();
+    assert_eq!(look(&mut steps), (true, 1));
+    assert_eq!(offsets(), drawn);
+    // A look without the object's steps offsets the square again.
+    assert_eq!(look(&mut Steps::default()), (true, 1));
+    assert!(offsets() > drawn);
     vectorcraft_plugins::registry::remove(ID);
 }
 

@@ -4,14 +4,15 @@
 //! nothing exports, prints, measures or hit-tests them. The document doesn't hold them either: they
 //! are kept with the effect's cached result and shown again from it.
 //!
-//! A live effect returns one as `"overlay": {"format": "f32-polylines", "data": "<base64>"}` beside
-//! (or instead of) its `objects`. The data is little-endian binary, 4 bytes a coordinate rather than
+//! A live effect at plug-in API level 5 ([`crate::permissions::OVERLAY_API`]) returns one as
+//! `"overlay": {"format": "f32-polylines", "data": "<base64>"}` beside (or instead of) its `objects`.
+//! Below that level an overlay fails the run. The data is little-endian binary, 4 bytes a coordinate rather than
 //! the ten or more of JSON numbers:
 //!
 //! ```text
 //! u32 count of lines
 //! each line: u8 r, u8 g, u8 b, u8 a   colour, not premultiplied
-//!            f32 width                in points; 0 draws one pixel wide at any zoom
+//!            f32 width                in points; 0 draws one screen point wide at any zoom
 //!            u32 n                    points, at least 2
 //!            n × (f32 x, f32 y)       in the coordinates of the geometry
 //! ```
@@ -19,6 +20,7 @@
 use serde_json::Value;
 
 use crate::objects::{MAX_COORD, MAX_STROKE_WIDTH};
+use crate::permissions::OVERLAY_API;
 use crate::{Error, Result};
 
 /// The format id of [`Overlay`] data.
@@ -41,7 +43,7 @@ pub struct Overlay {
 pub struct Line {
     /// Red, green, blue and alpha, not premultiplied.
     pub color: [u8; 4],
-    /// Width in points; 0 is one pixel wide at any zoom.
+    /// Width in points; 0 is one screen point wide at any zoom.
     pub width: f32,
     pub points: Vec<[f32; 2]>,
 }
@@ -137,10 +139,14 @@ impl Overlay {
         out
     }
 
-    /// The overlay a plug-in's output `v` holds: `None` without one, else its `overlay`, which must
-    /// be `{"format": "f32-polylines", "data": "<base64>"}`.
-    pub(crate) fn from_output(v: &Value) -> Result<Option<Overlay>> {
+    /// The overlay the output `v` of a plug-in at API level `api` holds: `None` without one, else
+    /// its `overlay`, which must be `{"format": "f32-polylines", "data": "<base64>"}` and needs
+    /// [`OVERLAY_API`].
+    pub(crate) fn from_output(v: &Value, api: u32) -> Result<Option<Overlay>> {
         let Some(o) = v.get("overlay").filter(|o| !o.is_null()) else { return Ok(None) };
+        if api < OVERLAY_API {
+            return Err(err(format!("needs plug-in API level {OVERLAY_API}: give `api` {OVERLAY_API} in the manifest")));
+        }
         match o.get("format").and_then(Value::as_str) {
             Some(FORMAT) => {}
             Some(other) => return Err(err(format!("format {other:?} isn't one this host reads (\"{FORMAT}\")"))),
@@ -158,7 +164,7 @@ mod tests {
 
     use super::*;
 
-    /// Two lines: one a pixel wide and half transparent, one 2.5 pt wide through three points.
+    /// Two lines: one a screen point wide and half transparent, one 2.5 pt wide through three points.
     fn sample() -> Overlay {
         Overlay {
             lines: vec![
@@ -179,9 +185,20 @@ mod tests {
         assert_eq!(o.points(), 5);
         assert_eq!(Overlay::decode(&0u32.to_le_bytes()).unwrap(), Overlay::default(), "no lines");
         let v = json!({"overlay": {"format": FORMAT, "data": craft_vectorcraft_format::base64::encode(&data)}});
-        assert_eq!(Overlay::from_output(&v).unwrap(), Some(o));
-        assert_eq!(Overlay::from_output(&json!({"objects": []})).unwrap(), None);
-        assert_eq!(Overlay::from_output(&json!({"overlay": null})).unwrap(), None);
+        assert_eq!(Overlay::from_output(&v, OVERLAY_API).unwrap(), Some(o));
+        assert_eq!(Overlay::from_output(&json!({"objects": []}), OVERLAY_API).unwrap(), None);
+        assert_eq!(Overlay::from_output(&json!({"overlay": null}), OVERLAY_API).unwrap(), None);
+    }
+
+    /// An overlay needs the API level that adds it: below it the output is refused, and the error
+    /// says which level to give. Output without one reads at any level.
+    #[test]
+    fn an_overlay_needs_its_api_level() {
+        let v = json!({"overlay": {"format": FORMAT, "data": craft_vectorcraft_format::base64::encode(&sample().encode())}});
+        let below = Overlay::from_output(&v, OVERLAY_API - 1).unwrap_err().to_string();
+        assert!(below.contains("`overlay`") && below.contains(&format!("`api` {OVERLAY_API}")), "{below}");
+        assert_eq!(Overlay::from_output(&json!({"overlay": null}), 1).unwrap(), None);
+        assert!(Overlay::from_output(&v, crate::permissions::API_LEVEL).unwrap().is_some());
     }
 
     /// Plug-in output is untrusted: whatever its bytes, it is read or refused, never more.
@@ -225,7 +242,7 @@ mod tests {
             json!({"overlay": {"format": FORMAT, "data": "AAA=AAA="}}),
             json!({"overlay": 3}),
         ] {
-            assert!(Overlay::from_output(&v).is_err(), "{v}");
+            assert!(Overlay::from_output(&v, OVERLAY_API).is_err(), "{v}");
         }
     }
 }

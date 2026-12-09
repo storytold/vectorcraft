@@ -134,7 +134,7 @@ pub use catalog::{
 };
 pub(crate) use geometry::{Budget, apply_one};
 pub use geometry::{
-    Carry, GeomContext, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing, apply_geometry_carrying,
+    Carry, GeomContext, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing, apply_geometry_carrying,
     apply_geometry_with,
 };
 #[cfg(test)]
