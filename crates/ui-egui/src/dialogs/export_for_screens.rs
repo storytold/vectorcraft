@@ -92,7 +92,7 @@ const SETTABLE: [&str; 21] = [
 ];
 
 /// Naming settings that may already be present in a document or export preset.
-pub(super) const NAMING_KEYS: [&str; 3] = ["name", "counterStart", "counterPer"];
+pub(super) const NAMING_KEYS: [&str; 4] = ["name", "counterStart", "counterPer", "date"];
 
 /// The check column of the list view and its name column.
 const CHECK: ColumnKey = ColumnKey::new("check");
@@ -213,7 +213,7 @@ pub fn open(app: &mut VectorcraftApp) {
         "exportPreset": "",
     });
     let Value::Object(mut fields) = fields else { return };
-    for key in ["counterStart", "counterPer"] {
+    for key in NAMING_KEYS.into_iter().filter(|&key| key != "name") {
         if let Some(value) = get(key) {
             fields.insert(key.into(), value.clone());
         }
@@ -656,10 +656,7 @@ impl ExportForScreensDialog {
             let label = tl!("Filename Pattern");
             Text::new(label).shade(Shade::Muted).show(ui);
             let pattern = text(fields, "name").to_owned();
-            let edited = TextField::new(label, Bind::given(pattern.clone()))
-                .id_salt("efs-name")
-                .placeholder("<name>-####")
-                .show(ui);
+            let edited = TextField::new(label, Bind::given(pattern.clone())).id_salt("efs-name").placeholder("<name>-####").show(ui);
             if let Some(pattern) = edited.value().filter(|value| **value != pattern) {
                 fields.insert("name".into(), json!(pattern));
             }

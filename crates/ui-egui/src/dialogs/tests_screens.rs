@@ -1308,7 +1308,7 @@ fn sub_folders_and_single_file_pdfs() {
     // A format preset sets the rows, their settings and the sub-folders, not a prefix it lacks.
     let mut f = values(&app);
     f.insert("prefix".into(), json!("x-"));
-    screen_formats::apply_preset(&mut f, &preset(&mut app, "Logo Package"));
+    screen_formats::apply_preset(&mut f, &preset(&mut app, "Logo Package")).unwrap();
     assert_eq!(f["formats"].as_array().unwrap().len(), 5);
     assert_eq!(
         (&f["subfolders"], &f["subfolderBy"], &f["exportPreset"], &f["prefix"]),
@@ -1384,7 +1384,7 @@ fn saved_keys_no_longer_read_are_left_out_of_the_dialog_s_export() {
     let p = check(&app, &f);
     assert_eq!(p["formats"][0]["scale"], json!("2x"));
     assert_eq!(p["formats"][1]["marks"]["trim"], json!(true));
-    screen_formats::apply_preset(&mut f, &json!({"name": "Old", "settings": stale}));
+    screen_formats::apply_preset(&mut f, &json!({"name": "Old", "settings": stale})).unwrap();
     check(&app, &f);
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -1400,7 +1400,7 @@ fn an_applied_preset_keeps_its_item_folders() {
         app.run("document.exportPresets.save", json!({"name": "Items", "settings": {"formats": [{"format": "png"}], "folders": mode}})).unwrap();
         open(&mut app);
         let mut f = values(&app);
-        screen_formats::apply_preset(&mut f, &preset(&mut app, "Items"));
+        screen_formats::apply_preset(&mut f, &preset(&mut app, "Items")).unwrap();
         f.insert("folder".into(), json!("out"));
         let p = export_for_screens::params(&app, &f).unwrap();
         assert_eq!(p["folders"], json!(mode), "exported");
@@ -1435,7 +1435,7 @@ fn a_preset_with_empty_folders_exports_into_the_folder() {
     open(&mut app);
     let mut f = values(&app);
     let apply =
-        |f: &mut Map<String, Value>, settings: Value| screen_formats::apply_preset(f, &json!({"name": "Empty", "settings": settings}));
+        |f: &mut Map<String, Value>, settings: Value| screen_formats::apply_preset(f, &json!({"name": "Empty", "settings": settings})).unwrap();
     for settings in [json!({"folders": ""}), json!({"folders": "", "subfolders": true})] {
         f.insert("subfolders".into(), json!(true));
         apply(&mut f, settings.clone());
