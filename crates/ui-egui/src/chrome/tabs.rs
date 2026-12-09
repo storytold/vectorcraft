@@ -1,11 +1,12 @@
 use super::{Ui, VectorcraftApp, json, zoom_label};
 use crate::doc_windows::{self, GRAB, Win};
 use crate::panel_drag::PanelDrag;
+use craft::host::target::Caps;
 use craft::ui::bars::{Bar, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Row;
-use craft::ui::runtime::windows::{WindowAction, WindowHost};
+use craft::ui::runtime::windows::{WindowAction, WindowHost, shell_of};
 use craft::ui::tabs::{DocumentTab, DocumentTabs, DocumentTabsEvent};
 
 /// [`view_tab_title`] for a document with one view.
@@ -174,15 +175,20 @@ pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar
     out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w))
 }
 
-/// Starts a move of the window when a primary press on the strip `strip`, on none of its tabs (`on_tab`), drags
-/// past a click's reach. The strip fills the title bar's leading room, so without this only the bar's few points
-/// between the strip and the caption buttons move the window.
+/// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). Tracked shells start on the
+/// press. Other shells start after the pointer passes a click's reach.
 fn move_by_empty_room(ui: &Ui, strip: &egui::Response, on_tab: bool) {
     let key = strip.id.with("vectorcraft.movesWindow");
     let (pressed, down, dragging) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging()));
     if pressed {
         let on_room = strip.contains_pointer() && !on_tab;
-        ui.data_mut(|d| d.insert_temp(key, on_room));
+        let tracked = shell_of(ui.ctx(), ui.ctx().viewport_id()).caps.contains(Caps::OS_MOVES_TRACKED);
+        if on_room && tracked {
+            ui.data_mut(|d| d.remove::<bool>(key));
+            WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
+        } else {
+            ui.data_mut(|d| d.insert_temp(key, on_room));
+        }
     }
     if !down {
         ui.data_mut(|d| d.remove::<bool>(key));

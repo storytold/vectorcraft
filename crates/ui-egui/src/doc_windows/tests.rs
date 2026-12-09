@@ -795,6 +795,18 @@ fn a_floating_os_window_moves_by_the_room_past_its_tab() {
         };
         assert!(tab.right() < strip.right(), "{os:?}: the strip has room past its tab: {tab:?} in {strip:?}");
         let room = pos2((tab.right() + strip.right()) / 2.0, strip.center().y);
+        for (at, starts_move) in [(room, os == Os::Mac), (tab.center(), false)] {
+            host.borrow_mut().events = vec![egui::Event::PointerMoved(at)];
+            frame(&mut app, &ctx, vec![]);
+            host.borrow_mut().commands.clear();
+            host.borrow_mut().events = vec![button(at, true)];
+            let out = run_frame(&mut app, &ctx, vec![]);
+            let mut commands = std::mem::take(&mut host.borrow_mut().commands);
+            commands.extend(out.viewport_output.values().flat_map(|v| v.commands.iter().cloned()));
+            assert_eq!(commands.contains(&egui::ViewportCommand::StartDrag), starts_move, "{os:?}: press at {at:?}: {commands:?}");
+            host.borrow_mut().events = vec![button(at, false)];
+            frame(&mut app, &ctx, vec![]);
+        }
         let commands = drag_in_window(&mut app, &ctx, &host, room);
         assert!(commands.contains(&egui::ViewportCommand::StartDrag), "{os:?}: the drag of the room moves the window: {commands:?}");
         let commands = drag_in_window(&mut app, &ctx, &host, tab.center());
