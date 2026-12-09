@@ -1781,15 +1781,19 @@ type OptionJobs = Rc<RefCell<Vec<(Option<String>, Vec<(String, String)>)>>>;
 
 /// A print service whose printers have driver options, as a CUPS printer's PPD gives them: Office has a paper
 /// tray and a media type, Proofer (the default) only a media type with other choices.
-struct DriverOptions(OptionJobs);
+struct DriverOptions {
+    jobs: OptionJobs,
+    default_proofer: bool,
+    pending: Rc<Cell<bool>>,
+}
 
 impl PrintService for DriverOptions {
     fn printers(&mut self) -> Vec<Printer> {
-        vec![Printer::new("Office"), Printer::new("Proofer").is_default(true)]
+        vec![Printer::new("Office"), Printer::new("Proofer").is_default(self.default_proofer)]
     }
 
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        self.0.borrow_mut().push((job.printer.map(str::to_string), job.options.to_vec()));
+        self.jobs.borrow_mut().push((job.printer.map(str::to_string), job.options.to_vec()));
         Ok(format!("Sent to {}", job.printer.unwrap_or("the default printer")))
     }
 
@@ -1810,16 +1814,58 @@ impl PrintService for DriverOptions {
             _ => vec![],
         }
     }
+
+    fn poll_printer_options(&mut self, printer: &str, _fresh: bool) -> crate::print::PrinterLookup<Vec<crate::print::PrinterOption>> {
+        if self.pending.get() {
+            crate::print::PrinterLookup::Pending
+        } else {
+            crate::print::PrinterLookup::Ready(self.printer_options(printer))
+        }
+    }
 }
 
 /// An app with one artboard and a rectangle, printing through [`DriverOptions`].
 fn driver_app() -> (VectorcraftApp, OptionJobs) {
     let jobs = OptionJobs::default();
-    let services = Services { print: Some(Box::new(DriverOptions(jobs.clone()))), ..Default::default() };
+    let service = DriverOptions { jobs: jobs.clone(), default_proofer: true, pending: Rc::default() };
+    let services = Services { print: Some(Box::new(service)), ..Default::default() };
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
     app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
     (app, jobs)
+}
+
+#[test]
+fn driver_options_do_not_select_an_arbitrary_printer_if_the_default_is_missing() {
+    let (mut app, jobs) = driver_app();
+    app.services.print = Some(Box::new(DriverOptions { jobs: jobs.clone(), default_proofer: false, pending: Rc::default() }));
+    let listed = app.run("print.printerOptions", json!({})).unwrap();
+    assert_eq!(listed["printer"], Value::Null);
+    let err = app.run("file.print", json!({"printerOptions": {"MediaType": "Glossy"}})).unwrap_err();
+    assert!(err.contains("Choose a printer"), "{err}");
+    assert!(jobs.borrow().is_empty(), "no job goes to the first listed queue");
+    let receipt = app.run("file.print", json!({"printerOptions": {"MediaType": ""}})).unwrap();
+    assert_eq!(receipt["printer"], Value::Null);
+    assert_eq!(&*jobs.borrow(), &[(None, vec![])]);
+}
+
+#[test]
+fn a_pending_options_lookup_never_displays_another_printers_choices() {
+    let (mut app, jobs) = driver_app();
+    let pending = Rc::new(Cell::new(false));
+    app.services.print = Some(Box::new(DriverOptions { jobs, default_proofer: true, pending: pending.clone() }));
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Proofer"));
+    assert!(printer_option_names(&mut app).iter().any(|name| name == "Media Type"));
+    pending.set(true);
+    set(&mut app, "printer", json!("Office"));
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|name| name == "Reading printer options…"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "Media Type"), "{names:?}");
+    pending.set(false);
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|name| name == "Paper Source"), "{names:?}");
 }
 
 /// The names in the accessibility tree of a frame of the Printer Options section.

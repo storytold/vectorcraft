@@ -126,6 +126,7 @@ struct Open {
     driver: DriverControls,
     /// The printer whose driver options the Printer Options section lists (`None`: none yet).
     listed: Option<String>,
+    options_pending: Option<String>,
     /// The driver options read so far, by printer: reading them runs the system's tools.
     offered: std::collections::HashMap<String, Vec<PrinterOption>>,
     /// The printer the Media list was made for, and the paper sizes its driver offers (while its lookup runs, the sizes
@@ -391,6 +392,7 @@ fn start(
         media,
         discovery,
         listed: None,
+        options_pending: None,
         offered: Default::default(),
     });
     Ok(Value::Null)
@@ -775,6 +777,9 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     }
     if open.listed.as_ref() != Some(&d.printer) {
         list_printer_options(app, dialogs, open, &d.printer);
+        if open.options_pending.as_ref() == Some(&d.printer) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
     if let Some(printer) = d.setup
         && let Err(e) = app.run("print.printerSetup", json!({ "printer": printer }))
@@ -845,16 +850,30 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
 /// take back the choices it doesn't have from the options it offers. Options it doesn't offer keep
 /// their choices, for the printer they were made for (a preset's).
 fn list_printer_options(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open: &mut Open, printer: &str) {
-    open.listed = Some(printer.to_string());
     let offered = match (printer.is_empty() || printer == PDF_FILE, open.offered.get(printer)) {
         (true, _) => Vec::new(),
         (false, Some(known)) => known.clone(),
         (false, None) => {
-            let read = app.services.print.as_mut().map(|s| s.printer_options(printer)).unwrap_or_default();
+            let fresh = open.options_pending.as_deref() != Some(printer);
+            let read = app.services.print.as_mut().map(|s| s.poll_printer_options(printer, fresh));
+            let read = match read {
+                Some(crate::print::PrinterLookup::Pending) => {
+                    if fresh {
+                        open.listed = None;
+                        open.options_pending = Some(printer.to_string());
+                        on(dialogs, |p| p.set_field(OFFERED, FieldValue::Json(json!({"printer": printer, "pending": true}))));
+                    }
+                    return;
+                }
+                Some(crate::print::PrinterLookup::Ready(options)) => options,
+                None => Vec::new(),
+            };
             open.offered.insert(printer.to_string(), read.clone());
             read
         }
     };
+    open.options_pending = None;
+    open.listed = Some(printer.to_string());
     let list: Vec<Value> = offered.iter().map(crate::print::option_json).collect();
     on(dialogs, |p| {
         let mut chosen = match p.fields_mut().get(PRINTER_OPTIONS) {
@@ -881,7 +900,9 @@ fn printer_options_rows(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut cr
     };
     let options = listed["options"].as_array().cloned().unwrap_or_default();
     if options.is_empty() {
-        let text = if listed["printer"].as_str().is_none_or(str::is_empty) {
+        let text = if listed["pending"].as_bool() == Some(true) {
+            tl!("Reading printer options…")
+        } else if listed["printer"].as_str().is_none_or(str::is_empty) {
             tl!("Choose a printer to see its own options, such as the paper tray and the media type.")
         } else {
             tl!("This printer lists no options of its own here. Printer options are read from the printer's driver on macOS and Linux.")
@@ -1024,6 +1045,9 @@ fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &st
     let applies_paper = !to_file && !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.applies_paper());
     if matches!(answer.finish, PrintFinish::Print) && applies_paper && (open.papers_pending || open.papers.0 != printer) {
         return Err("The printer's paper sizes are still loading; try Print again in a moment.".into());
+    }
+    if matches!(answer.finish, PrintFinish::Print) && !to_file && open.options_pending.as_deref() == Some(printer) {
+        return Err("The printer's options are still loading; try Print again in a moment.".into());
     }
     // Laid out first, so a bad range or overlap is refused before anything is kept.
     app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string())?;

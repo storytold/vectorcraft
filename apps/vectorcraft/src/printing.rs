@@ -1,7 +1,7 @@
 //! Desktop printer transport. VectorCraft composes every page and copy before submission;
 //! craft-print owns discovery and spooling.
 use std::process::Command;
-use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer, PrinterOption};
+use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer, PrinterLookup, PrinterOption, SharedPrinterOptionsFn};
 
 mod direct_pdf;
 
@@ -9,6 +9,7 @@ mod direct_pdf;
 pub struct SystemPrint {
     /// The paper-size lookup in flight, dropped when its worker answers or disconnects.
     papers: PaperLookup,
+    options: CatalogLookup<PrinterOption>,
 }
 
 impl PrintService for SystemPrint {
@@ -32,6 +33,12 @@ impl PrintService for SystemPrint {
         // CUPS (macOS, Linux): the printer's PPD with the queue's defaults; none on Windows.
         craft::print::printer_options(printer)
     }
+    fn shared_printer_options(&self) -> Option<SharedPrinterOptionsFn> {
+        Some(std::sync::Arc::new(craft::print::printer_options))
+    }
+    fn poll_printer_options(&mut self, printer: &str, fresh: bool) -> PrinterLookup<Vec<PrinterOption>> {
+        self.options.poll(printer, fresh, std::time::Instant::now(), |printer| craft::print::printer_options(&printer))
+    }
     fn turns_landscape(&self) -> bool {
         // macOS's `lp` doesn't turn a landscape page to the paper: it cuts it off on upright
         // paper. craft-print turns each sheet to its own orientation on Windows.
@@ -52,7 +59,8 @@ impl PrintService for SystemPrint {
 }
 
 /// A paper-size read that waits for the worker before it.
-type PaperRead = Box<dyn FnOnce(String) -> Vec<Paper> + Send>;
+type CatalogRead<T> = Box<dyn FnOnce(String) -> Vec<T> + Send>;
+type PaperLookup = CatalogLookup<Paper>;
 
 /// How long the newest still-running worker runs before a waiting read may start beside it, and how long a read waits
 /// when no worker may start before its printer is given no paper sizes.
@@ -64,12 +72,17 @@ const PAPER_WORKERS: usize = 4;
 /// The paper-size lookup: the printer it reads with its worker's channel, the read waiting to start with the time it
 /// began waiting, and the start times and completion flags of its workers. A read starts when no worker runs, or when
 /// the newest still-running worker has run [`PAPER_WAIT`] and fewer than [`PAPER_WORKERS`] are alive.
-#[derive(Default)]
-struct PaperLookup {
-    current: Option<(String, std::sync::mpsc::Receiver<Vec<Paper>>)>,
-    waiting: Option<(String, PaperRead, std::time::Instant)>,
+struct CatalogLookup<T> {
+    current: Option<(String, std::sync::mpsc::Receiver<Vec<T>>)>,
+    waiting: Option<(String, CatalogRead<T>, std::time::Instant)>,
     started: Vec<(std::time::Instant, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<T> Default for CatalogLookup<T> {
+    fn default() -> Self {
+        Self { current: None, waiting: None, started: Vec::new(), workers: Default::default() }
+    }
 }
 
 /// Marks a worker finished and counts it down when it ends, including when it panics.
@@ -82,13 +95,13 @@ impl Drop for WorkerDone {
     }
 }
 
-impl PaperLookup {
+impl<T: Send + 'static> CatalogLookup<T> {
     /// Poll the lookup of `printer`. A new lookup of `read` is wanted when `fresh` is set, when the one in flight or
     /// waiting reads another printer, or when none is in flight; the earlier one's answer is dropped. Only the newest
     /// waiting read starts, when the workers allow it at `now`. Each new or replacement read begins waiting at `now`.
     /// Finished workers do not delay a waiting read. A read that has waited [`PAPER_WAIT`] while
     /// [`PAPER_WORKERS`] workers stall is dropped, and the printer gets no paper sizes.
-    fn poll(&mut self, printer: &str, fresh: bool, now: std::time::Instant, read: impl FnOnce(String) -> Vec<Paper> + Send + 'static) -> Papers {
+    fn poll(&mut self, printer: &str, fresh: bool, now: std::time::Instant, read: impl FnOnce(String) -> Vec<T> + Send + 'static) -> PrinterLookup<Vec<T>> {
         let wanted = self.waiting.as_ref().map(|(p, ..)| p).or(self.current.as_ref().map(|(p, _)| p));
         if fresh || wanted.is_none_or(|p| p != printer) {
             self.current = None;
@@ -111,22 +124,22 @@ impl PaperLookup {
                 let _ = send.send(papers);
             });
             if spawned.is_err() {
-                return Papers::Ready(Vec::new());
+                return PrinterLookup::Ready(Vec::new());
             }
             self.started.push((now, running));
             self.current = Some((name, receive));
         }
         if let Some((.., since)) = &self.waiting {
             if now.saturating_duration_since(*since) < PAPER_WAIT {
-                return Papers::Pending;
+                return PrinterLookup::Pending;
             }
             self.waiting = None;
-            return Papers::Ready(Vec::new());
+            return PrinterLookup::Ready(Vec::new());
         }
         let result = match self.current.as_ref().map(|(_, receive)| receive.try_recv()) {
-            Some(Ok(papers)) => Papers::Ready(papers),
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Papers::Pending,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => Papers::Ready(Vec::new()),
+            Some(Ok(items)) => PrinterLookup::Ready(items),
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return PrinterLookup::Pending,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => PrinterLookup::Ready(Vec::new()),
         };
         self.current = None;
         result
