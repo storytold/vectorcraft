@@ -1623,9 +1623,10 @@ fn empty_isolation_bar_exits_without_clicking_through_to_the_canvas() {
 
     let mut shown = Shown::new(app, egui::vec2(1200.0, 700.0), crate::VectorcraftApp::canvas_area);
     shown.settle();
-    let empty_bar = isolation_bar_surface(&mut shown);
-    let canvas = shown.app().canvas_view().unwrap().rect;
-    let empty_canvas = egui::pos2(empty_bar.x, canvas.center().y);
+    let canvas = shown.app().canvas_view().unwrap();
+    // Inside the artboard, above and to the right of the clip group and clear of the scroll bars.
+    let empty_canvas = canvas.to_screen(craft_geom::Point::new(350.0, 65.0));
+    assert!(canvas.rect.shrink(16.0).contains(empty_canvas), "the blank document point must be in the canvas interior");
     {
         let app = shown.app();
         let doc = app.session.active().unwrap();
@@ -1637,9 +1638,15 @@ fn empty_isolation_bar_exits_without_clicking_through_to_the_canvas() {
         let app = shown.app();
         let doc = app.session.active().unwrap();
         assert_eq!(doc.isolation, Some(NodeId(group)));
-        assert!(doc.selection.objects.is_empty(), "the same blank click on the canvas deselects");
+        assert!(doc.selection.objects.is_empty(), "a blank click on the canvas deselects");
     }
 
+    shown.app().run("select.set", json!({"ids": [art]})).unwrap();
+    shown.settle();
+    let path = shown.named("Isolation path");
+    // The short crumbs are at the start of a row that fills the bar. Click its empty middle.
+    let empty_bar = path.center();
+    assert!(canvas.rect.contains(empty_bar) && empty_canvas.y > path.rect.bottom(), "the bar overlays the canvas above the blank point");
     shown.click_at(empty_bar);
     let app = shown.app();
     let doc = app.session.active().unwrap();
