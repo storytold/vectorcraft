@@ -22,10 +22,14 @@ use super::{
 pub(crate) use paint::{CONTROL_BOXES_MEASURED, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
 
 mod images;
+mod members;
 mod nodes;
 mod paint;
 mod text;
 
+#[cfg(test)]
+pub(crate) use members::MANY;
+pub(crate) use members::Members;
 #[cfg(test)]
 pub(crate) use paint::{CROP_STROKES, crop_line};
 #[cfg(test)]
@@ -345,8 +349,13 @@ impl Renderer {
         // Swept however few the entries: each keeps its node alive, and an object dragged or
         // edited makes a new node (with its layer) in every frame. Kept until there were 1,024 of
         // them, a drag left up to that many old copies of the object alive, each with all its
-        // members (and, for a compound path, its assembled path).
-        self.geom.retain(|_, e| g - e.stamp <= 3);
+        // members (and, for a compound path, its assembled path). The entries of the members of a
+        // large group or layer stay while it is drawn, in view or not ([`GeomEntry::used`]), and
+        // what it keeps about its members goes when they may have gone.
+        self.geom.retain(|_, e| {
+            e.members.take_if(|m| g - m.drawn.get() > 3);
+            g - e.used() <= 3
+        });
         // A kept path stays while its object is in `geom`, which keeps the objects still drawn.
         let geom = &self.geom;
         self.kept.retain(|_, e| g - e.stamp <= 3 || geom.get(&(Arc::as_ptr(&e.node) as usize)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.node)));
