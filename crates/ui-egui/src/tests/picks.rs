@@ -464,6 +464,9 @@ fn file_open_keeps_each_pdf_import_question_with_its_file() {
 
     let first_dialog = find(&app, "importPdf").expect("the first PDF asks");
     assert_eq!(open_dialogs(&app).len(), 1);
+    let fields = fields_of(&app, first_dialog).expect("the first prompt exposes its file and pages");
+    assert_eq!(fields["path"], json!(a));
+    assert_eq!(fields["pageCount"], json!(2));
     assert!(app.session.documents().is_empty());
     answer_dialog(&mut app, first_dialog, &[("allPages", json!(false)), ("range", json!("1"))], true);
     let doc = app.session.active().expect("the first PDF opened");
@@ -471,18 +474,26 @@ fn file_open_keeps_each_pdf_import_question_with_its_file() {
     assert_eq!(doc.links_from.as_deref(), Some(a));
     assert_eq!(doc.doc.artboards.len(), 1);
     assert_eq!(doc.doc.artboards[0].rect.width(), 100.0);
+    assert!(open_dialogs(&app).is_empty(), "the first prompt closes before the next file is polled");
 
+    // The dialog host reuses the Import PDF ID; the next prompt has a new file and fresh page options.
     crate::opening::poll(&mut app);
     let second_dialog = find(&app, "importPdf").expect("the second PDF asks after the first");
-    assert_ne!(second_dialog, first_dialog);
     assert_eq!(open_dialogs(&app).len(), 1);
+    let fields = fields_of(&app, second_dialog).expect("the second prompt exposes its file and pages");
+    assert_eq!(fields["path"], json!(b));
+    assert_eq!(fields["pageCount"], json!(2));
+    assert_eq!(fields["allPages"], json!(true));
+    assert_eq!(app.session.documents().len(), 1, "the second document waits for its own answer");
     answer_dialog(&mut app, second_dialog, &[("allPages", json!(false)), ("range", json!("2"))], true);
     let doc = app.session.active().expect("the second PDF opened");
     assert!(doc.path.is_none());
     assert_eq!(doc.links_from.as_deref(), Some(b));
     assert_eq!(doc.doc.artboards.len(), 1);
     assert_eq!(doc.doc.artboards[0].rect.width(), 220.0);
-    assert_eq!(app.session.documents().len(), 2);
+    assert!(open_dialogs(&app).is_empty(), "the second prompt also closes after its answer");
+    let sources: Vec<_> = app.session.documents().iter().map(|doc| doc.links_from.as_deref()).collect();
+    assert_eq!(sources, [Some(a), Some(b)]);
 }
 
 /// Save as PDF with View PDF after Saving, asked for by automation without a path: the save panel
