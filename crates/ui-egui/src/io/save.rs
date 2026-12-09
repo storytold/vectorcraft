@@ -25,6 +25,7 @@ use super::{
     background, dialogs, fileio, json, progress, svg_options,
 };
 use crate::file_asks::{self, Owner};
+use crate::panels::actions::WriteSnapshot;
 
 /// What runs once a save is written, failed or cancelled.
 #[cfg(not(target_arch = "wasm32"))]
@@ -138,6 +139,8 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
+    /// The original snapshot for the export command a confirmation runs again.
+    pub(super) export_retry: Option<WriteSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
     done: HashMap<u64, SaveDone>,
 }
@@ -167,6 +170,7 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
+            export_retry: None,
             #[cfg(not(target_arch = "wasm32"))]
             done: HashMap::new(),
         }
@@ -1390,17 +1394,28 @@ fn acknowledged(p: &Value) -> Value {
 /// out (hidden text, art or layers VectorCraft can't read yet): asks first, and OK runs `command`
 /// with `params` and `acknowledgeLoss` → `{pending}` while it asks, `None` when nothing is lost.
 pub(crate) fn ask_before_losing(app: &mut VectorcraftApp, path: &str, command: &str, params: &Value) -> Option<Value> {
+    ask_before_losing_with(app, path, params, |app, message, detail, mut params| {
+        if command != "file.save" {
+            params["path"] = json!(path);
+        }
+        dialogs::confirm::ask_in_document(app, message, detail, command, params);
+    })
+}
+
+/// Ask before overwriting a file that opened with losses, passing the acknowledged params to the prompt.
+pub(super) fn ask_before_losing_with(
+    app: &mut VectorcraftApp,
+    path: &str,
+    params: &Value,
+    ask: impl FnOnce(&mut VectorcraftApp, &str, &str, Value),
+) -> Option<Value> {
     let st = app.session.active()?;
     let what = fileio::losses_summary(fileio::overwrite_losses(st, path, params)?);
     // The question's Cancel has no step of the flow to answer: the OK runs the command again.
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(st.uid);
     let (message, detail) = losing_question(path, &what);
-    let mut params = acknowledged(params);
-    if command != "file.save" {
-        params["path"] = json!(path);
-    }
-    dialogs::confirm::ask_in_document(app, &message, &detail, command, params);
+    ask(app, &message, &detail, acknowledged(params));
     Some(json!({ "pending": dialogs::confirm::KIND }))
 }
 
@@ -1595,12 +1610,40 @@ fn write_plan(
     })?;
     let (retargets, target) = (job.plan().retargets(), job.plan().path.clone());
     let (format, warnings) = (job.plan().format.id, job.known_warnings());
+    // Only writes to a file can be played again. Fixed destinations keep the resolved format and
+    // options. An in-place Save plays with the active document's own file, format and options.
+    let recorded = if let Some(path) = target.as_deref().filter(|_| !is_web(app)) {
+        let id = if again.0 == "file.save" { "document.save" } else { again.0 };
+        let in_place = id == "document.save"
+            && app.session.active().is_some_and(|st| !st.converted && !st.recovered && st.path.as_deref() == Some(path) && st.format == format);
+        let mut params = json!({"path": path, "format": format, "options": job.recording_options()});
+        if !in_place {
+            params["useRememberedOptions"] = json!(false);
+            if job.records_compression_for_write_only() {
+                params["rememberCompression"] = json!(false);
+            }
+        }
+        if let Some(modified) = again.1.get("modified") {
+            params["modified"] = modified.clone();
+        }
+        match crate::panels::actions::WrittenStep::save(app, id, params, in_place) {
+            Ok(step) => Some(step),
+            Err(e) => {
+                app.status(e.clone());
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let label = match &target {
         Some(path) => format!("Saving {}", fileio::file_name(path)),
         None => "Saving".into(),
     };
-    // Without a path the bytes come back to the caller: nothing to do in the background.
-    let enabled = app.session.prefs.background_save && target.is_some();
+    // Without a path the bytes come back to the caller: nothing to do in the background. While an
+    // action records, the file is written before the command returns, so its step comes before the
+    // edits that follow it, from the document it wrote.
+    let enabled = app.session.prefs.background_save && target.is_some() && app.ui.recording.is_none();
     // The work writes the file; the copy makes it the document's own afterwards.
     let done = job.clone();
     // Capture the caller before background work leaves the request: it must never open a panel
@@ -1745,6 +1788,10 @@ fn write_plan(
         }
         if owned {
             app.background.save_cancel_line = Some(app.ui.status_sets);
+        }
+        // After the status: a recording whose steps no longer fit names its limit there.
+        if let Some(step) = recorded {
+            step.journal(app);
         }
         Ok(r)
     };

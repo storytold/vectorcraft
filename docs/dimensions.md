@@ -13,10 +13,11 @@ The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers
   the point keeps its distance along and across the path: a reflection moves it as a half turn
   does, and a scale that is not uniform changes its distance across the path in proportion to the
   path's length. A press on an anchor picks it when the pointer moves less than 8 pixels
-  before the release; a longer drag drags out the dimension of the segment under the pointer. A
-  curved segment is measured from end to end. With Smart Guides on, both points also snap into line with other objects'
-  anchors and centres. With Snap to Perpendicular or Snap to Tangent on, the second point also
-  snaps onto a segment where the line from the first meets it square or grazes a curve. When the
+  before the release; a longer drag drags out the dimension of the segment under the pointer.
+  The hover label shows the length along the segment. A placed linear dimension measures the
+  distance between its ends along the chosen orientation. With Smart Guides on, both points also
+  snap into line with other objects' anchors and centres. With Snap to Perpendicular or Snap to
+  Tangent on, the second point also snaps onto a segment where the line from the first meets it square or grazes a curve. When the
   first point was picked on an anchor, the second also snaps onto the construction guides through
   it; any other first point has no construction guides through it. The guides
   show while hovering, before each click. VectorCraft's own rules decide where a point lands: an
