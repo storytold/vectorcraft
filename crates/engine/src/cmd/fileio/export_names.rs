@@ -158,7 +158,7 @@ pub fn in_document_portal(path: &str) -> bool {
 /// An error when `path`, the file an export was asked to write, is in a folder of the document
 /// portal ([`in_document_portal`]) and `paths`, the files the export writes for it, name another
 /// file there: the portal keeps none of those. Checked before any file is written.
-pub(crate) fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+pub fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
     if !in_document_portal(path) {
         return Ok(());
     }
