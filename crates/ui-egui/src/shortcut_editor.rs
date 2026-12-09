@@ -2549,10 +2549,10 @@ mod tests {
         let saved = overrides(json!({"transparency.set": "Cmd+Alt+Shift+F10"}));
         assert!(entry("transparency.set").is_some_and(|e| listed(&saved, &e)));
         let (mut app, _ctx) = app();
-        for id in ["transparency.set", "transparency.setOpacityMask"] {
-            let list = app.run("shortcuts.list", json!({ "query": id })).unwrap();
-            assert_eq!(list, json!([]), "{id}");
-        }
+        // The search also returns runnable opacity presets with their own parameterized IDs.
+        assert!(row(&mut app, "transparency.set").is_none(), "the bare command needs a value");
+        let mask = app.run("shortcuts.list", json!({ "query": "transparency.setOpacityMask" })).unwrap();
+        assert_eq!(mask, json!([]));
         // Commands that work without params stay listed: panel menu commands that act on the
         // selection, toggles, and a menu item that runs with params of its own (Clean Up…).
         for id in [
