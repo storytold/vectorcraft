@@ -7,13 +7,19 @@
 //!
 //! The edited list lives in the window's temporary memory under [`state_id`] while the dialog is
 //! open; [`pump`] applies the dialog's choices to it and shows it back.
+//! Import and export of UTF-8 word lists are VectorCraft's requested extension
+//! (#4936); the cited Illustrator help establishes only Add, Delete and Change.
 
+use std::sync::Arc;
+
+use craft::host::{PickRequest, Picked};
 use craft::ui::dialog::{DialogId, dialog_id};
 use craft::ui::patterns::form_dialogs::{ActionEnabled, HostedListManager, ListManagerAction, ListManagerChoice, ListManagerEntry, ListManagerWords};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::spelling::custom_word;
 
 use crate::VectorcraftApp;
+use crate::file_asks::{self, Owner};
 
 /// The command its menu item runs: with no params, it opens this dialog.
 pub const COMMAND: &str = "text.spelling.dictionary";
@@ -27,6 +33,8 @@ const WORD: u32 = 0;
 /// The action ids of Done and Add.
 const DONE: &str = "done";
 const ADD: &str = "add";
+const IMPORT: &str = "import";
+const EXPORT: &str = "export";
 
 /// The id `ListManagerAction::delete` gives its action.
 const DELETE: &str = "delete";
@@ -45,6 +53,7 @@ fn state_id() -> egui::Id {
 struct Draft {
     original: Vec<String>,
     words: Vec<String>,
+    opening: Arc<()>,
 }
 
 /// The custom dictionary's words.
@@ -68,10 +77,12 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         ListManagerAction::new(DONE, tl!("Done"), ActionEnabled::Always).keeps_open(),
         ListManagerAction::new(ADD, tl!("Add"), ActionEnabled::OnNewName).keeps_open(),
         ListManagerAction::delete(&standard),
+        ListManagerAction::new(IMPORT, tl!("Import…"), ActionEnabled::Always).keeps_open(),
+        ListManagerAction::new(EXPORT, tl!("Export…"), ActionEnabled::Always).keeps_open(),
     ];
     let dialog = HostedListManager::new(COMMAND, tl!("Edit Custom Dictionary"), tl!("Entry:"), actions).entries(entries(&words)).renames(WORD);
     dialogs.with(|host| host.open(dialog));
-    ctx.data_mut(|data| data.insert_temp(state_id(), Draft { original: words.clone(), words }));
+    ctx.data_mut(|data| data.insert_temp(state_id(), Draft { original: words.clone(), words, opening: Arc::new(()) }));
     Ok(Value::Null)
 }
 
@@ -86,6 +97,22 @@ fn apply(app: &mut VectorcraftApp, ctx: &egui::Context, choice: &ListManagerChoi
         return save(app, ctx);
     }
     let Some(mut draft) = ctx.data(|data| data.get_temp::<Draft>(state_id())) else { return };
+    if choice.action == IMPORT {
+        return import(app, ctx, draft.opening);
+    }
+    if choice.action == EXPORT {
+        let result = crate::io::save_command_output_named(
+            app,
+            "text.spelling.exportDictionary",
+            "Custom Dictionary.txt",
+            json!({ "words": draft.words }),
+            |_, _| Ok(Value::Null),
+        );
+        if let Err(error) = result {
+            app.status(error);
+        }
+        return;
+    }
     let words = &mut draft.words;
     match (choice.action.as_str(), choice.entry.as_deref()) {
         (ADD, _) => match custom_word(&choice.name) {
@@ -114,11 +141,66 @@ fn apply(app: &mut VectorcraftApp, ctx: &egui::Context, choice: &ListManagerChoi
     ctx.data_mut(|data| data.insert_temp(state_id(), draft));
 }
 
+/// Merge a picked word list into this opening's draft. A late answer after Cancel
+/// or reopening is ignored; the saved dictionary changes only when Done succeeds.
+fn import(app: &mut VectorcraftApp, ctx: &egui::Context, opening: Arc<()>) {
+    let request = PickRequest::open("customDictionary").filter(tl!("Text files"), &["txt"]);
+    let guard_ctx = ctx.clone();
+    let guard_opening = Arc::clone(&opening);
+    let ctx = ctx.clone();
+    file_asks::ask_while(
+        app,
+        request,
+        Owner::Free,
+        move |_| guard_ctx.data(|data| data.get_temp::<Draft>(state_id())).is_some_and(|draft| Arc::ptr_eq(&guard_opening, &draft.opening)),
+        move |app, picked| {
+            let mut params = match picked {
+                Picked::Paths(paths) => {
+                    let Some(path) = paths.first() else { return Ok(Value::Null) };
+                    json!({ "path": path.to_string_lossy() })
+                }
+                Picked::Contents(files) => {
+                    let Some((_, bytes)) = files.first() else { return Ok(Value::Null) };
+                    if bytes.len() as u64 > vectorcraft_engine::cmd::spelling::MAX_DICTIONARY_FILE_BYTES {
+                        return Err(tl!("The dictionary text is too large").to_string());
+                    }
+                    let text = std::str::from_utf8(bytes).map_err(|_| tl!("The dictionary must be UTF-8 text").to_string())?;
+                    json!({ "data": text })
+                }
+                Picked::Failed(error) => return Err(error),
+                _ => return Ok(Value::Null),
+            };
+            params["preview"] = json!(true);
+            let imported = app.run("text.spelling.importDictionary", params)?;
+            let Some(mut draft) = ctx.data(|data| data.get_temp::<Draft>(state_id())).filter(|draft| Arc::ptr_eq(&opening, &draft.opening)) else {
+                return Ok(Value::Null);
+            };
+            if let Some(words) = imported["words"].as_array() {
+                draft.words.extend(words.iter().filter_map(Value::as_str).map(String::from));
+            }
+            draft.words.sort();
+            draft.words.dedup();
+            // Validate the combined draft too: two individually valid imports may
+            // exceed the edit/save limit. Leave the previous draft intact on error.
+            app.run("text.spelling.exportDictionary", json!({ "words": draft.words }))?;
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| {
+                    if let Some(list) = host.get_mut_by_id::<HostedListManager>(id()) {
+                        list.set_entries(entries(&draft.words));
+                    }
+                });
+            }
+            ctx.data_mut(|data| data.insert_temp(state_id(), draft));
+            Ok(Value::Null)
+        },
+    );
+}
+
 /// Done: deletes the words no longer in the list and adds the new ones in one
 /// `text.spelling.editDictionary`, saved once. When it can't be saved, none of it is kept: the
 /// dialog stays open with the error, its list as edited, and Cancel leaves the dictionary as it was.
 fn save(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let Some(Draft { original, words }) = ctx.data(|data| data.get_temp::<Draft>(state_id())) else { return };
+    let Some(Draft { original, words, .. }) = ctx.data(|data| data.get_temp::<Draft>(state_id())) else { return };
     let remove: Vec<&String> = original.iter().filter(|w| words.binary_search(w).is_err()).collect();
     let add: Vec<&String> = words.iter().filter(|w| original.binary_search(w).is_err()).collect();
     match app.run(EDIT, json!({ "remove": remove, "add": add })) {
@@ -146,6 +228,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use craft::host::{Picked, ScriptedFiles};
     use serde_json::json;
 
     use crate::VectorcraftApp;
@@ -195,6 +280,53 @@ mod tests {
         let ctx = app.ui_ctx.clone().expect("a window");
         let all = ctx.data(|data| data.get_temp::<super::Draft>(super::state_id())).map(|draft| draft.words).unwrap_or_default();
         all.into_iter().filter(|w| mine.contains(&w.as_str())).collect()
+    }
+
+    #[test]
+    fn an_imported_word_list_stays_a_draft_until_done() {
+        let _dictionary = crate::testing::custom_dictionary();
+        let word = "zqvdictimport";
+        let mut app = app();
+        forget(&mut app, &[word]);
+        let mut panel = Panel::new(app, draw);
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        crate::tests_picks::install_files(&mut panel.app(), files.clone());
+        super::open(&mut panel.app()).unwrap();
+        panel.click("Import…");
+        files.answer(Picked::Contents(vec![("words.txt".into(), format!("{word}\n").into_bytes())]));
+        crate::file_asks::poll(&mut panel.app());
+        assert_eq!(words(&panel.app(), &[word]), [word]);
+        assert!(!has(&mut panel.app(), word), "import is not accepted yet");
+        panel.click("Cancel");
+        assert!(!has(&mut panel.app(), word), "Cancel discards imported entries");
+        super::open(&mut panel.app()).unwrap();
+        panel.click("Import…");
+        files.answer(Picked::Contents(vec![("words.txt".into(), format!("{word}\n").into_bytes())]));
+        crate::file_asks::poll(&mut panel.app());
+        panel.click("Done");
+        assert!(has(&mut panel.app(), word), "Done commits the imported entries");
+        forget(&mut panel.app(), &[word]);
+    }
+
+    #[test]
+    fn a_late_dictionary_import_does_not_change_a_reopened_editor() {
+        let _dictionary = crate::testing::custom_dictionary();
+        let word = "zqvdictlateimport";
+        let mut app = app();
+        forget(&mut app, &[word]);
+        let mut panel = Panel::new(app, draw);
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        crate::tests_picks::install_files(&mut panel.app(), files.clone());
+        super::open(&mut panel.app()).unwrap();
+        panel.click("Import…");
+        let ctx = panel.app().ui_ctx.clone().unwrap();
+        panel.app().dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, super::id()));
+        super::pump(&mut panel.app(), &ctx);
+        super::open(&mut panel.app()).unwrap();
+        files.answer(Picked::Contents(vec![("words.txt".into(), format!("{word}\n").into_bytes())]));
+        crate::file_asks::poll(&mut panel.app());
+        assert!(words(&panel.app(), &[word]).is_empty(), "a reply belongs to the opening that requested it");
+        assert!(!has(&mut panel.app(), word));
     }
 
     /// Add and Delete change only the dialog's list; Cancel leaves the dictionary as it was; Done
