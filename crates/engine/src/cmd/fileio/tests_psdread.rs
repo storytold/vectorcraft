@@ -140,6 +140,15 @@ fn layered_tiff_layer_alpha_is_restored_only_for_matching_white_composite() {
     assert_tiff_layer_alpha(&mismatch, Some(&path), &[255, 255, 255, 255]);
 }
 
+/// Reading a TIFF with Photoshop layer data decodes it once, and the decode counter counts it.
+#[test]
+fn layered_tiff_read_counts_one_decode() {
+    let tiff = layered_tiff(&[12, 200, 70, 255], &[12, 200, 70, 255, 255, 255, 255, 255]);
+    let before = vectorcraft_doc::decode::decodes();
+    raster_image(&tiff).unwrap();
+    assert_eq!(vectorcraft_doc::decode::decodes() - before, 1);
+}
+
 #[test]
 fn every_colour_mode_and_depth_reads() {
     // Grayscale, 16 bits.

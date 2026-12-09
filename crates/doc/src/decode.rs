@@ -3,12 +3,13 @@
 //! [`decode_image`] and [`decode_within`], and size them from their header with [`decoded_layout`].
 
 thread_local! {
-    /// Images [`decode_image`] has decoded, or tried, on this thread ([`decodes`]).
+    /// Images [`decode_image`] and [`decode_tiff_with_photoshop_layers`] have decoded, or tried, on
+    /// this thread ([`decodes`]).
     static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many images [`decode_image`] has decoded on this thread so far, failed decodes included.
-/// Images other threads decode are not counted.
+/// How many images [`decode_image`] and [`decode_tiff_with_photoshop_layers`] have decoded on this
+/// thread so far, failed decodes included. Images other threads decode are not counted.
 pub fn decodes() -> u64 {
     DECODES.with(std::cell::Cell::get)
 }
