@@ -288,6 +288,17 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
     if waits_for_ime(app, id) {
         return Some(None);
     }
+    // Zoom In and Zoom Out follow the document canvas: while a dialog covers it they are unavailable, so the key stage
+    // leaves their chords to the dialog. A dialog that keeps the canvas open for a live preview still takes them, and
+    // the Command Palette, which covers the canvas itself, still lists them for the window underneath.
+    if matches!(id, "view.zoomIn" | "view.zoomOut")
+        && !app.ui.palette_open
+        && app.any_dialog_open()
+        && let Some(ctx) = app.ui_ctx.as_ref()
+        && !crate::shortcuts::canvas_zoom_reachable(ctx)
+    {
+        return Some(None);
+    }
     if SUBJECT_COMMANDS.contains(&id) {
         return (!has_subject(app)).then_some(None);
     }

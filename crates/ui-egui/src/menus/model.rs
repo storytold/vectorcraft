@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use craft::keymap::{Binding, Chord, CommandDef, CommandRef, Key, ModalRule, Mods, Scope, TypingRule};
+use craft::keymap::{Binding, CommandDef, CommandRef, ModalRule, Mods, Scope, TypingRule};
 use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, layout};
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
@@ -135,7 +135,12 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
     (&app.ui.open_panel, std::sync::Arc::as_ptr(&app.ui.dock_workspace).addr(), app.ui.dock_workspace.revision()).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
-    (app.any_dialog_open(), recording_shortcut(app)).hash(&mut h);
+    (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open).hash(&mut h);
+    // A dialog that keeps the document canvas open for a live preview enables Zoom In and Zoom Out; one that covers
+    // it disables them, so the key stage leaves their chords to the dialog. Only a dialog changes it, and the palette
+    // keeps the rows available for the window underneath.
+    let canvas_reach = app.any_dialog_open() && !app.ui.palette_open && app.ui_ctx.as_ref().is_some_and(crate::shortcuts::canvas_zoom_reachable);
+    canvas_reach.hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
     hash_listed_names(&app.ui, &mut h);
     let fonts = vectorcraft_text::FontDb::global();
@@ -489,18 +494,17 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
 fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft::keymap::Chord)], defs: Vec<CommandDef>) -> Option<AppCatalog> {
     let type_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
     let mut defs = defs;
-    // Zoom In and Zoom Out fire while a dialog holds the canvas open, as the canvas's own commands did.
+    // Zoom In and Zoom Out fire while a dialog holds the canvas open, as the canvas's own commands did. Whether a
+    // dialog covers the canvas or keeps it open is the framework's call: the zoom keys follow the canvas's own view
+    // commands (`shortcuts::run_fired`).
     for id in ["view.zoomIn", "view.zoomOut"] {
         if let Some(def) = defs.iter_mut().find(|d| d.command.id == id) {
             def.modal = ModalRule::InDialogs;
         }
     }
-    // Cmd+Shift+= belongs to both Superscript and Zoom In: Superscript runs it while type is selected, and the
-    // shortcut dispatch falls back to Zoom In otherwise. Both defaults stay fixed for Keyboard Shortcuts.
-    let shifted = Binding::new(Chord::new(Mods { cmd: true, ctrl: false, alt: false, shift: true }, Key::Equals));
-    if let Some(def) = defs.iter_mut().find(|d| d.command.id == "view.zoomIn") {
-        def.defaults.push(shifted);
-    }
+    // Cmd+Shift+= belongs to both Superscript and Zoom In: the keymap runs the one that is enabled, Superscript with
+    // type selected and Zoom In otherwise. Both defaults live in the catalog (`keymap::default_aliases`), so Keyboard
+    // Shortcuts shows them fixed.
     let (defs, linked_keys) = without_linked(defs);
     let generation = rows_generation(generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs)), &defs);
     match AppCatalog::new(defs, generation) {
