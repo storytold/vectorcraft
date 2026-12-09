@@ -1,0 +1,1 @@
+The Cut dialog's Send, with no cutter chosen, sends to the one connected USB cutter with the chosen machine's USB ids instead of the first cutter found, and fails asking for the cutter when the machine list gives the machine no USB ids or when no cutter or several match.
