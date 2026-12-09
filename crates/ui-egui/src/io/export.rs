@@ -620,7 +620,7 @@ pub fn export_for_screens(app: &mut VectorcraftApp, params: Value) -> Result<Val
 
 /// [`export_for_screens`] through command `id` (`document.exportForScreens` or `assets.export`; or
 /// `assets.export3D`, whose reply takes the same form and which always runs at once).
-/// On the desktop with Background Export on, an export into a folder (the `folder` param, else the
+/// On the desktop with Background Export on and no action recording, an export into a folder (the `folder` param, else the
 /// one its `exportPreset` keeps) is checked, journaled and prepared from the document as it is now,
 /// and the files are encoded and written on the background thread ([`background`]): this returns
 /// `{background: true, status}` at once, with the progress dialog's Cancel, and the status bar
@@ -634,8 +634,12 @@ pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) ->
         app.session.screen_export_folder(id, &params).unwrap_or_default()
     };
     // Without a folder the files come back in the reply, which the caller waits for.
-    let in_background =
-        app.session.prefs.background_export && app.services.write_shared.is_some() && !is_web(app) && !folder.is_empty() && id != "assets.export3D";
+    let in_background = app.session.prefs.background_export
+        && app.ui.recording.is_none()
+        && app.services.write_shared.is_some()
+        && !is_web(app)
+        && !folder.is_empty()
+        && id != "assets.export3D";
     if !in_background {
         // Made at once, after the exports and saves started before it.
         background::wait_all(app);

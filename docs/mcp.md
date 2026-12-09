@@ -196,7 +196,7 @@ the suite) keep the agent to the folders you give it:
   records only that metadata for the next such check. A save without a path known (`file.saveAs` and `file.saveCopy` without
   one, a document never saved) leaves out the suggested `folder`. `document.exportForScreens` into the `folder`
   of its `exportPreset` leaves out the ZIP's `path` and lists `files` relative to that folder, and an error
-  for that export names the folder by its name alone. With Background Export on, an export into the `folder` of
+  for that export names the folder by its name alone. With Background Export on and no action recording, an export into the `folder` of
   its `exportPreset` runs in the background as one into a `folder` the agent gives, and its replies, errors and
   status bar text name that folder the same way.
   `document.exportSettings`, `document.exportPresets.list` and `document.exportPresets.export` (as data and as
@@ -6868,6 +6868,8 @@ already walks Image Trace. Short agent entry points:
   While an action records, Background Save and Background Export do not apply. With the destination and options
   chosen, the app writes the file and records the step before returning. A save or export whose step would not fit
   in the action returns an error with the reason and writes nothing. Playing the action writes the file again.
+  Desktop Export for Screens and Asset Export also finish writing before recording their steps. A failed write
+  returns an error and leaves out the step.
   In `action.batch`, `overrideSave` points the Save and Save As
   steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at

@@ -1083,3 +1083,63 @@ fn a_save_to_its_own_file_resolves_the_extension_before_removing_the_path() {
 fn recorded_steps_now(app: &VectorcraftApp) -> Vec<(String, Value)> {
     recording::recording_start(app).map(|start| app.session.journal_for_action(start)).unwrap_or_default()
 }
+
+#[test]
+fn multi_file_exports_finish_before_recording_and_leave_out_failed_writes() {
+    for id in ["document.exportForScreens", "assets.export"] {
+        let dir = scratch_folder(if id == "assets.export" { "record-assets" } else { "record-screens" });
+        let mut app = with_disk(app_with_sets());
+        app.session.prefs.background_export = true;
+        app.run("file.new", json!({"width": 20, "height": 20})).unwrap();
+        app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap();
+        app.run("assets.add", json!({"multiple": false})).unwrap();
+        app.run(START_RECORDING, json!({})).unwrap();
+        std::fs::write(dir.join("blocked"), b"blocked").unwrap();
+        let mut params = json!({"folder": dir.join("blocked/exports").to_string_lossy(), "formats": [{"format": "svg"}]});
+        let result = crate::io::export_files(&mut app, id, params.clone());
+        crate::background::wait_all(&mut app);
+        let error = result.expect_err("a recorded export returns its write failure");
+        assert!(error.contains("blocked"), "{id}: {error}");
+        assert!(recorded_steps_now(&app).is_empty(), "a failed write is not recorded");
+        params["folder"] = json!(dir.to_string_lossy());
+        let result = crate::io::export_files(&mut app, id, params).unwrap();
+        assert!(result.get("background").is_none(), "{result}");
+        let files: Vec<_> = result["files"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+        assert!(!files.is_empty());
+        for file in &files {
+            assert!(std::path::Path::new(file).is_file());
+            std::fs::remove_file(file).unwrap();
+        }
+        app.run(STOP_RECORDING, json!({})).unwrap();
+        assert_eq!(recorded_steps(&app).iter().map(|step| step.command.as_str()).collect::<Vec<_>>(), [id]);
+        let last = set_actions(&app, 0).len() - 1;
+        play(&mut app, 0, last).unwrap();
+        for file in &files {
+            assert!(std::path::Path::new(file).is_file(), "playback writes {file}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn single_export_downloads_are_not_recorded() {
+    let downloads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let received = downloads.clone();
+    let mut app = app_with_sets();
+    app.services.download = Some(Box::new(move |name, bytes| {
+        received.borrow_mut().push((name.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    app.run("file.new", json!({"width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.exportAs", json!({"path": "Art.svg", "format": "svg"})).unwrap();
+    app.run("file.export.png", json!({"path": "Art.png", "ppi": 72})).unwrap();
+    app.run("file.export.pdf", json!({"path": "Art.pdf"})).unwrap();
+    app.run("document.exportSelection", json!({"path": "Selection.svg", "format": "svg"})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(recorded_steps(&app).is_empty());
+    let downloads = downloads.borrow();
+    assert_eq!(downloads.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Art.svg", "Art.png", "Art.pdf", "Selection.svg"]);
+    assert!(downloads.iter().all(|(_, bytes)| !bytes.is_empty()));
+}
