@@ -597,6 +597,37 @@ fn keyboard_shortcuts_export_text_writes_the_format_picked_in_its_save_dialog() 
     }
 }
 
+/// In the document portal, which takes only the name its save panel answered, Export Text writes
+/// nothing under a name it had to change (`list` with the sheet picked): the panel opens again in the
+/// answer's folder, suggesting `list.pdf` and offering only the sheet, and its answer is written.
+#[test]
+fn keyboard_shortcuts_export_text_asks_again_for_a_name_the_document_portal_did_not_grant() {
+    let portal = "/run/user/1000/doc/a1b2c3d4";
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let files: Rc<RefCell<Vec<String>>> = Default::default();
+    let f = files.clone();
+    app.services.write = Some(Box::new(move |path: &str, _: &[u8]| {
+        f.borrow_mut().push(path.to_string());
+        Ok(())
+    }));
+    app_frame(&app.ui_ctx.clone().unwrap(), &mut app, false);
+    let _ = app.run("shortcuts.exportText", json!({}));
+    picker.answer_saved(&format!("{portal}/list"), Some(1));
+    settle(&mut app);
+    assert!(files.borrow().is_empty(), "nothing is written under a name the portal did not grant: {:?}", files.borrow());
+    let requests = picker.requests();
+    let [_, again] = requests.as_slice() else { panic!("the save panel opens again: {requests:?}") };
+    assert_eq!(again.file_name.as_deref(), Some("list.pdf"));
+    assert_eq!(again.directory.as_deref(), Some(std::path::Path::new(portal)));
+    assert_eq!(again.filters.iter().map(|f| f.extensions.join(",")).collect::<Vec<_>>(), ["pdf"]);
+    assert!(app.ui.status.contains("list.pdf"), "{}", app.ui.status);
+    picker.answer_saved(&format!("{portal}/list.pdf"), Some(0));
+    settle(&mut app);
+    assert_eq!(files.borrow().as_slice(), [format!("{portal}/list.pdf")]);
+    assert_eq!(picker.requests().len(), 2, "a granted name is written without asking again");
+}
+
 /// Keyboard Shortcuts' Import opens a shortcut set another app saved as text (`.kys`) in a review
 /// over the dialog when its file dialog answers; Cancel shows Keyboard Shortcuts again.
 #[test]
@@ -849,6 +880,57 @@ fn save_changes_answered_by_a_save_dialog_keeps_the_front_document() {
     assert_eq!(picker.written(), ["/art/b.vectorcraft"], "{}", app.ui.status);
     assert_eq!(app.session.documents().iter().map(|d| d.uid).collect::<Vec<_>>(), [uids[0], uids[2]]);
     assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]), "A is in front again");
+}
+
+/// A modified document read from `path`, marked converted (an older native file) or recovered.
+fn converted_or_recovered(app: &mut VectorcraftApp, path: &str, recovered: bool) {
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    st.path = Some(path.into());
+    st.format = "vectorcraft";
+    st.converted = !recovered;
+    st.recovered = recovered;
+}
+
+/// File › Save on a converted or recovered document asks where to save, suggesting its name in its
+/// folder, writes the answer and leaves the document saved there; the file it was read from is
+/// not written (#11305).
+#[test]
+fn save_of_a_converted_or_recovered_document_asks_where_to_save() {
+    for recovered in [false, true] {
+        let mut app = app();
+        let picker = scripted(&mut app);
+        converted_or_recovered(&mut app, "/art/poster.vectorcraft", recovered);
+        asks(&mut app, "file.save");
+        let request = picker.requests().pop().expect("a Save panel");
+        assert_eq!(request.kind, PickKind::Save);
+        assert_eq!(request.file_name.as_deref(), Some("poster.vectorcraft"), "recovered: {recovered}");
+        assert_eq!(request.directory, Some(PathBuf::from("/art")), "recovered: {recovered}");
+        picker.answer_saved("/art/poster 2.vectorcraft", None);
+        settle(&mut app);
+        assert_eq!(picker.written(), ["/art/poster 2.vectorcraft"], "recovered: {recovered}: {}", app.ui.status);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.path.as_deref(), Some("/art/poster 2.vectorcraft"));
+        assert!(!st.is_dirty() && !st.converted && !st.recovered, "recovered: {recovered}");
+    }
+}
+
+/// Closing a modified converted document: Save Changes' Save asks where to save, and the document
+/// closes once the answer is written (#11305).
+#[test]
+fn save_changes_on_a_converted_document_asks_where_to_save() {
+    let mut app = app();
+    let picker = scripted_sheets(&mut app, false);
+    converted_or_recovered(&mut app, "/art/poster.vectorcraft", false);
+    app.run("file.close", json!({"index": 0})).unwrap();
+    let id = top(&app);
+    answer_dialog(&mut app, id, &[], true);
+    assert_eq!(picker.requests().iter().map(|r| r.kind).collect::<Vec<_>>(), [PickKind::Save], "{}", app.ui.status);
+    picker.answer_saved("/art/poster 2.vectorcraft", None);
+    settle(&mut app);
+    assert_eq!(picker.written(), ["/art/poster 2.vectorcraft"], "{}", app.ui.status);
+    assert!(app.session.documents().is_empty(), "the document closed once it was saved");
 }
 
 /// One whole frame of the app (its logic and its window, then the close path the desktop host runs); `close` presses

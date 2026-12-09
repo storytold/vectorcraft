@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, LineCap, LineJoin, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
-use crate::import::data::measured;
+use crate::import::data::{max_data, measured, with_data_limit};
 use crate::import::graphics::{GState, Out, tilings_compared};
-use crate::import::interp::Interp;
+use crate::import::interp::{Interp, max_ops, with_ops_limit};
 use crate::import::obj::Obj;
 use crate::import::{Dsc, import};
 use crate::{EpsOptions, Level, Preview, Raster};
@@ -704,8 +704,8 @@ fn type_becomes_point_type_in_the_font_named() {
 
 #[test]
 fn the_writers_own_output_reads_back() {
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Dash};
-    use vectorcraft_geom::shapes;
     let mut d = Document::new(200.0, 100.0);
     let layer = d.layers[0].id;
     let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 4.0);
@@ -824,9 +824,9 @@ fn embedded_font_programs_are_skipped() {
 /// A document with what the writer writes in its own ways: gradients, type, an image with
 /// transparent pixels, a clipping group, a spot colour, dashes.
 fn rich_doc() -> Document {
+    use craft_geom::{Affine, shapes};
     use vectorcraft_color::{Gradient, GradientGeom, GradientPaint, Swatch};
     use vectorcraft_doc::{Appearance, CharStyle, ImageBlob, ImageObject, TextObject};
-    use vectorcraft_geom::{Affine, shapes};
     let mut d = Document::new(300.0, 200.0);
     let layer = d.layers[0].id;
     let add = |d: &mut Document, n: Node| d.insert(Some(layer), usize::MAX, n).unwrap();
@@ -1282,11 +1282,16 @@ fn read_counting_tilings(body: &str) -> (crate::Imported, u64) {
 }
 
 /// [`read_within`], with how many patterns the tiling pattern lookups compared while reading, and
-/// how many decoded bytes the measuring of images' data left out decoded.
+/// how many decoded bytes the measuring of images' data left out decoded. The reading thread
+/// reads with this thread's data and operation limits ([`with_data_limit`], [`with_ops_limit`]).
 fn read_counting(body: &str, secs: u64) -> (crate::Imported, u64, u64) {
     let (tx, rx) = std::sync::mpsc::channel();
     let ps = eps(body);
-    std::thread::spawn(move || tx.send((import(&ps), tilings_compared(), measured())).ok());
+    let (data, ops) = (max_data(), max_ops());
+    std::thread::spawn(move || {
+        let read = with_ops_limit(ops, || with_data_limit(data, || import(&ps)));
+        tx.send((read, tilings_compared(), measured())).ok()
+    });
     let (read, compared, measured) =
         rx.recv_timeout(std::time::Duration::from_secs(secs)).unwrap_or_else(|_| panic!("reading {body} did not finish"));
     (read.unwrap(), compared, measured)
@@ -1301,7 +1306,7 @@ fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
     let ps = super::program(&file).unwrap();
     let mut doc = Document::new(100.0, 100.0);
     doc.layers.clear();
-    let page = vectorcraft_geom::Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
+    let page = craft_geom::Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, Rect::new(0.0, 0.0, 100.0, 100.0)));
     assert!(it.run().is_ok(), "running {body} failed");
     let found = look(&it);

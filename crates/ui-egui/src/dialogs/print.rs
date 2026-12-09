@@ -33,19 +33,20 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKi
 use craft::ui::patterns::presets::{NamedPresetEvent, PresetError, PresetRow};
 use craft::ui::pickers::{Anchor9, ReferencePoint, ReferencePointLook};
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft::ui::runtime::env::{LengthUnits, UnitKind, WordRows};
 use craft::ui::shell::WindowDialogs;
 use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
+use craft_geom::Rect as DRect;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
-use vectorcraft_geom::Rect as DRect;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PrintArtboards, PrintImage, PrintLayers, PrintOverprints, PrintScaling,
     PrintSettings,
 };
 
 use super::form;
+use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers};
 use crate::{VectorcraftApp, graphics};
 
@@ -55,7 +56,9 @@ pub(crate) const SECTIONS: [&str; 7] = ["General", "Marks and Bleed", "Output", 
 static DEFAULTS: LazyLock<Value> = LazyLock::new(|| serde_json::to_value(PrintSettings::default()).unwrap_or_default());
 
 /// The rows of every section: the keys `form::fields_of` and `form::json_of` map by.
-static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| sections(&Lists::default()).into_iter().flat_map(|s| s.params).collect());
+static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| {
+    sections(&Lists::default(), LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0)).into_iter().flat_map(|s| s.params).collect()
+});
 
 /// Set when the Print Tiling tool placed the pages (`tileOrigin`): the placement is ignored.
 const PLACED: &str = "tileOrigin.placed";
@@ -343,7 +346,7 @@ fn start(
     let media = fields.text("media").map(str::to_string).unwrap_or_default();
     let lists = Lists::of(app, &papers, &media);
     let media: Vec<String> = lists.media.iter().map(|(i, _)| i.clone()).collect();
-    let mut hosted = HostedPrint::new(state, fields, sections(&lists))
+    let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::general_lengths(app)))
         .mode(mode)
         .layout(PrintLayout::Sections)
         .driver(driver)
@@ -518,6 +521,15 @@ pub(super) fn settings(fields: &DialogFields) -> Value {
     Value::Object(nested(p))
 }
 
+/// The words that title File › Print "Print" while the Print dialog is open in Print mode, for the window's shell to
+/// show its dialogs under. The framework titles a dialog in sections "Print Settings". Temporary: this is removed, and
+/// the dialog is titled with `HostedPrint::title`, once the craft-libs pin includes storytold/craft-libs#4891.
+pub(crate) fn title_words(app: &VectorcraftApp) -> Option<WordRows> {
+    app.print_dialog.open.as_ref().filter(|open| open.mode == PrintMode::Print)?;
+    let title = craft::i18n::Word::keyed("printDialog.title", "Print Settings");
+    Some(WordRows::new().row(title, tl!("Print")))
+}
+
 /// The work of the open dialog, once per frame: the printer list, Setup…, the preview, the placement the preview was
 /// dragged to, the presets and OK.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
@@ -658,7 +670,8 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     if papers_changed || (!media.is_empty() && !open.media.contains(&media)) {
         let lists = Lists::of(app, &open.papers.1, &media);
         open.media = lists.media.iter().map(|(i, _)| i.clone()).collect();
-        on(dialogs, |p| p.set_sections(sections(&lists)));
+        let units = crate::canvas::rulers::general_lengths(app);
+        on(dialogs, |p| p.set_sections(sections(&lists, units)));
         ctx.request_repaint();
     }
     // One of the printer's papers: Width and Height hold its size, which is what prints.
@@ -780,6 +793,9 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             p.set_field("__summary.options", options.into());
             p.set_field("__summary.warnings", warnings.into());
             p.set_field("__inks", FieldValue::Json(inks));
+            for (key, on) in bitmap_companions(&d.settings) {
+                p.set_field(key, on.into());
+            }
         });
     }
     // Physical printing waits until the dialog has applied the discovered list.
@@ -1025,10 +1041,9 @@ fn note(key: &str, text: &'static str) -> Param {
     Param::read_only_text(key, "", text).full_width()
 }
 
-/// A length in points, shown in the document's unit.
-fn length(key: &str, label: &'static str) -> Param {
-    // PLAN: the shown unit is the document's general unit; the framework's env supplies it once `Param::length` is written (wg.W21).
-    Param::number(key, label, 0.0, 1.0, 2).length(LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0))
+/// A length stored in points and shown in `units` (the document's General unit).
+fn length(key: &str, label: &'static str, units: LengthUnits) -> Param {
+    Param::number(key, label, 0.0, 1.0, 2).length(units)
 }
 
 /// The ids of the scalings that tile (`tiles`), or that don't.
@@ -1037,13 +1052,27 @@ fn scaling_ids(tiles: bool) -> Vec<&'static str> {
     PrintScaling::ALL.iter().filter(|s| s.tiles() == tiles).map(|s| s.id()).collect()
 }
 
+/// Set by the pump while Print as Bitmap is on for composite output: Advanced › Resolution takes input.
+const BITMAP_ON: &str = "__bitmap.on";
+/// Set by the pump while `advanced.bitmapResolution` is 0: the note on the raster effects resolution shows.
+const BITMAP_AT_DOCUMENT: &str = "__bitmap.atDocument";
+
+/// The values of [`BITMAP_ON`] and [`BITMAP_AT_DOCUMENT`] for the print settings `settings`.
+fn bitmap_companions(settings: &Value) -> [(&'static str, bool); 2] {
+    let composite = settings["output"]["mode"].as_str() != Some(OutputMode::Separations.id());
+    let on = composite && settings["advanced"]["printAsBitmap"].as_bool() == Some(true);
+    // 0, the default, leaves the resolution to the document.
+    let at_document = settings["advanced"]["bitmapResolution"].as_f64().is_none_or(|ppi| ppi == 0.0);
+    [(BITMAP_ON, on), (BITMAP_AT_DOCUMENT, at_document)]
+}
+
 /// A summary line that the pump fills (`key` is a `__` companion of the fields), selectable and named `label`.
 fn shown(key: &'static str, label: &'static str) -> Param {
     Param::custom(key, "", move |ui, fields, _| SelectableText::new(label, fields.text(key).unwrap_or_default()).multiline().show(ui))
 }
 
-/// The sections of the dialog, with the rows of each.
-fn sections(lists: &Lists) -> Vec<PrintSection> {
+/// The sections of the dialog, with the rows of each; its lengths show in `units`.
+fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
     let tiles = scaling_ids(true);
     let flat = scaling_ids(false);
     let separations = OutputMode::Separations.id();
@@ -1068,8 +1097,8 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         flag("skipBlank", tl!("Skip Blank Artboards")).enabled_when_in("artboards", [PrintArtboards::All.id(), PrintArtboards::Range.id()]),
         Param::section(tl!("Media")),
         Param::new("media", tl!("Size:"), ParamKind::choice(media.into_iter().map(|(i, l)| (i, l.into())).collect(), None)),
-        length("width", tl!("Width:")).enabled_when("media", "custom"),
-        length("height", tl!("Height:")).enabled_when("media", "custom"),
+        length("width", tl!("Width:"), units).enabled_when("media", "custom"),
+        length("height", tl!("Height:"), units).enabled_when("media", "custom"),
         Param::section(tl!("Orientation")),
         flag("autoRotate", tl!("Auto-Rotate (turn the paper to each artboard)")),
         pick::<Orientation>("orientation", tl!("Orientation:")).enabled_when("autoRotate", false),
@@ -1088,11 +1117,11 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
             out.response
         })
         .enabled_when_in("scaling", flat.clone()),
-        length("placement.x", "X:").enabled_when_in("scaling", flat.clone()),
-        length("placement.y", "Y:").enabled_when_in("scaling", flat.clone()),
+        length("placement.x", "X:", units).enabled_when_in("scaling", flat.clone()),
+        length("placement.y", "Y:", units).enabled_when_in("scaling", flat.clone()),
         flag(PLACED, tl!("The Print Tiling tool placed the pages (uncheck to place them with the placement again)")).visible_when(PLACED, true),
-        length("tileOrigin.x", "X:").visible_when(PLACED, true),
-        length("tileOrigin.y", "Y:").visible_when(PLACED, true),
+        length("tileOrigin.x", "X:", units).visible_when(PLACED, true),
+        length("tileOrigin.y", "Y:", units).visible_when(PLACED, true),
         pick::<PrintScaling>("scaling", tl!("Scaling:")),
         Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
             let mut parts = [Mixed::Same(fields.number("scale.width")), Mixed::Same(fields.number("scale.height"))];
@@ -1138,13 +1167,13 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
             Ok(())
         })
         .enabled_when_in("scaling", scaling_on),
-        length("overlap", tl!("Overlap:")).enabled_when_in("scaling", tiles.clone()),
+        length("overlap", tl!("Overlap:"), units).enabled_when_in("scaling", tiles.clone()),
         Param::new("tileRange", tl!("Tile Range:"), ParamKind::text("")).enabled_when_in("scaling", tiles.clone()),
         note("tilesNote", tl!("Tiles are numbered across, then down; leave the range empty for every tile.")).visible_when_in("scaling", tiles),
         flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat),
-        length("gutter", tl!("Gutter:")).enabled_when("copiesPerSheet", true),
+        length("gutter", tl!("Gutter:"), units).enabled_when("copiesPerSheet", true),
     ];
-    let marks = marks_and_bleed();
+    let marks = marks_and_bleed(units);
     let output = vec![
         pick::<OutputMode>("output.mode", tl!("Mode:")),
         pick::<Emulsion>("output.emulsion", tl!("Emulsion:")),
@@ -1168,7 +1197,7 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         std::iter::once((String::new(), tl!(SAME_AS_SOURCE).into())).chain(lists.profiles.iter().map(|p| (p.clone(), p.clone().into()))).collect();
     let intents = Intent::ALL
         .iter()
-        .map(|i| (serde_json::to_value(i).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), tl!(i.label()).into()))
+        .map(|i| (serde_json::to_value(i).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), intent_label(*i).into()))
         .collect();
     let color = vec![
         Param::new("color.profile", tl!("Printer profile:"), ParamKind::choice(profiles, None)),
@@ -1183,10 +1212,14 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         .collect();
     let advanced = vec![
         Param::section(tl!("Printer")),
-        length("margin", tl!("Unprintable margin:")),
+        length("margin", tl!("Unprintable margin:"), units),
         note("marginNote", tl!("The edge of the paper the printer can't reach: the art goes inside it, and the preview shows it dashed.")),
         flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite.clone()),
-        note("bitmapNote", tl!("Each page prints as one image, at the document's raster effects resolution.")),
+        Param::number("advanced.bitmapResolution", tl!("Resolution:"), 0.0, 1.0, 0)
+            .bounds(Some(0.0), Some(vectorcraft_pdf::MAX_BITMAP_RESOLUTION))
+            .unit(UnitKind::PixelsPerInch)
+            .enabled_when(BITMAP_ON, true),
+        note("bitmapNote", tl!("Each page prints as one image, at the document's raster effects resolution.")).visible_when(BITMAP_AT_DOCUMENT, true),
         Param::section(tl!("Overprint and Transparency Flattener Options")),
         pick::<PrintOverprints>("advanced.overprints", tl!("Overprints:")).enabled_when_in("output.mode", composite),
         Param::new("advanced.flattenerPreset", tl!("Preset:"), ParamKind::choice(flatteners, None)),
@@ -1212,8 +1245,8 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         .collect()
 }
 
-/// The Marks and Bleed rows: no link between the bleed sides.
-fn marks_and_bleed() -> Vec<Param> {
+/// The Marks and Bleed rows, their lengths shown in `units`: no link between the bleed sides.
+fn marks_and_bleed(units: LengthUnits) -> Vec<Param> {
     // PLAN: the marks' option rows follow the Save PDF dialog's `marks_and_bleeds` (export-w17 deletes it): the kinds, the weights and the bleed.
     let weights: Vec<(String, _)> = [0.125, 0.25, 0.5, 0.75, 1.0].iter().map(|w| (w.to_string(), format!("{w} pt").into())).collect();
     vec![
@@ -1224,13 +1257,13 @@ fn marks_and_bleed() -> Vec<Param> {
         flag("marks.pageInfo", tl!("Page Information")),
         pick::<vectorcraft_pdf::MarkKind>("marks.kind", tl!("Printer's Marks Type:")),
         Param::new("marks.weight", tl!("Trim Mark Weight:"), ParamKind::choice(weights, None)),
-        length("marks.offset", tl!("Offset:")),
+        length("marks.offset", tl!("Offset:"), units),
         Param::section(tl!("Bleeds")),
         flag("bleed.useDocument", tl!("Use document bleed settings")),
-        length("bleed.top", tl!("Top:")).enabled_when("bleed.useDocument", false),
-        length("bleed.bottom", tl!("Bottom:")).enabled_when("bleed.useDocument", false),
-        length("bleed.left", tl!("Left:")).enabled_when("bleed.useDocument", false),
-        length("bleed.right", tl!("Right:")).enabled_when("bleed.useDocument", false),
+        length("bleed.top", tl!("Top:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.bottom", tl!("Bottom:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.left", tl!("Left:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.right", tl!("Right:"), units).enabled_when("bleed.useDocument", false),
     ]
 }
 
@@ -1382,11 +1415,11 @@ pub(super) fn option_label(option: &str) -> String {
     std::iter::once(SECTIONS.get(section).copied().unwrap_or_default().to_string()).chain(keys).collect::<Vec<_>>().join(" › ")
 }
 
-/// Changed options (`{option, value}`) with their choices as the dialog names them
-/// (`tileFull` → "Tile Full Pages").
+/// Changed options (`{option, value}`) with their choices as the dialog names them, in the UI
+/// language (`tileFull` → "Tile Full Pages").
 pub(super) fn labelled(changed: &mut [Value]) {
     fn label<T: Choice>(id: &str) -> Option<&'static str> {
-        T::IDS.iter().position(|i| *i == id).and_then(|i| T::LABELS.get(i)).copied()
+        T::IDS.iter().position(|i| *i == id).and_then(|i| T::LABELS.get(i)).map(|l| tl!(*l))
     }
     for c in changed {
         let Some(id) = c["value"].as_str() else { continue };
@@ -1403,7 +1436,7 @@ pub(super) fn labelled(changed: &mut [Value]) {
             "output.image" => label::<PrintImage>(id),
             "graphics.fonts" => label::<FontDownload>(id),
             "advanced.overprints" => label::<PrintOverprints>(id),
-            "color.intent" => serde_json::from_value::<Intent>(c["value"].clone()).ok().map(|i| i.label()),
+            "color.intent" => serde_json::from_value::<Intent>(c["value"].clone()).ok().map(intent_label),
             _ => None,
         };
         if let Some(l) = named {

@@ -3,6 +3,7 @@ use craft::behavior::{IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::i18n::WordSet as _;
 use craft::theme::{Srgba, Variant};
+use craft::ui::bars::BarEdge;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{CanvasControlWords, TaskBar, TaskBarGrip, TaskBarHang};
@@ -13,9 +14,9 @@ use craft::ui::popover::Popover;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
+use craft_geom::{Point, Rect};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::text::TextKind;
-use vectorcraft_geom::{Point, Rect};
 
 use super::{Ui, VectorcraftApp, json};
 
@@ -279,6 +280,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             items.push((tl!("Image Trace"), "image", TASK_BAR_IMAGE_TRACE, none()));
             items.push((tl!("Crop Image"), "dc-pf-crop", "ui.cropImage", none()));
             items.push((tl!("Remove Background"), "eraser", crate::addons::image::REMOVE_BACKGROUND, none()));
+            items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
         }
         // Direct-selected anchors take the place of a path's Offset Path and Simplify. For them the bar
         // offers Remove, Connect, Cut and Convert to corner or smooth, as the reference app does
@@ -308,6 +310,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             }
         } else if is_trace {
             items.push((tl!("Expand"), "maximize-2", "imageTrace.expand", none()));
+            items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
         } else if is_clip_group {
             items.push((tl!("Edit Clipping Path"), "dc-direct", "object.clippingMask.editMask", none()));
             items.push((tl!("Release Clipping Mask"), "ungroup", "object.clippingMask.release", none()));
@@ -492,6 +495,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         .grip(TaskBarGrip::Bar)
         .member_gap(Gap::Item)
         .hang_gap(TaskBarHang::ClearOfHandles)
+        .edge(BarEdge::Accent)
         .more_rows(more_rows(&offer))
         .show(ui, space.view.rect, |ui, _| {
             for (label, icon, cmd, params) in &offer.actions {
@@ -638,10 +642,11 @@ impl Chip {
 /// (`window.taskBar.actions {action, visible?}`): each action's id, the command its button runs and
 /// the `tool` that command names, if any. An action that is off stays out of the bar, and More
 /// Options does not list it either; turning one off changes only the bar. Every action starts on.
-pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 37] = [
+pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 38] = [
     ("imageTrace", TASK_BAR_IMAGE_TRACE, None),
     ("cropImage", "ui.cropImage", None),
     ("removeBackground", crate::addons::image::REMOVE_BACKGROUND, None),
+    ("conceptToVector", crate::panels::concept_vector::OPEN, None),
     ("removeAnchorPoints", "path.removeAnchors", None),
     ("join", "path.join", None),
     ("cutPath", "path.cutAtAnchors", None),

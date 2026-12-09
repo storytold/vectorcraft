@@ -1257,6 +1257,57 @@ fn the_overflow_menu_of_a_docked_group_is_reached_and_used_from_the_keyboard() {
     assert!(h.strip_has_focus(), "the focus stays on the strip after the pick");
 }
 
+/// A panel picked from a docked group's More tabs menu takes the strip's keyboard focus: the picked tab is the focused
+/// node, Space on the strip keeps that panel shown, and Escape from the menu leaves the focus on the picked tab. A tab
+/// a command shows takes the focus the same way.
+#[test]
+fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
+    use egui::accesskit::Role;
+    use egui::{Key, Modifiers};
+
+    let mut h = Harness::new();
+    let panels =
+        "swatches stroke color gradient character paragraph appearance align pathfinder brushes symbols transparency graphicStyles transform";
+    for panel in panels.split(' ') {
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+    }
+    h.frames(3);
+    assert!(showing(&h.app.ui, "transform"), "the last panel docked onto the group shows");
+    let focused_tab = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::Tab).and_then(|node| node.label()).map(str::to_owned);
+    let menu_focus = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::MenuItem).and_then(|node| node.label()).map(str::to_owned);
+    let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
+    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip");
+
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    h.press(Key::ArrowDown, Modifiers::NONE);
+    let picked = menu_focus(&h).expect("a row has the focus");
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(1);
+    assert!(!showing(&h.app.ui, "transform"), "the picked panel replaces Transform");
+    assert_eq!(focused_tab(&h), Some(picked.clone()), "the picked panel's tab has the focus");
+    h.press(Key::Space, Modifiers::NONE);
+    h.frames(1);
+    assert!(!showing(&h.app.ui, "transform"), "Space on the strip does not show Transform again");
+    let tab = h.nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Tab && n.label() == Some(picked.as_str()));
+    assert_eq!(tab.and_then(|n| n.is_selected()), Some(true), "Space on the strip keeps {picked} selected");
+
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert!(menu_focus(&h).is_some(), "a More tabs menu row has the focus before Escape");
+    h.press(Key::Escape, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(focused_tab(&h), Some(picked), "Escape leaves the focus on the picked tab");
+
+    h.app.run("window.panel.activate", json!({"panel": "transform"})).unwrap();
+    h.frames(1);
+    assert!(showing(&h.app.ui, "transform"), "the command shows Transform");
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert!(menu_focus(&h).is_some(), "a More tabs menu row has the focus before Escape");
+    h.press(Key::Escape, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(focused_tab(&h).as_deref(), Some("Transform"), "Escape leaves the focus on the tab a command showed");
+}
+
 /// A key that a panel's control takes builds the menus' states again: the control can change what a panel menu row
 /// reads without running a command.
 #[test]
@@ -1348,4 +1399,55 @@ fn a_tab_menus_stock_items_start_at_the_panel_items_check_column() {
     assert!(!shown.iter().any(|(t, ..)| t == "New Layer…"), "no Layers rows without a document");
     let within = find(&shown, "Float").1;
     assert!(within < stock.1 - 0.5, "\"Float\" starts {within} into its row with no rows before it, as far as {} after them", stock.1);
+}
+
+/// With Auto-Collapse Iconic Panels on, the popover the Gradient panel's stop chip opens from the panel's flyout leaves
+/// the flyout open while it shows; once it closes, a click away from the flyout still closes it, and a press away from
+/// both closes the popover and the flyout together.
+#[test]
+fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
+    let mut h = Harness::new();
+    h.app.session.prefs.auto_collapse_icon_panels = true;
+    h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#2468ac"}, {"offset": 1, "color": "#e09020"}]);
+    h.app.run("paint.setFill", json!({"keepModel": true, "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    h.app.run("paint.setStroke", json!({"none": true, "focus": false})).unwrap();
+    h.app.select_tool("directSelection");
+    h.app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    h.app.run("window.panel", json!({"panel": "gradient"})).unwrap();
+    h.frames(3);
+    let flyout = h.app.ui.open_panel.clone();
+    assert!(flyout.is_some(), "the Gradient panel opens in its icon column's flyout");
+    let popover = craft::ui::dialog::dialog_id(crate::dialogs::gradient_stop::KIND);
+    let popover_open = |h: &Harness| h.app.dialogs().unwrap().with(|host| host.stack().contains(popover));
+    let chip = h
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Edit the stop"))
+        .find_map(|(_, node)| node.bounds())
+        .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+        .expect("the flyout's stop chip");
+    h.click(chip.center());
+    h.frames(3);
+    assert!(popover_open(&h), "the chip opens the stop popover");
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout stays open while its panel's popover shows");
+    h.press(egui::Key::Escape, Default::default());
+    h.frames(2);
+    assert!(!popover_open(&h), "Escape closes the popover");
+    assert_eq!(h.app.ui.open_panel, flyout, "closing the popover leaves the flyout open");
+    h.click(h.canvas().center());
+    assert_eq!(h.app.ui.open_panel, None, "a click away from the flyout still closes it");
+
+    // With the popover open again, one press away from both closes the popover and the flyout.
+    h.app.run("window.panel", json!({"panel": "gradient"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout opens again");
+    h.click(chip.center());
+    h.frames(3);
+    assert!(popover_open(&h), "the chip opens the stop popover again");
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout stays open while the popover shows");
+    h.click(h.canvas().center());
+    h.frames(2);
+    assert!(!popover_open(&h), "a press away closes the popover");
+    assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
 }

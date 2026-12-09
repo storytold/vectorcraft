@@ -836,7 +836,7 @@ pub(super) fn closed_where_ends_meet(mut path: PathData) -> PathData {
 #[cfg(test)]
 mod closed_ends_tests {
     use super::{PathData, closed_where_ends_meet};
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
 
     /// A path drawn round to its start (the last anchor on the first) is closed there, its first
     /// anchor taking the last one's incoming handle; one whose ends are apart stays open.

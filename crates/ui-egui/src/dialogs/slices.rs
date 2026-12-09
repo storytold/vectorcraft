@@ -425,4 +425,59 @@ mod tests {
         assert!(!ok(&mut app), "no axis is on, so OK is off");
         assert_eq!(app.session.active().unwrap().doc.slices.len(), slices);
     }
+
+    /// The two slice dialogs' key and fields in docs/control-protocol.md.
+    const CONTROL_SLICES: [&str; 3] = [
+        "`ui.inspect` lists both with key null",
+        "`alt`, `cellText`, `background`",
+        "Divide Slices (fields `rows` and `columns`, a count or with `rowsBy` or `columnsBy` `size` a length in pt, null while the axis is off)",
+    ];
+
+    /// The top dialog as `ui.inspect` lists it.
+    fn listed(app: &VectorcraftApp) -> Value {
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::control::inspect(app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the dialog is listed")
+    }
+
+    /// The slice dialogs answered with the requests docs/control-protocol.md gives, sent through the control channel:
+    /// `cellText` sets a slice's cell text, `rows` and `columns` divide, and fields Divide Slices does not list are
+    /// refused.
+    #[test]
+    fn the_documented_slice_dialog_requests_set_their_fields() {
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_SLICES);
+        let mut app = app();
+        app.run("object.slice.options", json!({})).unwrap();
+        assert_eq!(listed(&app).get("key"), Some(&Value::Null), "{}", listed(&app));
+        for (method, params) in [("ui.dialog.set", json!({"field": "cellText", "value": "Cell"})), ("ui.dialog.confirm", json!({}))] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "Slice Options: {method} {params} is refused: {r}");
+        }
+        assert!(!slice_dialog_open(&app));
+        let l = app.run("slice.list", json!({})).unwrap();
+        assert!(l["slices"].as_array().unwrap().iter().any(|s| s["source"] == "object" && s["options"]["text"] == "Cell"), "{l}");
+        app.run("object.slice.divide", json!({})).unwrap();
+        assert_eq!(listed(&app).get("key"), Some(&Value::Null), "{}", listed(&app));
+        for field in ["divideRows", "rowMode", "rowHeight", "divideColumns", "columnMode", "columnWidth"] {
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": 2}));
+            assert_eq!(r["ok"], false, "Divide Slices takes {field}: {r}");
+            assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+        }
+        let fields = json!([
+            {"field": "rowsBy", "value": "count"}, {"field": "rows", "value": 3},
+            {"field": "columnsBy", "value": "count"}, {"field": "columns", "value": 4},
+        ]);
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+        assert_eq!(r["ok"], true, "Divide Slices: {r}");
+        assert!(!slice_dialog_open(&app));
+        let slices = &app.session.active().unwrap().doc.slices;
+        assert_eq!(slices.len(), 12, "3 rows of 4 columns");
+        let mut top_edges: Vec<_> = slices.iter().map(|s| s.rect.y0).collect();
+        top_edges.sort_by(f64::total_cmp);
+        top_edges.dedup();
+        assert_eq!(top_edges.len(), 3, "3 distinct row top edges");
+        let mut left_edges: Vec<_> = slices.iter().map(|s| s.rect.x0).collect();
+        left_edges.sort_by(f64::total_cmp);
+        left_edges.dedup();
+        assert_eq!(left_edges.len(), 4, "4 distinct column left edges");
+    }
 }
