@@ -700,6 +700,9 @@ fn rounded_area_frame_keeps_live_corners_through_anchor_moves_and_noops() {
     s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 20})).unwrap();
     let rounded = text(&s, id);
     let n = undo_len(&s);
+    assert!(s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 0], [0, 999]], "dx": 10, "dy": 5})).is_err());
+    assert_eq!(text(&s, id), rounded);
+    assert_eq!(undo_len(&s), n);
     s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 0]], "dx": 0, "dy": 0})).unwrap();
     assert_eq!(text(&s, id), rounded);
     assert_eq!(undo_len(&s), n);
@@ -729,4 +732,37 @@ fn selected_area_anchor_limits_corner_command_and_relative_mode_is_saved() {
     s.execute("object.setLiveShape", &json!({"id": id.0, "relativeRadii": true, "radius": 15})).unwrap();
     let st = s.doc().unwrap();
     assert!(LiveCorners::of(st.doc.node(id).unwrap()).unwrap().radii_relative());
+}
+
+#[test]
+fn selected_frame_corners_stay_selected_after_the_outline_is_recut() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1], [0, 3]], "mode": "set"})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 10})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+    let st = s.doc().unwrap();
+    let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    assert!(live.radius(1) > 10.0 && live.radius(3) > 10.0);
+    assert_eq!(live.radius(0), 0.0);
+    assert_eq!(live.radius(2), 0.0);
+}
+
+#[test]
+fn text_scale_bake_keeps_the_drawn_rounded_frame() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 20})).unwrap();
+    sel(&mut s, &[id]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 150, "origin": [0, 0]})).unwrap();
+    let before = text(&s, id).area_frame().unwrap();
+    s.execute("type.scaleTextAttributes", &json!({})).unwrap();
+    let after = text(&s, id);
+    assert!(after.frame_corners.is_some());
+    let drawn = after.area_frame().unwrap();
+    assert_eq!(before.anchor_count(), drawn.anchor_count());
+    for ((_, _, old), (_, _, new)) in before.anchors().zip(drawn.anchors()) {
+        assert!(near(old.p, new.p) && near(old.h_in, new.h_in) && near(old.h_out, new.h_out));
+    }
 }

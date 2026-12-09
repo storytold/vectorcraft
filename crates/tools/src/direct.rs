@@ -210,6 +210,8 @@ enum State {
     /// frame anchors), or an anchor of type on a path's path: each object with its anchors.
     TypeArea {
         items: FrameAnchors,
+        /// Base-anchor identities of selected anchors on cut area frames, before a preview recuts them.
+        corners: BTreeMap<NodeId, BTreeSet<usize>>,
         start: Point,
         began: bool,
     },
@@ -218,6 +220,21 @@ enum State {
 /// Anchors of the frames of area type (or of the path of type on a path), each object with its
 /// anchors.
 type FrameAnchors = Vec<(NodeId, Vec<AnchorRef>)>;
+
+fn frame_source_ids(cx: &ToolContext, items: &FrameAnchors) -> BTreeMap<NodeId, BTreeSet<usize>> {
+    items
+        .iter()
+        .filter_map(|(id, refs)| {
+            let node = cx.doc.node(*id)?;
+            if !matches!(&node.kind, NodeKind::Text(t) if t.frame_corners.is_some()) {
+                return None;
+            }
+            let live = vectorcraft_doc::LiveCorners::of(node).filter(|live| live.is_cut())?;
+            let picked: BTreeSet<_> = refs.iter().filter_map(|(si, ai)| live.sources().get(*si)?.get(*ai).copied()).collect();
+            (!picked.is_empty()).then_some((*id, picked))
+        })
+        .collect()
+}
 
 /// What [`DirectSelectionTool::notify`] hears after a press or a marquee selected frame anchors:
 /// the selected objects to keep them with.
@@ -398,7 +415,8 @@ impl DirectSelectionTool {
     /// object is editable area type with selected frame anchors, and no path anchors or ruler
     /// guides are selected. Otherwise the type is selected whole.
     fn frame_anchors(&self, cx: &ToolContext) -> FrameAnchors {
-        let dragging = matches!(self.state, State::TypeArea { began: true, .. });
+        let dragging = matches!(self.state, State::TypeArea { began: true, .. })
+            || matches!(self.state, State::Handle { id, .. } if cx.doc.node(id).is_some_and(is_area_type));
         if self.group
             || self.frame.is_empty()
             || (!dragging && cx.revision != self.frame_revision)
@@ -1139,7 +1157,9 @@ impl Tool for DirectSelectionTool {
         // A mesh point drag ends here too; the `Action::Cancel` below undoes it.
         self.mesh.cancel();
         // The frame anchors or handles a cancelled drag held stay selected.
-        let frame = matches!(self.state, State::TypeArea { .. }) && !self.frame.is_empty();
+        let frame = (matches!(self.state, State::TypeArea { .. })
+            || matches!(self.state, State::Handle { id, .. } if cx.doc.node(id).is_some_and(is_area_type)))
+            && !self.frame.is_empty();
         let kept = self.handle_press.take().filter(|press| press.keeps_picks && matches!(self.state, State::Handle { .. }));
         let handles = matches!(self.state, State::Handles { .. }) || kept.is_some();
         if let Some(press) = kept {
@@ -1306,7 +1326,7 @@ impl Tool for DirectSelectionTool {
             (PointerKind::Drag, State::MoveObject { start, grab, hold, edge, began, .. }) => {
                 self.drag_move_object(cx, ev, p, (start, grab, hold, edge, began))
             }
-            (PointerKind::Drag, State::TypeArea { items, start, began }) => {
+            (PointerKind::Drag, State::TypeArea { items, corners, start, began }) => {
                 let mut out = vec![];
                 let on_path = items.first().and_then(|(id, _)| cx.doc.node(*id)).is_some_and(is_path_type);
                 if !began {
@@ -1318,7 +1338,7 @@ impl Tool for DirectSelectionTool {
                 let d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
                 let cmd = if on_path { "text.reshapePath" } else { "text.reshapeArea" };
                 out.push(Action::Preview(cmd.into(), reshape_params(&items, d)));
-                self.state = State::TypeArea { items, start, began: true };
+                self.state = State::TypeArea { items, corners, start, began: true };
                 out
             }
             (PointerKind::Drag, State::Handles { handle, from, start, items, began }) => {
@@ -1414,13 +1434,7 @@ impl Tool for DirectSelectionTool {
                 | State::SpineSegment { began, .. }
                 | State::TypeArea { began, .. },
             ) => self.release_move(cx, began),
-            (PointerKind::Up, State::Handle { .. } | State::SpineHandle { .. }) => {
-                self.state = State::Idle;
-                self.guides.clear();
-                let mut out = vec![Action::Commit];
-                out.extend(self.pick_clicked_handle());
-                out
-            }
+            (PointerKind::Up, State::Handle { id, .. } | State::SpineHandle { id, .. }) => self.release_single_handle(cx, id),
             (PointerKind::Up, State::Marquee { start, toggle, enclosed, whole, .. }) => self.release_marquee(cx, p, (start, toggle, enclosed, whole)),
             _ => vec![],
         }
@@ -1627,7 +1641,12 @@ impl DirectSelectionTool {
             out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
         }
         let items: FrameAnchors = picked.iter().map(|(id, set)| (*id, set.iter().copied().collect())).collect();
-        self.state = if items.is_empty() { State::Idle } else { State::TypeArea { items, start: p, began: false } };
+        self.state = if items.is_empty() {
+            State::Idle
+        } else {
+            let corners = frame_source_ids(cx, &items);
+            State::TypeArea { items, corners, start: p, began: false }
+        };
         self.frame = picked;
         self.frame_click = (on && !shift).then_some((id, anchor));
         out.push(Action::Notify(FRAME_PICKED.into()));
@@ -1637,7 +1656,8 @@ impl DirectSelectionTool {
     /// Press on area type's frame anchors (a corner, or an edge's two ends) or an anchor of type
     /// on a path's path, of `id`: select the text and get ready to drag `items`.
     fn press_type_area(&mut self, cx: &ToolContext, id: NodeId, items: FrameAnchors, p: Point, shift: bool) -> Vec<Action> {
-        self.state = State::TypeArea { items, start: p, began: false };
+        let corners = frame_source_ids(cx, &items);
+        self.state = State::TypeArea { items, corners, start: p, began: false };
         if cx.selection.contains(id) {
             vec![]
         } else if shift {
@@ -2212,6 +2232,18 @@ impl DirectSelectionTool {
         out.push(Action::Preview("object.transform".into(), params));
         out
     }
+    fn release_single_handle(&mut self, cx: &ToolContext, id: NodeId) -> Vec<Action> {
+        let frame = cx.doc.node(id).is_some_and(is_area_type) && !self.frame.is_empty();
+        self.state = State::Idle;
+        self.guides.clear();
+        let mut out = vec![Action::Commit];
+        out.extend(self.pick_clicked_handle());
+        if frame {
+            out.push(Action::Notify(FRAME_PICKED.into()));
+        }
+        out
+    }
+
     fn release_move(&mut self, cx: &ToolContext, began: bool) -> Vec<Action> {
         let deselect = match self.state {
             State::MoveObject { deselect, .. } => deselect,
@@ -2219,6 +2251,23 @@ impl DirectSelectionTool {
         };
         // The frame anchors a drag moved stay selected.
         let frame = matches!(self.state, State::TypeArea { .. }) && !self.frame.is_empty();
+        let corners = match &self.state {
+            State::TypeArea { corners, .. } if began => corners.clone(),
+            _ => BTreeMap::new(),
+        };
+        for (id, selected) in corners {
+            if let Some(live) = cx.doc.node(id).and_then(vectorcraft_doc::LiveCorners::of) {
+                let mut mapped = BTreeSet::new();
+                for (si, refs) in live.sources().iter().enumerate() {
+                    for (ai, source) in refs.iter().enumerate() {
+                        if selected.contains(source) {
+                            mapped.insert((si, ai));
+                        }
+                    }
+                }
+                self.frame.insert(id, mapped);
+            }
+        }
         self.state = State::Idle;
         self.guides.clear();
         (self.anchor_snap, self.copy_snap, self.move_snap) = (None, None, None);

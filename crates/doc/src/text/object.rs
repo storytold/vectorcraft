@@ -73,7 +73,9 @@ impl TextObject {
         if sx <= 1e-12 || sy <= 1e-12 {
             return false;
         }
-        if matches!(self.kind, TextKind::OnPath { .. }) {
+        // A nonuniform bake would turn a stretched live corner into a different circular cut.
+        // Keep that stretch in the transform, as type on a path does for its bracket positions.
+        if matches!(self.kind, TextKind::OnPath { .. }) || (matches!(self.kind, TextKind::Area { .. }) && self.frame_corners.is_some()) {
             scale.horizontal = 1.0;
             sx = sy;
         }
@@ -463,6 +465,9 @@ impl TextObject {
             && self.xf.determinant().is_finite()
             && self.xf.determinant().abs() >= 1e-12
         {
+            if !refs.iter().all(|&(si, ai)| frame.subpaths.get(si).is_some_and(|sp| ai < sp.anchors.len())) {
+                return false;
+            }
             let mut next = frame.clone();
             let mut corners = Some(live.clone());
             let selected = refs.iter().copied().collect();

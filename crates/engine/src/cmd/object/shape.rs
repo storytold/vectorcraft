@@ -537,7 +537,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                         crate::cmd::typecmd::refresh_bounds(t);
                         continue;
                     }
-                    vectorcraft_doc::corners::set_corners(frame, &mut t.frame_corners, &picked, radius, kind);
+                    recut(frame, &mut t.frame_corners, sel.anchors.get_mut(id), &picked, radius, kind);
                     crate::cmd::typecmd::refresh_bounds(t);
                 }
                 continue;
