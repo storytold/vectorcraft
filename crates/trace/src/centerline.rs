@@ -28,7 +28,7 @@ mod distance;
 mod graph;
 mod thin;
 
-use vectorcraft_geom::{PathData, Point};
+use craft_geom::{PathData, Point};
 
 use crate::Raster;
 use crate::fit;

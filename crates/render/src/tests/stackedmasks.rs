@@ -3,9 +3,9 @@
 //! area they cover, without the art below showing between them.
 
 use crate::*;
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::shapes;
 
 /// An uncompressed 1-bit TIFF, BlackIsZero, of `w` × `h` pixels, black where `black` says.
 fn bilevel_tiff(w: u32, h: u32, black: impl Fn(u32, u32) -> bool) -> Vec<u8> {

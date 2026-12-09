@@ -68,8 +68,55 @@ impl Lane {
             !std::mem::replace(&mut state.running, true)
         };
         if spawn {
-            let state = self.state.clone();
-            jobs.spawn(name, Box::new(move || drain(&state)));
+            let drainer = Drainer { state: Some(self.state.clone()) };
+            jobs.spawn(name, Box::new(move || drainer.run()));
+        }
+    }
+}
+
+/// The job that drains a [`Lane`]. When the host drops the job without running it (a thread that could not
+/// be started), the lane is drained where the job is dropped. When a task panics, the lane is marked idle, so
+/// the next push starts a new drain.
+struct Drainer {
+    /// The lane, until the job runs.
+    state: Option<Arc<Mutex<LaneState>>>,
+}
+
+impl Drainer {
+    fn run(mut self) {
+        if let Some(state) = self.state.take() {
+            drain_guarded(&state);
+        }
+    }
+}
+
+impl Drop for Drainer {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            drain_guarded(&state);
+        }
+    }
+}
+
+/// [`drain`], marking the lane idle when a task panics.
+fn drain_guarded(state: &Mutex<LaneState>) {
+    let mut idle = Idle { state, armed: true };
+    drain(state);
+    idle.armed = false;
+}
+
+/// Marks the lane idle when a task panics out of [`drain`].
+struct Idle<'a> {
+    state: &'a Mutex<LaneState>,
+    armed: bool,
+}
+
+impl Drop for Idle<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.running = false;
         }
     }
 }
@@ -123,6 +170,8 @@ pub struct Job {
     sets: u64,
     /// The status line the job set ("<label>…"); empty when it set none.
     line: String,
+    /// The status generation and text of a print refusal that replaced this job's pending line.
+    failure_note_at: Option<(u64, String)>,
     then: Then,
 }
 
@@ -151,6 +200,8 @@ pub struct Background {
     /// [`crate::state::UiState::status_sets`] right after Cancel Save set its line, or after a save
     /// it reached set the line that followed it; `None` before any Cancel Save.
     pub(crate) save_cancel_line: Option<u64>,
+    /// The completing job's starting generation and pending line, and the refusal's generation.
+    displaced_status: Option<(u64, String, u64)>,
 }
 
 impl Background {
@@ -281,7 +332,19 @@ fn start(
             }),
         );
         let line = status.clone();
-        bg.jobs.push(Job { id, kind, label: label.clone(), doc, progress, hidden: false, started, sets, line, then: Box::new(then) });
+        bg.jobs.push(Job {
+            id,
+            kind,
+            label: label.clone(),
+            doc,
+            progress,
+            hidden: false,
+            started,
+            sets,
+            line,
+            failure_note_at: None,
+            then: Box::new(then),
+        });
         if label.is_empty() {
             return Ok(json!({ "background": true }));
         }
@@ -331,10 +394,21 @@ pub fn wait_all(app: &mut VectorcraftApp) {
     wait_until(app, |_| false);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once on this thread when [`wait_until`] next starts to wait for a job's result, so a test
+    /// lets a held job finish only once the wait has started.
+    pub(crate) static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Apply the jobs' results as they arrive (in the order the jobs were started) until `ready` holds
 /// or no job is left.
 pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> bool) {
     while !ready(app) && !app.background.jobs.is_empty() {
+        #[cfg(test)]
+        if let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take) {
+            waiting();
+        }
         let Some(done) = app.background.results.as_ref().and_then(|(_, rx)| rx.recv().ok()) else {
             // No result can arrive: the jobs can't finish.
             for job in std::mem::take(&mut app.background.jobs) {
@@ -358,24 +432,81 @@ fn finish(app: &mut VectorcraftApp, (id, r): Done) {
 /// the job's own `line` ("<label>…"; empty for a job that set none) and it is still shown. A job's
 /// result goes to the status bar only then: a line set since (by another command or another job)
 /// stays, also when it has the same text as an earlier one.
+/// A print refusal stands in for the pending line it replaced during that job's completion.
 pub(crate) fn status_unchanged(app: &VectorcraftApp, sets: u64, line: &str) -> bool {
     let now = app.ui.status_sets;
-    now == sets || (!line.is_empty() && now == sets.wrapping_add(1) && app.ui.status == line)
+    now == sets
+        || (!line.is_empty() && now == sets.wrapping_add(1) && app.ui.status == line)
+        || app.background.displaced_status.as_ref().is_some_and(|(start, pending, refusal)| *start == sets && pending == line && *refusal == now)
+}
+
+/// Show a print refusal and record which pending line it replaced.
+pub(crate) fn show_print_failure(app: &mut VectorcraftApp, show: impl FnOnce(&mut VectorcraftApp)) {
+    let id = app
+        .background
+        .jobs
+        .iter()
+        .find(|job| {
+            (!job.line.is_empty() && status_unchanged(app, job.sets, &job.line))
+                || job.failure_note_at.as_ref().is_some_and(|(sets, line)| *sets == app.ui.status_sets && *line == app.ui.status)
+        })
+        .map(|job| job.id);
+    show(app);
+    if let Some(id) = id
+        && let Some(job) = app.background.jobs.iter_mut().find(|job| job.id == id)
+    {
+        job.failure_note_at = Some((app.ui.status_sets, app.ui.status.clone()));
+    }
 }
 
 /// Hand a job its result; a failure goes to the status bar (the call that started it returned)
 /// while the status bar still shows the job's own line ([`status_unchanged`]) and the job's
-/// callback set no line of its own.
+/// callback set no line of its own. If a print refusal is still shown in place of the pending line,
+/// the callback can report a new line with the refusal in its notes. A failure without a new line
+/// goes in the refusal's notes.
 fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
-    let Job { label, sets, line, then, .. } = job;
+    let Job { label, sets, line, failure_note_at, then, .. } = job;
     let shown = status_unchanged(app, sets, &line);
     let before = app.ui.status_sets;
-    if let Err(e) = then(app, r)
-        && shown
-        && app.ui.status_sets == before
-    {
-        app.status(format!("{label} failed: {e}"));
+    let refusal = failure_note_at.filter(|(at, status)| *at == before && *status == app.ui.status);
+    let displaced = refusal.as_ref().map(|_| (sets, line, before));
+    let previous = std::mem::replace(&mut app.background.displaced_status, displaced);
+    let result = then(app, r);
+    app.background.displaced_status = previous;
+
+    let Some((_, refusal)) = refusal else {
+        if let Err(e) = result
+            && shown
+            && app.ui.status_sets == before
+        {
+            app.status(format!("{label} failed: {e}"));
+        }
+        return;
+    };
+    let note = if app.ui.status_sets != before {
+        refusal
+    } else if let Err(e) = result {
+        format!("{label} failed: {e}")
+    } else {
+        return;
+    };
+    let status = app.ui.status.clone();
+    let tracked = &mut app.ui.script_print_failure_notes;
+    let mut notes =
+        app.ui.status_notes.take().filter(|(noted, _)| *noted == status || !tracked.is_empty()).map(|(_, notes)| notes).unwrap_or_default();
+    let prepend_status = notes.first() != Some(&status);
+    if prepend_status {
+        notes.insert(0, status.clone());
     }
+    notes.insert(1, note);
+    for (_, index) in tracked {
+        if prepend_status {
+            *index += 2;
+        } else if *index >= 1 {
+            *index += 1;
+        }
+    }
+    app.ui.status_notes = Some((status, notes));
 }
 
 /// The progress window's entry for the first export or save it shows.
@@ -426,3 +557,6 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
         hide: Some(hide),
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -298,7 +298,7 @@ fn outline_key(clip: &Node) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let (path, rule) = crate::effects::clip_outline(clip)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (rule == vectorcraft_geom::FillRule::EvenOdd).hash(&mut h);
+    (rule == craft_geom::FillRule::EvenOdd).hash(&mut h);
     for &el in path.elements() {
         std::mem::discriminant(&el).hash(&mut h);
         let mut put = |p: kurbo::Point| (p.x.to_bits(), p.y.to_bits()).hash(&mut h);

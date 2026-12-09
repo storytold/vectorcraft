@@ -8,9 +8,9 @@
 //! corner on the diagonal through the opposite corner. After a rotation the box stays turned with
 //! the selection, as the Selection tool's does: its handles scale, shear and distort along the selection's own sides.
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag};
@@ -465,7 +465,7 @@ mod tests {
         let mut add = |r: Rect| {
             let id = d.alloc_id();
             let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
-            d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), wide)).unwrap();
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), wide)).unwrap();
             id
         };
         let a = add(Rect::new(100.0, 100.0, 200.0, 200.0));

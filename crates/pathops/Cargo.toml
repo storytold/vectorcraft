@@ -9,7 +9,7 @@ description = "VectorCraft path operations: booleans (Pathfinder), shape builder
 workspace = true
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 kurbo = { workspace = true }
 thiserror = { workspace = true }
 linesweeper = { workspace = true }

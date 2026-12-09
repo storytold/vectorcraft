@@ -2,9 +2,9 @@
 //! a document point covers the same device pixels at every UI Scaling. The Navigator's view box and
 //! tiled panes have their own tests (`panels::navigator`, `canvas::panes`).
 
+use craft_geom::{Affine, Point};
 use egui::{Pos2, vec2};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::{Affine, Point};
 
 use super::*;
 

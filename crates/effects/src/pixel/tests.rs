@@ -1,6 +1,6 @@
+use craft_geom::{Affine, Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::Effect;
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use super::*;
 use crate::{RasterFx, raster_effects};
@@ -12,7 +12,7 @@ fn space(w: usize, h: usize) -> PixelSpace {
         to_doc: Affine::IDENTITY,
         px: 1.0,
         center: Point::new(w / 2.0, h / 2.0),
-        size: vectorcraft_geom::Vec2::new(w, h),
+        size: craft_geom::Vec2::new(w, h),
         channels: Channels::Rgb,
         line: 1.0,
         extent: 0.5 * w.hypot(h),
@@ -152,8 +152,7 @@ fn film_grain_pattern_survives_redraws_moves_resolution_changes_and_tiles() {
     let mut again = src.clone();
     grain.apply(&mut again, w, h, &space(w, h));
     assert_eq!(whole, again);
-    let moved =
-        PixelSpace { to_doc: Affine::translate((17.0, -9.0)), center: space(w, h).center + vectorcraft_geom::Vec2::new(17.0, -9.0), ..space(w, h) };
+    let moved = PixelSpace { to_doc: Affine::translate((17.0, -9.0)), center: space(w, h).center + craft_geom::Vec2::new(17.0, -9.0), ..space(w, h) };
     let mut shifted = src;
     grain.apply(&mut shifted, w, h, &moved);
     assert_eq!(whole, shifted);
@@ -663,17 +662,11 @@ fn radial_blur_turns_about_its_blur_center() {
     // The default center is the object's centre, the same as no center at all.
     assert_eq!(blur(json!({"amount": 60, "centerX": 0.5, "centerY": 0.5}), &space(w, h), &src), blur(json!({"amount": 60}), &space(w, h), &src));
     // Moved 7 pt right and 3 pt down, the object draws the same pixels.
-    let moved =
-        PixelSpace { to_doc: Affine::translate((7.0, 3.0)), center: space(w, h).center + vectorcraft_geom::Vec2::new(7.0, 3.0), ..space(w, h) };
+    let moved = PixelSpace { to_doc: Affine::translate((7.0, 3.0)), center: space(w, h).center + craft_geom::Vec2::new(7.0, 3.0), ..space(w, h) };
     assert_eq!(blur(off.clone(), &moved, &src), d, "the center moves with the object");
     // Drawn at twice the size (two points a pixel), the center lies on the same pixels.
-    let big = PixelSpace {
-        to_doc: Affine::scale(2.0),
-        px: 2.0,
-        center: Point::new(41.0, 41.0),
-        size: vectorcraft_geom::Vec2::new(82.0, 82.0),
-        ..space(w, h)
-    };
+    let big =
+        PixelSpace { to_doc: Affine::scale(2.0), px: 2.0, center: Point::new(41.0, 41.0), size: craft_geom::Vec2::new(82.0, 82.0), ..space(w, h) };
     assert_eq!(blur(off, &big, &src), d, "the center scales with the object");
 }
 
@@ -1017,7 +1010,7 @@ fn lengths_are_document_units() {
             to_doc: Affine::scale(1.0 / scale as f64),
             px: 1.0 / scale as f64,
             center: Point::ZERO,
-            size: vectorcraft_geom::Vec2::ZERO,
+            size: craft_geom::Vec2::ZERO,
             channels: Channels::Rgb,
             line: 1.0,
             extent: 0.0,
@@ -1062,60 +1055,6 @@ fn linear_light_blur_mixes_light_not_values() {
     gaussian_rgba_linear(&mut soft, 30, 30, 2.0);
     for p in soft.as_chunks::<4>().0 {
         assert!(p[0] <= p[3] && p[3] <= 128 && (p[3] < 8 || p[0] + 2 >= p[3]), "{p:?}");
-    }
-}
-
-/// Timings on a 2000 × 2000 raster (`cargo test -p vectorcraft-effects --release -- --ignored
-/// --nocapture pixel_timings`).
-#[test]
-#[ignore]
-fn pixel_timings() {
-    let (w, h) = (2000, 2000);
-    let src = image(w, h, |x, y| [(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8, 255]);
-    let s = PixelSpace {
-        to_doc: Affine::IDENTITY,
-        px: 1.0,
-        center: Point::new(1000.0, 1000.0),
-        size: vectorcraft_geom::Vec2::new(2000.0, 2000.0),
-        channels: Channels::Rgb,
-        line: 1.0,
-        extent: 0.0,
-    };
-    let cases = [
-        ("blur.radial", json!({"quality": "draft"})),
-        ("blur.radial", json!({"quality": "good"})),
-        ("blur.radial", json!({"quality": "best", "method": "zoom"})),
-        ("blur.smart", json!({"quality": "low"})),
-        ("blur.smart", json!({"quality": "high", "radius": 30})),
-        ("sharpen.unsharpMask", json!({"radius": 20})),
-        ("brushStrokes.accentedEdges", json!({"edgeWidth": 14})),
-        ("brushStrokes.angledStrokes", json!({"strokeLength": 50})),
-        ("brushStrokes.crosshatch", json!({"strokeLength": 50, "strength": 3})),
-        ("brushStrokes.darkStrokes", json!({})),
-        ("brushStrokes.inkOutlines", json!({"strokeLength": 50})),
-        ("brushStrokes.spatter", json!({"sprayRadius": 25})),
-        ("brushStrokes.sprayedStrokes", json!({"strokeLength": 20, "sprayRadius": 25})),
-        ("brushStrokes.sumiE", json!({"strokeWidth": 15})),
-        ("pixelate.colorHalftone", json!({"maxRadius": 4})),
-        ("pixelate.crystallize", json!({"cellSize": 3})),
-        ("pixelate.crystallize", json!({"cellSize": 300})),
-        ("pixelate.mezzotint", json!({"type": "grainyDots"})),
-        ("pixelate.pointillize", json!({"cellSize": 3})),
-        ("pixelate.pointillize", json!({"cellSize": 300})),
-        ("texture.craquelure", json!({"crackSpacing": 2})),
-        ("texture.craquelure", json!({"crackSpacing": 100})),
-        ("texture.grain", json!({"grainType": "clumped"})),
-        ("texture.mosaicTiles", json!({"tileSize": 2})),
-        ("texture.patchwork", json!({"squareSize": 0})),
-        ("texture.stainedGlass", json!({"cellSize": 2})),
-        ("texture.texturizer", json!({"texture": "sandstone", "scaling": 50})),
-        ("texture.texturizer", json!({"texture": "burlap"})),
-    ];
-    for (id, p) in cases {
-        let mut d = src.clone();
-        let t = std::time::Instant::now();
-        fx(id, p.clone()).apply(&mut d, w, h, &s);
-        println!("{id} {p}: {:?}", t.elapsed());
     }
 }
 
