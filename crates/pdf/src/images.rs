@@ -257,10 +257,20 @@ fn decoded_oversize(bytes: &[u8]) -> Result<DynamicImage, bool> {
 
 /// `img` scaled down to the pixels that are written ([`fit_size`]), each new pixel the mean of
 /// the old ones it covers ([`Resample::Average`]): filtered resampling would hold the whole image
-/// again as floats. `img` itself when it has no more pixels than that.
+/// again as floats. `img` itself when it has no more pixels than that. A grey image stays grey.
 fn fitted(img: DynamicImage) -> DynamicImage {
     let (w, h) = fit_size((img.width(), img.height()), max_embed_pixels());
-    resized(img, w, h, Resample::Average)
+    let grey = !img.color().has_color();
+    match resized(img, w, h, Resample::Average) {
+        // Averaged with clear pixels, a grey image comes back as RGBA whose red, green and blue
+        // are the same grey: kept as that grey and alpha.
+        DynamicImage::ImageRgba8(rgba) if grey => {
+            let (w, h) = rgba.dimensions();
+            let samples = rgba.as_raw().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[3]]).collect();
+            image::GrayAlphaImage::from_raw(w, h, samples).map_or(DynamicImage::ImageRgba8(rgba), DynamicImage::ImageLumaA8)
+        }
+        other => other,
+    }
 }
 
 /// The most bytes an ICC profile carried by an image is written or read with (16 MiB).

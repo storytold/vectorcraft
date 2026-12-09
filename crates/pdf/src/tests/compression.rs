@@ -419,6 +419,22 @@ fn an_image_scaled_down_to_fit_follows_the_compression_and_output_settings() {
     assert_eq!(image_size(&r.bytes), (100, 100), "resampled to 100 ppi");
 }
 
+/// A grey image with clear pixels scaled down to fit stays grey with its alpha, so the gray profile
+/// it carries still converts: converted to sRGB, it is written gray with a soft mask, not left out.
+#[test]
+fn a_grey_image_with_clear_pixels_scaled_down_to_fit_stays_grey() {
+    let mut grey = colour().to_luma_alpha8();
+    for x in 0..grey.width() {
+        grey.put_pixel(x, 0, image::LumaA([0, 0]));
+    }
+    let png = tagged(&DynamicImage::ImageLumaA8(grey), &gray_profile(&[0x01CD]), ImageFormat::Png);
+    let to_srgb = json!({"output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB}});
+    let r = export_within(300 * 300, &doc(png, "image/png"), to_srgb);
+    let images = image_spaces(&r.bytes);
+    assert!(images.len() == 1 && images[0].space == "DeviceGray" && images[0].smask, "{images:?}, {:?}", r.warnings);
+    assert_eq!(image_size(&r.bytes), (300, 300));
+}
+
 /// An image of more pixels than are written that can't be scaled down is left out, and the
 /// warning gives its size as the cause: one whose pixels are beyond the allowance Open and Place
 /// decode within, and one within it whose file is too short to hold the pixels its header
