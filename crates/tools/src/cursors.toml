@@ -580,7 +580,7 @@ look = "Arrow with a wavy tapered-stroke badge and width handle across the swell
 [[cursor]]
 id = "WidthAdd"
 group = "Width, blend, slice and shape builder"
-shown_when = ["The Width tool over a stroke, away from its width points (a drag or an Alt+Shift-click adds one)."]
+shown_when = ["The Width tool over a stroke, away from a width point's centre and handle ends (a drag adds a point; an Alt+Shift-click adds one if that path position does not already have one)."]
 hotspot = "The arrow's tip."
 look = "The Width cursor with a plus."
 
