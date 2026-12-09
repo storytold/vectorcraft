@@ -251,8 +251,8 @@ fn cmyk_images_with_odd_samples_open_in_rgb_with_a_warning() {
 
 /// An Indexed image whose palette is CMYK keeps its palette's ink amounts, as a CMYK image does:
 /// at 8 bits a sample and packed in fewer, with the palette in a string or in a stream, its base
-/// DeviceCMYK or ICC-based with four components, and with a Decode array that runs the index
-/// backwards. An Indexed image with an RGB palette still opens in RGB.
+/// DeviceCMYK or ICC-based with four components (whose profile it keeps), and with a Decode array
+/// that runs the index backwards. An Indexed image with an RGB palette still opens in RGB.
 #[test]
 fn indexed_images_with_a_cmyk_palette_keep_their_ink_amounts() {
     let palette: Vec<u8> = [[255, 0, 0, 0], [0, 255, 255, 0], [0, 0, 0, 128], [51, 102, 0, 26]].concat();
@@ -267,7 +267,8 @@ fn indexed_images_with_a_cmyk_palette_keep_their_ink_amounts() {
         // ICC-based with four components (object 9), the Decode array reversing the samples' range.
         (indexed(&format!("[/Indexed [/ICCBased 9 0 R] 3 <{hex}>]"), 8, "/Decode [255 0]"), vec![255, 254, 253, 252]),
     ];
-    let source = pdf_with_images(&images, &[stream("", &palette), stream("/N 4", b"")]);
+    let icc = cmyk_profile(|_| {});
+    let source = pdf_with_images(&images, &[stream("", &palette), stream("/N 4", &icc)]);
     let r = import_with_report(&source, &ImportOptions::default()).unwrap();
     let b = blobs(&r.document);
     assert_eq!(b.len(), 3, "{:?}", r.warnings);
@@ -275,6 +276,8 @@ fn indexed_images_with_a_cmyk_palette_keep_their_ink_amounts() {
         assert_eq!(blob.mime, "image/tiff", "image {i}: {:?}", r.warnings);
         assert_eq!(blob.cmyk().unwrap().data, palette, "image {i}");
     }
+    // The ICC-based base's profile stays with the image; the DeviceCMYK ones have none to keep.
+    assert_eq!(b.iter().map(|blob| blob.cmyk_icc_profile().map(|p| p.to_vec())).collect::<Vec<_>>(), [None, None, Some(icc)]);
     let rgb = (indexed("[/Indexed /DeviceRGB 1 <FF00000000FF>]", 8, ""), vec![0, 1, 1, 0]);
     let r = import_with_report(&pdf_with_images(&[rgb], &[]), &ImportOptions::default()).unwrap();
     assert_eq!(blobs(&r.document)[0].mime, "image/png");

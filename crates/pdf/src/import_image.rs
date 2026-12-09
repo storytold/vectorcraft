@@ -210,11 +210,15 @@ fn cmyk_palette(d: &Dict<'_>) -> Option<CmykPalette> {
 /// An Indexed image whose palette is CMYK ([`cmyk_palette`]) in CMYK: each pixel its palette
 /// entry's inks, the Decode array applied to the index, as a CMYK TIFF with the base's profile (a
 /// DeviceCMYK base takes `intent`, as a DeviceCMYK image does). `Ok(None)` for any other image and
-/// for one an image codec decodes (it opens in RGB, as before), `Err` (a warning) when its samples
-/// can't be read.
+/// for one an image codec decodes (it opens in RGB, as before, and isn't decoded here first), `Err`
+/// (a warning) when its samples can't be read.
 fn indexed_cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8]>) -> Result<Option<ImageBlob>, &'static str> {
     let d = st.dict();
     let Some(palette) = cmyk_palette(d) else { return Ok(None) };
+    // Such an image isn't cached as CMYK, so a decode here would be repeated each time it is drawn.
+    if st.filters().iter().any(|f| matches!(f, Filter::DctDecode | Filter::JpxDecode | Filter::Jbig2Decode | Filter::CcittFaxDecode)) {
+        return Ok(None);
+    }
     let bpc = d.get::<u8>(key(d, b"BitsPerComponent", b"BPC")).unwrap_or(8);
     if !matches!(bpc, 1 | 2 | 4 | 8) {
         return Err(UNREAD);
