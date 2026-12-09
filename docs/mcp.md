@@ -12082,7 +12082,7 @@ Documents) shows one document under its tab again and returns `{tiled: false}`. 
 `window.arrange.floatInWindow` (Window › Arrange › Float in Window) moves the current document
 out of the tab strip into a floating window of its own, `window.arrange.floatAllInWindows` (Float All in Windows) does
 so for every tabbed document, and `window.arrange.cascade` (Cascade) floats every document and stacks the windows 30 pt
-apart from the upper left of the document area; each returns `{floating}`, the floating documents' indices. On the
+apart from the upper left of the document area (the upper right in a right-to-left interface); each returns `{floating}`, the floating documents' indices. On the
 desktop each window is an OS window; on the web, on Wayland and while the control channel is attached (`--control`),
 it is a window inside the app's window, so `ui.click`, `ui.drag` and `ui.screenshot` reach it. The current
 document's window holds the canvas, and a press in another document's window makes its document the current one.
@@ -13153,6 +13153,11 @@ centered where the view was and goes where new art went (the current layer, the 
 Inside drew into), and Paste in Front and Paste in Back paste next
 to the objects selected when it was given (a second paste given before the first is pasted goes next to the first).
 A Copy or Cut made meanwhile keeps the internal clipboard it made. `edit.paste*` over MCP and scripts reads the bitmap at once.
+When another app's copy is on the clipboard but can't be read (a bitmap over the size limit or one that can't be
+decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste pastes
+nothing, not the internal clipboard, records no undo step, and the status bar
+shows `Couldn't paste from the clipboard: what was copied could not be read`. When the picture's address is on the
+clipboard beside it, the address pastes as text instead.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
@@ -14238,7 +14243,11 @@ preferences, the tool settings and media size under the machine.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
-`first`, or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
+`first`, shown as Cutter for This Machine, sends to the one connected cutter with the USB ids that `cut.machines`
+gives the machine the job is written for. Send fails when no cutter is connected by USB. If cutters are connected,
+Send fails and asks for the cutter to be chosen when the machine list gives the machine no USB ids or when none or
+several of the connected cutters have the machine's ids;
+or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
 `cut.machines` (a device with Roland DG's vendor id 0B75 or the CAMEO 5 Alpha line's 3844 is listed only when its
 product id is in the table) connected when the dialog opened, each named by the
 product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and
