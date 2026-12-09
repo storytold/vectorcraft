@@ -756,8 +756,7 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
                         line.push(n);
                         kids = n.children().map_or(&[][..], Vec::as_slice);
                     }
-                    // A clipping path is its group's first child, found by place, not by id.
-                    let clip = (1..line.len()).find(|&k| line[k - 1].clips() && at[k] == 0);
+                    let clip = (1..line.len()).find(|&k| line[k - 1].clipping_path_index() == Some(at[k]));
                     if let Some(k) = clip {
                         #[cfg(test)]
                         REMOVE_ALL_VISITS.with(|v| v.set(v.get() + 1));
@@ -783,8 +782,7 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         // Type is laid out only inside a mask that loses a path; no other outline decides a refusal.
         let mut in_mask = std::collections::HashSet::new();
         for n in &nodes {
-            if n.clips()
-                && let Some(mask) = n.children().and_then(|k| k.first())
+            if let Some(mask) = n.clipping_path()
                 && affected.contains(&mask.id)
             {
                 let mut stack = vec![mask];
@@ -819,9 +817,8 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
                     }
                     _ => false,
                 };
-            // A clipping group's outline is its first member's alone.
             let inner =
-                if n.clips() { kids.first().is_some_and(|k| geometry.contains(&k.id)) } else { kids.iter().any(|k| geometry.contains(&k.id)) };
+                if n.clips() { n.clipping_path().is_some_and(|k| geometry.contains(&k.id)) } else { kids.iter().any(|k| geometry.contains(&k.id)) };
             if n.visible && ((shape && !going.contains(&n.id)) || inner) {
                 geometry.insert(n.id);
             }
@@ -834,10 +831,10 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
                 vectorcraft_render::effects::reshaped_clip_outline(m).is_some_and(|o| !o.is_some_and(|(bp, rule)| fills(&bp, rule)))
             };
             if n.clips()
-                && let Some(mask) = kids.first()
+                && let Some((mask, mut clipped)) = vectorcraft_doc::split_clipping_path(kids)
                 && affected.contains(&mask.id)
                 && (!geometry.contains(&mask.id) || (reshaped_empty(&without(mask, &going, &affected)) && !reshaped_empty(mask)))
-                && kids.iter().skip(1).any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+                && clipped.any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
                 && masks.len() < 20
             {
                 masks.push(mask.id.0);

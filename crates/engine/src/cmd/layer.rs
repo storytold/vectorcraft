@@ -129,7 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reorder",
             [],
             None,
-            "{id, parent?: id (null = top level), index} put a row at `index` (0 = bottom) of `parent` (layers only at the top level or in layers; the clipping path of a clip group or clipping layer stays at its bottom: it does not move until the mask is released, and a row put below it goes just above it; a path other than a clip group's or clipping layer's clipping path also goes into a shown, unlocked compound path whose layer and groups are shown and unlocked and that is not on a locked artboard (unless it is new art there that is still selected), and gives up its own paint (the compound path becomes pixel-aligned when the path or the compound path it leaves was), and an empty compound path takes the paint the first path that goes in was drawn with; a path that leaves a compound path for a layer or a group takes its paint and pixel alignment; an Intertwine group takes and gives up members as layer.move does), deselecting every selected object left hidden or locked (the key object too); a Live Paint group or its paths take a row as layer.move does",
+            "{id, parent?: id (null = top level), index} put a row at `index` (0 = bottom) of `parent` (layers only at the top level or in layers; moving the mask among its siblings retains its clipping role; moving it outside releases the clip; a path also goes into a shown, unlocked compound path whose layer and groups are shown and unlocked and that is not on a locked artboard (unless it is new art there that is still selected), and gives up its own paint (the compound path becomes pixel-aligned when the path or the compound path it leaves was), and an empty compound path takes the paint the first path that goes in was drawn with; a path that leaves a compound path for a layer or a group takes its paint and pixel alignment; an Intertwine group takes and gives up members as layer.move does), deselecting every selected object left hidden or locked (the key object too); a Live Paint group or its paths take a row as layer.move does",
             has_doc,
             move_node
         ),
@@ -1007,25 +1007,12 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
         if !matches!(n.kind, NodeKind::Path { guide: false, .. }) {
             return Err(bad(C, "a compound path holds only paths"));
         }
-        // A clip group's or clipping layer's clipping path stays where it is: without it, the
-        // next object up would become the clipping path.
-        if d.position(id).is_some_and(|(from, i, _)| i == 0 && from.and_then(|f| d.node(f)).is_some_and(Node::clips)) {
-            return Err(bad(C, "a clipping path does not go into a compound path; release the clipping mask first"));
-        }
         if !d.is_editable(c.id) {
             return Err(bad(C, "the compound path is hidden or locked"));
         }
     } else if !accepts(d, parent, n) {
         return Err(bad(C, "layers go only at the top level or in layers, objects in layers and groups"));
     }
-    // The clipping path stays at the bottom of its clip group or clipping layer.
-    let from = d.parent_of(id);
-    let clips = |p: Option<NodeId>| p.and_then(|p| d.node(p)).filter(|p| p.clips());
-    let is_mask = clips(from).and_then(Node::children).and_then(|c| c.first()).is_some_and(|c| c.id == id);
-    if is_mask && (parent != from || index != 0) {
-        return Err(bad(C, "the clipping path stays at the bottom of its clip group; release the clipping mask first"));
-    }
-    let index = if !is_mask && clips(parent).and_then(Node::children).is_some_and(|c| c.iter().any(|c| c.id != id)) { index.max(1) } else { index };
     // An empty compound path takes the paint of the first path that goes into it: the path's own,
     // or the paint of the compound path it leaves, which is what painted it.
     let from_compound = d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));

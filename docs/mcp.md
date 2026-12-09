@@ -3290,14 +3290,9 @@ through `$`:
   on the copy the same way; without one, the copy stays where `edit.duplicate` puts it. The relative object is a page item or a layer of the same
   document; `ElementPlacement.INSIDE` and `PLACEATBEGINNING` (the default) put the object on top of a layer's, a
   group's or a compound path's contents, `PLACEATEND` under them (a compound path takes only paths), `PLACEBEFORE`
-  directly above the relative object and `PLACEAFTER` directly below it. A move that leaves the object where it is runs no command. The clipping path of a clip group or clipping layer stays at its bottom: `PLACEATEND` puts the
-  object directly above the clipping path, and `PLACEAFTER` with the clipping path as the relative object throws
-  `an object cannot go below a clipping mask` and moves or copies nothing (VectorCraft's own rule). The exceptions
-  are `mask.move(mask, ElementPlacement.PLACEAFTER)` on the clipping path itself, `mask.move(art,
-  ElementPlacement.PLACEAFTER)` with the object directly above it and `mask.move(group, ElementPlacement.PLACEATEND)`
-  with its own clip group, which succeed and leave the document unchanged;
-  `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. Any other place for the clipping path, such as
-  `INSIDE` or `PLACEATBEGINNING` of its own clip group, throws the `node.move` error below and moves nothing. Moving a tracing's visible,
+  directly above the relative object and `PLACEAFTER` directly below it. A move that leaves the object where it is runs no command.
+  Moving a clipping path within its clip group or layer preserves its role. Moving it outside releases the clip.
+  A copy of the clipping path alone is plain art. Moving a tracing's visible,
   unlocked source image (`TracingObject.sourceArt`) out of its tracing throws `a tracing's source image cannot leave
   its tracing` and changes nothing; a hidden source image (the default) throws `Cannot move`. Moving or duplicating
   an image to the bottom of an ordinary group named `Image Trace` throws `Only Image Trace can make a tracing` before
@@ -3568,8 +3563,8 @@ through `$`:
   `showPresets`, and `Document.exportPerspectiveGridPreset` and `importPerspectiveGridPreset`, throw an error that
   says they are not available yet.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
-  default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
-  index 0 puts it directly above the clipping path; in an Image Trace object, index 0 is refused and changes nothing,
+  default: the current layer), on top of its contents or at `index` (0 is the bottom.
+  In an Image Trace object, index 0 is refused and changes nothing,
   since the source image stays at the bottom, and index 1 puts it directly above the source image), as one undo step
   named Group, and
   gives `{id}`. With `compound: true` it adds an empty compound path instead, as one undo step named Compound Path.
@@ -3579,11 +3574,10 @@ through `$`:
   Explicit `null` is refused for `parent`, `index` and `compound`.
   The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path (its layer and
   groups shown and unlocked too, and not on a locked artboard unless it is new art there that is still selected), where the path
-  gives up its own paint (a clip group's or clipping layer's clipping path is refused until its mask is released), and an empty compound path takes the paint the first path that goes in was drawn with. A
+  gives up its own paint. An empty compound path takes the paint the first path that goes in was drawn with. A
   path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint and pixel
-  alignment, and a pixel-aligned compound path snaps a path it takes to the pixel grid. `node.move` leaves the
-  clipping path of a clip group or clipping layer at its bottom: it refuses to move the clipping path until the mask
-  is released, and puts a row given index 0 there directly above the clipping path.
+  alignment, and a pixel-aligned compound path snaps a path it takes to the pixel grid. Moving a clipping path
+  among its siblings retains the mask. Moving the clipping path out releases the clip.
 - `app.preferences` (https://ai-scripting.docsforadobe.dev/jsobjref/Preferences/) has `getBooleanPreference(key)`,
   `getIntegerPreference(key)`, `getRealPreference(key)`, `getStringPreference(key)`, the four matching `set…(key,
   value)` and `removePreference(key)`. The key `ShowExternalJSXWarning` is the preference `showExternalScriptWarning`.

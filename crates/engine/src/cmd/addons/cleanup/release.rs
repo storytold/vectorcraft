@@ -284,11 +284,7 @@ fn shows_on(locks: &LockedArtboards<'_>, n: &Node) -> bool {
 
 /// Whether `id` is in the clipping mask subtree of a clipping group or layer.
 fn in_clipping_mask(d: &Document, id: NodeId) -> bool {
-    d.ancestry(id).is_some_and(|chain| {
-        chain
-            .windows(2)
-            .any(|pair| d.node(pair[0]).is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == pair[1])))
-    })
+    d.ancestry(id).is_some_and(|chain| chain.windows(2).any(|pair| d.node(pair[0]).and_then(Node::clipping_path).is_some_and(|c| c.id == pair[1])))
 }
 
 fn release_all(s: &mut Session, p: &Value) -> Result<Value> {

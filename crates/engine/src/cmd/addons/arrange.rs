@@ -891,7 +891,7 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
         .filter_map(|id| {
             let parent = d.parent_of(*id)?;
             let container = d.node(parent)?;
-            if container.clips() && container.children().and_then(|c| c.first()).is_some_and(|c| c.id == *id) {
+            if container.clipping_path().is_some_and(|c| c.id == *id) {
                 return None;
             }
             let b = effects::preview::visual_bounds(&symbols.unmeasured(), d.node(*id)?)?;

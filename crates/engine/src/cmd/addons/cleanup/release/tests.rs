@@ -784,7 +784,7 @@ fn release_all_keeps_a_direct_target_inside_a_compound_clipping_mask() {
         } else {
             clip_group(&mut s, &[art, mask])
         };
-        assert_eq!(node(&s, container).unwrap().children().unwrap()[0].id, mask);
+        assert_eq!(node(&s, container).unwrap().clipping_path().map(|c| c.id), Some(mask));
         let before = s.doc().unwrap().doc.clone();
         let steps = undo_steps(&s);
         for named in [false, true] {

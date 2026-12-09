@@ -2099,8 +2099,7 @@ pub(crate) fn copy_above(d: &mut Document, roots: &[NodeId], change: impl FnMut(
 }
 
 /// [`copy_above`], with each copy directly below its original, in the same parent, when `below`
-/// is true. The clipping path of a clip group or a clipping layer stays the bottom child: its copy
-/// goes directly above it.
+/// is true.
 pub(crate) fn copy_beside(
     d: &mut Document,
     roots: &[NodeId],
@@ -2110,10 +2109,8 @@ pub(crate) fn copy_beside(
     let paths = d.index_paths(roots.iter().copied());
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
     found.sort_unstable();
-    // The bottom child of a parent that clips is its clipping path.
-    let clips_at = |d: &Document, up: &[usize], i: usize| i == 0 && !up.is_empty() && d.node_at(up).is_some_and(Node::clips);
     let out = if found.windows(2).all(|w| !w[1].starts_with(w[0])) {
-        let (mut copies, mut above) = (Vec::with_capacity(roots.len()), vec![]);
+        let mut copies = Vec::with_capacity(roots.len());
         let mut out = Vec::with_capacity(roots.len());
         for id in roots {
             let Some(p) = paths.get(id) else { continue };
@@ -2121,14 +2118,14 @@ pub(crate) fn copy_beside(
             let mut c = d.reid(&n);
             change(d, &n, &mut c);
             out.push(c.id);
-            let on_floor = below && p.split_last().is_some_and(|(i, up)| clips_at(d, up, *i));
-            if !below || on_floor { above.push((*id, vec![c])) } else { copies.push((*id, vec![c])) }
+            copies.push((*id, vec![c]));
         }
         if !copies.is_empty() {
-            d.insert_below(copies)?;
-        }
-        if !above.is_empty() {
-            d.insert_beside(above, false)?;
+            if below {
+                d.insert_below(copies)?;
+            } else {
+                d.insert_beside(copies, false)?;
+            }
         }
         out
     } else {
@@ -2138,8 +2135,7 @@ pub(crate) fn copy_beside(
             let Some(n) = d.node(*id).cloned() else { continue };
             let mut c = d.reid(&n);
             change(d, &n, &mut c);
-            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(Node::clips));
-            out.push(d.insert(par, if below { idx.max(floor) } else { idx + 1 }, c)?);
+            out.push(d.insert(par, if below { idx } else { idx + 1 }, c)?);
         }
         out
     };

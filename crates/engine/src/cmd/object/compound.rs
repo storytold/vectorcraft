@@ -284,11 +284,10 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
     ok()
 }
 
-/// Whether `id` is a path marked as a clipping path that clips nothing: not the bottom child of a
-/// clip group or clipping layer. A paste made one before #9227; the path commands skip it.
+/// Whether `id` is marked as a clipping path without being its parent's mask.
 fn stray_clipping_path(d: &Document, id: NodeId) -> bool {
     let marked = d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. }));
-    marked && !d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
+    marked && !d.parent_of(id).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|n| n.id == id)
 }
 
 /// Selects the clipping path (`mask`) or the clipped contents of every selected clip group (or of the

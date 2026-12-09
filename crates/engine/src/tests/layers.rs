@@ -1021,29 +1021,23 @@ fn moves_are_validated() {
     assert_eq!(parent(&s, sub), None);
 }
 
-/// `node.move` keeps a clip group's clipping path at its bottom: the path does not leave the group
-/// or move up in it, and a row moved to index 0 goes directly above it.
+/// Moving ordinary art or the mask by index keeps the mask until it leaves the group.
 #[test]
-fn node_move_keeps_a_clip_groups_clipping_path_at_the_bottom() {
+fn node_move_keeps_mask_identity_until_it_leaves_the_group() {
     let mut s = session();
-    let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 30.0), rect(&mut s, 60.0));
+    let (a, b, mask) = (rect(&mut s, 0.0), rect(&mut s, 30.0), rect(&mut s, 60.0));
     let layer = parent(&s, a).unwrap();
-    run(&mut s, "select.set", json!({"ids": [a.0, b.0, c.0]}));
-    let g = id(&run(&mut s, "object.clippingMask.make", json!({})));
-    let before = children(&s, g);
-    let mask = before[0];
-    for p in [json!({"id": mask.0, "parent": layer.0, "index": 0}), json!({"id": mask.0, "parent": g.0, "index": 2})] {
-        let err = s.execute("node.move", &p).unwrap_err().to_string();
-        assert!(err.contains("clipping path stays at the bottom"), "{p}: {err}");
-        assert_eq!(children(&s, g), before, "{p}");
-    }
-    run(&mut s, "node.move", json!({"id": mask.0, "parent": g.0, "index": 0}));
-    assert_eq!(children(&s, g), before, "the clipping path stays where it is");
-    let d = rect(&mut s, 90.0);
-    run(&mut s, "node.move", json!({"id": d.0, "parent": g.0, "index": 0}));
-    assert_eq!(children(&s, g)[..2], [mask, d], "the row goes directly above the clipping path");
-    run(&mut s, "node.move", json!({"id": before[2].0, "parent": g.0, "index": 0}));
-    assert_eq!(children(&s, g)[..2], [mask, before[2]]);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0, mask.0]}));
+    let group = id(&run(&mut s, "object.clippingMask.make", json!({})));
+    assert_eq!(children(&s, group), [a, b, mask]);
+    run(&mut s, "node.move", json!({"id": b.0, "parent": group.0, "index": 0}));
+    run(&mut s, "node.move", json!({"id": mask.0, "parent": group.0, "index": 1}));
+    assert_eq!(children(&s, group), [b, mask, a]);
+    assert_eq!(s.doc().unwrap().doc.node(group).unwrap().clipping_path().map(|c| c.id), Some(mask));
+    run(&mut s, "node.move", json!({"id": mask.0, "parent": layer.0, "index": 0}));
+    assert_eq!(children(&s, group), [b, a]);
+    assert!(!s.doc().unwrap().doc.node(group).unwrap().clips());
+    assert_eq!(parent(&s, mask), Some(layer));
 }
 
 /// The Layers panel's commands refuse a switch given as text or as another value that is not true
