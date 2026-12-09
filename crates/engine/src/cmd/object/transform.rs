@@ -33,6 +33,33 @@ fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     b.map(|b| b.center()).ok_or_else(|| EngineError::Other("selection has no bounds".into()))
 }
 
+/// [`origin_of`] for `object.rotate`: with no `origin` given and `pivot` "shape" (the default), a
+/// single live rectangle, ellipse, polygon or star turns about the center it was drawn about
+/// ([`vectorcraft_doc::LiveShape::center`], where its center point is drawn), unless direct-selected
+/// anchors or ruler guides turn with it; the journal then notes `pivot: "shape"`. `pivot` "box", and
+/// a saved step without `pivot` (recorded before it), turn about the bounding box's center.
+fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
+    let pivot = choice(p, "object.rotate", "pivot", &["shape", "box"])?;
+    let shape = pivot == Some("shape") || (pivot.is_none() && !s.replaying());
+    if shape
+        && point_param(p, "origin").is_none()
+        && let [id] = ids
+    {
+        let st = s.doc()?;
+        let anchors = !bool_or(p, "copy", false) && effects::preview::anchor_bounds_with(&st.selection, &st.doc, s.bounds_measure()).is_some();
+        let guides = p.get("ids").is_none_or(Value::is_null) && transforms_objects(p) && !editable_guides(s)?.is_empty();
+        let center = st.doc.node(*id).and_then(Node::live_shape).and_then(vectorcraft_doc::LiveShape::center);
+        if !anchors
+            && !guides
+            && let Some(c) = center.filter(|c| c.x.is_finite() && c.y.is_finite())
+        {
+            s.note_journal("pivot", json!("shape"));
+            return Ok(c);
+        }
+    }
+    origin_of(s, p, ids)
+}
+
 /// The selected ruler guides that a transform changes: those that can be edited.
 fn editable_guides(s: &Session) -> Result<Vec<vectorcraft_doc::Guide>> {
     let st = s.doc()?;
@@ -503,7 +530,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_or(p, "absolute", false) && ids.is_empty() {
         return Err(bad("object.rotate", "absolute needs objects selected: ruler guides have no bounding box angle"));
     }
-    let o = origin_of(s, p, &ids)?;
+    let o = rotate_origin(s, p, &ids)?;
     let mut angle = f64_or(p, "angle", 0.0);
     if bool_or(p, "absolute", false) {
         angle = craft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&ids));
