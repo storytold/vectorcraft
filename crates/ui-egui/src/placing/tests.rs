@@ -355,6 +355,46 @@ fn a_replaced_system_clipboard_cancels_a_queued_paste() {
 }
 
 #[test]
+fn saved_text_probe_failure_allows_a_png_paste_and_keeps_the_failed_copy() {
+    use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
+
+    let mut app = app(true);
+    app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    let saved_copy_text = app.written_clipboard_text().unwrap();
+    assert_ne!(saved_copy_text, "old text");
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let reads = calls.clone();
+    app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+        let reads = reads.clone();
+        Some(Box::new(move |mimes| {
+            let mut reads = reads.lock().unwrap();
+            reads.push(mimes.iter().map(|mime| (*mime).to_owned()).collect::<Vec<_>>());
+            match reads.len() {
+                1 => Err("TEXT read failed".into()),
+                2 => Ok(None),
+                3 => Ok(Some(Flavor::new(PNG, crate::tests::sysclip::blue_png()))),
+                _ => panic!("unexpected clipboard read"),
+            }
+        }))
+    }));
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1);
+    placed(&mut app);
+
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "clipboard reads: {calls:?}, status: {}", app.ui.status);
+    assert_eq!(calls[0], [TEXT]);
+    assert_eq!(calls[1].as_slice(), &PASTE_ORDER[..PASTE_ORDER.len() - 1]);
+    assert_eq!(calls[2], PASTE_ORDER);
+    let st = app.session.doc().unwrap();
+    assert!(matches!(st.doc.node(st.selection.objects[0]).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Image(_))));
+    assert_eq!(app.written_clipboard_text().as_deref(), Some(saved_copy_text.as_str()));
+}
+
+#[test]
 fn a_canceled_paste_clears_a_failed_copy_after_reading_changed_text() {
     let mut app = app(true);
     app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));

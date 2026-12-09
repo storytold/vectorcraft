@@ -13130,8 +13130,8 @@ formats and they are published when they are ready. While that thread has a save
 copy to finish, Copy and Cut make and publish them at once. When another Copy or Cut, or a copy of text in
 VectorCraft, comes first, they are dropped. Pasting what VectorCraft copied keeps the lossless internal clipboard,
 also before its formats are published. When the formats could not be written (another app held the clipboard open
-or refused the write), every Paste takes the internal clipboard until another app copies something, and a paste
-into a text field or type takes the copy's text, or nothing when the formats have no text. The app notices that
+or refused the write), Paste uses the internal clipboard while the saved clipboard text still matches. A paste
+into a text field or type takes the copy's text, or nothing when the formats have no text. The app notices a later
 copy only when it changes the clipboard's text, so Paste reads the system clipboard when it held only a picture, or
 nothing that could be read, at the failed write. Once a paste has read the changed text, the older text coming back
 does not restore the copy. While a
@@ -13156,8 +13156,14 @@ A Copy or Cut made meanwhile keeps the internal clipboard it made. On Windows, f
 outside text editing, VectorCraft uses its internal copy without opening the system clipboard when the clipboard's
 sequence number matches the copy it published. Canvas Paste also uses the internal copy while VectorCraft is
 preparing its own Copy, even if another app copies in the meantime. Otherwise, the paste worker reads pictures,
-text, and vector formats from other clipboard offers. VectorCraft captures each canvas paste shortcut's clipboard
-offer when egui routes the input batch. A clipboard change between native key receipt and routing is not detected.
+text, and vector formats from other clipboard offers. If a recoverable error occurs while the paste worker checks
+the clipboard text saved after a failed Copy or Cut, the worker tries the available formats. It clears the
+failed write record when a later read returns different text, including when no text was saved. A text read
+error or a bitmap alone leaves the record in place. The worker uses the internal copy if a later read confirms
+the saved text and the search finishes without another usable format. It reports the first recoverable error if
+the search finishes without reading a usable format or confirming the saved text. VectorCraft captures each
+canvas paste shortcut's clipboard offer when egui routes the input batch. A clipboard change between native
+key receipt and routing is not detected.
 If a click arrives with the shortcut, it waits for the click to settle focus. When Cut or Copy precedes a plain text
 paste, including across queued input batches, the paste adopts the offer current at replay if the editor outputs
 copied text or a picture. Another app's copy between publication and replay can replace that offer.
