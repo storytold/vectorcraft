@@ -4,6 +4,7 @@ use super::save::{
     write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
+use crate::dialogs::confirm::Followup;
 
 /// The status once an export was cancelled.
 pub const EXPORT_CANCELLED: &str = "Export cancelled";
@@ -61,6 +62,17 @@ pub fn hide_exports(app: &mut VectorcraftApp) -> Value {
 /// Black › Printing / Exporting set to rich black, RGB files draw a CMYK black as RGB black, as in
 /// `document.export`.
 pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<String>, params: &Value) -> Result<Value, String> {
+    export_remembering_resolution(app, format, path, params, None)
+}
+
+/// Export from raster Options and remember its valid resolution only after the write succeeds.
+pub(crate) fn export_remembering_resolution(
+    app: &mut VectorcraftApp,
+    format: Option<&str>,
+    path: Option<String>,
+    params: &Value,
+    raster_ppi: Option<f64>,
+) -> Result<Value, String> {
     // Options given as anything but an object are none: the path and format still reach the
     // encoder (an exporter plug-in is told the file it writes).
     let params = &if params.is_object() { params.clone() } else { json!({}) };
@@ -93,7 +105,7 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     let own_title = fileio::has_own_title(&doc);
     let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
     let uid = st.uid;
-    let export = Export { f, selection, params: params.clone(), doc, own_title, uid };
+    let export = Export { f, selection, params: params.clone(), doc, own_title, uid, raster_ppi };
     export_path(app, path, f, move |app, path| write_export(app, export, path))
 }
 
@@ -105,12 +117,13 @@ struct Export {
     doc: std::sync::Arc<vectorcraft_doc::Document>,
     own_title: bool,
     uid: u64,
+    raster_ppi: Option<f64>,
 }
 
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
-    let Export { f, selection, params, doc, own_title, uid } = export;
+    let Export { f, selection, params, doc, own_title, uid, raster_ppi } = export;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -119,7 +132,8 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             o.insert(EXPORT_SELECTION.into(), json!(true));
         }
     }
-    if let Some(r) = ask_before_losing(app, &path, "file.exportAs", &again) {
+    let followup = raster_ppi.map_or_else(|| Followup::from("file.exportAs"), Followup::RasterExport);
+    if let Some(r) = ask_before_losing(app, &path, followup.clone(), &again) {
         return Ok(r);
     }
     // An SVG given a .svgz name is written compressed.
@@ -184,6 +198,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     };
     let enabled = app.session.prefs.background_export;
     let failed = target.clone();
+    let remember = raster_ppi.map(|ppi| (app.saves.raster_export_started(), ppi));
     let mut r = background::run_with_progress(app, enabled, label, None, Some(progress), work, move |app, r| {
         // A file written before the Cancel arrived is reported as written.
         if r.is_err() && asked.cancelled() {
@@ -194,7 +209,12 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         // Nothing written: asked first.
         if let Some(files) = r.get("replaces").and_then(Value::as_array) {
             let files: Vec<String> = files.iter().filter_map(Value::as_str).map(str::to_string).collect();
-            return Ok(ask_to_replace_files(app, uid, &files, &allowed_before, "file.exportAs", &rerun, asked_access));
+            return Ok(ask_to_replace_files(app, uid, &files, &allowed_before, followup, &rerun, asked_access));
+        }
+        if let Some((order, ppi)) = remember
+            && app.saves.accept_raster_export(order)
+        {
+            app.ui.raster_export_ppi = Some(ppi);
         }
         let what = match r["files"].as_array() {
             Some(files) => format!("{} files", files.len()),

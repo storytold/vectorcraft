@@ -138,6 +138,9 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
+    /// Start order of raster Options handoffs and the last one that wrote successfully.
+    raster_export_order: u64,
+    accepted_raster_export: u64,
     #[cfg(not(target_arch = "wasm32"))]
     done: HashMap<u64, SaveDone>,
 }
@@ -167,9 +170,25 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
+            raster_export_order: 0,
+            accepted_raster_export: 0,
             #[cfg(not(target_arch = "wasm32"))]
             done: HashMap::new(),
         }
+    }
+
+    pub(super) fn raster_export_started(&mut self) -> u64 {
+        self.raster_export_order += 1;
+        self.raster_export_order
+    }
+
+    /// A slower earlier export cannot overwrite a newer successful choice.
+    pub(super) fn accept_raster_export(&mut self, order: u64) -> bool {
+        if order <= self.accepted_raster_export {
+            return false;
+        }
+        self.accepted_raster_export = order;
+        true
     }
 
     /// The app just read document `uid`'s file at `path`: that version is not a change on disk.
@@ -1358,7 +1377,7 @@ pub(super) fn ask_to_replace_files(
     doc: u64,
     files: &[String],
     allowed: &[String],
-    command: &str,
+    command: impl Into<dialogs::confirm::Followup>,
     params: &Value,
     asked: (ScopeHandle, bool),
 ) -> Value {
@@ -1389,7 +1408,13 @@ fn acknowledged(p: &Value) -> Value {
 /// Writing `path` over the file the active document was read from, when reading it left things
 /// out (hidden text, art or layers VectorCraft can't read yet): asks first, and OK runs `command`
 /// with `params` and `acknowledgeLoss` → `{pending}` while it asks, `None` when nothing is lost.
-pub(crate) fn ask_before_losing(app: &mut VectorcraftApp, path: &str, command: &str, params: &Value) -> Option<Value> {
+pub(crate) fn ask_before_losing(
+    app: &mut VectorcraftApp,
+    path: &str,
+    command: impl Into<dialogs::confirm::Followup>,
+    params: &Value,
+) -> Option<Value> {
+    let command = command.into();
     let st = app.session.active()?;
     let what = fileio::losses_summary(fileio::overwrite_losses(st, path, params)?);
     // The question's Cancel has no step of the flow to answer: the OK runs the command again.
@@ -1397,7 +1422,7 @@ pub(crate) fn ask_before_losing(app: &mut VectorcraftApp, path: &str, command: &
     app.saves.release(st.uid);
     let (message, detail) = losing_question(path, &what);
     let mut params = acknowledged(params);
-    if command != "file.save" {
+    if command.name() != "file.save" {
         params["path"] = json!(path);
     }
     dialogs::confirm::ask_in_document(app, &message, &detail, command, params);
