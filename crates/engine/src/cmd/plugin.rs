@@ -8,7 +8,9 @@
 //! the document ([`vectorcraft_doc::plugin_data`], theirs alone); live-effect plug-ins are applied
 //! like any effect (`effect.apply {effect: "plugin.<id>"}`) and drawn by `vectorcraft-effects`;
 //! exporters add a file format that `document.export` writes, and importers one that
-//! `document.open` reads (`fileio::plugin_formats`).
+//! `document.open` reads (`fileio::plugin_formats`); a panel answers the events of its panel with
+//! `plugin.panelEvent`, its commands run as one `command.batch` (only those [`panel_may_run`]
+//! lets it run, with no file access).
 //!
 //! A filter may ask for a heavy budget (`Budget::Heavy`: minutes rather than a minute, for routing,
 //! packing or simulation). It installs only once a person agrees, which loading a folder doesn't
@@ -60,7 +62,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind};
-use vectorcraft_plugins::{Budget, Command, Kind, Plugin, effect, export, objects, registry, safe_mode};
+use vectorcraft_plugins::{Budget, Command, Kind, PanelEvent, Plugin, effect, export, objects, panel, registry, safe_mode};
 
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, has_doc, ids_param, str_param, switch_or};
 use crate::store::{PluginLoad, StoreTurn};
@@ -111,7 +113,7 @@ pub fn describe(p: &Plugin) -> Value {
                 v["place"] = json!(true);
             }
         }
-        Kind::Filter | Kind::Generator => {}
+        Kind::Filter | Kind::Generator | Kind::Panel => {}
     }
     if m.budget == Budget::Heavy {
         v["budget"] = json!("heavy");
@@ -133,6 +135,9 @@ pub fn describe(p: &Plugin) -> Value {
     }
     if m.appearance_output {
         v["appearanceOutput"] = json!(true);
+    }
+    if !m.events.is_empty() {
+        v["events"] = json!(m.events);
     }
     if let Some(script) = p.script() {
         v["runtime"] = json!(m.runtime.name());
@@ -283,6 +288,7 @@ impl FilterRun {
             Kind::Generator => {
                 return Err(bad(C, format!("`{}` is a generator: draw its art with plugin.generate {{\"id\": \"{}\"}}", m.id, m.id)));
             }
+            Kind::Panel => return Err(bad(C, format!("`{}` is a panel: send it its events with plugin.panelEvent", m.id))),
         }
         Self::prepare_with(s, plugin, None, C, p)
     }
@@ -314,7 +320,7 @@ impl FilterRun {
         let parent = st.insertion_parent();
         let bounds = st.doc.bounds_of(&inputs, false);
         let board = bounds.and_then(|b| st.doc.artboard_at(b.center())).and_then(|i| st.doc.artboards.get(i)).or(st.doc.artboards.first());
-        let rect = |r: vectorcraft_geom::Rect| json!([r.x0, r.y0, r.x1, r.y1]);
+        let rect = |r: craft_geom::Rect| json!([r.x0, r.y0, r.x1, r.y1]);
         // What the plug-in keeps with the document, as it last wrote it.
         let data = st.doc.plugin_data(&m.id).filter(|_| may.contains(&Permission::State)).cloned().unwrap_or(Value::Null);
         params["_context"] = json!({"mode": "filter", "bounds": bounds.map(rect), "artboard": board.map(|a| rect(a.rect)), "documentData": data});
@@ -632,6 +638,127 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     r.finish(s, &output)
 }
 
+/// `plugin.panelEvent`: panel `id`'s answer to `event`. It is given the event, what it kept at its
+/// last event and the panel's `values`; with `doc.read`, the selected paths and compound paths (as
+/// a filter is, within its input allowance and with an edit in progress committed first), and with
+/// `state`, the data it keeps with the document. It returns what its panel
+/// shows, what it keeps and commands, which run as one `command.batch`: one undo step, all rolled
+/// back when one fails, journaled as the batch (the event itself isn't). Each command must be one
+/// its manifest's `commandAllowlist` names and a plug-in may call, with arguments that name no
+/// file and no plug-in ([`super::plugin_call::panel_refuses`]); one that isn't refuses them all
+/// before any runs, and so does any command in answer to a `selection` event, which only a panel
+/// that asks for it is sent. The batch runs with no file access
+/// ([`crate::file_access::AutomationRoots::none`]). What it keeps changes only once its commands
+/// ran. It runs on its own, never as a step of a `command.batch` or an action. → `{plugin, panel,
+/// results}`.
+fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "plugin.panelEvent";
+    if s.batch_stash.is_some() {
+        return Err(bad(C, "a panel event runs on its own, not as a step of a batch or an action"));
+    }
+    // What it kept ends when it was removed since, in this session or another one. The stamp is read
+    // before the plug-in is looked up, so a removal between the two leaves what it keeps stale.
+    let removed = str_param(p, "id").map_or(0, registry::removed_at);
+    let plugin = plugin_by_id(C, p)?;
+    let m = plugin.manifest();
+    if m.kind != Kind::Panel {
+        return Err(bad(C, format!("`{}` is a {}, not a panel", m.id, m.kind.name())));
+    }
+    let event = match panel::Event::parse(p.get("event").unwrap_or(&Value::Null)).map_err(|e| bad(C, e))? {
+        // A picked file's bytes reach the plug-in as plain base64 (no white space) it can decode,
+        // and no more of them than a panel takes.
+        panel::Event::File { target, name, data_base64 } => match vectorcraft_format::base64_decode(&data_base64) {
+            Some(bytes) if bytes.len() <= panel::MAX_FILE => {
+                panel::Event::File { target, name, data_base64: vectorcraft_format::base64_encode(&bytes) }
+            }
+            Some(_) => return Err(bad(C, format!("the file is larger than {} bytes", panel::MAX_FILE))),
+            None => return Err(bad(C, "`event.dataBase64` is not base64")),
+        },
+        // Only to a panel that asked for it.
+        panel::Event::Selection if !m.panel_events.contains(&PanelEvent::Selection) => {
+            return Err(bad(C, format!("{} doesn't ask for selection events (`panelEvents` in its manifest)", m.name)));
+        }
+        event => event,
+    };
+    let values = match p.get("values") {
+        None | Some(Value::Null) => json!({}),
+        Some(v @ Value::Object(_)) => v.clone(),
+        Some(_) => return Err(bad(C, "`values` must be an object of the panel's fields")),
+    };
+    // The active artboard the app passes, for the batch's steps that act on it.
+    let artboard = match p.get("artboard") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`artboard` must be a whole number of 0 or more"))?),
+    };
+    // The panel is given the document with the edit the active tool computes on another thread (a
+    // Shape Builder merge) applied and an edit in progress committed, as a filter that calls
+    // commands is, so the commands it answers with act on what it was given. While a run holds
+    // the documents, its edit stays open (its commands are refused below), and so does the edit
+    // when the event is a `selection` one, whose answer runs no commands.
+    if event != panel::Event::Selection && !s.plugin_calls_open() {
+        s.settle_for_plugin_run()?;
+    }
+    let state = s.panel_states.get(&m.id).filter(|(at, _)| *at == removed).map(|(_, v)| v.clone()).unwrap_or(Value::Null);
+    let may = m.permissions();
+    let (targets, document_data) = match s.active() {
+        Some(st) => {
+            let targets = may.contains(&Permission::DocRead).then(|| objects::filter_targets(&st.doc, &st.selection.objects));
+            let data = if may.contains(&Permission::State) { st.doc.plugin_data(&m.id).cloned() } else { None };
+            (targets, data.unwrap_or(Value::Null))
+        }
+        None => (None, Value::Null),
+    };
+    let objects = s.active().zip(targets.as_deref()).map(|(st, ids)| (&*st.doc, ids));
+    let answer = panel::run(&plugin, panel::Given { event: &event, state: &state, values: &values, objects, document_data }).map_err(err)?;
+    // Commands that select would send the panel another selection event, and so on.
+    if event == panel::Event::Selection && !answer.commands.is_empty() {
+        return Err(bad(C, format!("{} may not run commands in answer to a selection event: they could change the selection again", m.name)));
+    }
+    if let Some((c, why)) = answer.commands.iter().find_map(|c| super::plugin_call::panel_refuses(m, &c.command, &c.params).map(|why| (c, why))) {
+        let (name, command) =
+            (permissions::display_text(&m.name, permissions::MAX_SHOWN_NAME), permissions::display_text(&c.command, permissions::MAX_SHOWN_FIELD));
+        return Err(bad(C, format!("{name} may not run `{command}`: {why}")));
+    }
+    let results = if answer.commands.is_empty() {
+        Value::Array(vec![])
+    } else {
+        // The batch would keep the edit in progress first, the undo step of a run that holds the
+        // documents among them.
+        if s.plugin_calls_open() {
+            return Err(EngineError::PluginBusy);
+        }
+        let commands: Vec<Value> = answer.commands.iter().map(|c| json!({"command": c.command, "params": c.params})).collect();
+        let label = m.name.trim_end_matches('…');
+        // A plug-in never has the host touch a file: not by a path it names, nor by one it put in
+        // the document (an image variable's value in a data set). The batch's journal entry keeps
+        // `fileAccess: false`, so a replay reads no file either.
+        let mut batch = json!({"label": label, "commands": commands, "fileAccess": false});
+        if let (Some(n), Some(o)) = (artboard, batch.as_object_mut()) {
+            o.insert("artboard".into(), json!(n));
+        }
+        // The batch rolls the documents back when a command fails; what the commands changed in the
+        // session outside them (paint defaults, a command's options for its next run) goes back too.
+        let saved = super::plugin_call::Saved::of(s);
+        match s.execute("command.batch", &batch) {
+            Ok(r) => r.get("results").cloned().unwrap_or(Value::Array(vec![])),
+            Err(e) => {
+                saved.restore(s);
+                return Err(e);
+            }
+        }
+    };
+    match answer.state {
+        Some(Value::Null) => {
+            s.panel_states.remove(&m.id);
+        }
+        Some(state) => {
+            s.panel_states.insert(m.id.clone(), (removed, state));
+        }
+        None => {}
+    }
+    Ok(json!({"plugin": m.id, "panel": answer.panel, "results": results}))
+}
+
 /// Ends the run that holds the documents ([`FilterRun::begin_calls`]) when command `c` (with params
 /// `p`, the params the run was started with) is the one that applies its output and `handed` is
 /// that output: applied in the run's own undo step, to the objects the run was given → the
@@ -747,6 +874,7 @@ pub const SWITCHING_LABELS: &[&str] = &[
     "Lock Guides",
     "Hide Slices",
     "Show Print Tiling",
+    "Show Missing Links",
     "Lock Grid",
     "Edit Envelope",
     "Edit Contents",
@@ -879,6 +1007,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Object"], "Distribute"),
     (&["Object"], "Lock"),
     (&["Object"], "Hide"),
+    (&["Object"], "Cutting"),
     (&["Object"], "Slice"),
     (&["Object"], "Path"),
     (&["Object"], "Shape"),
@@ -891,6 +1020,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Object"], "Perspective"),
     (&["Object"], "Live Paint"),
     (&["Object"], "Image Trace"),
+    (&["Object"], "Concept to Vector…"),
     (&["Object"], "Text Wrap"),
     (&["Object"], "Clipping Mask"),
     (&["Object"], "Compound Path"),
@@ -977,6 +1107,8 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["View"], "Show Corner Widget"),
     (&["View"], "Show Live Paint Gaps"),
     (&["View"], "Hide Live Paint Gaps"),
+    (&["View"], "Show Curvature Comb"),
+    (&["View"], "Hide Curvature Comb"),
     (&["View"], "Guides"),
     (&["View"], "Smart Guides"),
     (&["View"], "Perspective Grid"),
@@ -1546,6 +1678,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         s.store_disabled_plugins_in(&turn);
     }
     drop(turn);
+    s.plugins_changed_for_events();
     let mut v = describe_installed(&installed);
     if !unknown.is_empty() {
         v["unknownCommands"] = json!(unknown);
@@ -2313,12 +2446,17 @@ fn set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"changed": changed, "saved": saved, "disabled": safe_mode::disabled().iter().map(shown_item).collect::<Vec<_>>()}))
 }
 
-fn info(_: &mut Session, p: &Value) -> Result<Value> {
+fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let plugin = plugin_by_id("plugin.info", p)?;
     let mut v = describe_installed(&plugin);
     v["manifest"] = serde_json::to_value(plugin.manifest()).unwrap_or(Value::Null);
     v["defaults"] = Value::Object(plugin.manifest().defaults());
     v["lastError"] = json!(effect::last_error(plugin.id()));
+    if !plugin.manifest().events.is_empty() {
+        let (off, last) = s.plugin_event_status(&plugin);
+        v["eventsOff"] = json!(off);
+        v["lastEventError"] = json!(last);
+    }
     Ok(v)
 }
 
@@ -2389,6 +2527,8 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     if !stored && !module && (!installed || !registry::remove(id)) {
         return Err(err(vectorcraft_plugins::Error::NotFound(id.into())));
     }
+    s.plugins_changed_for_events();
+    s.panel_states.remove(id);
     Ok(json!({"removed": id}))
 }
 
@@ -2409,8 +2549,8 @@ fn clear_cache(_: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"cleared": cleared, "bytesFreed": freed}))
 }
 
-/// This module's commands: `plugin.list`, `.info`, `.run`, `.install`, `.inspect`, `.remove`,
-/// `.reload`, `.retry`, `.clearCache`, `.safeMode` and `.setEnabled`.
+/// This module's commands: `plugin.list`, `.info`, `.run`, `.panel.event`, `.install`, `.inspect`,
+/// `.remove`, `.reload`, `.retry`, `.clearCache`, `.safeMode` and `.setEnabled`.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -2418,7 +2558,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plug-ins",
             [],
             None,
-            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\" (a generator draws art from its parameters, see plugin.generate), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), budget?: \"heavy\" (a filter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 4), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
+            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), budget?: \"heavy\" (a filter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 5), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
             always,
             list
         ),
@@ -2427,7 +2567,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plug-in Info",
             [],
             None,
-            "{id} → plugin.list's entry plus {manifest, defaults, lastError (a live effect's last failure, null; for a live effect with paintOutput, its name and the refused field, such as objects[1].strokes[0].width)}",
+            "{id} → plugin.list's entry plus {manifest, defaults, lastError (a live effect's last failure, null; for a live effect with paintOutput, its name and the refused field, such as objects[1].strokes[0].width), eventsOff? (with events: true once 3 handlers in a row failed, until the app starts again or a module is installed with its id again, the same module included), lastEventError? (with events: its handler's last failure, null)}",
             always,
             info
         ),
@@ -2439,6 +2579,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys; missing ones take their defaults, see plugin.info), ids?: [object id] (left out or null: the selection), …the plug-in's parameters as top-level keys} run an object filter on the selected paths and compound paths (inside selected groups and layers too; hidden, locked, guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the selected objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with the memory-budget error for a selection too large to hand over), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. With nothing selected it gets no objects (generators add theirs to the current layer). A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
             has_doc,
             run
+        ),
+        cmd!(
+            query "plugin.panelEvent",
+            "Plug-in Panel Event",
+            [],
+            None,
+            "{id: a panel plug-in (kind \"panel\"), event: {type: \"open\"|\"click\"|\"change\"|\"file\"|\"selection\" (only to a panel whose manifest asks for it in `panelEvents`, and its answer runs no commands), target?: the field's id (click, change, file), value?: its new value (change), name?: the picked file's name, without its folder, and dataBase64?: its bytes, at most 4 MiB (file)}, values?: {field id: value} (the panel's fields as they are), artboard?: index (the active artboard; the app passes it, and the answer's command.batch gets it as its artboard)} run the panel's answer to the event: it is given the event, what it kept at its last event and the values, with the permission doc.read the selected paths and compound paths, and with state the data it keeps with the document, and returns what its panel shows, what it keeps and commands to run, which run as one command.batch (one undo step; one that fails rolls them all back, and the panel then keeps what it kept) with fileAccess false, so neither the answer nor a replay of its journal entry reads or writes a file. A panel runs only the commands its manifest's commandAllowlist names, each a command a plug-in may call, with params that name no file and no plug-in: one other refuses them all. A panel event runs on its own, not as a step of a command.batch or an action, and an answer with commands is refused while a filter's run holds the documents → {plugin, panel: what it shows, results: the batch's results}",
+            always,
+            panel_event
         ),
         cmd!(
             query "plugin.install",

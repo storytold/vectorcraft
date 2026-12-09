@@ -31,7 +31,6 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
         let mut out = vec![];
         let mut index = None;
         let mut refused = None;
-        let model = d.color_mode.model();
         distorted.clear();
         for id in &roots {
             let Some(n) = d.node(*id).cloned() else { continue };
@@ -58,7 +57,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                 match n.appearance.fill_paint() {
                     // The points take the colours the gradient paints there.
                     Paint::Gradient(g) => {
-                        path.bounds().and_then(|b| GradientMesh::for_path_shaded(&path, rows, cols, &*gradient_sampler(&g, b, model), app, highlight))
+                        path.bounds().and_then(|b| GradientMesh::for_path_shaded(&path, rows, cols, &*gradient_sampler(&g, b, d), app, highlight))
                     }
                     p => GradientMesh::for_path(&path, rows, cols, p.color().unwrap_or(Color::WHITE), app, highlight),
                 }

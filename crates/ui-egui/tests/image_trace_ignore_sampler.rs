@@ -2,13 +2,13 @@
 //! All APIs used here exist on the pre-fix base; the first regression fails on the missing button.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use craft_geom::Point;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, NodeKind, TraceView};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 use vectorcraft_ui_egui::{CacheKey, VectorcraftApp, canvas, trace_runs};
 
@@ -86,20 +86,21 @@ fn frame_event(ctx: &egui::Context, event: impl Fn(&egui::InputState) -> bool) -
     with_frames(ctx, |frames| frames.iter().any(event))
 }
 
+/// Frames until no background trace runs, waiting for the traces running to end between them, then two more. A
+/// trace that ended is applied by the next frame's poll, so a few frames are enough.
 fn settle(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    for _ in 0..4 {
         trace_runs::poll(app);
         frame(app, ctx, vec![]).textures_delta.clear();
         if !trace_runs::any_running(app) {
-            break;
+            for _ in 0..2 {
+                frame(app, ctx, vec![]).textures_delta.clear();
+            }
+            return;
         }
-        assert!(Instant::now() < deadline, "the tiny fixture's background trace did not finish");
-        std::thread::sleep(Duration::from_millis(5));
+        assert!(trace_runs::wait_until_done(app, Duration::from_secs(10)), "the tiny fixture's background trace did not finish");
     }
-    for _ in 0..2 {
-        frame(app, ctx, vec![]).textures_delta.clear();
-    }
+    panic!("a background trace that ended was not applied");
 }
 
 fn click_control(app: &mut VectorcraftApp, ctx: &egui::Context, label: &str) {
@@ -1155,7 +1156,9 @@ fn review_596866_owned_release_then_press(coalesced: bool) {
     let history = (app.session.active().unwrap().history.undo.len(), app.session.active().unwrap().history.redo.len());
     if coalesced {
         frame_at(&mut app, &ctx, start + step, vec![review_596866_button(at, false), review_596866_button(at, true)]);
-        assert!(frame_input(&ctx, |i| i.pointer.primary_released() && i.pointer.primary_pressed() && i.pointer.primary_down()));
+        // The press's Down comes in a second pass of this frame when another part of the UI asks for a rerun, and in the
+        // next frame otherwise. The coalesced release and press are read from the frame whose first pass took them.
+        assert!(frame_event(&ctx, |i| i.pointer.primary_released() && i.pointer.primary_pressed() && i.pointer.primary_down()));
     } else {
         review_gesture_release(&mut app, &ctx, at, start + step);
         assert_eq!(app.session.active().unwrap().selection.objects, Vec::<NodeId>::new(), "CONTROL: the owned Up remains consumed");

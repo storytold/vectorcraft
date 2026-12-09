@@ -383,7 +383,7 @@ fn threads(s: &Session) -> Vec<Vec<u64>> {
 }
 
 /// Bounds of area type `id`'s frame on the page.
-fn frame_box(s: &Session, id: u64) -> vectorcraft_geom::Rect {
+fn frame_box(s: &Session, id: u64) -> craft_geom::Rect {
     let Some(t) = text_of(&s.doc().unwrap().doc, NodeId(id)) else { panic!("not area type") };
     let TextKind::Area { frame } = &t.kind else { panic!("not area type") };
     t.xf.transform_rect_bbox(frame.bounds().unwrap())
@@ -404,9 +404,9 @@ fn add_threads_into_a_path_a_frame_at_a_point_and_a_rectangle() {
     assert!(matches!(s.doc().unwrap().doc.node(NodeId(b)).unwrap().kind, NodeKind::Path { .. }), "undo gives the path back");
 
     let c = new_id(s.execute("text.thread.add", &json!({"from": a, "at": [400, 200]})).unwrap());
-    assert_eq!(frame_box(&s, c), vectorcraft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the first frame's size, its top-left at the click");
+    assert_eq!(frame_box(&s, c), craft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the first frame's size, its top-left at the click");
     let d = new_id(s.execute("text.thread.add", &json!({"from": c, "rect": [10, 100, 300, 150]})).unwrap());
-    assert_eq!(frame_box(&s, d), vectorcraft_geom::Rect::new(10.0, 100.0, 310.0, 250.0));
+    assert_eq!(frame_box(&s, d), craft_geom::Rect::new(10.0, 100.0, 310.0, 250.0));
     assert_eq!(threads(&s), [[a, c, d]], "each new frame comes after the one it was threaded from");
     assert_eq!(format!("{}{}{}", text(&s, a), text(&s, c), text(&s, d)), TEXT.repeat(4));
     assert!(!text(&s, d).is_empty());
@@ -426,7 +426,7 @@ fn add_before_threads_the_story_from_the_new_frame_into_the_clicked_one() {
     let (mut s, a, b) = setup();
     let c = new_id(s.execute("text.thread.add", &json!({"from": a, "at": [400, 200], "before": true})).unwrap());
     assert_eq!(threads(&s), [[c, a]]);
-    assert_eq!(frame_box(&s, c), vectorcraft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the clicked frame's size at the click");
+    assert_eq!(frame_box(&s, c), craft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the clicked frame's size at the click");
     assert!(TEXT.repeat(4).starts_with(&text(&s, c)) && !text(&s, c).is_empty(), "the story starts in the new frame: {:?}", text(&s, c));
     assert_eq!(format!("{}{}", text(&s, c), text(&s, a)), TEXT.repeat(4));
     assert_eq!(s.doc().unwrap().selection.objects, [NodeId(a), NodeId(c)]);

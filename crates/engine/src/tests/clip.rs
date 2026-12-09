@@ -55,7 +55,7 @@ pub(crate) fn assert_outputs_agree(s: &mut Session, probes: &[(u32, u32)]) {
 
 /// The leaf a click at (`x`, `y`) hits.
 pub(crate) fn hit(s: &Session, x: f64, y: f64) -> Option<NodeId> {
-    vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, vectorcraft_geom::Point::new(x, y), Default::default()).map(|h| h.leaf)
+    vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(x, y), Default::default()).map(|h| h.leaf)
 }
 
 /// Art under the whole artboard, then a donut (compound path with a real hole) on top.
@@ -148,7 +148,7 @@ fn a_hidden_member_of_a_clipping_group_leaves_clicks_on_the_type_frame() {
     let text = d.remove(t).unwrap();
     let group = vectorcraft_doc::Node::group(d.alloc_id(), vec![text, Arc::new(rect)]);
     d.insert(Some(g), 0, group).unwrap();
-    let leaf = |x: f64, y: f64| vectorcraft_doc::hit::hit_test(&d, vectorcraft_geom::Point::new(x, y), Default::default()).map(|h| h.leaf);
+    let leaf = |x: f64, y: f64| vectorcraft_doc::hit::hit_test(&d, craft_geom::Point::new(x, y), Default::default()).map(|h| h.leaf);
     let middle = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
     assert_eq!(leaf(middle.0, middle.1), Some(art), "in the counter, inside the frame");
     assert_eq!(leaf(b.x1 + 3.0, middle.1), None, "beside the text");
@@ -169,11 +169,11 @@ fn clicks_follow_the_region_a_clipping_paths_effects_give_it() {
     assert_eq!(hit(&s, 75.0, 50.0), Some(art), "where the effect moved the clipping path");
     assert_eq!(hit(&s, 25.0, 50.0), None, "the clipping path's own place");
     let d = &s.doc().unwrap().doc;
-    let at = |x: f64| vectorcraft_doc::hit::objects_at(d, vectorcraft_geom::Point::new(x, 50.0), Default::default(), None);
+    let at = |x: f64| vectorcraft_doc::hit::objects_at(d, craft_geom::Point::new(x, 50.0), Default::default(), None);
     assert_eq!(at(75.0), [g]);
     assert!(at(25.0).is_empty());
     // A marquee across the art's edge reaches it within the moved region only.
-    let marquee = |x0: f64, x1: f64| vectorcraft_doc::hit::marquee(d, vectorcraft_geom::Rect::new(x0, 40.0, x1, 60.0), None, true);
+    let marquee = |x0: f64, x1: f64| vectorcraft_doc::hit::marquee(d, craft_geom::Rect::new(x0, 40.0, x1, 60.0), None, true);
     assert_eq!(marquee(85.0, 95.0), [art], "the right edge, in the moved region");
     assert!(marquee(5.0, 15.0).is_empty(), "the left edge, in the clipping path's own place");
 
@@ -188,7 +188,7 @@ fn clicks_follow_the_region_a_clipping_paths_effects_give_it() {
         (*children, *clip) = (members, true);
     }
     d.insert(Some(top), 0, sublayer).unwrap();
-    let leaf = |x: f64| vectorcraft_doc::hit::hit_test(&d, vectorcraft_geom::Point::new(x, 50.0), Default::default()).map(|h| h.leaf);
+    let leaf = |x: f64| vectorcraft_doc::hit::hit_test(&d, craft_geom::Point::new(x, 50.0), Default::default()).map(|h| h.leaf);
     assert_eq!(leaf(75.0), Some(art));
     assert_eq!(leaf(25.0), None);
 }

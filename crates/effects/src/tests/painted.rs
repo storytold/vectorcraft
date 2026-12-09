@@ -1,9 +1,9 @@
 //! Live-effect plug-ins that paint what they return, run on each fill a painted effect returned.
 
+use craft_geom::{Anchor, PathData, Point, Rect, SubPath, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Effect, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Anchor, PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_plugins::wat as tpl;
 
 use crate::geometry::Budget;

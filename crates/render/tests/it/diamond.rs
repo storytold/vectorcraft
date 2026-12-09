@@ -2,9 +2,9 @@
 //! the vector, and follow the model's parameter when the square is stretched or turned, on fills
 //! and strokes; a stroke gets no dither noise, and a diamond without an extent draws its last stop.
 
+use craft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, Document};
-use vectorcraft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_testkit::fixtures::DocBuilder;
 use vectorcraft_testkit::raster::{Image, render_view};
 
@@ -88,8 +88,8 @@ fn a_diamond_stroke_follows_the_squares_past_its_paint_box() {
         }
     }
     let mut b = DocBuilder::new(100.0, 100.0);
-    let peak = vectorcraft_geom::SubPath::polyline(&[Point::new(20.0, 80.0), Point::new(50.0, 20.0), Point::new(80.0, 80.0)], false);
-    b.path(vectorcraft_geom::PathData::single(peak), ap, |_| {});
+    let peak = craft_geom::SubPath::polyline(&[Point::new(20.0, 80.0), Point::new(50.0, 20.0), Point::new(80.0, 80.0)], false);
+    b.path(craft_geom::PathData::single(peak), ap, |_| {});
     let img = render_view(&b.build(), 100, 100);
     // The miter's tip runs up to y 11.06; the paint box starts at y 16. Rows 13 and 14 are
     // covered across pixel column 50.

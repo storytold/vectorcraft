@@ -143,8 +143,8 @@ fn the_fonts_folder_next_to_a_document_is_an_absolute_path() {
     let (_dir, root) = folder("relative");
     std::fs::create_dir_all(root.join("pkg/Fonts")).unwrap();
     let cwd = std::env::current_dir().unwrap();
-    let up = "../".repeat(cwd.components().count().saturating_sub(1));
-    let relative = format!("{up}{}", root.join("pkg/doc.vectorcraft").strip_prefix("/").unwrap().display());
+    let up: PathBuf = cwd.components().skip(1).map(|_| std::path::Component::ParentDir).collect();
+    let relative = up.join(root.join("pkg/doc.vectorcraft").strip_prefix("/").unwrap()).display().to_string();
     assert!(Path::new(&relative).is_relative());
     let mut s = session_for(&root);
     let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
@@ -417,6 +417,7 @@ fn a_search_skips_font_files_too_large_to_add() {
 /// A suitcase font: a file without an extension or with `.suit`, empty but for the fonts in its
 /// resource fork, which only macOS keeps. A search finds it, and Add Fonts copies it with its fork.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn suitcase_fonts_are_found_and_copied_with_their_fork() {
     use vectorcraft_testkit::fonts::{renamed, suitcase_fork};

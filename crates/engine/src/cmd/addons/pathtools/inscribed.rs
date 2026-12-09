@@ -2,9 +2,9 @@
 //! path. The circle is the pathops crate's
 //! ([`inscribed_circle`](vectorcraft_pathops::addons::pathtools::inscribed_circle)).
 
+use craft_geom::{Affine, FillRule, PathData};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, FillRule, PathData};
 use vectorcraft_pathops::addons::pathtools::{self as pt, InscribedError};
 
 use super::super::super::edit::selected_roots_to_transform;
