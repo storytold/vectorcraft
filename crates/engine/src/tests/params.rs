@@ -650,7 +650,10 @@ fn a_batch_checks_its_steps() {
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(refusal("command.batch", json!({"steps": []})), "unknown parameter `steps`; the command takes: label, commands, artboard, fileAccess");
+    assert_eq!(
+        refusal("command.batch", json!({"steps": []})),
+        "unknown parameter `steps`; the command takes: label, commands, requireSavePath, artboard, fileAccess"
+    );
 }
 
 /// #1592: the `params` of an effect are held to the effect's own keys and types, where the effect
