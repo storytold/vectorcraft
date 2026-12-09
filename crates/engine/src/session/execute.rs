@@ -86,6 +86,9 @@ impl Session {
         // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
         // it wrote the selection. The selections are compared by a summary that takes constant time.
         let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
+        // A document measured before the fonts changed (in another session, or brought back by a
+        // canceled preview) is laid out in the fonts now before the command reads it.
+        self.poll_fonts();
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
         let r = self.revealing(|s| {
@@ -327,6 +330,14 @@ impl Session {
             // Type is drawn in the composite fonts of the documents open now, an undone or opened
             // document's included.
             cmd::compositefonts::sync(self);
+            // A document the command brought back measured in other fonts (Undo, Redo, leaving
+            // symbol editing, New Document from State) is laid out in the fonts now, in those
+            // composite fonts, also where no frame polls for it (the automation interface), and
+            // before the active tool hears of the command below. The Type tool keeps its caret within
+            // the text that flowed; Undo and Redo place it by the text as it ends.
+            if self.poll_fonts_quietly().0 && !matches!(id, "edit.undo" | "edit.redo") {
+                self.notify_text_tool("text.relayoutAfterCommand");
+            }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
