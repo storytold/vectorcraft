@@ -14238,7 +14238,11 @@ preferences, the tool settings and media size under the machine.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
-`first`, or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
+`first`, shown as Cutter for This Machine, sends to the one connected cutter with the USB ids that `cut.machines`
+gives the machine the job is written for. Send fails when no cutter is connected by USB. If cutters are connected,
+Send fails and asks for the cutter to be chosen when the machine list gives the machine no USB ids or when none or
+several of the connected cutters have the machine's ids;
+or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
 `cut.machines` (a device with Roland DG's vendor id 0B75 or the CAMEO 5 Alpha line's 3844 is listed only when its
 product id is in the table) connected when the dialog opened, each named by the
 product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and

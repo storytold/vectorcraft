@@ -91,6 +91,52 @@ fn a_roland_usb_cutter_is_found_and_named_from_the_machine_table() {
     assert_eq!(usb_name(0x0b75, 0x0001, None), "0b75:0001");
 }
 
+/// A Silhouette CAMEO 4 and a Roland GX-24, both connected, the Silhouette found first.
+fn silhouette_and_roland() -> [(u16, u16, String); 2] {
+    [(0x0b4d, 0x1137, "1-4".to_string()), (0x0b75, 0x017d, "1-7".to_string())]
+}
+
+#[test]
+fn a_usb_send_with_no_cutter_chosen_goes_to_the_cutter_of_the_machine() {
+    assert_eq!(crate::machine("silhouette-cameo-4").and_then(|m| m.usb), Some((0x0b4d, 0x1137)));
+    assert_eq!(crate::machine("roland-gx-24").and_then(|m| m.usb), Some((0x0b75, 0x017d)));
+    // The Roland is found second, yet a Roland job goes to it, and a Silhouette job to the Silhouette.
+    assert_eq!(default_usb_cutter(Some("roland-gx-24"), silhouette_and_roland()).unwrap(), "1-7");
+    assert_eq!(default_usb_cutter(Some("silhouette-cameo-4"), silhouette_and_roland()).unwrap(), "1-4");
+    // A job for a machine with USB ids goes to the cutter with those ids only.
+    let e = default_usb_cutter(Some("roland-gx-640"), silhouette_and_roland()).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        e.to_string(),
+        "no cutter connected by USB matches the Roland GX-640: choose the cutter to send to (reopen Cut to list a cutter connected since it opened)"
+    );
+}
+
+#[test]
+fn a_usb_send_with_no_cutter_chosen_asks_for_it_when_the_machine_has_no_usb_ids() {
+    // An unlisted Graphtec device does not show which model it is, so a CE job is not sent to it.
+    let unlisted = [(0x0b4d, 0x2001, "1-4".to_string())];
+    assert!(crate::MACHINES.iter().all(|m| m.usb != Some((0x0b4d, 0x2001))), "the Graphtec ids must be unlisted");
+    for id in ["graphtec-ce6000-60", "gcc-expert-ii-24", "generic-hpgl"] {
+        let e = default_usb_cutter(Some(id), unlisted.clone()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{id}");
+        assert!(e.to_string().starts_with("the machine list gives no USB ids for the "), "{id}: {e}");
+    }
+}
+
+#[test]
+fn a_usb_send_with_no_cutter_chosen_asks_for_it_when_several_match() {
+    let e = default_usb_cutter(None, silhouette_and_roland()).unwrap_err();
+    assert!(e.to_string().starts_with("2 cutters connected by USB match the job: choose the cutter to send to"), "{e}");
+    let two = [(0x0b75, 0x017d, "1-2".to_string()), (0x0b75, 0x017d, "1-3".to_string())];
+    let e = default_usb_cutter(Some("roland-gx-24"), two.clone()).unwrap_err();
+    assert!(e.to_string().starts_with("2 cutters connected by USB match the Roland GX-24: choose the cutter to send to"), "{e}");
+    assert_eq!(default_usb_cutter(None, two[..1].to_vec()).unwrap(), "1-2");
+    let no_cutters: [(u16, u16, String); 0] = [];
+    assert_eq!(default_usb_cutter(Some("roland-gx-24"), no_cutters).unwrap_err().to_string(), "no cutter is connected by USB");
+    assert_eq!(default_usb_cutter(Some("no-such-machine"), two).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+
 #[test]
 fn a_serial_port_has_time_to_send_a_whole_piece_at_its_speed() {
     // 1,000 bytes at 300 bits per second, 8N1, take 33.3 s on the line.
