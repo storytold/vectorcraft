@@ -693,6 +693,47 @@ fn direct_selection_rounds_only_picked_text_frame_corners() {
 }
 
 #[test]
+fn deferred_corner_drag_keeps_the_selected_frame_sources() {
+    use vectorcraft_doc::LiveCorners;
+    use vectorcraft_tools::corners::CornerWidgets;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[id]);
+    s.prefs.real_time_drawing = false;
+    drag(&mut s, "directSelection", Point::new(40.0, 40.0), Point::new(40.0, 40.0));
+    let view = ViewInfo::default();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 200.0, 140.0).with_mods(Mods { shift: true, ..Mods::default() }), view).unwrap();
+    }
+    let st = s.doc().unwrap();
+    let at = CornerWidgets::of(&st.doc, &st.selection, 1.0, true).unwrap().visible().next().unwrap();
+    drag(&mut s, "directSelection", at, at + craft_geom::Vec2::new(20.0, 20.0));
+    let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    let picks = s.frame_corner_picks();
+    let sources: std::collections::BTreeSet<_> = picks[0].1.iter().map(|(si, ai)| live.sources()[*si][*ai]).collect();
+    assert_eq!(sources, [0, 2].into());
+}
+
+#[test]
+fn cancelling_corner_drag_keeps_frame_anchor_selection() {
+    use vectorcraft_tools::corners::CornerWidgets;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[id]);
+    drag(&mut s, "directSelection", Point::new(40.0, 40.0), Point::new(40.0, 40.0));
+    let before = s.frame_corner_picks();
+    let st = s.doc().unwrap();
+    let at = CornerWidgets::of(&st.doc, &st.selection, 1.0, true).unwrap().visible().next().unwrap();
+    let view = ViewInfo::default();
+    for (kind, p) in [(PointerKind::Down, at), (PointerKind::Drag, at + craft_geom::Vec2::new(20.0, 20.0))] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), view).unwrap();
+    }
+    s.tool_key(ToolKey::Escape, Mods::default(), view).unwrap();
+    assert_eq!(s.frame_corner_picks(), before);
+    assert!(s.tool_claims_key(ToolKey::Right, view));
+}
+
+#[test]
 fn rounded_area_frame_keeps_live_corners_through_anchor_moves_and_noops() {
     use vectorcraft_doc::LiveCorners;
     let mut s = session();

@@ -698,6 +698,11 @@ impl CornerDrag {
             .collect()
     }
 
+    /// Original contour points represented by the picked frame anchors, for remapping after Commit.
+    pub(crate) fn frame_sources(&self) -> BTreeMap<NodeId, BTreeSet<usize>> {
+        self.frame_sources.clone()
+    }
+
     pub fn finish(self) -> Vec<Action> {
         if self.began {
             vec![Action::Commit]

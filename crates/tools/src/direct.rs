@@ -318,6 +318,8 @@ pub struct DirectSelectionTool {
     /// picked or the tool last moved them.
     frame: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
     frame_revision: (u64, u64),
+    /// Source points to remap only after a deferred preview has been committed.
+    pending_frame_sources: BTreeMap<NodeId, BTreeSet<usize>>,
     /// The already selected frame anchor the press landed on without Shift: a click (no drag)
     /// selects it alone, as a drag moves every selected frame anchor with it.
     frame_click: Option<(NodeId, AnchorRef)>,
@@ -377,6 +379,7 @@ impl DirectSelectionTool {
             click_group: None,
             frame: BTreeMap::new(),
             frame_revision: (0, 0),
+            pending_frame_sources: BTreeMap::new(),
             frame_click: None,
             handles: BTreeMap::new(),
             handles_revision: (0, 0),
@@ -409,20 +412,26 @@ impl DirectSelectionTool {
         v
     }
 
+    fn frame_picks_valid(&self, selection: &Selection, revision: (u64, u64)) -> bool {
+        let dragging = matches!(self.state, State::TypeArea { began: true, .. })
+            || matches!(self.state, State::Handle { id, .. } if self.frame.contains_key(&id))
+            || matches!(self.state, State::Corner(ref c) if c.adjusting());
+        !self.group
+            && !self.frame.is_empty()
+            && (dragging || revision == self.frame_revision)
+            && selection.anchors.is_empty()
+            && selection.guides.is_empty()
+            && self.frame.len() == selection.objects.len()
+            && self.frame.keys().all(|id| selection.contains(*id))
+    }
+
     /// The selected frame anchors that still apply, each object with its anchors. They apply while
     /// nothing else changed the document or the selection since they were picked (a drag of them
     /// changes it as it goes), and only while the selection holds nothing else: every selected
     /// object is editable area type with selected frame anchors, and no path anchors or ruler
     /// guides are selected. Otherwise the type is selected whole.
     fn frame_anchors(&self, cx: &ToolContext) -> FrameAnchors {
-        let dragging = matches!(self.state, State::TypeArea { began: true, .. })
-            || matches!(self.state, State::Handle { id, .. } if cx.doc.node(id).is_some_and(is_area_type));
-        if self.group
-            || self.frame.is_empty()
-            || (!dragging && cx.revision != self.frame_revision)
-            || !cx.selection.anchors.is_empty()
-            || !cx.selection.guides.is_empty()
-        {
+        if !self.frame_picks_valid(cx.selection, cx.revision) {
             return vec![];
         }
         let editable = cx.doc.editable();
@@ -1157,9 +1166,10 @@ impl Tool for DirectSelectionTool {
         // A mesh point drag ends here too; the `Action::Cancel` below undoes it.
         self.mesh.cancel();
         // The frame anchors or handles a cancelled drag held stay selected.
-        let frame = (matches!(self.state, State::TypeArea { .. })
+        let frame = (matches!(self.state, State::TypeArea { .. } | State::Corner(_))
             || matches!(self.state, State::Handle { id, .. } if cx.doc.node(id).is_some_and(is_area_type)))
             && !self.frame.is_empty();
+        self.pending_frame_sources.clear();
         let kept = self.handle_press.take().filter(|press| press.keeps_picks && matches!(self.state, State::Handle { .. }));
         let handles = matches!(self.state, State::Handles { .. }) || kept.is_some();
         if let Some(press) = kept {
@@ -1186,6 +1196,17 @@ impl Tool for DirectSelectionTool {
     }
     fn notify(&mut self, cx: &ToolContext, what: &str) {
         if what == FRAME_PICKED {
+            for (id, selected) in std::mem::take(&mut self.pending_frame_sources) {
+                if let Some(live) = cx.doc.node(id).and_then(vectorcraft_doc::LiveCorners::of) {
+                    let mapped = live
+                        .sources()
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(si, refs)| refs.iter().enumerate().filter(|(_, source)| selected.contains(source)).map(move |(ai, _)| (si, ai)))
+                        .collect();
+                    self.frame.insert(id, mapped);
+                }
+            }
             self.frame_revision = cx.revision;
         }
         if what == HANDLES_PICKED {
@@ -1408,14 +1429,7 @@ impl Tool for DirectSelectionTool {
                 self.state = State::Corner(c);
                 out
             }
-            (PointerKind::Up, State::Corner(c)) => {
-                self.state = State::Idle;
-                let frames = c.frame_anchors(cx.doc);
-                let mut out = c.finish();
-                self.frame = frames.into_iter().map(|(id, refs)| (id, refs.into_iter().collect())).collect();
-                out.push(Action::Notify(FRAME_PICKED.into()));
-                out
-            }
+            (PointerKind::Up, State::Corner(c)) => self.release_corner(cx, c),
             (PointerKind::Drag, State::Bracket(mut b)) => {
                 let out = b.drag(cx, p, ev.mods.cmd);
                 self.state = State::Bracket(b);
@@ -1439,10 +1453,8 @@ impl Tool for DirectSelectionTool {
             _ => vec![],
         }
     }
-    fn frame_corner_picks(&self, revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
-        let dragging = matches!(self.state, State::TypeArea { began: true, .. })
-            || matches!(self.state, State::Handle { id, .. } if self.frame.contains_key(&id));
-        if self.group || (!dragging && revision != self.frame_revision) {
+    fn frame_corner_picks(&self, selection: &Selection, revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        if !self.frame_picks_valid(selection, revision) {
             return vec![];
         }
         self.frame.iter().map(|(id, refs)| (*id, refs.iter().copied().collect())).collect()
@@ -2241,6 +2253,19 @@ impl DirectSelectionTool {
         out.push(Action::Preview("object.transform".into(), params));
         out
     }
+    fn release_corner(&mut self, cx: &ToolContext, corner: CornerDrag) -> Vec<Action> {
+        self.state = State::Idle;
+        if corner.adjusting() {
+            self.pending_frame_sources = corner.frame_sources();
+        } else {
+            let frames = corner.frame_anchors(cx.doc);
+            self.frame = frames.into_iter().map(|(id, refs)| (id, refs.into_iter().collect())).collect();
+        }
+        let mut out = corner.finish();
+        out.push(Action::Notify(FRAME_PICKED.into()));
+        out
+    }
+
     fn release_single_handle(&mut self, cx: &ToolContext, id: NodeId) -> Vec<Action> {
         let frame = cx.doc.node(id).is_some_and(is_area_type) && !self.frame.is_empty();
         self.state = State::Idle;
@@ -2264,19 +2289,7 @@ impl DirectSelectionTool {
             State::TypeArea { corners, .. } if began => corners.clone(),
             _ => BTreeMap::new(),
         };
-        for (id, selected) in corners {
-            if let Some(live) = cx.doc.node(id).and_then(vectorcraft_doc::LiveCorners::of) {
-                let mut mapped = BTreeSet::new();
-                for (si, refs) in live.sources().iter().enumerate() {
-                    for (ai, source) in refs.iter().enumerate() {
-                        if selected.contains(source) {
-                            mapped.insert((si, ai));
-                        }
-                    }
-                }
-                self.frame.insert(id, mapped);
-            }
-        }
+        self.pending_frame_sources = corners;
         self.state = State::Idle;
         self.guides.clear();
         (self.anchor_snap, self.copy_snap, self.move_snap) = (None, None, None);
