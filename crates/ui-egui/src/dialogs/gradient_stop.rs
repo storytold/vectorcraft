@@ -384,9 +384,9 @@ struct Filed {
     swatch_changes_paints: bool,
     eyedropper: bool,
     panels: Vec<ColorPanelOutput>,
-    /// Only an actual Shift-cycle changes this; an unchanged local snapshot must not overwrite a menu command.
+    /// A local mode choice: a Shift-cycle, or the point's Color mode menu.
     mode: Option<ColorPanelMode>,
-    /// The mode whose row of the popover's Color mode menu ran its command this pass.
+    /// The mode whose row of the linear stop's Color mode menu ran its command this pass.
     mode_command: Option<ColorPanelMode>,
 }
 
@@ -519,9 +519,13 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
             };
             filed.eyedropper |= DropperButton::new(tip.to_owned(), Bind::given(false)).show(ui).edit.value() == Some(&true);
             if *tab == Tab::Color {
-                let (closed, picked) = mode_menu(ui, &feed.shown, panel.mode);
+                let (closed, picked) = mode_menu(ui, &feed.shown, panel.mode, feed.point);
                 outside |= closed;
-                filed.mode_command = picked.or(filed.mode_command);
+                if feed.point {
+                    filed.mode = picked.or(filed.mode);
+                } else {
+                    filed.mode_command = picked.or(filed.mode_command);
+                }
             }
         });
         match *tab {
@@ -552,10 +556,10 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
     outside
 }
 
-/// The Color panel's existing five mode commands. Native menu ownership keeps its parent popover
-/// open on a pick and gives the child the first Escape, including rows outside the parent bounds. Returns whether
-/// an outside press closed the menu, and the mode whose row ran its command.
-fn mode_menu(ui: &mut Ui, shown: &ColorPanelShown, fallback: ColorPanelMode) -> (bool, Option<ColorPanelMode>) {
+/// The Color panel's five modes. A freeform point's rows report the choice to the owning popover;
+/// the linear stop's rows still fire their Color panel commands. Native menu ownership keeps the
+/// parent open on a pick and gives the menu the first Escape, even when its rows extend outside the parent.
+fn mode_menu(ui: &mut Ui, shown: &ColorPanelShown, fallback: ColorPanelMode, point: bool) -> (bool, Option<ColorPanelMode>) {
     let words = Env::of(ui).words::<ColorPanelWords>();
     let label = match shown {
         ColorPanelShown::Mode(mode) => mode.label(&words),
@@ -566,7 +570,12 @@ fn mode_menu(ui: &mut Ui, shown: &ColorPanelShown, fallback: ColorPanelMode) -> 
     let mut picked = None;
     let menu = Menu::new(tl!("Color mode")).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
         for mode in ColorPanelMode::FILL_STROKE {
-            if MenuItem::command(mode.command()).show(ui).ran {
+            let item = if point {
+                MenuItem::new(mode.label(&words)).check(matches!(shown, ColorPanelShown::Mode(current) if *current == mode))
+            } else {
+                MenuItem::command(mode.command())
+            };
+            if item.show(ui).ran {
                 picked = Some(mode);
             }
         }
@@ -651,7 +660,11 @@ fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> egui::Rec
 /// `target`'s values, the document's swatches with the one `picked` for it selected, and what the Color panel shows,
 /// for the popover's body.
 fn feed(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) -> Feed {
-    let shown = crate::panels::color::shown(app, &crate::panels::color::target_now(app));
+    let color_target = match target {
+        Target::Point(_, point, index) => crate::panels::color::Target::Point { index: *index, color: point.color },
+        Target::Stop(..) => crate::panels::color::target_now(app),
+    };
+    let shown = crate::panels::color::shown(app, &color_target);
     let (swatches, selected_swatch) = swatch_colors(app, target, picked);
     Feed {
         point: matches!(target, Target::Point(..)),
@@ -835,8 +848,15 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
     }
     if let Some(mode) = filed.mode {
-        let target = crate::panels::color::target_now(app);
-        crate::panels::color::set_mode(app, &target, mode);
+        match &target {
+            Target::Point(..) => {
+                // A spectrum edit or swatch pick in the same pass can already have changed this point's color.
+                if let Some(Target::Point(_, point, index)) = selected(app).filter(|now| owner.key.matches(app, now)) {
+                    crate::panels::color::set_mode(app, &crate::panels::color::Target::Point { index, color: point.color }, mode);
+                }
+            }
+            Target::Stop(..) => crate::panels::color::set_mode(app, &crate::panels::color::target_now(app), mode),
+        }
     }
     if filed.eyedropper {
         dialogs.with(|host| host.cancel_by_id(ctx, id));
@@ -1821,6 +1841,16 @@ mod tests {
             .clear();
             output.unwrap()
         };
+        let with_point_color = |color| {
+            before.clone().map(|mut paint| {
+                let Paint::Gradient(gradient) = &mut paint else { panic!("the original fill must be a gradient") };
+                let mut freeform = gradient.freeform.clone().unwrap();
+                assert_eq!(freeform.points.len(), 3);
+                freeform.points[index].color = color;
+                gradient.set_freeform(freeform);
+                paint
+            })
+        };
         for (edit, color) in [
             (EditEvent::update(gesture, pick("#ff0000")), Color::rgb8(255, 0, 0)),
             (EditEvent::commit(gesture, Mixed::Same(original), pick("#0000ff")), Color::rgb8(0, 0, 255)),
@@ -1830,15 +1860,7 @@ mod tests {
                 host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.panels.push(panel);
             });
             host::pump(&mut app, &ctx);
-            let expected = before.clone().map(|mut paint| {
-                let Paint::Gradient(gradient) = &mut paint else { panic!("the original fill must be a gradient") };
-                let mut freeform = gradient.freeform.clone().unwrap();
-                assert_eq!(freeform.points.len(), 3);
-                freeform.points[index].color = color;
-                gradient.set_freeform(freeform);
-                paint
-            });
-            assert_eq!(ids.map(|id| node_fill(&app, id)), expected, "only the same point's color changes on each gradient");
+            assert_eq!(ids.map(|id| node_fill(&app, id)), with_point_color(color), "only the same point's color changes on each gradient");
             assert!(is_open(&app));
             assert_eq!(app.session.selected_freeform_point(), Some(index));
         }
@@ -1849,8 +1871,45 @@ mod tests {
         assert_eq!(app.session.selected_freeform_point(), Some(index));
         assert!(is_open(&app));
 
-        // The standalone Color panel's mixed target still sets whole fills.
+        let [c, m, y, k] = Color::rgb8(0, 102, 51).to_cmyk();
+        let converted = with_point_color(Color::cmyk(c, m, y, k));
+        assert_ne!(converted, before, "the expected change includes the stored color model");
+
+        // A shift-cycle files a local mode choice.
+        dialogs.with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.mode = Some(ColorPanelMode::CmykSliders);
+        });
+        host::pump(&mut app, &ctx);
+        assert_eq!(ids.map(|id| node_fill(&app, id)), converted);
+        assert!(is_open(&app));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        host::pump(&mut app, &ctx);
+        assert_eq!(ids.map(|id| node_fill(&app, id)), before);
+
+        // The actual mode menu files the same local choice, without dispatching a whole-fill command.
         dialogs.with(|host| host.cancel_by_id(&ctx, dialog_id(KIND)));
+        app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+        let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+            app.dialogs().unwrap().with(|host| host.run(ui));
+            host::pump(app, ui.ctx());
+        });
+        open_at(&mut panel.app(), index, opener());
+        panel.frame();
+        panel.click("RGB Sliders");
+        panel.click_role("CMYK Sliders", Role::MENU_ITEM_CHECK_BOX);
+        assert_eq!(ids.map(|id| node_fill(&panel.app(), id)), converted);
+        assert_eq!(panel.app().session.selected_freeform_point(), Some(index));
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+        assert!(is_open(&panel.app()));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(ids.map(|id| node_fill(&panel.app(), id)), before);
+        assert!(is_open(&panel.app()));
+
+        // The standalone Color panel's mixed target still sets whole fills.
+        let mut app = panel.app();
+        app.dialogs().unwrap().with(|host| host.cancel_by_id(panel.ctx(), dialog_id(KIND)));
         let edit = output(EditEvent::commit(GestureId::new(2), Mixed::Mixed, pick("#ff0000")));
         crate::panels::color::apply_output(&mut app, &edit);
         assert_eq!(ids.map(|id| node_fill(&app, id)), [Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(255, 0, 0))]);
