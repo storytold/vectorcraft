@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft::menu::Node;
 use craft::ui::contract::{Bind, Show as _};
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, Prompt, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldOk, HoldsOk, Prompt, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog};
 use craft::ui::runtime::windows::WindowHost;
@@ -602,7 +602,9 @@ fn open_hosted(
     let all: Arc<[Param]> = form::plugin_params(&m, &values).into();
     let fields = form::fields_of(&all, &values);
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+    let held = look.command.is_some();
     let dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, Arc::clone(&all), look, canvas)).instance(instance.to_string());
+    let dialog = if held { dialog.held_ok() } else { dialog };
     let id = dialogs.with(|host| host.open(dialog));
     Ok((id, all))
 }
@@ -905,13 +907,14 @@ pub fn open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
 /// [`open_command`] for the control protocol (`ui.paramDialog`, `ui.menu.invoke`): `None` for a
 /// command or params that open no dialog, else whether the dialog opened.
 pub fn try_open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<(), String>> {
-    let only_ids = (p.is_null() || p.as_object().is_some_and(|o| o.keys().all(|k| k == "ids"))) && p.get("ids").is_none_or(Value::is_array);
+    let only_ids =
+        (p.is_null() || p.as_object().is_some_and(|o| o.keys().all(|k| k == "ids"))) && p.get("ids").is_none_or(|v| v.is_null() || v.is_array());
     if !only_ids {
         return None;
     }
     let (plugin, c) = vectorcraft_engine::cmd::plugin::command_of(id)?;
     let doc = app.session.active().map(|st| st.uid).filter(|_| !c.params.is_empty())?;
-    let ids = p.get("ids").cloned();
+    let ids = p.get("ids").filter(|v| !v.is_null()).cloned();
     let m = plugin.manifest().for_command(&c);
     let defaults = m.defaults();
     let run = CommandRun { id: id.to_string(), ids, doc };
@@ -1104,14 +1107,15 @@ fn import_with(app: &mut VectorcraftApp, open: Value, values: Map<String, Value>
 /// starts in a worker. A preview still shown when Preview was just turned off, or one that failed, is
 /// rolled back first. A command's dialog answered while another document is the active one changes
 /// no document.
-fn confirm_filter(app: &mut VectorcraftApp, kind: Opened, values: Map<String, Value>) -> Result<Value, String> {
+fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<String, Value>) -> Result<Value, String> {
     if kind.elsewhere(app) {
         return Ok(Value::Null);
     }
     let Opened::Filter { plugin, command: own, preview, light, previewing, refused, ids, .. } = kind else { return Ok(Value::Null) };
-    let (cmd, p) = command(&plugin, own.as_deref(), ids.as_ref(), values);
-    let kept = light && previewing && app.session.in_interaction() && !refused;
-    match registry::get(&plugin) {
+    let preview = std::mem::take(preview);
+    let (cmd, p) = command(plugin, own.as_deref(), ids.as_ref(), values);
+    let kept = *light && *previewing && app.session.in_interaction() && !*refused;
+    match registry::get(plugin) {
         // On the web, with no Preview, the filter or its command always runs in a worker; a command
         // automation confirmed runs on the page and returns its result, as `routes` runs it.
         Some(found) if crate::plugin_runs::in_workers(app) && !(own.is_some() && app.automation_asked()) => {
@@ -1167,6 +1171,25 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             open.kind.roll_back(app);
             return;
         }
+        if matches!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Accepted)) {
+            app.plugin_dialog = Some(open);
+            return;
+        }
+        let answer = dialogs.with(|host| host.get_mut_by_id::<HostedParamDialog>(id).and_then(HoldsOk::take_ok));
+        if let Some(answer) = answer {
+            if let Opened::Filter { previewing, .. } = &mut open.kind {
+                *previewing = on;
+            }
+            let values = form::json_of(&params, &answer.fields);
+            let verdict = confirm_filter(app, &mut open.kind, values).map(|_| ()).map_err(Into::into);
+            dialogs.with(|host| {
+                if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
+                    dialog.answer_ok(verdict);
+                }
+            });
+            app.plugin_dialog = Some(open);
+            return;
+        }
         if let Opened::Filter { plugin, command: own, label, preview, previewing, refused, light, ids, .. } = &mut open.kind {
             *previewing = on;
             if *light {
@@ -1188,7 +1211,8 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let values = form::json_of(&params, &result.fields);
     // The dialog is already closed, so a failure goes to the status line.
     let done = match open.kind {
-        Opened::Filter { .. } => confirm_filter(app, open.kind, values),
+        Opened::Filter { command: Some(_), .. } => Ok(Value::Null),
+        Opened::Filter { .. } => confirm_filter(app, &mut open.kind, values),
         Opened::Generate { plugin, edit, .. } => generate_with(app, plugin, edit, values),
         Opened::Export { export, document, .. } => export_with(app, export, document, values),
         Opened::Import { open, .. } => import_with(app, open, values),

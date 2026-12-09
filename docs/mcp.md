@@ -15826,8 +15826,8 @@ empty, non-string or unknown `command`, a `label` that is neither a string nor n
 object nor null is an error, and no dialog opens. A null `label` or `params` is treated as omitted. A plug-in
 command that is not installed yet waits for the plug-ins still loading before it is checked. A plug-in command with
 parameters, given no `params` or only `ids`, opens its own dialog (key `plugin`) with the manifest's fields at their
-defaults, Preview and the command's label, as its menu item does; `invoke_menu` (`ui.menu.invoke`) on such a command
-opens the same dialog.
+defaults and the command's label, as its menu item does. Preview is available only for light commands that do not
+run in workers. `invoke_menu` (`ui.menu.invoke`) on such a command opens the same dialog.
 
 
 ## Justification options
