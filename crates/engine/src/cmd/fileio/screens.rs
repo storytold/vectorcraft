@@ -825,7 +825,7 @@ pub struct ScreenExportPreset {
 
 /// What a preset keeps: the formats, their settings, the naming and the folders; not which art
 /// (it changes with the document) nor where to (unless given).
-pub const PRESET_KEYS: [&str; 14] = [
+pub const PRESET_KEYS: [&str; 15] = [
     "formats",
     "settings",
     "preset",
@@ -833,6 +833,7 @@ pub const PRESET_KEYS: [&str; 14] = [
     "prefix",
     "counterStart",
     "counterPer",
+    "date",
     "folders",
     "subfolders",
     "includeBleed",

@@ -215,7 +215,12 @@ pub fn open(app: &mut VectorcraftApp) {
     let Value::Object(mut fields) = fields else { return };
     for key in NAMING_KEYS.into_iter().filter(|&key| key != "name") {
         if let Some(value) = get(key) {
-            fields.insert(key.into(), value.clone());
+            match fileio::validate_screen_naming(&json!({(key): value})) {
+                Ok(()) => {
+                    fields.insert(key.into(), value.clone());
+                }
+                Err(error) => app.ui.status = error.to_string(),
+            }
         }
     }
     let Some(ctx) = app.ui_ctx.clone() else { return };

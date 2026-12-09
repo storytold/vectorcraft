@@ -94,8 +94,32 @@ fn filename_pattern_reuses_the_documents_saved_date() {
         Map::from_iter([("name".into(), json!("<date>-<name>")), ("date".into(), json!("2022-04-09")), ("folders".into(), json!("none"))]);
     open(&mut app);
     try_confirm(&mut app).unwrap();
-    assert_eq!(log.borrow().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["20220409-Artboard-1.png"]);
+    assert_eq!(log.borrow().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["20220409-Artboard 1.png"]);
     assert_eq!(app.run("document.exportSettings", json!({})).unwrap()["settings"]["date"], "2022-04-09");
+}
+
+#[test]
+fn export_presets_keep_explicit_dates_and_ignore_an_old_invalid_document_counter() {
+    let (mut app, _) = app(1, false);
+    let saved = app
+        .run(
+            "document.exportPresets.save",
+            json!({
+                "name": "Dated",
+                "settings": {"name": "<date>-<name>", "date": "2022-04-09"},
+            }),
+        )
+        .unwrap();
+    assert_eq!(saved["settings"]["date"], "2022-04-09");
+    let active = app.session.active_mut().unwrap();
+    Arc::make_mut(&mut active.doc).export_settings = Map::from_iter([("name".into(), json!("<filename>-#")), ("counterPer".into(), json!("future"))]);
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "<filename>-#");
+    assert!(field(&app, "counterPer").is_null());
+    let mut dialog = values(&app);
+    let saved = preset(&mut app, "Dated");
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(saved));
+    assert_eq!(dialog["date"], "2022-04-09");
 }
 
 #[test]
