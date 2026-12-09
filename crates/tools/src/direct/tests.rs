@@ -2818,6 +2818,36 @@ fn selected_path_handle_over_background_rect_is_draggable() {
     assert_eq!(acts, vec![Action::Begin("Reshape".into())]);
 }
 
+/// The canvas paints the selected path's anchors over its handle ends. A press on an anchor that
+/// lies over a shown handle's end takes the anchor; a press nearer to the end than to the anchor
+/// still takes the handle.
+#[test]
+fn an_anchor_painted_over_a_handle_end_takes_the_press_on_it() {
+    use craft_geom::{Anchor, SubPath};
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let mut a0 = Anchor::corner(Point::new(100.0, 150.0));
+    a0.h_out = Point::new(150.0, 150.0);
+    // The next anchor sits 2 pt past the handle's end, under its mark.
+    let curve = PathData::single(SubPath::new(vec![a0, Anchor::corner(Point::new(152.0, 150.0)), Anchor::corner(Point::new(200.0, 200.0))], false));
+    d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, curve, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    s.anchors.insert(id, [(0, 0)].into());
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let on_anchor = Point::new(151.5, 150.0);
+    assert!(on_anchor.distance(Point::new(150.0, 150.0)) <= c.point_tol(), "the press is within reach of the handle's end");
+    assert_eq!(hit_handle(&c, on_anchor, c.point_tol()), None);
+    assert_eq!(hit_anchor(&c, on_anchor, c.point_tol()).map(|(id, si, ai, _)| (id, si, ai)), Some((id, 0, 1)));
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, on_anchor.x, on_anchor.y));
+    assert!(!matches!(t.state, State::Handle { .. } | State::Handles { .. }), "the press on the anchor does not take the handle");
+    // A press nearer to the handle's end than to the anchor takes the handle.
+    assert_eq!(hit_handle(&c, Point::new(150.0, 150.0), c.point_tol()), Some((id, 0, 0, true)));
+}
+
 /// On an instance of a dynamic symbol, a Direct Selection click picks the object of the symbol's
 /// art under the pointer, which is then outlined; Alt and Shift, a static symbol and Group
 /// Selection pick the instance whole, as before.

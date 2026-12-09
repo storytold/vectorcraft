@@ -851,9 +851,6 @@ pub(crate) fn type_path_overlays(cx: &ToolContext) -> Vec<Overlay> {
     out
 }
 
-/// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and
-/// nearer to it than the handle's anchor (a short handle leaves its anchor to be picked): (path,
-/// subpath, anchor, is_out).
 /// A press at `p` on a corner widget centered at `widget` whose corner is not picked goes to a
 /// direction handle end within point tolerance, or to an anchor no farther from `p` than the
 /// widget's center, instead; so do the cursor and a double-click (#1232).
@@ -861,6 +858,11 @@ fn yields_to_point(cx: &ToolContext, p: Point, widget: Point) -> bool {
     hit_handle(cx, p, cx.point_tol()).is_some() || hit_anchor(cx, p, cx.point_tol().min(widget.distance(p))).is_some()
 }
 
+/// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and
+/// nearer to it than the handle's anchor (a short handle leaves its anchor to be picked): (path,
+/// subpath, anchor, is_out). The canvas paints the anchors of the selected objects over the
+/// handle ends, so an end with one of those anchors no farther from `p` is left to the anchor; a
+/// press nearer to the end than to that anchor still takes the end.
 pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, bool)> {
     let mut best: Option<((NodeId, usize, usize, bool), f64)> = None;
     for (id, si, ai, a) in handle_anchors(cx) {
@@ -871,7 +873,20 @@ pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId
             }
         }
     }
-    best.map(|b| b.0)
+    let (handle, d) = best?;
+    (!selected_anchor_within(cx, p, d)).then_some(handle)
+}
+
+/// Whether an anchor of a selected object (a member of a selected group included) that Direct
+/// Selection edits lies no farther than `d` from `p`.
+fn selected_anchor_within(cx: &ToolContext, p: Point, d: f64) -> bool {
+    in_selection_all(cx).into_iter().any(|id| {
+        cx.doc
+            .node(id)
+            .filter(|n| matches!(n.kind, NodeKind::Path { .. }) || is_area_type(n) || is_path_type(n))
+            .and_then(editable_path)
+            .is_some_and(|pd| pd.anchors().any(|(.., a)| a.p.distance(p) <= d))
+    })
 }
 
 fn anchors_json(v: &[AnchorRef]) -> Value {
