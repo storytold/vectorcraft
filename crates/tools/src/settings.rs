@@ -116,6 +116,7 @@ const ROWS: &[Row] = &[
         &["radius", "addPoints", "center", "radii", "color", "snapTolerance", "snapWithoutGuides", "askRadius", "autoUpdateDefault"],
     ),
     (&[crate::addons::smart_pen::ID], None, &["next"]),
+    (&[crate::addons::trim::ID], None, &["join"]),
     // The kind first: a new kind resets the values after it.
     (&[crate::addons::parametric_shape::ID], None, &["kind", "count", "a", "b", "radius", "width", "height", "rotation", "sliceStart", "sliceEnd"]),
     // Flare Tool Options (`extra::FLARE_OPTIONS` and the Rays and Rings checkboxes).

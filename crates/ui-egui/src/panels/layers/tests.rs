@@ -341,7 +341,7 @@ fn rows_list_by_depth_and_ruler_guide_nodes_get_no_object_row() {
 /// guide kind's ruler, and both glyphs are in the app's icon set.
 #[test]
 fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
-    use craft::ui::primitives::{has_icon, register_app_icons};
+    use craft::ui::primitives::has_icon;
 
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -355,7 +355,7 @@ fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
     };
     let (across, down) = (icon_of(false), icon_of(true));
     assert_ne!(across, down, "the two kinds of guide rows look alike");
-    register_app_icons(&crate::icons::APP_ICONS);
+    crate::icons::register();
     for icon in [&across, &down] {
         assert!(has_icon(icon), "{icon:?} is in no icon set, so the row draws nothing");
     }
@@ -660,6 +660,58 @@ fn the_footer_counts_the_layers() {
 /// Names object `id` `name`, so its target circle is "Target {name}".
 fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
     app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
+}
+
+/// A row dragged over a locked layer's row shows no drop mark, and the release moves nothing, as
+/// `layer.move` refuses it; over an unlocked layer's row it shows the box and goes in.
+#[test]
+fn a_row_dragged_onto_a_locked_layer_shows_no_mark() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag::{self, DropMark};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    let id = |v: serde_json::Value| NodeId(v["id"].as_u64().unwrap());
+    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+    let source = app.session.active().unwrap().doc.layers[0].id;
+    name_row(&mut app, source, "Source");
+    let a = id(run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30})));
+    let b = id(run(&mut app, "shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})));
+    run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = id(run(&mut app, "object.group", json!({})));
+    name_row(&mut app, group, "Moved");
+    run(&mut app, "select.none", json!({}));
+    let new_layer = |app: &mut VectorcraftApp, name: &str| {
+        run(app, "layer.new", json!({}));
+        let layer = app.session.active().unwrap().current_layer().unwrap();
+        name_row(app, layer, name);
+        run(app, "shape.rectangle", json!({"x": 120, "y": 120, "width": 30, "height": 30}));
+        run(app, "select.none", json!({}));
+        layer
+    };
+    let open = new_layer(&mut app, "Open");
+    let locked = new_layer(&mut app, "Locked");
+    run(&mut app, "layer.setProps", json!({"ids": [locked.0], "locked": true}));
+    expand(&mut app, &json!({})).unwrap();
+    let parent = |panel: &Panel| panel.app().session.active().unwrap().doc.parent_of(group);
+
+    let mut panel = Panel::new(app, show);
+    let history = undo_len(&panel.app());
+    let row = |panel: &mut Panel, name: &str| panel.rect_role(name, Role::TREE_ITEM).center();
+    let (from, to) = (row(&mut panel, "Moved"), row(&mut panel, "Locked"));
+    panel.drag_hold_between(from, to);
+    assert!(drag::active::<craft::layers::ui::panel::LayersDrag<RowId>>(panel.ctx()).is_some(), "the group row is held");
+    assert!(drag::mark(panel.ctx()).is_none(), "the locked layer's row shows no mark");
+    panel.release();
+    assert_eq!(parent(&panel), Some(source), "the group stays in its layer");
+    assert_eq!(undo_len(&panel.app()), history, "the refused drop records no step");
+
+    let (from, to) = (row(&mut panel, "Moved"), row(&mut panel, "Open"));
+    panel.drag_hold_between(from, to);
+    assert!(matches!(drag::mark(panel.ctx()), Some(DropMark::Into(_))), "the unlocked layer's row takes the group with a box");
+    panel.release();
+    assert_eq!(parent(&panel), Some(open));
 }
 
 #[test]
@@ -974,6 +1026,45 @@ fn a_layer_with_all_its_art_selected_shows_the_full_square() {
     let st = app.session.active().unwrap();
     let tree = DocLayers::new(&app, st);
     assert!(rows::shows_targeted(&tree, st.doc.node(layer).unwrap(), false), "the layer shows as targeted");
+}
+
+/// A collapsed row's held-art mark stays legible next to a full selection and inside the hit cell.
+#[test]
+fn a_collapsed_layers_held_art_mark_is_legible_and_distinct() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Color32, Rect, Shape};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 320, "height": 240})).unwrap();
+    app.run("layer.new", json!({"name": "Empty", "color": "#20f1da"})).unwrap();
+    app.run("layer.new", json!({"name": "Full", "color": "#e33acf"})).unwrap();
+    let full = app.run("shape.rectangle", json!({"x": 35, "y": 80, "width": 35, "height": 25})).unwrap()["id"].clone();
+    app.run("layer.new", json!({"name": "Partial", "color": "#e3c33a"})).unwrap();
+    let held = app.run("shape.rectangle", json!({"x": 35, "y": 120, "width": 35, "height": 25})).unwrap()["id"].clone();
+    app.run("shape.rectangle", json!({"x": 120, "y": 120, "width": 35, "height": 25})).unwrap();
+    app.run("select.set", json!({"ids": [full, held]})).unwrap();
+    app.run("ui.layersExpand", json!({"open": false})).unwrap();
+    let mut panel = Panel::new(app, show);
+
+    for pixels_per_point in [1.0, 1.5] {
+        let (shapes, _) = panel.paint_at(pixels_per_point);
+        let cell = |row: &str| panel.rect(&format!("Select art of {row}"));
+        let mark = |cell: Rect, fill| {
+            shapes.iter().find_map(|shape| match shape {
+                Shape::Rect(rect) if rect.fill == fill && cell.contains(rect.rect.center()) => Some(rect.rect),
+                _ => None,
+            })
+        };
+        let held_cell = cell("Partial");
+        let full_cell = cell("Full");
+        let held = mark(held_cell, Color32::from_rgb(227, 195, 58)).expect("collapsed partial layer's mark");
+        let full = mark(full_cell, Color32::from_rgb(227, 58, 207)).expect("full selection mark");
+        assert!(held.width() >= 0.75 * full.width(), "the held mark remains easy to see at {pixels_per_point} px/pt");
+        assert!(held.width() < full.width(), "full and partial selection remain visibly different");
+        assert!(held_cell.contains_rect(held) && full_cell.contains_rect(full));
+        assert!(held_cell.width() > full.width() && held_cell.size() == full_cell.size());
+        assert!(mark(cell("Empty"), Color32::from_rgb(32, 241, 218)).is_none());
+    }
 }
 
 /// A layer with no selectable art shows no square, whatever else is selected.
@@ -1570,4 +1661,57 @@ fn the_order_revision_follows_what_the_display_order_reads() {
     assert_ne!(closed, left, "closing a row moves it");
     name_row(&mut app, a, "A");
     assert_ne!(order(&app), closed, "an edit moves it");
+}
+
+/// The Layers panel beside the Swatches panel, for comparing their footer icons.
+fn layers_and_swatches(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    show(app, ui);
+    crate::panels::swatches::show(app, ui);
+}
+
+/// The texture of the icon drawn inside `rect`, and the part of it the icon shows: icons share packed atlas pages.
+fn icon_texture(shapes: &[egui::Shape], rect: egui::Rect) -> (egui::TextureId, egui::Rect) {
+    shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && rect.contains_rect(mesh.calc_bounds()) => {
+                let uv: Vec<egui::Pos2> = mesh.vertices.iter().map(|v| v.uv).collect();
+                Some((mesh.texture_id, egui::Rect::from_points(&uv)))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no icon drawn in {rect:?}"))
+}
+
+/// Create New Layer shows the icon the other panels' new-item buttons show (here New Swatch), and Create New
+/// Sublayer shows a different one, so the generic new-item glyph adds a layer rather than a sublayer. A click on
+/// each makes a layer directly above the current one and a sublayer inside it.
+#[test]
+fn the_new_item_icon_makes_a_layer_and_the_sublayer_button_has_its_own() {
+    use crate::tests::panel_harness::Panel;
+
+    let (app, layer, _) = two_rects();
+    let mut panel = Panel::new(app, layers_and_swatches);
+    let (shapes, _) = panel.paint_at(2.0);
+    let new_item = icon_texture(&shapes, panel.rect("New Swatch"));
+    let new_layer = icon_texture(&shapes, panel.rect("Create New Layer"));
+    let new_sublayer = icon_texture(&shapes, panel.rect("Create New Sublayer"));
+    assert_eq!(new_layer, new_item, "Create New Layer shows the new-item icon");
+    assert_ne!(new_sublayer, new_item, "Create New Sublayer does not show the new-item icon");
+
+    panel.click("Create New Layer");
+    let added = {
+        let app = panel.app();
+        let doc = &app.session.active().unwrap().doc;
+        let ids: Vec<NodeId> = doc.layers.iter().map(|l| l.id).collect();
+        assert_eq!(ids.len(), 2, "a top-level layer is added");
+        assert_eq!(ids[0], layer, "directly above the current layer");
+        assert!(doc.node(layer).unwrap().children().into_iter().flatten().all(|c| !c.is_layer()), "and not inside it");
+        ids[1]
+    };
+    panel.click("Create New Sublayer");
+    let app = panel.app();
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.layers.len(), 2, "no top-level layer is added");
+    assert!(doc.node(added).unwrap().children().into_iter().flatten().any(|c| c.is_layer()), "a sublayer goes inside the current layer");
 }

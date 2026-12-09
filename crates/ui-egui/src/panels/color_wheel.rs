@@ -1300,7 +1300,7 @@ fn measure(app: &VectorcraftApp, panel: &mut WheelUi) -> Measured {
         symbol_part: st.and_then(picked_part),
         fill_active: app.session.fill_active,
         appearance_item: app.session.appearance_item(),
-        stop: app.session.selected_stop(),
+        stop: app.session.shown_stop(),
         freeform_point: app.session.selected_freeform_point(),
         black_on_screen: app.session.prefs.black_on_screen.clone(),
         under: under(),

@@ -2,9 +2,11 @@
 //! Options, Dynamic Text, Fill with Placeholder Text, Insert Special/Whitespace/Break characters)
 //! and the text commands of the Edit menu (Find and Replace, Find Next, Paste without Formatting).
 
+use std::ops::ControlFlow;
+
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use super::object::choice;
 use super::threads::ThreadIndex;
@@ -40,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type"],
             None,
             "{ids?|id?} point type → area type framed by its current layout bounds → {ids}",
-            has_selection,
+            |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Point), "select point type"),
             to_area
         ),
         cmd!(
@@ -49,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type"],
             None,
             "{ids?|id?} area type → point type; soft line wraps become line breaks, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
-            has_selection,
+            |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Area { .. }), "select area type"),
             to_point
         ),
         cmd!(
@@ -152,6 +154,18 @@ pub fn specs() -> Vec<CommandSpec> {
             paste_plain
         ),
     ]
+}
+
+/// A selected object or one of its descendants has the source kind a conversion needs.
+fn has_selected_text_kind(s: &Session, matches_kind: fn(&TextKind) -> bool, reason: &str) -> std::result::Result<(), String> {
+    let st = s.active().ok_or("no document open")?;
+    let found = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).any(|node| {
+        node.try_walk(&mut |child| {
+            if matches!(&child.kind, NodeKind::Text(text) if matches_kind(&text.kind)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        })
+        .is_break()
+    });
+    found.then_some(()).ok_or_else(|| reason.into())
 }
 
 /// Text objects among `ids` and their descendants.
@@ -752,7 +766,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     let mut grown = start;
     for l in &laid.lines {
         for y in [l.baseline - l.ascent, l.baseline + l.descent] {
-            grown = grown.union_pt(laid.line_xf * vectorcraft_geom::Point::new(l.x0, y));
+            grown = grown.union_pt(laid.line_xf * craft_geom::Point::new(l.x0, y));
         }
     }
     // Only the depth grows (for vertical type, the columns run on to the left), with a hundredth
@@ -893,7 +907,7 @@ fn has_closed_path_type(s: &Session) -> std::result::Result<(), String> {
 fn centered_brackets(t: &TextObject, bottom: bool) -> Option<(f64, Option<f64>)> {
     let TextKind::OnPath { path, end, .. } = &t.kind else { return None };
     let (from, to) = t.kind.path_span()?;
-    let arc = vectorcraft_geom::ArcPath::new(path);
+    let arc = craft_geom::ArcPath::new(path);
     if arc.is_empty() {
         return None;
     }
@@ -1045,7 +1059,7 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(C, "`start` is a number up to 1 (below 0: before an open path's start)"))?,
         ),
     };
-    let start_on = |path: &vectorcraft_geom::PathData, v: f64| if path.is_closed() { v.max(0.0) } else { v };
+    let start_on = |path: &craft_geom::PathData, v: f64| if path.is_closed() { v.max(0.0) } else { v };
     // `end: null` puts the end bracket back at the end of the path.
     let end = p.get("end").map(|_| fraction("end")).transpose()?;
     let flip = switch_or(p, "flip", false, C)?;
@@ -1300,7 +1314,7 @@ fn has_preset_type(s: &Session) -> std::result::Result<(), String> {
 /// the start bracket the text starts at. Circle: a circle `w` across, run clockwise from its
 /// bottom; Arch and Bow: a 120° arc of a circle whose chord is `w`, bulging up or down, run from
 /// left to right.
-fn preset_path(preset: &str, c: vectorcraft_geom::Point, w: f64) -> (vectorcraft_geom::PathData, f64) {
+fn preset_path(preset: &str, c: craft_geom::Point, w: f64) -> (craft_geom::PathData, f64) {
     let h = w / 2.0;
     if preset == "circle" {
         // `shapes::ellipse` runs clockwise on screen from its left: its bottom is 3/4 of the way.
@@ -1340,7 +1354,7 @@ fn with_preset(t: &TextObject, preset: &str, align: vectorcraft_doc::PathAlign, 
         .flatten()
         .or_else(|| preset_shape(t, preset, Affine::IDENTITY).map(|s| (s, Affine::IDENTITY)))
         .unwrap_or_else(|| {
-            let (path, start) = preset_path(preset, vectorcraft_geom::Point::ZERO, 48.0);
+            let (path, start) = preset_path(preset, craft_geom::Point::ZERO, 48.0);
             ((path, start, 48.0), Affine::IDENTITY)
         });
     let mut out = t.clone();
@@ -1365,21 +1379,21 @@ fn with_preset(t: &TextObject, preset: &str, align: vectorcraft_doc::PathAlign, 
 /// The path of `preset` for `t` made upright through transform `xf` (see [`with_preset`]), in the
 /// text's space, with its start bracket and its width on the page; None when the path isn't
 /// finite.
-fn preset_shape(t: &TextObject, preset: &str, xf: Affine) -> Option<(vectorcraft_geom::PathData, f64, f64)> {
+fn preset_shape(t: &TextObject, preset: &str, xf: Affine) -> Option<(craft_geom::PathData, f64, f64)> {
     // How long `(x, y)` in the text's space is on the page.
-    let on_page = |x: f64, y: f64| (xf * vectorcraft_geom::Point::new(x, y) - xf * vectorcraft_geom::Point::ZERO).hypot();
+    let on_page = |x: f64, y: f64| (xf * craft_geom::Point::new(x, y) - xf * craft_geom::Point::ZERO).hypot();
     // The center on the page, and the width measured (0 when nothing can be measured).
     let (c, longer) = match &t.kind {
         TextKind::OnPath { path, .. } => path
             .transformed(xf)
             .bounds()
             .filter(|b| b.is_finite())
-            .map_or((xf * vectorcraft_geom::Point::ZERO, 0.0), |b| (b.center(), b.width().max(b.height()))),
+            .map_or((xf * craft_geom::Point::ZERO, 0.0), |b| (b.center(), b.width().max(b.height()))),
         _ => {
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds;
             match Some(lay).filter(|b| b.area() > 0.0 && b.is_finite()) {
                 Some(b) => (xf * b.center(), on_page(b.width(), 0.0).max(on_page(0.0, b.height()))),
-                None => (xf * Some(t.estimate_bounds()).filter(|b| b.is_finite()).map_or(vectorcraft_geom::Point::ZERO, |b| b.center()), 0.0),
+                None => (xf * Some(t.estimate_bounds()).filter(|b| b.is_finite()).map_or(craft_geom::Point::ZERO, |b| b.center()), 0.0),
             }
         }
     };
@@ -1400,8 +1414,8 @@ fn preset_shape(t: &TextObject, preset: &str, xf: Affine) -> Option<(vectorcraft
 
 /// Whether paths `a` and `b` have the same subpaths, closed alike, with every anchor and handle
 /// within `eps` of each other.
-fn same_path(a: &vectorcraft_geom::PathData, b: &vectorcraft_geom::PathData, eps: f64) -> bool {
-    let near = |p: vectorcraft_geom::Point, q: vectorcraft_geom::Point| (p - q).hypot() <= eps;
+fn same_path(a: &craft_geom::PathData, b: &craft_geom::PathData, eps: f64) -> bool {
+    let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= eps;
     a.subpaths.len() == b.subpaths.len()
         && a.subpaths.iter().zip(&b.subpaths).all(|(s, t)| {
             s.closed == t.closed

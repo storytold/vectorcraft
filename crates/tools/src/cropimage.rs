@@ -6,9 +6,9 @@
 //! point its X and Y name through `reference`, whether its W and H keep their proportions through
 //! `linked`, and the cropped image's resolution through `ppi`.
 
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageObject, NodeId, NodeKind, Selection};
-use vectorcraft_geom::{Point, Rect, Vec2};
 
 use crate::bbox::{Handle, hit_handle};
 use crate::xform::CYAN;
@@ -27,7 +27,7 @@ pub const PPI_CHOICES: [f64; 5] = [72.0, 96.0, 150.0, 200.0, 300.0];
 pub const LINKED_MAX_PPI: f64 = 300.0;
 
 /// The reference point the box's X and Y name by default: its center (of the nine points of
-/// [`vectorcraft_geom::reference_point`], left to right and top to bottom).
+/// [`craft_geom::reference_point`], left to right and top to bottom).
 pub const CENTER: usize = 4;
 
 /// An image's own resolution in pixels per inch (along its denser side, measured on its pixel
@@ -84,7 +84,7 @@ pub fn edited_box(r: Rect, image: Rect, reference: usize, linked: bool, key: &st
     if !v.is_finite() {
         return None;
     }
-    let p = vectorcraft_geom::reference_point(r, reference);
+    let p = craft_geom::reference_point(r, reference);
     let (mut w, mut h) = (r.width(), r.height());
     let fit = |b: Rect| if b.width() <= image.width() + 1e-9 && b.height() <= image.height() + 1e-9 { slid_within(b, image) } else { b };
     match key {
@@ -445,8 +445,8 @@ impl Tool for CropImageTool {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::Affine;
     use vectorcraft_doc::{ImageObject, Node};
-    use vectorcraft_geom::Affine;
 
     use super::*;
     use crate::testutil::{cx, paint, turned_view};
