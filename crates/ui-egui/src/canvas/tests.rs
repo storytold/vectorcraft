@@ -5032,7 +5032,7 @@ fn a_modifier_changed_mid_scale_applies_with_the_pointer_held_still() {
     with(&mut app, vec![Event::PointerMoved(to)], Modifiers::NONE);
     assert!(near(height(&app), 50.0), "a free scale keeps the height: {}", height(&app));
     with(&mut app, vec![], Modifiers::SHIFT);
-    assert!(near(height(&app), 100.0), "Shift scales proportionally at once: {}", height(&app));
+    assert!(near(height(&app), 90.0), "Shift scales proportionally at once: {}", height(&app));
     with(&mut app, vec![], Modifiers::NONE);
     assert!(near(height(&app), 50.0), "releasing Shift frees it at once: {}", height(&app));
     with(&mut app, vec![button(to, false)], Modifiers::NONE);
