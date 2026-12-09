@@ -469,6 +469,47 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn canvas_alternates_refresh_an_already_floating_glyphs_panel() {
+    use vectorcraft_text::FontDb;
+    use vectorcraft_text::test_fonts::{alternates_family, alternates_font};
+
+    let mut h = Harness::new();
+    let db = FontDb::global();
+    db.add_font(alternates_font(true).expect("the test font builds"));
+    db.family_list();
+    h.app.session.select_tool("type", Default::default()).unwrap();
+    let id = h.app.run("text.create", json!({"x": 120, "y": 80, "text": "xay"})).unwrap()["id"].clone();
+    h.app.run("text.setRangeStyle", json!({"id": id, "font": alternates_family(true)})).unwrap();
+    h.app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    h.app.session.set_tool_option("select", &json!({"start": 1, "end": 2}));
+    let viewport = h.float("glyphs");
+    h.host.borrow_mut().focus = ViewportId::ROOT;
+    h.frames(10);
+
+    let shows = |h: &Harness, category: &str| h.host.borrow().windows[&viewport].texts.iter().any(|(text, _)| text == category);
+    assert!(shows(&h, "Entire Font"), "the already-visible window starts with the full grid");
+    h.ctx.enable_accesskit();
+    let full = h.main_frame(vec![]);
+    let update = full.platform_output.accesskit_update.expect("the canvas reports its accessible controls");
+    let bounds = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Show all alternates in the Glyphs panel"))
+        .and_then(|(_, node)| node.bounds())
+        .expect("the selected character offers more alternates on the canvas");
+    let arrow = pos2(((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32);
+    h.frame(vec![Event::PointerMoved(arrow)]);
+    h.frame(vec![button(arrow, true)]);
+    h.frame(vec![button(arrow, false)]);
+    h.frames(3);
+
+    assert_eq!(h.viewport("glyphs"), viewport, "the existing floating window stays open");
+    assert_eq!(h.app.ui.glyphs_panel.category, "Alternates for Selection", "the canvas button requests alternates");
+    assert!(shows(&h, "Alternates for Selection"), "the floating panel paints the requested category");
+    assert!(!shows(&h, "Entire Font"), "the previous category is gone without entering the panel");
+}
+
+#[test]
 fn select_all_returns_to_the_art_after_closing_a_focused_artboards_window() {
     let mut h = Harness::new();
     h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
