@@ -1113,7 +1113,9 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
     let opening = fields_of(&effect_params(&effect, &DialogFields::new()), values);
     let mut rows = effect_params(&effect, &opening);
     // Load Texture… loads its file in the effect's dialog: the editor shows the parameters.
-    rows.retain(|row| row.key != "texturePath");
+    if crate::dialogs::effect_params::loads_texture(&e.id) {
+        rows.retain(|row| row.key != "texturePath");
+    }
     // An effect with no rows of its own (a plug-in since removed) shows its values as they are.
     if rows.is_empty() { stored_params(&effect, values) } else { rows }
 }
