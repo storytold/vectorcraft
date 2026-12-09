@@ -1520,12 +1520,12 @@ one by its name. The file is read in place and not copied, and `color.removeProf
 the folders at most every 5 seconds unless `rescan: true` requests an immediate reading. If a setting cannot load a
 listed profile, the next reading tries the file again and leaves the profile out if it still cannot read it. A later
 use of the name starts another reading once the listing is 5 seconds old, even if the last reading left the profile
-out. These retries continue until the profile loads or the app restarts. `rescan: true` also opens the file of each
-listed profile to check that it can still be read. A profile a setting has used stays as it was
+out. These retries continue until the profile loads or the app restarts. `rescan: true` re-reads eligible files even
+when their size and modification time match the previous scan. A profile a setting has used stays as it was
 first read, and listed, until the next start, also when its file changes or is removed. Saved Color Settings that
 name an installed profile whose file was removed leave the defaults, and the desktop app shows a message naming the
-profile, also when a profile of the other kind has that name. The web build and a confined `mcp --automation-*-root`
-server list none.
+profile, also when a profile of the other kind has that name. OS profile discovery is disabled in the web build
+and when the desktop control channel or headless server has automation roots.
 View › Proof Setup › Customize… (`ui.proofSetupDialog`, dialog `proofSetup`) sets the custom proof through
 `view.proofSetup`: `target` `"cmyk:<profile>"` or `"rgb:<profile>"` names any CMYK or RGB profile as the device to
 simulate (a profile that is not loaded is an error), `preserveNumbers` sends the colors' numbers in the document's

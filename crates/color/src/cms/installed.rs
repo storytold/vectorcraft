@@ -8,14 +8,15 @@
 //! named color profiles are not listed, and neither is a profile with the name of a built-in one or of
 //! another installed profile earlier in the listing. The file is not copied: a setting that names the
 //! profile reads it when the setting is first used, and that profile is kept as read and stays listed
-//! until [`use_folders`] (the next start). A file changed or removed after that is used as it then is.
+//! until [`use_folders`] (the next start). Later changes or removal do not change those pinned bytes.
 //!
 //! A folder or file that can't be read is named in [`warnings`]. It is left out of the listing
 //! unless it is a file whose profile a setting has already used. The
 //! next reading tries unreadable files again. If a listed profile fails to load for a setting, a
 //! later use of its name reads the folders again once the listing is 5 seconds old. This continues
 //! until the profile loads or [`use_folders`] resets the listing, even if a reading leaves the
-//! profile out. [`rescan`] also opens each unchanged file of a listed profile.
+//! profile out. [`rescan`] reparses every bounded file, including unchanged invalid files; it does
+//! not replace pinned bytes. Frame boundaries retry failed devices before reusing cached pixels.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read};
@@ -58,7 +59,7 @@ const LIMITS: Limits = Limits { depth: MAX_DEPTH, files: MAX_FILES, bytes: MAX_B
 /// when it is not one that is listed).
 type Seen = (u64, Option<SystemTime>, Option<Installed>);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     folders: Vec<PathBuf>,
     /// How many times the folder configuration has been reset.
@@ -77,8 +78,12 @@ struct State {
     failed: HashMap<String, CmsError>,
     /// Names whose load failed and can trigger another reading, even if they are no longer listed.
     retry_names: HashSet<String>,
+    /// Reparse failed devices even if a later scan found invalid bytes with unchanged metadata.
+    retry_paths: HashMap<String, PathBuf>,
     /// How many times the folders have been read since [`use_folders`].
     readings: u64,
+    epoch: u64,
+    loaded: Vec<(Installed, Arc<IccProfile>)>,
 }
 
 impl State {
@@ -100,12 +105,13 @@ fn state() -> MutexGuard<'static, State> {
     STATE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The profiles read from their files since [`use_folders`], each with its listing entry. Every
-/// conversion and export uses the profile as it was read, also when its file changes later.
-static LOADED: Mutex<Vec<(Installed, Arc<IccProfile>)>> = Mutex::new(Vec::new());
+static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn loaded() -> MutexGuard<'static, Vec<(Installed, Arc<IccProfile>)>> {
-    LOADED.lock().unwrap_or_else(|e| e.into_inner())
+/// Disable OS profile discovery and use for the rest of this process, including later windows.
+/// Call before creating a confined automation session.
+pub fn disable_for_process() {
+    DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    use_folders(Vec::new());
 }
 
 /// The operating system's color profile folders: `%SystemRoot%\System32\spool\drivers\color` on
@@ -139,18 +145,9 @@ pub fn os_folders() -> Vec<PathBuf> {
 /// once, at its start, before anything names a profile.
 pub fn use_folders(folders: Vec<PathBuf>) {
     let mut st = state();
-    let had = !st.listed.is_empty();
+    let folders = if DISABLED.load(std::sync::atomic::Ordering::SeqCst) { Vec::new() } else { folders };
     *st = State { folders, folder_generation: st.folder_generation.wrapping_add(1), ..State::default() };
-    drop(st);
-    let forgot = {
-        let mut l = loaded();
-        let any = !l.is_empty();
-        l.clear();
-        any
-    };
-    if had || forgot {
-        super::installed_changed();
-    }
+    super::installed_changed();
 }
 
 /// The folders [`use_folders`] named.
@@ -175,13 +172,27 @@ fn listing(now: bool) -> Arc<Vec<Installed>> {
 
 /// The installed profiles and [`warnings`] of one reading: [`rescan`] when `now`, else [`list`].
 pub fn listing_and_warnings(now: bool) -> (Arc<Vec<Installed>>, Vec<String>) {
-    let mut st = state();
-    if !st.folders.is_empty() && now {
-        read_using(&mut st, LIMITS, true, read_one);
-    } else if !st.folders.is_empty() && st.listing_is_stale() {
-        read(&mut st, LIMITS);
+    loop {
+        let mut snapshot = {
+            let st = state();
+            if st.folders.is_empty() || (!now && !st.listing_is_stale()) {
+                return (st.listed.clone(), st.warnings.clone());
+            }
+            st.clone()
+        };
+        read_using(&mut snapshot, LIMITS, now, read_one);
+        let mut st = state();
+        if st.folder_generation != snapshot.folder_generation || st.epoch != snapshot.epoch {
+            continue;
+        }
+        let changed = now || st.listed != snapshot.listed || st.seen != snapshot.seen || !st.failed.is_empty();
+        *st = snapshot;
+        st.epoch = st.epoch.wrapping_add(1);
+        if changed {
+            super::installed_changed();
+        }
+        return (st.listed.clone(), st.warnings.clone());
     }
-    (st.listed.clone(), st.warnings.clone())
 }
 
 /// The folders and files the last reading of the folders could not read, each with the error.
@@ -191,14 +202,39 @@ pub fn warnings() -> Vec<String> {
     state().warnings.clone()
 }
 
+/// Retry failed devices at a frame boundary, before looking up cached artwork or pixels.
+/// Fresh errors do no I/O. Successful profiles remain pinned until `use_folders`.
+pub fn refresh_failed() {
+    let names: Vec<String> = {
+        let st = state();
+        if !st.listing_is_stale() {
+            return;
+        }
+        st.retry_names.iter().cloned().collect()
+    };
+    for name in names {
+        let _ = load(&name);
+    }
+}
+
+/// When a canvas should next check for recovery while it would otherwise be idle.
+pub fn retry_after() -> Option<Duration> {
+    let st = state();
+    if st.retry_names.is_empty() {
+        return None;
+    }
+    Some(st.read_at.map_or(FRESH, |last| FRESH.saturating_sub(st.now().saturating_duration_since(last))))
+}
+
 /// Read the folders: parse the files that are new or changed since the last reading, and list the
 /// profiles. A profile already read from its file ([`load`]) stays listed under its name as it was.
+#[cfg(test)]
 fn read(st: &mut State, limits: Limits) {
     read_using(st, limits, false, read_one);
 }
 
-/// [`read`], with `read_file` giving the profile a file holds. With `open_listed`, an unchanged file
-/// that holds a listed profile is opened to check that it can still be read.
+/// Read the folders with `read_file` giving the profile a file holds. With `open_listed`, every file is
+/// reparsed even when its metadata is unchanged, including files previously found invalid.
 fn read_using(st: &mut State, limits: Limits, open_listed: bool, read_file: impl Fn(&Path, u64, u64) -> Result<Option<Installed>, String>) {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
@@ -206,19 +242,10 @@ fn read_using(st: &mut State, limits: Limits, open_listed: bool, read_file: impl
         walk(folder, 0, limits, &mut files, &mut warnings);
     }
     let mut seen = HashMap::with_capacity(files.len());
+    let retry_paths: HashSet<_> = st.retry_paths.values().collect();
     for (path, len, modified) in files {
         let entry = match st.seen.remove(&path) {
-            Some(s) if s.0 == len && s.1 == modified => {
-                if open_listed
-                    && s.2.is_some()
-                    && let Err(e) = std::fs::File::open(&path)
-                {
-                    // Not kept: the next reading reads the file again.
-                    warnings.push(format!("{}: {e}", path.display()));
-                    continue;
-                }
-                s
-            }
+            Some(s) if !open_listed && !retry_paths.contains(&path) && s.0 == len && s.1 == modified => s,
             _ => {
                 st.parsed += 1;
                 match read_file(&path, len, limits.bytes) {
@@ -236,9 +263,8 @@ fn read_using(st: &mut State, limits: Limits, open_listed: bool, read_file: impl
     st.warnings = warnings;
     st.readings += 1;
     // Invalidate cached conversions after a load error.
-    let had_failures = !st.failed.is_empty();
     st.failed.clear();
-    let kept: Vec<Installed> = loaded().iter().map(|(entry, _)| entry.clone()).collect();
+    let kept: Vec<Installed> = st.loaded.iter().map(|(entry, _)| entry.clone()).collect();
     let mut listed: Vec<Installed> = seen.values().filter_map(|s| s.2.clone()).collect();
     listed.sort_by(by_name);
     let mut names: HashSet<String> = kept.iter().map(|p| p.name.clone()).collect();
@@ -249,9 +275,6 @@ fn read_using(st: &mut State, limits: Limits, open_listed: bool, read_file: impl
     st.read_at = Some(st.now());
     if *st.listed != listed {
         st.listed = Arc::new(listed);
-        super::installed_changed();
-    } else if had_failures {
-        super::installed_changed();
     }
 }
 
@@ -336,17 +359,27 @@ fn read_one(path: &Path, len: u64, max: u64) -> Result<Option<Installed>, String
         Err(CmsError::Io(e)) => return Err(e),
         Err(e) => return Err(e.to_string()),
     };
-    let Ok(p) = IccProfile::from_bytes(None, &bytes) else { return Ok(None) };
+    Ok(parse_installed(path, &bytes).map(|(entry, _)| entry))
+}
+
+/// Parse and validate the same identity for both listing and effective use. Never override the
+/// description with the requested name before checking it.
+fn parse_installed(path: &Path, bytes: &[u8]) -> Option<(Installed, IccProfile)> {
+    let mut p = IccProfile::from_bytes(None, bytes).ok()?;
     if p.kind == ProfileKind::Gray || !p.device_or_color_space() || !p.usable() {
-        return Ok(None);
+        return None;
     }
     let name = if p.described() {
         p.name.clone()
     } else {
-        let Some(stem) = path.file_stem() else { return Ok(None) };
+        let stem = path.file_stem()?;
         stem.to_string_lossy().trim().to_string()
     };
-    Ok((!name.is_empty() && !builtin_name(&name)).then(|| Installed { name, kind: p.kind, path: path.to_path_buf() }))
+    if name.is_empty() || builtin_name(&name) {
+        return None;
+    }
+    p.name = name.clone();
+    Some((Installed { name, kind: p.kind, path: path.to_path_buf() }, p))
 }
 
 /// Whether a built-in profile has the name `name`, now or in an earlier version.
@@ -361,51 +394,62 @@ fn builtin_name(name: &str) -> bool {
 /// [`FRESH`], even if the profile was left out. Clearing a cached error changes
 /// [`super::profiles_generation`] so that conversions made without the profile are made again.
 pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
-    if let Some((_, p)) = loaded().iter().find(|(entry, _)| entry.name == name) {
-        return Some(Ok(p.clone()));
-    }
-    let (entry, folder_generation, readings) = {
+    loop {
+        let refresh = {
+            let st = state();
+            !st.folders.is_empty() && (st.read_at.is_none() || (st.retry_names.contains(name) && st.listing_is_stale()))
+        };
+        if refresh {
+            listing_and_warnings(false);
+        }
+        let (entry, folder_generation, epoch) = {
+            let mut st = state();
+            if let Some((_, p)) = st.loaded.iter().find(|(entry, _)| entry.name == name) {
+                return Some(Ok(p.clone()));
+            }
+            if let Some(e) = st.failed.get(name) {
+                return Some(Err(e.clone()));
+            }
+            let entry = st.listed.iter().find(|p| p.name == name)?.clone();
+            if st.retry_names.insert(name.to_string()) {
+                st.epoch = st.epoch.wrapping_add(1);
+            }
+            (entry, st.folder_generation, st.epoch)
+        };
+        let read = read_bytes(&entry.path, MAX_BYTES).and_then(|b| {
+            parse_installed(&entry.path, &b)
+                .filter(|(actual, _)| *actual == entry)
+                .map(|(_, p)| Arc::new(p))
+                .ok_or_else(|| CmsError::BadProfile(format!("{}: no longer the {:?} profile listed as {}", entry.path.display(), entry.kind, name)))
+        });
+        #[cfg(test)]
+        if tests::RESCAN_AFTER_LOAD_READ.replace(false) {
+            rescan();
+        }
+        #[cfg(test)]
+        if let Some(change) = tests::AFTER_LOAD_READ.with(|h| h.borrow_mut().take()) {
+            change();
+        }
         let mut st = state();
-        if !st.folders.is_empty() && (st.read_at.is_none() || (st.retry_names.contains(name) && st.listing_is_stale())) {
-            read(&mut st, LIMITS);
+        if st.folder_generation != folder_generation || st.epoch != epoch {
+            continue;
         }
-        if let Some(e) = st.failed.get(name) {
-            return Some(Err(e.clone()));
-        }
-        (st.listed.iter().find(|p| p.name == name)?.clone(), st.folder_generation, st.readings)
-    };
-    let read = read_bytes(&entry.path, MAX_BYTES).and_then(|b| IccProfile::from_bytes(Some(name.to_string()), &b)).and_then(|p| {
-        if p.kind == entry.kind && p.device_or_color_space() && p.usable() {
-            Ok(Arc::new(p))
-        } else {
-            Err(CmsError::BadProfile(format!("{}: no longer the {:?} profile listed", entry.path.display(), entry.kind)))
-        }
-    });
-    #[cfg(test)]
-    if tests::RESCAN_AFTER_LOAD_READ.replace(false) {
-        rescan();
-    }
-    let mut st = state();
-    let mut l = loaded();
-    if let Some((_, p)) = l.iter().find(|(e, _)| e.name == name) {
-        return Some(Ok(p.clone()));
-    }
-    match &read {
-        Ok(p) => {
-            st.retry_names.remove(name);
-            l.push((entry, p.clone()));
-        }
-        Err(e) if st.folder_generation == folder_generation => {
-            st.retry_names.insert(name.to_string());
-            // Cache the error if the folders have not been read since the lookup started.
-            if st.readings == readings {
+        match &read {
+            Ok(p) => {
+                st.retry_names.remove(name);
+                st.retry_paths.remove(name);
+                st.loaded.push((entry, p.clone()));
+            }
+            Err(e) => {
+                st.retry_names.insert(name.to_string());
                 st.failed.insert(name.to_string(), e.clone());
                 st.seen.remove(&entry.path);
+                st.retry_paths.insert(name.to_string(), entry.path);
             }
         }
-        Err(_) => {}
+        st.epoch = st.epoch.wrapping_add(1);
+        return Some(read);
     }
-    Some(read)
 }
 
 #[cfg(test)]
@@ -415,6 +459,7 @@ mod tests {
 
     std::thread_local! {
         pub(super) static RESCAN_AFTER_LOAD_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static AFTER_LOAD_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     }
 
     /// A folder of the test's own. One test at a time uses the process-wide folders, and none are
@@ -612,7 +657,7 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
 
         RESCAN_AFTER_LOAD_READ.set(true);
-        assert!(matches!(load(name), Some(Err(_))));
+        assert!(load(name).is_none(), "the outdated read is discarded after the scan removes its entry");
         let st = state();
         assert!(st.listed.is_empty());
         assert!(st.retry_names.contains(name));
@@ -746,5 +791,111 @@ mod tests {
         use_folders(Vec::new());
         assert!(rescan().is_empty());
         assert!(cms::profiles().iter().all(|p| !p.system));
+    }
+
+    #[test]
+    fn manual_scan_reparses_unchanged_metadata_including_invalid_content() {
+        let f = Folders::new("manual-content");
+        let path = f.dir.join("screen.icc");
+        let bytes = described(cms::DISPLAY_P3, "Test Manual A");
+        let other = described(cms::DISPLAY_P3, "Test Manual B");
+        assert_eq!(bytes.len(), other.len());
+        std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        use_folders(vec![f.dir.clone()]);
+        assert!(rescan().is_empty());
+        let replace = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        };
+        replace(&bytes);
+        assert_eq!(names(&rescan()), [("Test Manual A", ProfileKind::Rgb)]);
+        replace(&other);
+        assert!(matches!(load("Test Manual A"), Some(Err(_))), "a new description cannot be loaded under the stale name");
+        assert_eq!(names(&rescan()), [("Test Manual B", ProfileKind::Rgb)]);
+        replace(&bytes);
+        assert_eq!(names(&rescan()), [("Test Manual A", ProfileKind::Rgb)], "unchanged valid entries are reparsed too");
+    }
+
+    #[test]
+    fn an_in_flight_success_cannot_restore_a_reset_configuration() {
+        let f = Folders::new("reset-during-load");
+        let name = "Test Reset RGB";
+        let a = f.dir.join("a");
+        let b = f.dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let old = described(cms::DISPLAY_P3, name);
+        let new = described(cms::PROPHOTO_RGB, name);
+        std::fs::write(a.join("screen.icc"), &old).unwrap();
+        std::fs::write(b.join("screen.icc"), &new).unwrap();
+        use_folders(vec![a]);
+        rescan();
+        AFTER_LOAD_READ.with(|h| *h.borrow_mut() = Some(Box::new(move || use_folders(vec![b]))));
+        let p = load(name).unwrap().unwrap();
+        assert_eq!(p.bytes().unwrap(), new);
+        assert_eq!(state().loaded.len(), 1);
+        assert_eq!(cms::icc_bytes(name).unwrap().as_ref(), new.as_slice());
+    }
+
+    #[test]
+    fn failed_proof_recovers_at_a_frame_boundary_without_an_explicit_scan() {
+        let f = Folders::new("proof-redraw");
+        let name = "Test Redraw CMYK";
+        let path = f.dir.join("press.icc");
+        let bytes = described(cms::GENERIC_CMYK, name);
+        std::fs::write(&path, &bytes).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        std::fs::write(&path, vec![0u8; bytes.len()]).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        let c = cms::Cms::new(&ColorSettings::default()).unwrap();
+        let proof = cms::ProofSetup { target: cms::ProofTarget::Cmyk(name.into()), ..Default::default() };
+        let before = c.proof_lut(&proof);
+        assert!(rescan().is_empty());
+        let generation = cms::profiles_generation();
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        set_listing_age(FRESH);
+        refresh_failed();
+        assert!(cms::profiles_generation() > generation, "invalidate pixels before looking up the proof table");
+        let after = c.proof_lut(&proof);
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_ne!(before.apply([1.0, 0.0, 0.0]), after.apply([1.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_rescan_during_a_successful_load_retries_the_current_listing() {
+        let f = Folders::new("rescan-success");
+        let path = f.dir.join("screen.icc");
+        let name = "Test Rescan RGB";
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        let new = described(cms::PROPHOTO_RGB, name);
+        let replacement = new.clone();
+        AFTER_LOAD_READ.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(path, replacement).unwrap();
+                rescan();
+            }))
+        });
+        assert_eq!(load(name).unwrap().unwrap().bytes().unwrap(), new);
+    }
+
+    #[test]
+    fn an_in_flight_error_cannot_populate_a_reset_state() {
+        let f = Folders::new("reset-error");
+        let path = f.dir.join("screen.icc");
+        let name = "Test Reset Error RGB";
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        std::fs::remove_file(path).unwrap();
+        AFTER_LOAD_READ.with(|h| *h.borrow_mut() = Some(Box::new(|| use_folders(Vec::new()))));
+        assert!(load(name).is_none());
+        let st = state();
+        assert!(st.loaded.is_empty() && st.failed.is_empty() && st.retry_names.is_empty());
     }
 }

@@ -202,11 +202,16 @@ fn stamped_file(p: PathBuf, ext: &str) -> Option<(PathBuf, (u64, SystemTime))> {
     }
 }
 
-/// List the RGB and CMYK profiles installed in the operating system's color profile folders with the
-/// built-in and loaded ones (#11164, `color.installedProfiles`). Before anything names a profile, as
-/// [`Session::attach_profile_store`].
-pub fn use_os_color_profiles() {
-    vectorcraft_color::cms::installed::use_folders(vectorcraft_color::cms::installed::os_folders());
+/// Configure OS profile discovery before any session names a profile. Confined processes
+/// leave discovery disabled throughout their lifetime.
+pub fn configure_os_color_profiles(allowed: bool) {
+    use vectorcraft_color::cms::installed;
+    static SETUP: std::sync::Once = std::sync::Once::new();
+    if allowed {
+        SETUP.call_once(|| installed::use_folders(installed::os_folders()));
+    } else {
+        installed::disable_for_process();
+    }
 }
 
 /// The content of `path` when it is at most `max` bytes; the file is never read past `max`.
@@ -823,7 +828,7 @@ impl Session {
     }
 
     /// Keep the ICC profiles this session loads in `dir`, and register the ones already there.
-    /// Profiles installed in the operating system are listed after [`use_os_color_profiles`].
+    /// OS profiles are listed after [`configure_os_color_profiles`] enables discovery.
     /// Call it before anything that names a profile (restoring the preferences, the first command).
     pub fn attach_profile_store(&mut self, dir: PathBuf) {
         let mut left = MAX_PROFILE_STORE;
@@ -858,7 +863,7 @@ impl Session {
 
     /// Keep Edit › Color Settings (the working spaces, intent and black point compensation) in the
     /// file `path`, and make the settings saved there the active ones (#6335). After
-    /// [`Session::attach_profile_store`] and [`use_os_color_profiles`]: they may name a profile
+    /// [`Session::attach_profile_store`] and [`configure_os_color_profiles`]: they may name a profile
     /// either one makes available. If the settings can't be read or applied, the defaults stay
     /// in use. The session logs a warning and gives the app a message ([`Session::take_toasts`]).
     /// The message names a working profile that is missing, unreadable, or of the wrong kind.
@@ -897,7 +902,7 @@ impl Session {
                 }),
             };
             if let Some(message) = message {
-                self.toast(crate::cmd::toast::Toast::new(message, crate::cmd::toast::Level::Warning));
+                self.toast(crate::cmd::toast::Toast { localize: true, ..crate::cmd::toast::Toast::new(message, crate::cmd::toast::Level::Warning) });
             }
         }
         self.color_settings_file = Some(path);

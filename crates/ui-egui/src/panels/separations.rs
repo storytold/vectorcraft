@@ -295,6 +295,20 @@ fn settings_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(row) = app.session.active().map(|d| AssignRow::of(&d.doc)) {
         assign_rows(app, ui, &row);
     }
+    // Profile pickers have refreshed the listing above. Keep filesystem messages bounded, as
+    // with other status notes, and translate only where they are displayed.
+    let warnings = cms::installed::warnings();
+    for warning in warnings.iter().take(3) {
+        let message = crate::i18n::msg(warning);
+        let mut shown: String = message.chars().take(500).map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
+        if message.chars().nth(500).is_some() {
+            shown.push('…');
+        }
+        Notice::new(Tone::Warn, shown).show(ui);
+    }
+    if warnings.len() > 3 {
+        Text::new(format!("… (+{})", warnings.len() - 3)).show(ui);
+    }
 }
 
 /// Asks for an ICC profile file, off the UI thread; the answer loads it.

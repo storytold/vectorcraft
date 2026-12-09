@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Installed Color Profiles",
             [],
             None,
-            "{kind?: \"rgb\"|\"cmyk\" (default both), rescan?: bool (default false: VectorCraft reads the folders at most every 5 seconds)} list the RGB and CMYK ICC profiles installed in the operating system that the profile lists offer, by name → {profiles: [{name, kind, path}], folders: [path], warnings: [text: a folder or file the last reading could not read, with the error. A file is left out of the listing unless a setting has already used its profile. The file is read again at the next reading]}. The desktop app and vectorcraft-cli read the system's color profile folders (Windows: `System32\\spool\\drivers\\color`; macOS: the ColorSync `Profiles` folders of the system, the computer and the user; Linux: `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc`) and their subfolders 3 levels down, at most 1000 `.icc`/`.icm` files of at most 32 MB each; other sessions, the web build and a confined `mcp --automation-*-root` server list none. A profile is named by its description (the file name without its extension when it has none) and listed when it is an input, display, output or color space profile in RGB or CMYK that converts to and from sRGB; gray, device link, abstract and named color profiles are not, nor one with the name of a built-in profile, a loaded profile or an installed profile listed before it. Edit › Color Settings, Assign Profile, Document Setup, Proof Setup, Print and Save PDF list them with the others, and a setting names one by its name; the file is read from its folder and not copied, and a profile a setting has used stays as first read, and listed, until the next start. A later use of a profile that failed to load can trigger another reading once the listing is 5 seconds old, even if the last reading left the profile out.",
+            "{kind?: \"rgb\"|\"cmyk\" (default both), rescan?: bool (default false: VectorCraft reads the folders at most every 5 seconds; true reparses every file within the limits, including unchanged invalid files, and keeps profiles already used as first read)} list the RGB and CMYK ICC profiles installed in the operating system that the profile lists offer, by name → {profiles: [{name, kind, path}], folders: [path], warnings: [text: a folder or file the last reading could not read, with the error. A file is left out of the listing unless a setting has already used its profile. The file is read again at the next reading]}. The desktop app and vectorcraft-cli read the system's color profile folders (Windows: `System32\\spool\\drivers\\color`; macOS: the ColorSync `Profiles` folders of the system, the computer and the user; Linux: `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc`) and their subfolders 3 levels down, at most 1000 `.icc`/`.icm` files of at most 32 MB each; other sessions, the web build and desktop or headless automation under file roots list none. A profile is named by its description (the file name without its extension when it has none) and listed when it is an input, display, output or color space profile in RGB or CMYK that converts to and from sRGB; gray, device link, abstract and named color profiles are not, nor one with the name of a built-in profile, a loaded profile or an installed profile listed before it. Edit › Color Settings, Assign Profile, Document Setup, Proof Setup, Print and Save PDF list them with the others, and a setting names one by its name; the file is read from its folder and not copied, and a profile a setting has used stays as first read, and listed, until the next start. A later use of a profile that failed to load can trigger another reading once the listing is 5 seconds old, even if the last reading left the profile out.",
             always,
             installed_profiles
         ),
@@ -418,6 +418,7 @@ fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
                 let Some(info) = cms::profile(n).filter(|k| k.kind == kind) else {
                     return Err(bad(C, format!("unknown {key} profile `{n}`")));
                 };
+                cms::validate_profile(&info.name, kind).map_err(|e| bad(C, e.to_string()))?;
                 let changed = cur.as_deref() != Some(info.name.as_str());
                 *cur = Some(info.name);
                 Ok(changed)
@@ -956,11 +957,16 @@ pub(crate) fn apply_open_policies_choosing(
     let (cmyk_policy, cmyk_chosen) = chosen(ColorMode::Cmyk, working.cmyk_policy);
     // The profile a missing answer assigns, checked before anything changes.
     let assign = match (choice, &question) {
-        (Some(ProfileChoice::AssignWorking), Some(q)) => Some(q.working.clone()),
+        (Some(ProfileChoice::AssignWorking), Some(q)) => {
+            let kind = if q.model == ColorMode::Rgb { cms::ProfileKind::Rgb } else { cms::ProfileKind::Cmyk };
+            cms::validate_profile(&q.working, kind).map_err(|e| bad("document.open", e.to_string()))?;
+            Some(q.working.clone())
+        }
         (Some(ProfileChoice::Assign(name)), Some(q)) => {
             let kind = if q.model == ColorMode::Rgb { cms::ProfileKind::Rgb } else { cms::ProfileKind::Cmyk };
             let (key, n) = (q.model_label().to_ascii_lowercase(), name);
             let info = cms::profile(name).filter(|p| p.kind == kind).ok_or_else(|| bad("document.open", format!("unknown {key} profile `{n}`")))?;
+            cms::validate_profile(&info.name, kind).map_err(|e| bad("document.open", e.to_string()))?;
             Some(info.name)
         }
         _ => None,
@@ -1534,6 +1540,12 @@ fn setup_params(p: &Value, setup: &mut cms::ProofSetup, cmd: &str) -> Result<()>
     setup.simulate_paper = switch_or(p, "simulatePaper", setup.simulate_paper, cmd)?;
     setup.preserve_numbers = switch_or(p, "preserveNumbers", setup.preserve_numbers, cmd)?;
     setup.simulate_black = switch_or(p, "simulateBlack", setup.simulate_black, cmd)?;
+    match &setup.target {
+        ProofTarget::Cmyk(name) => cms::validate_profile(name, cms::ProfileKind::Cmyk),
+        ProofTarget::Rgb(name) => cms::validate_profile(name, cms::ProfileKind::Rgb),
+        _ => Ok(()),
+    }
+    .map_err(|e| bad(cmd, e.to_string()))?;
     Ok(())
 }
 

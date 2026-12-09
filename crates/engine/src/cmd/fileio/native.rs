@@ -270,7 +270,7 @@ pub(super) fn install_profiles(profiles: BTreeMap<String, Vec<u8>>) -> Vec<Strin
     profiles
         .into_iter()
         .take(MAX_PROFILES)
-        .filter(|(name, _)| cms::profile(name).is_none())
+        .filter(|(name, _)| !cms::registered_or_builtin(name))
         .filter_map(|(name, icc)| {
             cms::register_icc(&icc, Some(name.clone())).err().map(|e| format!("the colour profile “{name}” the file carries can't be used: {e}"))
         })

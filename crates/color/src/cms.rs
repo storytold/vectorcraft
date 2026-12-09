@@ -249,6 +249,12 @@ enum RgbSpace {
     Icc(Arc<IccProfile>),
 }
 
+#[derive(Clone)]
+enum ProofSpace {
+    Rgb(String, Result<RgbSpace, CmsError>),
+    Cmyk(String, Result<CmykSpace, CmsError>),
+}
+
 fn generic() -> Arc<GenericCmyk> {
     static G: OnceLock<Arc<GenericCmyk>> = OnceLock::new();
     G.get_or_init(|| Arc::new(GenericCmyk::new(generic::swop_like()))).clone()
@@ -288,6 +294,22 @@ fn builtin_rgb_cache(name: &str) -> Option<Arc<IccProfile>> {
 fn user_profile(name: &str) -> Option<Arc<IccProfile>> {
     let loaded = USER.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).cloned();
     loaded.or_else(|| installed::load(name).and_then(Result::ok))
+}
+
+/// Whether a carried profile should defer to a builtin or a profile explicitly registered by
+/// the user. OS profiles do not take precedence over embedded bytes.
+pub fn registered_or_builtin(name: &str) -> bool {
+    let name = canonical_name(name);
+    BUILTIN_RGB.contains(&name) || BUILTIN_CMYK.contains(&name) || USER.read().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.name == name)
+}
+
+/// Resolve a profile now, including its file and usable transforms, before committing a setting.
+pub fn validate_profile(name: &str, kind: ProfileKind) -> Result<(), CmsError> {
+    match kind {
+        ProfileKind::Rgb => rgb_space(canonical_name(name)).map(|_| ()),
+        ProfileKind::Cmyk => cmyk_space(name).map(|_| ()),
+        ProfileKind::Gray => Err(CmsError::Unsupported("grayscale profiles can't be working spaces yet".into())),
+    }
 }
 
 /// The installed profiles changed: conversions through a profile looked up by name are made again.
@@ -461,6 +483,14 @@ pub struct Cms {
     /// The working settings, when a document's assigned profiles take the place of their spaces
     /// ([`use_document_profiles`]): a [`ProofTarget::WorkingCmyk`] proof simulates their CMYK space.
     working: Option<Arc<Cms>>,
+    generation: u64,
+    identity: u64,
+    proof_space: Option<ProofSpace>,
+}
+
+fn context_identity() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl std::fmt::Debug for Cms {
@@ -471,7 +501,15 @@ impl std::fmt::Debug for Cms {
 
 impl Default for Cms {
     fn default() -> Self {
-        Self { settings: ColorSettings::default(), rgb: RgbSpace::Srgb, cmyk: CmykSpace::Generic(generic()), working: None }
+        Self {
+            settings: ColorSettings::default(),
+            rgb: RgbSpace::Srgb,
+            cmyk: CmykSpace::Generic(generic()),
+            working: None,
+            generation: profiles_generation(),
+            identity: context_identity(),
+            proof_space: None,
+        }
     }
 }
 
@@ -479,13 +517,52 @@ impl Cms {
     /// Profiles named by a legacy name are stored under their current name.
     pub fn new(settings: &ColorSettings) -> Result<Self, CmsError> {
         let settings = ColorSettings { rgb: canonical_name(&settings.rgb).into(), cmyk: canonical_name(&settings.cmyk).into(), ..settings.clone() };
-        Ok(Self { rgb: rgb_space(&settings.rgb)?, cmyk: cmyk_space(&settings.cmyk)?, settings, working: None })
+        loop {
+            let generation = profiles_generation();
+            let spaces = rgb_space(&settings.rgb).and_then(|rgb| cmyk_space(&settings.cmyk).map(|cmyk| (rgb, cmyk)));
+            if generation != profiles_generation() {
+                continue;
+            }
+            let (rgb, cmyk) = spaces?;
+            return Ok(Self { rgb, cmyk, settings, working: None, generation, identity: context_identity(), proof_space: None });
+        }
     }
     pub fn settings(&self) -> &ColorSettings {
         &self.settings
     }
     pub fn rgb_is_srgb(&self) -> bool {
         matches!(self.rgb, RgbSpace::Srgb)
+    }
+
+    /// Pin a named proof device once for a table or render operation, including a failed
+    /// resolution. Source and working spaces keep this context's snapshot semantics.
+    pub fn resolved_proof(&self, proof: &ProofSetup) -> Self {
+        let mut c = self.clone();
+        c.identity = context_identity();
+        c.proof_space = match &proof.target {
+            ProofTarget::Rgb(name) => Some(ProofSpace::Rgb(name.clone(), self.proof_rgb_space(name))),
+            ProofTarget::Cmyk(name) => Some(ProofSpace::Cmyk(name.clone(), self.proof_cmyk_space(name))),
+            _ => None,
+        };
+        c
+    }
+
+    fn proof_rgb_space(&self, name: &str) -> Result<RgbSpace, CmsError> {
+        if let Some(ProofSpace::Rgb(n, space)) = &self.proof_space
+            && n == name
+        {
+            return space.clone();
+        }
+        rgb_space(canonical_name(name))
+    }
+
+    fn proof_cmyk_space(&self, name: &str) -> Result<CmykSpace, CmsError> {
+        if let Some(ProofSpace::Cmyk(n, space)) = &self.proof_space
+            && n == name
+        {
+            return space.clone();
+        }
+        cmyk_space(name)
     }
 
     /// Working RGB → display sRGB.
@@ -740,7 +817,7 @@ impl Cms {
                 let cmyk = if proof.preserve_numbers { self.preserved_cmyk(srgb) } else { working.srgb_to_cmyk(srgb, proof.intent) };
                 self.proof_cmyk_to_srgb(cmyk, proof)
             }
-            ProofTarget::Cmyk(name) => match cmyk_space(name) {
+            ProofTarget::Cmyk(name) => match self.proof_cmyk_space(name) {
                 Ok(sp) => {
                     let cmyk = if proof.preserve_numbers {
                         self.preserved_cmyk(srgb)
@@ -751,7 +828,7 @@ impl Cms {
                 }
                 Err(_) => srgb,
             },
-            ProofTarget::Rgb(name) => match rgb_space(canonical_name(name)) {
+            ProofTarget::Rgb(name) => match self.proof_rgb_space(name) {
                 Ok(RgbSpace::Srgb) if !proof.preserve_numbers => srgb,
                 Ok(RgbSpace::Srgb) => self.srgb_to_rgb(srgb).map(|v| v.clamp(0.0, 1.0)),
                 Ok(RgbSpace::Icc(p)) => {
@@ -781,7 +858,7 @@ impl Cms {
         }
         match &proof.target {
             // A device whose profile is not loaded leaves the color as it is, as for a pixel.
-            ProofTarget::Cmyk(name) if cmyk_space(name).is_err() => self.display_rgb(c),
+            ProofTarget::Cmyk(name) if self.proof_cmyk_space(name).is_err() => self.display_rgb(c),
             ProofTarget::WorkingCmyk | ProofTarget::Cmyk(_) => self.proof_cmyk_to_srgb(self.to_cmyk(c, Intent::RelativeColorimetric), proof),
             ProofTarget::Rgb(name) => {
                 // A CMYK color converts straight into the RGB space, so a wide space keeps it.
@@ -790,7 +867,7 @@ impl Cms {
                     other => self.srgb_to_rgb(self.display_rgb(&other)),
                 }
                 .map(|v| v.clamp(0.0, 1.0));
-                match rgb_space(canonical_name(name)) {
+                match self.proof_rgb_space(name) {
                     Ok(RgbSpace::Srgb) => numbers,
                     Ok(RgbSpace::Icc(p)) => p.to_srgb(&numbers, Intent::RelativeColorimetric).unwrap_or(numbers),
                     Err(_) => self.display_rgb(c),
@@ -815,7 +892,7 @@ impl Cms {
     pub fn proof_cmyk_to_srgb(&self, cmyk: [f32; 4], proof: &ProofSetup) -> [f32; 3] {
         let black = proof.simulate_black && !proof.simulate_paper;
         match &proof.target {
-            ProofTarget::Cmyk(name) => match cmyk_space(name) {
+            ProofTarget::Cmyk(name) => match self.proof_cmyk_space(name) {
                 Ok(sp) if black => Self::black_ink_srgb(&sp, cmyk),
                 Ok(sp) => Self::cmyk_to_srgb_in(&sp, cmyk, proof.simulate_paper, self.settings.bpc),
                 Err(_) => self.cmyk_to_srgb(cmyk, proof.simulate_paper),
@@ -847,30 +924,19 @@ impl Cms {
 
     /// A cached 3-D lookup table implementing [`Cms::proof_srgb`] for 8-bit pixels.
     pub fn proof_lut(&self, proof: &ProofSetup) -> Arc<ProofLut> {
-        let working = self.working.as_ref().map(|w| &w.settings);
-        // A device profile that can't be read now leaves the colors unproofed: that table is kept
-        // apart, and the next call that reads the profile makes the proofed one.
-        let resolved = match &proof.target {
-            ProofTarget::Cmyk(name) => cmyk_space(name).is_ok(),
-            ProofTarget::Rgb(name) => rgb_space(canonical_name(name)).is_ok(),
-            _ => true,
+        let (device, generation) = loop {
+            let generation = profiles_generation();
+            let device = self.resolved_proof(proof);
+            if generation == profiles_generation() {
+                break (device, generation);
+            }
         };
-        // The profiles generation: an installed profile whose file changed gives another table.
-        let key = format!(
-            "{:?}|{working:?}|{:?}|{:?}|{}|{}|{}|{}|{resolved}",
-            self.settings,
-            proof.target,
-            proof.intent,
-            proof.simulate_paper,
-            proof.preserve_numbers,
-            proof.simulate_black,
-            profiles_generation()
-        );
+        let key = (self.identity, generation, proof.clone());
         let mut cache = PROOF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, l)) = cache.iter().find(|(k, _)| *k == key) {
             return l.clone();
         }
-        let lut = Arc::new(ProofLut::build(|rgb| self.proof_srgb(rgb, proof)));
+        let lut = Arc::new(ProofLut::build(|sample| device.proof_srgb(sample, proof)));
         if cache.len() >= 8 {
             cache.remove(0);
         }
@@ -879,7 +945,8 @@ impl Cms {
     }
 }
 
-static PROOF_CACHE: Mutex<Vec<(String, Arc<ProofLut>)>> = Mutex::new(Vec::new());
+type ProofCacheKey = (u64, u64, ProofSetup);
+static PROOF_CACHE: Mutex<Vec<(ProofCacheKey, Arc<ProofLut>)>> = Mutex::new(Vec::new());
 
 fn clear_proof_cache() {
     PROOF_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1232,11 +1299,31 @@ pub fn active() -> Arc<Cms> {
 /// The active settings of the process, as [`use_document_profiles`] or [`set_active`] last put them
 /// in place.
 fn installed() -> Arc<Cms> {
-    if let Some(c) = ACTIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        return c.clone();
+    let previous = { ACTIVE.read().unwrap_or_else(|e| e.into_inner()).clone() };
+    let old = previous.unwrap_or_else(|| ACTIVE.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| Arc::new(Cms::default())).clone());
+    if old.generation == profiles_generation() {
+        return old;
     }
-    let mut w = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
-    w.get_or_insert_with(|| Arc::new(Cms::default())).clone()
+    let working = installed_working();
+    let settings = document_settings(&working.settings, Some(&old.settings.rgb), Some(&old.settings.cmyk));
+    let next = if settings == working.settings {
+        working
+    } else {
+        match Cms::new(&settings) {
+            Ok(mut c) => {
+                c.working = Some(working);
+                Arc::new(c)
+            }
+            Err(_) => working,
+        }
+    };
+    let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
+    if active.as_ref().is_some_and(|c| Arc::ptr_eq(c, &old)) {
+        RGB_IS_SRGB.store(next.rgb_is_srgb(), Ordering::Relaxed);
+        CMYK_IS_DEVICE.store(matches!(next.cmyk, CmykSpace::Device), Ordering::Relaxed);
+        *active = Some(next.clone());
+    }
+    active.as_ref().cloned().unwrap_or(next)
 }
 
 pub fn active_settings() -> ColorSettings {
@@ -1257,11 +1344,18 @@ pub fn working() -> Arc<Cms> {
 
 /// The working settings of the process, as [`set_active`] last set them.
 fn installed_working() -> Arc<Cms> {
-    if let Some(c) = WORKING.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        return c.clone();
+    let previous = { WORKING.read().unwrap_or_else(|e| e.into_inner()).clone() };
+    let old = previous.unwrap_or_else(|| WORKING.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| Arc::new(Cms::default())).clone());
+    if old.generation == profiles_generation() {
+        return old;
     }
-    let mut w = WORKING.write().unwrap_or_else(|e| e.into_inner());
-    w.get_or_insert_with(|| Arc::new(Cms::default())).clone()
+    let Ok(next) = Cms::new(&old.settings) else { return old };
+    let next = Arc::new(next);
+    let mut working = WORKING.write().unwrap_or_else(|e| e.into_inner());
+    if working.as_ref().is_some_and(|c| Arc::ptr_eq(c, &old)) {
+        *working = Some(next.clone());
+    }
+    working.as_ref().cloned().unwrap_or(next)
 }
 
 /// The settings of [`working`].
@@ -1307,11 +1401,11 @@ pub fn use_document_profiles(rgb: Option<&str>, cmyk: Option<&str>) -> bool {
 /// of the working spaces, as [`use_document_profiles`] takes them.
 fn document_settings(working: &ColorSettings, rgb: Option<&str>, cmyk: Option<&str>) -> ColorSettings {
     let mut st = working.clone();
-    if let Some(p) = rgb.and_then(profile).filter(|p| p.kind == ProfileKind::Rgb) {
-        st.rgb = p.name;
+    if let Some(name) = rgb.filter(|name| validate_profile(name, ProfileKind::Rgb).is_ok()) {
+        st.rgb = canonical_name(name).into();
     }
-    if let Some(p) = cmyk.and_then(profile).filter(|p| p.kind == ProfileKind::Cmyk) {
-        st.cmyk = p.name;
+    if let Some(name) = cmyk.filter(|name| validate_profile(name, ProfileKind::Cmyk).is_ok()) {
+        st.cmyk = canonical_name(name).into();
     }
     st
 }

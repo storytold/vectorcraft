@@ -406,13 +406,20 @@ static PROOFED: Mutex<Vec<ProofedLut>> = Mutex::new(Vec::new());
 /// Ink amounts → their display sRGB as `proof` shows a CMYK color of those inks
 /// ([`Cms::proof_color`]), for the active color settings and loaded profiles. Cached.
 fn proofed_lut(proof: &vectorcraft_color::cms::ProofSetup) -> Arc<InkLut> {
-    let (c, profiles) = (cms::active(), cms::profiles_generation());
+    let c = cms::active();
+    let (device, profiles) = loop {
+        let profiles = cms::profiles_generation();
+        let device = c.resolved_proof(proof);
+        if profiles == cms::profiles_generation() {
+            break (device, profiles);
+        }
+    };
     let mut kept = PROOFED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((.., t)) = kept.iter().find(|(o, p, g, _)| Arc::ptr_eq(o, &c) && p == proof && *g == profiles) {
         return t.clone();
     }
     let t = Arc::new(InkLut(CmykLut::build(|[cy, m, y, k]| {
-        let [px, py, pz] = lab::srgb_to_xyz(c.proof_color(&Color::Cmyk { c: cy, m, y, k }, proof));
+        let [px, py, pz] = lab::srgb_to_xyz(device.proof_color(&Color::Cmyk { c: cy, m, y, k }, proof));
         [px, py, pz, 0.0]
     })));
     if kept.len() >= KEPT_TABLES {

@@ -59,6 +59,8 @@ impl Level {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Toast {
     pub message: String,
+    /// Translate a built-in message when displaying it. Automation messages stay verbatim.
+    pub localize: bool,
     pub level: Level,
     /// How long it shows, in seconds.
     pub seconds: f64,
@@ -67,7 +69,7 @@ pub struct Toast {
 impl Toast {
     /// A message of `level` shown for [`DEFAULT_SECONDS`].
     pub fn new(message: impl Into<String>, level: Level) -> Toast {
-        Toast { message: message.into(), level, seconds: DEFAULT_SECONDS }
+        Toast { message: message.into(), localize: false, level, seconds: DEFAULT_SECONDS }
     }
 }
 
@@ -140,7 +142,7 @@ fn parse(p: &Value) -> Result<Toast> {
             .filter(|s| (MIN_SECONDS..=MAX_SECONDS).contains(s))
             .ok_or_else(|| bad(ID, format!("`seconds` must be a number from {MIN_SECONDS} to {MAX_SECONDS}")))?,
     };
-    Ok(Toast { message: message.clone(), level, seconds })
+    Ok(Toast { message: message.clone(), localize: false, level, seconds })
 }
 
 #[cfg(test)]

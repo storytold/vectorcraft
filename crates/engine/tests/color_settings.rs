@@ -2063,3 +2063,96 @@ fn saved_settings_name_an_unreadable_profile_that_is_still_listed() {
     assert_eq!(toasts.len(), 1, "{toasts:?}");
     assert!(toasts[0].message.contains(INSTALLED_CMYK), "{}", toasts[0].message);
 }
+
+#[test]
+fn assigning_and_proofing_reject_a_listed_profile_whose_file_is_gone() {
+    let _r = restored_settings();
+    let folder = installed_folder("installed-command-validation");
+    let mut s = session();
+    exec(&mut s, "color.installedProfiles", json!({}));
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let proof = vectorcraft_render::proof::view();
+    std::fs::remove_file(folder.dir.join("vendor/screen.icm")).unwrap();
+    assert!(s.execute("edit.assignProfile", &json!({"rgb": INSTALLED_RGB})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before.0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), before.1);
+    assert!(s.execute("view.proofSetup", &json!({"target": format!("rgb:{INSTALLED_RGB}")})).is_err());
+    assert_eq!(vectorcraft_render::proof::view(), proof);
+    let setup_path = folder.root.join("unavailable.vcproof");
+    std::fs::write(
+        &setup_path,
+        serde_json::to_vec(&json!({
+            "format": "vectorcraft-proof-setup", "version": 1,
+            "target": format!("rgb:{INSTALLED_RGB}"), "intent": "relative"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for cmd in ["view.proofSetup.read", "view.proofSetup.load"] {
+        assert!(s.execute(cmd, &json!({"path": setup_path})).is_err(), "{cmd}");
+        assert_eq!(vectorcraft_render::proof::view(), proof);
+    }
+
+    let path = folder.root.join("untagged.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save(&before.0, false)).unwrap();
+    let count = s.documents().len();
+    assert!(s.execute("document.open", &json!({"path": path, "profileChoice": "assign", "assignProfile": INSTALLED_RGB})).is_err());
+    assert_eq!(s.documents().len(), count, "failed explicit assignment opens no document");
+}
+
+#[test]
+fn removing_a_user_shadow_refreshes_current_contexts_and_keeps_snapshots() {
+    let _r = restored_settings();
+    let _folder = installed_folder("installed-shadow");
+    let _proof_reset = ProofReset([INSTALLED_RGB, "Unused shadow reset"]);
+    let mut s = session();
+    let bytes = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    cms::register_icc(&bytes, Some(INSTALLED_RGB.into())).unwrap();
+    exec(&mut s, "edit.assignProfile", json!({"rgb": INSTALLED_RGB}));
+    let snapshot = cms::active();
+    let sample = [0.6, 0.3, 0.2];
+    let before = snapshot.rgb_to_srgb(sample);
+    exec(&mut s, "color.removeProfile", json!({"name": INSTALLED_RGB}));
+    let current = cms::active();
+    let expected = cms::Cms::new(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..cms::working_settings() }).unwrap();
+    assert_eq!(current.rgb_to_srgb(sample), expected.rgb_to_srgb(sample));
+    assert_ne!(before, current.rgb_to_srgb(sample));
+    assert_eq!(snapshot.rgb_to_srgb(sample), before);
+    assert_eq!(cms::for_document(Some(INSTALLED_RGB), None).rgb_to_srgb(sample), current.rgb_to_srgb(sample));
+
+    // Both contexts have the same names, and both calls happen after removal's generation change.
+    let proof = cms::ProofSetup { target: cms::ProofTarget::Rgb(cms::SRGB.into()), preserve_numbers: true, ..Default::default() };
+    assert_ne!(snapshot.proof_lut(&proof).apply(sample), current.proof_lut(&proof).apply(sample));
+    cms::register_icc(&bytes, Some(INSTALLED_RGB.into())).unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"rgb": INSTALLED_RGB}));
+    assert!(s.execute("color.removeProfile", &json!({"name": INSTALLED_RGB})).unwrap_err().to_string().contains("working space"));
+}
+
+#[test]
+fn native_carried_profiles_precede_os_profiles_and_report_unusable_bytes() {
+    let _r = restored_settings();
+    let folder = installed_folder("installed-carried");
+    let _proof_reset = ProofReset([INSTALLED_RGB, "Unused carried reset"]);
+    let mut s = session();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    doc.color_profiles.rgb = Some(INSTALLED_RGB.into());
+    let carried = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let path = folder.root.join("carried.vectorcraft");
+    let write = |bytes: Vec<u8>| {
+        let options = vectorcraft_format::SaveOptions { profiles: [(INSTALLED_RGB.into(), bytes)].into(), ..Default::default() };
+        std::fs::write(&path, vectorcraft_format::save_with(&doc, &options).unwrap()).unwrap();
+    };
+    write(carried.to_vec());
+    exec(&mut s, "document.open", json!({"path": path}));
+    assert_eq!(cms::icc_bytes(INSTALLED_RGB).unwrap().as_ref(), carried.as_ref());
+    assert!(!cms::profile(INSTALLED_RGB).unwrap().system);
+
+    // A previously registered profile still takes precedence over a later document's bytes.
+    write(cms::icc_bytes(cms::SRGB).unwrap().to_vec());
+    exec(&mut s, "document.open", json!({"path": path}));
+    assert_eq!(cms::icc_bytes(INSTALLED_RGB).unwrap().as_ref(), carried.as_ref());
+    cms::unregister_icc(INSTALLED_RGB);
+    write(b"not an ICC profile".to_vec());
+    let reply = exec(&mut s, "document.open", json!({"path": path}));
+    assert!(reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("can't be used"))));
+}

@@ -285,6 +285,7 @@ fn main() -> ExitCode {
 /// metadata templates there and starts new documents from the New Document profiles there. `VECTORCRAFT_NO_PREFS` and
 /// `VECTORCRAFT_CONFIG_DIR` apply as they do there.
 fn with_stores(mut h: Headless) -> Headless {
+    vectorcraft_engine::store::configure_os_color_profiles(true);
     prefs_dir::attach_scripts_dir(&mut h.session);
     prefs_dir::attach_startup_scripts_dir(&mut h.session);
     prefs_dir::attach_script_data(&mut h.session);

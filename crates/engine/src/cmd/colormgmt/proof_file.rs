@@ -89,8 +89,12 @@ fn check_device(t: &ProofTarget) -> std::result::Result<(), String> {
     let loaded = |name: &str, kind| cms::profile(name).is_some_and(|k| k.kind == kind);
     match t {
         ProofTarget::WorkingCmyk => Ok(()),
-        ProofTarget::Cmyk(name) if loaded(name, cms::ProfileKind::Cmyk) => Ok(()),
-        ProofTarget::Rgb(name) if loaded(name, cms::ProfileKind::Rgb) => Ok(()),
+        ProofTarget::Cmyk(name) if loaded(name, cms::ProfileKind::Cmyk) => {
+            cms::validate_profile(name, cms::ProfileKind::Cmyk).map_err(|e| e.to_string())
+        }
+        ProofTarget::Rgb(name) if loaded(name, cms::ProfileKind::Rgb) => {
+            cms::validate_profile(name, cms::ProfileKind::Rgb).map_err(|e| e.to_string())
+        }
         ProofTarget::Cmyk(name) => Err(format!("the device to simulate is the CMYK profile `{name}`, which is not loaded")),
         ProofTarget::Rgb(name) => Err(format!("the device to simulate is the RGB profile `{name}`, which is not loaded")),
         t => Err(format!("`{}` is not a device to simulate: a custom proof setup simulates workingCmyk, cmyk:<profile> or rgb:<profile>", t.id())),
