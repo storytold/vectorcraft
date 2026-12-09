@@ -140,6 +140,7 @@ fn windows_editor_paste_reads_text_published_by_a_preceding_copy_or_cut() {
         assert_eq!(published_text, "selected text");
 
         let published = stamp(11);
+        route.publication_finished(egui::ViewportId::ROOT, Some(clipboard::ClipboardStamp { sequence: 11, owner: Some(1), formats: Some(vec![1]) }));
         let mut raw = egui::RawInput { events: if separate_batches { vec![press(Key::V)] } else { vec![] }, ..Default::default() };
         let _ = route.route(
             &ctx,
@@ -282,8 +283,20 @@ fn windows_standalone_canvas_paste_captures_its_offer() {
         .route(&ctx, &mut raw, |_| false, || Some(original.clone()), |_| panic!("canvas must not read text"))
         .expect("a standalone paste must capture its offer");
     assert!(clipboard::same_offer(&offer, &original, None));
-    let replacement = clipboard::ClipboardStamp { sequence: 11, owner: Some(1), formats: Some(vec![1]) };
+    let replacement = Arc::new(clipboard::ClipboardStamp { sequence: 11, owner: Some(1), formats: Some(vec![1]) });
     assert!(!clipboard::same_offer(&offer, &replacement, None));
+
+    let mut route = host_services::WindowsClipboardKeys::default();
+    let mut raw = egui::RawInput {
+        events: vec![egui::Event::Key { key: egui::Key::Paste, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        ..Default::default()
+    };
+    let token = route.capture_native(raw.viewport_id, clipboard::ClipboardStamp { sequence: 10, owner: Some(1), formats: None });
+    route.receive_native(&raw, &[eframe::NativeKeyToken { event_index: 0, token }]);
+    let offer = route
+        .route(&ctx, &mut raw, |_| false, || Some(Arc::clone(&replacement)), |_| panic!("canvas must not read text"))
+        .expect("the native Paste key must use its receipt");
+    assert!(clipboard::same_offer(&offer, &original, None));
 }
 
 #[test]
@@ -319,15 +332,20 @@ fn windows_editor_busy_paste_reports_the_error_without_inserting() {
 
 #[test]
 fn windows_editor_copy_dependencies_survive_input_batches() {
-    check_windows_editor_copy_dependencies(true);
+    check_windows_editor_copy_dependencies(true, true);
 }
 
 #[test]
 fn windows_editor_noop_copy_rejects_a_later_external_offer() {
-    check_windows_editor_copy_dependencies(false);
+    check_windows_editor_copy_dependencies(false, false);
 }
 
-fn check_windows_editor_copy_dependencies(publishes: bool) {
+#[test]
+fn windows_editor_failed_copy_rejects_a_later_external_offer() {
+    check_windows_editor_copy_dependencies(true, false);
+}
+
+fn check_windows_editor_copy_dependencies(outputs: bool, publishes: bool) {
     use egui::{Event, Key, Modifiers};
 
     let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
@@ -382,12 +400,25 @@ fn check_windows_editor_copy_dependencies(publishes: bool) {
                 assert_eq!(early_reads, 0, "copy needs its own pass");
             }
             assert_eq!(raw.events, [Event::Copy]);
-            ctx.run_ui(raw, |ui| {
-                if publishes {
+            let output = ctx.run_ui(raw, |ui| {
+                if outputs {
                     ui.ctx().copy_text("selected text".into());
                 }
-            })
-            .drop_without_applying_deltas();
+            });
+            if outputs {
+                assert!(
+                    output
+                        .platform_output
+                        .commands
+                        .iter()
+                        .any(|command| { matches!(command, egui::OutputCommand::CopyText(text) if text == "selected text") })
+                );
+                route.publication_finished(
+                    egui::ViewportId::ROOT,
+                    publishes.then(|| clipboard::ClipboardStamp { sequence: 11, owner: Some(1), formats: Some(vec![1]) }),
+                );
+            }
+            output.drop_without_applying_deltas();
             let mut raw =
                 egui::RawInput { events: if separate_batches && !delayed_copy { vec![press(Key::V)] } else { vec![] }, ..Default::default() };
             route.route(
@@ -411,6 +442,189 @@ fn check_windows_editor_copy_dependencies(publishes: bool) {
             }
         }
     }
+}
+
+#[test]
+fn windows_editor_deferred_paste_rejects_replaced_copy_publication() {
+    use egui::text::{CCursor, CCursorRange};
+    use egui::{Event, Key, Modifiers, OutputCommand};
+
+    let ctx = egui::Context::default();
+    host_services::install_clipboard_focus(&ctx);
+    let editor = egui::Id::unique("clipboard publication editor");
+    let selected_text = "editor copy C";
+    let mut editor_text = selected_text.to_owned();
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.ctx().memory_mut(|memory| memory.request_focus(editor));
+        let mut output = egui::TextEdit::singleline(&mut editor_text).id(editor).show(ui);
+        output.state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(selected_text.len()))));
+        output.state.store(ui.ctx(), editor);
+    })
+    .drop_without_applying_deltas();
+    let typing = |_: &egui::RawInput| ctx.memory(|memory| memory.has_focus(editor));
+
+    let stamp = |sequence, owner| Arc::new(clipboard::ClipboardStamp { sequence, owner: Some(owner), formats: Some(vec![13]) });
+    let mut current_offer = (stamp(10, 1), "original offer A");
+    let mut route = host_services::WindowsClipboardKeys::default();
+    let mut raw = egui::RawInput {
+        events: vec![
+            Event::Copy,
+            Event::Key {
+                key: Key::V,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers { ctrl: true, command: true, ..Modifiers::NONE },
+            },
+        ],
+        ..Default::default()
+    };
+    assert!(typing(&raw));
+    let token = route.capture_native(
+        egui::ViewportId::ROOT,
+        clipboard::ClipboardStamp { sequence: current_offer.0.sequence, owner: current_offer.0.owner, formats: None },
+    );
+    route.receive_native(&raw, &[eframe::NativeKeyToken { event_index: 1, token }]);
+    route.route(&ctx, &mut raw, typing, || panic!("the press already has a receipt"), |_| panic!("the paste must defer until after the copy"));
+    assert_eq!(raw.events, [Event::Copy]);
+    let output = ctx.run_ui(raw, |ui| {
+        egui::TextEdit::singleline(&mut editor_text).id(editor).show(ui);
+    });
+    let copied_text = output
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("the editor must publish the selection");
+    current_offer = (stamp(11, 2), copied_text);
+    let published = std::mem::replace(&mut current_offer, (stamp(12, 3), "replacement offer B"));
+    assert_eq!(published.1, selected_text);
+    route.publication_finished(
+        egui::ViewportId::ROOT,
+        Some(clipboard::ClipboardStamp { sequence: published.0.sequence, owner: published.0.owner, formats: published.0.formats.clone() }),
+    );
+
+    let mut raw = egui::RawInput::default();
+    assert!(typing(&raw));
+    let mut checked_publication = false;
+    route.route(
+        &ctx,
+        &mut raw,
+        typing,
+        || panic!("deferred replay must use the publication receipt"),
+        |offer| {
+            assert!(offer.is_some_and(|offer| clipboard::same_offer(offer, &published.0, None)));
+            checked_publication = true;
+            if offer.is_some_and(|offer| clipboard::same_offer(offer, &current_offer.0, None)) {
+                Ok(Some(current_offer.1.to_owned()))
+            } else {
+                Err(craft::platform::clipboard::ClipboardError::Other("the system clipboard changed".into()))
+            }
+        },
+    );
+    assert!(checked_publication);
+    output.drop_without_applying_deltas();
+    ctx.run_ui(raw, |ui| {
+        egui::TextEdit::singleline(&mut editor_text).id(editor).show(ui);
+    })
+    .drop_without_applying_deltas();
+    assert_eq!(editor_text, selected_text, "the paste must insert no text after the copy publication was replaced");
+}
+
+#[test]
+fn windows_identical_paste_presses_keep_separate_native_offers() {
+    use egui::{Event, Key, Modifiers, ViewportId};
+
+    let ctx = egui::Context::default();
+    let mut route = host_services::WindowsClipboardKeys::default();
+    let press = Event::Key {
+        key: Key::V,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers { ctrl: true, command: true, ..Modifiers::NONE },
+    };
+    let stamp = |sequence| clipboard::ClipboardStamp { sequence, owner: Some(1), formats: None };
+    let first = route.capture_native(ViewportId::ROOT, stamp(10));
+    let second = route.capture_native(ViewportId::ROOT, stamp(11));
+    let mut raw = egui::RawInput { events: vec![press.clone(), Event::Text("between".into()), press.clone()], ..Default::default() };
+    route.receive_native(&raw, &[eframe::NativeKeyToken { event_index: 0, token: first }, eframe::NativeKeyToken { event_index: 2, token: second }]);
+    let later = Arc::new(stamp(12));
+    let first_offer = route.route(&ctx, &mut raw, |_| false, || Some(Arc::clone(&later)), |_| panic!("canvas must not read text"));
+    assert_eq!(first_offer.as_ref().map(|offer| offer.sequence), Some(10));
+    assert_eq!(raw.events.first(), Some(&press));
+    assert_eq!(raw.events.len(), 2);
+    ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+
+    let mut raw = egui::RawInput::default();
+    let second_offer =
+        route.route(&ctx, &mut raw, |_| false, || panic!("the second press already has a receipt"), |_| panic!("canvas must not read text"));
+    assert_eq!(second_offer.as_ref().map(|offer| offer.sequence), Some(11));
+    assert_eq!(raw.events, [press]);
+}
+
+#[test]
+fn windows_clipboard_receipts_stay_in_their_viewport_and_expire_on_close() {
+    use egui::{Event, Key, Modifiers, ViewportId};
+
+    let ctx = egui::Context::default();
+    let mut route = host_services::WindowsClipboardKeys::default();
+    let root = ViewportId::ROOT;
+    let panel = ViewportId::from_hash_of("clipboard panel");
+    let paste = Event::Key { key: Key::Insert, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT };
+    let stamp = |sequence| clipboard::ClipboardStamp { sequence, owner: Some(1), formats: None };
+    let input = |viewport_id, events| {
+        let mut raw = egui::RawInput { viewport_id, events, ..Default::default() };
+        raw.viewports.entry(panel).or_default();
+        raw
+    };
+    ctx.run_ui(input(panel, Vec::new()), |_| {}).drop_without_applying_deltas();
+    let root_token = route.capture_native(root, stamp(10));
+    let panel_token = route.capture_native(panel, stamp(0));
+    let mut panel_raw = input(panel, vec![Event::Copy, paste.clone()]);
+    let mut root_raw = input(root, vec![paste.clone()]);
+    route.receive_native(&panel_raw, &[eframe::NativeKeyToken { event_index: 1, token: panel_token }]);
+    route.receive_native(&root_raw, &[eframe::NativeKeyToken { event_index: 0, token: root_token }]);
+    let no_capture = || panic!("the press already has a receipt");
+    assert!(route.route(&ctx, &mut panel_raw, |_| true, no_capture, |_| panic!("panel paste must defer")).is_none());
+    assert_eq!(panel_raw.events, [Event::Copy]);
+    route.publication_finished(root, Some(stamp(12)));
+    let root_offer = route.route(&ctx, &mut root_raw, |_| false, no_capture, |_| panic!("canvas must not read text"));
+    assert_eq!(root_offer.as_ref().map(|offer| offer.sequence), Some(10));
+    ctx.run_ui(panel_raw, |_| {}).drop_without_applying_deltas();
+
+    let mut panel_raw = input(panel, Vec::new());
+    let mut read = false;
+    route.route(
+        &ctx,
+        &mut panel_raw,
+        |_| true,
+        no_capture,
+        |offer| {
+            read = true;
+            let offer = offer.expect("an unavailable sequence still has a native receipt");
+            assert_eq!(offer.sequence, 0);
+            assert!(!clipboard::same_offer(offer, &stamp(12), None));
+            Ok(None)
+        },
+    );
+    assert!(read);
+
+    let token = route.capture_native(panel, stamp(13));
+    let mut panel_raw = input(panel, vec![Event::Copy, paste.clone()]);
+    route.receive_native(&panel_raw, &[eframe::NativeKeyToken { event_index: 1, token }]);
+    route.route(&ctx, &mut panel_raw, |_| true, no_capture, |_| panic!("panel paste must defer"));
+    route.publication_finished(panel, Some(stamp(14)));
+    let retired = route.capture_native(panel, stamp(15));
+    route.window_destroyed(panel);
+    let mut reopened = input(panel, vec![paste]);
+    route.receive_native(&reopened, &[eframe::NativeKeyToken { event_index: 0, token: retired }]);
+    let offer = route.route(&ctx, &mut reopened, |_| false, || Some(Arc::new(stamp(16))), |_| panic!("canvas must not read text"));
+    assert_eq!(offer.as_ref().map(|offer| offer.sequence), Some(16));
+    assert!(matches!(reopened.events.as_slice(), [Event::Key { key: Key::V, pressed: true, .. }, Event::Key { key: Key::V, pressed: false, .. }]));
 }
 
 #[test]
@@ -476,7 +690,10 @@ fn windows_deferred_canvas_paste_bindings_keep_the_original_offer() {
         let mut raw = egui::RawInput { events: vec![click.clone(), paste.clone()], ..Default::default() };
         let no_text = |_: Option<&clipboard::ClipboardStamp>| panic!("the canvas binding must stay a key event");
         let original = stamp(10);
-        assert!(route.route(ctx, &mut raw, |_| false, || Some(original.clone()), no_text).is_none());
+        let viewport = raw.viewport_id;
+        let token = route.capture_native(viewport, clipboard::ClipboardStamp { sequence: 10, owner: Some(1), formats: None });
+        route.receive_native(&raw, &[eframe::NativeKeyToken { event_index: 1, token }]);
+        assert!(route.route(ctx, &mut raw, |_| false, || panic!("the binding already has a native receipt"), no_text).is_none());
         assert_eq!(raw.events, std::slice::from_ref(&click));
         ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
 

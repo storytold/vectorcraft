@@ -60,11 +60,12 @@ pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -
 }
 
 #[cfg(windows)]
-pub(crate) use win::{capture_offer, prepare_shortcut_paste, shortcut_text};
+pub(crate) use win::{capture_native_offer, capture_offer, prepare_shortcut_paste, publish_editor_clipboard, shortcut_text};
 #[cfg(windows)]
 pub use win::{prepare_paste, written_sequence};
 
 #[cfg(any(windows, test))]
+#[derive(PartialEq, Eq)]
 pub(crate) struct ClipboardStamp {
     pub(crate) sequence: u32,
     pub(crate) owner: Option<usize>,
@@ -276,6 +277,71 @@ fn png_flavour(img: &image::RgbaImage) -> Option<Flavour> {
     let mut data = vec![];
     img.write_to(&mut Cursor::new(&mut data), image::ImageFormat::Png).ok()?;
     Some(Flavour { mime: PNG, data })
+}
+
+#[cfg(any(windows, test))]
+fn editor_image_formats(image: &egui::ColorImage) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    const FILE_HEADER: usize = 14;
+    const V4_HEADER: usize = 108;
+    const V5_HEADER: usize = 124;
+    const LCS_GM_IMAGES: u32 = 4;
+
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid clipboard image dimensions or pixel count");
+    let [width, height] = image.size;
+    let width = i32::try_from(width).map_err(|_| invalid())?.unsigned_abs();
+    let height = i32::try_from(height).map_err(|_| invalid())?.unsigned_abs();
+    let pixel_count = width.checked_mul(height).filter(|&count| count > 0).ok_or_else(invalid)?;
+    let byte_count = pixel_count.checked_mul(4).filter(|&bytes| bytes <= u32::MAX - (FILE_HEADER + V5_HEADER) as u32).ok_or_else(invalid)? as usize;
+    if image.pixels.len() != pixel_count as usize {
+        return Err(invalid());
+    }
+    let mut rgba = Vec::with_capacity(byte_count);
+    for pixel in &image.pixels {
+        rgba.extend_from_slice(&pixel.to_srgba_unmultiplied());
+    }
+    let rgba = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(invalid)?;
+    let png = png_flavour(&rgba).ok_or_else(|| std::io::Error::other("Could not encode clipboard PNG"))?;
+    let mut bmp = Vec::new();
+    image::codecs::bmp::BmpEncoder::new(&mut bmp)
+        .encode(rgba.as_raw(), width, height, image::ExtendedColorType::Rgba8)
+        .map_err(std::io::Error::other)?;
+    let (header, pixels) = bmp.get(FILE_HEADER..).and_then(|dib| dib.split_at_checked(V4_HEADER)).ok_or_else(invalid)?;
+    if header[..4] != (V4_HEADER as u32).to_le_bytes() || pixels.len() != byte_count {
+        return Err(std::io::Error::other("Unexpected clipboard BMP layout"));
+    }
+    let mut dib = Vec::with_capacity(V5_HEADER + byte_count);
+    dib.extend_from_slice(&(V5_HEADER as u32).to_le_bytes());
+    dib.extend_from_slice(&header[4..]);
+    dib.extend_from_slice(&LCS_GM_IMAGES.to_le_bytes());
+    dib.resize(V5_HEADER, 0);
+    dib.extend_from_slice(pixels);
+    Ok((png.data, dib))
+}
+
+#[cfg(test)]
+mod editor_image_tests {
+    use super::*;
+
+    #[test]
+    fn editor_image_formats_preserve_alpha_and_row_order() {
+        let colors = [egui::Color32::from_rgba_unmultiplied(255, 0, 0, 96), egui::Color32::from_rgba_unmultiplied(0, 0, 255, 192)];
+        let image = egui::ColorImage::new([1, 2], colors.to_vec());
+        let expected: Vec<u8> = colors.iter().flat_map(egui::Color32::to_srgba_unmultiplied).collect();
+        let (png, dib) = editor_image_formats(&image).expect("the image must encode in both clipboard formats");
+        assert_eq!(decode_png(&png).expect("the PNG must decode").as_raw().as_slice(), expected.as_slice());
+        assert_eq!(dib_image(&dib).expect("the DIBV5 must decode").as_raw().as_slice(), expected.as_slice());
+        assert_eq!(dib[..4], 124u32.to_le_bytes());
+        assert_eq!(dib[108..112], 4u32.to_le_bytes());
+    }
+
+    #[test]
+    fn editor_image_formats_reject_inconsistent_dimensions() {
+        for size in [[0, 1], [2, 1], [i32::MAX as usize + 1, 1], [i32::MAX as usize, 2]] {
+            let mut image = egui::ColorImage::filled([1, 1], egui::Color32::BLACK);
+            image.size = size;
+            assert_eq!(editor_image_formats(&image).expect_err("invalid image must not encode").kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
 }
 
 /// A Windows device-independent bitmap (`CF_DIB`, `CF_DIBV5`: a BITMAPINFO header, the colour
@@ -823,12 +889,15 @@ fn file_uri_path(uri: &str) -> Option<PathBuf> {
 
 #[cfg(windows)]
 mod win {
+    use std::io;
     use std::num::{NonZeroU32, NonZeroUsize};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
     use clipboard_win::{formats, options::NoClear, raw};
     use craft::platform::clipboard::ClipboardLimits;
+    use eframe::{WindowsClipboardOutput, WindowsClipboardPublication};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use std::path::PathBuf;
 
@@ -863,6 +932,51 @@ mod win {
     fn open_stamp() -> ClipboardStamp {
         let formats: Vec<_> = raw::EnumFormats::new().collect();
         stamp((raw::count_formats() == Some(formats.len())).then_some(formats))
+    }
+
+    pub(crate) fn capture_native_offer() -> ClipboardStamp {
+        stamp(None)
+    }
+
+    pub(crate) fn publish_editor_clipboard(
+        window: &winit::window::Window,
+        output: WindowsClipboardOutput<'_>,
+    ) -> io::Result<WindowsClipboardPublication> {
+        let handle = window.window_handle().map_err(io::Error::other)?;
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return Err(io::Error::other("Missing Windows clipboard owner"));
+        };
+        let owner = handle.hwnd.get() as *mut std::ffi::c_void;
+        let write_error = |error: clipboard_win::ErrorCode| io::Error::from_raw_os_error(error.raw_code());
+        let open_for_write = || {
+            let open = OpenClipboard::with_owner(OpenMode::Try, owner).map_err(|error| io::Error::other(error.to_string()))?;
+            raw::empty().map_err(write_error)?;
+            Ok::<_, io::Error>(open)
+        };
+        let _open = match output {
+            WindowsClipboardOutput::Text(text) => {
+                if text.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "Clipboard text is empty"));
+                }
+                let open = open_for_write()?;
+                raw::set_string_with(text, NoClear).map_err(write_error)?;
+                open
+            }
+            WindowsClipboardOutput::Image(image) => {
+                let (png, dib) = super::editor_image_formats(image)?;
+                let png_format = formats_of(PNG).next().ok_or_else(|| io::Error::other("Could not register clipboard PNG format"))?;
+                let open = open_for_write()?;
+                raw::set_without_clear(png_format, &png).map_err(write_error)?;
+                raw::set_without_clear(formats::CF_DIBV5, &dib).map_err(write_error)?;
+                open
+            }
+        };
+        let ClipboardStamp { sequence, owner, formats } = open_stamp();
+        Ok(WindowsClipboardPublication {
+            sequence: NonZeroU32::new(sequence).ok_or_else(|| io::Error::other("Missing clipboard publication sequence"))?,
+            owner,
+            formats: formats.ok_or_else(|| io::Error::other("Could not list clipboard publication formats"))?,
+        })
     }
 
     /// Captures the offer using metadata and leaves all reads to the paste worker.
@@ -942,6 +1056,10 @@ mod win {
         /// Waits for the lock with `Wait`. `Try` shares one deadline across both opens.
         /// Opens the clipboard with the lock held and releases both when the guard is dropped.
         fn new(mode: OpenMode) -> Result<Self, ClipboardError> {
+            Self::with_owner(mode, std::ptr::null_mut())
+        }
+
+        fn with_owner(mode: OpenMode, owner: *mut std::ffi::c_void) -> Result<Self, ClipboardError> {
             if !matches!(mode, OpenMode::Wait) {
                 let start = std::time::Instant::now();
                 let (lock, clipboard) = open_ui_clipboard(
@@ -951,7 +1069,7 @@ mod win {
                         Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
                         Err(TryLockError::WouldBlock) => None,
                     },
-                    || clipboard_win::Clipboard::new_attempts(0).ok(),
+                    || clipboard_win::Clipboard::new_attempts_for(owner, 0).ok(),
                     || start.elapsed(),
                     std::thread::sleep,
                 )?;
@@ -961,7 +1079,7 @@ mod win {
                 Ok(lock) => lock,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let clipboard = clipboard_win::Clipboard::new_attempts(10).map_err(|_| ClipboardError::Busy)?;
+            let clipboard = clipboard_win::Clipboard::new_attempts_for(owner, 10).map_err(|_| ClipboardError::Busy)?;
             Ok(Self { _clipboard: clipboard, rendered: lock })
         }
     }

@@ -70,6 +70,8 @@ mod tablet;
 mod window_frame;
 mod windows_alt_codes;
 #[cfg(windows)]
+mod windows_clipboard;
+#[cfg(windows)]
 mod windows_cores;
 #[cfg(windows)]
 mod windows_display_size;
@@ -826,10 +828,8 @@ fn main() -> std::process::ExitCode {
     // window, so eframe's windows are recorded as it makes and drops them (`quit_windows`).
     #[cfg(target_os = "linux")]
     let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(quit_windows::Hooks)), ..options };
-    // Floating panels and dialogs that draw their own title bar stay borderless on Windows, as the
-    // main window does (`window_frame`, #10797).
-    #[cfg(all(windows, feature = "wgpu"))]
-    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(window_frame::Hooks)), ..options };
+    #[cfg(windows)]
+    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(windows_clipboard::Hooks::default())), ..options };
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
@@ -985,7 +985,7 @@ fn main() -> std::process::ExitCode {
                 load_prefs(&mut app, &settings);
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 #[cfg(windows)]
-                ctx.add_plugin(host_services::WindowsClipboardKeys::default());
+                ctx.add_plugin(host_services::WindowsClipboardRouting);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
                 #[cfg(windows)]
                 host_services::install_clipboard_focus(ctx);

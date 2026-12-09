@@ -225,15 +225,15 @@ krilla = { git = "https://github.com/storytold/craft-libs", rev = "91e416000a06d
 linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "91e416000a06d4bab34a2ad94e2de47a59b0a904" }
 # skrifa 0.44 (epaint, glifo, usvg) with the automatic hinter's long blue-zone exit (craft-libs vendor/skrifa).
 skrifa = { git = "https://github.com/storytold/craft-libs", rev = "91e416000a06d4bab34a2ad94e2de47a59b0a904" }
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
-egui_extras = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
-egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "64abf6af22a76afa466116db3daf0c1b191249ef" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }

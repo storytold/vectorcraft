@@ -26,7 +26,17 @@ pub(crate) type Parent = Option<std::sync::Arc<winit::window::Window>>;
 #[derive(Default)]
 pub(crate) struct WindowsClipboardKeys {
     deferred: egui::ViewportIdMap<DeferredClipboardKeys>,
-    editor_copies: egui::ViewportIdMap<u64>,
+    editor_copies: egui::ViewportIdMap<Option<Arc<clipboard::ClipboardStamp>>>,
+    native_pending: egui::ViewportIdMap<KeyReceipts>,
+    native_ready: egui::ViewportIdMap<KeyReceipts>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) type KeyReceipts = Vec<Option<clipboard::ClipboardStamp>>;
+
+#[cfg(windows)]
+thread_local! {
+    pub(crate) static CLIPBOARD_KEYS: std::cell::RefCell<WindowsClipboardKeys> = Default::default();
 }
 
 #[cfg(any(windows, test))]
@@ -47,7 +57,7 @@ impl PasteKey {
     fn shares_offer(&self, other: &Self) -> bool {
         self.follows_copy == other.follows_copy
             && match (&self.offer, &other.offer) {
-                (Some(first), Some(second)) => Arc::ptr_eq(first, second),
+                (Some(first), Some(second)) => Arc::ptr_eq(first, second) || (first.sequence != 0 && first == second),
                 (None, None) => true,
                 _ => false,
             }
@@ -56,9 +66,6 @@ impl PasteKey {
 
 #[cfg(any(windows, test))]
 type TextFocus = egui::ViewportIdMap<bool>;
-
-#[cfg(any(windows, test))]
-type EditorCopies = egui::ViewportIdMap<u64>;
 
 #[cfg(any(windows, test))]
 struct WindowsClipboardFocus;
@@ -71,17 +78,6 @@ impl egui::plugin::Plugin for WindowsClipboardFocus {
 
     fn on_end_pass(&mut self, ui: &mut egui::Ui) {
         record_clipboard_focus(ui.ctx());
-        let copied = ui.ctx().output(|output| {
-            output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_)))
-        });
-        if copied {
-            let viewport = ui.ctx().viewport_id();
-            ui.ctx().data_mut(|data| {
-                let copies = data.get_temp_mut_or_default::<EditorCopies>(egui::Id::unique("vectorcraft.clipboard.editor_copies"));
-                let generation = copies.entry(viewport).or_default();
-                *generation = generation.wrapping_add(1);
-            });
-        }
     }
 }
 
@@ -112,22 +108,34 @@ pub(crate) fn clipboard_input_typing(ctx: &egui::Context, raw: &egui::RawInput) 
 }
 
 #[cfg(windows)]
-impl egui::plugin::Plugin for WindowsClipboardKeys {
+pub(crate) fn forget_clipboard_focus(ctx: &egui::Context, viewport: egui::ViewportId) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<TextFocus>(egui::Id::unique("vectorcraft.clipboard.text_focus")).remove(&viewport);
+    });
+}
+
+#[cfg(windows)]
+pub(crate) struct WindowsClipboardRouting;
+
+#[cfg(windows)]
+impl egui::plugin::Plugin for WindowsClipboardRouting {
     fn debug_name(&self) -> &'static str {
         "Windows clipboard keys"
     }
 
     fn input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        let offer = self.route(
-            ctx,
-            raw,
-            |raw| clipboard_input_typing(ctx, raw),
-            || Some(Arc::new(clipboard::capture_offer())),
-            |offer| {
-                let _mark = BEACON.activity(Activity::ClipboardRead);
-                clipboard::shortcut_text(offer)
-            },
-        );
+        let offer = CLIPBOARD_KEYS.with_borrow_mut(|keys| {
+            keys.route(
+                ctx,
+                raw,
+                |raw| clipboard_input_typing(ctx, raw),
+                || Some(Arc::new(clipboard::capture_offer())),
+                |offer| {
+                    let _mark = BEACON.activity(Activity::ClipboardRead);
+                    clipboard::shortcut_text(offer)
+                },
+            )
+        });
         if let Some(offer) = offer {
             let time = raw.time.unwrap_or_else(|| ctx.input_for(raw.viewport_id, |input| input.time + f64::from(raw.predicted_dt)));
             vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_, ours| {
@@ -139,6 +147,54 @@ impl egui::plugin::Plugin for WindowsClipboardKeys {
 
 #[cfg(any(windows, test))]
 impl WindowsClipboardKeys {
+    pub(crate) fn capture_native(&mut self, viewport: egui::ViewportId, offer: clipboard::ClipboardStamp) -> u64 {
+        let pending = self.native_pending.entry(viewport).or_default();
+        let token = pending.len() as u64;
+        pending.push(Some(offer));
+        token
+    }
+
+    pub(crate) fn receive_native(&mut self, raw: &egui::RawInput, tokens: &[eframe::NativeKeyToken]) {
+        self.native_ready.remove(&raw.viewport_id);
+        let Some(mut pending) = self.native_pending.remove(&raw.viewport_id) else { return };
+        if tokens.is_empty() {
+            return;
+        }
+        let mut receipts = Vec::new();
+        receipts.resize_with(raw.events.len(), || None);
+        for token in tokens {
+            if matches!(raw.events.get(token.event_index), Some(egui::Event::Key { pressed: true, .. }))
+                && let Some(offer) = usize::try_from(token.token).ok().and_then(|index| pending.get_mut(index)).and_then(Option::take)
+            {
+                receipts[token.event_index] = Some(offer);
+            }
+        }
+        self.set_native(raw.viewport_id, receipts);
+    }
+
+    pub(crate) fn take_native(&mut self, viewport: egui::ViewportId) -> KeyReceipts {
+        self.native_ready.remove(&viewport).unwrap_or_default()
+    }
+
+    pub(crate) fn set_native(&mut self, viewport: egui::ViewportId, receipts: KeyReceipts) {
+        if !receipts.is_empty() {
+            self.native_ready.insert(viewport, receipts);
+        }
+    }
+
+    pub(crate) fn window_destroyed(&mut self, viewport: egui::ViewportId) {
+        self.native_pending.remove(&viewport);
+        self.native_ready.remove(&viewport);
+        self.deferred.remove(&viewport);
+        self.editor_copies.remove(&viewport);
+    }
+
+    pub(crate) fn publication_finished(&mut self, viewport: egui::ViewportId, offer: Option<clipboard::ClipboardStamp>) {
+        if let (Some(checkpoint), Some(offer)) = (self.editor_copies.get_mut(&viewport), offer) {
+            *checkpoint = Some(Arc::new(offer));
+        }
+    }
+
     pub(crate) fn route(
         &mut self,
         ctx: &egui::Context,
@@ -148,6 +204,8 @@ impl WindowsClipboardKeys {
         mut text: impl FnMut(Option<&clipboard::ClipboardStamp>) -> Result<Option<String>, craft::platform::clipboard::ClipboardError>,
     ) -> Option<Arc<clipboard::ClipboardStamp>> {
         let viewport = raw.viewport_id;
+        let mut native = self.take_native(viewport).into_iter();
+        let mut captured = None;
         let frame = ctx.cumulative_frame_nr_for(viewport);
         let canvas_pastes = raw.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. })).then(|| {
             let keymap = craft::ui::runtime::commands::keymap(ctx);
@@ -160,31 +218,20 @@ impl WindowsClipboardKeys {
             .events
             .iter()
             .map(|event| {
+                let offer = native.next().flatten();
                 if windows_clipboard_write(event).is_some() {
                     follows_copy = true;
                     return None;
                 }
                 let text_paste = windows_text_paste_key(event);
                 (text_paste || canvas_pastes.as_ref().is_some_and(|(bindings, env)| canvas_paste_key(bindings, env.view().keyboard_layout(), event)))
-                    .then_some(PasteKey { offer: None, follows_copy: text_paste && follows_copy })
+                    .then(|| PasteKey {
+                        offer: offer.map_or_else(|| captured.get_or_insert_with(&mut capture_offer).clone(), |offer| Some(Arc::new(offer))),
+                        follows_copy: text_paste && follows_copy,
+                    })
             })
             .collect();
-        let mut captured = None;
-        let mut current_offer = || captured.get_or_insert_with(&mut capture_offer).clone();
-        if pastes.iter().any(Option::is_some) {
-            let offer = current_offer();
-            for paste in pastes.iter_mut().flatten() {
-                paste.offer = offer.clone();
-            }
-        }
-        self.deferred.retain(|id, _| raw.viewports.contains_key(id));
-        self.editor_copies.retain(|id, _| raw.viewports.contains_key(id));
-        let generation = ctx.data_mut(|data| {
-            let copies = data.get_temp_mut_or_default::<EditorCopies>(egui::Id::unique("vectorcraft.clipboard.editor_copies"));
-            copies.retain(|id, _| raw.viewports.contains_key(id));
-            copies.get(&viewport).copied().unwrap_or_default()
-        });
-        self.adopt_editor_copy(viewport, generation, &mut current_offer);
+        self.adopt_editor_copy(viewport);
         if let Some(mut earlier) = self.deferred.remove(&viewport) {
             earlier.events.append(&mut raw.events);
             earlier.pastes.append(&mut pastes);
@@ -196,7 +243,7 @@ impl WindowsClipboardKeys {
             raw.events = earlier.events;
             pastes = earlier.pastes;
         }
-        // Shortcuts in one pass share an input time. Give offers from different batches separate passes.
+        // Shortcuts in one pass share an input time. Give different offers separate passes.
         let mut indexed = pastes.iter().enumerate().filter_map(|(at, paste)| paste.as_ref().map(|paste| (at, paste)));
         let offer_boundary = indexed.next().and_then(|(_, first)| indexed.find_map(|(at, paste)| (!first.shares_offer(paste)).then_some(at)));
         if let Some(at) = clipboard_focus_boundary(&raw.events, &pastes).into_iter().chain(offer_boundary).min() {
@@ -232,7 +279,7 @@ impl WindowsClipboardKeys {
         }
         let typing = typing(raw);
         if typing && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
-            self.editor_copies.insert(viewport, generation);
+            self.editor_copies.insert(viewport, None);
         }
         let canvas_offer =
             raw.events.iter().zip(&pastes).find_map(|(event, paste)| {
@@ -253,21 +300,18 @@ impl WindowsClipboardKeys {
         canvas_offer
     }
 
-    fn adopt_editor_copy(
-        &mut self,
-        viewport: egui::ViewportId,
-        generation: u64,
-        capture_offer: &mut impl FnMut() -> Option<Arc<clipboard::ClipboardStamp>>,
-    ) {
-        let Some(before) = self.editor_copies.remove(&viewport) else { return };
+    fn adopt_editor_copy(&mut self, viewport: egui::ViewportId) {
+        let Some(publication) = self.editor_copies.remove(&viewport) else { return };
         let Some(earlier) = self.deferred.get_mut(&viewport) else { return };
         for (event, paste) in earlier.events.iter().zip(&mut earlier.pastes) {
             if windows_clipboard_write(event).is_some() {
                 break;
             }
             let Some(paste) = paste else { continue };
-            if paste.follows_copy && generation != before {
-                paste.offer = capture_offer();
+            if paste.follows_copy
+                && let Some(offer) = &publication
+            {
+                paste.offer = Some(Arc::clone(offer));
             }
             paste.follows_copy = false;
         }
