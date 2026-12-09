@@ -1375,15 +1375,11 @@ fn keeping_color_settings(test: fn()) {
 
 #[test]
 fn a_proof_device_first_failing_during_draw_schedules_an_idle_retry() {
+    if !crate::testing::in_own_process("canvas::tests::a_proof_device_first_failing_during_draw_schedules_an_idle_retry") {
+        return;
+    }
     keeping_color_settings(|| {
         use vectorcraft_color::cms;
-        struct RestoreFolders(Vec<std::path::PathBuf>);
-        impl Drop for RestoreFolders {
-            fn drop(&mut self) {
-                cms::installed::use_folders(std::mem::take(&mut self.0));
-            }
-        }
-        let _folders = RestoreFolders(cms::installed::folders());
         let dir = vectorcraft_testkit::TempDir::new("canvas-first-proof-failure");
         let name = "Retry RGB";
         let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();

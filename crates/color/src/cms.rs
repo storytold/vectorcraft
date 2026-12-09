@@ -24,7 +24,7 @@ pub mod lab;
 pub mod measured;
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -1374,19 +1374,19 @@ struct ActiveCms {
 
 static ACTIVE: RwLock<Option<ActiveCms>> = RwLock::new(None);
 static WORKING: RwLock<Option<Arc<Cms>>> = RwLock::new(None);
-static RGB_IS_SRGB: AtomicBool = AtomicBool::new(true);
-static CMYK_IS_DEVICE: AtomicBool = AtomicBool::new(false);
+const RGB_IS_SRGB: u8 = 1;
+const CMYK_IS_DEVICE: u8 = 2;
+const SCOPED_SET: u8 = 4;
+const ACTIVE_FLAG_BITS: u32 = 2;
+// The low bits hold the flags and the high bits hold the active context's profile generation.
+static ACTIVE_FLAGS: AtomicU64 = AtomicU64::new(RGB_IS_SRGB as u64);
 
 thread_local! {
     /// The settings [`with_active`] put in place of the active settings on this thread.
     static SCOPED: RefCell<Option<Arc<Cms>>> = const { RefCell::new(None) };
-    /// [`SCOPED`]'s flags for the fast paths: [`SCOPED_SET`] while it is set, [`SCOPED_SRGB`] when
-    /// its RGB space is sRGB, and [`SCOPED_DEVICE`] when its CMYK space is device CMYK.
+    /// The conversion flags of [`SCOPED`], with [`SCOPED_SET`] when a context is present.
     static SCOPED_FLAGS: Cell<u8> = const { Cell::new(0) };
 }
-const SCOPED_SET: u8 = 1;
-const SCOPED_SRGB: u8 = 2;
-const SCOPED_DEVICE: u8 = 4;
 
 /// The active color-management context: the working settings, with the profiles
 /// [`use_document_profiles`] last put in place of the working spaces. Inside [`with_active`] on
@@ -1411,11 +1411,10 @@ fn installed() -> Arc<Cms> {
         active.clone()
     };
     let old = previous.unwrap_or_else(|| {
-        ACTIVE
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(|| ActiveCms { cms: Arc::new(Cms::default()), requested: [None, None] })
-            .clone()
+        let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
+        let current = active.get_or_insert_with(|| ActiveCms { cms: Arc::new(Cms::default()), requested: [None, None] });
+        publish_active_flags(&current.cms);
+        current.clone()
     });
     if old.cms.generation == profiles_generation() {
         return old.cms;
@@ -1436,9 +1435,8 @@ fn installed() -> Arc<Cms> {
     };
     let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
     if let Some(current) = active.as_mut().filter(|current| Arc::ptr_eq(&current.cms, &old.cms) && current.requested == old.requested) {
-        RGB_IS_SRGB.store(next.rgb_is_srgb(), Ordering::Relaxed);
-        CMYK_IS_DEVICE.store(matches!(next.cmyk, CmykSpace::Device), Ordering::Relaxed);
         current.cms = next.clone();
+        publish_active_flags(&current.cms);
     }
     active.as_ref().map(|current| current.cms.clone()).unwrap_or(next)
 }
@@ -1599,7 +1597,7 @@ pub fn with_active<R>(cms: Arc<Cms>, f: impl FnOnce() -> R) -> R {
             SCOPED_FLAGS.with(|c| c.set(self.1));
         }
     }
-    let flags = SCOPED_SET | if cms.rgb_is_srgb() { SCOPED_SRGB } else { 0 } | if matches!(cms.cmyk, CmykSpace::Device) { SCOPED_DEVICE } else { 0 };
+    let flags = SCOPED_SET | conversion_flags(&cms);
     let before = SCOPED.with(|s| s.borrow_mut().replace(cms));
     let _restore = Restore(before, SCOPED_FLAGS.with(|c| c.replace(flags)));
     f()
@@ -1607,23 +1605,39 @@ pub fn with_active<R>(cms: Arc<Cms>, f: impl FnOnce() -> R) -> R {
 
 fn install(cms: Arc<Cms>, requested: [Option<String>; 2]) {
     let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
-    RGB_IS_SRGB.store(cms.rgb_is_srgb(), Ordering::Relaxed);
-    CMYK_IS_DEVICE.store(matches!(cms.cmyk, CmykSpace::Device), Ordering::Relaxed);
-    *active = Some(ActiveCms { cms, requested });
+    let current = active.insert(ActiveCms { cms, requested });
+    publish_active_flags(&current.cms);
 }
 
-/// Fast path for [`Color::to_rgb`]: RGB colours need no conversion while the working space is sRGB.
-pub(crate) fn rgb_is_srgb() -> bool {
-    match SCOPED_FLAGS.with(Cell::get) {
-        f if f & SCOPED_SET != 0 => f & SCOPED_SRGB != 0,
-        _ => RGB_IS_SRGB.load(Ordering::Relaxed),
+fn conversion_flags(cms: &Cms) -> u8 {
+    let rgb = if cms.rgb_is_srgb() { RGB_IS_SRGB } else { 0 };
+    let cmyk = if matches!(cms.cmyk, CmykSpace::Device) { CMYK_IS_DEVICE } else { 0 };
+    rgb | cmyk
+}
+
+// The caller holds the ACTIVE write lock.
+fn publish_active_flags(cms: &Cms) {
+    ACTIVE_FLAGS.store((cms.generation << ACTIVE_FLAG_BITS) | u64::from(conversion_flags(cms)), Ordering::Release);
+}
+
+fn active_conversion_flags() -> u8 {
+    let scoped = SCOPED_FLAGS.with(Cell::get);
+    if scoped & SCOPED_SET != 0 {
+        return scoped;
     }
+    let published = ACTIVE_FLAGS.load(Ordering::Acquire);
+    if published >> ACTIVE_FLAG_BITS == profiles_generation() {
+        return (published as u8) & (RGB_IS_SRGB | CMYK_IS_DEVICE);
+    }
+    conversion_flags(&installed())
+}
+
+/// Fast path for [`Color::to_rgb`]: RGB values need no conversion when the active RGB space is sRGB.
+pub(crate) fn rgb_is_srgb() -> bool {
+    active_conversion_flags() & RGB_IS_SRGB != 0
 }
 pub(crate) fn cmyk_is_device() -> bool {
-    match SCOPED_FLAGS.with(Cell::get) {
-        f if f & SCOPED_SET != 0 => f & SCOPED_DEVICE != 0,
-        _ => CMYK_IS_DEVICE.load(Ordering::Relaxed),
-    }
+    active_conversion_flags() & CMYK_IS_DEVICE != 0
 }
 
 #[cfg(test)]

@@ -1507,10 +1507,12 @@ The desktop app and vectorcraft-cli also list the RGB and CMYK ICC profiles inst
 `color.installedProfiles {kind?, rescan?}` returns them as `{profiles: [{name, kind, path}], folders, warnings}`. The
 folders read are `System32\spool\drivers\color` on Windows, the system, computer and user ColorSync `Profiles` folders
 on macOS, and `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc` on Linux,
-with subfolders down to 3 levels, at most 1000 `.icc`/`.icm` files and at most 32 MB per file. `warnings` names each
-folder or file the last reading could not read, with the error; a folder that does not exist is not named. Such a
-file is left out of the listing unless a setting has already used the profile. The file is read again at the next
-reading. A profile is named by its description, or by its file name without the extension when it has none.
+with subfolders down to 3 levels, at most 1000 `.icc`/`.icm` files and at most 32 MB per file. VectorCraft skips
+directory symlinks inside scanned folders. It skips missing scan folders without a warning. It also skips dangling
+`.icc` or `.icm` symlinks without a warning when their metadata lookup returns `NotFound`. Other scan errors
+appear in `warnings` with the affected path. If the scan tries to read a profile file and fails, it leaves out that
+file unless a setting has already used its profile. The scan retries the file on its next reading. A profile is named
+by its description, or by its file name without the extension when it has none.
 Input, display, output and color space profiles in RGB or CMYK that convert
 both to and from sRGB are listed; gray, device link, abstract and named color profiles are not, and neither is a
 profile with the name of a built-in profile, of a loaded one or of an installed one listed before it. Edit › Color
@@ -1521,7 +1523,8 @@ the folders at most every 5 seconds unless `rescan: true` requests an immediate 
 name refreshes the listing once it is 5 seconds old. If a setting cannot load a listed profile, the next reading
 tries the file again and leaves the profile out if it still cannot read it. A later use of the name starts another
 reading once the listing is 5 seconds old, even if the last reading left the profile out. These retries continue
-until the profile loads or the app restarts. `rescan: true` re-reads eligible files even
+until the profile loads or the app restarts. When a scan recovers an assigned profile, the next color conversion
+for the active document uses it. `rescan: true` re-reads eligible files even
 when their size and modification time match the previous scan. A profile a setting has used stays as it was
 first read until the next start, even when its file changes or is removed. Its entry remains listed while discovery
 is enabled. Saved Color Settings that name an installed profile whose file was removed leave the defaults, and the

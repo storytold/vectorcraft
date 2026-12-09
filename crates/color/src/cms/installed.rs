@@ -958,27 +958,59 @@ mod tests {
             return;
         }
         let f = Folders::new("document-recovery");
-        let name = "Test Front Document RGB";
-        let path = f.dir.join("screen.icc");
-        let bytes = described(cms::DISPLAY_P3, name);
-        std::fs::write(&path, &bytes).unwrap();
+        let rgb_name = "Test Front Document RGB";
+        let cmyk_name = "Test Front Document CMYK";
+        let rgb_path = f.dir.join("screen.icc");
+        let cmyk_path = f.dir.join("press.icc");
+        let rgb_bytes = described(cms::DISPLAY_P3, rgb_name);
+        let cmyk_bytes = described(cms::GENERIC_CMYK, cmyk_name);
+        std::fs::write(&rgb_path, &rgb_bytes).unwrap();
+        std::fs::write(&cmyk_path, &cmyk_bytes).unwrap();
         use_folders(vec![f.dir.clone()]);
-        assert_eq!(names(&rescan()), [(name, ProfileKind::Rgb)]);
-        std::fs::remove_file(&path).unwrap();
+        assert_eq!(names(&rescan()), [(cmyk_name, ProfileKind::Cmyk), (rgb_name, ProfileKind::Rgb)]);
+        set_listing_age(Duration::ZERO);
+        std::fs::remove_file(&rgb_path).unwrap();
+        std::fs::remove_file(&cmyk_path).unwrap();
 
-        let working = cms::working_settings();
-        cms::use_document_profiles(Some(name), None);
+        let working = ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..ColorSettings::default() };
+        cms::set_active(&working).unwrap();
+        cms::use_document_profiles(Some(rgb_name), Some(cmyk_name));
         let before = cms::active();
         assert_eq!(before.settings(), &working);
+        let rgb = crate::Color::rgb(0.6, 0.3, 0.2);
+        let cmyk = crate::Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let fallback_rgb = rgb.to_rgb();
+        let fallback_cmyk = cmyk.to_rgb();
+        assert_eq!(fallback_rgb, rgb.to_rgb_uncalibrated());
+        assert_eq!(fallback_cmyk, cmyk.to_rgb_uncalibrated());
 
-        std::fs::write(&path, bytes).unwrap();
+        std::fs::write(&rgb_path, rgb_bytes).unwrap();
         set_listing_age(FRESH);
         refresh_failed();
-        let after = cms::active();
+        let recovered_rgb = rgb.to_rgb();
+        assert_ne!(recovered_rgb, fallback_rgb);
+        let rgb_context = cms::active();
+        assert_eq!(rgb_context.settings().rgb, rgb_name);
+        assert_eq!(rgb_context.settings().cmyk, working.cmyk);
+        assert_eq!(recovered_rgb, rgb_context.display_rgb(&rgb));
+
+        std::fs::write(&cmyk_path, cmyk_bytes).unwrap();
+        rescan();
+        RESCAN_AFTER_LOAD_READ.set(true);
+        let generation = cms::profiles_generation();
+        cms::with_active(before, || {
+            assert_eq!(rgb.to_rgb(), fallback_rgb);
+            assert_eq!(cmyk.to_rgb(), fallback_cmyk);
+        });
+        assert_eq!(cms::profiles_generation(), generation);
+        let recovered_cmyk = cmyk.to_rgb();
+        assert_ne!(recovered_cmyk, fallback_cmyk);
+        assert!(cms::profiles_generation() > generation);
+        let cmyk_context = cms::active();
+        assert_eq!(cmyk_context.settings().cmyk, cmyk_name);
+        assert_eq!(recovered_cmyk, cmyk_context.display_rgb(&cmyk));
+
         cms::use_document_profiles(None, None);
-        assert_eq!(after.settings().rgb, name);
-        assert_eq!(after.settings().cmyk, working.cmyk);
-        assert_ne!(before.rgb_to_srgb([0.6, 0.3, 0.2]), after.rgb_to_srgb([0.6, 0.3, 0.2]));
     }
 
     #[test]
