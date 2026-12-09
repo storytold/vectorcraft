@@ -2071,14 +2071,22 @@ impl Session {
                 Action::Exec(cmd, p) if cmd == "file.place" && self.place_cursor_requests => ui.push(UiRequest::Place(p)),
                 // The place cursor's file, read within the roots of whoever loaded the cursor.
                 Action::Exec(cmd, mut p) if cmd == "file.place" => {
+                    crate::cmd::place::hpgl_cursor_click_at_full_size(&mut p);
                     if let Some(params) = p.as_object_mut() {
-                        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK] {
+                        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
                             params.remove(key);
                         }
                     }
                     let roots = self.place_queue_roots.clone();
-                    if let Some(w) = crate::file_access::confine(roots.as_ref(), || self.execute(&cmd, &p))?.get("warning").and_then(Value::as_str) {
-                        ui.push(UiRequest::Status(w.to_string()));
+                    let result = crate::file_access::confine(roots.as_ref(), || self.execute(&cmd, &p))?;
+                    let mut warnings: Vec<_> = result.get("warning").and_then(Value::as_str).into_iter().collect();
+                    for warning in result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        if !warnings.contains(&warning) {
+                            warnings.push(warning);
+                        }
+                    }
+                    if !warnings.is_empty() {
+                        ui.push(UiRequest::Status(warnings.join("; ")));
                     }
                 }
                 Action::Exec(cmd, p) => {

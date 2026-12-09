@@ -10,7 +10,25 @@ use crate::{VectorcraftApp, panels};
 
 /// The panels whose bodies show in a `MemoView` ([`memoized`]): a frame that changes none of what [`BodyInputs`] holds
 /// replays the body instead of running it again.
-const MEMOIZED: [&str; 8] = ["appearance", "character", "color", "gradient", "layers", "paragraph", "stroke", "swatches"];
+const MEMOIZED: [&str; 17] = [
+    "anchorInspector",
+    "appearance",
+    "assetExport",
+    "attributes",
+    "character",
+    "color",
+    "colorThemes",
+    "cssProperties",
+    "docInfo",
+    "flattenerPreview",
+    "glyphs",
+    "gradient",
+    "layers",
+    "paragraph",
+    "separations",
+    "stroke",
+    "swatches",
+];
 
 /// Panel `id`'s contents in the room its group gives it; content taller than the group scrolls in
 /// the group's body.
@@ -131,6 +149,8 @@ struct BodyInputs {
     color_options: craft::color_ui::ui::ColorPanelState,
     /// Options shared with the Stroke popover, including the last disabled dash pattern.
     stroke_options: (bool, bool, Option<(Vec<f64>, bool)>),
+    /// The Glyphs category can change without a command when the canvas opens its alternates.
+    glyphs_category: Option<String>,
     /// The browser state shared with a paint chip's Swatches popover. `None` for every panel but Swatches: no other
     /// body reads it.
     swatches: Option<panels::swatches::BodyInputs>,
@@ -166,6 +186,7 @@ impl BodyInputs {
             layers_options: app.ui.layers_panel.clone(),
             color_options: app.ui.color_panel,
             stroke_options: (app.ui.stroke_panel.hide_options, app.ui.stroke_panel.scale_linked, app.ui.stroke_panel.dash_last.clone()),
+            glyphs_category: (id == "glyphs").then(|| app.ui.glyphs_panel.category.clone()),
             swatches: swatches.then(|| panels::swatches::BodyInputs::of(app)),
             swatch_libraries_open: swatches.then(|| panels::library_panel::any_open::<panels::swatches::SwatchLibraries>(&app.ui)),
             font_preview: app.font_preview_owner.is_some(),
@@ -373,6 +394,36 @@ mod tests {
             assert!(runs_in(&mut panel, 1) > 0, "a frame of the gesture at {weight} pt runs the Stroke panel");
         }
         assert!(panel.shows_value_with(|v| v.starts_with('7')), "the panel shows the 7 pt weight: {:?}", panel.values());
+    }
+
+    /// Frames that change nothing replay the Document Info panel's body, as they do in a floating window beside the
+    /// canvas, and a new object, drawn by a command run elsewhere, runs it again with the new counts.
+    #[test]
+    fn idle_frames_replay_the_document_info_panel() {
+        let mut panel = panel("docInfo");
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Document Info panel");
+        let before = panel.texts().into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        panel.app().run("shape.ellipse", json!({"x": 80, "y": 80, "width": 40, "height": 40})).unwrap();
+        assert!(runs_in(&mut panel, 2) > 0, "a new object runs the Document Info panel again");
+        let after = panel.texts().into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        assert_ne!(after, before, "and it shows the new counts");
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "the frames after replay it again");
+    }
+
+    /// Frames that change nothing replay the Separations Preview panel's body, and a spot color added by a command run
+    /// elsewhere runs it again and lists the spot plate.
+    #[test]
+    fn idle_frames_replay_the_separations_panel() {
+        let mut panel = panel("separations");
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Separations Preview panel");
+        assert!(!panel.texts().iter().any(|(text, _)| text == "Memo Ink (spot)"), "no spot plate yet");
+        let ink = json!({"name": "Memo Ink", "color": {"c": 0, "m": 60, "y": 100, "k": 0}, "spot": true});
+        panel.app().run("swatch.new", ink).unwrap();
+        assert!(runs_in(&mut panel, 2) > 0, "a new spot color runs the Separations Preview panel again");
+        assert!(panel.texts().iter().any(|(text, _)| text == "Memo Ink (spot)"), "and it lists the spot plate: {:?}", panel.texts());
     }
 
     /// The Character or Paragraph empty state, drawn without a scroll body; [`UNSCROLLED_HEIGHT`] holds its height.
