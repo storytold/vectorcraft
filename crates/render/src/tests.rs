@@ -1202,7 +1202,7 @@ fn node_thumbnail_inner_glow_skips_an_empty_fill_but_preserves_painted_outlines(
         }
         let plain = renderer.render_node_thumbnail(&doc, &plain, 32, None).unwrap();
         assert_ne!(effected.pixels, plain.pixels, "Inner Glow changes a filled curve or a straight stroke");
-        assert!(effected.pixels.chunks_exact(4).any(|pixel| pixel[3] > 0 && pixel[0] > 0), "Inner Glow adds visible light pixels");
+        assert!(effected.pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0 && pixel[0] > 0), "Inner Glow adds visible light pixels");
     }
 }
 
