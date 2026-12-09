@@ -117,6 +117,20 @@ struct Drag {
     moved: bool,
 }
 
+impl Drag {
+    fn apply_width(&mut self, p: Point, side: Option<bool>) {
+        let off = (p - self.spot.p).dot(self.spot.n);
+        match side {
+            None => {
+                self.left = off.abs();
+                self.right = off.abs();
+            }
+            Some(true) => self.left = off.max(0.0),
+            Some(false) => self.right = (-off).max(0.0),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WidthTool {
     hover: Option<Spot>,
@@ -485,17 +499,7 @@ impl Tool for WidthTool {
                 }
                 d.moved = true;
                 match d.mode {
-                    Mode::Width(side) => {
-                        let off = (p - d.spot.p).dot(d.spot.n);
-                        match side {
-                            None => {
-                                d.left = off.abs();
-                                d.right = off.abs();
-                            }
-                            Some(true) => d.left = off.max(0.0),
-                            Some(false) => d.right = (-off).max(0.0),
-                        }
-                    }
+                    Mode::Width(side) => d.apply_width(p, side),
                     Mode::Move | Mode::Copy => {
                         let Some(NodeKind::Path { path, .. }) = cx.doc.node(d.spot.id).map(|n| &n.kind) else { return vec![] };
                         let Some(sp) = path.subpaths.get(d.spot.sub) else { return vec![] };
@@ -514,7 +518,16 @@ impl Tool for WidthTool {
                 vec![Self::preview(d)]
             }
             PointerKind::Up => match self.drag.take() {
-                Some(d) => {
+                Some(mut d) => {
+                    // When the host absorbs a small move into its click slop and sends only Down + Up,
+                    // a release past the 2 pt click threshold still applies as a final width drag.
+                    if d.add_on_click && !d.moved && p.distance(d.press) >= cx.tol(2.0) {
+                        if let Mode::Width(side) = d.mode {
+                            d.apply_width(p, side);
+                        }
+                        self.selected = Some((d.spot.owner, vec![d.t]));
+                        return vec![Self::preview(&d), Action::Commit];
+                    }
                     let dt = d.t - d.spot.t;
                     self.selected = match (d.group.is_some(), d.moved, self.selected.take()) {
                         // A click on one of several selected points selects just that one.
@@ -1245,6 +1258,14 @@ mod tests {
         assert_eq!(cmd, "stroke.widthPoint.set");
         assert!((v["left"].as_f64().unwrap() - 5.0).abs() < 1e-6 && (v["right"].as_f64().unwrap() - 20.0).abs() < 1e-6);
         assert_eq!(t.pointer(&c, &ev(PointerKind::Up, 150.0, 220.0, alt_shift)), vec![Action::Commit]);
+
+        // Release past the 2 pt threshold without an intermediate Drag still applies as a final width drag.
+        let mut t = WidthTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 201.0, alt_shift));
+        let up = t.pointer(&c, &ev(PointerKind::Up, 150.0, 203.5, alt_shift));
+        let [Action::Preview(cmd, v), Action::Commit] = up.as_slice() else { panic!("expected preview + commit: {up:?}") };
+        assert_eq!(cmd, "stroke.widthPoint.set");
+        assert!((v["left"].as_f64().unwrap() - 5.0).abs() < 1e-6 && (v["right"].as_f64().unwrap() - 3.5).abs() < 1e-6);
 
         // Plain, Alt-only, and Shift-only clicks without dragging add no marker.
         for mods in [none, alt, shift] {
