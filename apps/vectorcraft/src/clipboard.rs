@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
 use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, EPS, FILE_HEAD, Flavour, PDF, PNG, SVG, TEXT, file_flavour};
 #[cfg(any(windows, test))]
-use vectorcraft_ui_egui::sysclip::DeferredClipboardRead;
+use vectorcraft_ui_egui::sysclip::{ClipboardReadError, DeferredClipboardRead};
 
 /// Does this platform's system clipboard carry enhanced metafiles, so Copy offers one
 /// ([`Session::clipboard_metafile`](vectorcraft_engine::Session::clipboard_metafile))? Windows only.
@@ -186,21 +186,19 @@ fn read_later_flavor(
 #[cfg(any(windows, test))]
 fn read_on_any_thread_later(
     available: bool,
-    mut read: impl FnMut(&[&'static str]) -> Result<Option<ClipboardRead>, ClipboardError> + Send + 'static,
+    mut read: impl FnMut(&[&'static str]) -> Result<Option<ClipboardRead>, ClipboardReadError> + Send + 'static,
     limit: impl Fn(&Flavour) -> u64 + Send + 'static,
 ) -> Option<DeferredClipboardRead> {
     if !available {
         return None;
     }
     Some(Box::new(move |mimes| {
-        let read = read(&engine_mimes(mimes)).map_err(|error| match error {
-            ClipboardError::Other(message) => message,
-            error => error.to_string(),
-        })?;
-        read.map_or(Ok(None), ClipboardRead::flavour)?
+        let read = read(&engine_mimes(mimes))?;
+        read.map_or(Ok(None), ClipboardRead::flavour)
+            .map_err(ClipboardReadError::from)?
             .map(|f| {
                 let limit = limit(&f);
-                bounded(f, limit).map_err(|error| error.to_string())
+                bounded(f, limit).map_err(ClipboardReadError::from)
             })
             .transpose()
     }))
@@ -601,9 +599,9 @@ fn first_read<M, T, E>(formats: impl IntoIterator<Item = M>, mut read: impl FnMu
 #[cfg(any(windows, test))]
 fn read_windows_paste(
     mimes: &[&'static str],
-    file_list: impl FnOnce() -> Result<Vec<PathBuf>, ClipboardError>,
-    read_formats: impl FnOnce() -> Result<Option<ClipboardRead>, ClipboardError>,
-) -> Result<Option<ClipboardRead>, ClipboardError> {
+    file_list: impl FnOnce() -> Result<Vec<PathBuf>, ClipboardReadError>,
+    read_formats: impl FnOnce() -> Result<Option<ClipboardRead>, ClipboardReadError>,
+) -> Result<Option<ClipboardRead>, ClipboardReadError> {
     let mut file_error = None;
     if takes_files(mimes) {
         match file_list() {
@@ -612,19 +610,56 @@ fn read_windows_paste(
                     return Ok(Some(ClipboardRead::Now(file)));
                 }
             }
-            Err(ClipboardError::Other(why)) => file_error = Some(why),
+            Err(ClipboardReadError::Read(ClipboardError::Other(why))) => file_error = Some(why),
             Err(error) => return Err(error),
         }
     }
     match (read_formats(), file_error) {
-        (Err(ClipboardError::Busy), _) => Err(ClipboardError::Busy),
+        (Err(error), _) if error.is_terminal() => Err(error),
         (Ok(Some(ClipboardRead::Later(work))), Some(why)) => Ok(Some(ClipboardRead::Later(Box::new(move || match work() {
             Ok(Some(file)) => Ok(Some(file)),
             _ => Err(why),
         })))),
-        (Ok(None) | Err(_), Some(why)) => Err(ClipboardError::Other(why)),
+        (Ok(None) | Err(_), Some(why)) => Err(ClipboardError::Other(why).into()),
         (read, _) => read,
     }
+}
+
+#[cfg(any(windows, test))]
+fn open_ui_clipboard<L, C>(
+    snapshot: bool,
+    mut lock: impl FnMut() -> Option<L>,
+    mut open: impl FnMut() -> Option<C>,
+    mut now: impl FnMut() -> std::time::Duration,
+    mut pause: impl FnMut(std::time::Duration),
+) -> Result<(L, C), ClipboardError> {
+    let end = now() + std::time::Duration::from_millis(50);
+    let mut retry = |attempt: &mut dyn FnMut() -> bool| {
+        loop {
+            if !snapshot && now() >= end {
+                return Err(ClipboardError::Busy);
+            }
+            if attempt() {
+                return Ok(());
+            }
+            let remaining = end.saturating_sub(now());
+            if snapshot || remaining.is_zero() {
+                return Err(ClipboardError::Busy);
+            }
+            pause(remaining.min(std::time::Duration::from_millis(5)));
+        }
+    };
+    let mut guard = None;
+    retry(&mut || {
+        guard = lock();
+        guard.is_some()
+    })?;
+    let mut clipboard = None;
+    retry(&mut || {
+        clipboard = open();
+        clipboard.is_some()
+    })?;
+    guard.zip(clipboard).ok_or(ClipboardError::Busy)
 }
 
 /// The records of an enhanced metafile, which the Windows clipboard holds as a handle
@@ -791,7 +826,6 @@ mod win {
     use std::num::{NonZeroU32, NonZeroUsize};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-    use std::time::Duration;
 
     use clipboard_win::{formats, options::NoClear, raw};
     use craft::platform::clipboard::ClipboardLimits;
@@ -803,10 +837,11 @@ mod win {
     use windows::Win32::System::DataExchange::SetClipboardData;
 
     use super::{
-        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, ClipboardStamp, Cursor, DIB_HEAD, DeferredClipboardRead, EMF,
-        Flavor, Flavour, LaterFlavor, MAX_BYTES, PNG, SVG, TEXT, TryLaterFlavor, copy_dibs, copy_within, decode_png, dib_image, engine_mimes,
-        enhmetafile_bits, first_read, png_flavour, prepare_external_offer, read_flavor, read_image_flavor, read_later_flavor,
-        read_on_any_thread_later, read_windows_file_list, read_windows_paste, read_windows_text, same_offer, try_read_later_flavor, windows_formats,
+        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, ClipboardReadError, ClipboardStamp, Cursor, DIB_HEAD,
+        DeferredClipboardRead, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, PNG, SVG, TEXT, TryLaterFlavor, copy_dibs, copy_within, decode_png,
+        dib_image, engine_mimes, enhmetafile_bits, first_read, open_ui_clipboard, png_flavour, prepare_external_offer, read_flavor,
+        read_image_flavor, read_later_flavor, read_on_any_thread_later, read_windows_file_list, read_windows_paste, read_windows_text, same_offer,
+        try_read_later_flavor, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -865,7 +900,8 @@ mod win {
 
     /// Reads only Unicode text for a keyboard paste into a text editor.
     pub(crate) fn shortcut_text(copied: Option<&ClipboardStamp>) -> Result<Option<String>, ClipboardError> {
-        let text = with_unchanged(copied, OpenMode::Try, || read_one(TEXT))?.map_err(ClipboardError::Other)?;
+        let text =
+            with_unchanged(copied, OpenMode::Try, || read_one(TEXT)).map_err(ClipboardReadError::into_platform)?.map_err(ClipboardError::Other)?;
         Ok(text
             .map_or(Ok(None), ClipboardRead::flavour)
             .map_err(ClipboardError::Other)?
@@ -903,39 +939,29 @@ mod win {
     }
 
     impl OpenClipboard {
-        /// Waits for the lock with `Wait`, or tries it 10 times, 5 ms apart, with `Try`.
+        /// Waits for the lock with `Wait`. `Try` shares one deadline across both opens.
         /// Opens the clipboard with the lock held and releases both when the guard is dropped.
         fn new(mode: OpenMode) -> Result<Self, ClipboardError> {
-            let lock = match mode {
-                OpenMode::Wait => match CLIPBOARD_LOCK.lock() {
-                    Ok(lock) => lock,
-                    Err(poisoned) => poisoned.into_inner(),
-                },
-                OpenMode::Try | OpenMode::Snapshot => {
-                    let attempts = if matches!(mode, OpenMode::Snapshot) { 1 } else { 10 };
-                    let mut lock = None;
-                    for attempt in 1..=attempts {
-                        match CLIPBOARD_LOCK.try_lock() {
-                            Ok(guard) => {
-                                lock = Some(guard);
-                                break;
-                            }
-                            Err(TryLockError::Poisoned(poisoned)) => {
-                                lock = Some(poisoned.into_inner());
-                                break;
-                            }
-                            Err(TryLockError::WouldBlock) => {
-                                if attempt < attempts {
-                                    std::thread::sleep(Duration::from_millis(5));
-                                }
-                            }
-                        }
-                    }
-                    lock.ok_or(ClipboardError::Busy)?
-                }
+            if !matches!(mode, OpenMode::Wait) {
+                let start = std::time::Instant::now();
+                let (lock, clipboard) = open_ui_clipboard(
+                    matches!(mode, OpenMode::Snapshot),
+                    || match CLIPBOARD_LOCK.try_lock() {
+                        Ok(guard) => Some(guard),
+                        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                        Err(TryLockError::WouldBlock) => None,
+                    },
+                    || clipboard_win::Clipboard::new_attempts(0).ok(),
+                    || start.elapsed(),
+                    std::thread::sleep,
+                )?;
+                return Ok(Self { _clipboard: clipboard, rendered: lock });
+            }
+            let lock = match CLIPBOARD_LOCK.lock() {
+                Ok(lock) => lock,
+                Err(poisoned) => poisoned.into_inner(),
             };
-            let retries = if matches!(mode, OpenMode::Snapshot) { 0 } else { 10 };
-            let clipboard = clipboard_win::Clipboard::new_attempts(retries).map_err(|_| ClipboardError::Busy)?;
+            let clipboard = clipboard_win::Clipboard::new_attempts(10).map_err(|_| ClipboardError::Busy)?;
             Ok(Self { _clipboard: clipboard, rendered: lock })
         }
     }
@@ -985,23 +1011,22 @@ mod win {
             mimes: &[&'static str],
             copied: Option<&ClipboardStamp>,
             mode: OpenMode,
-        ) -> Result<Option<ClipboardRead>, ClipboardError> {
+        ) -> Result<Option<ClipboardRead>, ClipboardReadError> {
             read_windows_paste(
                 mimes,
-                || with_unchanged(copied, mode, file_paths)?,
-                || with_unchanged(copied, mode, || first_read(mimes.iter().copied(), read_one))?.map_err(ClipboardError::Other),
+                || with_unchanged(copied, mode, file_paths)?.map_err(ClipboardReadError::from),
+                || with_unchanged(copied, mode, || first_read(mimes.iter().copied(), read_one))?.map_err(ClipboardReadError::from),
             )
         }
     }
 
     /// Checks the captured offer and reads it while the clipboard is open. Records any sequence
     /// advances during the read so the same paste can read more formats after delayed rendering.
-    fn with_unchanged<T>(copied: Option<&ClipboardStamp>, mode: OpenMode, read: impl FnOnce() -> T) -> Result<T, ClipboardError> {
+    fn with_unchanged<T>(copied: Option<&ClipboardStamp>, mode: OpenMode, read: impl FnOnce() -> T) -> Result<T, ClipboardReadError> {
         let mut open = OpenClipboard::new(mode)?;
-        let changed = || ClipboardError::Other("the system clipboard changed. Try pasting again.".into());
         let before = open_stamp();
         if copied.is_some_and(|copied| !same_offer(copied, &before, open.rendered.as_ref())) {
-            return Err(changed());
+            return Err(ClipboardReadError::OfferChanged);
         }
         let value = read();
         let after = stamp(None);
@@ -1015,7 +1040,7 @@ mod win {
         } else {
             *open.rendered = None;
             if copied.is_some() {
-                return Err(changed());
+                return Err(ClipboardReadError::OfferChanged);
             }
         }
         Ok(value)
@@ -1063,28 +1088,28 @@ mod win {
         }
 
         fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
-            let read = self.read_deferred(&engine_mimes(mimes), None, OpenMode::Try)?;
+            let read = self.read_deferred(&engine_mimes(mimes), None, OpenMode::Try).map_err(ClipboardReadError::into_platform)?;
             read_flavor(mimes, limit, |_| Ok(read))
         }
 
         fn read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<LaterFlavor>, ClipboardError> {
-            let read = self.read_deferred(&engine_mimes(mimes), None, OpenMode::Try)?;
+            let read = self.read_deferred(&engine_mimes(mimes), None, OpenMode::Try).map_err(ClipboardReadError::into_platform)?;
             read_later_flavor(mimes, limit, |_| Ok(read))
         }
 
         fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterFlavor>, ClipboardError> {
-            let read = self.read_deferred(&engine_mimes(mimes), None, OpenMode::Try)?;
+            let read = self.read_deferred(&engine_mimes(mimes), None, OpenMode::Try).map_err(ClipboardReadError::into_platform)?;
             try_read_later_flavor(mimes, limit, |_| Ok(read))
         }
 
         fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
-            let read = self.read_deferred(&[BITMAP], None, OpenMode::Try)?;
+            let read = self.read_deferred(&[BITMAP], None, OpenMode::Try).map_err(ClipboardReadError::into_platform)?;
             read_image_flavor(limit, |_| Ok(read))
         }
 
         /// Read the paths copied in a file manager, reporting clipboard and file-list errors.
         fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
-            let files = with_unchanged(None, OpenMode::Try, file_paths)??;
+            let files = with_unchanged(None, OpenMode::Try, file_paths).map_err(ClipboardReadError::into_platform)??;
             Ok(Some(files).filter(|files| !files.is_empty()))
         }
 
@@ -5620,11 +5645,13 @@ mod tests {
     /// A failed Windows file list takes precedence only if the clipboard opens and no format reads.
     #[test]
     fn windows_paste_tries_other_formats_after_a_file_list_error() {
-        let files = || Err(ClipboardError::Other("file list error".into()));
-        assert!(matches!(read_windows_paste(&[SVG], files, || Ok(None)), Err(ClipboardError::Other(why)) if why == "file list error"));
+        let files = || Err(ClipboardReadError::from("file list error"));
+        assert!(
+            matches!(read_windows_paste(&[SVG], files, || Ok(None)), Err(ClipboardReadError::Read(ClipboardError::Other(why))) if why == "file list error")
+        );
         assert!(matches!(
-            read_windows_paste(&[SVG], files, || Err(ClipboardError::Other("format error".into()))),
-            Err(ClipboardError::Other(why)) if why == "file list error"
+            read_windows_paste(&[SVG], files, || Err("format error".into())),
+            Err(ClipboardReadError::Read(ClipboardError::Other(why))) if why == "file list error"
         ));
         let bitmap = || Ok(Some(ClipboardRead::Later(Box::new(|| Err("decode error".into())))));
         let read = read_windows_paste(&[BITMAP], files, bitmap).unwrap().unwrap();
@@ -5633,11 +5660,83 @@ mod tests {
         let no_files = || panic!("only text was requested");
         assert!(matches!(read_windows_paste(&[SVG, TEXT], files, text), Ok(Some(ClipboardRead::Now(f))) if f.mime == TEXT));
         assert!(matches!(read_windows_paste(&[TEXT], no_files, text), Ok(Some(ClipboardRead::Now(f))) if f.mime == TEXT));
-        assert!(matches!(read_windows_paste(&[SVG], files, || Err(ClipboardError::Busy)), Err(ClipboardError::Busy)));
         assert!(matches!(
-            read_windows_paste(&[SVG], || Err(ClipboardError::Busy), || panic!("the clipboard did not open")),
-            Err(ClipboardError::Busy)
+            read_windows_paste(&[SVG], files, || Err(ClipboardError::Busy.into())),
+            Err(ClipboardReadError::Read(ClipboardError::Busy))
         ));
+        assert!(matches!(
+            read_windows_paste(&[SVG], || Err(ClipboardError::Busy.into()), || panic!("the clipboard did not open")),
+            Err(ClipboardReadError::Read(ClipboardError::Busy))
+        ));
+    }
+
+    #[test]
+    fn windows_offer_invalidation_overrides_a_saved_file_error() {
+        let result = read_windows_paste(&[SVG], || Err("file list error".into()), || Err(ClipboardReadError::OfferChanged));
+        assert!(matches!(result, Err(ClipboardReadError::OfferChanged)));
+    }
+
+    #[test]
+    fn windows_offer_invalidation_remains_typed_on_the_worker() {
+        let mut read = read_on_any_thread_later(true, |_| Err(ClipboardReadError::OfferChanged), |_| u64::MAX).unwrap();
+        assert!(matches!(read(&[SVG]), Err(ClipboardReadError::OfferChanged)));
+    }
+
+    #[test]
+    fn windows_ui_open_shares_the_retry_budget_between_lock_and_system() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        for open_after in [2, 9] {
+            let clock = Cell::new(Duration::ZERO);
+            let mut locks = 0;
+            let mut opens = 0;
+            let result = open_ui_clipboard(
+                false,
+                || {
+                    locks += 1;
+                    (locks == 9).then_some(())
+                },
+                || {
+                    opens += 1;
+                    (opens == open_after).then_some(())
+                },
+                || clock.get(),
+                |delay| clock.set(clock.get() + delay),
+            );
+            if open_after == 2 {
+                assert_eq!(result, Ok(((), ())));
+            } else {
+                assert!(matches!(result, Err(ClipboardError::Busy)));
+            }
+            assert!(opens < locks);
+        }
+    }
+
+    #[test]
+    fn windows_snapshot_open_does_not_retry_either_stage() {
+        use std::time::Duration;
+
+        for held in [false, true] {
+            let mut locks = 0;
+            let mut opens = 0;
+            let result = open_ui_clipboard(
+                true,
+                || {
+                    locks += 1;
+                    held.then_some(())
+                },
+                || {
+                    opens += 1;
+                    None::<()>
+                },
+                || Duration::ZERO,
+                |_| panic!("snapshot must not wait"),
+            );
+            assert!(matches!(result, Err(ClipboardError::Busy)));
+            assert_eq!(locks, 1);
+            assert_eq!(opens, usize::from(held));
+        }
     }
 
     #[test]
@@ -5885,7 +5984,7 @@ mod tests {
         assert!(none.is_none());
         // A flavor over the limit is an error from the work.
         let large = read_on_any_thread_later(true, |_| Ok(Some(ClipboardRead::Now(Flavour { mime: TEXT, data: b"abc".to_vec() }))), |_| 2);
-        assert_eq!(large.expect("text is held")(&[TEXT]).unwrap_err(), ClipboardError::TooLarge { limit: 2 }.to_string());
+        assert_eq!(large.expect("text is held")(&[TEXT]).unwrap_err().to_string(), ClipboardError::TooLarge { limit: 2 }.to_string());
     }
 
     /// Sequence numbers that our own reads saw an owner's delayed rendering advance through keep
@@ -5928,16 +6027,16 @@ mod tests {
         let internal: Option<DeferredClipboardRead> = prepare_external_offer(10, ours, || panic!("an internal paste must skip the system clipboard"));
         assert!(internal.is_none());
 
-        let mut external = prepare_external_offer(11, ours, || read_on_any_thread_later(true, |_| Err(ClipboardError::Busy), |_| u64::MAX))
+        let mut external = prepare_external_offer(11, ours, || read_on_any_thread_later(true, |_| Err(ClipboardError::Busy.into()), |_| u64::MAX))
             .unwrap_or_else(|| panic!("a different sequence must prepare a system clipboard read"));
         let Err(error) = external(&[BITMAP]) else { panic!("the external read must report contention") };
-        assert_eq!(error, ClipboardError::Busy.to_string());
+        assert_eq!(error.to_string(), ClipboardError::Busy.to_string());
     }
 
     #[test]
     fn a_busy_deferred_read_returns_an_error() {
-        let mut read = read_on_any_thread_later(true, |_| Err(ClipboardError::Busy), |_| u64::MAX).expect("the clipboard has an offer");
+        let mut read = read_on_any_thread_later(true, |_| Err(ClipboardError::Busy.into()), |_| u64::MAX).expect("the clipboard has an offer");
         let Err(error) = read(&[BITMAP]) else { panic!("the busy read must fail") };
-        assert_eq!(error, ClipboardError::Busy.to_string());
+        assert_eq!(error.to_string(), ClipboardError::Busy.to_string());
     }
 }

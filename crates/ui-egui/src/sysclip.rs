@@ -27,7 +27,58 @@ use crate::background::{self, Writer};
 type Held = Option<Vec<u8>>;
 
 /// Reads formats from the same clipboard snapshot on the paste worker.
-pub type DeferredClipboardRead = Box<dyn FnMut(&[&str]) -> Result<Option<Flavor>, String> + Send>;
+pub type DeferredClipboardRead = Box<dyn FnMut(&[&str]) -> Result<Option<Flavor>, ClipboardReadError> + Send>;
+
+/// A format read failure or an invalidated clipboard offer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardReadError {
+    /// A format could not be read.
+    Read(ClipboardError),
+    /// Another clipboard offer replaced the captured offer.
+    OfferChanged,
+}
+
+impl ClipboardReadError {
+    /// Whether another format attempt must stop.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::OfferChanged | Self::Read(ClipboardError::Busy))
+    }
+
+    /// The platform error for callers without a captured-offer interface.
+    pub fn into_platform(self) -> ClipboardError {
+        match self {
+            Self::Read(error) => error,
+            Self::OfferChanged => ClipboardError::Other(Self::OfferChanged.to_string()),
+        }
+    }
+}
+
+impl From<ClipboardError> for ClipboardReadError {
+    fn from(error: ClipboardError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl From<String> for ClipboardReadError {
+    fn from(message: String) -> Self {
+        Self::Read(ClipboardError::Other(message))
+    }
+}
+
+impl From<&str> for ClipboardReadError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl std::fmt::Display for ClipboardReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(error) => std::fmt::Display::fmt(error, f),
+            Self::OfferChanged => f.write_str("the system clipboard changed. Try pasting again."),
+        }
+    }
+}
 
 /// Takes a snapshot for `mimes`. The sequence of the app's last art copy is supplied when known.
 /// Returns `None` if the clipboard holds that copy or has none of the formats.
@@ -195,7 +246,7 @@ fn is_picture_stand_in(f: &Flavour) -> bool {
     f.mime == TEXT && stands_in_for_a_picture(&String::from_utf8_lossy(&f.data))
 }
 
-fn choose_paste_flavour(first: Option<Flavor>, picture: impl FnOnce() -> Result<Option<Flavor>, String>) -> Result<Option<Flavour>, String> {
+fn choose_paste_flavour<E>(first: Option<Flavor>, picture: impl FnOnce() -> Result<Option<Flavor>, E>) -> Result<Option<Flavour>, E> {
     let Some(f) = first.and_then(deferred_flavour) else { return Ok(None) };
     if is_picture_stand_in(&f)
         && let Some(p) = picture()?.and_then(deferred_flavour).filter(|p| p.mime != RGBA8 || rgba8_fits(&p.data))
@@ -211,17 +262,29 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>) -> 
         let mut forget = false;
         let flavour = (|| {
             if let Some(held) = held {
-                let now = read(&[TEXT])?.map(|f| f.data);
+                let now = read(&[TEXT]).map_err(|error| error.to_string())?.map(|f| f.data);
                 if now == held {
                     return Ok(None);
                 }
                 forget = now.is_some();
             }
             let at_once = non_bitmap_paste_order();
-            if let Some(f) = read(&at_once)?.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f)) {
-                return Ok(Some(f));
+            let first_error = match read(&at_once) {
+                Ok(first) => {
+                    if let Some(f) = first.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f)) {
+                        return Ok(Some(f));
+                    }
+                    None
+                }
+                Err(error) if error.is_terminal() => return Err(error.to_string()),
+                Err(error) => Some(error),
+            };
+            let selected = read(&PASTE_ORDER).and_then(|first| choose_paste_flavour(first, || read(&[BITMAP])));
+            match selected {
+                Ok(Some(f)) => Ok(Some(f)),
+                Err(error) if error.is_terminal() => Err(error.to_string()),
+                result => first_error.map_or_else(|| result.map_err(|error| error.to_string()), |error| Err(error.to_string())),
             }
-            choose_paste_flavour(read(&PASTE_ORDER)?, || read(&[BITMAP]))
         })();
         (flavour, forget)
     })
@@ -229,6 +292,64 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>) -> 
 
 fn non_bitmap_paste_order() -> Vec<&'static str> {
     PASTE_ORDER.into_iter().filter(|m| !imports_as_image(m)).collect()
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::{BITMAP, ClipboardError, ClipboardReadError, Flavor, PNG, defer_system_flavour};
+
+    #[test]
+    fn preflight_failure_allows_a_readable_bitmap() {
+        let mut calls = 0;
+        let read = Box::new(move |mimes: &[&str]| {
+            calls += 1;
+            if calls == 1 {
+                assert!(!mimes.contains(&BITMAP));
+                return Err("SVG read failed".into());
+            }
+            assert!(mimes.contains(&BITMAP));
+            Ok(Some(Flavor { mime: PNG.into(), data: crate::tests::sysclip::blue_png() }))
+        });
+        let (result, forget) = defer_system_flavour(read, None)();
+        assert!(!forget);
+        assert_eq!(result.unwrap().unwrap().mime, PNG);
+    }
+
+    #[test]
+    fn preflight_failure_is_reported_when_no_format_reads() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for full_request_fails in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let attempts = Arc::clone(&calls);
+            let read = Box::new(move |_: &[&str]| {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err("SVG read failed".into())
+                } else if full_request_fails {
+                    Err("PNG read failed".into())
+                } else {
+                    Ok(None)
+                }
+            });
+            assert_eq!(defer_system_flavour(read, None)().0.unwrap_err(), "SVG read failed");
+            assert!(calls.load(Ordering::Relaxed) > 1);
+        }
+    }
+
+    #[test]
+    fn preflight_busy_and_offer_invalidation_stop_format_attempts() {
+        for error in [ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
+            let expected = error.to_string();
+            let mut called = false;
+            let read = Box::new(move |_: &[&str]| {
+                assert!(!called, "terminal errors must not try another format");
+                called = true;
+                Err(error.clone())
+            });
+            assert_eq!(defer_system_flavour(read, None)().0.unwrap_err(), expected);
+        }
+    }
 }
 
 /// The Copy or Cut whose formats go to the system clipboard ([`VectorcraftApp::publish_clipboard`]).

@@ -13154,19 +13154,24 @@ Inside drew into), and Paste in Front and Paste in Back paste next
 to the objects selected when it was given (a second paste given before the first is pasted goes next to the first).
 A Copy or Cut made meanwhile keeps the internal clipboard it made. On Windows, for a paste from the menus or keys
 outside text editing, VectorCraft uses its internal copy without opening the system clipboard when the clipboard's
-sequence number matches the copy it published. The paste worker reads pictures, text, and vector formats from other
-clipboard offers. VectorCraft captures each canvas paste shortcut's clipboard offer when it receives the shortcut.
+sequence number matches the copy it published. Canvas Paste also uses the internal copy while VectorCraft is
+preparing its own Copy, even if another app copies in the meantime. Otherwise, the paste worker reads pictures,
+text, and vector formats from other clipboard offers. VectorCraft captures each canvas paste shortcut's clipboard
+offer when egui routes the input batch. A clipboard change between native key receipt and routing is not detected.
 If a click arrives with the shortcut, it waits for the click to settle focus. When Cut or Copy precedes a plain text
-paste, including across queued input batches, the paste adopts the later offer only if the editor outputs copied
-text or a picture. A Copy with no output keeps the paste's original offer. Starting or queuing a worker paste sets
+paste, including across queued input batches, the paste adopts the offer current at replay if the editor outputs
+copied text or a picture. Another app's copy between publication and replay can replace that offer.
+A Copy with no output keeps the paste's original offer. Starting or queuing a worker paste sets
 the status bar to "Pasting…". Finishing an earlier paste can clear that message while a later paste remains queued
 or running. If an offer queued for a system read changes outside VectorCraft's reads, the status bar asks you to paste again. This
 includes changes caused by another app requesting a delayed format.
 `edit.paste*` over MCP and scripts reads the bitmap at once.
 When another app's copy is on the clipboard but can't be read (a bitmap over the size limit or one that can't be
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
-nothing and records no undo step. The status bar shows `Couldn't paste from the clipboard: what was copied could not be read`.
-When the picture's address is on the clipboard beside it, the address pastes as text instead.
+nothing and records no undo step. The status-bar message depends on the failure reason, for example
+`Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
+When the picture's address is on the clipboard beside it, the address pastes as text if the picture read succeeds
+without a usable picture. A worker read or picture decode error is reported and does not paste the address as text.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
