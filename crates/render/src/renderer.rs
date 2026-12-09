@@ -119,6 +119,8 @@ impl Renderer {
             raster: vello_cpu::RasterizerSettings::default(),
             isolation: None,
             isolation_settled: false,
+            outline_type_ids: Vec::new(),
+            outline_type: false,
             proof_art: None,
             hairline: 1.0,
         }

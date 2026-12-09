@@ -45,8 +45,8 @@ pub(super) use images::PAYLOAD;
 pub(super) use images::{IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT};
 #[cfg(test)]
 pub(super) use paints::{
-    GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, SCANNED_DEFINITIONS, STOP_LINKS,
-    SWATCH_PLACEMENT, free_gradient_name,
+    GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, MAX_NAME, SCANNED_DEFINITIONS, STOP_LINKS,
+    SWATCH_PLACEMENT, free_gradient_name, written_name,
 };
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 #[cfg(test)]
@@ -381,7 +381,7 @@ impl<'a> Writer<'a> {
             styled_copy: false,
             typed: false,
             bound: vec![],
-            texts: texts::TextDoc::default(),
+            texts: texts::TextDoc::for_setup(&doc.setup),
             wraps_held: HashSet::new(),
             wrapped_typed: false,
             cms: vectorcraft_color::cms::active(),

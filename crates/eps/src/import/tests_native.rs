@@ -3826,6 +3826,45 @@ fn type_from_the_text_document_keeps_its_case_setting() {
     assert_eq!(case(2), [(false, None)]);
 }
 
+#[test]
+fn type_from_the_text_document_keeps_its_position_at_the_documents_proportions() {
+    use vectorcraft_doc::{CharPosition, ScriptMetrics};
+    // Key 13 of a character style is its position: 1 Superscript, 2 Subscript. The text settings'
+    // keys 3 to 7 are the Superscript size and position, the Subscript size and position and the
+    // Small Caps size, each a fraction of the font size. The fourth story takes Superscript from
+    // its character style alone; the third's 3 is no position.
+    let doc = text_document(&[
+        ("x2\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0),
+        ("H2O\r", 0, (8200.0, 8170.0), (0.0, 0.0), 0.0),
+        ("odd\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0),
+        ("styled\r", 0, (8200.0, 8150.0), (0.0, 0.0), 0.0),
+        ("Small\r", 0, (8200.0, 8140.0), (0.0, 0.0), 0.0),
+    ])
+    .replacen("/1 14.0 /53", "/1 14.0 /13 1 /53", 1)
+    .replacen("/1 14.0 /53", "/1 14.0 /13 2 /53", 1)
+    .replacen("/1 14.0 /53", "/1 14.0 /13 3 /53", 1)
+    .replacen("/5 0 /6 << /0 0 /1 14.0 /53", "/5 1 /6 << /0 0 /53", 1)
+    .replacen("/1 14.0 /53", "/1 14.0 /12 1 /53", 1)
+    .replacen("/8 << /0 [", "/5 << /0 [ << /0 << /0 (Normal) /6 << >> >> >> << /0 << /0 (Up) /5 0 /6 << /13 1 >> >> >> ] >> /8 << /0 [", 1)
+    .replacen("\n/1 << /1 [", "\n/1 << /0 << /3 0.5 /4 0.25 /5 0.4 /6 0.125 /7 0.8 >> /1 [", 1);
+    let spare = (0..5).map(text_object).collect::<String>();
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &spare)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["x2", "H2O", "odd", "styled", "Small"], "{:?}", r.warnings);
+    let up = ScriptMetrics { size: 50.0, position: 25.0 };
+    let down = ScriptMetrics { size: 40.0, position: 12.5 };
+    let setup = &r.document.setup;
+    assert_eq!((setup.superscript, setup.subscript, setup.small_caps_size), (up, down, 80.0));
+    let position = |i: usize| texts[i].runs.iter().map(|r| r.style.position).collect::<Vec<_>>();
+    assert_eq!(position(0), [CharPosition::Superscript(up)]);
+    assert_eq!(position(1), [CharPosition::Subscript(down)]);
+    assert_eq!(position(2), [CharPosition::Normal]);
+    assert_eq!(position(3), [CharPosition::Superscript(up)]);
+    assert_eq!(position(4), [CharPosition::Normal]);
+    assert_eq!(texts[4].runs[0].style.small_caps, Some(80.0));
+}
+
 /// `doc` (from [`text_document`]) with its frames vertical (key 1 of what a frame carries at 2) and
 /// its first story's layout given a second line one pitch on, `line` from its start.
 fn vertical_text_document(doc: &str, line: f64) -> String {
@@ -3991,6 +4030,35 @@ fn stroked_type_keeps_its_cap_join_and_miter_limit() {
             ("gh".to_string(), 0.0, LineCap::Butt, LineJoin::Miter, 10.0),
         ]
     );
+}
+
+#[test]
+fn stroked_type_keeps_its_stroke_overprint() {
+    // GUARDS: type the file strokes with Overprint Stroke on (key 60) came in knocking out. Four
+    // runs over "abcdefgh": "ab" stroked with key 60 true, "cd" stroked with it false, "ef"
+    // stroked without it, and "gh" with it but no stroke.
+    let doc = text_document(&[("abcdefgh\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let run = |n: u32, own: &str| {
+        format!(
+            "<< /0 << /0 << /0 () /5 0 /6 << /0 0 /1 14.0 {own}/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> >> >> >> /1 {n} >>"
+        )
+    };
+    let one = run(9, "");
+    assert!(doc.contains(&one));
+    let stroke = "/54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.0 0.0 1.0 ] >> >> /57 true /63 3.0 ";
+    let runs = [run(2, &format!("{stroke}/60 true ")), run(2, &format!("{stroke}/60 false ")), run(2, stroke), run(3, "/60 true ")];
+    let doc = doc.replacen(&one, &runs.join(" "), 1);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0))), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    assert_eq!(texts.len(), 1, "{:?}", r.warnings);
+    let flags: String = texts[0]
+        .runs
+        .iter()
+        .flat_map(|r| r.text.chars().filter(|c| c.is_alphabetic()).map(|c| (c, r.style.overprint_stroke)))
+        .map(|(c, on)| if on { c.to_ascii_uppercase() } else { c })
+        .collect();
+    assert_eq!(flags, "ABcdefgh");
 }
 
 #[test]

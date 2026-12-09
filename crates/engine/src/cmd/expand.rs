@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Options",
             [],
             None,
-            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus; symbolArt, when the selection holds symbol instances that Object expands: true when only their art holds it, which Fill and Stroke reach only with Object on)",
+            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; symbolArt, when the selection holds symbol instances that Object expands: true when only their art holds it, which Fill and Stroke reach only with Object on)",
             has_selection,
             |s, _| {
                 let roots = selected_roots(s)?;
@@ -81,6 +81,25 @@ pub fn has_appearance(s: &Session) -> bool {
     // A dimension selected with the art it measures is left as it is.
     let kept = super::dimension::with_their_art(&st.doc, &roots);
     roots.iter().filter_map(|r| st.doc.node(*r)).any(|n| super::effectcmd::expandable_except(n, &kept))
+}
+
+/// What `object.expand` fails with when it changes nothing.
+pub const NOTHING_TO_EXPAND: &str = "Expand: nothing to expand";
+
+/// Why `object.expand` refuses the selection whatever its art holds: an object of a dynamic symbol instance's art is
+/// selected on its own ([`super::brushsym::part_only`]). The whole instance selected is not refused. Object › Expand…
+/// is dimmed in the menus with this reason, ahead of [`has_expandable`], which reads nothing for such a selection.
+pub fn selection_refused(s: &Session) -> Option<String> {
+    super::edit::no_symbol_part(s).err()
+}
+
+/// Has the selection something that one of Expand's options (Object, Fill, Stroke) expands, as
+/// `object.expand.info` reports it? Object › Expand… is dimmed in the menus when it has nothing,
+/// and `object.expand` then fails with [`NOTHING_TO_EXPAND`].
+pub fn has_expandable(s: &Session) -> bool {
+    let (Ok(st), Ok(roots)) = (s.doc(), selected_roots(s)) else { return false };
+    let e = Expandable::of(&super::dimension::without_kept(&st.doc, &roots), &roots);
+    e.object() || e.fill || e.stroke
 }
 
 /// Every placed document in `roots` of `d` (at any depth) replaced by an editable copy of the art it
@@ -467,7 +486,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = expand_pattern_fills(s);
     }
     if s.doc()?.revision == rev0 {
-        return Err(EngineError::Other("Expand: nothing to expand".into()));
+        return Err(EngineError::Other(NOTHING_TO_EXPAND.into()));
     }
     if !ended.is_empty() || !lifted.is_empty() {
         s.edit("Expand", |d, sel| {
@@ -486,7 +505,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })?;
         if !kept.is_empty() && s.doc()?.doc.layers == before.layers {
-            return Err(EngineError::Other("Expand: nothing to expand".into()));
+            return Err(EngineError::Other(NOTHING_TO_EXPAND.into()));
         }
     }
     squash(s, from, "Expand");

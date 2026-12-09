@@ -495,6 +495,61 @@ fn the_artboard_tool_shows_the_active_artboard() {
     assert!(!p.shows("Rotate"));
 }
 
+/// #11163: in the Control bar's Transform popover each field's label stands beside its field and every field shows
+/// whole inside the popover, with the Artboard tool (one artboard and two), with ruler guides selected, and with art
+/// selected.
+#[test]
+fn the_transform_popover_shows_its_fields_whole_beside_their_labels() {
+    use craft::ui::contract::Role;
+    fn artboards(n: usize) -> VectorcraftApp {
+        let mut app = new_app();
+        for i in 1..n {
+            app.run("artboard.new", json!({"x": 400.0 * i as f64, "y": 0, "width": 200, "height": 100})).unwrap();
+        }
+        app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+        app
+    }
+    fn guides() -> VectorcraftApp {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+        app.run("guide.add", json!({"vertical": false, "pos": 45})).unwrap();
+        app.run("guide.select", json!({"indexes": [0, 1]})).unwrap();
+        app
+    }
+    fn art() -> VectorcraftApp {
+        let mut app = new_app();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 30})).unwrap();
+        app
+    }
+    /// A view's name, the document that shows it, and its two fields by name with the label painted beside each.
+    type Case = (&'static str, fn() -> VectorcraftApp, [(&'static str, &'static str); 2]);
+    let cases: [Case; 4] = [
+        ("one artboard", || artboards(1), [("Width", "W"), ("Height", "H")]),
+        ("two artboards", || artboards(2), [("Width", "W"), ("Height", "H")]),
+        ("guides", guides, [("X", "X"), ("Y", "Y")]),
+        ("art", art, [("Width", "W"), ("Height", "H")]),
+    ];
+    for (view, make, fields) in cases {
+        let mut p = Panel::new(make(), link);
+        p.click("Transform");
+        assert!(p.app().ui.transform_panel.popover, "{view}: the link opens the popover");
+        let popover = p.rect_role("Transform", Role::DIALOG);
+        let rects = fields.map(|(name, _)| p.rect_role(name, Role::SPIN_BUTTON));
+        for ((name, label), field) in fields.into_iter().zip(rects) {
+            assert!(popover.contains_rect(field), "{view}: {name} {field:?} shows whole inside the popover {popover:?}");
+            let seen = p.seen_rect_role(name, Role::SPIN_BUTTON);
+            assert_eq!(seen, Some(field), "{view}: no clip cuts {name} {field:?}");
+            let labels: Vec<_> =
+                p.painted(label).into_iter().zip(p.painted_clips(label)).filter(|(l, clip)| clip.contains_rect(*l)).map(|(l, _)| l).collect();
+            assert!(
+                labels.iter().any(|l| popover.contains_rect(*l) && field.y_range().contains(l.center().y) && l.right() <= field.left()),
+                "{view}: the label {label} {labels:?} stands beside {name} {field:?}"
+            );
+        }
+        assert!(!rects[0].intersects(rects[1]), "{view}: {} and {} do not overlap", fields[0].0, fields[1].0);
+    }
+}
+
 /// #1597: with only ruler guides selected the panel shows their X or Y, and nothing of the art.
 #[test]
 fn selected_guides_show_their_position() {
@@ -548,6 +603,61 @@ fn menu_flips_keep_the_reference_point() {
     assert_eq!(app.selection_box().unwrap().rect, Rect::new(120.0, 30.0, 220.0, 80.0));
     app.run("ui.transform.flipVertical", json!({})).unwrap();
     assert_eq!(app.selection_box().unwrap().rect, Rect::new(120.0, -20.0, 220.0, 30.0));
+}
+
+/// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:
+/// `flip-vertical-2` when it mirrored the path left to right, `flip-horizontal-2` top to bottom. The
+/// flip is undone afterwards.
+fn mirror_icon(app: &mut VectorcraftApp, cmd: &str) -> IconId {
+    let anchors = |app: &VectorcraftApp| -> Vec<Point> {
+        let n = first_selected(app).unwrap();
+        let Some(path) = n.path_data() else { panic!("a path") };
+        path.subpaths[0].anchors.iter().map(|a| a.p).collect()
+    };
+    let before = anchors(app);
+    app.run(cmd, json!({})).unwrap();
+    let after = anchors(app);
+    app.run("edit.undo", json!({})).unwrap();
+    let (xs, ys) = (before.iter().map(|p| p.x), before.iter().map(|p| p.y));
+    let (x2, y2) = (
+        xs.clone().fold(f64::INFINITY, f64::min) + xs.fold(f64::NEG_INFINITY, f64::max),
+        ys.clone().fold(f64::INFINITY, f64::min) + ys.fold(f64::NEG_INFINITY, f64::max),
+    );
+    let same = |mirrored: Vec<Point>| mirrored.iter().all(|m| after.iter().any(|a| (*a - *m).hypot() < 1e-6));
+    if same(before.iter().map(|p| Point::new(x2 - p.x, p.y)).collect()) {
+        IconId::new("flip-vertical-2")
+    } else if same(before.iter().map(|p| Point::new(p.x, y2 - p.y)).collect()) {
+        IconId::new("flip-horizontal-2")
+    } else {
+        panic!("{cmd} mirrored {before:?} to {after:?}, neither left-right nor top-bottom")
+    }
+}
+
+/// A triangle turned by `angle` degrees, selected, and the flip buttons' icons for it.
+fn turned_triangle(angle: f64) -> (VectorcraftApp, [IconId; 2]) {
+    let mut app = new_app();
+    app.run("path.create", json!({"d": "M100 40 L200 40 L100 90 Z"})).unwrap();
+    app.run("object.rotate", json!({"angle": angle})).unwrap();
+    let icons = flip_icons(&mut app);
+    (app, icons)
+}
+
+/// #11207: the flips mirror along the selection's turned box, so each flip button shows the icon of
+/// the mirror it makes on the page, upright, a half turn and a quarter turn either way. A box turned
+/// in between shows the icons of the nearer of those. The Properties panel's flip buttons read the
+/// same [`flip_icons`].
+#[test]
+fn flip_icons_show_the_mirror_on_the_page() {
+    for angle in [0.0, -90.0, 90.0, 180.0] {
+        let (mut app, icons) = turned_triangle(angle);
+        for (i, cmd) in [FLIP_HORIZONTAL, FLIP_VERTICAL].into_iter().enumerate() {
+            assert_eq!(icons[i], mirror_icon(&mut app, cmd), "{cmd} at {angle}°");
+        }
+    }
+    let (upright, quarter) = (turned_triangle(0.0).1, turned_triangle(-90.0).1);
+    assert_ne!(upright, quarter);
+    assert_eq!(turned_triangle(30.0).1, upright, "30°");
+    assert_eq!(turned_triangle(-60.0).1, quarter, "-60°");
 }
 
 /// A rectangle filled with a pattern, selected, in a new document.

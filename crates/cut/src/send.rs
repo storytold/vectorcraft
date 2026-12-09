@@ -183,6 +183,10 @@ pub fn send<P: Port>(open: impl FnOnce() -> io::Result<P>, language: Language, p
 fn session<P: Port>(port: &mut P, language: Language, parts: &[Vec<u8>; 2], control: &Control) -> Result<usize, SendError> {
     let [first, rest] = parts;
     let mut sent = 0;
+    // A cancel asked for while the port was opening: nothing has been written yet.
+    if control.canceled() {
+        return Err(SendError::Canceled);
+    }
     if matches!(language, Language::Silhouette(_)) && port.answers() {
         port.write_all(silhouette::INIT.as_bytes()).map_err(SendError::Write)?;
         wait_ready(port, control, Stage::Waiting)?;
