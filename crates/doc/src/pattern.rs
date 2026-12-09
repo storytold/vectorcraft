@@ -321,9 +321,9 @@ impl PatternDef {
         let (sx, sy) = self.tile_type.steps(w, h);
         // Shifts of brick/hex rows or columns are < one tile.
         // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
-        // one with no positions, or with more than 250,000 for any box or for all boxes together
-        // (positions both boxes' ranges hold count once, so the cap is never stricter than for the
-        // box round both).
+        // one with no positions, or whose walk would visit more than 250,000 positions for any box
+        // or for all boxes together (positions both boxes' ranges hold count once). Ranges are
+        // inclusive: `i0..=i1` is `i1 - i0 + 1` columns.
         let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
         let mut ranges: Vec<IndexRange> = Vec::with_capacity(boxes.len());
         let mut total = 0i64;
@@ -337,15 +337,13 @@ impl PatternDef {
                 return None;
             };
             let (i0, i1, j0, j1) = (i0 - 1, i1 + 1, j0 - 1, j1 + 1);
-            let (ni, nj) = (i1.saturating_sub(i0), j1.saturating_sub(j0));
+            let span = |a: i64, b: i64| b.saturating_sub(a).saturating_add(1).max(0);
+            let (ni, nj) = (span(i0, i1), span(j0, j1));
             // Each box is checked alone first: counts that saturate would cancel in the total.
-            if ni < 1 || nj < 1 || ni.saturating_mul(nj) > 250_000 {
+            if i1 <= i0 || j1 <= j0 || ni.saturating_mul(nj) > 250_000 {
                 return None;
             }
-            let shared: i64 = ranges
-                .iter()
-                .map(|r| (i1.min(r.1).saturating_sub(i0.max(r.0)).max(0)).saturating_mul(j1.min(r.3).saturating_sub(j0.max(r.2)).max(0)))
-                .sum();
+            let shared: i64 = ranges.iter().map(|r| span(i0.max(r.0), i1.min(r.1)).saturating_mul(span(j0.max(r.2), j1.min(r.3)))).sum();
             total = total.saturating_add(ni.saturating_mul(nj)).saturating_sub(shared);
             ranges.push((i0, i1, j0, j1));
         }
@@ -973,22 +971,36 @@ mod tests {
         let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
         // Far enough that the two boxes' index ranges don't overlap.
         let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-10000.0, -10000.0, 10.0)]) };
-        // About 160,000 positions for each box.
+        // 160,801 positions for each box, 321,602 for both.
         let big = Rect::new(0.0, 0.0, 3950.0, 3950.0);
         assert!(!near.offsets_covering(big).is_empty());
         assert!(far.offsets_covering(big).is_empty());
         assert!(!far.offsets_covering(Rect::new(0.0, 0.0, 3000.0, 3000.0)).is_empty());
     }
 
-    /// Positions in both boxes' ranges count once: art whose range overlaps the tile's, in a
-    /// region the box round both fits under the budget, is placed though the two ranges add up
-    /// to more.
+    /// Positions in both boxes' ranges count once: art whose range overlaps the tile's is placed
+    /// where the union of the two ranges fits under the budget, though the ranges add up to more.
     #[test]
     fn positions_both_far_boxes_reach_count_once_in_the_budget() {
         let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
         let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
-        // About 160,000 positions for each box, 230,000 for both together.
+        // 160,801 positions for each box, 231,001 for both together.
         assert_eq!(far.offsets_covering(Rect::new(0.0, 0.0, 3950.0, 3950.0)).len(), 225_025);
+    }
+
+    /// The cap bounds the positions the walk visits, both ends of each range included: a region
+    /// whose ranges hold exactly 250,000 positions is placed, one whose ranges hold 250,001 isn't.
+    #[test]
+    fn the_position_cap_counts_every_position_the_walk_visits() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let count = |r: Rect| def.covering_ranges(r).map(|(_, v)| v.iter().map(|r| (r.1 - r.0 + 1) * (r.3 - r.2 + 1)).sum::<i64>());
+        // 500 x 500 positions.
+        let full = Rect::new(0.0, 0.0, 4940.0, 4940.0);
+        assert_eq!(count(full), Some(250_000));
+        assert!(!def.offsets_covering(full).is_empty());
+        // 53 x 4,716 = 249,948 positions; one row more is 53 x 4,717 = 250,001.
+        assert_eq!(count(Rect::new(0.0, 0.0, 470.0, 47_100.0)), Some(249_948));
+        assert!(def.offsets_covering(Rect::new(0.0, 0.0, 470.0, 47_110.0)).is_empty());
     }
 
     /// A region far too large to count for either box gives none, though the two boxes' counts
