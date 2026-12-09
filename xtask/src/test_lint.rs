@@ -2140,7 +2140,8 @@ fn calls_at(m: &[u8], from: usize, to: usize) -> Vec<(usize, String, bool)> {
         let after = if bang { skip_ws(m, bang_at + 1) } else { skip_turbofish(m, skip_ws(m, end)) };
         if matches!(m.get(after), Some(b'(' | b'[' | b'{')) && (bang || m[after] == b'(') {
             let name = String::from_utf8_lossy(&m[i..end]).into_owned();
-            let method = m[..i].trim_ascii_end().ends_with(b".");
+            let head = m[..i].trim_ascii_end();
+            let method = head.ends_with(b".") && !head.ends_with(b"..");
             if !KEYWORDS.contains(&name.as_str()) {
                 out.push((i, if bang { format!("{name}!") } else { name }, method));
             }
@@ -7175,7 +7176,7 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
     let modules = ModuleIndex::new(m);
     let disabled: Vec<_> = file.cfgs.iter().filter(|cfg| cfg_expr_value(&cfg.pred, &|_| None) == Some(false)).map(|cfg| cfg.span).collect();
     let active = |at| !disabled.iter().any(|&(from, to)| from <= at && at <= to);
-    let time_modules = time_module_imports(m, &modules, &active);
+    let time_modules = time_module_imports(m, &modules, &file.cfgs, &active);
     let tokio_path = |at| tokio_instant_path(m, at, &time_modules, &modules);
     let tokio_clock_uses: Vec<_> =
         words(m, b"Instant", 0, m.len()).into_iter().filter(|&at| active(at) && tokio_path(at)).map(|at| modules.at(at)).collect();
@@ -7388,7 +7389,7 @@ impl TimeImport {
 }
 
 /// The `use` declarations that import a clock module or its clock-related symbols.
-fn time_module_imports(m: &[u8], modules: &ModuleIndex, active: &dyn Fn(usize) -> bool) -> Vec<TimeImport> {
+fn time_module_imports(m: &[u8], modules: &ModuleIndex, cfgs: &[CfgSpan], active: &dyn Fn(usize) -> bool) -> Vec<TimeImport> {
     let mut imports = vec![];
     let uses: Vec<_> = words(m, b"use", 0, m.len()).into_iter().filter(|&at| active(at)).collect();
     for &at in &uses {
@@ -7408,7 +7409,7 @@ fn time_module_imports(m: &[u8], modules: &ModuleIndex, active: &dyn Fn(usize) -
                         close,
                         tokio: krate == "tokio",
                         glob: name == "*",
-                        sources: vec![(at, end)],
+                        sources: time_import_sources(cfgs, at, end),
                         module,
                     });
                 }
@@ -7439,11 +7440,16 @@ fn time_module_imports(m: &[u8], modules: &ModuleIndex, active: &dyn Fn(usize) -
         })
         .collect();
     imports.append(&mut local_modules);
-    inherit_time_imports(m, modules, &uses, &mut imports);
+    inherit_time_imports(m, modules, cfgs, &uses, &mut imports);
     imports
 }
 
-fn inherit_time_imports(m: &[u8], modules: &ModuleIndex, uses: &[usize], imports: &mut Vec<TimeImport>) {
+/// An import's availability can change through either its declaration or a covering cfg.
+fn time_import_sources(cfgs: &[CfgSpan], at: usize, end: usize) -> Vec<(usize, usize)> {
+    std::iter::once((at, end)).chain(cfgs.iter().filter(|cfg| cfg.span.0 <= at && at <= cfg.span.1).map(|cfg| (cfg.at, cfg.end))).collect()
+}
+
+fn inherit_time_imports(m: &[u8], modules: &ModuleIndex, cfgs: &[CfgSpan], uses: &[usize], imports: &mut Vec<TimeImport>) {
     let mut descendants: Vec<_> = uses
         .iter()
         .filter_map(|&at| {
@@ -7457,6 +7463,7 @@ fn inherit_time_imports(m: &[u8], modules: &ModuleIndex, uses: &[usize], imports
     descendants.sort_unstable();
     for (_, module, parent, at, end) in descendants {
         let tree = norm_words(&m[at + 3..end]);
+        let sources = time_import_sources(cfgs, at, end);
         let (open, close) = enclosing_block(m, at).and_then(|(open, _)| Some((open, matching(m, open)?))).unwrap_or((0, m.len()));
         let mut parent_symbols = BTreeMap::new();
         for import in imports.iter().filter(|i| i.module == parent && i.open == parent.unwrap_or(0)) {
@@ -7469,6 +7476,7 @@ fn inherit_time_imports(m: &[u8], modules: &ModuleIndex, uses: &[usize], imports
         let inherited: Vec<_> = parent_symbols
             .into_iter()
             .flat_map(|((_, symbol), import)| {
+                let sources = &sources;
                 imported_names(&tree, &["super", symbol]).into_iter().map(move |name| {
                     let mut import = import.clone();
                     import.name = if name == "*" { symbol.to_owned() } else { name.to_owned() };
@@ -7476,7 +7484,7 @@ fn inherit_time_imports(m: &[u8], modules: &ModuleIndex, uses: &[usize], imports
                     import.open = open;
                     import.close = close;
                     import.module = Some(module);
-                    import.sources.push((at, end));
+                    import.sources.extend_from_slice(sources);
                     import
                 })
             })
@@ -12283,6 +12291,38 @@ mod tests {
     fn wall_clock_recognizes_elapsed_after_comment_or_whitespace() {
         let src = "#[test]\nfn t() {\n    assert!(start. /* read */ elapsed() < D);\n    assert!(start. elapsed() < D);\n}\n";
         assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [3, 4]);
+    }
+
+    #[test]
+    fn wall_clock_does_not_confuse_ranges_with_method_calls() {
+        let src = concat!(
+            "#[test]\nfn t() {\n",
+            "    assert_eq!(0.. elapsed(), expected_range());\n",
+            "    assert_eq!(0.. /* limit */ elapsed(), expected_range());\n",
+            "    assert!(start. elapsed() < D);\n",
+            "}\n",
+        );
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [5]);
+    }
+
+    #[test]
+    fn wall_clock_counts_edits_to_cfg_attributes_on_clock_imports() {
+        let path = "crates/x/src/tests.rs";
+        let src = concat!(
+            "#[cfg(all())]\n",
+            "use std::time::Instant;\n",
+            "mod tests {\n",
+            "    #[cfg(all())]\n",
+            "    use super::Instant;\n",
+            "    #[test]\n",
+            "    fn t() { assert!(Instant::now() < D); }\n",
+            "}\n",
+        );
+        let hits: Vec<_> = lint_file(path, src, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(hits.len(), 1);
+        for line in [1, 2, 4, 5] {
+            assert!(touches(&hits[0], Some(&BTreeSet::from([line]))), "line {line} contributes to the clock import");
+        }
     }
 
     #[test]
