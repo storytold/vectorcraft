@@ -134,6 +134,8 @@ impl Renderer {
             stack_member_keys: 0,
             #[cfg(test)]
             stack_bilevel_lookups: 0,
+            #[cfg(test)]
+            stack_validations: std::cell::Cell::new(0),
         }
     }
 

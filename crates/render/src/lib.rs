@@ -336,6 +336,9 @@ pub struct Renderer {
     /// ([`Self::stack_bilevel`]).
     #[cfg(test)]
     stack_bilevel_lookups: usize,
+    /// How many times the stacks kept were checked against a frame's layers ([`Self::stack_of`]).
+    #[cfg(test)]
+    stack_validations: std::cell::Cell<usize>,
 }
 
 impl Default for Renderer {

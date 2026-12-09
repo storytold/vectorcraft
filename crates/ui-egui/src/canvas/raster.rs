@@ -75,7 +75,9 @@ pub(super) fn changed_pixels(
     }
     let (interacting, dragging) = if starting { (shown_key.interacting, shown_key.dragging) } else { (key.interacting, key.dragging) };
     let same_view = *shown_key == CacheKey { revision: shown_key.revision, placed: shown_key.placed, interacting, dragging, ..key.clone() };
-    let worker_kept = app.canvas.from_worker && (app.canvas.moved || app.canvas.reused.is_some());
+    // A frame waiting to render whole (copied pixels, or stacks left for later, drawn here or by
+    // the worker) is not patched or kept as it is: it renders whole.
+    let worker_kept = app.canvas.from_worker && app.canvas.moved || app.canvas.reused.is_some();
     // A frame on its way of an older revision is not shown when it arrives ([`show_worker_frame`]).
     let on_its_way = app.canvas.worker.as_ref().and_then(|w| w.pending.as_ref()).is_some_and(|p| p.doc != key.doc || p.revision >= key.revision);
     if !same_view || app.canvas.texture.is_none() || worker_kept || on_its_way {

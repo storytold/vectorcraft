@@ -86,6 +86,9 @@ pub(crate) struct Stacks {
     /// What each stack draws with, by its address ([`Stack::id`]), dropped with the stacks when the
     /// document's images change.
     memo: HashMap<usize, StackMemo>,
+    /// The frame (its stamp), document and options (their addresses) and layer mode the answer was
+    /// last checked for: the other images of that frame use it without checking again.
+    checked: Option<(u64, usize, usize, LayerMode)>,
 }
 
 /// The pixel grid of an image: its size in pixels and the bits of its placement.
@@ -123,7 +126,13 @@ impl Renderer {
             return None;
         }
         let stamp = self.stamp;
+        // Checked once a frame: the document and the options don't change while it is drawn.
+        let here = (stamp, std::ptr::from_ref(doc) as usize, std::ptr::from_ref(f.opts) as usize, mode);
+        #[cfg(test)]
+        let validations = &self.stack_validations;
         let same = |s: &Stacks| {
+            #[cfg(test)]
+            validations.set(validations.get() + 1);
             s.view.0 == templates
                 && s.view.1 == guides
                 && s.view.2 == f.opts.hidden
@@ -132,9 +141,10 @@ impl Renderer {
                 && s.layers.iter().zip(&doc.layers).all(|(h, l)| std::ptr::eq(h.as_ptr(), Arc::as_ptr(l)))
         };
         let kept = match &mut self.stacks {
-            Some(s) if same(s) && s.images.1 == stamp => true,
-            Some(s) if same(s) && s.images.0 == images_state(doc) => {
+            Some(s) if s.checked == Some(here) => true,
+            Some(s) if same(s) && (s.images.1 == stamp || s.images.0 == images_state(doc)) => {
                 s.images.1 = stamp;
+                s.checked = Some(here);
                 true
             }
             _ => false,
@@ -143,7 +153,8 @@ impl Renderer {
             let stacks = find(doc, f.opts, mode);
             let view = (templates, guides, f.opts.hidden.clone(), mode);
             let images = (images_state(doc), stamp);
-            self.stacks = Some(Stacks { layers: doc.layers.iter().map(Arc::downgrade).collect(), images, view, stacks, memo: HashMap::new() });
+            let layers = doc.layers.iter().map(Arc::downgrade).collect();
+            self.stacks = Some(Stacks { layers, images, view, stacks, memo: HashMap::new(), checked: Some(here) });
         }
         self.stacks.as_ref()?.stacks.get(&(std::ptr::from_ref(n) as usize)).cloned()
     }

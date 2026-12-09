@@ -360,3 +360,19 @@ fn a_stack_past_the_budget_is_not_looked_at_again_that_frame() {
     assert!(r.stats.stacks_deferred > 0, "still past the budget");
     assert!(r.stack_bilevel_lookups <= N, "{} lookups for {N} images", r.stack_bilevel_lookups);
 }
+
+/// A frame checks the stacks it keeps against the document's layers once, not once for each image
+/// it draws.
+#[test]
+fn a_frame_checks_the_stacks_kept_once() {
+    const N: usize = 48;
+    let colors: Vec<Color> = (0..N).map(|i| Color::rgb(0.25 + 0.5 * (i as f32 / N as f32), 0.4, 0.75 - 0.5 * (i as f32 / N as f32))).collect();
+    let d = stacked_by(60, &colors, |i, x, y| (x + y) % 2 == (i % 2) as u32);
+    let mut r = Renderer::new();
+    let opts = RenderOptions::default();
+    let _ = mean_by(&mut r, &d, 1.0, &opts);
+    r.stack_validations.set(0);
+    let _ = mean_by(&mut r, &d, 1.0, &opts);
+    let checks = r.stack_validations.get();
+    assert!(checks <= 1, "{checks} checks for {N} images");
+}

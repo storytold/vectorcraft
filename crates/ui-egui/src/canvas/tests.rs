@@ -8053,3 +8053,28 @@ fn a_3d_panel_drag_draws_rendered_3d_at_draft_quality() {
     assert_eq!(drawn(&mut app), (false, false), "after the release");
     assert_eq!(undo_len(&app), history + 1, "the drag is one undo step");
 }
+
+/// With no worker, a frame that left stacks for a later frame renders whole once the view has been
+/// still, though the document didn't change: it is not taken as drawn already.
+#[test]
+fn a_ui_thread_frame_that_left_stacks_for_later_renders_again() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(crate::testing::two_stacks(), None);
+    // No worker: the canvas draws on this thread, with room for the lower stack's pixels (two
+    // 400-pixel squares) a frame, not for both stacks'.
+    app.canvas.worker_started = true;
+    super::raster::TEST_STACK_BUDGET.with(|b| b.set(400 * 400 * 2));
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp, t: f64| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(t), ..Default::default() };
+        ctx.run_ui(raw, |ui| show(app, ui)).textures_delta.clear();
+    };
+    frame(&mut app, 1.0);
+    assert!(app.canvas.renderer.stats.stacks_deferred > 0, "the first frame leaves a stack for later");
+    frame(&mut app, 1.0);
+    frame(&mut app, 1.0 + STILL_SECS + 0.1);
+    frame(&mut app, 1.0 + STILL_SECS + 0.2);
+    super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
+    assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "still: the frame rendered whole made the stack");
+}
