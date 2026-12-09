@@ -618,7 +618,7 @@ fn text_frame_corner_widget_rounds_reflows_and_undoes() {
     let start = widgets(&s).visible().next().unwrap();
     let before = text(&s, id);
     let n = undo_len(&s);
-    drag(&mut s, "directSelection", start, start + vectorcraft_geom::Vec2::new(20.0, 20.0));
+    drag(&mut s, "directSelection", start, start + craft_geom::Vec2::new(20.0, 20.0));
     let rounded = text(&s, id);
     assert!(rounded.frame_corners.is_some());
     assert!(rounded.area_frame().unwrap().anchors().any(|(_, _, a)| a.has_in() || a.has_out()));
@@ -633,7 +633,7 @@ fn text_frame_corner_widget_rounds_reflows_and_undoes() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(text(&s, id), rounded);
     let at = widgets(&s).visible().next().unwrap();
-    drag(&mut s, "directSelection", at, at - vectorcraft_geom::Vec2::new(15.0, 15.0));
+    drag(&mut s, "directSelection", at, at - craft_geom::Vec2::new(15.0, 15.0));
     assert_ne!(text(&s, id).area_frame(), rounded.area_frame());
 }
 
@@ -661,7 +661,7 @@ fn direct_selection_rounds_only_picked_text_frame_corners() {
         CornerWidgets::of(&st.doc, &st.selection, 1.0, true).unwrap().visible().next().unwrap()
     };
     let at = widget(&s);
-    drag(&mut s, "directSelection", at, at + vectorcraft_geom::Vec2::new(20.0, 20.0));
+    drag(&mut s, "directSelection", at, at + craft_geom::Vec2::new(20.0, 20.0));
     let radii = |s: &Session| {
         let st = s.doc().unwrap();
         let lc = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
@@ -671,7 +671,7 @@ fn direct_selection_rounds_only_picked_text_frame_corners() {
     assert!(single[0] > 0.0);
     assert!(single[1..].iter().all(|r| *r == 0.0));
     let at = widget(&s);
-    drag(&mut s, "directSelection", at, at + vectorcraft_geom::Vec2::new(5.0, 5.0));
+    drag(&mut s, "directSelection", at, at + craft_geom::Vec2::new(5.0, 5.0));
     assert!(radii(&s)[0] > single[0], "a second drag retains the individual corner pick");
     assert!(radii(&s)[1..].iter().all(|r| *r == 0.0));
 
@@ -681,7 +681,7 @@ fn direct_selection_rounds_only_picked_text_frame_corners() {
     }
     let at = widget(&s);
     let n = undo_len(&s);
-    drag(&mut s, "directSelection", at, at + vectorcraft_geom::Vec2::new(5.0, 5.0));
+    drag(&mut s, "directSelection", at, at + craft_geom::Vec2::new(5.0, 5.0));
     let several = radii(&s);
     assert!(several[0] > 0.0 && several[1] > 0.0);
     assert_eq!(&several[2..], &[0.0, 0.0]);
