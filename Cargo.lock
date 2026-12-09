@@ -8786,6 +8786,7 @@ version = "0.25.3"
 dependencies = [
  "craft-geom",
  "image",
+ "rustix 1.1.6",
  "thiserror 2.0.21",
  "vectorcraft-doc",
  "vectorcraft-format",

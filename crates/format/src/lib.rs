@@ -896,7 +896,7 @@ pub fn preview(bytes: &[u8]) -> Option<Vec<u8>> {
     head_member(bytes, |h| h.preview)
 }
 
-/// The preview PNG embedded in a native file, after the checks [`load`] makes on the file itself:
+/// The preview PNG embedded in a native file, after checking its format, version and document field:
 /// `Ok(None)` when a file this version reads has no preview; an error when the bytes aren't a
 /// native file, were written by a newer version ([`FormatError::TooNew`]), unpack past
 /// [`MAX_JSON`], [`MAX_BLOB`] or [`MAX_BLOBS`] ([`FormatError::TooBig`]), or the preview's bytes
@@ -909,35 +909,9 @@ pub fn preview_checked(bytes: &[u8]) -> Result<Option<Vec<u8>>, FormatError> {
 /// the JSON within `caps.json`, and the data after it (read only when the preview is kept there)
 /// within `caps.blobs`.
 pub fn preview_checked_within(bytes: &[u8], caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
-    #[derive(serde::Deserialize)]
-    struct Checked {
-        format: String,
-        version: u32,
-        preview: Option<Image>,
-    }
     let caps = caps.within_defaults();
     let file = unpack::Unpacked::open(bytes, caps)?;
-    let json = file.json();
-    let invalid = |e: serde_json::Error| FormatError::NotVectorcraft(e.to_string());
-    if json.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
-        // The native array layout stores the document at index 2 and carries no preview.
-        #[derive(serde::Deserialize)]
-        struct ArrayHead {
-            format: String,
-            version: u32,
-            _document: IgnoredAny,
-            #[serde(default)]
-            _images: Option<IgnoredAny>,
-            #[serde(default)]
-            _profiles: Option<IgnoredAny>,
-        }
-        let head: ArrayHead = serde_json::from_slice(json).map_err(invalid)?;
-        craft_vectorcraft_format::check(&head.format, head.version)?;
-        return Ok(None);
-    }
-    let head: Checked = serde_json::from_slice(json).map_err(invalid)?;
-    craft_vectorcraft_format::check(&head.format, head.version)?;
-    let Some(img) = head.preview else { return Ok(None) };
+    let Some(img) = checked_preview_member(file.json())? else { return Ok(None) };
     let png = match img.blob {
         Some([offset, length]) => {
             if offset.saturating_add(length) > caps.blobs {
@@ -948,6 +922,74 @@ pub fn preview_checked_within(bytes: &[u8], caps: ReadCaps) -> Result<Option<Vec
         None => base64_decode(&img.data),
     };
     png.map(Some).ok_or_else(|| FormatError::BadImage("preview".into()))
+}
+
+/// Scan just the envelope and preview member. Like the document reader, accept either envelope
+/// layout and use the last preview, treating an incompatible preview value as absent.
+fn checked_preview_member(json: &[u8]) -> Result<Option<Image>, FormatError> {
+    use serde::de::{Error as _, value::SeqAccessDeserializer};
+    use serde_json::value::RawValue;
+
+    struct Envelope;
+
+    impl<'de> Visitor<'de> for Envelope {
+        type Value = (String, u32, Option<&'de RawValue>);
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a native document envelope")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let (mut format, mut version, mut document, mut preview) = (None, None, false, None);
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "format" if format.is_none() => format = Some(map.next_value()?),
+                    "version" if version.is_none() => version = Some(map.next_value()?),
+                    "document" if !document => {
+                        map.next_value::<IgnoredAny>()?;
+                        document = true;
+                    }
+                    "preview" => preview = Some(map.next_value()?),
+                    "format" => return Err(A::Error::duplicate_field("format")),
+                    "version" => return Err(A::Error::duplicate_field("version")),
+                    "document" => return Err(A::Error::duplicate_field("document")),
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            let format = format.ok_or_else(|| A::Error::missing_field("format"))?;
+            let version = version.ok_or_else(|| A::Error::missing_field("version"))?;
+            if !document {
+                return Err(A::Error::missing_field("document"));
+            }
+            Ok((format, version, preview))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            // The native array layout carries the document at index 2 and has no preview.
+            #[derive(serde::Deserialize)]
+            struct ArrayHead {
+                format: String,
+                version: u32,
+                _document: IgnoredAny,
+                #[serde(default)]
+                _images: Option<IgnoredAny>,
+                #[serde(default)]
+                _profiles: Option<IgnoredAny>,
+            }
+            let head = serde::Deserialize::deserialize(SeqAccessDeserializer::new(seq))?;
+            let ArrayHead { format, version, .. } = head;
+            Ok((format, version, None))
+        }
+    }
+
+    let invalid = |e: serde_json::Error| FormatError::NotVectorcraft(e.to_string());
+    let mut de = serde_json::Deserializer::from_slice(json);
+    let (format, version, preview) = de.deserialize_any(Envelope).map_err(invalid)?;
+    de.end().map_err(invalid)?;
+    craft_vectorcraft_format::check(&format, version)?;
+    Ok(preview.and_then(|value| serde_json::from_str(value.get()).ok()))
 }
 
 /// The PDF a native file saved with Create PDF-Compatible File carries (`None`: it has none, or
@@ -1018,6 +1060,23 @@ mod tests {
         assert!(matches!(preview_checked(&bytes), Err(FormatError::TooNew(99))));
     }
 
+    #[test]
+    fn checked_preview_uses_the_last_preview_and_requires_a_document() {
+        let d = Document::new(10.0, 10.0);
+        let png = vec![7u8; 100];
+        let text = String::from_utf8(save_with(&d, &SaveOptions { preview: Some(png.clone()), ..SaveOptions::default() }).unwrap()).unwrap();
+        let body = text.strip_prefix('{').unwrap();
+        let valid_last = format!("{{\"preview\":7,{body}");
+        let invalid_last = format!("{},\"preview\":7}}", text.strip_suffix('}').unwrap());
+        assert_eq!(preview_checked(valid_last.as_bytes()).unwrap(), Some(png));
+        assert_eq!(preview_checked(invalid_last.as_bytes()).unwrap(), None);
+
+        let mut without_document = serde_json::from_str::<serde_json::Value>(&text).unwrap();
+        without_document.as_object_mut().unwrap().remove("document");
+        let bytes = serde_json::to_vec(&without_document).unwrap();
+        assert!(matches!(preview_checked(&bytes), Err(FormatError::NotVectorcraft(message)) if message.contains("missing field `document`")));
+    }
+
     /// A v4 file whose preview is kept after the JSON (as another writer may keep it): `d` saved
     /// without one, with `preview` naming `png` placed after `before` bytes of other data.
     fn with_preview_after_the_json(d: &Document, before: usize, png: &[u8], compress: bool) -> Vec<u8> {
@@ -1076,6 +1135,10 @@ mod tests {
         assert_eq!(preview_checked_within(&plain, room).unwrap(), Some(png.clone()));
         let short = ReadCaps { blobs: room.blobs - 1, ..ReadCaps::default() };
         assert!(matches!(preview_checked_within(&plain, short), Err(FormatError::TooBig)));
+        let mut trailing = plain;
+        trailing.push(0);
+        assert!(matches!(preview_checked_within(&trailing, room), Err(FormatError::TooBig)));
+        assert_eq!(preview_checked(&trailing).unwrap(), Some(png));
         // Caps past the defaults are the defaults.
         let huge = ReadCaps { json: u64::MAX, blobs: u64::MAX };
         assert_eq!(huge.within_defaults(), ReadCaps::default());
