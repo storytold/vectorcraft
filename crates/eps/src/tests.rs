@@ -49,7 +49,7 @@ fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
         text.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&points, true)) };
         vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
     });
-    Arc::make_mut(&mut d.layers[0]).name = "Type layer".into();
+    Arc::make_mut(&mut d.layers[0]).name = Some("Type layer".into());
     d.swatches = vec![Swatch { name: "Test ink".into(), paint: Paint::solid(Color::rgb(0.25, 0.5, 0.75)), global: true, spot: false }].into();
 
     let ordinary = export(&d, &opts(&d), None, None).unwrap();
@@ -57,13 +57,8 @@ fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
     let editable = export(&d, &EpsOptions { editing: Some(editing), ..opts(&d) }, None, None).unwrap();
     assert!(native(&editable.bytes).is_none());
 
-    let output = text(&editable);
-    let (drawing, _) = output.split_once("%AI9_PrintingDataEnd\n").expect("editable EPS keeps a separate printing program");
-    let metadata = format!("%%AI8_CreatorVersion: {CREATOR_VERSION}\n%AI9_PrintingDataBegin\n");
-    assert_eq!(drawing.replace(&metadata, ""), text(&ordinary), "editability leaves the printing program unchanged");
-
     let imported = import_trusting(&editable.bytes, true, true).unwrap().document;
-    let layer = imported.layers.iter().find(|l| l.name == "Type layer").expect("recovers the named layer from the editing copy");
+    let layer = imported.layers.iter().find(|l| l.name.as_deref() == Some("Type layer")).expect("recovers the named layer from the editing copy");
     let nodes = layer.children().expect("the imported layer holds artwork");
     let [node] = nodes.as_slice() else { panic!("expected the live Area Type object as the layer's only child") };
     let NodeKind::Text(value) = &node.kind else { panic!("expected editable text") };
@@ -86,6 +81,11 @@ fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
         assert!((actual - expected).hypot() < 0.001);
     }
     assert!(imported.swatches.iter().any(|swatch| swatch.name == "Test ink"));
+
+    let output = text(&editable);
+    let (drawing, _) = output.split_once("%AI9_PrintingDataEnd\n").expect("editable EPS keeps a separate printing program");
+    let metadata = format!("%%AI8_CreatorVersion: {CREATOR_VERSION}\n%AI9_PrintingDataBegin\n");
+    assert_eq!(drawing.replace(&metadata, ""), text(&ordinary), "editability leaves the printing program unchanged");
 }
 
 fn page_of(d: &Document, o: &EpsOptions) -> String {
