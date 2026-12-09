@@ -121,6 +121,19 @@ fn reading_stops_at_the_cap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn reading_rejects_a_fifo_without_waiting_for_a_writer() {
+    let pipe = std::env::temp_dir().join(format!("vc-quicklook-{}.fifo", std::process::id()));
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let (send, recv) = std::sync::mpsc::channel();
+    let path = pipe.clone();
+    std::thread::spawn(move || send.send(read_file(&path, MAX_FILE)));
+    let result = recv.recv_timeout(std::time::Duration::from_secs(10));
+    std::fs::remove_file(pipe).unwrap();
+    assert!(matches!(result.unwrap(), Err(QuickLookError::Read(message)) if message == "not a regular file"));
+}
+
 #[test]
 fn space_bar_returns_the_saved_png() {
     let embedded = png(256, 128);

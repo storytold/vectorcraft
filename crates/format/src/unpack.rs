@@ -50,7 +50,10 @@ enum Json<'a> {
 
 enum Tail<'a> {
     /// The data after the JSON, in memory (an uncompressed file, or one unpacked whole).
-    Slice(&'a [u8]),
+    Slice {
+        bytes: &'a [u8],
+        limit: Option<u64>,
+    },
     /// In memory, in [`Json::Whole`]'s buffer from this offset.
     Whole(usize),
     /// Still to unpack from `file`: it starts at `at` in the unpacked stream; `read` holds what
@@ -96,7 +99,10 @@ impl<'a> Unpacked<'a> {
         // Without a recognized marker, the data may all be JSON. Its cap must hold even
         // when the blob budget is larger. Ordinary document loads keep their existing limit.
         let whole = if capped { MAX_UNPACKED.min(caps.json) } else { MAX_UNPACKED };
-        let (json, tail) = Self::split(bytes, caps.json, whole)?;
+        let (json, mut tail) = Self::split(bytes, caps.json, whole)?;
+        if let Tail::Slice { limit, .. } = &mut tail {
+            *limit = (caps.blobs < MAX_BLOBS).then_some(caps.blobs);
+        }
         let work = if capped { caps.blobs } else { MAX_WORK };
         Ok(Self { json, tail, max_blobs: caps.blobs, max_work: work, capped })
     }
@@ -115,7 +121,7 @@ impl<'a> Unpacked<'a> {
     fn split(bytes: &'a [u8], max_json: u64, max_whole: u64) -> Result<(Json<'a>, Tail<'a>), FormatError> {
         if !is_compressed(bytes) {
             let (json, tail) = split_tail(bytes);
-            return Ok((Json::Borrowed(json), Tail::Slice(tail)));
+            return Ok((Json::Borrowed(json), Tail::Slice { bytes: tail, limit: None }));
         }
         let mut dec = GzDecoder::new(bytes);
         let mut buf = Vec::new();
@@ -175,7 +181,7 @@ impl<'a> Unpacked<'a> {
     /// one that isn't there (the data ends before it). Entries naming the same bytes (only in
     /// hand-made files) share one buffer. Errors: the compressed data is damaged, or the entries
     /// of a compressed file are larger than [`MAX_BLOB`] each or the caps' `blobs` together, or
-    /// those of an uncompressed file larger together than both the caps' `blobs` and the data, or the
+    /// an uncompressed file's tail is larger than an explicit tail limit, or the
     /// distinct entries found larger together than the data they are in (overlapping entries
     /// would copy the same bytes once each, #3574). Entries are read in the order of their
     /// offsets, each straight into its own buffer. A capped file ([`Self::within_capped`]) takes
@@ -202,9 +208,13 @@ impl<'a> Unpacked<'a> {
             Ok::<(), FormatError>(())
         };
         match self.tail {
-            Tail::Slice(tail) => {
-                within(wanted, u64::MAX, max_blobs.max(tail.len() as u64))?;
-                in_memory(tail, &mut out)?;
+            Tail::Slice { bytes, limit } => {
+                let tail_len = bytes.len() as u64;
+                if limit.is_some_and(|limit| tail_len > limit) {
+                    return Err(FormatError::TooBig);
+                }
+                within(wanted, u64::MAX, limit.unwrap_or_else(|| max_blobs.max(tail_len)))?;
+                in_memory(bytes, &mut out)?;
             }
             Tail::Whole(at) => {
                 within(wanted, MAX_BLOB, max_blobs)?;
@@ -271,9 +281,9 @@ struct Stream<'a> {
     file: &'a [u8],
     /// Where the data after the JSON starts in the unpacked stream.
     at: u64,
-    /// Bytes that may still be unpacked ([`MAX_WORK`] in all, or the caps' JSON and `blobs`
-    /// together): the entries' own, the gaps before
-    /// them, and the stream from its start again for each entry behind the one before.
+    /// Remaining work budget for entries, gaps before them, and any restart from the beginning.
+    /// The default is [`MAX_WORK`]. A capped preview budgets only the tail, since it reads one
+    /// entry in order. [`Unpacked::within_capped`] also budgets for replaying the JSON.
     left: u64,
 }
 
@@ -485,13 +495,14 @@ mod tests {
         for file in [&plain, &whole, &streamed] {
             let u = Unpacked::new(file).unwrap();
             let kind = match u.tail {
-                Tail::Slice(_) => "in place",
+                Tail::Slice { .. } => "in place",
                 Tail::Whole(_) => "whole",
                 Tail::Stream { .. } => "streamed",
                 Tail::None => "no data",
             };
             match u.entries(&same) {
                 Ok(e) => {
+                    assert_eq!(e.len(), same.len(), "{kind}: one result per requested entry");
                     assert!(stored!(e) <= tail.len(), "{kind}: {} bytes held for {} of data", stored!(e), tail.len());
                     assert!(e.iter().all(|e| e.as_deref().map(|b| &b[..]) == Some(&tail[..])), "{kind}");
                 }

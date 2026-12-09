@@ -19,13 +19,11 @@ path = "src/bin/thumbnail.rs"
 name = "vectorcraft-ql-preview"
 path = "src/bin/preview.rs"
 
-[dependencies]
-vectorcraft-quicklook = { workspace = true }
-
 # The extensions' Objective-C side: QLThumbnailProvider and QLPreviewProvider subclasses written
 # with objc2 (no Swift or Objective-C source). Zlib OR Apache-2.0 OR MIT, the same objc2 family as
 # apps/vectorcraft's AppKit code.
 [target.'cfg(target_os = "macos")'.dependencies]
+vectorcraft-quicklook = { workspace = true }
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSData", "NSDictionary", "NSError", "NSString", "NSURL", "NSExtensionRequestHandling"] }

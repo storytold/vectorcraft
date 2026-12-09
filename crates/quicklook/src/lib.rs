@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 use vectorcraft_format::{FormatError, ReadCaps};
@@ -17,11 +18,8 @@ pub const MAX_THUMBNAIL_SIDE: u32 = 2048;
 pub const MAX_EMBEDDED_SIDE: u32 = 4096;
 /// Allocation limit for PNG decoding and for converting decoded pixels to RGBA8.
 const MAX_DECODE_ALLOC: u64 = 64 << 20;
-/// What reading a compressed file for its embedded preview may unpack: the JSON, where VectorCraft
-/// keeps the preview, and the data after it when another writer keeps the preview there. Finder
-/// asks for thumbnails of every file it shows, unasked, so these are a quarter of what opening
-/// the document may unpack (`vectorcraft_format::MAX_JSON`, 1 GiB); a file past them keeps its
-/// icon.
+/// Quick Look's limits on the JSON and on the data after it when the preview is stored there.
+/// Finder asks for thumbnails of every file it shows, so each part is capped at 256 MiB.
 pub const PREVIEW_CAPS: ReadCaps = ReadCaps { json: 256 << 20, blobs: 256 << 20 };
 
 /// Why the extensions have nothing to show for a file (Quick Look then shows its icon).
@@ -31,6 +29,8 @@ pub enum QuickLookError {
     Read(String),
     #[error("the file is {} MB; Quick Look reads at most {} MB", .0 >> 20, MAX_FILE >> 20)]
     TooLarge(u64),
+    #[error("the file exceeds Quick Look's preview limits ({} MiB of JSON or {} MiB of data after it when the preview is stored there)", PREVIEW_CAPS.json >> 20, PREVIEW_CAPS.blobs >> 20)]
+    ReadLimit,
     #[error(transparent)]
     Format(#[from] FormatError),
     #[error("the file has no preview")]
@@ -51,7 +51,7 @@ impl QuickLookError {
             Self::Read(_) => 1,
             Self::TooLarge(_) => 2,
             Self::Format(FormatError::TooNew(_)) => 3,
-            Self::Format(FormatError::TooBig) => 4,
+            Self::ReadLimit | Self::Format(FormatError::TooBig) => 4,
             Self::Format(_) => 5,
             Self::NoPreview => 6,
             Self::BadPreview(_) => 7,
@@ -65,7 +65,15 @@ impl QuickLookError {
 /// file that grows meanwhile is still capped).
 pub fn read_file(path: &Path, max: u64) -> Result<Vec<u8>> {
     let read_err = |e: std::io::Error| QuickLookError::Read(e.to_string());
-    let f = std::fs::File::open(path).map_err(read_err)?;
+    // Opening a FIFO can block before the descriptor can be checked. Nonblocking open still
+    // permits regular files and lets the check below reject special files via the descriptor.
+    #[cfg(unix)]
+    let f = {
+        use rustix::fs::{Mode, OFlags, open};
+        File::from(open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map_err(|e| read_err(e.into()))?)
+    };
+    #[cfg(not(unix))]
+    let f = File::open(path).map_err(read_err)?;
     let metadata = f.metadata().map_err(read_err)?;
     if !metadata.is_file() {
         return Err(QuickLookError::Read("not a regular file".into()));
@@ -95,7 +103,7 @@ pub struct Picture {
 
 /// `width` × `height` fitted into `max_w` × `max_h` (each capped at [`MAX_THUMBNAIL_SIDE`]),
 /// keeping its proportions, at least 1 pixel a side; `None` for an empty size or a bound that
-/// isn't a positive number.
+/// isn't finite or is smaller than one pixel.
 pub fn fit(width: u32, height: u32, max_w: f64, max_h: f64) -> Option<(u32, u32)> {
     if width == 0 || height == 0 || !(max_w.is_finite() && max_h.is_finite() && max_w >= 1.0 && max_h >= 1.0) {
         return None;
@@ -187,7 +195,12 @@ fn embedded_preview(bytes: &[u8]) -> Result<(Vec<u8>, image::DynamicImage)> {
     if bytes.len() as u64 > MAX_FILE {
         return Err(QuickLookError::TooLarge(bytes.len() as u64));
     }
-    let png = vectorcraft_format::preview_checked_within(bytes, PREVIEW_CAPS)?.ok_or(QuickLookError::NoPreview)?;
+    let png = vectorcraft_format::preview_checked_within(bytes, PREVIEW_CAPS)
+        .map_err(|e| match e {
+            FormatError::TooBig => QuickLookError::ReadLimit,
+            e => e.into(),
+        })?
+        .ok_or(QuickLookError::NoPreview)?;
     let image = decode_png(&png)?;
     Ok((png, image))
 }

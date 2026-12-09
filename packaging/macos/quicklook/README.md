@@ -47,15 +47,17 @@ A file the extensions can't show is an error for Quick Look (an `NSError` in the
 | 1 | the file can't be read |
 | 2 | the file is larger than 512 MB |
 | 3 | a newer version than this VectorCraft reads |
-| 4 | gzip that unpacks past what the extensions read (below) |
+| 4 | the file exceeds the Quick Look JSON or preview data limits |
 | 5 | not a VectorCraft document (damaged, cut short, another format) |
 | 6 | no embedded preview |
 | 7 | the embedded preview isn't a PNG the extension reads (at most 4096 px a side) |
 | 8 | nothing to show |
 | 10 | internal error caught before returning to Quick Look |
 
-Both providers apply caps of 512 MiB on disk, 256 MiB of JSON, and 256 MiB of data after the JSON.
-The reader validates the native format name, version and PNG without loading the document.
+Both providers apply caps of 512 MiB on disk and 256 MiB of JSON. If the preview is stored after the
+JSON, its section is capped at 256 MiB as well. These limits apply to compressed and uncompressed
+files. The reader checks the native format name, version, presence of a document, and PNG without
+loading the document.
 The provider catches Rust panics in the read path and returns an error to Quick Look.
 
 ## Signing
