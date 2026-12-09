@@ -1616,9 +1616,12 @@ fn write_plan(
         let id = if again.0 == "file.save" { "document.save" } else { again.0 };
         let in_place = id == "document.save"
             && app.session.active().is_some_and(|st| !st.converted && !st.recovered && st.path.as_deref() == Some(path) && st.format == format);
-        let mut params = json!({"path": path, "format": format, "options": job.plan().options});
-        if !in_place && job.plan().options.is_empty() {
+        let mut params = json!({"path": path, "format": format, "options": job.recording_options()});
+        if !in_place {
             params["useRememberedOptions"] = json!(false);
+            if job.records_compression_for_write_only() {
+                params["rememberCompression"] = json!(false);
+            }
         }
         if let Some(modified) = again.1.get("modified") {
             params["modified"] = modified.clone();

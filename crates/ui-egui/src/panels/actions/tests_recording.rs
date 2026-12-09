@@ -228,6 +228,209 @@ fn recorded_steps(app: &VectorcraftApp) -> Vec<ActionStep> {
     set_actions(app, 0).pop().map(|a| a.steps).unwrap_or_default()
 }
 
+#[test]
+fn recorded_raster_exports_keep_the_black_output_used_to_write_them() {
+    let dir = scratch_folder("black-output");
+    let mut app = with_disk(app_with_sets());
+    app.session.prefs.background_export = false;
+    app.run("file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    let pixel = |path: &std::path::Path| {
+        assert!(std::fs::metadata(path).unwrap().len() < 1024 * 1024);
+        let png = image::load_from_memory(&std::fs::read(path).unwrap()).unwrap().to_rgba8();
+        png.get_pixel(10, 10).0
+    };
+    for (id, name, format) in [
+        ("file.export.png", "Art.png", "png"),
+        ("file.exportAs", "Art.bmp", "bmp"),
+        ("document.exportSelection", "Selection.png", "png"),
+        ("document.exportForOffice", "Office.png", "png"),
+    ] {
+        let path = dir.join(name);
+        let mut params = json!({"path": path, "ppi": 72});
+        if matches!(id, "file.exportAs" | "document.exportSelection") {
+            params["format"] = json!(format);
+        }
+        for (before, after, rich) in [("rich", "accurate", true), ("accurate", "rich", false)] {
+            app.session.prefs.black_output = before.into();
+            app.run(START_RECORDING, json!({})).unwrap();
+            app.run(id, params.clone()).unwrap();
+            app.run(STOP_RECORDING, json!({})).unwrap();
+            assert_eq!(recorded_steps(&app)[0].params["richBlack"], rich);
+            let original = pixel(&path);
+            assert_eq!(original[..3] == [0, 0, 0], rich, "{id}");
+            std::fs::remove_file(&path).unwrap();
+            app.session.prefs.black_output = after.into();
+            let last = set_actions(&app, 0).len() - 1;
+            play(&mut app, 0, last).unwrap();
+            assert_eq!(pixel(&path), original, "{id}");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    let path = dir.join("Explicit.png");
+    assert!(app.run("file.export.png", json!({"path": path, "richBlack": "false"})).is_err());
+    app.run("file.export.png", json!({"path": path, "ppi": 72, "richBlack": false})).unwrap();
+    assert_ne!(pixel(&path)[..3], [0, 0, 0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recorded_non_pdf_exports_ignore_an_unavailable_pdf_preset() {
+    let dir = scratch_folder("unused-pdf-preset");
+    let mut app = with_disk(app_with_sets());
+    app.session.prefs.background_export = false;
+    app.run("file.new", json!({"width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    let png = dir.join("Art.png");
+    let svg = dir.join("Art.svg");
+    let selection = dir.join("Selection.png");
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.ui.answering_control = true;
+    for path in [&png, &svg] {
+        let result = app.run("file.exportAs", json!({"path": path, "preset": "Unavailable"})).unwrap();
+        assert!(
+            result["warnings"].as_array().unwrap().iter().any(|note| note.as_str().is_some_and(|note| note.starts_with("`preset` was not used")))
+        );
+    }
+    app.run("document.exportSelection", json!({"path": selection, "preset": "Unavailable"})).unwrap();
+    app.ui.answering_control = false;
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert_eq!(recorded_steps(&app).len(), 3);
+    for path in [&png, &svg, &selection] {
+        std::fs::remove_file(path).unwrap();
+    }
+    let last = set_actions(&app, 0).len() - 1;
+    play(&mut app, 0, last).unwrap();
+    for path in [&png, &svg, &selection] {
+        assert!(path.is_file(), "{}", path.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recorded_pdf_exports_and_saves_keep_the_resolved_preset() {
+    let dir = scratch_folder("saved-pdf-preset");
+    let mut app = with_disk(app_with_sets());
+    app.session.prefs.background_save = false;
+    app.session.prefs.background_export = false;
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let invalid = dir.join("Invalid.pdf");
+    assert!(app.run("file.export.pdf", json!({"path": invalid, "preset": 42})).is_err());
+    assert!(!invalid.exists());
+    app.run("pdf.preset.save", json!({"name": "Custom", "compatibility": "1.5", "preserveEditing": false})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    let destinations = [
+        ("file.export.pdf", dir.join("Export.pdf")),
+        ("file.exportAs", dir.join("Generic.pdf")),
+        ("document.exportSelection", dir.join("Selection.pdf")),
+        ("file.saveCopy", dir.join("Copy.pdf")),
+    ];
+    for (id, path) in &destinations {
+        app.run(id, json!({"path": path, "preset": "Custom", "compression": {"compressText": false}})).unwrap();
+    }
+    let locked = dir.join("Locked.pdf");
+    app.run("file.export.pdf", json!({"path": locked, "preset": "Custom", "security": {"openPassword": "secret"}})).unwrap();
+    assert_eq!(app.ui.status, recording::PASSWORD_NOT_RECORDED);
+    assert!(locked.is_file());
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = recorded_steps(&app);
+    assert_eq!(steps.len(), destinations.len());
+    for (step, (_, path)) in steps.iter().zip(&destinations) {
+        let options = step.params.get("options").unwrap_or(&step.params);
+        assert_eq!(options.get("preset"), None);
+        assert_eq!(options["compatibility"], "1.5");
+        assert_eq!(options["preserveEditing"], false);
+        assert_eq!(options["compression"]["compressText"], false);
+        assert!(std::fs::metadata(path).unwrap().len() < 1024 * 1024);
+        assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-1.5"));
+    }
+    app.run("pdf.preset.save", json!({"name": "Custom", "compatibility": "1.7"})).unwrap();
+    let last = set_actions(&app, 0).len() - 1;
+    for delete in [false, true] {
+        if delete {
+            app.run("pdf.preset.delete", json!({"name": "Custom"})).unwrap();
+        }
+        for (_, path) in &destinations {
+            std::fs::remove_file(path).unwrap();
+        }
+        play(&mut app, 0, last).unwrap();
+        for (_, path) in &destinations {
+            assert!(std::fs::metadata(path).unwrap().len() < 1024 * 1024);
+            assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-1.5"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recorded_native_copies_keep_the_compression_preference_used_to_write_them() {
+    let dir = scratch_folder("save-compression");
+    let mut app = with_disk(app_with_sets());
+    app.session.prefs.background_save = false;
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    for compress in [false, true] {
+        let path = dir.join("Copy.vectorcraft");
+        app.session.prefs.use_compression = compress;
+        app.run(START_RECORDING, json!({})).unwrap();
+        app.run("file.saveCopy", json!({"path": path})).unwrap();
+        app.run(STOP_RECORDING, json!({})).unwrap();
+        let gzip = || {
+            assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+            std::fs::read(&path).unwrap().starts_with(&[0x1f, 0x8b])
+        };
+        assert_eq!(gzip(), compress);
+        std::fs::remove_file(&path).unwrap();
+        app.session.prefs.use_compression = !compress;
+        let last = set_actions(&app, 0).len() - 1;
+        play(&mut app, 0, last).unwrap();
+        assert_eq!(gzip(), compress);
+        std::fs::remove_file(&path).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replayed_save_as_remembers_only_explicit_compression() {
+    let dir = scratch_folder("save-as-compression");
+    let mut app = with_disk(app_with_sets());
+    app.session.prefs.background_save = false;
+    for explicit in [false, true] {
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        let path = dir.join(if explicit { "Explicit.vectorcraft" } else { "Preference.vectorcraft" });
+        let gzip = || {
+            assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+            std::fs::read(&path).unwrap().starts_with(&[0x1f, 0x8b])
+        };
+        let invalid = json!({"path": path, "compress": true, "rememberCompression": "false"});
+        assert!(app.run("file.saveAs", invalid).unwrap_err().contains("`rememberCompression` must be true or false"));
+        assert!(!path.exists());
+        let mut params = json!({"path": path});
+        if explicit {
+            params["compress"] = json!(true);
+        }
+        app.session.prefs.use_compression = true;
+        app.run(START_RECORDING, json!({})).unwrap();
+        app.run("file.saveAs", params).unwrap();
+        app.run(STOP_RECORDING, json!({})).unwrap();
+        assert!(gzip());
+        std::fs::remove_file(&path).unwrap();
+        let last = set_actions(&app, 0).len() - 1;
+        play(&mut app, 0, last).unwrap();
+        assert!(gzip());
+        app.session.prefs.use_compression = false;
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.ui.answering_control = true;
+        let saved = app.run("file.save", json!({})).unwrap();
+        app.ui.answering_control = false;
+        assert_eq!(saved["path"], json!(path));
+        assert_eq!(gzip(), explicit);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Save As, Save a Copy and Save given while an action records are its steps, as the engine
 /// commands they stand for with their paths (none for a Save of the document's own file), in the
 /// order they were given, also with Background Save on, and playing the action writes the files

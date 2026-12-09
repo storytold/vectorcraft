@@ -54,8 +54,8 @@ pub(super) fn export_reads(f: &Format, legacy: bool, key: &str) -> bool {
 pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     let f = writable("document.serialize", Some(text_param(p, "format", "document.serialize")?.unwrap_or("vectorcraft")), None)?;
     let unused = unused_option_notes("document.serialize", f, p);
-    let expanded = expand_presets(s, "document.serialize", p)?;
-    let p = with_black_output(s, &expanded);
+    let expanded = expand_export_presets(s, "document.serialize", f, p)?;
+    let p = with_black_output(s, "document.serialize", &expanded)?;
     check_linked_scripts("document.serialize", f.id, s.doc()?, &p)?;
     let (doc, display_doc_title) = source(s, f, &p, "document.serialize")?;
     let doc = &*doc;
@@ -98,8 +98,8 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let f = writable("document.export", text_param(p, "format", "document.export")?, path)?;
     let unused = unused_option_notes("document.export", f, p);
-    let expanded = expand_presets(s, "document.export", p)?;
-    let p = with_black_output(s, &expanded);
+    let expanded = expand_export_presets(s, "document.export", f, p)?;
+    let p = with_black_output(s, "document.export", &expanded)?;
     check_linked_scripts("document.export", f.id, s.doc()?, &p)?;
     let (doc, display_doc_title) = source(s, f, &p, "document.export")?;
     let doc = &*doc;
@@ -271,10 +271,16 @@ pub(super) fn without_artboards(p: &Value) -> Value {
     q
 }
 
-/// `p` with the saved presets it names (PDF, flattener) written out as options, for the encoders,
-/// which know only the built-in ones.
-fn expand_presets<'a>(s: &Session, cmd: &str, p: &'a Value) -> Result<Cow<'a, Value>> {
-    super::pdf::expand_preset(s, cmd, p)
+/// Expands the saved presets the export format reads into encoder options.
+pub fn expand_export_presets<'a>(s: &Session, cmd: &str, f: &Format, p: &'a Value) -> Result<Cow<'a, Value>> {
+    let legacy = super::save::legacy_file(cmd, f, p);
+    if export_reads(f, legacy, "preset") {
+        super::pdf::expand_preset(s, cmd, p)
+    } else if export_reads(f, legacy, "flattenerPreset") {
+        super::eps::with_flattener(s, cmd, Cow::Borrowed(p))
+    } else {
+        Ok(Cow::Borrowed(p))
+    }
 }
 
 /// The document an export of `f` writes: the active one (see [`export_source`]), or for text
@@ -371,8 +377,8 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let f = writable(C, text_param(p, "format", C)?, path)?;
     let unused = unused_option_notes(C, f, p);
-    let expanded = expand_presets(s, C, p)?;
-    let p = with_black_output(s, &expanded);
+    let expanded = expand_export_presets(s, C, f, p)?;
+    let p = with_black_output(s, C, &expanded)?;
     // The selection is written on one artboard of its own: every artboard, whatever `p` picks.
     check_linked_scripts(C, f.id, s.doc()?, &without_artboards(&p))?;
     let (d, bounds) = selection(s, C, f.id == "txt")?;
@@ -408,7 +414,8 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("no artboard {artboard} (0-based; the document has {})", doc.artboards.len())));
     }
     let background = if transparent { "transparent" } else { "white" };
-    let opts = with_black_output(s, &json!({ "ppi": ppi, "background": background, "artboard": artboard }));
+    let rich_black = switch_or(p, "richBlack", s.prefs.black_output == "rich", C)?;
+    let opts = json!({ "ppi": ppi, "background": background, "artboard": artboard, "richBlack": rich_black });
     let (bytes, warnings) = encode_with_warnings(doc, "png", &opts)?;
     // The pixel size, from the PNG header.
     let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
