@@ -316,7 +316,10 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
 /// replaces the filename pattern also supplies its naming defaults.
 pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> Result<(), String> {
     let st = &preset["settings"];
-    let naming = Map::from_iter(NAMING_KEYS.into_iter().filter_map(|key| st.get(key).map(|value| (key.into(), value.clone()))));
+    let mut naming = Map::from_iter(NAMING_KEYS.into_iter().filter_map(|key| st.get(key).map(|value| (key.into(), value.clone()))));
+    if naming.get("name").is_some_and(Value::is_null) {
+        naming.insert("name".into(), json!(""));
+    }
     if fields.contains_key("name") {
         fileio::validate_screen_naming(&Value::Object(naming.clone())).map_err(|error| error.to_string())?;
     }

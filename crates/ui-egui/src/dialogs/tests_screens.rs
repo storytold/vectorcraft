@@ -132,6 +132,10 @@ fn export_presets_keep_explicit_dates_and_ignore_an_old_invalid_document_counter
     for field in ["date", "counterStart", "counterPer"] {
         assert!(!dialog.contains_key(field), "{field} should use the new preset's default");
     }
+
+    let clears_pattern = json!({"name": "Original filenames", "settings": {"name": null}});
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(clears_pattern));
+    assert_eq!(dialog["name"], "");
 }
 
 #[test]
