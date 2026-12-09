@@ -1231,7 +1231,7 @@ impl SaveJob {
         let saved = self.plan.retargets() && self.plan.path.is_some();
         if saved && self.plan.format.id == "vectorcraft" {
             let mut last = self.plan.options.clone();
-            last.retain(|k, _| !ARTBOARD_PARAMS.contains(&k.as_str()) && !matches!(k.as_str(), "separateArtboards" | "compress" | "precision"));
+            last.retain(|k, _| carried_to_new_documents(k));
             s.prefs.native_save_options = last;
         }
         // The other open documents that place this one show the new version.
@@ -1355,6 +1355,13 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// Does a native save's option `key` carry over to the next document's Save Options? The
+/// artboards it picked, Use Compression (its preference decides), the precision and the format
+/// version stay with the document that was saved: a new document starts at the current version.
+fn carried_to_new_documents(key: &str) -> bool {
+    !ARTBOARD_PARAMS.contains(&key) && !matches!(key, "separateArtboards" | "compress" | "precision" | "version")
+}
+
 /// `file.formatOptions`: a writable format's options with the values Save would use.
 fn format_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.formatOptions";
@@ -1364,11 +1371,12 @@ fn format_options(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|f| f.write || SAVE_FORMATS.contains(&f.id) || TEMPLATE_FORMATS.contains(&f.id))
         .ok_or_else(|| bad(C, format!("`{id}` is no writable format (see document.formats)")))?;
     // A document not yet saved as a native file starts from the native options used last.
-    let saved = st
-        .filter(|d| d.format == f.id)
-        .map(remembered_save_options)
-        .filter(|m| !m.is_empty())
-        .or_else(|| (f.id == "vectorcraft" && !s.prefs.native_save_options.is_empty()).then(|| s.prefs.native_save_options.clone()));
+    let saved = st.filter(|d| d.format == f.id).map(remembered_save_options).filter(|m| !m.is_empty()).or_else(|| {
+        let mut last = s.prefs.native_save_options.clone();
+        // Preferences written by an older release can still hold its version.
+        last.retain(|k, _| carried_to_new_documents(k));
+        (f.id == "vectorcraft" && !last.is_empty()).then_some(last)
+    });
     // A native save compresses as Use Compression says, unless told otherwise.
     let prefs = with_compression_pref(&s.prefs, &json!({}));
     let native_pdf = matches!(f.id, "vectorcraft" | "template").then(|| native_pdf_preference(s, st)).flatten();
