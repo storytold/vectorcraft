@@ -128,7 +128,7 @@ pub(crate) fn tool_enter(app: &mut VectorcraftApp, mods: Mods, view: ViewInfo) -
     let r = app.session.tool_key(EngineKey::Enter, mods, view);
     apply_requests(app, r);
     let tool = app.session.tool_id().to_owned();
-    if open(app) == before && vectorcraft_tools::catalog::is_selection_tool(&tool) {
+    if open(app) == before && (vectorcraft_tools::catalog::is_selection_tool(&tool) || tool == vectorcraft_tools::select_by_path::ID) {
         // Nothing selected: it fails and nothing opens (the menu item is disabled then too).
         let _ = crate::toolbar::open_options(app, &tool);
     }
