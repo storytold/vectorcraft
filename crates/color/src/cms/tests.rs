@@ -9,6 +9,49 @@ fn cms_no_bpc() -> Cms {
     Cms::new(&ColorSettings { bpc: false, ..Default::default() }).unwrap()
 }
 
+#[test]
+fn os_opt_out_reconciles_only_unavailable_working_models() {
+    // Synthetic profiles stay in this test's memory. The local availability condition models
+    // clearing installed profiles without touching folders, global registries or the opt-out.
+    let rgb = IccProfile::from_bytes(Some("Reconciliation RGB".into()), &icc::builtin_rgb_bytes(DISPLAY_P3).unwrap()).unwrap();
+    let press = GenericCmyk::new(generic::swop_like());
+    let separate = |l| press.from_lab(l, Intent::RelativeColorimetric, false);
+    let cmyk_bytes =
+        icc::encode(&icc::cmyk_profile("Reconciliation CMYK", press.paper_xyz(), icc::NO_COPYRIGHT, |c| press.to_lab_rel(c), separate, separate))
+            .unwrap();
+    let cmyk = IccProfile::from_bytes(None, &cmyk_bytes).unwrap();
+    let settings = ColorSettings {
+        rgb: rgb.name.clone(),
+        cmyk: cmyk.name.clone(),
+        intent: Intent::Saturation,
+        bpc: false,
+        rgb_policy: Policy::Convert,
+        cmyk_policy: Policy::PreserveNumbers,
+        ask_mismatch_open: true,
+        ask_mismatch_paste: true,
+        ask_missing_open: true,
+    };
+    for (keep_rgb, keep_cmyk) in [(true, true), (false, true), (true, false), (false, false)] {
+        let available = |name: &str, kind| {
+            (keep_rgb && name == rgb.name && kind == rgb.kind)
+                || (keep_cmyk && name == cmyk.name && kind == cmyk.kind)
+                || (name == SRGB && kind == ProfileKind::Rgb)
+                || (name == GENERIC_CMYK && kind == ProfileKind::Cmyk)
+        };
+        assert_eq!(reconcile_working_settings(&settings, false, available), settings, "ordinary lookup failures retain the working settings");
+        let defaults = ColorSettings::default();
+        assert_eq!(reconcile_working_settings(&defaults, true, available), defaults, "disabled startup keeps the built-in defaults");
+        let expected = ColorSettings {
+            rgb: if keep_rgb { rgb.name.clone() } else { SRGB.into() },
+            cmyk: if keep_cmyk { cmyk.name.clone() } else { GENERIC_CMYK.into() },
+            ..settings.clone()
+        };
+        let reconciled = reconcile_working_settings(&settings, true, available);
+        assert_eq!(reconciled, expected);
+        assert_eq!(reconcile_working_settings(&reconciled, true, available), expected, "repeated reconciliation preserves valid settings");
+    }
+}
+
 fn de(a: [f32; 3], b: [f32; 3]) -> f32 {
     delta_e2000(lab::srgb_to_lab(a), lab::srgb_to_lab(b))
 }

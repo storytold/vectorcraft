@@ -61,6 +61,7 @@ type Seen = (u64, Option<SystemTime>, Option<Installed>);
 
 #[derive(Clone, Default)]
 struct State {
+    discovery_disabled: bool,
     folders: Vec<PathBuf>,
     /// How many times the folder configuration has been reset.
     folder_generation: u64,
@@ -87,6 +88,21 @@ struct State {
 }
 
 impl State {
+    fn pinned(&self, name: &str) -> Option<&Arc<IccProfile>> {
+        self.loaded.iter().find(|(entry, _)| entry.name == name).map(|(_, profile)| profile)
+    }
+
+    fn stop_discovery(&mut self) {
+        if !self.discovery_disabled {
+            *self = Self {
+                discovery_disabled: true,
+                folder_generation: self.folder_generation.wrapping_add(1),
+                loaded: std::mem::take(&mut self.loaded),
+                ..Self::default()
+            };
+        }
+    }
+
     fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(now) = self.test_now {
@@ -105,13 +121,28 @@ fn state() -> MutexGuard<'static, State> {
     STATE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Serialize the transition with filesystem I/O already initiated by discovery.
+static DISCOVERY_IO: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-/// Disable OS profile discovery and use for the rest of this process, including later windows.
-/// Call before creating a confined automation session.
+/// Disable OS profile discovery for the rest of this process, including later windows.
+/// Already loaded ICC data remains in memory for drawing and export. Call before creating a
+/// confined automation session.
 pub fn disable_for_process() {
-    DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
-    use_folders(Vec::new());
+    let _discovery = DISCOVERY_IO.write().unwrap_or_else(|e| e.into_inner());
+    let mut st = state();
+    if !st.discovery_disabled {
+        st.stop_discovery();
+        super::installed_changed();
+    }
+}
+
+pub(super) fn disabled_for_process() -> bool {
+    state().discovery_disabled
+}
+
+/// Identify a previously pinned profile without discovering or reopening its file.
+pub(super) fn pinned_kind(name: &str) -> Option<ProfileKind> {
+    state().pinned(name).map(|p| p.kind)
 }
 
 /// The operating system's color profile folders: `%SystemRoot%\System32\spool\drivers\color` on
@@ -145,7 +176,9 @@ pub fn os_folders() -> Vec<PathBuf> {
 /// once, at its start, before anything names a profile.
 pub fn use_folders(folders: Vec<PathBuf>) {
     let mut st = state();
-    let folders = if DISABLED.load(std::sync::atomic::Ordering::SeqCst) { Vec::new() } else { folders };
+    if st.discovery_disabled {
+        return;
+    }
     *st = State { folders, folder_generation: st.folder_generation.wrapping_add(1), ..State::default() };
     super::installed_changed();
 }
@@ -180,7 +213,13 @@ pub fn listing_and_warnings(now: bool) -> (Arc<Vec<Installed>>, Vec<String>) {
             }
             st.clone()
         };
-        read_using(&mut snapshot, LIMITS, now, read_one);
+        {
+            let _discovery = DISCOVERY_IO.read().unwrap_or_else(|e| e.into_inner());
+            if disabled_for_process() {
+                continue;
+            }
+            read_using(&mut snapshot, LIMITS, now, read_one);
+        }
         let mut st = state();
         if st.folder_generation != snapshot.folder_generation || st.epoch != snapshot.epoch {
             continue;
@@ -408,7 +447,7 @@ pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
         }
         let (entry, folder_generation, epoch) = {
             let mut st = state();
-            if let Some((_, p)) = st.loaded.iter().find(|(entry, _)| entry.name == name) {
+            if let Some(p) = st.pinned(name) {
                 return Some(Ok(p.clone()));
             }
             if let Some(e) = st.failed.get(name) {
@@ -420,12 +459,17 @@ pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
             }
             (entry, st.folder_generation, st.epoch)
         };
-        let read = read_bytes(&entry.path, MAX_BYTES).and_then(|b| {
-            parse_installed(&entry.path, &b)
-                .filter(|(actual, _)| *actual == entry)
-                .map(|(_, p)| Arc::new(p))
-                .ok_or_else(|| CmsError::BadProfile(format!("{}: no longer the {:?} profile listed as {}", entry.path.display(), entry.kind, name)))
-        });
+        let read = {
+            let _discovery = DISCOVERY_IO.read().unwrap_or_else(|e| e.into_inner());
+            if disabled_for_process() {
+                continue;
+            }
+            read_bytes(&entry.path, MAX_BYTES).and_then(|b| {
+                parse_installed(&entry.path, &b).filter(|(actual, _)| *actual == entry).map(|(_, p)| Arc::new(p)).ok_or_else(|| {
+                    CmsError::BadProfile(format!("{}: no longer the {:?} profile listed as {}", entry.path.display(), entry.kind, name))
+                })
+            })
+        };
         #[cfg(test)]
         if tests::RESCAN_AFTER_LOAD_READ.replace(false) {
             rescan();
@@ -496,6 +540,41 @@ mod tests {
         let mut p = moxcms::ColorProfile::new_from_slice(&icc_bytes(builtin).unwrap()).unwrap();
         p.description = Some(moxcms::ProfileText::Localizable(vec![moxcms::LocalizableString::new("en".into(), "US".into(), name.into())]));
         super::super::icc::encode(&p).unwrap()
+    }
+
+    #[test]
+    fn opting_out_preserves_pinned_profiles_and_clears_discovery_state() {
+        let rgb = described(cms::DISPLAY_P3, "Pinned RGB");
+        let cmyk = described(cms::GENERIC_CMYK, "Pinned CMYK");
+        let rgb_path = PathBuf::from("rgb.icc");
+        let cmyk_path = PathBuf::from("cmyk.icc");
+        let (rgb_entry, rgb_profile) = parse_installed(&rgb_path, &rgb).unwrap();
+        let (cmyk_entry, cmyk_profile) = parse_installed(&cmyk_path, &cmyk).unwrap();
+        let rgb_profile = Arc::new(rgb_profile);
+        let cmyk_profile = Arc::new(cmyk_profile);
+        let mut state = State {
+            folders: vec![PathBuf::from("synthetic")],
+            folder_generation: 1,
+            listed: Arc::new(vec![rgb_entry.clone(), cmyk_entry.clone()]),
+            retry_paths: HashMap::from([("Unresolved RGB".into(), PathBuf::from("unresolved.icc"))]),
+            loaded: vec![(rgb_entry, rgb_profile.clone()), (cmyk_entry, cmyk_profile.clone())],
+            ..State::default()
+        };
+
+        state.stop_discovery();
+        state.stop_discovery();
+
+        assert!(state.discovery_disabled);
+        assert_eq!(state.folder_generation, 2);
+        assert!(state.folders.is_empty());
+        assert!(state.listed.is_empty());
+        assert!(state.retry_paths.is_empty());
+        assert_eq!(state.loaded.len(), 2);
+        assert!(Arc::ptr_eq(&state.loaded[0].1, &rgb_profile));
+        assert!(Arc::ptr_eq(&state.loaded[1].1, &cmyk_profile));
+        assert_eq!(state.pinned("Pinned RGB").map(|p| p.kind), Some(ProfileKind::Rgb));
+        assert_eq!(state.pinned("Pinned CMYK").map(|p| p.kind), Some(ProfileKind::Cmyk));
+        assert!(state.pinned("Unresolved RGB").is_none());
     }
 
     fn with_class(mut bytes: Vec<u8>, class: &[u8; 4]) -> Vec<u8> {

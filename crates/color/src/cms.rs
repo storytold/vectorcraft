@@ -370,14 +370,18 @@ pub fn canonical_name(name: &str) -> &str {
 /// An available profile by its current or legacy name.
 pub fn profile(name: &str) -> Option<ProfileInfo> {
     let name = canonical_name(name);
-    profiles().into_iter().find(|p| p.name == name).or_else(|| {
-        DOCUMENT_ALIASES.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).map(|p| ProfileInfo {
-            name: p.name.clone(),
-            kind: p.kind,
-            builtin: false,
-            system: false,
+    profiles()
+        .into_iter()
+        .find(|p| p.name == name)
+        .or_else(|| {
+            DOCUMENT_ALIASES.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).map(|p| ProfileInfo {
+                name: p.name.clone(),
+                kind: p.kind,
+                builtin: false,
+                system: false,
+            })
         })
-    })
+        .or_else(|| installed::pinned_kind(name).map(|kind| ProfileInfo { name: name.into(), kind, builtin: false, system: true }))
 }
 
 /// Every profile available: built-in first, then user-loaded, then installed in the operating
@@ -1442,13 +1446,29 @@ fn installed_working() -> Arc<Cms> {
     if old.generation == profiles_generation() {
         return old;
     }
-    let Ok(next) = Cms::new(&old.settings) else { return old };
+    let settings = reconcile_working_settings(&old.settings, installed::disabled_for_process(), |name, kind| validate_profile(name, kind).is_ok());
+    let Ok(next) = Cms::new(&settings) else { return old };
     let next = Arc::new(next);
     let mut working = WORKING.write().unwrap_or_else(|e| e.into_inner());
     if working.as_ref().is_some_and(|c| Arc::ptr_eq(c, &old)) {
         *working = Some(next.clone());
     }
     working.as_ref().cloned().unwrap_or(next)
+}
+
+/// Only the deliberate process-wide OS opt-out replaces unavailable working spaces. Temporary
+/// lookup failures otherwise retain their settings so that a later lookup can recover.
+fn reconcile_working_settings(settings: &ColorSettings, os_disabled: bool, available: impl Fn(&str, ProfileKind) -> bool) -> ColorSettings {
+    let mut next = settings.clone();
+    if os_disabled {
+        if !available(&next.rgb, ProfileKind::Rgb) {
+            next.rgb = SRGB.into();
+        }
+        if !available(&next.cmyk, ProfileKind::Cmyk) {
+            next.cmyk = GENERIC_CMYK.into();
+        }
+    }
+    next
 }
 
 /// The settings of [`working`].

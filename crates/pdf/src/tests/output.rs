@@ -751,7 +751,7 @@ fn an_unavailable_assigned_profile_keeps_the_other_models_pinned_source() {
         let (source, notes) = crate::output::document_cms(&d);
         assert_eq!(source.settings().cmyk, DEVICE_CMYK);
         assert_eq!(source.settings().rgb, active.settings().rgb);
-        assert_eq!(notes, [warning.clone()]);
+        assert_eq!(notes.as_slice(), std::slice::from_ref(&warning));
         let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
         assert_eq!(icc_streams(&r.bytes), [cms::icc_bytes(DEVICE_CMYK).unwrap().to_vec()]);
         assert_eq!(r.warnings, [warning]);
