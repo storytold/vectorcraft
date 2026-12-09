@@ -41,6 +41,12 @@ const GRAY: [u8; 3] = [128, 128, 128];
 /// each `size` pixels square covering the page, colorized with its color and black on one color
 /// of a checkerboard of single pixels: those whose x + y leaves the entry's remainder by 2.
 fn stacked(size: u32, layers: &[(Color, u32)]) -> Document {
+    let colors: Vec<Color> = layers.iter().map(|l| l.0).collect();
+    stacked_by(size, &colors, |i, x, y| layers.get(i).is_some_and(|&(_, parity)| (x + y) % 2 == parity))
+}
+
+/// [`stacked`] with image `i` black where `black(i, x, y)` says.
+fn stacked_by(size: u32, colors: &[Color], black: impl Fn(usize, u32, u32) -> bool) -> Document {
     let mut d = Document::new(16.0, 16.0);
     let layer = Some(d.layers[0].id);
     let [r, g, b] = GRAY.map(|v| f32::from(v) / 255.0);
@@ -50,9 +56,9 @@ fn stacked(size: u32, layers: &[(Color, u32)]) -> Document {
         Appearance::basic(Paint::solid(Color::rgb(r, g, b)), Paint::None, 0.0),
     );
     d.insert(layer, 0, band).unwrap();
-    for (i, &(color, parity)) in layers.iter().enumerate() {
+    for (i, &color) in colors.iter().enumerate() {
         let key = format!("ink{i}");
-        d.images.insert(key.clone(), ImageBlob::new("image/tiff", bilevel_tiff(size, size, |x, y| (x + y) % 2 == parity)));
+        d.images.insert(key.clone(), ImageBlob::new("image/tiff", bilevel_tiff(size, size, |x, y| black(i, x, y))));
         let im = ImageObject {
             key,
             width: size,
@@ -332,4 +338,25 @@ fn stacks_deferred_on_the_k_plane_are_counted() {
     let ([c, _, _, k], deferred) = planes(0.85, 0.7, None);
     assert_eq!(deferred, 0, "no budget, nothing deferred");
     assert!((c - 0.85 * 127.5).abs() <= 4.0 && (k - 0.7 * 127.5).abs() <= 4.0, "both planes stacked: C {c:.1} K {k:.1}");
+}
+
+/// Past the frame's budget, a large enlarged stack looks up whether its images are black and white
+/// at most once more in that frame, not once more for every image of it.
+#[test]
+fn a_stack_past_the_budget_is_not_looked_at_again_that_frame() {
+    const N: usize = 48;
+    let colors: Vec<Color> = (0..N).map(|i| Color::rgb(0.3 + 0.5 * (i as f32 / N as f32), 0.45, 0.8 - 0.5 * (i as f32 / N as f32))).collect();
+    // Pixels of their own for each image, so each is scanned on its own.
+    let d = stacked_by(66, &colors, |i, x, y| (x * 7 + y * 3) % N as u32 == i as u32);
+    let mut r = Renderer::new();
+    r.set_stack_budget(1);
+    let opts = RenderOptions::default();
+    // Each frame scans one image more: ten frames leave ten answers kept.
+    for _ in 0..10 {
+        let _ = mean_by(&mut r, &d, 16.0, &opts);
+    }
+    r.stack_bilevel_lookups = 0;
+    let _ = mean_by(&mut r, &d, 16.0, &opts);
+    assert!(r.stats.stacks_deferred > 0, "still past the budget");
+    assert!(r.stack_bilevel_lookups <= N, "{} lookups for {N} images", r.stack_bilevel_lookups);
 }

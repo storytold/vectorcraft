@@ -343,14 +343,21 @@ impl Renderer {
 
     /// Whether every image of `stack` is black and white ([`images::bilevel`]), worked out once for
     /// the stack ([`Self::stack_memo`]) and once per image's decoded pixels. `false`, not kept,
-    /// with [`RenderOptions::kept_images_only`] for pixels not yet worked out, and for pixels whose
-    /// scan is past the frame's budget ([`Self::charge_stack_work`]).
+    /// with [`RenderOptions::kept_images_only`] for pixels not yet worked out, for pixels that
+    /// can't be decoded now (but may be later), and for pixels whose scan is past the frame's
+    /// budget ([`Self::charge_stack_work`]): then for the rest of the frame without looking again.
     fn stack_bilevel(&mut self, f: &Frame, stack: &crate::stacked::Stack) -> bool {
-        if let Some(b) = self.stack_memo(stack).and_then(|m| m.bilevel) {
-            return b;
+        let stamp = self.stamp;
+        match self.stack_memo(stack).map(|m| (m.bilevel, m.deferred)) {
+            Some((Some(b), _)) => return b,
+            // Past the budget earlier in this frame: not looked at again until the next.
+            Some((None, at)) if at == stamp => {
+                self.stats.stacks_deferred += 1;
+                return false;
+            }
+            _ => {}
         }
         let keys = self.stack_keys(f.doc, stack);
-        let stamp = self.stamp;
         let mut known = true;
         let mut all = true;
         for (i, n) in stack.members.iter().enumerate() {
@@ -378,9 +385,15 @@ impl Renderer {
                     }
                     Some(_) => {
                         self.stats.stacks_deferred += 1;
+                        if let Some(memo) = self.stack_memo(stack) {
+                            memo.deferred = stamp;
+                        }
                         None
                     }
-                    None => Some(false),
+                    // Pixels that can never be had are not black and white; pixels with no room to
+                    // be decoded now may be later, so the answer is not kept.
+                    None if self.noted_undecodable(f.doc, &shown.key, shown.pixels.as_deref()) => Some(false),
+                    None => None,
                 },
             };
             match bilevel {

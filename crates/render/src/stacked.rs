@@ -43,6 +43,8 @@ pub(crate) struct StackMemo {
     pub keys: Option<Arc<StackKeys>>,
     /// Whether every image of the stack is black and white ([`crate::images::bilevel`]).
     pub bilevel: Option<bool>,
+    /// The stamp of the frame in which finding that was past the frame's budget, 0 for none.
+    pub deferred: u64,
 }
 
 /// The keys of a stack's pixels, bottom first: each image's decoded pixels and their size, and a
@@ -216,13 +218,10 @@ fn find(doc: &Document, opts: &RenderOptions, mode: LayerMode) -> HashMap<usize,
     // for grids with more than one image: clipping paths are found again whenever the layers change.
     let mut outlines: HashMap<usize, Option<u64>> = HashMap::new();
     for on_grid in by_grid.into_values().filter(|m| m.len() > 1) {
-        let mut by_clips: Vec<(Option<u64>, Vec<Arc<Node>>)> = Vec::new();
+        // Each stack's images in the order they are drawn; the stacks in any order, each its own.
+        let mut by_clips: HashMap<Option<u64>, Vec<Arc<Node>>> = HashMap::new();
         for (clips, n) in on_grid {
-            let key = clips_key(&clips, &mut outlines);
-            match by_clips.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, members)) => members.push(n),
-                None => by_clips.push((key, vec![n])),
-            }
+            by_clips.entry(clips_key(&clips, &mut outlines)).or_default().push(n);
         }
         for (_, members) in by_clips.into_iter().filter(|(k, m)| k.is_some() && m.len() > 1) {
             let members: Arc<[Arc<Node>]> = members.into();

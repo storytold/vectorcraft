@@ -586,6 +586,12 @@ pub(crate) fn bilevel(pm: &Pixmap) -> bool {
     pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many numbers the last [`stacked`] on this thread kept as scratch.
+    static STACKED_SCRATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The pixels of each image of a stack (colorized images on one pixel grid, bottom first, see
 /// [`crate::stacked`]), colorized with its color of `rgbs`, as it is drawn under the images above
 /// it, at mip `level` (halved that many times, sized as [`half`] sizes it). `None` when the images
@@ -602,8 +608,9 @@ pub(crate) fn bilevel(pm: &Pixmap) -> bool {
 /// pixel of the level, what the image paints there doesn't show: it takes its plain mean coverage,
 /// so that smoothing next to it mixes in no more transparency than before.
 ///
-/// One pass over the stack from the top, a band of rows of the level at a time, with `t` carried
-/// down from image to image: the work grows with the pixels times the images, not their square.
+/// One pass over the stack from the top, a source row at a time, with `t` carried down from image to
+/// image: the work grows with the pixels times the images, not their square, and the scratch with
+/// a row of the source and a row of the level for each image, however coarse the level.
 pub(crate) fn stacked(images: &[Arc<Pixmap>], rgbs: &[[u8; 3]], level: u8) -> Option<Vec<Pixmap>> {
     let first = images.first()?;
     if rgbs.len() != images.len() || images.iter().any(|a| a.width() != first.width() || a.height() != first.height()) {
@@ -616,26 +623,31 @@ pub(crate) fn stacked(images: &[Arc<Pixmap>], rgbs: &[[u8; 3]], level: u8) -> Op
     }
     let side = 1usize << level.min(16);
     let mut out: Vec<Vec<PremulRgba8>> = images.iter().map(|_| Vec::with_capacity(ow * oh)).collect();
-    // For the rows of a band: the share of each pixel the images above leave uncovered.
-    let mut open = vec![1.0f64; w * side.min(h)];
-    // For each pixel of the band's row of the level: the sums of c × t, of t, of c, and how many pixels.
-    let mut sums = vec![[0.0f64; 4]; ow];
+    // For the source row being read: the share of each pixel the images above leave uncovered.
+    let mut open = vec![1.0f64; w];
+    // For each image, for each pixel of the row of the level being made: the sums of c × t, of t,
+    // of c, and how many pixels. With `open`, all the scratch there is: it grows with the
+    // widths and the images, not with how many source rows a pixel of the level spans.
+    let mut sums = vec![[0.0f64; 4]; ow * images.len()];
+    #[cfg(test)]
+    STACKED_SCRATCH.with(|s| s.set(open.len() + 4 * sums.len()));
     for oy in 0..oh {
-        let rows = oy * side..((oy + 1) * side).min(h);
-        open.fill(1.0);
-        for ((im, &[r, g, b]), pixels) in images.iter().zip(rgbs).zip(out.iter_mut()).rev() {
-            sums.fill([0.0; 4]);
-            for (y, open_row) in rows.clone().zip(open.chunks_mut(w.max(1))) {
+        sums.fill([0.0; 4]);
+        for y in oy * side..((oy + 1) * side).min(h) {
+            open.fill(1.0);
+            for (im, row_sums) in images.iter().zip(sums.chunks_mut(ow.max(1))).rev() {
                 let row = im.data().get(y * w..(y + 1) * w).unwrap_or_default();
-                for (x, (px, t)) in row.iter().zip(open_row.iter_mut()).enumerate() {
+                for (x, (px, t)) in row.iter().zip(open.iter_mut()).enumerate() {
                     let c = f64::from(coverage(*px)) / 255.0;
-                    if let Some(s) = sums.get_mut(x >> level) {
+                    if let Some(s) = row_sums.get_mut(x >> level) {
                         *s = [s[0] + c * *t, s[1] + *t, s[2] + c, s[3] + 1.0];
                     }
                     *t *= 1.0 - c;
                 }
             }
-            pixels.extend(sums.iter().map(|&[shown, open, cover, n]| {
+        }
+        for ((&[r, g, b], pixels), row_sums) in rgbs.iter().zip(out.iter_mut()).zip(sums.chunks(ow.max(1))) {
+            pixels.extend(row_sums.iter().map(|&[shown, open, cover, n]| {
                 let a = if open > 1e-9 { shown / open } else { cover / n.max(1.0) };
                 let a = (a * 255.0).clamp(0.0, 255.0) as f32;
                 let mul = |v: u8| (f32::from(v) * a / 255.0).round() as u8;
@@ -941,6 +953,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Made at a coarse level, a stack keeps no more scratch than at a fine one: none of it grows
+    /// with how many source rows a pixel of the level spans.
+    #[test]
+    fn stacked_scratch_does_not_grow_with_the_level() {
+        let (w, h) = (64u16, 4096u16);
+        let images: Vec<Arc<Pixmap>> = (0..3)
+            .map(|i| {
+                Arc::new(Pixmap::from_parts(
+                    (0..u32::from(w) * u32::from(h))
+                        .map(|p| {
+                            let v = if (p + i) % 3 == 0 { 0 } else { 255 };
+                            PremulRgba8 { r: v, g: v, b: v, a: 255 }
+                        })
+                        .collect(),
+                    w,
+                    h,
+                ))
+            })
+            .collect();
+        let colors = [[255u8, 0, 0], [0, 0, 255], [0, 160, 0]];
+        let scratch = |level: u8| {
+            stacked(&images, &colors, level).unwrap();
+            STACKED_SCRATCH.with(std::cell::Cell::get)
+        };
+        let (fine, coarse) = (scratch(1), scratch(12));
+        assert!(coarse <= fine, "level 12 keeps {coarse} numbers, level 1 keeps {fine}");
     }
 
     #[test]

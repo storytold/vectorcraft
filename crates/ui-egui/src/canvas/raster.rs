@@ -1026,6 +1026,12 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
             app.canvas.from_worker = false;
             // Stacks left for a later frame: rendered whole again once still.
             app.canvas.reused = (stats.stacks_deferred > 0).then(|| frame::clock(ui.ctx()));
+            // With nothing else to draw, a pass still comes to render it whole once still: the
+            // wait for it was looked at earlier in this pass, before this frame was drawn. A worker frame is
+            // shown before that wait is looked at, which asks for the pass itself.
+            if stats.stacks_deferred > 0 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(STILL_SECS));
+            }
         }
     }
     if let Some(done) = landed {

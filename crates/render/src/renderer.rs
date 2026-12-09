@@ -295,7 +295,7 @@ impl Renderer {
             // are, images included).
             let planes = if proof::preserving(opts).is_some() { None } else { frame.plates };
             let before = self.stats;
-            let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget);
+            let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
             self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
             let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
             let mut stats = self.stats;
@@ -306,7 +306,7 @@ impl Renderer {
                 #[cfg(test)]
                 INK_RETRIES.set(INK_RETRIES.get().saturating_add(1));
                 self.stats = before;
-                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = budgets;
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
                 self.ink_retry = true;
                 drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
                 cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
