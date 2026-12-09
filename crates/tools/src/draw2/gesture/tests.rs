@@ -4222,6 +4222,25 @@ fn a_stroke_eased_from_both_ends_at_once_keeps_running_forward() {
     }
 }
 
+/// #3013 review: only the start snaps, the end is already on a grid point. The start's easing
+/// still reaches the end of a stroke this short, and the end does not move, so the sample just
+/// before it used to land past it, at about 200.8. Its share of the start's move is none at the
+/// end, whether or not the end moves.
+#[test]
+fn a_stroke_to_an_end_on_the_grid_does_not_step_back_at_the_end() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
+    let mut t = GestureTool::new("pencil");
+    let acts = drag(&mut t, &cx, &[(55.0, 100.0), (120.0, 100.0), (199.0, 100.0), (200.0, 100.0)], Mods::default());
+    let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+    let xs: Vec<f64> = v["points"].as_array().unwrap().iter().map(|q| q[0].as_f64().unwrap()).collect();
+    assert_eq!((xs.first().copied(), xs.last().copied()), (Some(100.0), Some(200.0)), "{xs:?}");
+    assert!(xs.windows(2).all(|w| w[1] > w[0]), "x keeps increasing: {xs:?}");
+}
+
 /// #3013 review: `raw` holds where the pointer was for each of `points` on every path that adds
 /// or drops samples: the drag and the release of a freehand stroke, of a straight line and of the
 /// Eraser's marquee.
