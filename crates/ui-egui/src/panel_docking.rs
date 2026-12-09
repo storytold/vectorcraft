@@ -378,6 +378,11 @@ pub(crate) fn visible(app: &VectorcraftApp, panel: &str) -> bool {
     panels_shown(app) && showing(&app.ui, panel)
 }
 
+/// Home omits the floating Tools palette from the dock frame without closing its layout entry.
+pub(crate) fn home_hides_floating_tools(app: &VectorcraftApp) -> bool {
+    crate::menus::home_showing(app) && floating_window(layout_of(&app.ui), "tools").is_some()
+}
+
 /// Where a panel with no other destination goes: a panel of the first expanded dock column,
 /// else of any column.
 fn first_dock_panel(layout: &Layout<String>, except: &str) -> Option<String> {
@@ -1417,7 +1422,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, keeps_tools: boo
     let mut home_panels = app.dock_rt.home_panels.take();
     let hide = if presenting {
         HidePanels::All
-    } else if crate::menus::home_showing(app) && floating_window(workspace.layout(), "tools").is_some() {
+    } else if home_hides_floating_tools(app) {
         let kept = workspace
             .layout()
             .panels()

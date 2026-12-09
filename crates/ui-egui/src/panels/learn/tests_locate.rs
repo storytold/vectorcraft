@@ -27,6 +27,27 @@ fn pass(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, events: Vec<eg
 }
 
 #[test]
+fn a_learn_link_respects_floating_tools_hidden_by_home() {
+    let mut a = app();
+    a.run("file.new", json!({})).unwrap();
+    a.run("window.panel.float", json!({"panel": "tools", "x": 200, "y": 200})).unwrap();
+    a.run("app.home", json!({})).unwrap();
+
+    let unavailable = locate(&mut a, "pen");
+    assert_eq!(unavailable["location"], "unavailable");
+    assert!(a.ui.learn_locate.is_none());
+    super::run(&mut a, "learn.locateTool", json!({"tool": "pen"}));
+    assert_eq!(a.ui.status, unavailable["reason"].as_str().unwrap());
+
+    a.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    a.run("toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"})).unwrap();
+    assert_eq!(locate(&mut a, "pen")["toolbar"], "Mine");
+
+    a.run("file.new", json!({})).unwrap();
+    assert_eq!(locate(&mut a, "pen"), json!({"tool": "pen", "location": "toolbar", "toolbar": null}));
+}
+
+#[test]
 fn a_learn_link_finds_reveals_and_marks_the_tool() {
     // (1) A tool on a Tools button.
     let mut a = app();
