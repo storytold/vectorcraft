@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
@@ -486,11 +487,11 @@ const TAIL_FOLDERS: usize = 3;
 /// a place (`C:`, `.`, `..`) or holds a control character ends them: they stay inside the folder
 /// they are looked for from.
 fn path_tails(link: &LinkInfo) -> Vec<String> {
-    // A network path or a URL names another computer: its folders mean nothing beside the document.
+    // A network path, a device or a URL (`data:` too, without `//`) is no folder of a computer that
+    // packaged the file. `craft_docpath` follows a local `file:` URL, so that is ruled out by name.
     let p = link.path.as_str();
-    if p.starts_with(['/', '\\']) && p[1..].starts_with(['/', '\\'])
-        || p.contains("://")
-        || p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+    if p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+        || matches!(craft_docpath::classify(p), PathKind::Network | PathKind::Device | PathKind::Url)
     {
         return vec![];
     }
