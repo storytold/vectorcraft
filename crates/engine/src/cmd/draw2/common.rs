@@ -319,8 +319,13 @@ pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: imp
     let r = f(&mut path)?;
     let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
     let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::NoNode(id)) };
-    if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) && path.subpaths.iter().any(|sp| !sp.closed || sp.anchors.len() < 3) {
-        return Err(EngineError::Other("An area text frame needs at least three anchors per closed contour.".into()));
+    if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) {
+        if path.subpaths.iter().any(|sp| sp.anchors.len() < 3) {
+            return Err(EngineError::Other("An area text frame needs at least three anchors per closed contour.".into()));
+        }
+        for sp in &mut path.subpaths {
+            sp.closed = true;
+        }
     }
     if path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2) || !within {
         return Err(EngineError::Other(format!("type on a path keeps at least two anchors on its path, within the canvas (object {id})")));

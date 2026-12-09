@@ -17,6 +17,7 @@ use craft_geom::corners::{Corner, cut_corners};
 use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, BezPath, PathData, Point, Vec2};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use vectorcraft_doc::{Document, LiveCorners, LiveShape, NodeId, NodeKind, Selection};
 
 use crate::{Action, Overlay, PointerEvent, ToolContext};
@@ -143,6 +144,20 @@ pub struct CornerWidgets {
 }
 
 impl CornerWidgets {
+    fn with_frame_picks(mut self, doc: &Document, frames: &[(NodeId, Vec<(usize, usize)>)]) -> Self {
+        for path in &mut self.paths {
+            let Some((_, refs)) = frames.iter().find(|(id, _)| *id == path.id) else { continue };
+            let Some(lc) = doc.node(path.id).filter(|n| crate::select::is_area_type(n)).and_then(LiveCorners::of) else { continue };
+            let refs = refs.iter().copied().collect();
+            let picked = lc.corners_of(&refs);
+            path.whole = lc.all().is_subset(&picked);
+            for widget in &mut path.widgets {
+                widget.picked = picked.contains(&widget.corner.index);
+            }
+        }
+        self.every = self.paths.iter().all(|path| path.whole);
+        self
+    }
     /// The widgets at `zoom` (screen px per document point), if the selection has them: on any
     /// path with Direct Selection (`any_path`), on live rectangles and polygons with Selection.
     pub fn of(doc: &Document, selection: &Selection, zoom: f64, any_path: bool) -> Option<Self> {
@@ -313,7 +328,17 @@ pub fn double_click(cx: &ToolContext, p: Point, any_path: bool) -> Option<Action
 /// [`double_click`], except that a widget whose corner is not picked does nothing when `yields`
 /// for its center (something else under the pointer takes the double-click).
 pub fn double_click_unless(cx: &ToolContext, p: Point, any_path: bool, yields: impl FnOnce(Point) -> bool) -> Option<Action> {
-    let w = CornerWidgets::for_tool(cx, any_path)?;
+    double_click_unless_frames(cx, p, any_path, &[], yields)
+}
+
+pub(crate) fn double_click_unless_frames(
+    cx: &ToolContext,
+    p: Point,
+    any_path: bool,
+    frames: &[(NodeId, Vec<(usize, usize)>)],
+    yields: impl FnOnce(Point) -> bool,
+) -> Option<Action> {
+    let w = CornerWidgets::for_tool(cx, any_path)?.with_frame_picks(cx.doc, frames);
     let (i, k) = w.hit(p, cx.tol(5.0))?;
     let path = w.paths.get(i)?;
     let clicked = path.widgets.get(k)?;
@@ -357,6 +382,7 @@ pub struct CornerDrag {
     at: Point,
     /// Direct Selection: what a click (no drag) on the pressed widget selects.
     click: Option<CornerClick>,
+    frame_click: Option<(NodeId, BTreeSet<usize>)>,
     /// The pressed widget's corner was not picked: the press adds it to the edit.
     unpicked: bool,
     /// The corner kind the Up and Down arrows picked during the drag, which it sets with the
@@ -411,21 +437,22 @@ impl CornerDrag {
 
     /// Text frames keep their Direct Selection picks in the tool. Use those picks for radius edits.
     pub(crate) fn hit_frames(cx: &ToolContext, ev: &PointerEvent, any_path: bool, frames: &[(NodeId, Vec<(usize, usize)>)]) -> Option<Self> {
-        let (mut widgets, p) = (CornerWidgets::for_tool(cx, any_path)?, ev.pos);
-        if !frames.is_empty() {
-            for path in &mut widgets.paths {
-                let refs = frames.iter().find(|(id, _)| *id == path.id).map(|(_, refs)| refs.iter().copied().collect());
-                let lc = cx.doc.node(path.id).and_then(LiveCorners::of)?;
-                let picked = refs.as_ref().map(|refs| lc.corners_of(refs)).unwrap_or_default();
-                path.whole = lc.all().is_subset(&picked);
-                for widget in &mut path.widgets {
-                    widget.picked = picked.contains(&widget.corner.index);
-                }
-            }
-            widgets.every = widgets.paths.iter().all(|path| path.whole);
-        }
+        let (mut widgets, p) = (CornerWidgets::for_tool(cx, any_path)?.with_frame_picks(cx.doc, frames), ev.pos);
         let widget = widgets.hit(p, cx.tol(5.0))?;
         let (radius, unpicked) = widgets.widget(widget.0, widget.1).map(|w| (w.radius, !w.picked))?;
+        let frame_click = widgets.paths.get(widget.0).and_then(|path| {
+            cx.doc.node(path.id).filter(|n| crate::select::is_area_type(n))?;
+            let corner = path.widgets.get(widget.1)?.corner.index;
+            let mut picked: BTreeSet<_> = path.edited().into_iter().collect();
+            if ev.mods.shift {
+                if !picked.insert(corner) {
+                    picked.remove(&corner);
+                }
+            } else if path.whole || unpicked {
+                picked = [corner].into();
+            }
+            Some((path.id, picked))
+        });
         let click = (any_path && !cx.doc.node(widgets.paths.get(widget.0)?.id).is_some_and(crate::select::is_area_type))
             .then(|| {
                 let path = widgets.paths.get(widget.0)?;
@@ -489,6 +516,7 @@ impl CornerDrag {
             at_limit: false,
             at: p,
             click,
+            frame_click,
             unpicked,
             kind: None,
         })
@@ -606,7 +634,12 @@ impl CornerDrag {
             .filter_map(|path| {
                 let node = doc.node(path.id).filter(|n| crate::select::is_area_type(n))?;
                 let lc = LiveCorners::of(node)?;
-                let picked = path.edited().into_iter().collect();
+                let picked = if !self.began && !self.alt {
+                    self.frame_click.as_ref().filter(|(id, _)| *id == path.id).map(|(_, picked)| picked.clone())
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| path.edited().into_iter().collect());
                 Some((path.id, lc.anchors_of(&picked).into_iter().collect()))
             })
             .collect()

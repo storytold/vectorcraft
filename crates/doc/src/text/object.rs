@@ -95,7 +95,14 @@ impl TextObject {
         // `xf` loses, so the frame (and so the line breaks) and the path stay where they were.
         let grow = Affine::scale_non_uniform(sx, sy);
         match &mut self.kind {
-            TextKind::Area { frame } => frame.transform(grow),
+            TextKind::Area { frame } => {
+                if let Some(live) = self.frame_corners.as_deref_mut() {
+                    live.transform(grow);
+                    *frame = live.to_path();
+                } else {
+                    frame.transform(grow);
+                }
+            }
             TextKind::OnPath { path, .. } => path.transform(grow),
             TextKind::Point => {}
         }
@@ -448,6 +455,32 @@ impl TextObject {
     /// their handles (a Direct Selection drag of a frame corner or edge). False, changing
     /// nothing, when an anchor doesn't exist, or as [`Self::transform_area`].
     pub fn move_area_anchors(&mut self, refs: &[(usize, usize)], d: Vec2) -> bool {
+        if d == Vec2::ZERO {
+            return self.reshape_area(|frame, to_text| move_anchors(frame, to_text, refs, d));
+        }
+        if let TextKind::Area { frame } = &self.kind
+            && let Some(live) = &self.frame_corners
+            && self.xf.determinant().is_finite()
+            && self.xf.determinant().abs() >= 1e-12
+        {
+            let mut next = frame.clone();
+            let mut corners = Some(live.clone());
+            let selected = refs.iter().copied().collect();
+            let mut moved = false;
+            if crate::edit_corner_anchors(&mut next, &mut corners, &selected, |base, selected| {
+                let refs: Vec<_> = selected.iter().copied().collect();
+                moved = move_anchors(base, self.xf.inverse(), &refs, d);
+            })
+            .is_some()
+            {
+                if !moved || !next.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()) {
+                    return false;
+                }
+                self.kind = TextKind::Area { frame: next };
+                self.frame_corners = corners;
+                return true;
+            }
+        }
         self.reshape_area(|frame, to_text| move_anchors(frame, to_text, refs, d))
     }
     /// Move anchors `refs` (subpath, anchor) of type on a path's path by `d` in document space,
@@ -518,8 +551,10 @@ impl TextObject {
         if !f(&mut next, to_text) || !next.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()) {
             return false;
         }
-        *frame = next;
-        self.frame_corners = None;
+        if *frame != next {
+            *frame = next;
+            self.frame_corners = None;
+        }
         true
     }
     /// Scale the character strokes' weights and dashes by `s` (they are drawn in text space, so

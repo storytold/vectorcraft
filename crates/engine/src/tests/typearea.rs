@@ -691,3 +691,42 @@ fn direct_selection_rounds_only_picked_text_frame_corners() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(radii(&s), several);
 }
+
+#[test]
+fn rounded_area_frame_keeps_live_corners_through_anchor_moves_and_noops() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 20})).unwrap();
+    let rounded = text(&s, id);
+    let n = undo_len(&s);
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 0]], "dx": 0, "dy": 0})).unwrap();
+    assert_eq!(text(&s, id), rounded);
+    assert_eq!(undo_len(&s), n);
+
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 0]], "dx": 10, "dy": 5})).unwrap();
+    let moved = text(&s, id);
+    let st = s.doc().unwrap();
+    let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    assert!(live.radius(0) > 0.0);
+    assert!(moved.frame_corners.is_some());
+    assert_ne!(moved.area_frame(), rounded.area_frame());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(text(&s, id), rounded);
+}
+
+#[test]
+fn selected_area_anchor_limits_corner_command_and_relative_mode_is_saved() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 10})).unwrap();
+    let st = s.doc().unwrap();
+    let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    assert!(live.radius(0) > 0.0);
+    assert!((1..4).all(|i| live.radius(i) == 0.0));
+    s.execute("object.setLiveShape", &json!({"id": id.0, "relativeRadii": true, "radius": 15})).unwrap();
+    let st = s.doc().unwrap();
+    assert!(LiveCorners::of(st.doc.node(id).unwrap()).unwrap().radii_relative());
+}

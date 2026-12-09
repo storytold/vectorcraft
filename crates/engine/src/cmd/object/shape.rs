@@ -336,12 +336,23 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(n) = st.doc.node(*id).filter(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })))
         {
             let Some(c) = LiveCorners::of(n) else { return true };
-            let picked = corners_of(*id).unwrap_or_else(|| c.all());
-            return picked.iter().all(|k| {
-                *k < c.base.anchor_count()
-                    && radius.is_none_or(|r| (c.radius(*k) - r.max(0.0)).abs() < 1e-9)
-                    && kind.is_none_or(|kd| c.kind(*k) == kd)
-            });
+            let picked = corners_of(*id).unwrap_or_else(|| c.picked(st.selection.anchors.get(id)));
+            return !relative_radii
+                .is_some_and(|on| matches!(&n.kind, NodeKind::Text(t) if t.frame_corners.as_deref().is_some_and(|l| l.radii_relative() != on)))
+                && picked.iter().all(|k| {
+                    *k < c.base.anchor_count()
+                        && radius.is_none_or(|r| {
+                            let r = r.max(0.0);
+                            if c.radii_relative() {
+                                let max = c.corner(*k).map_or(0.0, |corner| corner.max_radius());
+                                let fraction = if max > 1e-12 { (r / max).clamp(0.0, 1.0) } else { 0.0 };
+                                (c.radius(*k) - fraction).abs() * max.max(1.0) < 1e-9
+                            } else {
+                                (c.radius(*k) - r).abs() < 1e-9
+                            }
+                        })
+                        && kind.is_none_or(|kd| c.kind(*k) == kd)
+                });
         }
         let Some(NodeKind::Path { path, live, .. }) = st.doc.node(*id).map(|n| &n.kind) else { return true };
         if lines.contains_key(id) {
@@ -512,9 +523,19 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 if let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind {
                     let lc = LiveCorners::new(frame, t.frame_corners.as_deref())
                         .ok_or_else(|| bad("object.setLiveShape", "the text frame has no corners"))?;
-                    let picked = corners_of(*id).unwrap_or_else(|| lc.all());
+                    let picked = corners_of(*id).unwrap_or_else(|| lc.picked(sel.anchors.get(id)));
                     if picked.iter().any(|k| *k >= lc.base.anchor_count()) {
                         return Err(bad("object.setLiveShape", "no such frame corner"));
+                    }
+                    if let Some(on) = relative_radii
+                        && let Some(live) = t.frame_corners.as_deref_mut()
+                    {
+                        convert_radii_relative(live, on);
+                        *frame = live.to_path();
+                    }
+                    if radius.is_none() && kind.is_none() {
+                        crate::cmd::typecmd::refresh_bounds(t);
+                        continue;
                     }
                     vectorcraft_doc::corners::set_corners(frame, &mut t.frame_corners, &picked, radius, kind);
                     crate::cmd::typecmd::refresh_bounds(t);

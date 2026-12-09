@@ -783,23 +783,32 @@ fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<A
 /// path selected as a whole. Selection & Anchor Display → Show handles when multiple anchors are
 /// selected off, none while more than one anchor is selected.
 fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
+    handle_anchors_frames(cx, &[])
+}
+
+fn handle_anchors_frames(cx: &ToolContext, frames: &[(NodeId, Vec<AnchorRef>)]) -> Vec<(NodeId, usize, usize, Anchor)> {
     let mut v = vec![];
     for &id in &cx.selection.objects {
         let Some(pd) = cx.doc.node(id).and_then(Node::anchor_path) else { continue };
         let shown = cx.selection.partial(id);
-        v.extend(pd.anchors().filter(|(si, ai, _)| shown.is_none_or(|set| set.contains(&(*si, *ai)))).map(|(si, ai, a)| {
-            let mut a = *a;
-            if let Some(sp) = pd.subpaths.get(si) {
-                let (inside, outside) = cx.selection.handle_sides(id, si, ai, sp);
-                if !inside {
-                    a.h_in = a.p;
-                }
-                if !outside {
-                    a.h_out = a.p;
-                }
-            }
-            (id, si, ai, a)
-        }));
+        let frame = frames.iter().find(|(frame_id, _)| *frame_id == id).map(|(_, refs)| refs);
+        v.extend(
+            pd.anchors()
+                .filter(|(si, ai, _)| frame.map_or_else(|| shown.is_none_or(|set| set.contains(&(*si, *ai))), |refs| refs.contains(&(*si, *ai))))
+                .map(|(si, ai, a)| {
+                    let mut a = *a;
+                    if let Some(sp) = pd.subpaths.get(si) {
+                        let (inside, outside) = cx.selection.handle_sides(id, si, ai, sp);
+                        if !inside {
+                            a.h_in = a.p;
+                        }
+                        if !outside {
+                            a.h_out = a.p;
+                        }
+                    }
+                    (id, si, ai, a)
+                }),
+        );
     }
     if !cx.handles_multiple && v.len() > 1 {
         v.clear();
@@ -810,8 +819,12 @@ fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
 /// The direction handles of selected area text and type on a path ([`handle_anchors`]), drawn by the tool:
 /// the canvas draws only a path's own (#3565).
 fn type_path_handles(cx: &ToolContext) -> Vec<Overlay> {
+    type_path_handles_frames(cx, &[])
+}
+
+fn type_path_handles_frames(cx: &ToolContext, frames: &[(NodeId, Vec<AnchorRef>)]) -> Vec<Overlay> {
     let mut out = vec![];
-    for (id, _, _, a) in handle_anchors(cx) {
+    for (id, _, _, a) in handle_anchors_frames(cx, frames) {
         if !cx.doc.node(id).is_some_and(crate::select::is_threadable) {
             continue;
         }
@@ -852,8 +865,12 @@ fn yields_to_point(cx: &ToolContext, p: Point, widget: Point) -> bool {
 }
 
 pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, bool)> {
+    hit_handle_frames(cx, p, tol, &[])
+}
+
+fn hit_handle_frames(cx: &ToolContext, p: Point, tol: f64, frames: &[(NodeId, Vec<AnchorRef>)]) -> Option<(NodeId, usize, usize, bool)> {
     let mut best: Option<((NodeId, usize, usize, bool), f64)> = None;
-    for (id, si, ai, a) in handle_anchors(cx) {
+    for (id, si, ai, a) in handle_anchors_frames(cx, frames) {
         for (out, has, h) in [(true, a.has_out(), a.h_out), (false, a.has_in(), a.h_in)] {
             let d = h.distance(p);
             if has && d <= tol && d < a.p.distance(p) && best.is_none_or(|b| d < b.1) {
@@ -1080,7 +1097,7 @@ impl Tool for DirectSelectionTool {
         if self.mesh.hit(cx, &cx.selection.objects, p).is_some() {
             return false;
         }
-        hit_handle(cx, p, point).is_some()
+        hit_handle_frames(cx, p, point, &self.frame_anchors(cx)).is_some()
     }
     /// Escape during a drag (anchors, handles, segments, objects, type areas, blend spines, mesh
     /// points, corner widgets, the brackets of type on a path, a marquee) cancels it: what it moved
@@ -1210,7 +1227,7 @@ impl Tool for DirectSelectionTool {
                 if !ev.mods.shift {
                     self.mesh.unfocus();
                 }
-                if let Some(handle) = hit_handle(cx, p, point) {
+                if let Some(handle) = hit_handle_frames(cx, p, point, &self.frame_anchors(cx)) {
                     return self.press_handle(cx, ev, p, handle, picks);
                 }
                 if let Some((id, anchor, from)) = hit_spine_point(cx, p, point) {
@@ -1422,7 +1439,7 @@ impl Tool for DirectSelectionTool {
                         out.push(Overlay::Path { path, color: cx.doc.layer_color(sp.instance), width: 1.0, dashed: false });
                     }
                     out.extend(frame_overlays(cx, &self.frame_anchors(cx)));
-                    out.extend(type_path_handles(cx));
+                    out.extend(type_path_handles_frames(cx, &self.frame_anchors(cx)));
                     out.extend(picked_handle_overlays(cx, &self.picked_handles(cx)));
                     let drag = if let State::Bracket(b) = &self.state { Some(b) } else { None };
                     out.extend(pathtype::overlays(cx, self.bracket_hover, drag));
@@ -1495,7 +1512,7 @@ impl DirectSelectionTool {
     fn takes_point(&self, cx: &ToolContext, p: Point) -> bool {
         let point = cx.point_tol();
         self.mesh.hit(cx, &cx.selection.objects, p).is_some()
-            || hit_handle(cx, p, point).is_some()
+            || hit_handle_frames(cx, p, point, &self.frame_anchors(cx)).is_some()
             || self.spine.is_some_and(|sel| hit_spine_handle(cx, sel, p, point).is_some())
             || hit_spine_point(cx, p, point).is_some()
     }
@@ -1707,7 +1724,7 @@ impl DirectSelectionTool {
         self.state = State::Idle;
         // As with a press, a handle end or a nearer anchor takes the double-click from a widget that
         // is not picked.
-        if let Some(a) = corners::double_click_unless(cx, p, true, |w| yields_to_point(cx, p, w)) {
+        if let Some(a) = corners::double_click_unless_frames(cx, p, true, &self.frame_anchors(cx), |w| yields_to_point(cx, p, w)) {
             return vec![a];
         }
         if let Some(a) = release_guide_at(cx, p, ev.mods) {
