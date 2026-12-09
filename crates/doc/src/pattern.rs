@@ -116,6 +116,9 @@ fn near(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0
 }
 
+/// Instance indices `(i0, i1, j0, j1)`: columns `i0..=i1` of rows `j0..=j1`.
+type IndexRange = (i64, i64, i64, i64);
+
 /// The integers in the closed ranges `spans`, each once, ascending (`up`) or descending.
 fn walk(spans: impl IntoIterator<Item = (i64, i64)>, up: bool) -> Vec<i64> {
     let mut spans: Vec<(i64, i64)> = spans.into_iter().collect();
@@ -271,54 +274,9 @@ impl PatternDef {
     /// Offsets (pattern space) of every instance whose art touches `region` (pattern space), in
     /// paint order: the instances "in front" per [`Overlap`] come last.
     pub fn offsets_covering(&self, region: Rect) -> Vec<Vec2> {
-        let (w, h) = (self.width(), self.height());
-        let origin = self.tile.origin().to_vec2();
-        // An instance is counted where the box round its art and its tile reaches the region: the
-        // art's own box can fall short of what the art paints (effects, symbol instances measured
-        // without their symbols), and the box round both reaches farther.
-        // Art that lies more than a tile's size from its tile (images in the tiles of some .ai
-        // files come in thousands of points away) is counted where its own box or the tile
-        // reaches the region, each apart: the box round both would count every position in
-        // between, thousands of instances whose art lies far outside the region. There, what
-        // paints outside both boxes isn't counted.
-        let tile = self.tile - origin;
-        let boxes = match self.art_bounds().map(|b| b - origin) {
-            Some(art) if near(art, tile.inflate(w, h)) => vec![art.union(tile)],
-            Some(art) => vec![art, tile],
-            None => vec![tile],
-        };
-        let (sx, sy) = self.tile_type.steps(w, h);
-        // Shifts of brick/hex rows or columns are < one tile.
-        // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
-        // one with no positions, or with more than 250,000 for all boxes together (positions both
-        // boxes' ranges hold count once, so the cap is never stricter than for the box round both).
-        let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
-        let mut ranges: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(boxes.len());
-        let mut total = 0i64;
-        for ab in &boxes {
-            let (Some(i0), Some(i1), Some(j0), Some(j1)) = (
-                index(((region.x0 - ab.x1 - w) / sx).floor()),
-                index(((region.x1 - ab.x0 + w) / sx).ceil()),
-                index(((region.y0 - ab.y1 - h) / sy).floor()),
-                index(((region.y1 - ab.y0 + h) / sy).ceil()),
-            ) else {
-                return vec![];
-            };
-            let (i0, i1, j0, j1) = (i0 - 1, i1 + 1, j0 - 1, j1 + 1);
-            let (ni, nj) = (i1.saturating_sub(i0), j1.saturating_sub(j0));
-            if ni < 1 || nj < 1 {
-                return vec![];
-            }
-            let shared: i64 = ranges
-                .iter()
-                .map(|r| (i1.min(r.1).saturating_sub(i0.max(r.0)).max(0)).saturating_mul(j1.min(r.3).saturating_sub(j0.max(r.2)).max(0)))
-                .sum();
-            total = total.saturating_add(ni.saturating_mul(nj)).saturating_sub(shared);
-            ranges.push((i0, i1, j0, j1));
-        }
-        if total > 250_000 {
+        let Some((boxes, ranges)) = self.covering_ranges(region) else {
             return vec![];
-        }
+        };
         let hits = |o: Vec2| {
             boxes.iter().any(|&ab| {
                 let r = ab + o;
@@ -339,6 +297,59 @@ impl PatternDef {
             }
         }
         out
+    }
+    /// The boxes (pattern space, relative to an instance's offset) [`Self::offsets_covering`]
+    /// tests against `region`, with the index ranges `(i0, i1, j0, j1)` it walks for each, or
+    /// `None` where it places nothing.
+    fn covering_ranges(&self, region: Rect) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
+        let (w, h) = (self.width(), self.height());
+        let origin = self.tile.origin().to_vec2();
+        // An instance is counted where the box round its art and its tile reaches the region: the
+        // art's own box can fall short of what the art paints (effects, symbol instances measured
+        // without their symbols), and the box round both reaches farther.
+        // Art that lies more than a tile's size from its tile (images in the tiles of some .ai
+        // files come in thousands of points away) is counted where its own box or the tile
+        // reaches the region, each apart: the box round both would count every position in
+        // between, thousands of instances whose art lies far outside the region. There, what
+        // paints outside both boxes isn't counted.
+        let tile = self.tile - origin;
+        let boxes = match self.art_bounds().map(|b| b - origin) {
+            Some(art) if near(art, tile.inflate(w, h)) => vec![art.union(tile)],
+            Some(art) => vec![art, tile],
+            None => vec![tile],
+        };
+        let (sx, sy) = self.tile_type.steps(w, h);
+        // Shifts of brick/hex rows or columns are < one tile.
+        // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
+        // one with no positions, or with more than 250,000 for any box or for all boxes together
+        // (positions both boxes' ranges hold count once, so the cap is never stricter than for the
+        // box round both).
+        let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
+        let mut ranges: Vec<IndexRange> = Vec::with_capacity(boxes.len());
+        let mut total = 0i64;
+        for ab in &boxes {
+            let (Some(i0), Some(i1), Some(j0), Some(j1)) = (
+                index(((region.x0 - ab.x1 - w) / sx).floor()),
+                index(((region.x1 - ab.x0 + w) / sx).ceil()),
+                index(((region.y0 - ab.y1 - h) / sy).floor()),
+                index(((region.y1 - ab.y0 + h) / sy).ceil()),
+            ) else {
+                return None;
+            };
+            let (i0, i1, j0, j1) = (i0 - 1, i1 + 1, j0 - 1, j1 + 1);
+            let (ni, nj) = (i1.saturating_sub(i0), j1.saturating_sub(j0));
+            // Each box is checked alone first: counts that saturate would cancel in the total.
+            if ni < 1 || nj < 1 || ni.saturating_mul(nj) > 250_000 {
+                return None;
+            }
+            let shared: i64 = ranges
+                .iter()
+                .map(|r| (i1.min(r.1).saturating_sub(i0.max(r.0)).max(0)).saturating_mul(j1.min(r.3).saturating_sub(j0.max(r.2)).max(0)))
+                .sum();
+            total = total.saturating_add(ni.saturating_mul(nj)).saturating_sub(shared);
+            ranges.push((i0, i1, j0, j1));
+        }
+        (total <= 250_000).then_some((boxes, ranges))
     }
     /// Offsets of the pattern-editing preview copies (`copies`×`copies` around the tile, the
     /// centre `(0, 0)` excluded), in row-major order (not paint order).
@@ -978,6 +989,15 @@ mod tests {
         let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
         // About 160,000 positions for each box, 230,000 for both together.
         assert!(!far.offsets_covering(Rect::new(0.0, 0.0, 3950.0, 3950.0)).is_empty());
+    }
+
+    /// A region far too large to count for either box gives none, though the two boxes' counts
+    /// and the positions they share are all too large to hold. Checked on the ranges, not by
+    /// walking them, so a regression fails instead of running out of memory.
+    #[test]
+    fn far_art_in_a_region_too_large_for_either_box_has_no_offsets() {
+        let far = PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        assert!(far.covering_ranges(Rect::new(0.0, 0.0, 1e12, 1e12)).is_none());
     }
 
     /// Where the art's box and the tile's both reach the region, each instance comes once, in
