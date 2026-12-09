@@ -11471,7 +11471,9 @@ preference `holdToolKeys` also needs the desktop app. It is on by default: a sin
 or more, or held while its tool is used, chooses the tool until the key is let go and then returns to the tool active
 before, after any drag in progress; a quicker press chooses the tool for good. With it off, every press and every key
 repeat chooses the tool. While `holdShortcuts` is on, a tool key that also has a hold shortcut runs the hold shortcut
-when held, and a quick press chooses its tool for good. The canvas preference `boundingBoxWhileMovingAndDrawing` (off
+when held, and a quick press chooses its tool for good. `escapeDeselects` (off by default) also needs the desktop
+app: on, a plain Escape that no tool, drag, mode, rotated view or full screen mode takes runs `select.none`, and with
+nothing selected it runs nothing. The canvas preference `boundingBoxWhileMovingAndDrawing` (off
 by default) also needs the desktop app: on, with View › Show Bounding Box, the bounding box and its handles stay visible while a drag moves the
 selection, and the Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools draw the box around the shape being
 drawn; off, the box hides during both, except that a Selection tool move with `realTimeDrawing` off still moves the

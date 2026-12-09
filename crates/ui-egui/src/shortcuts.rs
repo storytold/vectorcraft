@@ -176,7 +176,8 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else ends
-/// the first thing on: pattern editing, isolation, Global Edit, a rotated view or a full screen mode.
+/// the first thing on: pattern editing, isolation, Global Edit, a rotated view or a full screen mode. With Escape
+/// Deselects on, an Escape that ends none of these deselects.
 pub(crate) fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // Cancel reads the same in either reading direction.
     if !keys::with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) {
@@ -227,6 +228,13 @@ fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
         // An Escape that has nothing else to end resets a rotated view. A modified Escape does not leave a full
         // screen mode, so it resets the view there.
         let _ = app.run("view.rotateReset", json!({}));
+    } else if app.session.prefs.escape_deselects
+        && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none())
+        && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released())
+        && app.session.active().is_some_and(|d| d.selection.has_objects_or_guides())
+    {
+        // Escape Deselects: a plain Escape with nothing else to end deselects. With nothing selected it runs nothing.
+        let _ = app.run("select.none", json!({}));
     }
 }
 
