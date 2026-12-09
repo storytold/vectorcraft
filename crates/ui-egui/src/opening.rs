@@ -130,12 +130,18 @@ pub(crate) fn queue(app: &mut VectorcraftApp, files: impl IntoIterator<Item = (S
 }
 
 /// Opens the queued files in order, each once the file before it has opened: no file is being
-/// read or converted, and no dialog asks anything ([`may_switch`]). A question an open asks
-/// (Import PDF, an importer's options, missing fonts) is answered or cancelled before the next
-/// file opens, since a second question of the same kind would replace it. A failure is reported
-/// for its own file, and the rest still open.
+/// read or converted, no plug-in file is being checked in a worker on the web
+/// ([`crate::plugin_runs::checks_started`]), and no dialog asks anything ([`may_switch`]). A
+/// question an open asks (Import PDF, an importer's options, missing fonts, a plug-in's approval)
+/// is answered or cancelled before the next file opens, since a second question of the same kind
+/// would replace it. A failure is reported for its own file, and the rest still open.
 pub(crate) fn open_queued(app: &mut VectorcraftApp) {
-    while !app.opening.queued.is_empty() && app.opening.pending.is_empty() && app.opening.converting.is_empty() && may_switch(app) {
+    while !app.opening.queued.is_empty()
+        && app.opening.pending.is_empty()
+        && app.opening.converting.is_empty()
+        && crate::plugin_runs::checks_started(app) == 0
+        && may_switch(app)
+    {
         let Queued { name, bytes, scope, automated } = app.opening.queued.remove(0);
         scope.run(|| {
             crate::file_asks::as_automated(app, automated, |app| match bytes {
