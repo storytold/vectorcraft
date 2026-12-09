@@ -450,7 +450,7 @@ impl Tool for TransformTool {
                     if d.pivot {
                         // The selection stays where it is, so its own anchors and center are
                         // targets for the point too.
-                        self.snap = Some(PointSnap::new(cx, || Targets::collect(cx.doc, &[], None)));
+                        self.snap = Some(PointSnap::new(cx, || Targets::collect(cx.snap_art(), &[], None)));
                     } else {
                         // The selection moves, so only the other objects are targets. The Scale tool's
                         // drag scales; the others move the art about the reference point.

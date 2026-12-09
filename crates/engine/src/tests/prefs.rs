@@ -1055,6 +1055,18 @@ fn gesture(s: &mut Session, v: ViewInfo, events: &[(vectorcraft_tools::PointerKi
     }
 }
 
+/// Where the transform tool draws its reference point: the centre of its crosshair, a level and
+/// an upright line crossing at their midpoints.
+fn reference_point(s: &mut Session, v: ViewInfo) -> (f64, f64) {
+    use vectorcraft_tools::Overlay;
+    let lines: Vec<_> =
+        s.overlays(v).into_iter().filter_map(|o| if let Overlay::Line { a, b, dashed: false, .. } = o { Some((a, b)) } else { None }).collect();
+    let mid = |(a, b): &(craft_geom::Point, craft_geom::Point)| ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+    let level = lines.iter().filter(|(a, b)| a.y == b.y).map(mid);
+    let upright: Vec<_> = lines.iter().filter(|(a, b)| a.x == b.x).map(mid).collect();
+    level.into_iter().find(|p| upright.contains(p)).unwrap()
+}
+
 fn top_left(s: &Session, id: NodeId) -> (f64, f64) {
     let b = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
     (b.x0, b.y0)
@@ -1169,7 +1181,8 @@ fn snap_to_last_location_puts_a_dragged_square_back() {
 /// Smart Guides › Snap Only to the Active Artboard (off by default): a square on the first
 /// artboard dragged with its edges 2 pt from those of a square on a second artboard lines up with
 /// it; with the option on it doesn't, unless the second artboard is the active one. A corner of a
-/// drawn rectangle is left out the same way. A value that is not a boolean is refused.
+/// drawn rectangle and the Rotate tool's dragged reference point are left out the same way. A
+/// value that is not a boolean is refused.
 #[test]
 fn snap_only_to_the_active_artboard_leaves_out_art_on_the_others() {
     use vectorcraft_tools::PointerKind::{Down, Drag, Up};
@@ -1198,11 +1211,23 @@ fn snap_only_to_the_active_artboard_leaves_out_art_on_the_others() {
         s.execute("edit.undo", &json!({})).unwrap();
         top
     };
+    // The Rotate tool's reference point, dragged from where it is to y 112: where it lands.
+    let pivot = |s: &mut Session, v: ViewInfo| {
+        s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+        s.select_tool("rotate", v).unwrap();
+        let at = reference_point(s, v);
+        gesture(s, v, &[(Down, at.0, at.1), (Drag, 125.0, 200.0), (Drag, 125.0, 112.0), (Up, 125.0, 112.0)]);
+        let y = reference_point(s, v).1;
+        s.select_tool("selection", v).unwrap();
+        y
+    };
     assert_eq!(drag(&mut s, first), 110.0, "off by default: lined up with the other artboard's square");
     assert_eq!(draw(&mut s, first), 110.0, "off by default: drawn in line with it");
+    assert_eq!(pivot(&mut s, first), 110.0, "off by default: the reference point lands in line with it");
     set_pref(&mut s, "snapActiveArtboardOnly", json!(true));
     assert_eq!(drag(&mut s, first), 112.0, "on: the other artboard's square gives no guide");
     assert_eq!(draw(&mut s, first), 112.0, "on: nor to a drawn point");
+    assert_eq!(pivot(&mut s, first), 112.0, "on: nor to the reference point");
     assert_eq!(drag(&mut s, second), 110.0, "on, with that artboard active");
     let refused = s.execute("prefs.set", &json!({"key": "snapActiveArtboardOnly", "value": "yes"}));
     assert!(refused.is_err(), "{refused:?}");
