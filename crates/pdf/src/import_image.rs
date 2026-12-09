@@ -78,6 +78,11 @@ fn profile_of(s: &Stream<'_>, n: u8, space: [u8; 4]) -> Option<Vec<u8>> {
     valid_icc(&icc, space).then(|| icc.into_owned())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_JPEG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The JPEG image `st` holds, kept as it is, when its samples are the gray or RGB colors it
 /// paints: one `DCTDecode` filter, no Decode array, no `ColorTransform` decode parameter, no soft
 /// mask with `Matte`, and a color space of DeviceGray, DeviceRGB, or `ICCBased` with one or three
@@ -86,6 +91,8 @@ fn profile_of(s: &Stream<'_>, n: u8, space: [u8; 4]) -> Option<Vec<u8>> {
 /// `None` for any other image, CalGray and CalRGB ones included, which the interpreter decodes
 /// with their calibration. The caller adds its mask, if any ([`has_mask`]).
 pub(crate) fn plain_jpeg(st: &Stream<'_>) -> Option<ImageBlob> {
+    #[cfg(test)]
+    TEST_JPEG_READS.update(|n| n + 1);
     let d = st.dict();
     if !matches!(st.filters().as_slice(), [Filter::DctDecode]) || d.contains_key(key(d, b"Decode", b"D")) {
         return None;

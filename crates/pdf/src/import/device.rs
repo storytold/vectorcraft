@@ -258,6 +258,12 @@ impl<'a> Device<'a> for Builder<'_> {
                 let key =
                     craft::pdf::interpret::CacheKey::cache_key(&r) ^ inline ^ if white { WHITE_KEY } else { 0 } ^ if intent { INTENT_KEY } else { 0 };
                 let (w, h) = (r.width(), r.height());
+                // Drawn before: the image is there already, so its pixels aren't converted again.
+                if let Some(sf) = self.raster_scales.get(&key).copied().filter(|_| self.image_keys.contains_key(&key)) {
+                    let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
+                    self.add_image(key, || None, xf);
+                    return;
+                }
                 // CMYK images keep their samples (read once per image).
                 let known = !white && self.cmyk_keys.contains(&key);
                 let cmyk = if known || white {
@@ -270,10 +276,12 @@ impl<'a> Device<'a> for Builder<'_> {
                     })
                 };
                 if known || cmyk.is_some() {
-                    self.cmyk_keys.insert(key);
                     // Its mask (read by the interpreter, whatever its kind) becomes an opacity
                     // mask, so the inks stay as they are.
-                    let mask = if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { None };
+                    let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { Ok(None) }) else {
+                        return;
+                    };
+                    self.cmyk_keys.insert(key);
                     return self.add_image_masked(key, || cmyk.map(|blob| (blob, w, h)), transform, mask, None);
                 }
                 // An image of one ink keeps it: its tints as a grayscale image that the ink at
@@ -290,22 +298,24 @@ impl<'a> Device<'a> for Builder<'_> {
                         }
                     };
                     if let Some((paint, gray)) = found {
-                        let mask = if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { None };
+                        let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { Ok(None) }) else {
+                            self.separation_paints.remove(&key);
+                            return;
+                        };
                         let make = || gray.and_then(|g| gray_png(g, w, h)).map(|png| (ImageBlob::new("image/png", png), w, h));
                         return self.add_image_masked(key ^ 0x5e9_a7e5, make, transform, mask, Some(paint));
                     }
                 }
                 // A gray or RGB JPEG is kept as it is (an ICC-based one carrying its profile), so
                 // it is saved as JPEG again. Its mask becomes an opacity mask, as a CMYK image's does.
-                if !white && let Some(jpeg) = crate::import_image::plain_jpeg(st) {
-                    let mask = if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { None };
-                    return self.add_image_masked(key, || Some((jpeg, w, h)), transform, mask, None);
-                }
-                // Drawn before: the image is there already, so its pixels aren't converted again.
-                if let Some(sf) = self.raster_scales.get(&key).copied().filter(|_| self.image_keys.contains_key(&key)) {
-                    let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
-                    self.add_image(key, || None, xf);
-                    return;
+                let known = self.jpeg_keys.contains(&key);
+                let jpeg = if known || white { None } else { crate::import_image::plain_jpeg(st) };
+                if known || jpeg.is_some() {
+                    let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { Ok(None) }) else {
+                        return;
+                    };
+                    self.jpeg_keys.insert(key);
+                    return self.add_image_masked(key, || jpeg.map(|blob| (blob, w, h)), transform, mask, None);
                 }
                 // RGB samples, or RGBA when the image has an alpha channel or is drawn white.
                 let mut decoded: Option<(Decoded, bool)> = None;
@@ -470,5 +480,35 @@ impl<'a> Device<'a> for Builder<'_> {
         if !active && self.actual.active() {
             self.end_fills();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Affine, Arc, Builder};
+    use crate::import::{Colors, Context, InterpreterCache, InterpreterSettings, Scan};
+    use crate::tests::jpegimages::{jpeg, pdf_with_placements, stream};
+
+    #[test]
+    fn a_jpeg_whose_mask_decode_is_refused_is_not_placed_or_cached() {
+        let source = pdf_with_placements(
+            &[("/Width 2 /Height 2 /ColorSpace /DeviceRGB /SMask 6 0 R".to_string(), jpeg(2, 2, 3))],
+            &[stream(
+                "/Type /XObject /Subtype /Image /Width 4294967295 /Height 4294967295 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+                &[],
+            )],
+            2,
+        );
+        let pdf = craft::pdf::syntax::Pdf::new(Arc::new(source)).unwrap();
+        let mut builder = Builder::new(1, Colors::new(&pdf, vec![]), crate::TextAs::default(), false);
+        let cache = InterpreterCache::new();
+        let mut context =
+            Context::new(Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 300.0, 100.0), &cache, pdf.xref(), InterpreterSettings::default());
+        builder.begin_page(Scan::default());
+        craft::pdf::interpret_page(&pdf.pages()[0], &mut context, &mut builder).unwrap();
+        let parts = builder.end_page();
+        assert!(parts.iter().all(|(_, nodes)| nodes.is_empty()), "the picture whose mask failed must be skipped");
+        assert!(builder.images.is_empty(), "a failed mask must not cache an opaque JPEG");
+        assert!(builder.opaque.is_empty());
     }
 }

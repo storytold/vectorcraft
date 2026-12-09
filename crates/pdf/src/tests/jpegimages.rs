@@ -11,7 +11,7 @@ use vectorcraft_doc::{Document, ImageBlob, NodeKind};
 use crate::*;
 
 /// `w` × `h` pixels of photo-like noise with `n` components a pixel (1 gray, 3 RGB) as a JPEG.
-fn jpeg(w: u32, h: u32, n: usize) -> Vec<u8> {
+pub(crate) fn jpeg(w: u32, h: u32, n: usize) -> Vec<u8> {
     let mut seed = 0x2545_f491_u32;
     let px: Vec<u8> = (0..w as usize * h as usize * n)
         .map(|i| {
@@ -25,7 +25,7 @@ fn jpeg(w: u32, h: u32, n: usize) -> Vec<u8> {
     craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).unwrap()
 }
 
-fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+pub(crate) fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     let mut s = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
     s.extend_from_slice(data);
     s.extend_from_slice(b"\nendstream");
@@ -35,8 +35,12 @@ fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
 /// A 300 × 100 pt page drawing image XObjects `images` (dictionary entries after the type, stream
 /// data), 50 pt wide each: objects 5…, then the `extra` objects.
 fn pdf_with_images(images: &[(String, Vec<u8>)], extra: &[Vec<u8>]) -> Vec<u8> {
+    pdf_with_placements(images, extra, images.len())
+}
+
+pub(crate) fn pdf_with_placements(images: &[(String, Vec<u8>)], extra: &[Vec<u8>], placements: usize) -> Vec<u8> {
     let xobjects: String = (0..images.len()).map(|i| format!("/Im{i} {} 0 R ", 5 + i)).collect();
-    let content: String = (0..images.len()).map(|i| format!("q 50 0 0 50 {} 10 cm /Im{i} Do Q\n", 10 + 60 * i)).collect();
+    let content: String = (0..placements).map(|i| format!("q 50 0 0 50 {} 10 cm /Im{} Do Q\n", 10 + 60 * i, i % images.len())).collect();
     let mut objs = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -108,6 +112,54 @@ fn written_filters(pdf: &[u8]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn repeated_jpeg_placements_reuse_the_retained_bytes_and_move_the_mask() {
+    let rgb = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let source_images = [("/Width 2 /Height 2 /ColorSpace [/ICCBased 6 0 R] /SMask 7 0 R".to_string(), jpeg(2, 2, 3))];
+    let source = pdf_with_placements(
+        &source_images,
+        &[
+            profile_stream(3, &rgb),
+            stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", &[255, 128, 255, 128]),
+        ],
+        3,
+    );
+    crate::import_image::TEST_JPEG_READS.set(0);
+    let d = crate::import::read(&source, &ImportOptions::default()).unwrap().document;
+    let reads = crate::import_image::TEST_JPEG_READS.get();
+    let got = images(&d);
+    assert_eq!(got.len(), 3);
+    assert_eq!(reads, source_images.len(), "each distinct JPEG is read once across all placements");
+    assert!(got.iter().all(|(blob, mask)| blob.mime == "image/jpeg" && mask.is_some()));
+    assert!(got.windows(2).all(|pair| std::ptr::eq(pair[0].0, pair[1].0)));
+    let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
+    let positions: Vec<_> = children
+        .iter()
+        .filter_map(|n| {
+            let NodeKind::Image(im) = &n.extras().mask.as_ref()?.art.kind else { return None };
+            Some(im.xf.translation().x)
+        })
+        .collect();
+    assert_eq!(positions.len(), got.len());
+    assert!(positions.len() >= 2);
+    assert!(positions.windows(2).all(|pair| pair[1] > pair[0]), "{positions:?}");
+}
+
+#[test]
+fn an_opaque_mask_keeps_the_jpeg_without_an_opacity_mask() {
+    let color = jpeg(2, 2, 3);
+    let source = pdf_with_images(
+        &[("/Width 2 /Height 2 /ColorSpace /DeviceRGB /SMask 6 0 R".to_string(), color)],
+        &[stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", &[255; 4])],
+    );
+    let r = import_with_report(&source, &ImportOptions::default()).unwrap();
+    let got = images(&r.document);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0.mime, "image/jpeg");
+    assert!(got[0].1.is_none());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
 
 #[test]
