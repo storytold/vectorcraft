@@ -2461,6 +2461,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-web-host"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=91e416000a06d4bab34a2ad94e2de47a59b0a904#91e416000a06d4bab34a2ad94e2de47a59b0a904"
+dependencies = [
+ "craft-host",
+ "craft-platform",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "craft-win32"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=91e416000a06d4bab34a2ad94e2de47a59b0a904#91e416000a06d4bab34a2ad94e2de47a59b0a904"
@@ -8945,6 +8957,7 @@ version = "0.25.3"
 dependencies = [
  "craft",
  "craft-web-api",
+ "craft-web-host",
  "eframe",
  "egui",
  "egui_extras",
