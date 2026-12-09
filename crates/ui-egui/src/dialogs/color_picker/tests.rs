@@ -766,4 +766,9 @@ fn cancel_after_a_selection_change_rolls_back_the_gradient_pickers_preview() {
     app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
     cancel(&mut app, &ctx);
     assert!(!app.session.in_interaction(), "Cancel ends the preview interaction");
+    let doc = &app.session.doc().unwrap().doc;
+    if let Some(Paint::Gradient(g)) = doc.node(id_a).and_then(|n| n.appearance.paint_at(None, true)) {
+        let hexes: Vec<_> = g.gradient.stops.iter().map(|s| s.color.to_hex()).collect();
+        assert_eq!(hexes, vec!["#ffffff", "#000000"], "Cancel puts A's stop 1 back");
+    }
 }
