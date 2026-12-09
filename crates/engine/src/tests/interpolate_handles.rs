@@ -3,8 +3,8 @@
 //! handles of each segment with one moved end, so the segment keeps its shape relative to its
 //! ends. Off (the default), the handles of a moved anchor move with it and the others stay.
 
+use craft_geom::{Anchor, PathData, Point};
 use serde_json::json;
-use vectorcraft_geom::{Anchor, PathData, Point};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use super::history;

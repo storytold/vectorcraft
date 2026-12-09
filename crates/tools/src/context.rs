@@ -25,6 +25,8 @@ pub struct PaintDefaults {
     pub blend: vectorcraft_color::BlendMode,
     /// The graphic style the template came from (by name): new art is linked to it.
     pub style: Option<String>,
+    /// The document `style` is in (its session id): new art in another document is not linked.
+    pub style_doc: Option<u64>,
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
     /// the option on again, new art takes only its basic fill and stroke.
     pub inherited: bool,
@@ -41,6 +43,7 @@ impl Default for PaintDefaults {
             opacity: 1.0,
             blend: Default::default(),
             style: None,
+            style_doc: None,
             inherited: false,
         }
     }
@@ -288,6 +291,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Object Selection by Path Only: a click inside a filled path
     /// doesn't pick it, only one on its path does.
     pub path_only: bool,
+    /// Selection & Anchor Display → Select Inside Unfilled Shapes (off by default): a selection
+    /// tool click inside a closed path with no fill picks it where nothing else is hit, instead of
+    /// starting a marquee.
+    pub unfilled_interiors: bool,
     /// Type → Type Object Selection by Path Only: type is picked on its type path only (point
     /// type's baseline, area type's frame, type on a path's path), not anywhere in its bounds.
     pub type_path_only: bool,
@@ -370,7 +377,7 @@ pub struct ToolContext<'a> {
     pub precise_cursors: bool,
     /// The objects of the Global Edit in progress (Select › Start Global Edit), the one it started
     /// from first, each with its transform; empty while Global Edit is off.
-    pub global_edit: &'a [(NodeId, vectorcraft_geom::Affine)],
+    pub global_edit: &'a [(NodeId, craft_geom::Affine)],
     /// While an interaction is in progress: the document as it was when the interaction began,
     /// which each preview of the interaction replaces the document with before it applies. None
     /// outside an interaction.
@@ -422,7 +429,7 @@ impl ToolContext<'_> {
             ToolKey::Down => Point::new(0.0, step),
             _ => return None,
         };
-        Some(vectorcraft_geom::constrain_axes(self.constrain_angle).map_or(d, |axes| axes * d).to_vec2())
+        Some(craft_geom::constrain_axes(self.constrain_angle).map_or(d, |axes| axes * d).to_vec2())
     }
     /// A move label: `dX: …` over `dY: …`.
     pub fn offset_label(&self, dx: f64, dy: f64) -> String {
@@ -476,15 +483,16 @@ impl ToolContext<'_> {
 
     /// [`Self::hit_options`] for the selection tools (Selection, Direct Selection, Group
     /// Selection): a clipping path is also hit on its outline ([`HitOptions::clip_outlines`]), and
-    /// where nothing else is hit, an unfilled closed path is hit inside unless Object Selection by
-    /// Path Only is on ([`HitOptions::unfilled_interiors`]).
+    /// with Select Inside Unfilled Shapes on ([`Self::unfilled_interiors`]), an unfilled closed path
+    /// is hit inside where nothing else is hit, unless Object Selection by Path Only is on
+    /// ([`HitOptions::unfilled_interiors`]).
     /// Only for what a press or a hover selects: a double-click, loaded text or a guide's release
     /// acts on what is drawn and takes [`Self::hit_options`].
     ///
     /// [`HitOptions::clip_outlines`]: vectorcraft_doc::hit::HitOptions::clip_outlines
     /// [`HitOptions::unfilled_interiors`]: vectorcraft_doc::hit::HitOptions::unfilled_interiors
     pub fn selection_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
-        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: true, ..self.hit_options() }
+        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: self.unfilled_interiors, ..self.hit_options() }
     }
 }
 

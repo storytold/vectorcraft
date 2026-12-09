@@ -182,6 +182,52 @@ fn a_block_function_inside_another_of_its_name_leaves_the_variable_alone() {
 }
 
 #[test]
+fn a_block_function_whose_variable_cannot_be_declared_stays_in_its_block() {
+    // A block function of a script or of eval code gets no variable when a `let`, a `const` or a
+    // block function out to the variable environment has its name, or when the global object
+    // cannot take it (Annex B.3.3.2 and B.3.3.3); its block still has it, and a `var` of the name
+    // is still a SyntaxError.
+    let mut realm = es();
+    assert_eq!(realm.run("let f = 1; 0"), Ok(JsValue::Number(0.0)));
+    assert_eq!(realm.run("var inner; { function f() { return 2; } inner = f(); } inner + f"), Ok(JsValue::Number(3.0)));
+    assert!(is_thrown(&realm.run("{ function f() {} } var f;"), "SyntaxError"));
+    assert_eq!(realm.run("(0, eval)('{ function f() { return 4; } }'); f"), Ok(JsValue::Number(1.0)));
+    truth("function t() { let h = 1; { eval('{ function h() { return 2; } }'); } return h; } t() === 1");
+    truth("function t() { let h = 1; eval('{ function h() {} }'); return h; } t() === 1");
+    // A `catch` parameter does not stop the variable (Annex B.3.5).
+    truth("try { throw 1; } catch (c) { eval('{ function c() { return 5; } }'); } c() === 5");
+    let mut realm = es();
+    assert_eq!(realm.run("var out; Object.preventExtensions(this); 0"), Ok(JsValue::Number(0.0)));
+    let kept = realm.run("{ function n() { return 6; } out = n(); } out + typeof n");
+    assert_eq!(kept, Ok(JsValue::String("6undefined".into())));
+    assert_eq!(realm.run("(0, eval)('{ function m() { return 7; } out = m(); }'); out + typeof m"), Ok(JsValue::String("7undefined".into())));
+}
+
+#[test]
+fn block_function_variables_look_up_each_top_level_function_name_once() {
+    // 1,000 top-level functions and 1,000 block functions: each block function's variable is
+    // decided with one lookup in the names gathered once, not by comparing it with every
+    // top-level function.
+    let top = (0..1_000).map(|i| format!("function t{i}() {{ return {i}; }}")).collect::<String>();
+    let blocks = (0..1_000).map(|i| format!("{{ function b{i}() {{ return {i}; }} }}")).collect::<String>();
+    crate::compiler::FUN_DECL_CHECKS.with(|c| c.set(0));
+    assert_eq!(run(&format!("{top}{blocks}t999() + b999()")), JsValue::Number(1_998.0));
+    let checks = crate::compiler::FUN_DECL_CHECKS.with(std::cell::Cell::get);
+    assert_eq!(checks, 2_000, "top-level function names gathered and looked up for 1,000 block functions");
+}
+
+#[test]
+fn a_block_function_in_eval_in_a_default_parameter_leaves_a_parameter_of_its_name_alone() {
+    // A parameter between the eval code and its variable environment has the name, so the block
+    // function gets no variable (Annex B.3.2.3) and the parameter keeps its value.
+    truth("function f(a = eval('{ function a() {} }'), b = a) { return typeof b; } f() === 'undefined'");
+    truth("function f(a = 1, b = eval('{ function a() {} }'), c = a) { return c + typeof a; } f() === '1number'");
+    truth("function f(a = 2, b = eval('{ function a() {} }')) { return a; } f() === 2");
+    // A name that no parameter has still gets the variable.
+    truth("function f(x = eval('{ function a() { return 3; } }'), b = a) { return b(); } f() === 3");
+}
+
+#[test]
 fn a_labelled_function_in_a_block_is_made_when_the_block_is_entered() {
     truth("let f = 0; { var value = f(); label: function f() { return 7; } } value === 7 && f === 0");
     truth("{ var early = g(); a: b: function g() { return 8; } } early === 8 && g() === 8");
@@ -303,6 +349,22 @@ fn a_function_eval_declares_on_the_global_object_sees_global_lexical_bindings() 
 }
 
 #[test]
+fn eval_without_the_option_cannot_redeclare_an_earlier_runs_let() {
+    // An earlier run's `let` stays a `let` when the option is turned off: an eval `var` or
+    // function of the same name is a `SyntaxError`, and the binding keeps its value.
+    let mut realm = es();
+    assert_eq!(realm.run("let x = 1; 0"), Ok(JsValue::Number(0.0)));
+    realm.set_es2015(false);
+    for src in ["eval('var x = 2')", "eval('function x() {}')", "(0, eval)('var x = 2')"] {
+        let r = realm.run(src);
+        assert!(is_thrown(&r, "SyntaxError"), "{src}: {r:?}");
+    }
+    assert_eq!(realm.run("x === 1 && !this.hasOwnProperty('x')"), Ok(JsValue::Bool(true)));
+    // A name no `let` holds is still declared.
+    assert_eq!(realm.run("eval('var y = 3'); y"), Ok(JsValue::Number(3.0)));
+}
+
+#[test]
 fn a_global_var_makes_its_own_property_over_an_inherited_one() {
     // ECMA-262 2015 section 8.1.1.4.17 reads the global object's own property, so `var` makes a
     // new one even when the global object inherits the name.
@@ -315,6 +377,17 @@ fn a_global_var_makes_its_own_property_over_an_inherited_one() {
     let mut realm = Realm::new();
     assert_eq!(realm.run("Object.prototype.inherited = 1; 0"), Ok(JsValue::Number(0.0)));
     assert_eq!(realm.run("var inherited; !this.hasOwnProperty('inherited') && inherited === 1"), Ok(JsValue::Bool(true)));
+}
+
+#[test]
+fn a_var_an_inherited_property_declared_does_not_stop_a_later_let() {
+    // Without the option, `var x` uses the inherited `x` and makes no own property, so a later
+    // run with the option may declare `x` with `let`.
+    let mut realm = Realm::new();
+    assert_eq!(realm.run("Object.prototype.x = 1; 0"), Ok(JsValue::Number(0.0)));
+    assert_eq!(realm.run("var x; delete this.x"), Ok(JsValue::Bool(true)));
+    realm.set_es2015(true);
+    assert_eq!(realm.run("let x = 2; x"), Ok(JsValue::Number(2.0)));
 }
 
 #[test]
@@ -436,6 +509,38 @@ fn a_global_var_that_cannot_be_declared_declares_nothing() {
     assert_eq!(realm.run("this.hasOwnProperty('y')"), Ok(JsValue::Bool(false)));
     // `x` was not declared, and a `var` the global object already has stays allowed.
     assert_eq!(realm.run("let x = 2; var kept; x + kept"), Ok(JsValue::Number(3.0)));
+}
+
+#[test]
+fn a_script_stopped_by_the_frame_limit_declares_no_let() {
+    let mut realm = Realm::with_options(es_options(), Limits { frames: 0, ..Limits::default() });
+    let stopped = realm.run("let early = 1; const fixed = 2;");
+    assert!(matches!(&stopped, Err(e) if e.kind == RunErrorKind::Limit(LimitKind::Frames)), "{stopped:?}");
+    realm.set_limits(Limits::default());
+    assert_eq!(realm.run("let early = 3; const fixed = 4; early + fixed"), Ok(JsValue::Number(7.0)));
+}
+
+#[test]
+fn a_script_stopped_by_the_heap_limit_declares_no_let() {
+    // The `let` and `const` names of a script go in before its functions are made; a heap too
+    // small for both stops the script before any name is declared.
+    let lets: String = (0..200).map(|i| format!("let a_long_lexical_name_{i} = {i}; ")).collect();
+    let decls: String = (0..40).map(|i| format!("function f{i}() {{ return {i}; }} ")).collect();
+    let src = format!("let early = 1; const fixed = 2; {lets}{decls}");
+    let mut stopped = 0;
+    for spare in (40_000..200_000).step_by(97) {
+        let mut realm = es();
+        let live = realm.collect_garbage();
+        realm.set_limits(Limits { heap_bytes: live + spare, ..Limits::default() });
+        match realm.run(&src) {
+            Ok(_) => continue,
+            Err(e) if e.kind == RunErrorKind::Limit(LimitKind::Heap) => stopped += 1,
+            Err(e) => panic!("{spare}: {e:?}"),
+        }
+        realm.set_limits(Limits::default());
+        assert_eq!(realm.run("let early = 3; const fixed = 4; early + fixed"), Ok(JsValue::Number(7.0)), "{spare}");
+    }
+    assert!(stopped > 0);
 }
 
 #[test]
@@ -851,6 +956,37 @@ fn spread_stops_at_the_heap_limit_before_the_next_step_runs() {
 }
 
 #[test]
+fn a_template_object_stays_within_the_heap_limit() {
+    // The template object's two arrays, the index name of each string and the `raw` property are
+    // reserved before they are made, so the heap stays within each limit tried.
+    let setup = "function t(s) { return s.length; } 0";
+    let run = format!("t`{}`", (0..10).map(|i| format!("p{i}${{{i}}}")).collect::<String>());
+    let mut measure = Realm::with_options(es_options(), Limits::default());
+    assert_eq!(measure.run(setup), Ok(JsValue::Number(0.0)));
+    measure.interp().collect_garbage();
+    let base = measure.interp().heap.bytes;
+    assert_eq!(measure.run(&run), Ok(JsValue::Number(11.0)));
+    let need = measure.interp().settled_heap_bytes() - base;
+    let mut stopped = 0;
+    for heap_bytes in (base..=base + need).step_by(4) {
+        let mut realm = Realm::with_options(es_options(), Limits { heap_bytes, ..Limits::default() });
+        if realm.run(setup).is_err() {
+            continue;
+        }
+        realm.interp().collect_garbage();
+        let r = realm.run(&run);
+        stopped += usize::from(r.is_err());
+        assert!(
+            matches!(&r, Ok(JsValue::Number(_))) || matches!(&r, Err(e) if e.kind == RunErrorKind::Limit(LimitKind::Heap)),
+            "{heap_bytes}: {r:?}"
+        );
+        let bytes = realm.interp().settled_heap_bytes();
+        assert!(bytes <= heap_bytes, "{bytes} > {heap_bytes}");
+    }
+    assert!(stopped > 0, "no limit stopped the run");
+}
+
+#[test]
 fn spreading_other_values_is_a_type_error() {
     throws("[...1];", "TypeError");
     throws("[...null];", "TypeError");
@@ -954,6 +1090,47 @@ fn spreading_a_rope_counts_its_flattened_length_first() {
     }
     let made = Realm::with_options(es_options(), limits).run(&format!("{build} mk(); 0"));
     assert_eq!(made, Ok(JsValue::Number(0.0)), "the rope is made within the fuel");
+}
+
+#[test]
+fn spreading_a_string_counts_the_string_it_makes_for_each_character() {
+    // Each of the 16,384 elements is a property and a one-character string of its own. The
+    // smaller heap has room for the properties alone but not for the strings as well, so the
+    // spread stops with the heap limit. The larger heap holds the array, its keys and the
+    // strings. The spread steps the string's iterator, so the fuel is set well above what it
+    // takes.
+    const N: usize = 16_384;
+    let property = crate::heap::PROP_BYTES;
+    let string = crate::heap::string_bytes(1);
+    let setup = "var s = 'x'; for (var i = 0; i < 14; i++) s = s + s; s[0]; 0";
+    let cases = [(property + string / 2, N * 1000, Err(LimitKind::Heap)), (2 * (property + string) + 8, N * 1000, Ok(N as f64))];
+    for (per_element, fuel, expected) in cases {
+        let mut r = es();
+        assert_eq!(r.run(setup), Ok(JsValue::Number(0.0)));
+        r.interp().collect_garbage();
+        let heap_bytes = r.interp().heap.bytes + N * per_element;
+        r.set_limits(Limits { heap_bytes, fuel: fuel as u64, ..Limits::default() });
+        match (r.run("var a = [...s]; a.length"), expected) {
+            (Ok(JsValue::Number(n)), Ok(m)) if n == m => {}
+            (Err(e), Err(kind)) if e.kind == RunErrorKind::Limit(kind) => {}
+            (result, expected) => panic!("{per_element} bytes for each element: {result:?}, expected {expected:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_strings_a_string_spread_makes_stay_counted_while_the_array_holds_them() {
+    const N: u32 = 4096;
+    let mut r = es();
+    assert_eq!(r.run("var s = 'x'; for (var i = 0; i < 12; i++) s = s + s; s[0]; 0"), Ok(JsValue::Number(0.0)));
+    r.interp().collect_garbage();
+    let before = r.interp().heap.bytes;
+    assert_eq!(r.run("var a = [...s]; a.length"), Ok(JsValue::Number(f64::from(N))));
+    // Takes the bytes the spread held while it ran off the estimate.
+    r.interp().reserve_heap(0).unwrap();
+    let element = |i: u32| crate::heap::PROP_BYTES + crate::heap::string_bytes(i.to_string().len()) + crate::heap::string_bytes(1);
+    let least = before + (0..N).map(element).sum::<usize>();
+    assert!(r.interp().heap.bytes >= least, "{} < {least}", r.interp().heap.bytes);
 }
 
 #[test]
@@ -1712,6 +1889,61 @@ fn eval_inside_a_derived_constructor_calls_super() {
 fn a_function_body_reads_its_own_new_target() {
     truth("var G = Function('return new.target'); new G() === G && G() === undefined");
     truth("class A { m() { return Function('return new.target')(); } } new A().m() === undefined");
+}
+
+/// Eval code that uses `super` or `new.target` where it may not is a `SyntaxError` before any of
+/// it runs, so `x = 1` ahead of the forbidden form leaves `x` at 0 (ECMA-262 2015 sections
+/// 18.2.1.1 and 15.1.1).
+#[test]
+fn eval_code_with_a_forbidden_super_or_new_target_runs_none_of_it() {
+    let a = "class A { constructor(v) { this.a = v; } } ";
+    let calls = [
+        "eval('x = 1; super.y');".to_string(),
+        "class C { m() { (0, eval)('x = 1; super.y'); } } new C().m();".to_string(),
+        "function F() { eval('x = 1; super.y'); } F();".to_string(),
+        "class C { m() { (function () { eval('x = 1; super.y'); })(); } } new C().m();".to_string(),
+        "eval('x = 1; super()');".to_string(),
+        "class C { constructor() { eval('x = 1; super()'); } } new C();".to_string(),
+        format!("{a}class B extends A {{ m() {{ eval('x = 1; super(1)'); }} }} new B(1).m();"),
+        format!("{a}class B extends A {{ constructor() {{ (0, eval)('x = 1; super(1)'); }} }} new B();"),
+        format!("{a}class B extends A {{ constructor() {{ (function () {{ eval('x = 1; super(1)'); }})(); }} }} new B();"),
+        "function F() { eval('x = 1; super()'); } F();".to_string(),
+        "eval('x = 1; new.target');".to_string(),
+        "(() => eval('x = 1; new.target'))();".to_string(),
+        "function F() { (0, eval)('x = 1; new.target'); } new F();".to_string(),
+    ];
+    let ran: Vec<&String> = calls
+        .iter()
+        .filter(|call| {
+            let src = format!("var x = 0, e; try {{ {call} }} catch (err) {{ e = err; }} x === 0 && e instanceof SyntaxError");
+            run(&src) != JsValue::Bool(true)
+        })
+        .collect();
+    assert!(ran.is_empty(), "eval code ran or did not throw a SyntaxError: {ran:#?}");
+}
+
+/// The `Function` constructor throws the `SyntaxError` for `super` in the body or a parameter
+/// itself, so it returns no function to call and `x = 1` in the body never runs (ECMA-262 2015
+/// section 19.2.1.1.1).
+#[test]
+fn a_function_body_with_super_is_not_made() {
+    let a = "class A { constructor(v) { this.a = v; } } ";
+    let calls = [
+        "class C { m() { f = Function('x = 1; super.y'); } } new C().m();".to_string(),
+        "class C { m() { f = Function('a = super.y', 'x = 1'); } } new C().m();".to_string(),
+        "f = Function('x = 1; super.y');".to_string(),
+        format!("{a}class B extends A {{ constructor() {{ super(1); f = Function('x = 1; super(1)'); }} }} new B();"),
+        "f = Function('x = 1; super()');".to_string(),
+    ];
+    let made: Vec<&String> = calls
+        .iter()
+        .filter(|call| {
+            let src =
+                format!("var x = 0, f, e; try {{ {call} f(); }} catch (err) {{ e = err; }} f === undefined && x === 0 && e instanceof SyntaxError");
+            run(&src) != JsValue::Bool(true)
+        })
+        .collect();
+    assert!(made.is_empty(), "Function made a function or did not throw a SyntaxError: {made:#?}");
 }
 
 #[test]
