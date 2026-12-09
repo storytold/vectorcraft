@@ -921,7 +921,7 @@ pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Paints a `path.freehand` stroke with the brush `brush` names, in one undo step with the path.
-/// A `brush` left out or null draws the plain path; a `brush` that is not a string or names no
+/// A `brush` left out draws the plain path; a `brush` that is not a string (null included) or names no
 /// brush in the document, a `style` other than "pencil" or "brush", and a `brush` for a path with
 /// no stroke are errors before anything is drawn.
 pub(super) fn brush_freehand(s: &mut Session, p: &Value) -> Result<Value> {

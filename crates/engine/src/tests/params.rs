@@ -961,6 +961,20 @@ fn an_explicit_null_is_refused_and_only_an_omitted_key_takes_the_default() {
     assert_eq!(anchors(&s, id)[1], (50.0, 0.0));
 }
 
+/// A null `onLayer` keeps its own meaning: the shape is drawn normally on the active layer, outside
+/// the group in isolation mode, and isolation mode is still on afterwards.
+#[test]
+fn a_null_on_layer_draws_normally_outside_an_isolated_group() {
+    let (mut s, id) = square();
+    let g = s.execute("object.group", &json!({"ids": [id]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    let rect = json!({"x": 200, "y": 0, "width": 10, "height": 10, "onLayer": null});
+    let made = s.execute("shape.rectangle", &rect).unwrap()["id"].as_u64().unwrap();
+    let d = s.doc().unwrap();
+    assert_ne!(d.doc.parent_of(crate::NodeId(made)), Some(crate::NodeId(g)), "drawn outside the isolated group");
+    assert_eq!(d.isolation, Some(crate::NodeId(g)), "isolation mode stays on");
+}
+
 /// A saved step recorded with an explicit null, as older versions accepted it, still plays: the
 /// null reads as the key left out, alone and as a step of a batch.
 #[test]

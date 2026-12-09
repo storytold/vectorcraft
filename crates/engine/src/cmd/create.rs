@@ -13,10 +13,12 @@ use super::{
 use crate::EngineError;
 
 pub(crate) fn on_layer(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
-    if p.get("onLayer").is_none() {
-        return run(s);
-    }
-    let parent = object_param(p, "onLayer", cmd)?;
+    // A null `onLayer` draws normally on the active layer, as the params text says.
+    let parent = match p.get("onLayer") {
+        None => return run(s),
+        Some(Value::Null) => None,
+        Some(_) => object_param(p, "onLayer", cmd)?,
+    };
     let d = &s.doc()?.doc;
     if let Some(id) = parent
         && !d.node(id).is_some_and(|n| n.is_layer() && d.is_editable(id))
