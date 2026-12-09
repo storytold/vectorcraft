@@ -29,9 +29,33 @@ type Held = Option<Vec<u8>>;
 /// Makes a flavor off the UI thread and returns `Ok(None)` when it can't be made or `Err` when the paste fails.
 pub(crate) type MakeFlavour = Box<dyn FnOnce() -> Result<Option<Flavour>, String> + Send>;
 
+/// Why a paste stops when another app copied something between the read of text that names a
+/// picture and the read of the picture, so that the two could come from different copies.
+const CHANGED_DURING_PASTE: &str = "another app copied something while it was being read. Paste again.";
+
 /// The text on `cb`; nothing when it holds none or can't be read.
 fn held_text(cb: &mut Clipboard) -> Held {
     cb.read(&[TEXT]).ok().flatten().map(|f| f.data)
+}
+
+/// Is `read`, text read from the clipboard, other text than `text`? No text is not counted as a
+/// change: on Linux a read finds none while an earlier read still waits for its answer, and a read
+/// that fails finds none.
+fn text_changed(read: Option<&[u8]>, text: &[u8]) -> bool {
+    read.is_some_and(|now| now != text)
+}
+
+/// Did another app copy something after `text`, text that stands in for a picture, was read and
+/// before the picture was? `counts` holds the host's change counter before the first read and after
+/// the picture's ([`crate::Services::clipboard_changes`]), and `read_after` the text read once the
+/// counter was read again. A counter that did not move means nothing was copied. A counter that
+/// moved means a copy unless `read_after` is `text`, because an app that supplies a format only when
+/// it is asked for (delayed rendering) can move it too. Without a counter, only other text counts.
+fn copied_between(counts: Option<(u64, u64)>, text: &[u8], read_after: Option<&[u8]>) -> bool {
+    match counts {
+        Some((before, after)) => before != after && read_after != Some(text),
+        None => text_changed(read_after, text),
+    }
 }
 
 /// The platform clipboard's flavour for an engine one.
@@ -623,38 +647,58 @@ impl VectorcraftApp {
     }
 
     /// The first of the paste order the system clipboard holds, a picture in place of text that only
-    /// names it ([`stands_in_for_a_picture`]). An error when the clipboard is busy ([`unless_busy`]).
+    /// names it ([`stands_in_for_a_picture`]). An error when the clipboard is busy ([`unless_busy`]),
+    /// or when another app copied something between the read of that text and the read of the
+    /// picture ([`copied_between`]).
     fn read_system_flavour(&mut self) -> Result<Option<Flavour>, String> {
+        let before = self.clipboard_change_count();
         let Some(f) = unless_busy(self.clipboard.read(&PASTE_ORDER))?.and_then(engine_flavour) else { return Ok(None) };
         if !is_picture_stand_in(&f) {
             return Ok(Some(f));
         }
+        let picture = unless_busy(self.clipboard.read(&[BITMAP]))?;
+        let counts = before.zip(self.clipboard_change_count());
+        let read_after = counts.is_none_or(|(before, after)| before != after).then(|| held_text(&mut self.clipboard)).flatten();
+        if copied_between(counts, &f.data, read_after.as_deref()) {
+            return Err(format!("Couldn't paste from the clipboard: {CHANGED_DURING_PASTE}"));
+        }
         // The text, when the picture can't be read.
-        Ok(Some(unless_busy(self.clipboard.read(&[BITMAP]))?.and_then(engine_flavour).unwrap_or(f)))
+        Ok(Some(picture.and_then(engine_flavour).unwrap_or(f)))
     }
 
     /// Returns work that finishes [`Self::read_system_flavour`] off the UI thread. The UI thread asks
     /// for both the first flavor and any picture that replaces text standing in for it. A busy first
     /// request returns an error at once. A busy picture request fails the paste only when the
-    /// deferred first read yields a picture stand-in or no usable flavor.
+    /// deferred first read yields a picture stand-in or no usable flavor. The work's error is
+    /// [`CHANGED_DURING_PASTE`] when the first read yields a picture stand-in and another app copied
+    /// something before the UI thread finished asking ([`copied_between`]; without a change counter,
+    /// also when the text the UI thread read is other text than the first read's).
     fn read_system_flavour_later(&mut self) -> Result<Option<MakeFlavour>, String> {
+        let before = self.clipboard_change_count();
         let Some(first) = unless_busy(self.clipboard.read_later(&PASTE_ORDER))? else { return Ok(None) };
         // The UI thread asks for the picture if the text read finds a picture stand-in or is busy.
         // The deferred work reports a busy picture request if the first read yields a picture stand-in or no usable flavor.
-        let (picture, picture_busy) = match self.clipboard.read_text().map(|text| text.filter(|t| stands_in_for_a_picture(t))) {
-            Ok(Some(_)) | Err(ClipboardError::Busy) => match self.clipboard.read_later(&[BITMAP]) {
-                Ok(picture) => (picture, false),
-                Err(ClipboardError::Busy) => (None, true),
-                Err(_) => (None, false),
-            },
-            _ => (None, false),
+        let text = self.clipboard.read_text();
+        let asked = matches!(&text, Ok(Some(t)) if stands_in_for_a_picture(t)) || matches!(text, Err(ClipboardError::Busy));
+        let (picture, picture_busy) = match asked.then(|| self.clipboard.read_later(&[BITMAP])) {
+            Some(Ok(picture)) => (picture, false),
+            Some(Err(ClipboardError::Busy)) => (None, true),
+            Some(Err(_)) | None => (None, false),
         };
+        let text = text.ok().flatten().map(String::into_bytes);
+        let counts = before.zip(self.clipboard_change_count());
+        let moved = counts.is_none_or(|(before, after)| before != after);
+        let read_after = (asked && moved).then(|| held_text(&mut self.clipboard)).flatten();
         Ok(Some(Box::new(move || {
             let Some(f) = first().and_then(deferred_flavour) else {
                 return if picture_busy { Err(ClipboardError::Busy.to_string()) } else { Ok(None) };
             };
             if picture_busy && is_picture_stand_in(&f) {
                 return Err(ClipboardError::Busy.to_string());
+            }
+            let other_text = counts.is_none() && text_changed(text.as_deref(), &f.data);
+            if is_picture_stand_in(&f) && (other_text || copied_between(counts, &f.data, read_after.as_deref())) {
+                return Err(CHANGED_DURING_PASTE.to_string());
             }
             Ok(match picture {
                 // A raw bitmap cut short gives way to the text, as a picture that can't be read does.
@@ -664,6 +708,11 @@ impl VectorcraftApp {
                 _ => Some(f),
             })
         })))
+    }
+
+    /// The host's clipboard change counter ([`crate::Services::clipboard_changes`]); `None` without one.
+    fn clipboard_change_count(&mut self) -> Option<u64> {
+        self.clipboard_changes.as_mut().and_then(|count| count())
     }
 
     /// Before a paste whose flavour was made off the UI thread ([`crate::placing::adopt_for_paste`]):

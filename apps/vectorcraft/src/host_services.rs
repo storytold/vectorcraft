@@ -251,6 +251,8 @@ pub(crate) fn services(window: Parent) -> Services {
     Services {
         // Every format Copy offers and Paste reads. Its calls are marked for the hang report (`hang_watch`).
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
+        #[cfg(any(windows, target_os = "macos"))]
+        clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
         // owner that never answers holds a text read for up to 4 s for each format it tries, and
         // quitting waits up to `craft::platform::clipboard::PROBE_STOP_WAIT` for that thread. Windows

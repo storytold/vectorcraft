@@ -55,6 +55,16 @@ pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -
     cb
 }
 
+/// The Windows clipboard's sequence number ([`vectorcraft_ui_egui::Services::clipboard_changes`]).
+#[cfg(windows)]
+pub(crate) fn change_count() -> Option<u64> {
+    clipboard_win::raw::seq_num().map(|count| u64::from(count.get()))
+}
+
+/// The macOS general pasteboard's change count ([`vectorcraft_ui_egui::Services::clipboard_changes`]).
+#[cfg(target_os = "macos")]
+pub(crate) use mac::change_count;
+
 /// What a read of the clipboard gave: the flavour, or the work that makes it from the bytes already
 /// copied off the clipboard (a bitmap decoded and encoded as PNG, an owner's data waited for), which
 /// a paste runs off the UI thread ([`ClipboardBackend::read_later`]).
@@ -4100,6 +4110,11 @@ mod mac {
     use objc2_foundation::{NSArray, NSData, NSString};
 
     use super::{Flavour, MAX_BYTES, copy_within, pasteboard_types};
+
+    /// The general pasteboard's change count.
+    pub(crate) fn change_count() -> Option<u64> {
+        autoreleasepool(|_| u64::try_from(NSPasteboard::generalPasteboard().changeCount()).ok())
+    }
 
     /// Adds `types` ([`super::pasteboard_additions`]: each pasteboard type with its data) to the
     /// item arboard just wrote. A type that can't be added is logged, and what arboard wrote still

@@ -122,6 +122,7 @@ impl VectorcraftApp {
             view_uids,
             clipboard_probe: None,
             clipboard,
+            clipboard_changes: services.clipboard_changes.take(),
             services,
             host,
             canvas: CanvasCache {

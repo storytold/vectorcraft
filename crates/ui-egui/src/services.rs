@@ -55,6 +55,11 @@ pub struct Services {
     /// The system clipboard (desktop). Without it (tests, the web before its host sets one) copies
     /// stay inside the app.
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
+    /// The system clipboard's change counter (desktop: Windows and macOS), a number that goes up
+    /// when an app copies, and can also go up when an app supplies a format it offered only on
+    /// request (delayed rendering). Paste reads it to tell whether another app copied something
+    /// between two of its reads. `None` from it, or no service, where the platform has none.
+    pub clipboard_changes: Option<Box<dyn FnMut() -> Option<u64>>>,
     /// Makes a second clipboard connection on the paste probe's own thread (Linux), so an
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
     /// line, a few times a second.

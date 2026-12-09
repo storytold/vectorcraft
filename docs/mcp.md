@@ -13121,7 +13121,11 @@ nothing that could be read, at the failed write. Once a paste has read the chang
 does not restore the copy. While a
 text field or the Type tool has the keyboard, the app waits for them. On Windows, a Paste on the canvas that reads
 the system clipboard while another app holds it open pastes nothing, and the status bar says "Couldn't paste from the
-clipboard: the clipboard is busy". Windows carries every format both ways and pastes a bitmap from PNG, else
+clipboard: the clipboard is busy". When the clipboard's text only names a picture (a browser's copied image address),
+Paste reads the picture separately; if another app copies something between those reads, Paste pastes nothing and the
+status bar says "Couldn't paste from the clipboard: another app copied something while it was being read. Paste
+again." Windows and macOS see any such copy through the clipboard's change counter; Linux sees one that changes the
+text. Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
 throughout, at most 32768 px a side and 256 MiB and 4 KiB of uncompressed data for the two formats together, and 64 MiB for each compressed one, checked on a bitmap's first 20 bytes (the whole bitmap if shorter) before any remaining data is copied); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
 PDF and PNG on the same pasteboard item, #6310); Linux copies the text, SVG, PDF and PNG in one offer, through the

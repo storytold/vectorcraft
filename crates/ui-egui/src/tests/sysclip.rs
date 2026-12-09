@@ -9,7 +9,7 @@ use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, Flavour, PDF, PNG, SVG, TEXT};
+use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, Flavour, PASTE_ORDER, PDF, PNG, SVG, TEXT};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::sysclip::engine_flavour;
@@ -41,6 +41,24 @@ pub(super) struct Board {
     text_only_has: bool,
     /// How many times `has` was asked.
     has_calls: usize,
+    /// The clipboard's change counter: it goes up with every copy and every write.
+    changes: u64,
+    /// Another app copies this right after the app's next read of the paste order.
+    copy_after_first_read: Option<Vec<Flavour>>,
+    /// Another app copies this right before the app's next read of a bitmap alone.
+    copy_before_bitmap_read: Option<Vec<Flavour>>,
+    /// A read of a bitmap alone moves the change counter and leaves the contents as they are, as
+    /// when the app that copied supplies the bitmap only once it is asked for (delayed rendering).
+    render_on_bitmap_read: bool,
+}
+
+impl Board {
+    /// Another app copies `flavours`.
+    fn copy_elsewhere(&mut self, flavours: Vec<Flavour>) {
+        self.flavours = flavours;
+        self.ours = false;
+        self.changes += 1;
+    }
 }
 
 /// A [`ClipboardBackend`] over a shared [`Board`]. It is `Send`, so the board is shared through a
@@ -84,18 +102,36 @@ impl ClipboardBackend for Fake {
                 b.flavours.extend(ours.into_iter().filter(|f| f.mime != TEXT));
             }
             b.ours = false;
+            b.changes += 1;
             return Err(ClipboardError::Other("another app has the clipboard open".into()));
         }
         if b.partial {
             b.flavours = if b.partial_keeps_others { ours.into_iter().filter(|f| f.mime != TEXT).collect() } else { vec![] };
+            b.changes += 1;
             return Err(ClipboardError::Other("a format could not be written".into()));
         }
-        *b = Board { flavours: ours, ours: true, writes: b.writes + 1, ..std::mem::take(&mut *b) };
+        *b = Board { flavours: ours, ours: true, writes: b.writes + 1, changes: b.changes + 1, ..std::mem::take(&mut *b) };
         Ok(0)
     }
 
     fn read(&mut self, mimes: &[&str], _limit: u64) -> Result<Option<Flavor>, ClipboardError> {
-        Ok(self.find(mimes).map(|f| {
+        if mimes == [BITMAP] {
+            let mut b = self.board();
+            if let Some(copied) = b.copy_before_bitmap_read.take() {
+                b.copy_elsewhere(copied);
+            }
+            if b.render_on_bitmap_read {
+                b.changes += 1;
+            }
+        }
+        let found = self.find(mimes);
+        if mimes == PASTE_ORDER {
+            let mut b = self.board();
+            if let Some(copied) = b.copy_after_first_read.take() {
+                b.copy_elsewhere(copied);
+            }
+        }
+        Ok(found.map(|f| {
             // A bitmap found as "any bitmap" comes back raw, as a backend reads one.
             let any_bitmap = f.mime.starts_with("image/") && f.mime != SVG && mimes.contains(&BITMAP) && !mimes.contains(&f.mime);
             match any_bitmap.then(|| raw_bitmap(&f.data)).flatten() {
@@ -143,7 +179,12 @@ pub(crate) fn fake_clipboard_services() -> Services {
 /// An app with a document and a fake system clipboard, the view centred on (250, 180).
 pub(super) fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
     let (fake, board) = fake();
-    let services = Services { clipboard: Some(Box::new(fake)), ..Default::default() };
+    let changes = Arc::clone(&board);
+    let services = Services {
+        clipboard: Some(Box::new(fake)),
+        clipboard_changes: Some(Box::new(move || Some(changes.lock().unwrap().changes))),
+        ..Default::default()
+    };
     let mut app = VectorcraftApp::new(Session::new(), services);
     run(&mut app, "file.new", json!({"width": 400, "height": 300}));
     let v = app.view_mut().unwrap();
@@ -154,8 +195,7 @@ pub(super) fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
 /// Another app copies `flavours`.
 pub(super) fn copy_elsewhere(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static str, Vec<u8>)>) {
     let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
-    let mut b = board.lock().unwrap();
-    *b = Board { flavours, ours: false, ..std::mem::take(&mut *b) };
+    board.lock().unwrap().copy_elsewhere(flavours);
 }
 
 /// How many times the app asked the fake clipboard's `has`.
@@ -1075,6 +1115,86 @@ fn an_image_copied_in_a_browser_pastes_as_the_picture_not_its_address() {
     run(&mut app, "edit.paste", json!({}));
     let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("not type") };
     assert_eq!(t.plain_text(), "https://example.com/images/cat.png");
+}
+
+/// The flavour Paste reads from the system clipboard, at once or (`defer`) through the work that
+/// finishes the read off the UI thread.
+fn system_read(app: &mut VectorcraftApp, defer: bool) -> Result<Option<Flavour>, String> {
+    match app.adopt_system_clipboard_or_defer(defer)? {
+        Some(make) => make(),
+        None => Ok(None),
+    }
+}
+
+/// When another app copies something between Paste's read of a picture's address and its read of
+/// the picture, Paste reports it and pastes nothing, instead of pasting a picture with the other
+/// copy's name or the wrong picture. Without a change counter, only other text shows the copy.
+#[test]
+fn a_copy_between_a_pictures_name_and_its_bitmap_pastes_nothing() {
+    let url = b"https://example.com/images/cat.png".to_vec();
+    let screenshot = vec![Flavour { mime: PNG, data: blue_png() }];
+    let words = vec![Flavour { mime: TEXT, data: b"New words".to_vec() }];
+    let words_and_picture = vec![Flavour { mime: TEXT, data: b"New words".to_vec() }, Flavour { mime: PNG, data: blue_png() }];
+    for counter in [true, false] {
+        let later: &[&Vec<Flavour>] = if counter { &[&screenshot, &words, &words_and_picture] } else { &[&words, &words_and_picture] };
+        for copied in later {
+            for defer in [false, true] {
+                let (mut app, board) = app();
+                if !counter {
+                    app.clipboard_changes = None;
+                }
+                copy_elsewhere(&board, vec![(TEXT, url.clone()), (PNG, blue_png())]);
+                board.lock().unwrap().copy_before_bitmap_read = Some((*copied).clone());
+                let err = system_read(&mut app, defer).expect_err("the copy between the reads");
+                assert!(err.ends_with("another app copied something while it was being read. Paste again."), "{err}");
+                assert!(app.session.clipboard.is_empty(), "counter {counter}, defer {defer}, {} formats", copied.len());
+            }
+        }
+    }
+    // The Paste command reports it in the status bar and pastes nothing.
+    let (mut app, board) = app();
+    copy_elsewhere(&board, vec![(TEXT, url), (PNG, blue_png())]);
+    board.lock().unwrap().copy_before_bitmap_read = Some(screenshot);
+    assert!(app.run("edit.paste", json!({})).is_err());
+    assert!(app.ui.status.ends_with("Paste again."), "{}", app.ui.status);
+    assert_eq!(count(&app), 0);
+}
+
+/// A copy right after Paste's first read, before it asks whether the text names a picture, is
+/// reported as well when the off-thread read finds the first copy's address.
+#[test]
+fn a_copy_right_after_the_first_read_pastes_nothing() {
+    for counter in [true, false] {
+        for defer in [false, true] {
+            let (mut app, board) = app();
+            if !counter {
+                app.clipboard_changes = None;
+            }
+            copy_elsewhere(&board, vec![(TEXT, b"https://example.com/cat.png".to_vec()), (PNG, blue_png())]);
+            board.lock().unwrap().copy_after_first_read =
+                Some(vec![Flavour { mime: TEXT, data: b"https://example.com/dog.png".to_vec() }, Flavour { mime: PNG, data: blue_png() }]);
+            let err = system_read(&mut app, defer).expect_err("the copy between the reads");
+            assert!(err.ends_with("Paste again."), "counter {counter}, defer {defer}: {err}");
+            assert!(app.session.clipboard.is_empty());
+        }
+    }
+}
+
+/// An app that supplies the picture only when Paste asks for it moves the change counter without
+/// copying anything new; the picture still pastes.
+#[test]
+fn a_picture_supplied_on_request_still_pastes() {
+    for defer in [false, true] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"https://example.com/cat.png".to_vec()), (PNG, blue_png())]);
+        board.lock().unwrap().render_on_bitmap_read = true;
+        if let Some(f) = system_read(&mut app, defer).expect("the read") {
+            let (mime, read) = crate::sysclip::read_bitmap(f);
+            app.adopt_image_read(mime, None, read).unwrap();
+        }
+        app.session.execute("edit.paste", &json!({})).unwrap();
+        assert!(matches!(pasted(&app)[0].kind, NodeKind::Image(_)), "defer {defer}: {:?}", pasted(&app)[0].kind);
+    }
 }
 
 /// A paste whose bitmap is read off the UI thread takes the pixels the clipboard gives as they are:
