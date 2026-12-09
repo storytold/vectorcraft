@@ -73,7 +73,7 @@ pub mod worker;
 
 pub use dialog::ParamUi;
 pub use events::Event;
-pub use host::{LogLevel, LogLine, Report};
+pub use host::{INSTRUCTION_BUDGET, LogLevel, LogLine, Report, TIME_BUDGET};
 pub use manifest::{
     Budget, Command, ContextMenu, ContextPlace, ContextSection, ContextWhen, InputKind, Kind, Manifest, MenuPlace, OutputKind, PanelEvent, Param,
     ParamSpec, Runtime,

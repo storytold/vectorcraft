@@ -422,7 +422,8 @@ An export runs where the export runs: with Background Export on, on the export's
 plug-in between two of those 20 M-instruction slices or after a storage call; nothing is written then. An export that
 a limit stops names the plug-in and the limit, with what this export had of the instruction and time budgets: `the
 exporter “Plotter” stopped at its instruction budget (up to 10000480000 instructions for this export): no file was written`
-(`document.export` and Export As alike; a cancelled export still reports `cancelled`). An import stops the same way when the
+(`document.export` and Export As alike; a cancelled export still reports `cancelled`). A document larger than the exporter takes
+(half its memory budget) is not handed over: `the document is too large for the exporter “Plotter”: no file was written`. An import stops the same way when the
 open it runs in is cancelled, and nothing opens then.
 
 ### Instruction budget preference

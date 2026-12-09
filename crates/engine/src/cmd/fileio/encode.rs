@@ -1108,8 +1108,9 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
 /// ([`super::access::with_readable_settings_folder`]), and `p`'s `params`, for the file `p`'s `path`
 /// names (else one named after the document) with that path's extension when the plug-in lists it,
 /// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
-/// An export a limit stops names the plug-in and the limit, with its size for this export
-/// ([`stopped`]).
+/// A document too large to hand over with its parameters is refused before the plug-in runs
+/// ([`vectorcraft_plugins::export::TOO_LARGE`], [`too_large`]); an export
+/// a limit stops names the plug-in and the limit, with its size for this export ([`stopped`]).
 fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format, p: &Value) -> Result<Encoded> {
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
@@ -1125,6 +1126,7 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     let out = export::run(plugin, input, &params, target).map_err(|e| match e {
         Error::Cancelled => EngineError::Cancelled,
         Error::Params(why) => bad(C, why),
+        Error::Limit(what) if what == export::TOO_LARGE => too_large(plugin),
         Error::Limit(what) => stopped(plugin, &what, input.len()),
         e => EngineError::Other(e.to_string()),
     })?;
@@ -1140,20 +1142,33 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
 /// instructions are those `vc_run` gets ([`vectorcraft_plugins::Limits::run_fuel`]), "up to" them
 /// because a `vc_alloc` call that runs out first had the base alone.
 fn stopped(plugin: &vectorcraft_plugins::Plugin, what: &str, input_bytes: usize) -> EngineError {
-    use vectorcraft_plugins::{export, permissions};
-    let name = permissions::display_text(&plugin.manifest().name, permissions::MAX_SHOWN_NAME);
+    use vectorcraft_plugins::{INSTRUCTION_BUDGET, TIME_BUDGET, export};
+    let name = exporter_name(plugin);
     let limits = export::limits(plugin);
     match what {
-        "instruction budget" => EngineError::Other(format!(
+        INSTRUCTION_BUDGET => EngineError::Other(format!(
             "the exporter “{name}” stopped at its instruction budget (up to {} instructions for this export): no file was written",
             limits.run_fuel(input_bytes)
         )),
-        "time budget" => EngineError::Other(format!(
+        TIME_BUDGET => EngineError::Other(format!(
             "the exporter “{name}” stopped at its time budget ({} s for this export): no file was written",
             seconds(limits.wall_time_ms)
         )),
         _ => EngineError::Other(format!("the exporter “{name}” stopped at its {what}: no file was written")),
     }
+}
+
+/// The error of an export by `plugin` of a document that, with its parameters, is larger than it
+/// takes ([`vectorcraft_plugins::export::TOO_LARGE`]), which it is not handed. Nothing is written then.
+fn too_large(plugin: &vectorcraft_plugins::Plugin) -> EngineError {
+    let name = exporter_name(plugin);
+    EngineError::Other(format!("the document is too large for the exporter “{name}”: no file was written"))
+}
+
+/// Exporter `plugin`'s name as errors show it.
+fn exporter_name(plugin: &vectorcraft_plugins::Plugin) -> String {
+    use vectorcraft_plugins::permissions;
+    permissions::display_text(&plugin.manifest().name, permissions::MAX_SHOWN_NAME)
 }
 
 /// `ms` milliseconds as exact seconds, without trailing zeros: 300,000 reads `300`, 1,500 reads `1.5`.
@@ -1164,6 +1179,18 @@ fn seconds(ms: u64) -> String {
     }
     let rest = format!("{rest:03}");
     format!("{whole}.{}", rest.trim_end_matches('0'))
+}
+
+#[cfg(test)]
+mod seconds_tests {
+    /// Milliseconds read as exact seconds: whole ones without a point, the rest without trailing
+    /// zeros, under one second with a leading zero.
+    #[test]
+    fn milliseconds_read_as_exact_seconds() {
+        for (ms, read) in [(1_500, "1.5"), (300_000, "300"), (500, "0.5"), (1_001, "1.001")] {
+            assert_eq!(super::seconds(ms), read, "{ms} ms");
+        }
+    }
 }
 
 /// [`encode_all`] without the font substitution warning.
