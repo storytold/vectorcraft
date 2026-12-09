@@ -29,7 +29,8 @@ fn importing_a_dictionary_merges_words_only_after_a_validated_preview() {
     let imported = run(&mut s, "text.spelling.importDictionary", json!({ "data": source }));
     assert_eq!(imported["words"], preview["words"]);
     let saved = craft_proof::user_dictionary();
-    assert!(words.iter().all(|word| saved.contains(&word.to_string())), "import merges with existing words");
+    assert!(saved.contains(&words[0].to_string()), "import keeps the existing word");
+    assert!(saved.contains(&words[1].to_string()) && saved.contains(&words[2].to_string()), "import adds both normalized new words");
     let again = run(&mut s, "text.spelling.importDictionary", json!({ "data": source }));
     assert_eq!(again["added"], json!([]), "importing the same words twice does not duplicate them");
     for word in words {
