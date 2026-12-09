@@ -138,6 +138,30 @@ fn arcs_follow_the_ellipse_one_cubic_per_quarter_turn() {
     }
 }
 
+/// How far `path` (one arc from `from` to `to`) is from the true ellipse of that arc, its center
+/// and radii as kurbo works them out. `path` must hold at least one cubic, starting at `from` and
+/// ending exactly at `to`.
+fn off_the_ellipse(path: &PathData, from: Point, to: Point, radii: (f64, f64), rotation: f64, large_arc: bool, sweep: bool) -> f64 {
+    let sp = &path.subpaths[0];
+    assert!(sp.anchors.len() >= 2, "no cubic: {path:?}");
+    assert_eq!((sp.anchors[0].p, sp.anchors[sp.anchors.len() - 1].p), (from, to));
+    let svg = SvgArc { from, to, radii: craft_geom::Vec2::new(radii.0, radii.1), x_rotation: rotation.to_radians(), large_arc, sweep };
+    let truth = Arc::from_svg_arc(&svg).unwrap();
+    let (sin, cos) = truth.x_rotation.sin_cos();
+    let (a, b) = (truth.radii.x, truth.radii.y);
+    // A point's distance from the ellipse is at most |ρ − 1| times the larger radius, ρ its
+    // radius once the ellipse is mapped to the unit circle.
+    let mut far = 0.0f64;
+    for seg in path.to_bezpath().segments() {
+        for i in 0..=64 {
+            let v = seg.eval(f64::from(i) / 64.0) - truth.center;
+            let (u, w) = (cos * v.x + sin * v.y, -sin * v.x + cos * v.y);
+            far = far.max(((u / a).hypot(w / b) - 1.0).abs() * a.max(b));
+        }
+    }
+    far
+}
+
 /// An arc of a large radius takes as many cubics as keep it within the tolerance of the true
 /// ellipse (a quarter turn alone would be 27 units off at a radius of 1e5), circle or turned
 /// ellipse, and never more than the cap.
@@ -150,30 +174,36 @@ fn arcs_of_a_large_radius_stay_within_the_tolerance() {
             let d = format!("M0 0 A{rx} {ry} {rotation} {} {} {} {}", u8::from(large), u8::from(sweep), to.0, to.1);
             let path = read(&d).unwrap();
             assert!(path.anchor_count() <= ARC_ANCHORS, "{d}");
-            let svg = SvgArc {
-                from: Point::ZERO,
-                to: Point::new(to.0, to.1),
-                radii: craft_geom::Vec2::new(rx, ry),
-                x_rotation: rotation.to_radians(),
-                large_arc: large,
-                sweep,
-            };
-            let truth = Arc::from_svg_arc(&svg).unwrap();
-            let (sin, cos) = truth.x_rotation.sin_cos();
-            let (a, b) = (truth.radii.x, truth.radii.y);
-            // A point's distance from the ellipse is at most |ρ − 1| times the larger radius, ρ
-            // its radius once the ellipse is mapped to the unit circle.
-            let mut far = 0.0f64;
-            for seg in path.to_bezpath().segments() {
-                for i in 0..=64 {
-                    let v = seg.eval(f64::from(i) / 64.0) - truth.center;
-                    let (u, w) = (cos * v.x + sin * v.y, -sin * v.x + cos * v.y);
-                    far = far.max(((u / a).hypot(w / b) - 1.0).abs() * a.max(b));
-                }
-            }
+            let far = off_the_ellipse(&path, Point::ZERO, Point::new(to.0, to.1), (rx, ry), rotation, large, sweep);
             assert!(far <= ARC_TOLERANCE, "{d}: {far} off the ellipse");
         }
     }
+}
+
+/// An arc whose start lies a hair off a quarter turn of a large circle is drawn from where it
+/// starts, not from the quarter turn: every point of it stays on the circle.
+#[test]
+fn an_arc_starting_near_a_quarter_turn_of_a_large_circle_stays_on_it() {
+    let d = "M0 0 A10000000 10000000 0 0 1 10000000.5 9999999.5";
+    let far = off_the_ellipse(&read(d).unwrap(), Point::ZERO, Point::new(10000000.5, 9999999.5), (1e7, 1e7), 0.0, false, true);
+    assert!(far <= ARC_TOLERANCE, "{far} off the circle");
+}
+
+/// An arc whose span is tiny in degrees but whose ellipse is so tall that it bulges well off its
+/// chord is drawn as that bulge, not as the chord.
+#[test]
+fn an_arc_of_a_tiny_span_keeps_its_bulge() {
+    let path = read("M0 0 A1000000 1e15 0 0 1 .125 0").unwrap();
+    // The bulge is about 1.95: (0.125 / 1e6)² / 8 of the unit circle, times 1e15.
+    let bulge = path.to_bezpath().segments().flat_map(|s| (0..=16).map(move |i| s.eval(f64::from(i) / 16.0).y.abs())).fold(0.0f64, f64::max);
+    assert!((1.0..3.0).contains(&bulge), "{bulge}");
+}
+
+/// An arc of a radius near the largest number takes the cubics its radius calls for, not one.
+#[test]
+fn an_arc_of_the_largest_radius_is_split_too() {
+    let path = read("M0 0 A1e308 1e308 0 0 1 1e308 0").unwrap();
+    assert!((3..=ARC_ANCHORS).contains(&path.anchor_count()), "{} anchors", path.anchor_count());
 }
 
 /// SVG's out-of-range rules: a zero radius, or one of at most 1e-5 as kurbo has it, is a straight
@@ -235,6 +265,13 @@ fn anchors_past_the_cap_are_refused() {
     let arc = "M0 0 A50 50 0 1 0 1 0";
     let arc_anchors = read(arc).unwrap().anchor_count();
     assert!(read_within(arc, arc_anchors - 1).is_err() && read_within(arc, arc_anchors).is_ok());
+    // A closing point that `Z` folds into the start is not counted against the cap; one it does
+    // not fold, or one that another command follows, is.
+    let closing = "M0 0 L1 0 L1 1 L0 0";
+    assert_eq!(read_within(&format!("{closing} Z"), 3).unwrap().anchor_count(), 3);
+    for d in [closing.to_string(), format!("{closing} L5 5"), format!("{closing} L5 5 Z"), "M0 0 L1 0 L1 1 L0 1 Z".into()] {
+        assert!(read_within(&d, 3).is_err(), "{d}");
+    }
 }
 
 /// Malformed path data is refused, not read in part.

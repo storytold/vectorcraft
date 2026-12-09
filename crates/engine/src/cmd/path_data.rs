@@ -19,7 +19,7 @@
 //! a number nor a separator; a comma anywhere but alone between two numbers (before or after a
 //! command letter, or doubled); a number after `Z` with no command; and a number out of range,
 //! or a current point that relative steps take out of range (or control points that reflections
-//! or arcs do), are refused. A number may start with `+` where an implicit repeat begins, as SVG
+//! or arcs do), are refused. A number may carry a leading `+`, as SVG
 //! allows.
 //!
 //! The anchors' kinds are [`PathData::from_bezpath`]'s (smooth where the handles line up on
@@ -141,13 +141,18 @@ fn quarter_turn(deg: f64) -> Option<(f64, f64)> {
     }
 }
 
-/// `deg` on the nearest quarter turn when it is within a hundred-thousandth of a degree of it,
-/// so that an arc's quarter turns are drawn with exact sines and cosines (and a span that is zero
-/// but for rounding is zero). It decides no piece count.
-fn snap_quarter(deg: f64) -> f64 {
+/// `deg` on the nearest quarter turn when it is within a hundred-thousandth of a degree of it and
+/// the turn moves a point of an ellipse of largest radius `radius` by no more than [`SNAP`], so
+/// that an arc's quarter turns are drawn with exact sines and cosines (and a span that is zero but
+/// for rounding is zero) while a large radius keeps the angle it has. It decides no piece count.
+fn snap_quarter(deg: f64, radius: f64) -> f64 {
     let quarter = (deg / 90.0).round() * 90.0;
-    if (deg - quarter).abs() <= 1e-5 { quarter } else { deg }
+    let off = (deg - quarter).abs();
+    if off <= 1e-5 && off.to_radians() * radius <= SNAP { quarter } else { deg }
 }
+
+/// How far, in the path's units, rounding an arc's angle to a quarter turn may move its points.
+const SNAP: f64 = 1e-9;
 
 /// An arc read as cubics `[c1, c2, end]`.
 struct ArcCubics {
@@ -215,7 +220,8 @@ fn arc_cubics(from: Point, to: Point, rx: f64, ry: f64, rotation: f64, large_arc
     let (cu, cv) = (s * ub, -s * ua);
     let (pa, pb) = (dist * ua, dist * ub);
     let theta1 = (pb - cv).atan2(pa - cu).to_degrees();
-    let mut delta = snap_quarter((-pb - cv).atan2(-pa - cu).to_degrees() - theta1);
+    let largest = rx.max(ry);
+    let mut delta = snap_quarter((-pb - cv).atan2(-pa - cu).to_degrees() - theta1, largest);
     if !delta.is_finite() {
         return Err("an arc's angles are out of range".into());
     }
@@ -245,15 +251,14 @@ fn arc_cubics(from: Point, to: Point, rx: f64, ry: f64, rotation: f64, large_arc
     // A cubic of a circle's arc of `a` radians is at most r·(4/27)·sin⁶(a/4)/cos²(a/4) off it, and
     // the ellipse is the circle stretched by at most its larger radius: the largest step within
     // ARC_TOLERANCE, with a fifth to spare for the cosine (at least cos² 22.5° ≈ 0.85).
-    let largest = rx.max(ry);
-    let fine = 4.0 * (ARC_TOLERANCE * 0.8 * 27.0 / (4.0 * largest)).powf(1.0 / 6.0).min(1.0).asin().to_degrees();
+    let fine = 4.0 * (ARC_TOLERANCE * 0.8 * 27.0 / 4.0 / largest).powf(1.0 / 6.0).min(1.0).asin().to_degrees();
     let by_tolerance = (delta.abs() / fine).ceil();
     let pieces = if by_tolerance.is_finite() && by_tolerance > f64::from(quarters) {
         if by_tolerance >= f64::from(MAX_ARC_CUBICS) { MAX_ARC_CUBICS } else { by_tolerance as u32 }
     } else {
         quarters
     };
-    let theta1 = snap_quarter(theta1);
+    let theta1 = snap_quarter(theta1, largest);
     let step = delta / f64::from(pieces);
     // The handle's length along the tangent, as a fraction of the radius.
     let k = 4.0 / 3.0 * (step.to_radians() / 4.0).tan();
@@ -329,6 +334,11 @@ impl Reader<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `Z` is the next command.
+    fn z_next(&self) -> bool {
+        self.s.get(self.i..).unwrap_or_default().iter().find(|c| !c.is_ascii_whitespace()).is_some_and(|c| matches!(c, b'Z' | b'z'))
     }
 
     /// `p`, refused when it is past the largest number, as relative steps can take it.
@@ -409,7 +419,10 @@ impl Reader<'_> {
         // the work.
         let mut done = 0usize;
         loop {
-            if done + cur.as_ref().map_or(0, |sp| sp.anchors.len()) > max {
+            let held = done + cur.as_ref().map_or(0, |sp| sp.anchors.len());
+            // One past the cap is left for a `Z` right after, which may fold it into the start;
+            // the count after it is checked again.
+            if held > max && !(held == max + 1 && self.z_next()) {
                 return Err(format!("the path data makes more than {max} anchors, the most one path may have"));
             }
             // Every command but those four leaves nothing to reflect.
