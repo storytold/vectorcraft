@@ -76,6 +76,18 @@ fn dictionary_export_refuses_words_that_expand_past_the_readable_length() {
     );
 }
 
+#[test]
+fn dictionary_export_preserves_a_word_that_begins_with_a_byte_order_mark() {
+    let mut s = Session::new();
+    let word = "\u{feff}example";
+    let exported = run(&mut s, "text.spelling.exportDictionary", json!({ "words": [word] }));
+    let imported = run(&mut s, "text.spelling.importDictionary", json!({ "data": exported["data"], "preview": true }));
+    assert_eq!(imported["words"], json!([word]), "a literal leading mark must not be mistaken for the file's encoding marker");
+    let with_marker = format!("\u{feff}{word}\n");
+    let imported = run(&mut s, "text.spelling.importDictionary", json!({ "data": with_marker, "preview": true }));
+    assert_eq!(imported["words"], json!([word]), "only the encoding marker is removed");
+}
+
 /// A session with a new 400 × 400 document.
 fn session() -> Session {
     let mut s = Session::new();

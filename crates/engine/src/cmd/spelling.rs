@@ -536,7 +536,7 @@ fn import_dictionary(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut words = BTreeSet::new();
     let mut count = 0;
-    for line in text.trim_start_matches('\u{feff}').lines().filter(|line| !line.trim().is_empty()) {
+    for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines().filter(|line| !line.trim().is_empty()) {
         count += 1;
         if count > MAX_EDIT_WORDS {
             return Err(bad(C, "the dictionary contains too many words"));
@@ -569,6 +569,11 @@ fn export_dictionary(_s: &mut Session, p: &Value) -> Result<Value> {
     for word in words {
         if custom_word(&word).as_deref() != Some(word.as_str()) {
             return Err(bad(C, "a normalized dictionary word cannot be read back"));
+        }
+        // A literal U+FEFF is accepted in custom words. Keep it away from the
+        // file's first byte so importing cannot mistake the word for a BOM.
+        if data.is_empty() && word.starts_with('\u{feff}') {
+            data.push('\n');
         }
         data.push_str(&word);
         data.push('\n');
