@@ -7193,18 +7193,19 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
                 let attr = body.and_then(|&(open, _)| file.tests.iter().find(|t| t.open == open)).and_then(|t| tokio_test_attr(m, t));
                 let paused = attr.is_some_and(|(from, to)| starts_paused(&m[from + 2..to]));
                 let checked: Vec<_> = checked.iter().map(|&(f, t)| &operands[f..t]).collect();
+                let bindings = body.map_or_else(Vec::new, |&(open, close)| value_bindings(operands, open, close, last_to));
                 let import_spans = RefCell::new(Vec::new());
                 let clock = WaitClock {
                     paused,
                     bare_timeout_is_tokio: !local_timeout_modules.contains(&module),
-                    code: m,
+                    code: operands,
                     imports: &time_modules,
-                    at: a.at,
                     import_spans: &import_spans,
                 };
-                let lets = timeout_sources(m, a, &checked, &bindings, &visible, clock)?;
-                let attr =
-                    attr.filter(|_| !paused && timeout_sources(m, a, &checked, &bindings, &visible, WaitClock { paused: true, ..clock }).is_none());
+                let lets = timeout_sources(operands, a, &checked, &bindings, &visible, clock)?;
+                let attr = attr.filter(|_| {
+                    !paused && timeout_sources(operands, a, &checked, &bindings, &visible, WaitClock { paused: true, ..clock }).is_none()
+                });
                 (format!("{}! passes when a wait times out", a.name), lets, attr)
             };
             let mut hit = file.hit(a.at, Rule::WallClock, file.test_at(a.at), note);
@@ -7763,8 +7764,8 @@ enum WaitValue {
     Predicate(bool),
 }
 
-/// A wait-derived local's name, declaration offset, value and source spans.
-type WaitLocal = (String, usize, WaitValue, Vec<(usize, usize)>);
+/// A tracked local's name, declaration offset, latest value and source spans.
+type WaitLocal = (String, usize, Option<WaitValue>, Vec<(usize, usize)>);
 
 #[derive(Clone, Copy)]
 struct WaitClock<'a> {
@@ -7774,7 +7775,6 @@ struct WaitClock<'a> {
     bare_timeout_is_tokio: bool,
     code: &'a [u8],
     imports: &'a [TimeImport],
-    at: usize,
     import_spans: &'a RefCell<Vec<(usize, usize)>>,
 }
 
@@ -7790,14 +7790,9 @@ fn timeout_sources(
     let mut locals = Vec::new();
     for ((at, names, from, to), decl) in bindings {
         let mut spans = vec![];
-        let value = wait_value(
-            &m[*from..*to],
-            &mut |name| lookup_wait(&locals, name, &mut spans, |n, d| visible(n, d, *at)),
-            0,
-            WaitClock { at: *from, ..clock },
-        );
+        let (from, value_end) = block_tail(m, *from, *to);
+        let value = wait_value(&m[from..value_end], &mut |name| lookup_wait(m, &locals, name, &mut spans, visible), 0, clock);
         spans.append(&mut clock.import_spans.borrow_mut());
-        locals.retain(|(local, source, _, _)| source != decl || !names.iter().any(|(name, _)| name == local));
         spans.push((*at, *to));
         for (name, pos) in names {
             let part = match (value, pos) {
@@ -7805,13 +7800,11 @@ fn timeout_sources(
                 (value, None) => value,
                 _ => None,
             };
-            if let Some(part) = part {
-                locals.push((name.clone(), *decl, part, spans.clone()));
-            }
+            locals.push((name.clone(), *decl, part, spans.clone()));
         }
     }
     let mut spans = vec![];
-    let local = &mut |name: &[u8]| lookup_wait(&locals, name, &mut spans, |n, d| visible(n, d, assertion.at));
+    let local = &mut |name: &[u8]| lookup_wait(m, &locals, name, &mut spans, visible);
     let name = &assertion.name;
     let passes = match checked {
         [expr] if guard_arg_count(name) == 1 => asserts_timeout(expr, local, clock),
@@ -7823,10 +7816,25 @@ fn timeout_sources(
 }
 
 /// The tracked value of a bare local, recording the statements that supply it.
-fn lookup_wait(locals: &[WaitLocal], name: &[u8], spans: &mut Vec<(usize, usize)>, visible: impl Fn(&str, usize) -> bool) -> Option<WaitValue> {
-    let (_, _, value, sources) = locals.iter().find(|(local, decl, _, _)| local.as_bytes() == name && visible(local, *decl))?;
+fn lookup_wait(
+    m: &[u8],
+    locals: &[WaitLocal],
+    name: &[u8],
+    spans: &mut Vec<(usize, usize)>,
+    visible: &dyn Fn(&str, usize, usize) -> bool,
+) -> Option<WaitValue> {
+    let at = wait_source_offset(m, name);
+    let (_, _, value, sources) = locals.iter().rev().find(|(local, decl, _, sources)| {
+        local.as_bytes() == name && sources.last().is_some_and(|&(_, end)| end < at) && visible(local, *decl, at)
+    })?;
+    let value = (*value)?;
     spans.extend_from_slice(sources);
-    Some(*value)
+    Some(value)
+}
+
+/// Each wait parser passes slices of its input, so their start addresses locate the original use.
+fn wait_source_offset(code: &[u8], part: &[u8]) -> usize {
+    part.as_ptr().addr() - code.as_ptr().addr()
 }
 
 /// Whether the assertion, outside any `||`, has a conjunct that holds only when a wait times out.
@@ -7998,10 +8006,11 @@ fn wait_call(lead: &[u8], name: &[u8], method: bool, clock: WaitClock<'_>) -> Op
         return None;
     }
     let path = norm(lead);
+    let at = wait_source_offset(clock.code, lead);
     let import = if path.is_empty() {
-        time_import_at(clock.code, clock.at, clock.imports, "timeout", name)
+        time_import_at(clock.code, at, clock.imports, "timeout", name)
     } else if name == b"timeout" {
-        time_module_qualifier(path.as_bytes()).and_then(|name| time_import_at(clock.code, clock.at, clock.imports, "", name))
+        time_module_qualifier(path.as_bytes()).and_then(|name| time_import_at(clock.code, at, clock.imports, "", name))
     } else {
         None
     };
@@ -12273,6 +12282,17 @@ mod tests {
         assert!(touches(module, Some(&BTreeSet::from([1]))));
         let function = hits.iter().find(|h| h.rule == Rule::WallClock && h.first == 21).unwrap();
         assert!(touches(function, Some(&BTreeSet::from([20]))));
+        let shadowed = concat!(
+            "#[test]\nfn t() {\n",
+            "    let r = rx.recv_timeout(D);\n",
+            "    assert!({ let r = operation(); r.is_err() });\n",
+            "    assert!(r.is_err());\n",
+            "    let r = operation();\n",
+            "    assert!({ let r = rx.recv_timeout(D); r.is_err() });\n",
+            "    assert!(r.is_err());\n",
+            "}\n",
+        );
+        assert_eq!(wall_clock_lines(path, shadowed), [5, 7]);
     }
 
     #[test]
