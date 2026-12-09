@@ -1122,6 +1122,44 @@ fn multi_file_exports_finish_before_recording_and_leave_out_failed_writes() {
 }
 
 #[test]
+fn web_screen_export_downloads_are_not_recorded() {
+    check_multi_file_export_download(|app| {
+        app.run("file.exportForScreens", json!({"formats": [{"format": "png"}]})).unwrap();
+    });
+}
+
+#[test]
+fn web_asset_export_downloads_are_not_recorded() {
+    check_multi_file_export_download(|app| {
+        let assets = app.run("assets.list", json!({})).unwrap();
+        let id = assets["assets"][0]["id"].as_u64().unwrap();
+        crate::panels::asset_export::export(app, vec![id], 1);
+    });
+}
+
+fn check_multi_file_export_download(export: impl FnOnce(&mut VectorcraftApp)) {
+    let downloads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let received = downloads.clone();
+    let mut app = app_with_sets();
+    app.services.download = Some(Box::new(move |name, bytes| {
+        received.borrow_mut().push((name.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    app.run("file.new", json!({"width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap();
+    app.run("assets.add", json!({"multiple": false})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("shape.rectangle", json!({"x": 3, "y": 3, "width": 5, "height": 5})).unwrap();
+    export(&mut app);
+    let downloads = downloads.borrow();
+    let [(name, bytes)] = downloads.as_slice() else { panic!("expected one download, got {}", downloads.len()) };
+    assert!(name.ends_with(".png"), "{name}");
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{name}");
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert_eq!(recorded_steps(&app).iter().map(|step| step.command.as_str()).collect::<Vec<_>>(), ["shape.rectangle"]);
+}
+
+#[test]
 fn single_export_downloads_are_not_recorded() {
     let downloads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let received = downloads.clone();
