@@ -127,7 +127,7 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// after every data set, unless a Save step that Override Save points into `destinationFolder`
 /// first makes each data set's file the document's own. A step that the batch does not point into `destinationFolder` writes the
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
-/// Export Selection, PDF, EPS, DXF, Save for Web or Save for Office Documents step that gives a
+/// Export Selection, PDF, EPS, DXF, Save for Web, Save for Office Documents or Export Cut File step that gives a
 /// `path`; a Save step without a `path` when the document has a file of its own (saved, and not
 /// converted from an older version or restored by Data Recovery) and the step gives no `format` or
 /// the document's own; an Export for Screens step whose `folder`, given or from its
@@ -160,7 +160,12 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             "file.saveCopy" | "file.saveAsTemplate" => path,
             "document.export" | "document.exportSelection" => !export && path,
             // The batch does not point these exports into `destinationFolder`.
-            "document.exportPdf" | "document.exportEps" | "document.exportDxf" | "document.exportForWeb" | "document.exportForOffice" => path,
+            "document.exportPdf"
+            | "document.exportEps"
+            | "document.exportDxf"
+            | "document.exportForWeb"
+            | "document.exportForOffice"
+            | "cut.export" => path,
             // Override Export gives Export for Screens a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
             _ => false,
@@ -570,8 +575,10 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
                                 | "tga"
                                 | "psd"
                                 | "dxf"
+                                | "dwg"
                                 | "emf"
                                 | "wmf"
+                                | "pict"
                                 | "hpgl"
                                 | "ai"
                         )
@@ -785,7 +792,7 @@ fn is_openable(path: &str) -> bool {
     if ext.is_empty() {
         return false;
     }
-    open_extensions().iter().any(|e| *e == ext) || FORMATS.iter().any(|f| f.read && f.extensions.iter().any(|e| *e == ext))
+    open_extensions().iter().any(|e| *e == ext) || FORMATS.iter().any(|f| super::formats::reads(f) && f.extensions.iter().any(|e| *e == ext))
 }
 
 #[cfg(test)]
@@ -872,6 +879,7 @@ mod tests {
             ("source", json!(1), "`source` must be a string"),
             ("source", json!("files"), "`source` must be `folder` or `datasets`"),
             ("destination", json!(true), "`destination` must be a string"),
+            ("destination", json!("nowhere"), "`destination` must be `none`, `saveAndClose` or `folder`"),
             ("folder", json!(5), "`folder` must be a string"),
             ("label", json!(5), "`label` must be a string"),
             ("datasetFileNaming", json!(3), "`datasetFileNaming` must be a string"),
@@ -895,6 +903,17 @@ mod tests {
             .to_string();
         assert!(e.contains("`destinationFolder` must be a string"), "{e}");
         assert!(s.active().is_none(), "no file was opened");
+        // Saving to a folder needs the folder.
+        let e = s
+            .execute(
+                "action.batch",
+                &json!({"folder": src.to_string_lossy(), "destination": "folder", "commands": [{"command": "object.unlockAll"}]}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`destinationFolder` is required when destination is `folder`"), "{e}");
+        assert!(s.active().is_none(), "no file was opened");
+        assert_eq!(std::fs::read_dir(&src).unwrap().count(), 1, "nothing was written next to the source file");
     }
 
     #[cfg(unix)]
@@ -2181,7 +2200,9 @@ mod tests {
         assert!(!with(json!({"commands": [{"command": "document.exportForScreens", "params": {}}]})));
         let preset = json!([{"command": "document.exportForScreens", "params": {"exportPreset": "Logo Package"}}]);
         assert!(!with(json!({"commands": preset})), "a preset without a folder: the data comes back");
-        for id in ["document.exportPdf", "document.exportEps", "document.exportDxf", "document.exportForWeb", "document.exportForOffice"] {
+        for id in
+            ["document.exportPdf", "document.exportEps", "document.exportDxf", "document.exportForWeb", "document.exportForOffice", "cut.export"]
+        {
             let step = json!([{"command": id, "params": {"path": "/x/a.out"}}]);
             assert!(with(json!({"destination": "folder", "destinationFolder": "/out", "commands": step})), "{id} keeps its path");
             assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");

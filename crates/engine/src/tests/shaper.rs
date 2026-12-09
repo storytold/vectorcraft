@@ -1,8 +1,8 @@
 use crate::*;
+use craft_geom::{Point, Shape as _};
 use serde_json::json;
 use vectorcraft_doc::shaper::{FILL_PREFIX, SOURCES, STROKE_PREFIX};
 use vectorcraft_doc::{LiveShape, Node};
-use vectorcraft_geom::{Point, Shape as _};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 fn session() -> Session {
@@ -238,6 +238,24 @@ fn shaper_face_paint_survives_source_edits_and_expand_discards_only_sources() {
     assert_eq!(fill(&s, g, 75.0, 50.0).as_deref(), Some("#00ff00"));
 }
 
+/// Send to Back on a Shaper Group's face sends it to the bottom of the shown art: the group's
+/// original shapes stay its first child.
+#[test]
+fn shaper_send_to_back_keeps_the_original_shapes_first() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    rectangle(&mut s, 50.0, "#0000ff");
+    let g = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    s.execute("shaper.select", &json!({"point":[75,50]})).unwrap();
+    let face = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(face.len(), 1);
+    assert_eq!(s.doc().unwrap().doc.parent_of(face[0]), Some(g));
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    let children = node(&s, g).children().unwrap();
+    assert_eq!(children[0].name.as_deref(), Some(SOURCES));
+    assert_eq!(children[1].id, face[0]);
+}
+
 #[test]
 fn shaper_double_click_selects_an_original_for_construction_editing() {
     let mut s = session();
@@ -366,12 +384,18 @@ fn shaper_widget_switches_between_face_selection_and_construction_mode() {
             s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
         }
     };
+    // A click on the widget, as the canvas's selection widgets run it before the tool.
+    let widget_click = |s: &mut Session, p: Point| {
+        let acts: Vec<_> = s.with_tool_context(v, |cx| vectorcraft_tools::shaperwidget::click(cx, p).into_iter().collect());
+        assert!(!acts.is_empty(), "the click is on the widget");
+        s.apply_actions(acts).unwrap();
+    };
     for tool in ["shaper", "selection"] {
         s.select_tool(tool, v).unwrap();
         s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
         let w = widget(&s);
         assert!(!w.construction);
-        click(&mut s, w.at);
+        widget_click(&mut s, w.at);
         assert_eq!(s.doc().unwrap().isolation, Some(sources), "{tool}");
         assert!(widget(&s).construction);
         if tool == "shaper" {
@@ -388,7 +412,7 @@ fn shaper_widget_switches_between_face_selection_and_construction_mode() {
         assert_eq!(fill(&s, g, 15.0, 50.0).as_deref(), Some("#ff0000"));
         let w = widget(&s);
         assert!(w.construction);
-        click(&mut s, w.at);
+        widget_click(&mut s, w.at);
         assert_eq!(s.doc().unwrap().isolation, None, "{tool}");
         assert_eq!(s.doc().unwrap().selection.objects, vec![g]);
         s.execute("object.move", &json!({"dx": -10, "dy": 0})).unwrap();
@@ -800,7 +824,7 @@ fn shaper_taking_the_last_original_shape_out_removes_the_group_and_saves() {
 #[test]
 fn shaper_outside_test_handles_flat_and_touching_bounds() {
     use crate::cmd::shaper::wholly_outside;
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
     let row = Rect::new(0.0, 150.0, 200.0, 150.0);
     assert!(!wholly_outside(Rect::new(50.0, 150.0, 120.0, 150.0), row));
     assert!(!wholly_outside(Rect::new(150.0, 150.0, 300.0, 150.0), row));

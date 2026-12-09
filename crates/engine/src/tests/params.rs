@@ -650,7 +650,7 @@ fn a_batch_checks_its_steps() {
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(refusal("command.batch", json!({"steps": []})), "unknown parameter `steps`; the command takes: label, commands, artboard");
+    assert_eq!(refusal("command.batch", json!({"steps": []})), "unknown parameter `steps`; the command takes: label, commands, artboard, fileAccess");
 }
 
 /// #1592: the `params` of an effect are held to the effect's own keys and types, where the effect
@@ -707,12 +707,13 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
     use crate::cmd::params::undefaulted_type;
     use vectorcraft_render::effects::effect_catalog;
     // Read by checks of their own: a stored texture or a texture to load, an SVG filter and its axes, a Warp's
-    // map and the style of Crop Marks.
+    // map, the style of Crop Marks and a custom bevel's name and points.
     let own_check = |effect: &str, key: &str| match key {
         "textureImage" | "name" | "xml" => true,
         "axes" => effect == "svg.filter",
         "version" => effect.starts_with("warp."),
         "style" => effect == "cropMarks",
+        "bevelName" | "bevelProfile" => matches!(effect, "threeD.extrude" | "threeD.classicExtrude"),
         _ => false,
     };
     let mut unlisted = vec![];

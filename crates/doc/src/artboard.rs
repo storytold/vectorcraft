@@ -111,7 +111,7 @@ impl super::Document {
             .into_iter()
             .map(|(r, c)| {
                 let look = super::Appearance::basic(vectorcraft_color::Paint::solid(c), vectorcraft_color::Paint::None, 0.0);
-                Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), look))
+                Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look))
             })
             .collect();
         *layer.children_mut()? = paths;
@@ -163,15 +163,30 @@ impl ArtboardSide {
     }
 
     /// How far a copy of `r` moves to sit on this side of it, [`ARTBOARD_GAP`] away (y down).
-    pub fn offset(self, r: Rect) -> vectorcraft_geom::Vec2 {
+    pub fn offset(self, r: Rect) -> craft_geom::Vec2 {
         let (w, h) = (r.width() + ARTBOARD_GAP, r.height() + ARTBOARD_GAP);
         match self {
-            Self::Left => vectorcraft_geom::Vec2::new(-w, 0.0),
-            Self::Right => vectorcraft_geom::Vec2::new(w, 0.0),
-            Self::Top => vectorcraft_geom::Vec2::new(0.0, -h),
-            Self::Bottom => vectorcraft_geom::Vec2::new(0.0, h),
+            Self::Left => craft_geom::Vec2::new(-w, 0.0),
+            Self::Right => craft_geom::Vec2::new(w, 0.0),
+            Self::Top => craft_geom::Vec2::new(0.0, -h),
+            Self::Bottom => craft_geom::Vec2::new(0.0, h),
         }
     }
+}
+
+#[cfg(any(test, feature = "locked-artboard-count"))]
+thread_local! {
+    /// How many objects [`LockedArtboards::overlaps`] has measured on this thread.
+    static LOCKED_ARTBOARD_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many objects [`LockedArtboards::overlaps`] has measured on this thread, for other crates'
+/// tests that count how often art is measured to find what a locked artboard holds (the
+/// `locked-artboard-count` feature, dev-dependencies only).
+#[cfg(any(test, feature = "locked-artboard-count"))]
+#[doc(hidden)]
+pub fn locked_artboard_measures() -> usize {
+    LOCKED_ARTBOARD_MEASURES.with(std::cell::Cell::get)
 }
 
 /// A document's locked artboards ([`Document::locked_artboards`]).
@@ -210,6 +225,8 @@ impl LockedArtboards<'_> {
         if let Some(held) = self.held.borrow().get(&n.id) {
             return *held;
         }
+        #[cfg(any(test, feature = "locked-artboard-count"))]
+        LOCKED_ARTBOARD_MEASURES.with(|c| c.set(c.get() + 1));
         let held =
             n.visual_bounds_with(&self.symbols).is_some_and(|b| self.rects.iter().any(|r| b.x0 < r.x1 && b.x1 > r.x0 && b.y0 < r.y1 && b.y1 > r.y0));
         self.held.borrow_mut().insert(n.id, held);

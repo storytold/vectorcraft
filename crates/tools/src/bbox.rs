@@ -1,6 +1,6 @@
 //! Bounding-box handle geometry shared by the Selection tool and the UI.
 
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
+use craft_geom::{Affine, Point, Rect, Vec2};
 
 /// The 8 handles, clockwise from top-left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +124,19 @@ pub fn rotate_for_drag(center: Point, from: Point, to: Point, snap: bool) -> (Af
 /// and y axes and their diagonals.
 pub fn move_delta(from: Point, to: Point, shift: bool, base: f64) -> Vec2 {
     let d = to - from;
-    if shift { vectorcraft_geom::constrain_angle_from(d, 45.0, base) } else { d }
+    if shift { craft_geom::constrain_angle_from(d, 45.0, base) } else { d }
+}
+
+/// How far to slide along the line of unit direction `u` to take away the offset `pull` on one
+/// axis (a snap of a move Shift keeps to that line): on an axis the line runs along, the shorter
+/// way of the two; 0 when it runs along neither.
+pub(crate) fn slide_along(pull: Vec2, u: Vec2) -> f64 {
+    [(pull.x, u.x), (pull.y, u.y)]
+        .into_iter()
+        .filter(|(_, c)| c.abs() > 1e-9)
+        .map(|(p, c)| p / c)
+        .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -141,7 +153,7 @@ mod tests {
         assert_eq!(hit_handle(R, Point::new(99.0, 24.0), 3.0), Some(Handle::Right));
         assert_eq!(hit_handle(R, Point::new(50.0, 25.0), 3.0), None);
         for h in Handle::ALL {
-            assert_eq!(vectorcraft_geom::reference_point(R, h.reference()), h.pos(R), "{h:?}");
+            assert_eq!(craft_geom::reference_point(R, h.reference()), h.pos(R), "{h:?}");
         }
     }
 

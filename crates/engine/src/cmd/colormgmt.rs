@@ -26,6 +26,8 @@ use vectorcraft_render::proof;
 use super::EngineError;
 use super::{CommandSpec, Result, Session, always, bad, cmd, color_value, has_doc, switch_or, targets, text_param};
 
+pub mod proof_file;
+
 /// `Document.unknown` key under which files before format v3 kept the assigned profiles (migrated
 /// to `Document::color_profiles` on load).
 pub const PROFILES_KEY: &str = vectorcraft_doc::profiles::LEGACY_PROFILES_KEY;
@@ -37,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Color Settings…",
             ["Edit"],
             Some("Cmd+Shift+K"),
-            "{rgb?: profile, cmyk?: profile, intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted, and a document a policy changed opens with unsaved changes. The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
+            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted, and a document a policy changed opens with unsaved changes. The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
             always,
             color_settings
         ),
@@ -82,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Color",
             [],
             None,
-            "{color (#rrggbbaa and #rgba are refused), to: \"rgb\"|\"cmyk\"|\"gray\"|\"lab\", intent?} → {model, values, hex, lab: [L,a,b], outOfGamut, deltaE}",
+            "{color (#rrggbbaa and #rgba are refused), to: \"rgb\"|\"cmyk\"|\"gray\"|\"lab\"|\"oklch\", intent?} → {model, values, hex, lab: [L,a,b], outOfGamut, deltaE}; oklch values are [L (0..100 %), C, H (0..360°)] of the color's display sRGB (CSS Color 4 OKLCH: https://www.w3.org/TR/css-color-4/#specifying-oklab-oklch), with H 0 for a gray; a color outside sRGB (a Lab color, a CMYK color or an RGB color in a wider working RGB space) is clipped to sRGB first",
             always,
             convert_color
         ),
@@ -100,9 +102,45 @@ pub fn specs() -> Vec<CommandSpec> {
             "Proof Setup",
             ["View", "Proof Setup"],
             None,
-            "{target?: \"workingCmyk\"|\"cmyk:<profile>\"|\"legacyMacRgb\"|\"srgb\"|\"monitorRgb\"|\"protanopia\"|\"deuteranopia\"|\"tritanopia\", intent?, simulatePaper?, proof?: bool (also turn Proof Colors on)} → proof state",
+            "{target?: \"workingCmyk\"|\"cmyk:<profile>\"|\"rgb:<profile>\"|\"legacyMacRgb\"|\"srgb\"|\"monitorRgb\"|\"protanopia\"|\"deuteranopia\"|\"tritanopia\" (cmyk: and rgb: name a CMYK or RGB profile of color.loadProfile or the built-in ones: the device to simulate), intent? (used while preserveNumbers is off), simulatePaper?: bool, preserveNumbers?: bool (Preserve CMYK or RGB Numbers: the colors' numbers in the document's space go to the device unchanged), simulateBlack?: bool (Simulate Black Ink: the device's black shows as the dark gray it prints; simulatePaper does this too; CMYK devices only, as simulatePaper), proof?: bool (also turn Proof Colors on)} → proof state",
             always,
             proof_setup
+        ),
+        cmd!(
+            query "view.proofSetup.save",
+            "Save Proof Setup…",
+            [],
+            None,
+            "{path?: file | name?: a setup in the Proof Setups folder next to the preferences (at most 100 characters and no path characters; exactly one of the two), target?, intent?, simulatePaper?, preserveNumbers?, simulateBlack? (as view.proofSetup; default: the current proof setup's)} write a custom proof setup to a VectorCraft proof setup file (.vcproof, JSON) without changing the proof view. The target must be a device: workingCmyk, cmyk:<profile> or rgb:<profile> → {path, target, intent, simulatePaper, preserveNumbers, simulateBlack}",
+            always,
+            proof_file::save
+        ),
+        cmd!(
+            query "view.proofSetup.load",
+            "Load Proof Setup…",
+            [],
+            None,
+            "{path?: file | name?: a setup in the Proof Setups folder (exactly one of the two)} read a proof setup file of at most 64 KiB that view.proofSetup.save wrote, make it the proof setup and turn Proof Colors on → {path} and the proof state. A file whose device names a profile that is not loaded is refused and nothing changes",
+            always,
+            proof_file::load
+        ),
+        cmd!(
+            query "view.proofSetup.read",
+            "Read Proof Setup",
+            [],
+            None,
+            "{path?: file | name?: a setup in the Proof Setups folder (exactly one of the two)} the settings of a proof setup file, read as view.proofSetup.load reads it, without changing the proof view → {path, target, intent, simulatePaper, preserveNumbers, simulateBlack}",
+            always,
+            proof_file::read
+        ),
+        cmd!(
+            query "view.proofSetup.list",
+            "Saved Proof Setups",
+            [],
+            None,
+            "{} the proof setup files in the Proof Setups folder next to the preferences, by name, at most 100 → {folder (null without the folder), setups: [{name, path}], truncated}",
+            always,
+            proof_file::list
         ),
         cmd!(query "view.proofColors", "Proof Colors", ["View"], None, "{on?: bool (default: toggle)} → proof state", always, |s, p| {
             toggle_view(s, p, "view.proofColors", |v, on| v.proof_colors = on.unwrap_or(!v.proof_colors))
@@ -131,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Overprint Black…",
             ["Edit", "Edit Colors"],
             None,
-            "{remove?: false, percentage?: 100, fill?: true, stroke?: true, includeCmyBlacks?: false, includeSpotBlacks?: false, ids?} make the black fills and/or strokes of the selection (or ids; groups: their contents; type: its characters) overprint, or stop (remove). Black: K ≥ percentage with no C, M or Y (any with includeCmyBlacks), not linked to a spot swatch (unless includeSpotBlacks); a gradient is black when every stop is → {changed: objects}",
+            "{remove?: false, percentage?: 100, fill?: true, stroke?: true, includeCmyBlacks?: false, includeSpotBlacks?: false, ids?} make the black fills and/or strokes of the selection (or ids; groups: their contents; type: its characters; a grayscale or 1-bit image colorized by paint.setFill: its color, as a fill) overprint, or stop (remove). Black: K ≥ percentage with no C, M or Y (any with includeCmyBlacks), not linked to a spot swatch (unless includeSpotBlacks); a gradient is black when every stop is → {changed: objects}",
             has_doc,
             super::overprint::overprint_black
         ),
@@ -261,7 +299,7 @@ fn load_profile(s: &mut Session, p: &Value) -> Result<Value> {
         use_front_profiles(s);
         touch_all(s);
     } else if proof_targets(&info.name) {
-        // A new file of the CMYK profile View → Proof Setup targets: redraw.
+        // A new file of the profile View → Proof Setup targets: redraw.
         touch_all(s);
     } else {
         // Documents behind the front one draw through their own profiles: those assigned it redraw.
@@ -292,7 +330,7 @@ fn remove_profile(s: &mut Session, p: &Value) -> Result<Value> {
     if active.rgb == name || active.cmyk == name {
         use_front_profiles(s);
     }
-    // The CMYK profile View → Proof Setup targets: redraw.
+    // The profile View → Proof Setup targets: redraw.
     if proof_targets(&info.name) {
         touch_all(s);
     }
@@ -311,9 +349,9 @@ fn touch_assigned(s: &mut Session, name: &str) {
     }
 }
 
-/// Whether View → Proof Setup targets the CMYK profile `name`.
+/// Whether View → Proof Setup targets the CMYK or RGB profile `name`.
 fn proof_targets(name: &str) -> bool {
-    matches!(proof::view().setup.target, ProofTarget::Cmyk(t) if t == name)
+    matches!(proof::view().setup.target, ProofTarget::Cmyk(t) | ProofTarget::Rgb(t) if t == name)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -524,16 +562,30 @@ fn mode_converter(mode: ColorMode, intent: Option<Intent>, grays: Grays) -> impl
 }
 
 /// The name and color of each global swatch of `d`, for [`mode_color`].
-fn global_bases(d: &vectorcraft_doc::Document) -> Vec<(String, Color)> {
-    d.swatches_iter().filter_map(|w| Some((w.name.clone(), d.global_color(&w.name)?))).collect()
+fn global_bases(d: &vectorcraft_doc::Document) -> BTreeMap<String, Color> {
+    let mut first = BTreeMap::new();
+    for w in d.swatches_iter() {
+        // An ineligible first record still shadows a later global solid of the same name.
+        first.entry(w.name.as_str()).or_insert(w);
+    }
+    first
+        .into_values()
+        .filter_map(|w| {
+            if !w.global {
+                return None;
+            }
+            let Paint::Solid { color, swatch: None, .. } = &w.paint else { return None };
+            Some((w.name.clone(), d.linked_color(*color, w.spot)))
+        })
+        .collect()
 }
 
 /// The color Document Color Mode gives `col` (swatch link `link`): a tint of a global swatch in
 /// `bases` (already converted) is that swatch's color at its tint; any other color goes through
 /// `conv` ([`mode_converter`]).
-fn mode_color(col: &Color, link: proof::Link, bases: &[(String, Color)], conv: &dyn Fn(&Color) -> Color) -> Color {
-    match link.and_then(|(name, tint)| Some((bases.iter().find(|(n, _)| n == name)?, tint))) {
-        Some(((_, base), tint)) if tint < 1.0 => base.tinted(tint),
+fn mode_color(col: &Color, link: proof::Link, bases: &BTreeMap<String, Color>, conv: &dyn Fn(&Color) -> Color) -> Color {
+    match link.and_then(|(name, tint)| Some((bases.get(name)?, tint))) {
+        Some((base, tint)) if tint < 1.0 => base.tinted(tint),
         _ => conv(col),
     }
 }
@@ -541,10 +593,11 @@ fn mode_color(col: &Color, link: proof::Link, bases: &[(String, Color)], conv: &
 /// Put `d` in color `mode` and, with `convert`, convert every color of its art (opacity masks,
 /// effect colors and the series paints and label styles that graphs keep included), symbols,
 /// graph designs, pattern tiles (the tile that pattern editing's Cancel puts back included),
-/// graphic styles (their effects included), brushes (their art and a Hue Shift key color) and
-/// swatches through the color settings (`intent`, default: theirs) → how many colors of the art
-/// (opacity masks, effect colors and graphs' paints included), symbols, graph designs and pattern
-/// tiles changed; the colors of graphic styles and brushes convert without being counted. Gray
+/// graphic styles (their effects included), brushes (their art and a Hue Shift key color),
+/// character and paragraph styles (their fill and stroke) and swatches through the color settings
+/// (`intent`, default: theirs) → how many colors of the art (opacity masks, effect colors and
+/// graphs' paints included), symbols, graph designs and pattern tiles changed; the colors of
+/// graphic styles, brushes and text styles convert without being counted. Gray
 /// colors stay Gray (they print on the black plate in either mode); RGB grays are colors like any
 /// other and separate through the CMYK profile, unless `grays` puts them on the black plate
 /// ([`mode_converter`]). Lab colors
@@ -556,7 +609,10 @@ pub(crate) fn set_color_mode(d: &mut vectorcraft_doc::Document, mode: ColorMode,
     if !convert {
         return 0;
     }
-    convert_colors(d, &mode_converter(mode, intent, grays))
+    let conv = mode_converter(mode, intent, grays);
+    let changed = convert_colors(d, &conv);
+    convert_style_colors(d, &conv);
+    changed
 }
 
 /// Every color of `d` that [`set_color_mode`] converts, converted with `conv` → how many colors of
@@ -647,8 +703,8 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         vectorcraft_brush::store(d, &brushes);
     }
     // This pass gives tint swatches their converted swatch's color at their tint; the passes above already did the same for the art's tints.
-    d.map_solid_paints(&mut |c, link, tint| match bases.iter().find(|(n, _)| Some(n) == link.as_ref()) {
-        Some((_, base)) if *tint < 1.0 => {
+    d.map_solid_paints(&mut |c, link, tint| match link.as_ref().and_then(|name| bases.get(name)) {
+        Some(base) if *tint < 1.0 => {
             *c = base.tinted(*tint);
             true
         }
@@ -666,7 +722,7 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
 /// from. → a note for each profile, and whether `d` changed.
 pub(crate) fn apply_open_policies(d: &mut vectorcraft_doc::Document) -> (Vec<String>, bool) {
     // Without a choice nothing can fail.
-    apply_open_policies_choosing(d, None).unwrap_or_default()
+    apply_open_policies_choosing(d, None, &cms::working_settings()).unwrap_or_default()
 }
 
 /// What opening a document can ask about its profile (Edit › Color Settings' Ask When Opening
@@ -841,10 +897,14 @@ impl ProfileQuestion {
 /// mismatch choice takes the place of the policy of the document's color mode, and a missing
 /// choice tags the document after the policies ran. A choice for the other kind of question, or
 /// for a document with none, is not used. → as [`apply_open_policies`]; an error when the profile
-/// to assign is not a profile of that model.
-pub(crate) fn apply_open_policies_choosing(d: &mut vectorcraft_doc::Document, choice: Option<&ProfileChoice>) -> Result<(Vec<String>, bool)> {
-    let working = cms::working_settings();
-    let question = ProfileQuestion::of(d, &working);
+/// to assign is not a profile of that model. `working` is the settings snapshot the question is
+/// built from and the policies are read from.
+pub(crate) fn apply_open_policies_choosing(
+    d: &mut vectorcraft_doc::Document,
+    choice: Option<&ProfileChoice>,
+    working: &ColorSettings,
+) -> Result<(Vec<String>, bool)> {
+    let question = ProfileQuestion::of(d, working);
     let choice = choice.filter(|c| question.as_ref().is_some_and(|q| q.issue == c.issue()));
     // A mismatch answer stands in for the policy of the document's color mode.
     let chosen = |model: ColorMode, policy: Policy| -> (Policy, bool) {
@@ -1003,7 +1063,7 @@ impl PasteProfile {
                 if o.keys().any(|k| k != "rgb" && k != "cmyk") {
                     return Err(refuse());
                 }
-                let model = |m: &str| o.get(m).map(&one).transpose();
+                let model = |m: &str| o.get(m).map(one).transpose();
                 Ok(Some(PasteChoice { rgb: model("rgb")?, cmyk: model("cmyk")? }))
             }
             Some(v) => {
@@ -1324,10 +1384,15 @@ fn convert_color(_: &mut Session, p: &Value) -> Result<Value> {
     let intent = intent_param(p, C)?.unwrap_or(c.settings().intent);
     let lab = c.lab(&col);
     let (model, vals) = match text_param(p, "to", C)?.unwrap_or("rgb") {
-        "rgb" => ("rgb", values(&c.convert(&col, Model::Rgb, intent))),
-        "cmyk" => ("cmyk", values(&c.convert(&col, Model::Cmyk, intent))),
-        "gray" | "grayscale" => ("gray", values(&c.convert(&col, Model::Gray, intent))),
-        "lab" => ("lab", vec![lab.l, lab.a, lab.b]),
+        "rgb" => ("rgb", json!(values(&c.convert(&col, Model::Rgb, intent)))),
+        "cmyk" => ("cmyk", json!(values(&c.convert(&col, Model::Cmyk, intent)))),
+        "gray" | "grayscale" => ("gray", json!(values(&c.convert(&col, Model::Gray, intent)))),
+        "lab" => ("lab", json!([lab.l, lab.a, lab.b])),
+        "oklch" => {
+            // RGB numbers past 0..1 ([2, 2, 2]) display clipped, as `hex` reports them.
+            let [l, ch, h] = vectorcraft_color::oklab::to_oklch(c.display_rgb(&col).map(|v| v.clamp(0.0, 1.0)));
+            ("oklch", json!([l * 100.0, ch, h]))
+        }
         other => return Err(bad(C, format!("unknown model `{other}`"))),
     };
     let de = c.gamut_error(&col);
@@ -1392,6 +1457,8 @@ fn view_json(v: &proof::ProofView) -> Value {
         "target": v.setup.target.id(),
         "intent": v.setup.intent.id(),
         "simulatePaper": v.setup.simulate_paper,
+        "preserveNumbers": v.setup.preserve_numbers,
+        "simulateBlack": v.setup.simulate_black,
         "proofColors": v.proof_colors,
         "overprintPreview": v.overprint,
         "separations": v.separations,
@@ -1401,24 +1468,39 @@ fn view_json(v: &proof::ProofView) -> Value {
 fn proof_setup(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "view.proofSetup";
     let mut v = proof::view();
-    if let Some(t) = text_param(p, "target", C)? {
-        let t = ProofTarget::parse(t).ok_or_else(|| bad(C, format!("unknown proof target `{t}`")))?;
-        if let ProofTarget::Cmyk(name) = &t
-            && !cms::profile(name).is_some_and(|k| k.kind == cms::ProfileKind::Cmyk)
-        {
-            return Err(bad(C, format!("unknown CMYK profile `{name}`")));
-        }
-        v.setup.target = t;
-    }
-    if let Some(i) = intent_param(p, C)? {
-        v.setup.intent = i;
-    }
-    v.setup.simulate_paper = switch_or(p, "simulatePaper", v.setup.simulate_paper, C)?;
+    setup_params(p, &mut v.setup, C)?;
     if let Some(on) = on_param(p, "proof", C)? {
         v.proof_colors = on;
     }
     store_view(s, v.clone());
     Ok(view_json(&v))
+}
+
+/// Take the proof setup settings `p` gives (`target`, `intent`, `simulatePaper`, `preserveNumbers`
+/// and `simulateBlack`, as `view.proofSetup` reads them) into `setup`. A `cmyk:` or `rgb:` target
+/// must name a CMYK or RGB profile that is loaded.
+fn setup_params(p: &Value, setup: &mut cms::ProofSetup, cmd: &str) -> Result<()> {
+    if let Some(t) = text_param(p, "target", cmd)? {
+        let t = ProofTarget::parse(t).ok_or_else(|| bad(cmd, format!("unknown proof target `{t}`")))?;
+        if let ProofTarget::Cmyk(name) = &t
+            && !cms::profile(name).is_some_and(|k| k.kind == cms::ProfileKind::Cmyk)
+        {
+            return Err(bad(cmd, format!("unknown CMYK profile `{name}`")));
+        }
+        if let ProofTarget::Rgb(name) = &t
+            && !cms::profile(name).is_some_and(|k| k.kind == cms::ProfileKind::Rgb)
+        {
+            return Err(bad(cmd, format!("unknown RGB profile `{name}`")));
+        }
+        setup.target = t;
+    }
+    if let Some(i) = intent_param(p, cmd)? {
+        setup.intent = i;
+    }
+    setup.simulate_paper = switch_or(p, "simulatePaper", setup.simulate_paper, cmd)?;
+    setup.preserve_numbers = switch_or(p, "preserveNumbers", setup.preserve_numbers, cmd)?;
+    setup.simulate_black = switch_or(p, "simulateBlack", setup.simulate_black, cmd)?;
+    Ok(())
 }
 
 /// Make `v` the proof view and redraw every document. When `v` equals the current view, the view
@@ -1437,6 +1519,13 @@ fn store_view(s: &mut Session, v: proof::ProofView) {
         proof::set_view(v);
         touch_all(s);
     }
+}
+
+/// Turn Overprint Preview on, as `view.overprintPreview` with `on` true does.
+pub(crate) fn turn_on_overprint_preview(s: &mut Session) {
+    let mut v = proof::view();
+    v.overprint = true;
+    store_view(s, v);
 }
 
 fn toggle_view(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut proof::ProofView, Option<bool>)) -> Result<Value> {
@@ -1535,4 +1624,23 @@ fn set_spot(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     Ok(json!({"name": name, "spot": spot}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The policies come from the settings snapshot the question was built from, not from the
+    /// working settings as they are when the policies run.
+    #[test]
+    fn open_policies_use_the_snapshot_they_are_given() {
+        let tagged = |d: &mut vectorcraft_doc::Document| d.color_profiles.rgb = Some(cms::canonical_name(cms::WIDE_GAMUT_RGB).to_string());
+        let snapshot = ColorSettings { rgb_policy: Policy::Off, ..ColorSettings::default() };
+        let mut d = vectorcraft_doc::Document::new(100.0, 100.0);
+        tagged(&mut d);
+        let (notes, changed) = apply_open_policies_choosing(&mut d, None, &snapshot).unwrap();
+        assert!(changed, "the Off policy of the snapshot takes the profile off");
+        assert_eq!(d.color_profiles.rgb, None);
+        assert!(notes.iter().any(|n| n.contains("policy is")), "{notes:?}");
+    }
 }

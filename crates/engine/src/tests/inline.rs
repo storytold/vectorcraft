@@ -2,18 +2,19 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::INLINE_CHAR;
 use vectorcraft_doc::{Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
 
 fn session() -> Session {
     let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    // A fixed created date: two sessions made in different seconds would otherwise differ in it.
+    s.execute("file.new", &json!({"width": 800, "height": 600, "created": 0})).unwrap();
     s
 }
 
@@ -214,7 +215,7 @@ fn art_text(s: &Session, name: &str) -> TextObject {
 }
 
 /// The bounds of the first inline graphic in `t`.
-fn inline_bounds(t: &TextObject) -> Option<vectorcraft_geom::Rect> {
+fn inline_bounds(t: &TextObject) -> Option<craft_geom::Rect> {
     t.runs.iter().find_map(|r| r.inline.as_ref()).unwrap().bounds
 }
 
@@ -357,7 +358,7 @@ fn a_symbol_that_shows_itself_inline_is_an_empty_slot() {
 /// A rectangle `r` filled black, without a stroke.
 fn filled_rect(d: &mut vectorcraft_doc::Document, r: Rect) -> Arc<Node> {
     let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-    Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), look))
+    Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look))
 }
 
 /// An instance of symbol `name` placed by `xf`.
@@ -540,7 +541,7 @@ fn rect_groups(s: &mut Session, groups: usize, each: usize) -> Vec<Vec<NodeId>> 
             let kids: Vec<Arc<Node>> = (0..each)
                 .map(|i| {
                     let r = Rect::new(i as f64 * 6.0, g as f64 * 6.0, i as f64 * 6.0 + 5.0, g as f64 * 6.0 + 5.0);
-                    Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), look.clone()))
+                    Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look.clone()))
                 })
                 .collect();
             ids.push(kids.iter().map(|k| k.id).collect());
@@ -579,6 +580,9 @@ fn same_as_full_pass(full: &mut Session, fast: &mut Session, step: &dyn Fn(&mut 
 /// natural size or anything else a symbol is measured with checks them all.
 #[test]
 fn refreshing_only_changed_trees_matches_the_full_pass() {
+    // Both sessions lay out type, and the test rescans the fonts: a font another test adds between
+    // the full pass and the fast one would change how the type resolves in only one of them.
+    let _fonts = crate::adding_fonts();
     let setup = |s: &mut Session| {
         circle_symbol(s, "Tap", 10.0);
         circle_symbol(s, "Dot", 6.0);

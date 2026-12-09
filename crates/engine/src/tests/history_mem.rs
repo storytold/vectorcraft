@@ -1,9 +1,9 @@
 //! The undo history's memory (#1244): steps keep no lookup tables, unchanged selections are
 //! shared between steps, and past a memory budget the oldest steps go (never the last few).
 
+use craft_geom::shapes;
 use serde_json::json;
-use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::shapes;
+use vectorcraft_doc::{Appearance, Node, NodeId};
 
 use crate::*;
 
@@ -173,6 +173,32 @@ fn an_undo_group_lets_no_other_documents_steps_go_until_it_ends() {
     let lens = undo_lens(&s);
     assert!(lens[0] < before, "the older document's oldest steps went once the scope ended: {lens:?}");
     assert!(history_bytes(&s) <= s.history_budget);
+}
+
+/// A canceled undo group, and a canceled undo scope that joined one, put back an older snapshot:
+/// both advance the document's history restores, as Undo does, and a kept one does not.
+#[test]
+fn canceled_undo_groups_and_scopes_count_as_history_restores() {
+    let mut s = session_with_rects(2);
+    let restores = |s: &Session| s.docs[0].history_restores;
+    s.begin_undo_group();
+    moves(&mut s, 2);
+    s.end_undo_group(false);
+    assert_eq!(restores(&s), 0, "a kept group restores nothing");
+    s.begin_undo_group();
+    moves(&mut s, 2);
+    s.end_undo_group(true);
+    assert_eq!(restores(&s), 1, "a canceled group");
+    s.begin_undo_group();
+    moves(&mut s, 1);
+    let scope = s.begin_undo_scope().unwrap();
+    moves(&mut s, 2);
+    s.end_undo_scope(scope, true);
+    assert_eq!(restores(&s), 2, "a canceled scope that joined the open group");
+    let scope = s.begin_undo_scope().unwrap();
+    s.end_undo_scope(scope, true);
+    assert_eq!(restores(&s), 2, "a canceled scope that made no edit puts back the same snapshot");
+    s.end_undo_group(false);
 }
 
 #[test]
@@ -460,4 +486,70 @@ fn color_mode_paint_snapshots_count_toward_the_history_budget() {
         s.paint.appearance.as_ref().unwrap().effects[0].params["retainedTemplateData"],
         original.appearance.unwrap().effects[0].params["retainedTemplateData"]
     );
+}
+
+/// A step that applies an effect keeps the effect, through undo and redo too. A step named like an
+/// effect by anything else keeps none: a plain edit, an undo group named like the effect, and a
+/// group another command started that an effect only extends.
+#[test]
+fn only_steps_an_effect_records_keep_the_effect() {
+    let mut s = session_with_rects(2);
+    let last = |s: &Session| s.doc().unwrap().history.undo.last().map(|e| (e.label.clone(), e.effect()));
+    assert_eq!(last(&s), Some(("Add".into(), None)), "a plain edit named like Pathfinder › Add");
+    s.execute("effect.apply", &json!({"effect": "stylize.feather"})).unwrap();
+    assert_eq!(last(&s), Some(("Feather".into(), Some("stylize.feather"))));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().history.redo.last().and_then(|e| e.effect()), Some("stylize.feather"), "an undone step");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(last(&s), Some(("Feather".into(), Some("stylize.feather"))), "a redone step");
+    s.begin_named_undo_group(Some("Feather".into()));
+    s.execute("effect.apply", &json!({"effect": "stylize.feather"})).unwrap();
+    s.end_undo_group(false);
+    assert_eq!(last(&s), Some(("Feather".into(), None)), "a group named like the effect");
+    s.begin_undo_group();
+    s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.transform"})).unwrap();
+    s.end_undo_group(false);
+    assert_eq!(last(&s), Some(("Transform".into(), None)), "a group a transform started");
+    // An interaction's step keeps the effect its last preview applied, and none when a later
+    // preview replaced it with another command.
+    s.begin_interaction("Feather").unwrap();
+    s.preview("effect.apply", &json!({"effect": "stylize.feather"})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(last(&s), Some(("Feather".into(), Some("stylize.feather"))), "a kept preview");
+    s.begin_interaction("Transform").unwrap();
+    s.preview("effect.apply", &json!({"effect": "distort.transform"})).unwrap();
+    s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(last(&s), Some(("Transform".into(), None)), "a replaced preview");
+    s.begin_interaction("Feather").unwrap();
+    s.preview("command.batch", &json!({"commands": [{"command": "effect.apply", "params": {"effect": "stylize.feather"}}]})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(last(&s), Some(("Feather".into(), None)), "a batch the preview ran");
+}
+
+/// An `effect.setParams` step keeps the effect it edited only when every target has that effect at
+/// the index: with one target lacking it, the step keeps none, and the target that has it is still
+/// edited.
+#[test]
+fn effect_options_keep_the_effect_only_when_every_target_has_it() {
+    let mut s = session_with_rects(2);
+    let ids: Vec<u64> = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
+    s.execute("effect.apply", &json!({"effect": "stylize.feather", "ids": [ids[0]], "item": null})).unwrap();
+    let last = |s: &Session| s.doc().unwrap().history.undo.last().map(|e| (e.label.clone(), e.effect()));
+    let radius = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        d.node(NodeId(ids[0])).unwrap().appearance.effects[0].params["radius"].as_f64()
+    };
+    s.begin_interaction("Feather").unwrap();
+    s.preview("effect.setParams", &json!({"ids": ids, "item": null, "index": 0, "params": {"radius": 7}})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(last(&s), Some(("Feather".into(), None)), "one target without the effect");
+    assert_eq!(radius(&s), Some(7.0), "the target with the effect is edited");
+    s.execute("effect.apply", &json!({"effect": "stylize.feather", "ids": [ids[1]], "item": null})).unwrap();
+    s.begin_interaction("Feather").unwrap();
+    s.preview("effect.setParams", &json!({"ids": ids, "item": null, "index": 0, "params": {"radius": 9}})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(last(&s), Some(("Feather".into(), Some("stylize.feather"))), "every target with the effect");
+    assert_eq!(radius(&s), Some(9.0));
 }

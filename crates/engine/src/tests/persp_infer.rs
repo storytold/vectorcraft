@@ -2,8 +2,8 @@
 //! gridline intersection moves the active plane through it for now (`perspective.plane.infer`),
 //! the two Perspective Grid Options that turn the targets on and off, and what ends it.
 
+use craft_geom::{Point, Vec2};
 use serde_json::json;
-use vectorcraft_geom::{Point, Vec2};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 

@@ -1,9 +1,9 @@
 //! Graphics on Extrude & Bevel's side: its walls and bevels unrolled flat.
 
+use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::{StrokeLayer, Symbol};
-use vectorcraft_geom::shapes;
 
 use super::super::{EXTRUDE, graphic_frame, graphic_side_size, solid_art_in, validate_three_d_in};
 use super::*;
@@ -180,11 +180,13 @@ fn a_piece_cut_from_a_face_draws_its_own_part() {
             illumination: [1.0; 3],
             normal,
             rgb_gradient: None,
+            highlight: None,
             outline: None,
             side: true,
             away: false,
             end: None,
             surface: Some(vectorcraft_three_d::SurfaceCell { page: square, uv, outward: true }),
+            membrane: None,
             plane: Some(vectorcraft_three_d::DepthPlane { normal, offset, center: Point::ZERO, eye: None }),
             cell: None,
         }

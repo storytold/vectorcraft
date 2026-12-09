@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::{Affine, Point, Rect, Vec2, normalize_deg, union_opt};
+use craft_geom::{Affine, Point, Rect, Vec2, normalize_deg, union_opt};
 
 use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
@@ -43,7 +43,7 @@ impl OrientedBox {
     }
     /// One of the 9 reference points (row-major from the box's own top-left), on the page.
     pub fn reference_point(&self, index: usize) -> Point {
-        self.to_doc() * vectorcraft_geom::reference_point(self.rect, index)
+        self.to_doc() * craft_geom::reference_point(self.rect, index)
     }
     /// The corners on the page: top-left, top-right, bottom-right, bottom-left of the box itself.
     pub fn corners(&self) -> [Point; 4] {
@@ -121,10 +121,16 @@ impl Node {
     pub fn bounds_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool) -> Option<Rect> {
         match &self.kind {
             NodeKind::Group { clip: false, .. } => {
-                let b = self.editing_children().iter().fold(None, |acc, c| union_opt(acc, c.bounds_in(symbols, a, visual)));
-                // The group's own strokes paint around its members (as in `visual_bounds`).
-                let o = if visual { self.appearance.outset() } else { 0.0 };
-                b.map(|b| b.inflate(o, o))
+                // The group's own strokes paint along its members, placed by `a` (as in `visual_bounds`).
+                let stroked = visual && self.appearance.painted_strokes().next().is_some();
+                self.editing_children().iter().fold(None, |acc, c| {
+                    let own = stroked.then(|| {
+                        let mut placed = (**c).clone();
+                        placed.transform(a, false);
+                        placed.painted_by_container(&self.appearance, Some(symbols))
+                    });
+                    union_opt(union_opt(acc, c.bounds_in(symbols, a, visual)), own.flatten())
+                })
             }
             NodeKind::Group { children, clip: true } => {
                 let clip = children.first()?;
@@ -176,7 +182,7 @@ impl Document {
 mod tests {
     use super::*;
     use crate::Appearance;
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
