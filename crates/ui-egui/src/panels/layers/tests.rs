@@ -1761,6 +1761,32 @@ fn delete_with_a_blend_and_a_guide_selected_deletes_both() {
     assert!(doc.node(layer).is_some(), "Delete keeps the layer");
 }
 
+/// With a blend, a ruler guide and other art selected, and no row highlighted, Delete in the rows
+/// deletes the blend and the guide the rows show, and leaves the other art.
+#[test]
+fn delete_with_a_blend_and_a_guide_selected_keeps_other_selected_art() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    let rect = NodeId(app.run("shape.rectangle", json!({"x": 100, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.add", json!({"ids": [blend.0]})).unwrap();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let rows = DocLayers::new(&app, app.session.active().unwrap()).selection().layers;
+    assert!(rows.contains(&RowId::Spine(blend)) && rows.contains(&RowId::Guide(0)), "{rows:?}");
+    assert!(!rows.contains(&RowId::Node(rect)), "{rows:?}");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend");
+    assert!(doc.ruler_guides().is_empty(), "Delete deletes the guide");
+    assert!(doc.node(rect).is_some(), "the rectangle the rows don't show stays");
+}
+
 /// In isolation mode, Delete Selection with a ruler guide selected and no row highlighted deletes
 /// nothing outside the isolated art: the guide and the art stay.
 #[test]
