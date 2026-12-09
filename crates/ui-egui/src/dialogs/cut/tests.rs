@@ -672,9 +672,25 @@ fn the_replace_question_checks_the_document_the_program_was_made_from() {
 #[test]
 fn a_file_or_device_name_is_sent_to_as_typed() {
     let mut f = DialogFields::from_pairs([("connection", "file"), ("devicePath", "job.plt ")]);
-    assert_eq!(connection(&f), Ok(vectorcraft_cut::device::Connection::File { path: "job.plt ".into() }));
+    assert_eq!(connection(&Catalog::default(), &f), Ok(vectorcraft_cut::device::Connection::File { path: "job.plt ".into() }));
     f.set("devicePath", "  ");
-    assert_eq!(connection(&f), Err("enter the file or device to send the job to".to_string()));
+    assert_eq!(connection(&Catalog::default(), &f), Err("enter the file or device to send the job to".to_string()));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn send_with_no_usb_cutter_chosen_goes_to_the_cutter_of_the_machine() {
+    use vectorcraft_cut::device::Connection;
+    let catalog = Catalog::read(&Session::new().execute("cut.machines", &json!({})).unwrap());
+    let usb = |machine: Option<&str>| Connection::Usb { location: None, machine: machine.map(str::to_string) };
+    let mut f = DialogFields::from_pairs([("connection", "usb"), ("usbDevice", "first"), ("machine", "roland-gx-24")]);
+    assert_eq!(connection(&catalog, &f), Ok(usb(Some("roland-gx-24"))));
+    // With no machine chosen, the job is written for the first machine, and Send looks for its cutter.
+    f.remove("machine");
+    assert_eq!(connection(&catalog, &f), Ok(usb(Some("generic-hpgl"))));
+    // A chosen cutter is sent to as it is.
+    f.set("usbDevice", "1-7");
+    assert_eq!(connection(&catalog, &f), Ok(Connection::Usb { location: Some("1-7".to_string()), machine: Some("generic-hpgl".to_string()) }));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -689,11 +705,11 @@ fn usb_is_offered_and_taken_by_default_only_where_the_build_sends_to_usb() {
     let saved = DialogFields::from_pairs([("connection", "usb")]);
     assert_eq!(connection_kind(&saved), "usb");
     let sent = if usb {
-        Ok(vectorcraft_cut::device::Connection::Usb { location: None })
+        Ok(vectorcraft_cut::device::Connection::Usb { location: None, machine: None })
     } else {
         Err("USB cutters are not available on this system: choose another connection".to_string())
     };
-    assert_eq!(connection(&saved), sent);
+    assert_eq!(connection(&Catalog::default(), &saved), sent);
     let network = DialogFields::from_pairs([("connection", "network")]);
     assert_eq!(connection_kind(&network), "network");
     let rows = connection_rows(&Catalog::default(), &none);
