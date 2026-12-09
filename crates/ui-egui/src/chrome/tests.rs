@@ -110,12 +110,18 @@ impl Shown {
         self.find(label).unwrap_or_else(|| panic!("no {label:?} in {:?}", self.names()))
     }
 
-    /// The first node of the latest frame whose name starts with `prefix`, a control before a label.
-    fn starting(&self, prefix: &str) -> Option<Target> {
+    /// The named control in the window's title bar. The Tools panel can have a control with the same name.
+    fn app_bar_control(&self, prefix: &str) -> Option<Target> {
         let tree = self.fixture.tree();
-        let named: Vec<_> = tree.keys().into_iter().filter(|key| tree.name_of(*key).is_some_and(|name| name.starts_with(prefix))).collect();
-        let first = named.iter().find(|key| tree.role_of(**key) != Some(Role::LABEL)).or(named.first());
-        first.and_then(|key| self.fixture.target(*key))
+        let ctx = self.fixture.ctx();
+        let window = ctx.content_rect();
+        let title_height = craft::ui::runtime::env::Env::of_root(ctx).tokens.size.bar.title;
+        let title_bar = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), title_height));
+        tree.keys()
+            .into_iter()
+            .filter(|key| tree.role_of(*key) != Some(Role::LABEL) && tree.name_of(*key).is_some_and(|name| name.starts_with(prefix)))
+            .filter_map(|key| self.fixture.target(key))
+            .find(|target| title_bar.contains(target.rect.center()))
     }
 
     /// The names the latest frame gives screen readers.
@@ -182,6 +188,182 @@ impl Shown {
     fn checked(&self, target: &Target) -> bool {
         self.tree().toggled_of(target.node) == Some(Mixed::Same(true))
     }
+}
+
+/// #8687: the framework buttons and the shared menu run the existing commands, retain their live accessible
+/// state, and leave the document, selection, history, tool, view and unconfirmed pixel options untouched.
+#[test]
+fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
+    let mut bar = status_readout_app();
+    bar.room(egui::vec2(2200.0, 300.0));
+    let (document, selection, history, tool, camera) = {
+        let mut app = bar.app();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap();
+        app.ui.view.smart_guides = false;
+        app.ui.view.snap_to_point = false;
+        app.ui.view.snap_to_grid = false;
+        app.ui.view.snap_to_pixel = false;
+        app.ui.view.snap_to_glyph = false;
+        app.run("prefs.set", json!({"key": "alignmentGuides", "value": true})).unwrap();
+        let st = app.session.active().unwrap();
+        (
+            json!(st.doc.as_ref()),
+            st.selection.clone(),
+            (st.history.undo.len(), st.history.redo.len()),
+            app.session.tool_id().to_owned(),
+            app.view().map(|v| (v.zoom, v.rotation)),
+        )
+    };
+    for (name, command) in [("Smart Guides", "view.smartGuides"), ("Snap to Point", "view.snapToPoint"), ("Snap to Grid", "view.snapToGrid")] {
+        let button = bar.settle().named(name);
+        assert_eq!(bar.tree().role_of(button.node), Some(Role::BUTTON));
+        // Native IconButton exposes its active state as pressed/toggled through its BUTTON role.
+        assert_eq!(bar.tree().toggled_of(button.node), Some(Mixed::Same(false)));
+        let before = bar.app().run_count;
+        bar.click_on(&button).settle();
+        assert_eq!(bar.app().run_count, before + 1, "direct {name} uses the existing command entry");
+        assert_eq!(crate::menus::checked(&bar.app(), command, &json!({})), Some(true));
+        let button = bar.named(name);
+        assert_eq!(bar.tree().toggled_of(button.node), Some(Mixed::Same(true)));
+        crate::menus::invoke(&mut bar.app(), command, json!({}));
+        let button = bar.settle().named(name);
+        assert_eq!(bar.tree().toggled_of(button.node), Some(Mixed::Same(false)), "reverse commands refresh the live button");
+    }
+    for (name, command) in [
+        ("Smart Guides", "view.smartGuides"),
+        ("Snap to Point", "view.snapToPoint"),
+        ("Snap to Grid", "view.snapToGrid"),
+        ("Snap to Pixel", "view.snapToPixel"),
+        ("Snap to Glyph", "view.snapToGlyph"),
+    ] {
+        bar.click("Snapping").settle();
+        // The menu follows the direct buttons in the tree; select the checked menu row by role.
+        let row = review_8687_menu_row(&bar, name);
+        assert!(!bar.checked(&row));
+        let before = bar.app().run_count;
+        bar.click_on(&row).settle();
+        assert_eq!(bar.app().run_count, before + 1, "menu {name} uses the existing command entry");
+        assert_eq!(crate::menus::checked(&bar.app(), command, &json!({})), Some(true));
+        bar.key(egui::Key::Escape);
+        crate::menus::invoke(&mut bar.app(), command, json!({}));
+        bar.settle().click("Snapping").settle();
+        assert!(!bar.checked(&review_8687_menu_row(&bar, name)), "menu rereads external command state");
+        bar.key(egui::Key::Escape);
+    }
+    bar.click("Snapping").settle();
+    let preferences = {
+        let app = bar.app();
+        [
+            ("Alignment Guides", app.session.prefs.alignment_guides),
+            ("Snap to Tangent", app.session.prefs.snap_tangent),
+            ("Snap to Perpendicular", app.session.prefs.snap_perpendicular),
+        ]
+    };
+    for (name, on) in preferences {
+        assert_eq!(bar.checked(&review_8687_menu_row(&bar, name)), on);
+    }
+    let row = review_8687_menu_row(&bar, "Alignment Guides");
+    let before = bar.app().run_count;
+    bar.click_on(&row).settle();
+    assert_eq!(bar.app().run_count, before + 1);
+    assert!(!bar.app().session.prefs.alignment_guides);
+    bar.key(egui::Key::Escape).click("Snapping").settle();
+    let pixel = bar.app().session.prefs.pixel_snap;
+    bar.click(tl!("Pixel Snapping Options…")).settle();
+    {
+        let app = bar.app();
+        let dialogs = app.dialogs().expect("the native dialog host");
+        let id = craft::ui::dialog::dialog_id(crate::dialogs::pixel_snap_options::KIND);
+        dialogs.with(|host| {
+            let dialog = host.open_dialogs().into_iter().find(|dialog| dialog.id == id).expect("the existing Pixel Snapping Options dialog");
+            assert_eq!(dialog.key.as_deref(), Some(crate::dialogs::pixel_snap_options::KIND));
+            assert_eq!(dialog.fields, Some(json!({"drawing": pixel.drawing, "moving": pixel.moving, "scaling": pixel.scaling})));
+            assert!(host.cancel_by_id(bar.fixture.ctx(), id));
+            assert!(!host.open_dialogs().iter().any(|dialog| dialog.id == id));
+        });
+        assert_eq!(app.session.prefs.pixel_snap, pixel, "closing without OK changes no option");
+        let st = app.session.active().unwrap();
+        assert_eq!(json!(st.doc.as_ref()), document);
+        assert_eq!(st.selection, selection);
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), history);
+        assert_eq!(app.session.tool_id(), tool);
+        assert_eq!(app.view().map(|v| (v.zoom, v.rotation)), camera);
+    }
+}
+
+fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
+    let tree = bar.tree();
+    let rows: Vec<_> = tree
+        .keys()
+        .into_iter()
+        .filter(|key| tree.role_of(*key) == Some(Role::MENU_ITEM_CHECK_BOX))
+        .filter(|key| tree.name_of(*key) == Some(name) && tree.toggled_of(*key).is_some())
+        .collect();
+    assert_eq!(rows.len(), 1, "one live checked menu row named {name}");
+    bar.fixture.target(rows[0]).unwrap()
+}
+
+/// #8687: fit ranks replace raw pixel reservations. The direct group leaves whole, then the menu, while current
+/// main's navigation, info, message and higher-priority readouts keep their places and controls stay in the bar.
+#[test]
+fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
+    let mut bar = status_readout_app();
+    bar.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
+    let mut stages = Vec::new();
+    let (mut message_origin, mut info_origin) = (None, None);
+    for width in (400..=2200).rev().step_by(10).map(|w| w as f32) {
+        bar.room(egui::vec2(width, 300.0)).settle();
+        let direct: Vec<_> = ["Smart Guides", "Snap to Point", "Snap to Grid"].into_iter().filter_map(|name| bar.find(name)).collect();
+        let menu = bar.find("Snapping");
+        assert!(direct.is_empty() || direct.len() == 3, "the direct group remains whole at {width}");
+        let stage = if !direct.is_empty() {
+            2
+        } else if menu.is_some() {
+            1
+        } else {
+            0
+        };
+        assert!(stage != 2 || menu.is_some(), "full includes Snapping");
+        if let Some(previous) = stages.last() {
+            assert!(stage <= *previous, "controls cannot return as the bar narrows");
+        }
+        if stages.last() != Some(&stage) {
+            stages.push(stage);
+        }
+        let texts = bar.texts();
+        let message = status_text(&texts, "Saved recovery data");
+        let info = status_text(&texts, "Selection");
+        let controls_band = bar.find("Zoom").unwrap().rect.union(bar.find("Rotation").unwrap().rect);
+        assert!(message.bounds.left() >= info.bounds.right());
+        for (origin, at) in [(&mut message_origin, message.at), (&mut info_origin, info.at)] {
+            if let Some(first) = *origin {
+                assert_eq!(at, first, "snapping cannot displace core status content");
+            } else {
+                *origin = Some(at);
+            }
+        }
+        for name in ["Zoom", "Rotation", "First Artboard", "Previous Artboard", "Next Artboard", "Last Artboard"] {
+            assert!(bar.find(name).is_some(), "{name} remains at {width}");
+        }
+        let mut rects = Vec::new();
+        for target in direct.into_iter().chain(menu) {
+            let rect = target.rect;
+            assert!(rect.left() >= info.bounds.right() && rect.right() <= width);
+            assert!(rect.top() >= controls_band.top() && rect.bottom() <= controls_band.bottom(), "closed controls stay in the status bar's row");
+            assert!(!rect.intersects(message.bounds), "controls leave the message its own rectangle");
+            assert!(rects.iter().all(|old: &egui::Rect| !old.intersects(rect)), "controls do not overlap");
+            rects.push(rect);
+        }
+        for field in texts.iter().filter(|t| t.text.starts_with("X:") || t.text.starts_with("Y:") || t.text.starts_with("render")) {
+            assert!(field.bounds.left() >= info.bounds.right());
+            assert!(!field.bounds.intersects(message.bounds));
+            assert!(rects.iter().all(|r| !r.intersects(field.bounds)));
+        }
+        if stage == 0 {
+            break;
+        }
+    }
+    assert_eq!(stages, [2, 1, 0], "real frames reach full, dropdown-only, then omitted");
 }
 
 /// A tab dropped on the strip lands at an index among all the open documents: the documents without a tab (the
@@ -261,8 +443,7 @@ fn hints_name_keys_as_the_menus_do() {
 }
 
 /// As the window narrows, the app bar gives up its right-hand controls one at a time, each before the one after it:
-/// Discord, Explore tutorials, Arrange Documents, the search and last the workspace switcher; each keeps its whole width
-/// until it goes. Whatever shows lies inside the window. Safe Mode's rows are in `tests/safe_mode.rs`, whose
+/// Discord, the search and last the workspace switcher; each keeps its whole width until it goes. Whatever shows lies inside the window. Safe Mode's rows are in `tests/safe_mode.rs`, whose
 /// process owns the Safe Mode switch.
 #[test]
 fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
@@ -270,15 +451,14 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     let app = crate::VectorcraftApp::new(Session::new(), Default::default());
     // The bar is the shell's title bar, which only the whole window's frame draws.
     let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), |app, ui| app.ui(ui));
-    // PLAN: shell-w9 builds Explore tutorials as `IconButton::command(.., "window.learn")`, whose command label is "Learn"; the button keeps production's name "Explore tutorials".
     // In the order the bar gives them up; the search's name goes on with its chord.
-    let controls = ["Discord", "Explore tutorials", "Arrange Documents", "Search commands", "Choose a workspace"];
+    let controls = ["Discord", "Search commands", "Choose a workspace"];
     let mut before: Option<Vec<bool>> = None;
     let mut search_widths = vec![];
     for width in (30..=160).rev().map(|w| w as f32 * 10.0) {
         bar.room(egui::vec2(width, 600.0));
         bar.frame(Vec::new()).frame(Vec::new());
-        let shown: Vec<Option<Target>> = controls.iter().map(|c| bar.starting(c)).collect();
+        let shown: Vec<Option<Target>> = controls.iter().map(|c| bar.app_bar_control(c)).collect();
         for (control, target) in controls.iter().zip(&shown) {
             if let Some(t) = target {
                 assert!(t.rect.left() >= 0.0 && t.rect.right() <= width, "{width}: {control} at {:?} lies inside the window", t.rect);
@@ -290,13 +470,116 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
         if let Some(before) = &before {
             assert!(on.iter().zip(before).all(|(now, was)| !now || *was), "{width}: a control came back as the window narrowed: {on:?}");
         }
-        if let Some(search) = shown[3] {
+        if let Some(search) = shown[1] {
             search_widths.push(search.rect.width());
         }
         before = Some(on);
     }
     let (widest, narrowest) = (search_widths.first().copied(), search_widths.last().copied());
-    assert!(widest.zip(narrowest).is_some_and(|(w, n)| n >= w - 0.5), "the search field keeps its width until it goes: {search_widths:?}");
+    assert!(widest.zip(narrowest).is_some_and(|(w, n)| n >= w - 0.5), "the search keeps its width until it goes: {search_widths:?}");
+}
+
+/// A click on the title bar's Close caption button asks the window to close, and the close reaches the app's close guard
+/// as an OS close does: with a modified document the window stays and the Unsaved Changes question shows.
+#[test]
+fn the_title_bars_close_button_closes_the_window() {
+    use craft::window::policy::{Backend, Desktop, Frame, Os, Runtime, TitleBarPref, WindowKind, decide};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    // The window the desktop host opens on Windows: decorations off, and the title bar draws the caption buttons.
+    let desktop = Desktop::detect(Backend::X11);
+    let decision = decide(Os::Windows, Runtime::Native, Backend::X11, &desktop, WindowKind::Main, TitleBarPref::Integrated, None);
+    assert!(matches!(decision.frame, Frame::Integrated(_)), "{:?}", decision.frame);
+    let ctx = egui::Context::default();
+    craft::ui::shell::embed::install(&ctx, craft::ui::testing::install_spec().frame(decision), &crate::ui_fonts()).expect("the runtime installs");
+    craft::ui::testing::windows::set_os(&ctx, Os::Windows);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(vectorcraft_doc::Document::new(612.0, 792.0), None);
+    app.sync_views();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    let room = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 600.0));
+    let frame = |app: &mut crate::VectorcraftApp, events: Vec<egui::Event>| {
+        let out = crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(room), events, ..Default::default() });
+        out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|root| root.commands.contains(&egui::ViewportCommand::Close))
+    };
+    // The Close button sits at the bar's right end, flush with the window's top right corner.
+    let at = egui::pos2(room.right() - 4.0, 4.0);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut closed = false;
+    for events in [vec![], vec![], vec![egui::Event::PointerMoved(at)]] {
+        closed |= frame(&mut app, events);
+    }
+    assert!(!closed, "no close before the click");
+    for events in [vec![button(true)], vec![button(false)], vec![]] {
+        closed |= frame(&mut app, events);
+    }
+    assert!(closed, "the Close caption button asks the main window to close");
+    // The host answers the close with the window's close event, which `embed::logic` takes to the app's close guard.
+    let mut raw = egui::RawInput { screen_rect: Some(room), ..Default::default() };
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    let mut decision = None;
+    ctx.run_ui(raw, |ui| {
+        app.ui(ui);
+        craft::ui::shell::embed::logic(ui.ctx(), || {
+            let answer = app.close_decision();
+            decision = Some(answer);
+            answer
+        });
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(decision, Some(craft::ui::shell::embed::CloseDecision::Hold), "the modified document keeps the window open");
+    let asks = app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.get::<craft::ui::dialog::HostedUnsavedChangesDialog>().is_some()));
+    assert!(asks, "the close asks about the modified document");
+}
+
+/// The app bar's right-hand controls stand at least `space.gap.item` apart, the gap between neighboring controls in a
+/// bar, so a hovered control's highlight does not touch the one beside it.
+#[test]
+fn the_app_bar_keeps_its_right_hand_controls_an_item_gap_apart() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let gap = Rc::new(std::cell::Cell::new(0.0_f32));
+    let read = Rc::clone(&gap);
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), move |app, ui| {
+        read.set(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
+        app.ui(ui);
+    });
+    bar.frame(Vec::new()).frame(Vec::new());
+    assert!(gap.get() > 0.0, "the item gap is read from the theme");
+    let controls = ["Discord", "Search commands", "Choose a workspace"];
+    let rects: Vec<egui::Rect> = controls.iter().map(|c| bar.app_bar_control(c).unwrap_or_else(|| panic!("{c} shows")).rect).collect();
+    for pair in rects.windows(2) {
+        let between = pair[1].left() - pair[0].right();
+        assert!(between >= gap.get() - 0.5, "neighboring controls {pair:?} are {between} apart, under the item gap {}", gap.get());
+    }
+}
+
+/// The app bar's Home is a small control (`size.control.sm` high), and each menu title keeps `space.pad.control`
+/// between its text and the edges of its highlight.
+#[test]
+fn the_app_bar_home_is_small_and_menu_titles_pad_their_text() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let read = Rc::new(std::cell::Cell::new((0.0_f32, 0.0_f32)));
+    let set = Rc::clone(&read);
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), move |app, ui| {
+        let tokens = &craft::ui::runtime::env::Env::of(ui).tokens;
+        set.set((tokens.size.control.sm, tokens.space.pad.control));
+        app.ui(ui);
+    });
+    bar.frame(Vec::new()).frame(Vec::new());
+    let (small, pad) = read.get();
+    assert!(small > 0.0 && pad > 0.0, "the sizes are read from the theme");
+    let home = bar.app_bar_control("Home").unwrap_or_else(|| panic!("Home shows in {:?}", bar.names())).rect;
+    assert!(home.height() <= small + 0.5, "Home is {} high, over the small control height {small}", home.height());
+    let texts = bar.texts();
+    for title in ["File", "Edit", "Object"] {
+        let rect = bar.find(title).unwrap_or_else(|| panic!("{title} shows in {:?}", bar.names())).rect;
+        let text =
+            texts.iter().find(|t| t.text == title && rect.contains(t.bounds.center())).unwrap_or_else(|| panic!("{title}'s text in {texts:?}"));
+        let (left, right) = (text.bounds.left() - rect.left(), rect.right() - text.bounds.right());
+        assert!(left >= pad - 0.5 && right >= pad - 0.5, "{title}'s text is {left} and {right} from its edges, under {pad}");
+    }
 }
 
 /// A text the status bar painted, with where it lies.
@@ -348,8 +631,8 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
     ] {
         let (x_value, y_value) = {
             let mut app = bar.app();
-            app.perf = crate::Perf { render_ms: render, frame_ms: frame, fps };
-            app.hover_doc = Some(vectorcraft_geom::Point::new(x, y));
+            app.perf = crate::Perf { render_ms: render, frame_ms: frame, fps, ..Default::default() };
+            app.hover_doc = Some(craft_geom::Point::new(x, y));
             (app.session.general_unit().readout(x), app.session.general_unit().readout(y))
         };
         let texts = status_readout_frame(&mut bar);
@@ -370,6 +653,7 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
             })
             .collect();
         fields.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+        assert_eq!(fields.len(), 5, "{fields:?}");
         assert!(fields.windows(2).all(|w| w[0].bounds.right() <= w[1].bounds.left()), "a readout overlaps the next: {fields:?}");
         let lefts = ["Saved recovery data", "render", "ui ", fps_text.as_str(), "X:", "Y:"].map(|p| status_text(&texts, p).at.x);
         if let Some(first) = baseline {
@@ -389,7 +673,7 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
 fn status_messages_keep_their_origin_when_the_pointer_enters_and_leaves() {
     let mut bar = status_readout_app();
     let mut first = None;
-    for hover in [None, Some(vectorcraft_geom::Point::new(7.0, 5.0)), None] {
+    for hover in [None, Some(craft_geom::Point::new(7.0, 5.0)), None] {
         bar.app().hover_doc = hover;
         let texts = status_readout_frame(&mut bar);
         let left = status_text(&texts, "Saved recovery data").at.x;
@@ -502,6 +786,59 @@ fn german_script_status_preserves_authored_error_and_translates_native_error() {
     assert_eq!(app.session.script_authored_failure(), None);
 }
 
+/// A plug-in run's notice shows in the status bar after the plug-in's name once its output is
+/// applied: the words around it are translated and the notice itself never is, even when it reads
+/// like one of the app's own messages. A run whose output is refused shows no notice, and the next
+/// status message replaces the notice.
+#[test]
+fn plugin_notice_shows_after_the_plug_in_s_name_and_is_never_translated() {
+    use vectorcraft_plugins::wat as tpl;
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let install = |app: &mut crate::VectorcraftApp, id: &str, output: &str| {
+        let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), output)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module), "replace": true})).unwrap();
+    };
+    let id = "test.ui.notice";
+    install(&mut app, id, r#"{"objects":[],"notice":"invalid array length"}"#);
+    let r = app.run("plugin.run", json!({"id": id})).unwrap();
+    assert_eq!(r["notice"], json!("invalid array length"));
+    assert_eq!(app.ui.status, format!("Plug-in “Test {id}”: invalid array length"));
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").expect("de registered"));
+    assert_eq!(super::status_bar::status_message(&app), format!("Plug-in „Test {id}“: invalid array length"));
+    // The same words as an ordinary message are translated.
+    app.status("invalid array length");
+    assert_eq!(super::status_bar::status_message(&app), "ungültige Array-Länge");
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    // An output refused for its notice shows no notice.
+    let bad = "test.ui.notice.bad";
+    install(&mut app, bad, r#"{"objects":[],"notice":"\u0007"}"#);
+    app.status("");
+    assert!(app.run("plugin.run", json!({"id": bad})).is_err());
+    assert!(!app.ui.status.starts_with("Plug-in “"), "{}", app.ui.status);
+    // A plug-in step of a batch, as an action plays it, shows its notice too.
+    app.status("");
+    app.replay("command.batch", json!({"commands": [{"command": "plugin.run", "params": {"id": id}}, {"command": "select.none"}]})).unwrap();
+    assert_eq!(app.ui.status, format!("Plug-in “Test {id}”: invalid array length"));
+    // A batch without a plug-in step leaves the status bar as it is.
+    app.status("kept");
+    app.run("command.batch", json!({"commands": [{"command": "select.none"}]})).unwrap();
+    assert_eq!(app.ui.status, "kept");
+    // The notice keeps the plug-in's name when a later step of the batch removes the plug-in.
+    app.status("");
+    let run_and_remove = json!({"commands": [{"command": "plugin.run", "params": {"id": id}}, {"command": "plugin.remove", "params": {"id": id}}]});
+    app.run("command.batch", run_and_remove).unwrap();
+    assert!(vectorcraft_plugins::registry::get(id).is_none());
+    assert_eq!(app.ui.status, format!("Plug-in “Test {id}”: invalid array length"));
+    // A name's closing ellipsis is dropped, and a name that is only an ellipsis shows the plug-in's id.
+    for (name, shown) in [("Resize…", "Resize"), (" … ", id)] {
+        let r = json!({"plugin": id, "ids": [], "notice": "done", "pluginName": name});
+        crate::plugin_runs::show_notice(&mut app, "plugin.run", &r);
+        assert_eq!(app.ui.status, format!("Plug-in “{shown}”: done"));
+    }
+    app.run("plugin.remove", json!({"id": bad})).unwrap();
+}
+
 /// The message of an open that starts with a line about its linked files lists the open's notes on
 /// hover and for screen readers, in a wide and in a narrow window. A later message leaves the list
 /// out.
@@ -528,11 +865,27 @@ fn combined_open_and_link_status_lists_notes_on_hover_and_for_accessibility() {
     assert!(!described.as_deref().is_some_and(|d| d.contains("• ")) && shown.is_empty(), "a later message lists nothing: {described:?} {shown:?}");
 }
 
+/// While Cmd/Ctrl is held, Current Tool names the selection tool a press would borrow: Direct
+/// Selection with the Selection tool chosen, and the Selection tool again once the key is let go.
+#[test]
+fn current_tool_names_the_selection_tool_cmd_lends() {
+    let bar = status_readout_app();
+    let app = bar.app();
+    let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    assert_eq!(app.session.tool_id(), "selection");
+    assert_eq!(super::status_bar::info_text(&app, &cmd).0, "Direct Selection");
+    assert_eq!(super::status_bar::info_text(&app, &Default::default()).0, "Selection");
+}
+
 /// The status bar's info field shows the readout `view.statusBarShow` chooses: the navigator's
 /// artboard name, the tool in use, the date and time, the undo and redo counts, or the document's
 /// color profile.
 #[test]
 fn the_status_bar_info_field_shows_the_chosen_readout() {
+    // Assigning a profile to the front document changes the process's active color settings.
+    if !crate::testing::in_own_process("chrome::tests::the_status_bar_info_field_shows_the_chosen_readout") {
+        return;
+    }
     let mut bar = status_readout_app();
     let texts = status_readout_frame(&mut bar);
     assert!(texts.iter().any(|t| t.text == "Selection"), "Current Tool by default: {texts:?}");
@@ -564,7 +917,7 @@ fn the_status_bar_info_field_shows_the_chosen_readout() {
     // The labels take the UI language's colon (#7991).
     let fr = crate::i18n::Lang::from_code("fr").unwrap();
     crate::i18n::set_current(fr);
-    let (french, _) = super::status_bar::info_text(&bar.app());
+    let (french, _) = super::status_bar::info_text(&bar.app(), &Default::default());
     crate::i18n::set_current(crate::i18n::Lang::EN);
     assert_eq!(french, format!("{}\u{a0}: {before}  {}\u{a0}: 1", crate::i18n::tr(fr, "Undos"), crate::i18n::tr(fr, "Redos")));
 
@@ -653,6 +1006,47 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     );
 }
 
+/// The status bar's Rotation box shows the view's angle: a preset angle shows its row's label, an angle between the
+/// presets shows rounded to a whole degree, and a pick from the list still turns the view.
+#[test]
+fn the_status_bar_rotation_box_shows_the_view_angle() {
+    let mut bar = status_readout_app();
+    let rotation = |bar: &mut Shown, angle: f64| {
+        bar.app().run("view.rotate", json!({ "angle": angle })).unwrap();
+        let rotation = bar.settle().find("Rotation").unwrap_or_else(|| panic!("the status bar has the Rotation box"));
+        let value = bar.tree().value_of(rotation.node).map(str::to_owned);
+        (rotation, value)
+    };
+    for (angle, shown) in [(17.0, "17°"), (37.4, "37°"), (-0.3, "0°"), (-122.6, "-123°")] {
+        let (_, value) = rotation(&mut bar, angle);
+        assert_eq!(value.as_deref(), Some(shown), "the box at {angle}°");
+        assert!(bar.texts().iter().any(|t| t.text == shown), "the box draws {shown}");
+    }
+    let (_, value) = rotation(&mut bar, 45.0);
+    assert_eq!(value.as_deref(), Some("45°"));
+    // From an angle between the presets, the list still turns the view to the row picked.
+    let (opener, _) = rotation(&mut bar, 17.0);
+    bar.click_on(&opener).settle();
+    bar.click("-45°").settle();
+    assert_eq!(bar.app().view().map(|v| v.rotation), Some(-45.0));
+    let rotation = bar.find("Rotation").unwrap_or_else(|| panic!("the status bar has the Rotation box"));
+    assert_eq!(bar.tree().value_of(rotation.node), Some("-45°"));
+}
+
+#[test]
+fn the_status_bar_rotation_picker_requires_a_document_view() {
+    let mut bar = status_readout_app();
+    bar.app().run("file.close", json!({})).unwrap();
+    assert!(bar.app().view().is_none());
+    bar.settle().click("Rotation").settle();
+    assert!(bar.find("-45°").is_none(), "the picker stays closed without a view");
+
+    bar.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    bar.settle().click("Rotation").settle();
+    bar.click("-45°").settle();
+    assert_eq!(bar.app().view().map(|v| v.rotation), Some(-45.0));
+}
+
 /// While background work runs the status bar shows it where the message was, with the count of the jobs after the
 /// first, and the message of the work's result takes the same place when it ends. Screen readers find the progress.
 #[test]
@@ -696,7 +1090,7 @@ fn background_activity_keeps_the_status_message_origin() {
 /// Artboard navigation updates the active artboard and fitted view together.
 #[test]
 fn the_artboard_navigator_goes_to_artboards_and_fitting_shows_the_current_one() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     // Three 200 × 100 artboards in a row, centred at x = 100, 320 and 540.
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
@@ -723,7 +1117,8 @@ fn the_artboard_navigator_goes_to_artboards_and_fitting_shows_the_current_one() 
     assert_eq!(at(&mut bar), (1, Point::new(320.0, 50.0)));
     bar.app().run("view.actualSize", json!({})).unwrap();
     let center = at(&mut bar).1;
-    assert_eq!((center, bar.app().view().unwrap().zoom), (Point::new(320.0, 50.0), 1.0));
+    let baseline = crate::state::zoom_baseline(bar.app().print_ppi());
+    assert_eq!((center, bar.app().view().unwrap().zoom), (Point::new(320.0, 50.0), baseline));
     bar.click("First Artboard");
     assert_eq!(at(&mut bar), (0, Point::new(100.0, 50.0)), "first");
     // The command also takes an index, clamped to the last artboard.
@@ -740,6 +1135,28 @@ fn set_zoom_100_matches_actual_size_with_display_print_size() {
     app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": true})).unwrap();
     app.run("view.setZoom", json!({"zoom": 100})).unwrap();
     assert!((app.view().unwrap().zoom - 96.0 / 72.0).abs() < 1e-12);
+}
+
+/// At UI Scaling 150% the zoom field shows the zoom `view.setZoom` set, and a zoom typed into it is the zoom the view
+/// gets, as at 100%: 200% gives the view the zoom `view.setZoom` gives for 200%.
+#[test]
+fn the_zoom_field_sets_the_typed_zoom_at_any_ui_scaling() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.session.prefs.ui_scaling = 1.5;
+    app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(460.0, 260.0));
+    app.run("view.setZoom", json!({"zoom": 200})).unwrap();
+    let wanted = app.view().unwrap().zoom;
+    app.run("view.setZoom", json!({"zoom": 100})).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, super::status_bar);
+    assert!((bar.ctx().zoom_factor() - 1.5).abs() < 1e-6, "the interface is zoomed by UI Scaling");
+    let shown = |bar: &crate::tests::panel_harness::Panel| bar.value("Zoom").unwrap_or_default();
+    assert!(shown(&bar).starts_with("100"), "the field shows the zoom view.setZoom set: {}", shown(&bar));
+    bar.type_into("Zoom", "200");
+    let zoom = bar.app().view().unwrap().zoom;
+    assert!((zoom - wanted).abs() < 1e-9, "typing 200% gives the zoom of view.setZoom 200%: {zoom}, not {wanted}");
+    assert!(shown(&bar).starts_with("200"), "the field shows the typed zoom: {}", shown(&bar));
 }
 
 /// Read the painted coordinates while checking that drawing never changes the source
@@ -763,7 +1180,7 @@ fn assert_status_coordinates(bar: &mut Shown, expected: Option<&str>) {
 
 #[test]
 fn status_coordinates_follow_global_ruler_origins_and_general_units() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("view.globalRulers", json!({"global": true})).unwrap();
@@ -788,7 +1205,7 @@ fn status_coordinates_follow_global_ruler_origins_and_general_units() {
 
 #[test]
 fn status_coordinates_follow_the_active_artboard_and_ruler_mode() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("artboard.new", json!({"x": 700, "y": -250, "width": 200, "height": 150})).unwrap();
@@ -817,7 +1234,7 @@ fn status_coordinates_follow_the_active_artboard_and_ruler_mode() {
 fn status_coordinates_handle_missing_pointer_or_document() {
     let mut bar = status_shown(crate::VectorcraftApp::new(Session::new(), Default::default()));
     assert_status_coordinates(&mut bar, None);
-    bar.app().hover_doc = Some(vectorcraft_geom::Point::new(42.0, -21.0));
+    bar.app().hover_doc = Some(craft_geom::Point::new(42.0, -21.0));
     assert_status_coordinates(&mut bar, Some("X: 42.00 pt  Y: -21.00 pt"));
     {
         let mut app = bar.app();
@@ -835,7 +1252,7 @@ fn status_coordinates_keep_the_inspected_point_relative_after_an_origin_change()
         let mut app = bar.app();
         app.run("view.globalRulers", json!({"global": true})).unwrap();
         app.run("document.setRulerOrigin", json!({"x": 36, "y": 72})).unwrap();
-        app.hover_doc = Some(vectorcraft_geom::Point::new(72.0, 144.0));
+        app.hover_doc = Some(craft_geom::Point::new(72.0, 144.0));
     }
     // PLAN: the readouts keep no hovered value once the pointer leaves the canvas (the retention memory is gone, :777's verdict), so the point stays inspected through `hover_doc`.
     let inspecting = status_readout_frame(&mut bar);
@@ -846,7 +1263,7 @@ fn status_coordinates_keep_the_inspected_point_relative_after_an_origin_change()
     let inspecting = status_readout_frame(&mut bar);
     assert_eq!(status_text(&inspecting, "X:").text, "X: 144.00 pt");
     assert_eq!(status_text(&inspecting, "Y:").text, "Y: -72.00 pt");
-    assert_eq!(bar.app().hover_doc, Some(vectorcraft_geom::Point::new(72.0, 144.0)), "the readouts never change the absolute canvas hover state");
+    assert_eq!(bar.app().hover_doc, Some(craft_geom::Point::new(72.0, 144.0)), "the readouts never change the absolute canvas hover state");
     assert_eq!(bar.app().session.active().unwrap().doc, before, "painting is read-only");
     bar.app().hover_doc = None;
     let gone = status_readout_frame(&mut bar);
@@ -1075,7 +1492,7 @@ fn the_tab_title_names_the_opacity_mask_while_it_is_edited() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
-    let title = |s: &Session| super::tab_title(s.active().unwrap(), 1.0, false, false);
+    let title = |s: &Session| super::tab_title(s.active().unwrap(), 1.0, false, None);
     assert!(title(&s).ends_with("(RGB/Preview)"), "{}", title(&s));
     s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
     assert!(title(&s).ends_with("(<Opacity Mask>/Opacity Mask)"), "{}", title(&s));
@@ -1098,6 +1515,48 @@ fn only_the_outlined_documents_tab_reads_outline() {
 /// The Control bar shown alone over `app`, in a window 1600 points wide.
 fn control_shown(app: crate::VectorcraftApp) -> Shown {
     Shown::new(app, egui::vec2(1600.0, 300.0), super::control_bar)
+}
+
+/// With the Circle tool, the Control bar shows From Center unchecked; a click on it turns the option on and checks
+/// it, and a second click turns it off and unchecks it.
+#[test]
+fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("circle");
+    let mut bar = control_shown(app);
+    let from_center = |bar: &Shown| bar.app().session.tool_options()["fromCenter"].clone();
+    assert_eq!(from_center(&bar), json!(false));
+    let target = bar.named("From Center");
+    assert!(!bar.checked(&target), "From Center starts unchecked");
+    for want in [true, false] {
+        bar.click("From Center").settle();
+        assert_eq!(from_center(&bar), json!(want));
+        let target = bar.named("From Center");
+        assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
+    }
+}
+
+/// With the Trim at Crossings Tool, the Control bar shows Join checked; a click on it turns the option off and
+/// unchecks it, and a second click turns it on again.
+#[test]
+fn the_trim_tool_s_join_checkbox_sets_the_option() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(vectorcraft_tools::addons::trim::ID);
+    let mut bar = control_shown(app);
+    let join = |bar: &Shown| bar.app().session.tool_options()["join"].clone();
+    assert_eq!(join(&bar), json!(true));
+    let target = bar.named("Join");
+    assert!(bar.checked(&target), "Join starts checked");
+    for want in [false, true] {
+        bar.click("Join").settle();
+        assert_eq!(join(&bar), json!(want));
+        let target = bar.named("Join");
+        assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
+    }
 }
 
 /// The Control bar's isolation button, if it shows: Isolate Selected Object, Exit Isolation Mode or Exit Symbol
@@ -1143,9 +1602,28 @@ fn isolation_shown(app: crate::VectorcraftApp) -> Shown {
 /// A point on the isolation bar's own surface: right of its crumbs, at the end of the path, which fills the bar up
 /// to the pattern editing buttons at its right.
 fn isolation_bar_surface(bar: &mut Shown) -> egui::Pos2 {
-    let back = bar.named("Back");
     let path = bar.named("Isolation path");
-    egui::pos2(path.rect.right() - 8.0, back.center().y)
+    egui::pos2(path.rect.right() - 8.0, path.center().y)
+}
+
+/// The names of the isolation bar's controls in the latest frame that screen readers read with `role`, sorted.
+fn isolation_names(bar: &Shown, role: Role) -> Vec<String> {
+    let tree = bar.tree();
+    let mut names: Vec<String> =
+        tree.keys().into_iter().filter(|key| tree.role_of(*key) == Some(role)).filter_map(|key| tree.name_of(key)).map(str::to_owned).collect();
+    names.sort();
+    names
+}
+
+/// The isolation bar's back arrow: the leftmost button named `name`.
+fn isolation_back(bar: &mut Shown, name: &str) -> Target {
+    bar.frame(Vec::new());
+    let tree = bar.tree();
+    let keys: Vec<_> = tree.keys().into_iter().filter(|key| tree.role_of(*key) == Some(Role::BUTTON) && tree.name_of(*key) == Some(name)).collect();
+    keys.into_iter()
+        .filter_map(|key| bar.fixture.target(key))
+        .min_by(|a, b| a.rect.left().total_cmp(&b.rect.left()))
+        .unwrap_or_else(|| panic!("no {name:?} button in {:?}", bar.names()))
 }
 
 /// #4468: In nested isolation, clicking the back button steps up one level in the hierarchy,
@@ -1174,15 +1652,15 @@ fn isolation_bar_navigation_and_back_button_steps_up() {
     let isolation = |bar: &Shown| bar.app().session.active().unwrap().isolation;
 
     // Clicking back from `a` steps up to parent group `g1`
-    bar.click("Back");
+    bar.click("Back One Level");
     assert_eq!(isolation(&bar), Some(NodeId(g1)));
 
     // Clicking back from `g1` steps up to grandparent group `g2`
-    bar.click("Back");
+    bar.click("Back One Level");
     assert_eq!(isolation(&bar), Some(NodeId(g2)));
 
     // Clicking back from `g2` (parent is layer) exits isolation mode completely
-    bar.click("Back");
+    bar.click("Exit Isolation Mode");
     assert_eq!(isolation(&bar), None);
 
     // Deep isolate again to test clicking ancestor breadcrumb directly
@@ -1221,11 +1699,11 @@ fn isolation_bar_back_button_steps_up_through_sublayers() {
     let steps = |bar: &Shown| bar.app().session.doc().unwrap().history.undo.len();
 
     let before = steps(&bar);
-    bar.click("Back");
+    bar.click("Back One Level");
     assert_eq!(isolation(&bar), Some(mid), "back from the deepest sublayer");
-    bar.click("Back");
+    bar.click("Back One Level");
     assert_eq!(isolation(&bar), Some(top), "back from the middle sublayer");
-    bar.click("Back");
+    bar.click("Exit Isolation Mode");
     assert_eq!(isolation(&bar), None, "back from the top-level layer");
     assert_eq!(steps(&bar), before, "no undo step");
 
@@ -1288,7 +1766,8 @@ fn isolation_bar_background_click_leaves_pattern_edit_open() {
         let st = app.session.active().unwrap();
         assert!(st.doc.pattern_edit.is_some() && st.isolation.is_some(), "pattern editing stays open");
     }
-    bar.click("Back");
+    let back = isolation_back(&mut bar, "Done");
+    bar.click_on(&back);
     let app = bar.app();
     let st = app.session.active().unwrap();
     assert!(st.doc.pattern_edit.is_none() && st.isolation.is_none(), "the back arrow ends pattern editing");
@@ -1370,6 +1849,72 @@ fn isolation_bar_click_on_the_current_name_exits() {
     let mut bar = isolation_shown(app);
     bar.click(&leaf);
     assert_eq!(bar.app().session.active().unwrap().isolation, None);
+}
+
+/// Screen readers call the isolation bar's back arrow by what it does: Back One Level, Exit Isolation Mode, Exit
+/// Symbol Editing Mode, or Done while a pattern is edited, in the UI's language. Each crumb of the levels above is
+/// a link with the name it shows, and the current object's name is not a control.
+#[test]
+fn the_isolation_bars_controls_have_screen_reader_names() {
+    use vectorcraft_doc::NodeId;
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let rect = |app: &mut crate::VectorcraftApp, x: f64| {
+        app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (a, b) = (rect(&mut app, 10.0), rect(&mut app, 50.0));
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    let name = |app: &crate::VectorcraftApp, id: NodeId| app.session.active().unwrap().doc.node(id).unwrap().display_name();
+    let st = app.session.active().unwrap();
+    let (layer, group) = (st.doc.layer_of(NodeId(a)).unwrap(), st.doc.parent_of(NodeId(a)).unwrap());
+    let (layer_name, group_name) = (name(&app, layer), name(&app, group));
+    let mut bar = isolation_shown(app);
+    let shown = |bar: &mut Shown, role: Role| {
+        bar.frame(Vec::new());
+        isolation_names(bar, role)
+    };
+
+    // A path in a group: back goes to the group.
+    bar.app().run("object.isolate", json!({"id": a})).unwrap();
+    assert_eq!(shown(&mut bar, Role::BUTTON), ["Back One Level"]);
+    let mut crumbs = vec![layer_name.clone(), group_name.clone()];
+    crumbs.sort();
+    assert_eq!(shown(&mut bar, Role::LINK), crumbs, "the current object's name is not a link");
+
+    // The group itself: back leaves isolation mode.
+    bar.app().run("object.isolate", json!({"id": group.0})).unwrap();
+    assert_eq!(shown(&mut bar, Role::BUTTON), ["Exit Isolation Mode"]);
+    assert_eq!(shown(&mut bar, Role::LINK), std::slice::from_ref(&layer_name));
+
+    // An isolated sublayer: back goes to its parent layer, and from the top-level layer it leaves.
+    let sub = bar.app().run("layer.newSublayer", json!({"parent": layer.0, "name": "Sublayer B"})).unwrap()["id"].as_u64().unwrap();
+    bar.app().run("object.isolate", json!({"id": sub})).unwrap();
+    assert_eq!(shown(&mut bar, Role::BUTTON), ["Back One Level"]);
+    bar.app().run("object.isolate", json!({"id": layer.0})).unwrap();
+    assert_eq!(shown(&mut bar, Role::BUTTON), ["Exit Isolation Mode"]);
+    bar.app().run("object.isolate", json!({"id": group.0})).unwrap();
+
+    // In German.
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").expect("de registered"));
+    let german = shown(&mut bar, Role::BUTTON);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(german, ["Isolationsmodus beenden"]);
+    bar.app().run("object.exitIsolation", json!({"all": true})).unwrap();
+
+    // Pattern editing: back is Done, beside Save a Copy, Done and Cancel.
+    let c = rect(&mut bar.app(), 200.0);
+    bar.app().run("select.set", json!({"ids": [c]})).unwrap();
+    bar.app().run("object.pattern.make", json!({"name": "Dots", "width": 20, "height": 20})).unwrap();
+    assert_eq!(shown(&mut bar, Role::BUTTON), ["Cancel", "Done", "Done", "Save a Copy"]);
+    bar.app().run("object.pattern.cancel", json!({})).unwrap();
+
+    // Symbol editing mode: back leaves it.
+    let d = rect(&mut bar.app(), 300.0);
+    bar.app().run("select.set", json!({"ids": [d]})).unwrap();
+    bar.app().run("symbol.new", json!({"name": "Box"})).unwrap();
+    bar.app().run("symbol.edit", json!({"name": "Box"})).unwrap();
+    assert_eq!(shown(&mut bar, Role::BUTTON), ["Exit Symbol Editing Mode"]);
 }
 
 /// The Control bar's Isolate Selected Object isolates a path inside a group that Direct
@@ -1542,6 +2087,18 @@ fn window_title_follows_the_active_file() {
         modified != saved && modified.contains("foo.svg") && modified.contains("VectorCraft"),
         "an edit marks the title: {saved} then {modified}"
     );
+}
+
+/// A nightly's window carries the nightly name, with and without a document, so the stable app's
+/// window and taskbar entry never read the same.
+#[test]
+fn a_nightly_window_title_carries_the_nightly_name() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let nightly = crate::os_window::name_for(crate::os_window::LaunchIdentity::NightlyV1);
+    assert_eq!(super::window_title_named(&app, nightly), "VectorCraft Nightly");
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "foo.svg"})).unwrap();
+    let titled = super::window_title_named(&app, nightly);
+    assert!(titled.contains("foo.svg") && titled.ends_with("\u{2014} VectorCraft Nightly"), "{titled}");
 }
 
 /// The document tabs over `app`, with the same per-frame view synchronization as the app.
@@ -2429,6 +2986,97 @@ fn the_control_bar_leaves_members_out_in_its_priority_order() {
     assert!(seen.iter().all(|s| s[2..].iter().all(|f| *f == s[1])), "the four fields show or go together");
     assert!(seen.iter().any(|s| s[0] && s[1]), "a wide bar shows the fields and the Align buttons");
     assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows the Align buttons without the fields");
+    left_first(&mut bar, "a rectangle", x, "Opacity:");
+}
+
+/// With one stroked path selected, the X, Y, W and H fields leave the Control bar after the path's width profile,
+/// Recolor Artwork and Opacity: every width that shows one of those shows the fields too.
+#[test]
+fn a_selected_path_keeps_the_inline_fields_after_its_detail_and_opacity() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"d": "M10 10 L60 40"})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let names = [BAR_FIELDS[0], "Profile", "Recolor Artwork", "Opacity:"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows {names:?}");
+    for s in &seen {
+        assert!(s[0] || !s[1..].iter().any(|shown| *shown), "{:?} show only with the fields: {s:?}", &names[1..]);
+    }
+}
+
+/// With type selected, the Character and Paragraph groups leave the Control bar before Opacity and the Style group: at
+/// every width that shows the Character group, Opacity, Recolor Artwork and the Style picker show too, the Paragraph
+/// group leaves before the Character group, the Align buttons leave before the Paragraph group, and some width shows
+/// Opacity without them.
+#[test]
+fn the_type_groups_leave_the_control_bar_before_opacity_and_style() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let text = app.run("text.create", json!({"x": 10, "y": 100, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [text] })).unwrap();
+    let mut bar = control_shown(app);
+    let names = ["Character:", "Paragraph:", "Opacity:", "Recolor Artwork", "Style:", "Horizontal Align Left"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows {names:?}");
+    for s in &seen {
+        assert!(!s[0] || s[2..5].iter().all(|shown| *shown), "the Character group shows only with {:?}: {s:?}", &names[2..5]);
+        assert!(!s[1] || s[0], "the Paragraph group shows only with the Character group: {s:?}");
+        assert!(!s[5] || s[1], "the Align buttons show only with the Paragraph group: {s:?}");
+    }
+    assert!(seen.iter().any(|s| s[2] && !s[0]), "some width shows Opacity without the Character group");
+}
+
+/// With type selected, the Paragraph group's Align left, Align center and Align right buttons leave the Control bar
+/// before its Paragraph: link: some width shows the link without them, and no width shows them without the link.
+#[test]
+fn the_paragraph_link_stays_on_the_control_bar_after_its_align_buttons_leave() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let text = app.run("text.create", json!({"x": 10, "y": 100, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [text] })).unwrap();
+    let mut bar = control_shown(app);
+    let names = ["Paragraph:", "Align left", "Align center", "Align right"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows {names:?}");
+    for s in &seen {
+        assert!(s[1..].iter().all(|shown| *shown == s[1]), "the three Align buttons show or go together: {s:?}");
+        assert!(!s[1] || s[0], "the Align buttons show only with the Paragraph: link: {s:?}");
+    }
+    assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows the Paragraph: link without the Align buttons");
+}
+
+/// With area type selected, its vertical alignment buttons leave the Control bar before Opacity and the Style group,
+/// and after the Align buttons that follow them, with the Character and Paragraph groups shown and with both off.
+#[test]
+fn the_vertical_alignment_buttons_leave_the_control_bar_before_opacity_and_style() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "Hi", "area": {"width": 100, "height": 120}});
+    let text = app.run("text.create", area).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [text] })).unwrap();
+    let mut bar = control_shown(app);
+    let names = ["Align Top", "Opacity:", "Recolor Artwork", "Style:", "Horizontal Align Left", "Paragraph:"];
+    for type_groups in [true, false] {
+        for group in ["character", "paragraph"] {
+            bar.app().run("window.control.options", json!({ "group": group, "visible": type_groups })).unwrap();
+        }
+        let case = if type_groups { "with the type groups" } else { "without the type groups" };
+        let seen = control_bar_widths(&mut bar, &names);
+        assert!(seen.iter().any(|s| s[..5].iter().all(|shown| *shown)), "{case}: a wide bar shows {:?}", &names[..5]);
+        for s in &seen {
+            assert!(!s[0] || s[1..4].iter().all(|shown| *shown), "{case}: Align Top shows only with {:?}: {s:?}", &names[1..4]);
+            assert!(!s[4] || s[0], "{case}: the Align buttons show only with Align Top: {s:?}");
+            assert!(type_groups || !s[5], "{case}: the Paragraph group is off: {s:?}");
+            assert!(!type_groups || !s[0] || s[5], "{case}: Align Top shows only with the Paragraph group: {s:?}");
+        }
+        assert!(seen.iter().any(|s| s[1] && !s[0]), "{case}: some width shows Opacity without Align Top");
+    }
 }
 
 /// The names of the bar's X, Y, W and H fields, in their order.
@@ -2526,6 +3174,147 @@ fn the_anchor_points_group_holds_convert_and_anchors() {
     let bar = control_frame(&mut app, &ctx, vec![]);
     assert!(!has(&bar, "Convert:") && !has(&bar, "Anchors:"), "{bar:?}");
     assert!(has(&bar, "Anchor Point") && has(&bar, "Stroke:"), "{bar:?}");
+}
+
+/// With three corners of a path Direct-Selected, the Control bar's Corners link opens the Corners
+/// pop-up; a kind picked there sets those three corners and leaves the fourth, in one undo step.
+#[test]
+fn the_control_bar_corners_link_opens_the_pop_up_for_the_picked_corners() {
+    use craft_geom::shapes::CornerKind;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("object.expandShape", json!({})).unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 0], [0, 1], [0, 2]], "mode": "set"})).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 400.0)).frame();
+    assert!(bar.shows("Corners") && !bar.shows("Chamfer"), "the pop-up starts closed");
+    bar.click("Corners");
+    for name in ["Round", "Inverted Round", "Chamfer", "Radius", "Relative", "Absolute"] {
+        assert!(bar.shows(name), "the pop-up has {name}");
+    }
+    let depth = bar.app().session.doc().unwrap().history.undo.len();
+    bar.click("Chamfer");
+    assert_eq!(bar.app().session.doc().unwrap().history.undo.len(), depth + 1, "one undo step");
+    let n = bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().clone();
+    let lc = vectorcraft_doc::LiveCorners::of(&n).unwrap();
+    assert_eq!((0..4).map(|k| lc.kind(k)).collect::<Vec<_>>(), [CornerKind::Chamfer, CornerKind::Chamfer, CornerKind::Chamfer, CornerKind::Round]);
+}
+
+/// An unfinished Opacity expression in the Control bar belongs to the object it was typed for: after another object
+/// with the same opacity is selected, the field shows that object's value, and further typing starts a new value
+/// instead of finishing the old expression.
+#[test]
+fn the_control_bar_opacity_drops_an_unfinished_value_when_the_selection_changes() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let rect = |app: &mut crate::VectorcraftApp, x: f64| {
+        app.run("shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone()
+    };
+    let (a, b) = (rect(&mut app, 20.0), rect(&mut app, 200.0));
+    app.run("transparency.set", json!({"ids": [a, b], "opacity": 50})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let opacity = |bar: &crate::tests::panel_harness::Panel, id: &serde_json::Value| {
+        bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().opacity
+    };
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    bar.click_role("Opacity:", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("20+");
+    bar.app().run("select.set", json!({"ids": [b]})).unwrap();
+    bar.frame();
+    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("50%"), "the field shows the other object's value");
+    bar.type_text("1");
+    bar.key(Key::Enter, Modifiers::NONE);
+    assert_eq!((opacity(&bar, &a), opacity(&bar, &b)), (0.5, 0.01), "the typing gives the other object 1%, not 20+1");
+}
+
+/// The arrow keys step the Control bar's Opacity by one percent at every press: 51% reads back from its f32 as
+/// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
+#[test]
+fn the_control_bar_opacity_steps_at_every_arrow_press() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 20, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let node = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    for (start, key, steps) in [(50, Key::ArrowUp, [51.0, 52.0, 53.0]), (100, Key::ArrowDown, [99.0, 98.0, 97.0])] {
+        bar.app().run("transparency.set", json!({"ids": [id], "opacity": start})).unwrap();
+        bar.frame();
+        bar.click_role("Opacity:", Role::SPIN_BUTTON);
+        for percent in steps {
+            bar.key(key, Modifiers::NONE);
+            let opacity = bar.app().session.active().unwrap().doc.node(node).unwrap().opacity;
+            assert_eq!(opacity, (percent / 100.0) as f32, "{key:?} from {start}% reaches {percent}%");
+        }
+    }
+}
+
+/// File › Revert drops an unfinished Opacity expression in the Control bar, though the reverted document has the same
+/// object, with the same opacity, selected again before the next frame.
+#[test]
+fn the_control_bar_opacity_drops_an_unfinished_value_on_file_revert() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let a = app.run("shape.rectangle", json!({"x": 20, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
+    app.run("transparency.set", json!({"ids": [a], "opacity": 50})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("control-bar-opacity-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Opacity.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the rectangle as saved.
+    app.run("shape.rectangle", json!({"x": 200, "y": 50, "width": 40, "height": 40})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    bar.click_role("Opacity:", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("20+");
+    bar.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    bar.app().run("select.set", json!({"ids": [a]})).unwrap();
+    bar.type_text("1");
+    bar.key(Key::Enter, Modifiers::NONE);
+    let opacity = bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a.as_u64().unwrap())).unwrap().opacity;
+    assert_eq!(opacity, 0.01, "Revert drops the unfinished value: 1%, not 20+1");
+}
+
+/// A radius typed into the Control bar's Corner Radius field and not yet entered is dropped when
+/// another corner with the same radius is Direct-Selected: Enter sets only what was typed after.
+#[test]
+fn the_control_bar_corner_radius_drops_an_unfinished_value_when_the_corners_change() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("object.expandShape", json!({})).unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 400.0)).frame();
+    bar.click_role("Corner Radius:", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("3+");
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    bar.frame();
+    assert_eq!(bar.value_role("Corner Radius:", Role::SPIN_BUTTON).as_deref(), Some("0 pt"), "the field shows the new corner's radius");
+    bar.type_text("1");
+    bar.key(Key::Enter, Modifiers::NONE);
+    let n = bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+    let lc = vectorcraft_doc::LiveCorners::of(&n).unwrap();
+    assert_eq!((0..4).map(|k| lc.radius(k)).collect::<Vec<_>>(), [0.0, 1.0, 0.0, 0.0], "the second corner takes 1 pt, not 3+1");
 }
 
 /// With the Artboard tool in use, the Control bar shows the Align buttons after the artboard
@@ -2678,6 +3467,103 @@ fn the_control_bar_align_to_menu_chooses_what_align_aligns_to() {
     assert_eq!(menu(&mut bar).1.as_deref(), Some("Align to Selection"));
 }
 
+/// What the latest frame paints in the Control bar's Style field.
+struct StyleFace {
+    /// The field's rect.
+    field: egui::Rect,
+    /// The rects of the textured meshes inside the field, each with the texel at its middle when the texture is known.
+    pictures: Vec<(egui::Rect, Option<egui::Color32>)>,
+    /// The rects the field fills, each with its fill, in paint order.
+    fills: Vec<(egui::Rect, egui::Color32)>,
+}
+
+/// The Style field of the settled bar. `textures` holds the textures the frames uploaded since the fixture began
+/// recording; the uploads of these frames are applied to it.
+fn style_face(bar: &mut Shown, textures: &mut std::collections::HashMap<egui::TextureId, egui::ColorImage>) -> StyleFace {
+    let field = bar.settle().named("Graphic Styles").rect;
+    let mut paint = bar.fixture.take_paint().expect("the fixture records what it paints");
+    for (id, delta) in paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (id, delta))) {
+        let egui::ImageData::Color(image) = &delta.image;
+        match delta.pos {
+            None => {
+                textures.insert(*id, egui::ColorImage::clone(image.as_ref()));
+            }
+            Some([x0, y0]) => {
+                let Some(page) = textures.get_mut(id) else { continue };
+                for (i, texel) in image.pixels.iter().enumerate() {
+                    let (x, y) = (x0 + i % image.size[0], y0 + i / image.size[0]);
+                    if x < page.size[0] && y < page.size[1] {
+                        page.pixels[y * page.size[0] + x] = *texel;
+                    }
+                }
+            }
+        }
+    }
+    // The uploads are applied to `textures`, not to a renderer.
+    paint.textures_delta.clear();
+    let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes);
+    let mut face = StyleFace { field, pictures: Vec::new(), fills: Vec::new() };
+    for shape in shapes {
+        match shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                let rect = egui::Rect::from_points(&mesh.vertices.iter().map(|v| v.pos).collect::<Vec<_>>());
+                if !field.contains_rect(rect) {
+                    continue;
+                }
+                let uv = egui::Rect::from_points(&mesh.vertices.iter().map(|v| v.uv).collect::<Vec<_>>()).center();
+                let texel = textures.get(&mesh.texture_id).map(|image| {
+                    let x = ((uv.x * image.size[0] as f32) as usize).min(image.size[0] - 1);
+                    let y = ((uv.y * image.size[1] as f32) as usize).min(image.size[1] - 1);
+                    image.pixels[y * image.size[0] + x]
+                });
+                face.pictures.push((rect, texel));
+            }
+            egui::Shape::Rect(r) if field.contains_rect(r.rect) && r.fill != egui::Color32::TRANSPARENT => face.fills.push((r.rect, r.fill)),
+            _ => {}
+        }
+    }
+    face
+}
+
+/// The Control bar's Style picker is a swatch of the style the selection is linked to: the field shows that style's
+/// thumbnail, and white once the selection is linked to no style. It paints no style's name, and it keeps its width
+/// whether the selection is linked or not and when a style with a long name is added.
+#[test]
+fn the_control_bar_style_picker_is_a_swatch_of_the_linked_style() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap();
+    let mut bar = control_shown(app);
+    bar.fixture.record_paint();
+    let mut textures = std::collections::HashMap::new();
+    bar.room(egui::vec2(2400.0, 300.0));
+    let unlinked = style_face(&mut bar, &mut textures).field.width();
+    let long = "A graphic style whose name is longer than any field on the bar";
+    bar.app().run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    bar.app().run("graphicStyle.new", json!({"name": long})).unwrap();
+    bar.app().run("graphicStyle.apply", json!({"name": long})).unwrap();
+    let linked = bar.app().session.selection_graphic_style().is_some_and(|(g, linked)| linked && g.name == long);
+    assert!(linked, "the rectangle is linked to the new style");
+    let face = style_face(&mut bar, &mut textures);
+    let shown = face.field.width();
+    assert!((shown - unlinked).abs() < 0.5, "the swatch keeps its width: {unlinked} unlinked, {shown} linked to {long:?}");
+    assert!(!bar.texts().iter().any(|t| t.text.contains(long)), "the swatch paints no style name: {:?}", bar.texts());
+    let largest = |face: &StyleFace| face.pictures.iter().copied().max_by(|a, b| a.0.area().total_cmp(&b.0.area()));
+    let Some((thumb, Some(texel))) = largest(&face) else { panic!("the field shows the style's thumbnail: {:?}", face.pictures) };
+    assert!(texel.r() > 180 && texel.g() < 70 && texel.b() < 70, "the thumbnail shows the style's red fill: {texel:?}");
+
+    // Break Link to Graphic Style: the field turns white where the thumbnail was.
+    bar.app().run("graphicStyle.breakLink", json!({})).unwrap();
+    assert!(bar.app().session.selection_graphic_style().is_none_or(|(_, linked)| !linked), "the rectangle is linked to no style");
+    let face = style_face(&mut bar, &mut textures);
+    assert!((face.field.width() - unlinked).abs() < 0.5, "the swatch keeps its width once unlinked");
+    let middle = thumb.center();
+    assert!(!face.pictures.iter().any(|(r, _)| r.contains(middle)), "no thumbnail shows once unlinked: {:?}", face.pictures);
+    let top = face.fills.iter().rev().find(|(r, _)| r.contains(middle)).map(|(_, fill)| *fill);
+    assert_eq!(top, Some(egui::Color32::WHITE), "the unlinked swatch is white: {:?}", face.fills);
+}
+
 /// The Control bar shows the Global Edit Options dropdown while Start Global Edit can run. Its
 /// options are the session's, which the Properties panel's dropdown also sets: Match Size from
 /// the Control bar narrows the Results and the objects Start Global Edit takes. The dropdown is off
@@ -2694,6 +3580,8 @@ fn the_control_bar_shows_the_global_edit_options() {
     rect(&mut app, 100.0, 40.0);
     rect(&mut app, 200.0, 80.0);
     let mut bar = control_shown(app);
+    // A bar wide enough for every member: at 1600 points the inline fields take the room the dropdown leaves first.
+    bar.room(egui::vec2(2400.0, 300.0));
     // Whether the latest frame shows the options' Results line.
     let results = |bar: &Shown| bar.names().iter().chain(bar.texts().iter().map(|t| &t.text)).any(|t| t.starts_with("Result"));
     bar.app().run("select.set", json!({"ids": []})).unwrap();
@@ -2783,4 +3671,318 @@ fn the_control_bar_selects_similar_objects() {
     assert!(bar.settle().find("Select Similar Objects").is_none(), "Object Options off");
     bar.app().run("window.control.options", json!({"group": "objectOptions"})).unwrap();
     assert!(bar.settle().find("Select Similar Objects").is_some(), "Object Options on again");
+}
+
+/// Clicking Stroke:, Opacity: or Style: on the Control bar opens its panel in a popover anchored to that link rather
+/// than at the window's left edge or in the dock flyout; Stroke: in the Control bar stays independent of Properties'
+/// Stroke row.
+#[test]
+fn control_bar_panel_links_open_anchored_popovers() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(2400.0, 700.0), |app, ui| {
+        super::control_bar(app, ui);
+        crate::panels::properties::show(app, ui);
+    });
+    bar.room(egui::vec2(2400.0, 700.0)).settle();
+
+    let assert_anchored = |bar: &Shown, link: &Target, content: &Target, label: &str| {
+        assert!(link.rect.left() > 80.0, "{label}: link {:?} sits past the left edge", link.rect);
+        assert!(content.rect.top() >= link.rect.bottom() - 2.0, "{label}: popover {:?} opens below {:?}", content.rect, link.rect);
+        assert!(
+            (content.rect.center().x - link.rect.center().x).abs() < 220.0 && content.rect.left() > 40.0,
+            "{label}: popover {:?} anchors horizontally near {:?}, not on the left side",
+            content.rect,
+            link.rect
+        );
+        assert!(bar.app().ui.open_panel.is_none(), "{label}: opens as a popover rather than a dock flyout");
+    };
+
+    // Stroke: opens its popover under the Control bar's link and leaves Properties' Stroke row closed.
+    let stroke_link = caption(&bar, "Stroke:").expect("Stroke: link");
+    assert!(bar.find("Dashed line").is_none(), "Stroke popover starts closed");
+    bar.click_on(&stroke_link).settle();
+    let dashed: Vec<_> = bar.fixture.by_role(Role::CHECK_BOX).into_iter().filter(|t| bar.tree().name_of(t.node) == Some("Dashed line")).collect();
+    assert_eq!(dashed.len(), 1, "Control bar and Properties keep separate Stroke popovers: {dashed:?}, names: {:?}", bar.names());
+    assert_anchored(&bar, &stroke_link, &dashed[0], "Stroke:");
+    bar.click_on(&stroke_link).settle();
+    assert!(bar.find("Dashed line").is_none(), "a second click closes the Stroke popover");
+
+    // Opacity: opens Transparency in an anchored popover.
+    let opacity_link = caption(&bar, "Opacity:").expect("Opacity: link");
+    assert!(bar.find("Isolate Blending").is_none(), "Transparency popover starts closed");
+    bar.click_on(&opacity_link).settle();
+    let isolate = bar.find("Isolate Blending").unwrap_or_else(|| panic!("Transparency popover opens: {:?}", bar.names()));
+    assert_anchored(&bar, &opacity_link, &isolate, "Opacity:");
+    bar.click_on(&opacity_link).settle();
+    assert!(bar.find("Isolate Blending").is_none(), "a second click closes Transparency");
+
+    // Style: opens Graphic Styles in an anchored popover.
+    let style_link = caption(&bar, "Style:").expect("Style: link");
+    assert!(bar.find("Break Link to Graphic Style").is_none(), "Graphic Styles popover starts closed");
+    bar.click_on(&style_link).settle();
+    let break_link = bar.find("Break Link to Graphic Style").unwrap_or_else(|| panic!("Graphic Styles popover opens: {:?}", bar.names()));
+    assert_anchored(&bar, &style_link, &break_link, "Style:");
+    bar.click_on(&style_link).settle();
+    assert!(bar.find("Break Link to Graphic Style").is_none(), "a second click closes Graphic Styles");
+}
+
+/// The Control bar's Fill and Stroke chips open a swatches popover as tall as its swatches and footer: in a window
+/// with room to spare it ends above the window's bottom, and a taller window does not make it taller.
+#[test]
+fn control_bar_swatch_popovers_fit_their_swatches() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let popover =
+        |bar: &Shown, chip: &str| bar.fixture.by_role(Role::DIALOG).into_iter().find(|t| bar.tree().name_of(t.node) == Some(chip)).map(|t| t.rect);
+    for chip in ["Fill", "Stroke"] {
+        let mut heights = Vec::new();
+        for tall in [900.0, 1800.0] {
+            bar.room(egui::vec2(1600.0, tall)).settle();
+            bar.click(chip).settle();
+            let rect = popover(&bar, chip).unwrap_or_else(|| panic!("{chip}: the swatches popover opens: {:?}", bar.names()));
+            assert!(rect.bottom() < tall - 1.0, "{chip}: the popover {rect:?} ends above the bottom of a window {tall} tall");
+            heights.push(rect.height());
+            bar.key(egui::Key::Escape).advance(1.0).settle();
+            assert!(popover(&bar, chip).is_none(), "{chip}: Escape closes the popover");
+        }
+        assert!((heights[0] - heights[1]).abs() < 1.0, "{chip}: a taller window leaves the popover's height alone: {heights:?}");
+    }
+}
+
+/// The Stroke popover that the Control bar's Stroke: link and the Properties panel's Stroke link open is as wide as a
+/// dock column holds the Stroke panel: its controls, the arrowhead row that fills the width included, span no more
+/// than a dock column, sit inside the popover, and a wider window leaves the popover's width alone (#11320).
+#[test]
+fn stroke_link_popovers_are_a_dock_column_wide() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let column = Rc::new(std::cell::Cell::new(0.0_f32));
+    let seen = Rc::clone(&column);
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 1200.0), move |app, ui| {
+        seen.set(craft::ui::runtime::env::Env::of(ui).tokens.tokens().size.dock.column);
+        super::control_bar(app, ui);
+        crate::panels::properties::show(app, ui);
+    });
+    // Controls only the Stroke panel shows: its first column, the arrowhead row that fills the width, and the end of the
+    // Profile row. The Control bar has a Profile drop-down of its own, so the Profile select is left out.
+    let names = ["Inside", "Dashed line", "Start arrowhead", "End arrowhead", "Swap start and end arrowheads", "Flip Across"];
+    let roles = [Role::CHECK_BOX, Role::COMBO_BOX, Role::BUTTON, Role::RADIO_BUTTON];
+    for opener in ["Stroke:", "Stroke"] {
+        let mut widths = Vec::new();
+        for wide in [1600.0, 3200.0] {
+            bar.room(egui::vec2(wide, 1200.0)).settle();
+            let link = caption(&bar, opener).unwrap_or_else(|| panic!("{opener}: the link is shown: {:?}", bar.names()));
+            bar.click_on(&link).settle();
+            let tree = bar.tree();
+            let dialog = bar
+                .fixture
+                .by_role(Role::DIALOG)
+                .into_iter()
+                .find(|t| tree.name_of(t.node) == Some("Stroke"))
+                .unwrap_or_else(|| panic!("{opener}: the Stroke popover opens: {:?}", bar.names()))
+                .rect;
+            let inside: Vec<egui::Rect> = roles
+                .iter()
+                .flat_map(|role| bar.fixture.by_role(*role))
+                .filter(|t| tree.name_of(t.node).is_some_and(|n| names.contains(&n)))
+                .map(|t| t.rect)
+                .collect();
+            assert_eq!(inside.len(), names.len(), "{opener}: the popover shows each named control once: {inside:?}");
+            for r in &inside {
+                assert!(dialog.contains_rect(*r), "{opener}: the control {r:?} sits inside the popover {dialog:?}");
+            }
+            let left = inside.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+            let right = inside.iter().map(|r| r.right()).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                right - left <= column.get(),
+                "{opener}: in a window {wide} wide the controls span {left}..{right}, more than a dock column ({})",
+                column.get()
+            );
+            widths.push(dialog.width());
+            bar.click_on(&link).settle();
+            assert!(bar.find("Dashed line").is_none(), "{opener}: a second click closes the popover");
+        }
+        assert!((widths[0] - widths[1]).abs() < 1.0, "{opener}: a wider window leaves the popover's width alone: {widths:?}");
+    }
+}
+
+/// The popover a Fill or Stroke chip opens, found by the chip's name.
+fn paint_chip_popover(bar: &Shown, chip: &str) -> Option<Target> {
+    bar.fixture.by_role(Role::DIALOG).into_iter().find(|t| bar.tree().name_of(t.node) == Some(chip))
+}
+
+/// Shows the Fill and Stroke chips that `draw` lays out, with one rectangle selected, and checks that a second click
+/// on a chip closes the popover the first click opened, that a Shift-click switches the open popover to the color
+/// mixer and a second Shift-click closes it (#11338), and, where the chips sit `beside` each other so that the open
+/// popover leaves the other chip uncovered, that a click on the other chip moves the popover there.
+fn check_paint_chips_toggle(draw: impl FnMut(&mut crate::VectorcraftApp, &mut egui::Ui) + 'static, place: &str, beside: bool) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 900.0), draw);
+    bar.settle();
+    for (chip, other) in [("Fill", "Stroke"), ("Stroke", "Fill")] {
+        assert!(paint_chip_popover(&bar, chip).is_none(), "{place} {chip}: starts closed");
+        bar.click(chip).settle();
+        assert!(paint_chip_popover(&bar, chip).is_some(), "{place} {chip}: a click opens the popover: {:?}", bar.names());
+        bar.click(chip).advance(1.0).settle();
+        assert!(paint_chip_popover(&bar, chip).is_none(), "{place} {chip}: a second click closes the popover");
+        if !beside {
+            continue;
+        }
+        bar.click(chip).settle();
+        assert!(paint_chip_popover(&bar, chip).is_some(), "{place} {chip}: a third click opens it again");
+        bar.click(other).advance(1.0).settle();
+        assert!(
+            paint_chip_popover(&bar, other).is_some() && paint_chip_popover(&bar, chip).is_none(),
+            "{place} {chip}: a click on {other} moves the popover there"
+        );
+        bar.click(other).advance(1.0).settle();
+        assert!(paint_chip_popover(&bar, other).is_none(), "{place} {other}: a second click closes the moved popover");
+    }
+    // The mixer adds a Panel menu button of its own beside the ones the bar or panel already shows.
+    let menus = |bar: &Shown| bar.tree().keys().into_iter().filter(|k| bar.tree().name_of(*k) == Some("Panel menu")).count();
+    let closed = menus(&bar);
+    let mixer_menu = |bar: &Shown| menus(bar) > closed;
+    bar.click("Fill").settle();
+    assert!(!mixer_menu(&bar), "{place}: a plain click opens the swatches");
+    bar.fixture.hold(egui::Modifiers::SHIFT);
+    bar.click("Fill").settle();
+    assert!(paint_chip_popover(&bar, "Fill").is_some() && mixer_menu(&bar), "{place}: a Shift-click switches the open popover to the mixer");
+    bar.click("Fill").advance(1.0).settle();
+    bar.fixture.hold(egui::Modifiers::NONE);
+    assert!(paint_chip_popover(&bar, "Fill").is_none(), "{place}: a second Shift-click closes the mixer");
+}
+
+/// A second click on the Control bar's Fill or Stroke chip closes the popover the first click opened.
+#[test]
+fn control_bar_paint_chips_close_their_popover_on_a_second_click() {
+    check_paint_chips_toggle(super::control_bar, "Control bar", true);
+}
+
+/// A second click on the Properties panel's Fill or Stroke chip closes the popover the first click opened. The chips
+/// sit in rows one above the other, so the Fill popover covers the Stroke chip.
+#[test]
+fn properties_paint_chips_close_their_popover_on_a_second_click() {
+    check_paint_chips_toggle(crate::panels::properties::show, "Properties", false);
+}
+
+/// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
+/// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1700 points it
+/// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
+/// every node the bar keeps lies inside it.
+#[test]
+fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let [x, y, w, h] = BAR_FIELDS;
+    bar.room(egui::vec2(1600.0, 300.0)).settle();
+    for field in [x, y, w, h] {
+        assert!(bar.find(field).is_some(), "1600: {field} shows: {:?}", bar.names());
+    }
+    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    for name in [x, y, w, h, "Profile", "Recolor Artwork", "Global Edit Options"] {
+        assert!(bar.find(name).is_some(), "1700: {name} shows: {:?}", bar.names());
+    }
+    let profile = bar.find("Profile").unwrap();
+    let named = bar.texts().into_iter().filter(|t| t.text.starts_with("Uni") && profile.rect.intersects(t.bounds)).count();
+    assert_eq!(named, 0, "the closed picker paints no name");
+    bar.frame(vec![egui::Event::PointerMoved(profile.rect.center())]);
+    bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+    let tip = "Variable Width Profile: Uniform";
+    assert!(bar.texts().iter().any(|t| t.text == tip), "the tooltip reads {tip}: {:?}", bar.texts());
+    bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+    bar.room(egui::vec2(1000.0, 300.0)).settle();
+    assert!([x, y, w, h].iter().all(|field| bar.find(field).is_none()), "1000: the fields leave: {:?}", bar.names());
+    for key in bar.tree().keys() {
+        if let Some(t) = bar.fixture.target(key) {
+            let name = bar.tree().name_of(key);
+            assert!(t.rect.left() >= 0.0 && t.rect.right() <= 1000.0, "1000: {name:?} at {:?} lies inside the bar", t.rect);
+        }
+    }
+}
+
+/// The closed width profile picker paints the full silhouette of the selected stroke profile inside its clip bounds.
+/// The Uniform silhouette's center thickness is within 10% of the thickness at each end.
+/// The custom silhouette is less than half as thick at the center as it is at either end.
+#[test]
+fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    let extents = |bar: &mut Shown, state: &str| {
+        let rect = bar.find("Profile").expect("the closed Profile picker is visible").rect;
+        let mut meshes = Vec::new();
+        let mut bounds = egui::Rect::NOTHING;
+        for (clip, shape) in bar.fixture.frame_clipped_shapes() {
+            let egui::Shape::Mesh(mesh) = shape else { continue };
+            if mesh.texture_id != egui::TextureId::default() || mesh.indices.is_empty() {
+                continue;
+            }
+            let mesh_bounds = mesh.calc_bounds();
+            if !rect.contains_rect(mesh_bounds) {
+                continue;
+            }
+            assert!(clip.contains_rect(mesh_bounds), "the closed Profile picker clips the silhouette for {state}");
+            bounds = bounds.union(mesh_bounds);
+            meshes.push(mesh);
+        }
+        assert!(!meshes.is_empty(), "the closed Profile picker paints a silhouette for {state}");
+        [bounds.left(), bounds.center().x, bounds.right()].map(|x| {
+            let mut top = f32::INFINITY;
+            let mut bottom = f32::NEG_INFINITY;
+            for mesh in &meshes {
+                for &triangle in mesh.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = triangle.map(|index| mesh.vertices[index as usize].pos);
+                    for (start, end) in [(a, b), (b, c), (c, a)] {
+                        if x < start.x.min(end.x) || x > start.x.max(end.x) {
+                            continue;
+                        }
+                        if start.x == end.x {
+                            top = top.min(start.y).min(end.y);
+                            bottom = bottom.max(start.y).max(end.y);
+                        } else {
+                            let t = (x - start.x) / (end.x - start.x);
+                            let y = start.y + t * (end.y - start.y);
+                            top = top.min(y);
+                            bottom = bottom.max(y);
+                        }
+                    }
+                }
+            }
+            assert!(bottom > top, "the silhouette for {state} has no thickness at x={x}");
+            bottom - top
+        })
+    };
+    let [left, middle, right] = extents(&mut bar, "Uniform");
+    for (side, end) in [("left", left), ("right", right)] {
+        assert!((middle - end).abs() <= 0.1 * end, "the Uniform center thickness {middle} is outside 10% of the {side} end {end}");
+    }
+    bar.app().run("stroke.widthProfile.set", json!({"ids": [id], "points": [[0, 1, 1], [0.5, 0.2, 0.2], [1, 1, 1]]})).unwrap();
+    bar.settle();
+    let [left, middle, right] = extents(&mut bar, "the custom profile");
+    for (side, end) in [("left", left), ("right", right)] {
+        assert!(middle < 0.5 * end, "the custom center thickness {middle} is at least half the {side} end thickness {end}");
+    }
 }

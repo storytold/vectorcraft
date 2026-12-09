@@ -1,6 +1,7 @@
 //! The Import PDF dialog: opening and placing multi-page and password-protected PDFs.
 
 use craft::ui::dialog::{HeldOk, StackDialog};
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
@@ -70,6 +71,64 @@ fn three_pages() -> Vec<u8> {
 
 fn artboard_widths(app: &VectorcraftApp) -> Vec<f64> {
     app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect.width()).collect()
+}
+
+fn click_page_footer_ok(app: VectorcraftApp, dismiss: bool) -> egui_kittest::Harness<'static, VectorcraftApp> {
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
+        move |ui, app: &mut VectorcraftApp| {
+            if !std::mem::replace(&mut fonts, true) {
+                crate::testing::install(ui.ctx());
+                return;
+            }
+            app.dialogs().unwrap().with(|host| host.run(ui));
+            super::import_pdf::pump(app, ui.ctx());
+        },
+        app,
+    );
+    h.run_steps(4);
+    if dismiss {
+        h.get_by_label("OK").focus();
+        h.run_steps(2);
+        h.get_by_label("OK").click_accesskit();
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+    } else {
+        h.get_by_label("OK").click();
+    }
+    h.run_steps(4);
+    assert!(!is_open(h.state()));
+    h
+}
+
+#[test]
+fn pdf_page_footer_ok_opens_the_chosen_range() {
+    let mut app = app();
+    io::open_bytes(&mut app, "three.pdf", &three_pages(), None).unwrap();
+    set(&mut app, "allPages", json!(false));
+    set(&mut app, "range", json!("2-3"));
+
+    let h = click_page_footer_ok(app, false);
+    assert_eq!(artboard_widths(h.state()), [200.0, 300.0]);
+}
+
+#[test]
+fn confirming_a_desktop_pdf_import_queues_the_read_and_closes_the_dialog() {
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        io::open_bytes(&mut app, "three.pdf", &three_pages(), Some("three.pdf".into())).unwrap();
+        set(&mut app, "allPages", json!(false));
+        set(&mut app, "range", json!("2-3"));
+        confirm(&mut app).unwrap();
+        assert!(!is_open(&app));
+        assert_eq!(app.opening.pending.len(), 1);
+        assert_eq!(app.opening.pending[0].path, "three.pdf");
+    });
 }
 
 #[test]
@@ -213,7 +272,7 @@ fn a_password_protected_pdf_asks_for_its_password() {
 }
 
 /// The placed object: its kind (clip group or not) and bounds.
-fn placed(app: &VectorcraftApp) -> (bool, vectorcraft_geom::Rect) {
+fn placed(app: &VectorcraftApp) -> (bool, craft_geom::Rect) {
     let st = app.session.active().unwrap();
     let n = st.doc.node(st.selection.objects[0]).unwrap();
     let NodeKind::Group { clip, .. } = n.kind else { panic!("{:?}", n.kind) };
@@ -226,6 +285,24 @@ fn place(app: &mut VectorcraftApp, bytes: &[u8], extra: serde_json::Value) -> Re
         o.extend(e);
     }
     crate::place::run(app, &p)
+}
+
+#[test]
+fn pdf_page_footer_ok_places_the_chosen_page_unless_dismissed() {
+    for dismiss in [false, true] {
+        let mut app = app();
+        place(&mut app, &three_pages(), json!({"at": [100, 120], "link": false})).unwrap();
+        set(&mut app, "page", json!(2));
+        set(&mut app, "cropTo", json!("art"));
+
+        let h = click_page_footer_ok(app, dismiss);
+        if dismiss {
+            assert!(h.state().session.active().unwrap().selection.objects.is_empty());
+        } else {
+            let (_, bounds) = placed(h.state());
+            assert_eq!((bounds.width(), bounds.height()), (50.0, 60.0));
+        }
+    }
 }
 
 #[test]
@@ -244,7 +321,7 @@ fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
     let (clip, b) = placed(&app);
     assert!(clip, "clipped to the art box");
     assert_eq!((b.width(), b.height()), (50.0, 60.0));
-    assert_eq!(b.center(), vectorcraft_geom::Point::new(100.0, 120.0), "where `at` asked");
+    assert_eq!(b.center(), craft_geom::Point::new(100.0, 120.0), "where `at` asked");
     assert_eq!(app.session.clipboard, clipboard, "the clipboard is untouched");
     assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
     // With a page, no dialog; Bounding Box places the art itself.
@@ -304,16 +381,22 @@ fn two_pages(editing_data: bool, password: Option<&str>) -> Vec<u8> {
 
 /// Two 100 pt pages and, on the first, editing data with two artboards to match and a layer of its
 /// own, which draws the square the first page draws.
-fn two_pages_with_a_layer_in_the_editing_data(layer: &str) -> Vec<u8> {
+fn two_pages_with_a_layer_in_the_editing_data(layer: &str, with_trim_box: bool) -> Vec<u8> {
     let point = |x: i32, y: i32, n: u8| format!("%_{x} {y} /RealPointRelToROrigin\n%_ (PositionPoint{n}) ,\n");
     let board = |top: i32| format!("%_/Dictionary :\n{}{}%_; ,\n", point(0, top, 1), point(100, top - 100, 2));
     let boards = format!("%_/Document :\n%_/Dictionary :\n%_/Array :\n{}{}%_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n", board(100), board(-50));
     let art = format!("0 0 0 1 k\n{}f\n", ai::rect(10.0, 10.0, 30.0, 30.0));
     let data = ai::editing_data(100.0, 100.0, &format!("{boards}{}", ai::layer(layer, &art)));
-    let mut first = PdfPage::new(100.0, 100.0, "0 0 0 1 k 10 10 20 20 re f");
+    let page = |content| {
+        let edge = if with_trim_box { 120.0 } else { 100.0 };
+        let mut page = PdfPage::new(edge, edge, content);
+        page.trim = with_trim_box.then_some([10.0, 10.0, 110.0, 110.0]);
+        page
+    };
+    let mut first = page("0 0 0 1 k 10 10 20 20 re f");
     first.entries = format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(2));
     let stream = format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
-    pdf_with(&[first, PdfPage::new(100.0, 100.0, "")], &[&stream], None)
+    pdf_with(&[first, page("")], &[&stream], None)
 }
 
 /// #6135: the editing data of a `.ai` holds every artboard, so opening one asks nothing, opens
@@ -321,7 +404,7 @@ fn two_pages_with_a_layer_in_the_editing_data(layer: &str) -> Vec<u8> {
 #[test]
 fn opening_an_ai_with_editing_data_reads_it_without_asking() {
     let mut app = app();
-    let bytes = two_pages_with_a_layer_in_the_editing_data("Only in the editing data");
+    let bytes = two_pages_with_a_layer_in_the_editing_data("Only in the editing data", false);
     io::open_bytes(&mut app, "two.ai", &bytes, Some("/tmp/two.ai".into())).unwrap();
     assert!(!is_open(&app), "no Import PDF dialog");
     assert_eq!(app.session.documents().len(), 2);
@@ -330,6 +413,63 @@ fn opening_an_ai_with_editing_data_reads_it_without_asking() {
     assert!(layers.iter().any(|l| l.name.as_deref() == Some("Only in the editing data")), "read from the editing data");
     assert!(!import_pdf::offer(&mut app, "two.ait", &bytes, None, None), "a template too");
     assert!(!is_open(&app));
+}
+
+/// A PDF with editing data opens on its trim boxes when no box is named. Opening one, Crop To starts
+/// on Trim Box, also once a password unlocks it, and OK with it left so names no box: the pages open
+/// on their trim boxes, as without the dialog. Picking Crop Box opens the crop boxes, and a place
+/// starts on Crop Box.
+#[test]
+fn opening_a_pdf_with_editing_data_keeps_its_trim_boxes_unless_a_box_is_picked() {
+    let trimmed = |password: Option<&str>| {
+        let mut first = PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f");
+        first.entries = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into();
+        first.trim = Some([10.0, 10.0, 90.0, 90.0]);
+        let mut second = PdfPage::new(200.0, 100.0, "1 0 0 rg 0 0 30 30 re f");
+        second.trim = Some([10.0, 10.0, 190.0, 90.0]);
+        pdf(&[first, second], password)
+    };
+    let mut app = app();
+    assert!(import_pdf::offer(&mut app, "two.pdf", &trimmed(None), None, None));
+    assert_eq!(field(&app, "cropTo"), "trim");
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [80.0, 180.0], "the trim boxes");
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "two.pdf", &trimmed(None), None, None));
+    set(&mut app, "cropTo", json!("crop"));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [100.0, 200.0], "an explicit crop box");
+
+    let bytes = two_pages_with_a_layer_in_the_editing_data("An editable layer", true);
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "readable.pdf", &bytes, None, None));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [100.0, 100.0], "the trim boxes match the artboards in the editing data");
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "readable.pdf", &bytes, None, None));
+    set(&mut app, "cropTo", json!("crop"));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [120.0, 120.0], "the crop boxes override the artboards in the editing data");
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "locked.pdf", &trimmed(Some("pw")), None, None));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "cropTo")), (json!(false), json!("trim")), "unlocked");
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "locked.pdf", &trimmed(Some("pw")), None, None));
+    set(&mut app, "cropTo", json!("media"));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    set(&mut app, "cropTo", json!("crop"));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [100.0, 200.0]);
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "two.pdf", &trimmed(None), None, Some(&json!({}))));
+    assert_eq!(field(&app, "cropTo"), "crop", "a place");
 }
 
 /// A `.ai` whose editing data can't be read asks nothing either, and every page opens from the PDF
@@ -430,7 +570,7 @@ fn a_pdf_opened_without_the_dialog_takes_the_pdf_text_preference() {
     io::open_document(&mut app, "one.pdf", &one, None, &json!({"textAs": "text"})).unwrap();
     opened(&mut app);
     assert_eq!(type_objects(&app), 1, "an open that gives textAs keeps it");
-    let p = import_pdf::with_preferred_text_as(&app, "one.ai", &one, &serde_json::Value::Null);
+    let p = import_pdf::with_preferred_text_as(&app, "one.ai", &one, serde_json::Value::Null);
     assert!(p.is_null(), "a .ai file opens as it says: {p}");
     // In the dialog too, a .ai file starts from Editable, and its choice is not kept for PDFs.
     assert!(import_pdf::offer(&mut app, "two.ai", &two_pages(false, None), None, None));
@@ -491,4 +631,153 @@ fn the_text_choice_applies_to_embedded_places_only() {
     let placed = st.doc.node(st.selection.objects[0]).unwrap();
     assert!(!matches!(placed.kind, NodeKind::PlacedDocument(_)), "embedded: {:?}", placed.kind);
     assert_eq!(type_objects(&app), before, "placed as outlines");
+}
+
+/// `file.place` run as a command (MCP, scripts) without the dialog takes the PDF Text preference for
+/// an embedded PDF with no `textAs`, as a place by the user does; a `textAs` given and a linked
+/// place keep their own text.
+#[test]
+fn file_place_without_the_dialog_takes_the_pdf_text_preference() {
+    let mut app = app();
+    set_pdf_text(&mut app, "outlines");
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-text-at-once");
+    let path = dir.join("two.pdf").to_string_lossy().into_owned();
+    std::fs::write(&path, text_pages(2)).unwrap();
+    let embedded = json!({"path": path, "link": false, "showImportOptions": false});
+    crate::place::run(&mut app, &embedded).unwrap();
+    assert!(!is_open(&app), "no dialog");
+    assert_eq!(type_objects(&app), 0, "the preference: outlines");
+
+    let one = json!({"name": "one.pdf", "dataBase64": vectorcraft_format::base64_encode(&text_pages(1))});
+    crate::place::run(&mut app, &one).unwrap();
+    assert_eq!(type_objects(&app), 0, "one page from bytes: outlines");
+
+    let mut given = embedded.clone();
+    given["textAs"] = json!("text");
+    crate::place::run(&mut app, &given).unwrap();
+    assert_eq!(type_objects(&app), 1, "a textAs given is kept");
+
+    crate::place::run(&mut app, &json!({"path": path, "showImportOptions": false})).unwrap();
+    let st = app.session.active().unwrap();
+    let placed = st.doc.node(st.selection.objects[0]).unwrap();
+    assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
+
+    // `file.place` reads an empty password as none, so the page stays linked.
+    crate::place::run(&mut app, &json!({"path": path, "password": "", "showImportOptions": false})).unwrap();
+    let st = app.session.active().unwrap();
+    let placed = st.doc.node(st.selection.objects[0]).unwrap();
+    assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "an empty password: linked: {:?}", placed.kind);
+
+    set_pdf_text(&mut app, "text");
+    crate::place::run(&mut app, &embedded).unwrap();
+    assert_eq!(type_objects(&app), 2, "Editable: page 1's type object");
+}
+
+/// PDF bytes placed without a `name`, or under another extension, are a PDF by their content, as
+/// `file.place` reads them, and take the PDF Text preference; under a `.ai` name they are placed as
+/// the file says.
+#[test]
+fn pdf_bytes_without_a_pdf_name_take_the_pdf_text_preference() {
+    let mut app = app();
+    set_pdf_text(&mut app, "outlines");
+    let data = vectorcraft_format::base64_encode(&text_pages(1));
+    crate::place::run(&mut app, &json!({"dataBase64": data, "showImportOptions": false})).unwrap();
+    assert!(!is_open(&app), "no dialog");
+    assert_eq!(type_objects(&app), 0, "unnamed bytes: outlines");
+
+    crate::place::run(&mut app, &json!({"name": "page.bin", "dataBase64": data, "showImportOptions": false})).unwrap();
+    assert_eq!(type_objects(&app), 0, "another extension: outlines");
+
+    crate::place::run(&mut app, &json!({"name": "page.ai", "dataBase64": data, "showImportOptions": false})).unwrap();
+    assert_eq!(type_objects(&app), 1, "a .ai file: its own text");
+}
+
+/// With Show Import Options off, an encrypted PDF placed with an empty `password` asks for its
+/// password, as one placed without a `password` does.
+#[test]
+fn an_empty_password_asks_for_the_password_of_an_encrypted_pdf() {
+    let mut app = app();
+    let bytes = pdf(&[PdfPage::new(120.0, 60.0, "1 0 0 rg 0 0 20 20 re f")], Some("pw"));
+    place(&mut app, &bytes, json!({"password": "", "showImportOptions": false})).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "__passwordOnly")), (json!(true), json!(true)));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    assert!(!is_open(&app));
+    let st = app.session.active().unwrap();
+    let b = st.doc.node(st.selection.objects[0]).and_then(|n| n.geometric_bounds()).unwrap();
+    assert!((b.width() - 120.0).abs() < 0.01, "placed once unlocked: {}", b.width());
+}
+
+/// `file.place` reads an empty or null `password` as none: a place from a path with Link on stays
+/// linked with the PDF Text preference at Outlines, and only a password that is given embeds it.
+#[test]
+fn an_empty_password_keeps_a_place_linked() {
+    let mut app = app();
+    set_pdf_text(&mut app, "outlines");
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-empty-password");
+    let path = dir.join("one.pdf").to_string_lossy().into_owned();
+    std::fs::write(&path, text_pages(1)).unwrap();
+    for password in [json!(""), json!(null)] {
+        let mut p = json!({"path": path, "password": password});
+        import_pdf::place_with_preferred_text_as(&app, &mut p);
+        assert_eq!(p, json!({"path": path, "password": password}), "no textAs with password {password}");
+    }
+    let mut p = json!({"path": path, "password": "pw"});
+    import_pdf::place_with_preferred_text_as(&app, &mut p);
+    assert_eq!(p["textAs"], "outlines", "a password embeds the page");
+
+    crate::place::run_for_user(&mut app, &json!({"path": path, "password": ""})).unwrap();
+    opened(&mut app);
+    let st = app.session.active().unwrap();
+    let placed = st.doc.node(st.selection.objects[0]).unwrap();
+    assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
+}
+
+/// With Show Import Options off, an encrypted PDF placed with an empty `password` asks for its
+/// password, as one placed without `password` does; a password that is given goes to `file.place`.
+#[test]
+fn an_empty_password_still_asks_for_the_password() {
+    let mut app = app();
+    let bytes = pdf(&[PdfPage::new(120.0, 60.0, "1 0 0 rg 0 0 20 20 re f")], Some("pw"));
+    let data = vectorcraft_format::base64_encode(&bytes);
+    let close = |app: &VectorcraftApp| {
+        let id = dialog_id(app).expect("an Import PDF dialog");
+        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx(app), id)));
+        assert!(!is_open(app));
+    };
+    for password in [json!(""), json!(null)] {
+        let p = json!({"name": "locked.pdf", "dataBase64": data, "password": password});
+        assert!(import_pdf::offer_place_password(&mut app, &p), "asks with password {password}");
+        assert_eq!((field(&app, "__locked"), field(&app, "__passwordOnly")), (json!(true), json!(true)));
+        close(&app);
+    }
+    let p = json!({"name": "locked.pdf", "dataBase64": data, "password": "pw"});
+    assert!(!import_pdf::offer_place_password(&mut app, &p), "a given password is placed with");
+    assert!(!is_open(&app));
+}
+
+/// A page number the Page field refuses when Tab leaves it goes back to the page shown before the edit, and OK places
+/// that page.
+#[test]
+fn a_page_the_field_refuses_on_tab_places_the_page_it_restores() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Key, Modifiers};
+
+    let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1000.0, 800.0));
+    place(&mut panel.app(), &three_pages(), json!({"at": [100, 120], "link": false})).unwrap();
+    panel.frame();
+    panel.click("Page");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("2");
+    assert_eq!(field(&panel.app(), "page"), 2);
+    panel.type_text("*");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert!(is_open(&panel.app()));
+    assert_eq!(field(&panel.app(), "page"), 1, "the refused text restores the page from before the edit");
+    panel.click("OK");
+    panel.frame();
+    assert!(!is_open(&panel.app()));
+    let (_, bounds) = placed(&panel.app());
+    assert_eq!((bounds.width(), bounds.height()), (100.0, 100.0), "the first page is placed");
 }

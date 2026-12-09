@@ -9,7 +9,7 @@ use craft::draw::ui::{HandleStyle, PathOptionsSettings};
 use craft::ui::canvas::{CanvasSpace, canvas_space, hud};
 use craft::ui::canvas_controls::{Marquee, MarqueeLook, Measure, SelectionOutline, SmartGuides, path_runs};
 use craft::ui::contract::{Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Role, Show as _};
-use craft::ui::primitives::{DataWidth, Draw, PaintShape, StrokeWidth, TextRun};
+use craft::ui::primitives::{Dashes, DataWidth, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, Metrics, StyleColor, StyleCx, TypeRole, UiTokens};
 use egui::{Color32, CornerRadius, Pos2, Rect as ScreenRect, Response, Vec2};
@@ -25,17 +25,18 @@ const TIP: PartKey = PartKey::new("tip");
 const CHIP: f32 = 5.0;
 const CHIP_RIM: f32 = 6.0;
 const CHIP_RING: f32 = 8.0;
-/// Where the Selection tool's rule badge sits from the pointer, in points.
-const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
+/// Where the Selection tool's rule badge and the loaded place cursor's file sit from the pointer, in points.
+pub(super) const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 
 /// Shows `overlays` (the session's list, read after the tool host ran) over `extra` (the thread and gap overlays),
 /// on the canvas of `space`. The extras lie under the tool's own marks.
 pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay]) {
     let rect = space.view.rect;
-    let options = super::selection::path_options(&app.session.prefs);
+    let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
     let quiet = tool_adapter::in_gesture(app, ui.ctx()) || tool_adapter::view_tool_held(app);
     let lists = [extra, overlays];
-    for (i, o) in extra.iter().chain(overlays).enumerate() {
+    // Only the overlays that are controls get a child `Ui`: a list of 10,000 path marks makes none.
+    for (i, o) in extra.iter().chain(overlays).enumerate().filter(|(_, o)| is_control(o)) {
         ui.push_id(("tool-control", i), |ui| show_control(ui, rect, o));
     }
     for (i, list) in lists.into_iter().enumerate() {
@@ -48,7 +49,27 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     });
 }
 
-/// The framework control `o` stands for, if it is one: a marquee, a settled outline or a distance.
+/// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`].
+fn is_control(o: &Overlay) -> bool {
+    match o {
+        Overlay::Marquee(_) | Overlay::SelectionMarquee { .. } | Overlay::SharedPath { .. } | Overlay::Outlines { .. } | Overlay::Distance { .. } => {
+            true
+        }
+        Overlay::Path { .. }
+        | Overlay::Line { .. }
+        | Overlay::Anchor { .. }
+        | Overlay::CurvePoint { .. }
+        | Overlay::Handle { .. }
+        | Overlay::Label { .. }
+        | Overlay::Measure { .. }
+        | Overlay::Highlight { .. }
+        | Overlay::Swatch { .. }
+        | Overlay::GridLine { .. }
+        | Overlay::HoverText { .. } => false,
+    }
+}
+
+/// The framework control `o` stands for, if it is one: a marquee, a settled outline, a set of outlines or a distance.
 fn show_control(ui: &mut egui::Ui, rect: ScreenRect, o: &Overlay) {
     match o {
         Overlay::Marquee(r) => {
@@ -64,6 +85,11 @@ fn show_control(ui: &mut egui::Ui, rect: ScreenRect, o: &Overlay) {
             let revision = super::selection::outline_revision(paths, None, (*color, width.to_bits(), dash.map(f64::to_bits)));
             let outline = if dash.is_some() { SelectionOutline::dashed(Label::Empty, paths) } else { SelectionOutline::solid(Label::Empty, paths) };
             outline.color(data(*color)).revision(revision).show_at(ui, rect);
+        }
+        Overlay::Outlines { paths, color, revision } => {
+            // The overlay's revision changes whenever its paths do, so the lines are stroked again only then or when
+            // the view changes.
+            SelectionOutline::solid(Label::Empty, paths).color(data(*color)).revision(*revision).show_at(ui, rect);
         }
         Overlay::Distance { .. } => {
             if let Some((measure, color)) = distance_measure(o) {
@@ -92,7 +118,7 @@ fn badge_rule(enclosed: bool) -> (String, String) {
 }
 
 /// Where the rule badge of a marquee whose pointer is at `pointer` is placed: beside it, kept inside the canvas.
-fn badge_at(view: &CanvasView, pointer: vectorcraft_geom::Point) -> Pos2 {
+fn badge_at(view: &CanvasView, pointer: craft_geom::Point) -> Pos2 {
     let wanted = view.to_screen(pointer) + BADGE_OFFSET;
     let rect = view.rect;
     Pos2::new(wanted.x.clamp(rect.min.x, rect.max.x), wanted.y.clamp(rect.min.y, rect.max.y))
@@ -116,8 +142,6 @@ pub struct ToolMarksStyle {
     dark: StyleColor,
     /// Text on the pill.
     ink: StyleColor,
-    /// The text of a label.
-    label: StyleColor,
     /// The selection ring of a stop chip.
     accent: StyleColor,
     /// Around a measure's text.
@@ -154,7 +178,6 @@ impl Component for ToolMarks<'_> {
             metrics: Metrics::new(),
             dark: cx.color(tokens.color.overlay.halo),
             ink: cx.color(tokens.color.text.on_strong),
-            label: cx.color(tokens.color.text.normal),
             accent: cx.color(tokens.color.accent.solid),
             pad: Vec2::new(tokens.space.pad.control, tokens.space.gap.tight),
             radius: UiTokens::corner(tokens.shape.radius.control),
@@ -183,7 +206,7 @@ impl Component for ToolMarks<'_> {
     }
 }
 
-/// Paints the marks of `overlays` through `draw` in `view`; the marquees, shared paths and distances are controls
+/// Paints the marks of `overlays` through `draw` in `view`; the marquees, shared paths, outlines and distances are controls
 /// of their own and paint nothing here.
 // PLAN: contract cv.S14 gives `paint(draw, view, overlays, options)`; the pill, ink and ring colours come from the theme, so the style goes too.
 fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &PathOptionsSettings, style: &ToolMarksStyle) {
@@ -194,8 +217,15 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
                     stroke_run(draw, points, closed, *dashed, DataWidth::points(*width), data(*color));
                 }
             }
-            Overlay::Line { a, b, color, dashed } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, *dashed, StrokeWidth::Thin, data(*color));
+            Overlay::Line { a, b, color, dashed: true } => {
+                let pattern = draw.dashes();
+                let margin = pattern.dash + pattern.gap + draw.width(StrokeWidth::Thin);
+                if let Some((run, from)) = visible_run(view, *a, *b, view.rect.expand(margin)) {
+                    draw.dashed(&run, dashes_from(pattern, from), StrokeWidth::Thin, data(*color));
+                }
+            }
+            Overlay::Line { a, b, color, dashed: false } => {
+                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data(*color));
             }
             Overlay::GridLine { a, b, color } => {
                 stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data_rgba(*color));
@@ -212,8 +242,8 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             Overlay::Handle { p, color } => handle_end(draw, view.to_screen(*p), data(*color), options, style),
             // The pasteboard names an artboard, so its label is not drawn twice.
             Overlay::Label { text, .. } if names_an_artboard(text) => {}
-            Overlay::Label { p, text, .. } => {
-                let run = TextRun::new(crate::panels::label_or_name(text, true).to_string()).role(TypeRole::Caption).color(style.label); // PLAN: a text run takes a theme colour, so the label's own colour is not applied
+            Overlay::Label { p, text, color } => {
+                let run = TextRun::new(crate::panels::label_or_name(text, true).to_string()).role(TypeRole::Caption).data_color(data(*color));
                 let layout = draw.layout(&run, f32::INFINITY);
                 draw.galley(view.to_screen(*p) + Vec2::new(8.0, -14.0), &layout);
             }
@@ -240,6 +270,7 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             Overlay::Marquee(_)
             | Overlay::SelectionMarquee { .. }
             | Overlay::SharedPath { .. }
+            | Overlay::Outlines { .. }
             | Overlay::Distance { .. }
             | Overlay::HoverText { .. } => {}
         }
@@ -263,6 +294,69 @@ fn stroke_run(
     } else {
         draw.stroke(&PaintShape::Path(points), width, color);
     }
+}
+
+/// The part inside `clip` of the screen line that `view` draws from document point `a` to `b`, with how far along the
+/// whole line that part starts, in points. The line is clipped in `f64`, so a line millions of points long keeps its
+/// part on the canvas. None when no part of it is inside `clip`, or when an end does not map to a finite point.
+fn visible_run(view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, clip: ScreenRect) -> Option<([Pos2; 2], f64)> {
+    let affine = view.affine();
+    let (a, b) = (affine * a, affine * b);
+    if !(a.is_finite() && b.is_finite()) {
+        return None;
+    }
+    let screen = |p: craft_geom::Point| Pos2::new(p.x as f32, p.y as f32);
+    // Halved, so ends near the largest `f64` do not overflow.
+    let half = b.to_vec2() * 0.5 - a.to_vec2() * 0.5;
+    let length = half.hypot();
+    if length == 0.0 {
+        let c = screen(a);
+        return clip.contains(c).then_some(([c, c], 0.0));
+    }
+    let u = half / length;
+    // The run is measured from the point of the line nearest the middle of `clip`, so the clipped ends keep their
+    // precision when the line's ends are far off.
+    // That point is found from the line's distance to the middle, taken from the cross product of its ends, so a line
+    // whose ends are far off and not on one diagonal keeps its place on the canvas.
+    let c = craft_geom::Point::new(f64::from(clip.center().x), f64::from(clip.center().y));
+    let offset = (half.cross(c.to_vec2()) + 2.0 * exact_cross(a.to_vec2() * 0.5, b.to_vec2() * 0.5)) / length;
+    let origin = if offset.is_finite() { c - craft_geom::Vec2::new(-u.y, u.x) * offset } else { a + u * (c - a).dot(u) };
+    let (mut s0, mut s1) = ((a - origin).dot(u), (b - origin).dot(u));
+    let start = s0;
+    let axes = [(origin.x, u.x, f64::from(clip.left()), f64::from(clip.right())), (origin.y, u.y, f64::from(clip.top()), f64::from(clip.bottom()))];
+    for (at, step, lo, hi) in axes {
+        if step == 0.0 {
+            if at < lo || at > hi {
+                return None;
+            }
+        } else {
+            let (enter, leave) = ((lo - at) / step, (hi - at) / step);
+            s0 = s0.max(enter.min(leave));
+            s1 = s1.min(enter.max(leave));
+        }
+    }
+    if s0 > s1 {
+        return None;
+    }
+    Some(([screen(origin + u * s0), screen(origin + u * s1)], s0 - start))
+}
+
+/// `p.x * q.y - p.y * q.x`, with the rounding error of the second product added back (Kahan's method), so two far-off
+/// points whose products nearly cancel keep the small difference between them.
+fn exact_cross(p: craft_geom::Vec2, q: craft_geom::Vec2) -> f64 {
+    let w = p.y * q.x;
+    let error = (-p.y).mul_add(q.x, w);
+    p.x.mul_add(q.y, -w) + error
+}
+
+/// `pattern` for a run that starts `from` points along its line, so its dashes fall where the whole line has them.
+fn dashes_from(pattern: Dashes, from: f64) -> Dashes {
+    let period = f64::from(pattern.dash) + f64::from(pattern.gap);
+    if !(period.is_finite() && period > 0.0 && from.is_finite()) {
+        return pattern;
+    }
+    let phase = (f64::from(pattern.phase) - from).rem_euclid(period);
+    pattern.phase(phase as f32)
 }
 
 /// An anchor or curve point: filled in `color` when selected, else a white body with a `color` edge.

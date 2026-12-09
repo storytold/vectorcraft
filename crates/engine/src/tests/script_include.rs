@@ -24,6 +24,11 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+/// `text` as a quoted script string literal, with its quotes, backslashes and line breaks escaped.
+fn js_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap()
+}
+
 /// Runs `main/main.jsx` in `base`, with the text `text`.
 fn run(base: &Path, text: &str) -> Result<Value> {
     let main = base.join("main/main.jsx");
@@ -443,11 +448,12 @@ fn script_file_name_names_the_file_of_the_code_that_reads_it() {
 
 #[test]
 fn script_eval_file_outside_scope_refused() {
-    let base = folder("evaloutside");
+    // The apostrophe in the folder name would end a quoted script string.
+    let base = folder("eval'outside");
     write(&base.join("outside.jsx"), "1;");
-    let absolute = base.join("outside.jsx").to_string_lossy().replace('\\', "/");
+    let absolute = js_string(&base.join("outside.jsx").to_string_lossy().replace('\\', "/"));
     let script = format!(
-        "var out = [];\ntry {{ $.evalFile('../outside.jsx'); }} catch (e) {{ out.push(String(e)); }}\ntry {{ $.evalFile('{absolute}'); }} catch (e) {{ out.push(String(e)); }}\nvc.log(out);"
+        "var out = [];\ntry {{ $.evalFile('../outside.jsx'); }} catch (e) {{ out.push(String(e)); }}\ntry {{ $.evalFile({absolute}); }} catch (e) {{ out.push(String(e)); }}\nvc.log(out);"
     );
     let r = run(&base, &script).unwrap();
     let out = r["log"][0].as_array().unwrap();
@@ -458,6 +464,21 @@ fn script_eval_file_outside_scope_refused() {
     // A script given as text has no folder to read from.
     let e = Session::new().execute("script.run", &json!({"source": "$.evalFile('x.jsx');"})).unwrap_err().to_string();
     assert!(e.contains("script file read refused: x.jsx"), "{e}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A refused absolute path whose URI form is read by no candidate either keeps the refusal of
+/// the path as written, not a missing file.
+#[cfg(not(windows))]
+#[test]
+fn script_eval_file_keeps_the_refusal_when_no_uri_form_is_read() {
+    let base = folder("eval'uri");
+    write(&base.join("out%20side.jsx"), "1;");
+    let absolute = base.join("out%20side.jsx").to_string_lossy().into_owned();
+    let script = format!("try {{ $.evalFile({}); }} catch (e) {{ vc.log(String(e)); }}", js_string(&absolute));
+    let r = run(&base, &script).unwrap();
+    let e = r["log"][0].as_str().unwrap_or_default().to_string();
+    assert!(e.starts_with(&format!("Error: script file read refused: {absolute}")), "{e}");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -690,5 +711,61 @@ fn script_error_that_passes_through_a_finally_block_is_at_its_throw() {
         assert_eq!((report["kind"].as_str(), l, c, f), (Some("thrown"), 2, 3, None), "{text}\n{report}");
         assert!(error.contains("main.jsx:2:3: "), "{error}");
     }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_js_script_has_promise_and_a_jsx_script_does_not() {
+    let base = folder("promise-realm");
+    let main = base.join("main/main.js");
+    write(&main, "vc.log(typeof Promise); Promise.resolve(2).then(function (v) { vc.log(v); }); vc.log(1);");
+    let r = Session::new().execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap();
+    assert_eq!(r["log"], json!(["function", 1, 2]));
+    assert!(r.get("unhandledRejections").is_none(), "{r}");
+    let r = run(&base, "vc.log(typeof Promise);").unwrap();
+    assert_eq!(r["log"], json!(["undefined"]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_named_engine_gets_promise_at_its_first_js_run_and_keeps_it() {
+    let base = folder("promise-engine");
+    let jsx = base.join("main/a.jsx");
+    let js = base.join("main/b.js");
+    let mut s = Session::new();
+    let mut go = |path: &Path, text: &str| {
+        write(path, text);
+        s.execute("script.run", &json!({"path": path.to_string_lossy()})).unwrap()["log"].clone()
+    };
+    assert_eq!(go(&jsx, "#targetengine kept\nvar n = 1; vc.log(typeof Promise);"), json!(["undefined"]));
+    assert_eq!(
+        go(&js, "#targetengine kept\nvc.log(n); vc.log(typeof Promise); Promise.resolve(2).then(function (v) { vc.log(v); });"),
+        json!([1, "function", 2])
+    );
+    assert_eq!(go(&jsx, "#targetengine kept\nvc.log(typeof Promise);"), json!(["function"]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn unhandled_rejections_reach_the_report_and_the_console_with_their_file_and_line() {
+    let base = folder("promise-rejections");
+    write(&base.join("main/lib.jsxinc"), "var x = 1;\nPromise.reject(new RangeError('in lib'));\n");
+    let main = base.join("main/main.js");
+    write(&main, "var a = 1;\nPromise.reject(new Error('lost'));\n#include \"lib.jsxinc\"\nPromise.reject(3).catch(function () {});\n");
+    let mut s = Session::new();
+    let r = s.execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap();
+    let got: Vec<(String, u64, Option<bool>)> = r["unhandledRejections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| (j["message"].as_str().unwrap().to_string(), j["line"].as_u64().unwrap(), j["file"].as_str().map(|f| f.ends_with("lib.jsxinc"))))
+        .collect();
+    assert_eq!(got, vec![("Error: lost".to_string(), 2, None), ("RangeError: in lib".to_string(), 2, Some(true))], "{r}");
+    assert_eq!(r["unhandledRejectionCount"], 2);
+    let c = s.execute("script.console", &json!({})).unwrap();
+    let errors: Vec<&str> = c["lines"].as_array().unwrap().iter().filter(|l| l["kind"] == "error").filter_map(|l| l["text"].as_str()).collect();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].starts_with("main.js:2:") && errors[0].ends_with(": unhandled promise rejection: Error: lost"), "{errors:?}");
+    assert!(errors[1].contains("lib.jsxinc:2:"), "{errors:?}");
     let _ = std::fs::remove_dir_all(base);
 }

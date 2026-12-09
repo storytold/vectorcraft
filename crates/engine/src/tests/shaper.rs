@@ -1,8 +1,8 @@
 use crate::*;
+use craft_geom::{Point, Shape as _};
 use serde_json::json;
 use vectorcraft_doc::shaper::{FILL_PREFIX, SOURCES, STROKE_PREFIX};
 use vectorcraft_doc::{LiveShape, Node};
-use vectorcraft_geom::{Point, Shape as _};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 fn session() -> Session {
@@ -236,6 +236,24 @@ fn shaper_face_paint_survives_source_edits_and_expand_discards_only_sources() {
     assert!(node(&s, g).extras().shaper.is_none());
     assert!(s.doc().unwrap().doc.node(a).is_none());
     assert_eq!(fill(&s, g, 75.0, 50.0).as_deref(), Some("#00ff00"));
+}
+
+/// Send to Back on a Shaper Group's face sends it to the bottom of the shown art: the group's
+/// original shapes stay its first child.
+#[test]
+fn shaper_send_to_back_keeps_the_original_shapes_first() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    rectangle(&mut s, 50.0, "#0000ff");
+    let g = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    s.execute("shaper.select", &json!({"point":[75,50]})).unwrap();
+    let face = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(face.len(), 1);
+    assert_eq!(s.doc().unwrap().doc.parent_of(face[0]), Some(g));
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    let children = node(&s, g).children().unwrap();
+    assert_eq!(children[0].name.as_deref(), Some(SOURCES));
+    assert_eq!(children[1].id, face[0]);
 }
 
 #[test]
@@ -806,7 +824,7 @@ fn shaper_taking_the_last_original_shape_out_removes_the_group_and_saves() {
 #[test]
 fn shaper_outside_test_handles_flat_and_touching_bounds() {
     use crate::cmd::shaper::wholly_outside;
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
     let row = Rect::new(0.0, 150.0, 200.0, 150.0);
     assert!(!wholly_outside(Rect::new(50.0, 150.0, 120.0, 150.0), row));
     assert!(!wholly_outside(Rect::new(150.0, 150.0, 300.0, 150.0), row));

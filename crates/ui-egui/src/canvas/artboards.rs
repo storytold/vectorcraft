@@ -1,11 +1,11 @@
 use craft::behavior::{CanvasView, EditEvent};
-use craft::ui::canvas::{PageBorder, PageFrame, Pasteboard, PasteboardColor, PasteboardOutput};
+use craft::ui::canvas::{ArtboardEdge, PageBorder, PageFrame, Pasteboard, PasteboardColor, PasteboardOutput};
 use craft::ui::contract::{Rename, Show as _};
 use craft::ui::primitives::Checker;
 use craft::ui::style::DataColor;
+use craft_geom::{BezPath, Point};
 use egui::Color32;
 use serde_json::json;
-use vectorcraft_geom::{BezPath, Point};
 
 use super::{BodyKind, CanvasSpace, VectorcraftApp};
 use crate::View;
@@ -14,7 +14,7 @@ use crate::doc_windows::Win;
 /// The length on screen, in points, of each arm of an artboard's center mark (a cross), at any zoom.
 const CENTER_MARK_ARM: f32 = 6.0;
 
-fn closed(r: vectorcraft_geom::Rect) -> BezPath {
+fn closed(r: craft_geom::Rect) -> BezPath {
     let mut path = BezPath::new();
     path.move_to(Point::new(r.x0, r.y0));
     for (x, y) in [(r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)] {
@@ -31,7 +31,7 @@ pub(super) fn checker_of(setup: &vectorcraft_doc::DocSetup) -> Checker {
 }
 
 /// The page frames of document `st` seen through `view`: one per artboard, named "01 - name" with the
-/// Artboard tool or several boards, filled with its paper or the transparency grid (nothing in Outline).
+/// Artboard tool or several boards, filled with its paper or the transparency grid (white in Outline).
 /// Empty while the artboards are hidden.
 pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, view: &View, outline: bool) -> Vec<PageFrame> {
     if !shows_artboards(app) {
@@ -51,7 +51,7 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
                 frame = frame.name(format!("{:02} - {}", i + 1, ab.name));
             }
             if outline {
-                frame
+                frame.fill(DataColor::new(Color32::WHITE))
             } else if grid {
                 frame.checker(checker_of(setup))
             } else {
@@ -61,18 +61,33 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
         .collect()
 }
 
-/// A line round each artboard in Outline, the drop shadow in Preview.
-pub(super) fn border(outline: bool) -> PageBorder {
-    if outline { PageBorder::Line } else { PageBorder::DropShadow }
+/// Normal Preview respects Show Artboard Shadows. Other view modes keep their own border treatment.
+pub(super) fn border(app: &VectorcraftApp, outline: bool) -> PageBorder {
+    if outline {
+        PageBorder::Line
+    } else if vectorcraft_render::proof::overprint_preview_on() {
+        PageBorder::None
+    } else if !app.session.prefs.show_artboard_shadows
+        && !app.ui.view.pixel_preview
+        && !app.ui.view.trim_view
+        && vectorcraft_render::proof::active_proof().is_none()
+    {
+        PageBorder::Line
+    } else {
+        PageBorder::DropShadow
+    }
 }
 
-/// The pasteboard's color: white in Outline, the paper under Hide Artboards, else User Interface › Canvas Color, or the
-/// interface's when that matches the interface brightness.
+/// The pasteboard's color: white in Outline, the paper under Hide Artboards, white in Overprint Preview (and Separations
+/// Preview, which turns it on), else User Interface › Canvas Color, or the interface's when that matches the interface
+/// brightness.
 pub(super) fn pasteboard_color(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, outline: bool) -> PasteboardColor {
     if outline {
         PasteboardColor::Custom(DataColor::new(Color32::WHITE))
     } else if !shows_artboards(app) {
         PasteboardColor::Custom(DataColor::new(paper_color(&st.doc.setup)))
+    } else if vectorcraft_render::proof::overprint_preview_on() {
+        PasteboardColor::Custom(DataColor::new(Color32::WHITE))
     } else {
         crate::prefs_dialog::canvas_color(&app.session.prefs.canvas_color)
             .map_or(PasteboardColor::Default, |c| PasteboardColor::Custom(DataColor::new(c)))
@@ -98,7 +113,11 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     let outline = view.outline;
     let list = frames(app, st, view, outline);
     // The pasteboard's colour is the canvas's (`Canvas::pasteboard`).
-    let out = Pasteboard::new("Artboards", &list).border(border(outline)).shows_outside().show_at(ui, space.view.rect);
+    let out = Pasteboard::new("Artboards", &list)
+        .border(border(app, outline))
+        .artboard_edge(ArtboardEdge::Plain)
+        .shows_outside()
+        .show_at(ui, space.view.rect);
     match kind {
         BodyKind::Live => apply(app, &out),
         BodyKind::Pane => None,
@@ -168,7 +187,7 @@ pub(super) fn artboard_paper(ab: &vectorcraft_doc::Artboard, paper: Color32) -> 
 
 /// The transparency grid covers the artboards of document `st`: it is shown, and the Background
 /// Contents are transparent.
-pub(super) fn shows_transparency_grid(st: &vectorcraft_engine::DocState) -> bool {
+pub(crate) fn shows_transparency_grid(st: &vectorcraft_engine::DocState) -> bool {
     st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent
 }
 

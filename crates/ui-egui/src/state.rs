@@ -7,9 +7,9 @@ use craft::behavior::selection::Selection;
 use craft::ui::canvas::ViewRequest;
 use craft::ui::dialog::DialogId;
 use craft::ui::shell::{RecentSort, RecentView, ScreenMode};
+use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vectorcraft_geom::Point;
 
 use crate::theme::Brightness;
 
@@ -40,9 +40,27 @@ pub enum ViewMove {
     Jump,
 }
 
+/// Rearrange for selected artboards, confirmed and waiting for the click on the canvas that places
+/// the grid's top-left: the document (`DocState::uid`) and the tool it was confirmed in, and the
+/// `artboard.rearrange` parameters, `indices` included, with the `Artboard::id` of each listed
+/// artboard (`ids`), so a placement whose artboards moved in the list or were removed is dropped.
+/// `armed` is false until the canvas has seen one frame of it, so the Enter that confirmed the
+/// dialog does not also place the artboards.
+#[derive(Clone, Debug)]
+pub struct RearrangePlacement {
+    pub doc: u64,
+    pub reverts: u64,
+    pub tool: String,
+    pub params: Value,
+    pub ids: Vec<u32>,
+    pub armed: bool,
+}
+
 /// Per-document view (camera).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct View {
+    #[serde(skip, default = "next_view_id")]
+    pub(crate) runtime_id: u64,
     /// The zoom (1.0 = 100%): points of the screen per document point, counted before
     /// Preferences › User Interface › UI Scaling, which scales the interface and not the art.
     /// [`Self::canvas`] gives the zoom in the interface's points.
@@ -61,35 +79,68 @@ pub struct View {
     /// document opens in Preview.
     #[serde(default)]
     pub outline: bool,
+    /// The density of the display the view was last shown on ([`crate::Services::screen_ppi`]),
+    /// which its zoom percentage counts from with Display Print Size at 100% Zoom; `None` until
+    /// the view was first shown ([`crate::VectorcraftApp::settle_screen_ppi`]).
+    #[serde(skip)]
+    pub(crate) shown_ppi: Option<crate::ScreenPpi>,
+    /// The zoom a fit to the window, or the document's saved view, gave the view. While the view
+    /// still has it, the first reading of its display leaves the zoom alone; a zoom chosen as a
+    /// percentage keeps its percentage then ([`crate::VectorcraftApp::settle_screen_ppi`]).
+    #[serde(skip)]
+    pub(crate) fit_zoom: Option<f64>,
+    /// The fit that gave [`Self::fit_zoom`] was made while the view's display was being read: the
+    /// view counts from the last reading meanwhile, and the reading, when it comes, leaves the zoom
+    /// alone while the view still has it.
+    #[serde(skip)]
+    pub(crate) fit_unread: bool,
     /// The canvas on screen, inside the rulers, as the last pass laid it out (screen points).
     #[serde(skip, default = "no_rect")]
     pub rect: egui::Rect,
     /// A view command or placement the canvas runs on its next pass, with the document area it
     /// fits when the command fits one.
     #[serde(skip)]
-    pub request: Option<(ViewRequest, Option<vectorcraft_geom::Rect>)>,
+    pub request: Option<(ViewRequest, Option<craft_geom::Rect>)>,
     /// How the canvas reaches the view the app last set ([`Self::set_canvas`] callers).
     #[serde(skip)]
     pub moved: Option<ViewMove>,
+    /// What the canvas's last pan left to move ([`crate::canvas::PanRest`]). Temporary, removed with the craft-libs pin
+    /// bump that brings in storytold/craft-libs#5411.
+    #[serde(skip)]
+    pub(crate) pan_rest: Option<crate::canvas::PanRest>,
 }
 
 impl Default for View {
     fn default() -> Self {
         Self {
+            runtime_id: next_view_id(),
             zoom: 1.0,
             center: Point::new(306.0, 396.0),
             fitted: false,
             rotation: 0.0,
             artboard: 0,
             outline: false,
+            shown_ppi: None,
+            fit_zoom: None,
+            fit_unread: false,
             rect: egui::Rect::NOTHING,
             request: None,
             moved: None,
+            pan_rest: None,
         }
     }
 }
 
+fn next_view_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl View {
+    pub(crate) fn copy_for_window(&self) -> Self {
+        Self { runtime_id: next_view_id(), ..*self }
+    }
+
     /// The view a document opens at: the one it was saved with, else fitted on first display, on
     /// the artboard the opened file names as its active one ([`vectorcraft_doc::Document::opened_artboard`]),
     /// else the first.
@@ -102,8 +153,10 @@ impl View {
     /// the zoom range; `None` when the canvas can't show it (a zoom or centre that isn't finite, a
     /// zoom of 0 or less).
     pub fn saved(v: &vectorcraft_engine::doc::SavedView) -> Option<Self> {
+        let zoom = v.zoom.clamp(0.0313, 640.0);
         v.is_usable().then(|| Self {
-            zoom: v.zoom.clamp(0.0313, 640.0),
+            zoom,
+            fit_zoom: Some(zoom),
             center: v.center,
             fitted: true,
             rotation: if v.rotation.is_finite() { v.rotation } else { 0.0 },
@@ -121,9 +174,15 @@ impl View {
     /// Takes the view the canvas reports back, the inverse of [`Self::canvas`].
     pub fn set_canvas(&mut self, view: &CanvasView, ui_scaling: f32) {
         self.center = view.center;
-        self.zoom = view.zoom * f64::from(ui_scaling);
+        self.zoom = Self::zoom_of_canvas(view, ui_scaling);
         self.rotation = view.rotation;
         self.rect = view.rect;
+    }
+
+    /// The zoom [`Self::zoom`] holds for the canvas view `view` at `ui_scaling`, the inverse of the
+    /// zoom in [`Self::canvas`]: the zoom `view.setZoom` and the View menu set and the status bar shows.
+    pub fn zoom_of_canvas(view: &CanvasView, ui_scaling: f32) -> f64 {
+        view.zoom * f64::from(ui_scaling)
     }
 }
 
@@ -144,37 +203,64 @@ pub const ROTATE_VIEW_ANGLES: [(&str, f64); 12] = [
     ("-90°", -90.0),
 ];
 
+/// Screen points in an inch when the system reports no physical size for the display: the
+/// reference density that display scaling is set against (a CSS inch).
+pub const REFERENCE_PPI: f64 = 96.0;
+
+/// The pixel densities a measured display may have, in pixels per inch, before the display scale
+/// divides them into screen points. A size outside them is a wrong report (a projector or
+/// television that gives its aspect ratio as its size, or none).
+pub const SCREEN_PPI_RANGE: std::ops::RangeInclusive<f64> = 30.0..=1000.0;
+
+/// The screen points one inch takes at 100% zoom: `None` with Preferences › General › Display
+/// Print Size at 100% Zoom off, else the measured density of the display (`screen_ppi`,
+/// [`crate::Services::screen_ppi`]), or [`REFERENCE_PPI`] when the display has none. A measured
+/// density is taken when it is finite and positive: the host checks the display's pixels against
+/// [`SCREEN_PPI_RANGE`] before the display scale divides them into points, so a point density can
+/// fall outside that range.
+pub fn print_ppi(display_print_size: bool, screen_ppi: Option<f64>) -> Option<f64> {
+    display_print_size.then(|| screen_ppi.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(REFERENCE_PPI))
+}
+
 /// Document zoom at 100% in the status bar: one screen point per document point, or with
-/// Preferences › General › Display Print Size at 100% Zoom, one document inch in 96 screen points.
-pub fn zoom_baseline(display_print_size: bool) -> f64 {
-    if display_print_size { 96.0 / 72.0 } else { 1.0 }
+/// Preferences › General › Display Print Size at 100% Zoom ([`print_ppi`] `Some`), one document
+/// inch (72 pt) in an inch of the screen, `print` screen points.
+pub fn zoom_baseline(print: Option<f64>) -> f64 {
+    print.map_or(1.0, |ppi| ppi / 72.0)
 }
 
 /// The zoom stops with 100% at [`zoom_baseline`]: the one scheme the status bar, the zoom
 /// commands and the canvas step through.
-fn zoom_stops(display_print_size: bool) -> ZoomScheme {
-    ZoomScheme::ILLUSTRATOR.with_hundred(zoom_baseline(display_print_size))
+fn zoom_stops(print: Option<f64>) -> ZoomScheme {
+    ZoomScheme::ILLUSTRATOR.with_hundred(zoom_baseline(print))
+}
+
+/// The zoom stops in the percent the status bar shows, lowest first.
+pub fn zoom_stop_percents() -> impl DoubleEndedIterator<Item = f64> {
+    zoom_stops(None).rungs.iter().map(|rung| rung * 100.0)
 }
 
 /// The zoom `z` as the status bar shows it, in percent of [`zoom_baseline`].
-pub fn zoom_display_percent(z: f64, display_print_size: bool) -> f64 {
-    zoom_stops(display_print_size).percent(z)
+pub fn zoom_display_percent(z: f64, print: Option<f64>) -> f64 {
+    zoom_stops(print).percent(z)
 }
 
 /// The zoom the status bar's `pct` stands for.
-pub fn zoom_from_display_percent(pct: f64, display_print_size: bool) -> f64 {
-    zoom_stops(display_print_size).device(pct)
+pub fn zoom_from_display_percent(pct: f64, print: Option<f64>) -> f64 {
+    zoom_stops(print).device(pct)
 }
 
 /// The zoom stop after `z`, up or down, within the zoom range. The range has a fixed floor, so
-/// the document's size does not enter.
-pub fn next_zoom(z: f64, up: bool, display_print_size: bool) -> f64 {
-    zoom_stops(display_print_size).step(z, if up { 1 } else { -1 }, vectorcraft_geom::Size::ZERO)
+/// the document's size does not enter. The stops count from [`zoom_baseline`]`(print)`; past the
+/// last stop in that direction, the zoom stays where it is.
+pub fn next_zoom(z: f64, up: bool, print: Option<f64>) -> f64 {
+    let stop = zoom_stops(print).step(z, if up { 1 } else { -1 }, craft_geom::Size::ZERO).clamp(0.0313, 640.0);
+    if up { stop.max(z) } else { stop.min(z) }
 }
 
 /// Format for the tab/zoom field: up to 2 decimals, no trailing zeros.
-pub fn zoom_label(z: f64, display_print_size: bool) -> String {
-    let s = format!("{:.2}", zoom_display_percent(z, display_print_size));
+pub fn zoom_label(z: f64, print: Option<f64>) -> String {
+    let s = format!("{:.2}", zoom_display_percent(z, print));
     let s = s.trim_end_matches('0').trim_end_matches('.');
     format!("{s}%")
 }
@@ -222,6 +308,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("color", "Color", "palette"),
     ("colorGuide", "Color Guide", "dc-color-guide"),
     ("swatches", "Swatches", "swatch-book"),
+    (crate::panels::swatch_strip::ID, "Swatch Strip", "swatch-book"),
     ("brushes", "Brushes", "paintbrush"),
     ("symbols", "Symbols", "spray-can"),
     ("patternOptions", "Pattern Options", "grid-3x3"),
@@ -249,6 +336,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("navigator", "Navigator", "map"),
     ("separations", "Separations Preview", "printer"),
     ("imageTrace", "Image Trace", "image"),
+    (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
@@ -270,7 +358,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::addons::packaging::ID, "Fold Lines", "scissors"),
     (crate::addons::packaging::preview::ID, "Fold Preview", "dc-cube"),
     (crate::addons::pathtools::ID, "Anchor Inspector", "dc-anchor-smooth"),
-    (crate::addons::pathtools::shape::ID, "Parametric Shape", "hexagon"),
+    (crate::addons::pathtools::shape::ID, "Parametric Shape", "dc-parametric-shape"),
     (crate::addons::pen::ID, "Smart Pen", "spline-pointer"),
     (crate::addons::units::ID, "Unit Converter", "ruler"),
 ];
@@ -329,6 +417,9 @@ pub struct ViewFlags {
     /// Preview Color.
     #[serde(default)]
     pub live_paint_gaps: bool,
+    /// View → Show/Hide Curvature Comb: draw the curvature comb of the selected paths.
+    #[serde(default)]
+    pub curvature_comb: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -362,6 +453,7 @@ impl Default for ViewFlags {
             text_threads: true,
             gradient_annotator: true,
             live_paint_gaps: false,
+            curvature_comb: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,
@@ -409,6 +501,15 @@ pub struct ContextSpelling {
     pub suggestions: Vec<String>,
 }
 
+/// The main window as saved in the UI preferences through 0.24.1. Positions are desktop pixels.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct LegacyWindow {
+    pub pos: Option<[i32; 2]>,
+    pub size: [f32; 2],
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 /// Two states are equal when they save the same: the settings store writes only a changed saved form,
 /// and the panels' session state is no change to save.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -419,6 +520,9 @@ pub struct UiState {
     /// it is never written back.
     #[serde(rename = "language", skip_serializing)]
     pub legacy_language: Option<String>,
+    /// Used until the shared window store has recorded the main window.
+    #[serde(rename = "window", skip_serializing)]
+    pub legacy_window: Option<LegacyWindow>,
     pub brightness: Brightness,
     /// The panel arrangement: docks, floating windows, closed panels and where each goes back. One
     /// `Arc` the dock area keeps across frames; writers change it through `Arc::make_mut`.
@@ -569,7 +673,7 @@ pub struct UiState {
     /// lists Bring to Front, Bring Forward, Send Backward and Send to Back for that object while it
     /// is open. Not saved.
     #[serde(skip)]
-    pub context_intertwine: Option<(u64, vectorcraft_doc::NodeId, vectorcraft_geom::Point, vectorcraft_doc::NodeId)>,
+    pub context_intertwine: Option<(u64, vectorcraft_doc::NodeId, craft_geom::Point, vectorcraft_doc::NodeId)>,
     /// What the last right-click on the canvas with the Artboard tool measured, for the context menu
     /// while it is open ([`crate::panels::artboards::MenuFacts`]). Not saved.
     #[serde(skip)]
@@ -612,6 +716,10 @@ pub struct UiState {
     pub view: ViewFlags,
     #[serde(skip)]
     pub brush_key_color_pick: Option<BrushKeyColorPick>,
+    /// Rearrange for selected artboards waiting for its click on the canvas
+    /// (`dialogs::rearrange_artboards`).
+    #[serde(skip)]
+    pub rearrange_placement: Option<RearrangePlacement>,
     /// A control request is being answered: its caller gets what fails as its reply, so no
     /// dialog says it too (`io::report_write_error`).
     #[serde(skip)]
@@ -623,23 +731,69 @@ pub struct UiState {
     #[serde(skip)]
     pub touch_drawing_tool: Option<String>,
     pub status: String,
+    /// The edit state in which the last start of a waiting palette event's run failed
+    /// ([`crate::script_palettes::start_next`]). The event then waits for the person's next input,
+    /// or for that state to change, before it starts again, and asks for no frame meanwhile. Not
+    /// saved.
+    #[serde(skip)]
+    pub palette_start_failed: Option<u64>,
     /// How many times [`crate::VectorcraftApp::status`] has set `status`, so that work finishing
     /// later can tell whether the line it started with is still the latest one. Not saved.
     #[serde(skip)]
     pub status_sets: u64,
+    /// How many batches of a script's print jobs the desktop's worker has failed to send, so that a
+    /// batch sent later can tell a failure from before it was submitted from one since. Not saved.
+    #[serde(skip)]
+    pub script_print_failures: u64,
+    /// The status bar's hover-note indexes for those failures, each with its count in
+    /// `script_print_failures`, while those notes are kept. Not saved.
+    #[serde(skip)]
+    pub script_print_failure_notes: Vec<(u64, usize)>,
+    /// The sent batch's note that heads the status bar's hover notes, so the next sent batch
+    /// replaces it instead of adding another. Not saved.
+    #[serde(skip)]
+    pub script_print_receipt: Option<String>,
     /// The Replace Font request behind the status bar's warning ([`ReplaceFontWarning`]). Not saved.
     #[serde(skip)]
     pub replace_font_warning: Option<ReplaceFontWarning>,
+    /// The last Use Profile Defaults warning or error and its [`Self::status_sets`] value. A successful retry clears
+    /// the message if the status bar still shows it.
+    /// Not saved.
+    #[serde(skip)]
+    pub profile_defaults_warning: Option<(String, u64)>,
+    /// The warning a live control's last preview put in the status bar ([`crate::panels::live_run`]):
+    /// the command previewed, [`Self::status_sets`] after the warning was shown, and its text. A later
+    /// preview of the same command without a warning clears it while the status line still holds it.
+    /// Not saved.
+    #[serde(skip)]
+    pub live_warning: Option<(String, u64, String)>,
     /// The last Find and Replace search ([`crate::dialogs::find_replace`]): the dialog's Find and
     /// Replace With text, its options and the place the search reached (the walk, `found`), which
     /// Edit › Find Next goes on from while the dialog is closed. Not saved.
     #[serde(skip)]
     pub last_find: Option<serde_json::Value>,
+    /// The open Find and Replace dialog's `action` field, the button `ui.dialog.confirm` presses
+    /// ([`crate::dialogs::find_replace::dialog_method`]); `None` is `find`. Not saved.
+    #[serde(skip)]
+    pub find_action: Option<String>,
     /// The notes of the last open that gave any, or of the last save or export, with the status
     /// text that names the first of them: hovering that text lists them when there are several.
     /// Not saved.
     #[serde(skip)]
     pub status_notes: Option<(String, Vec<String>)>,
+    /// What the startup scripts' round under way left out ([`crate::script_runs`]): the runs that
+    /// could not start and the notes on the Startup Scripts folder, shown again when its last run
+    /// ends. Not saved.
+    #[serde(skip)]
+    pub startup_notes: Vec<String>,
+    /// The status text a plug-in wrote, with the app's words before and after it: while the status
+    /// is these three together, the status bar translates the app's words and shows the plug-in's
+    /// as they are ([`crate::plugin_runs::show_notice`]). Not saved.
+    #[serde(skip)]
+    pub status_kept: Option<(String, String, String)>,
+    /// The status and structured plug-in event failure translated when shown. Not saved.
+    #[serde(skip)]
+    pub status_plugin_event: Option<(String, vectorcraft_engine::plugin_events::Notice)>,
     pub palette_open: bool,
     pub palette_query: String,
     /// Set when the palette's shortcut, its command or the search icon opens or closes the palette,
@@ -697,6 +851,9 @@ pub struct UiState {
     /// Recording in progress: (set index, action name, journal length when recording started).
     #[serde(skip)]
     pub recording: Option<(usize, String, usize)>,
+    /// The identity assigned to the most recently started recording.
+    #[serde(skip)]
+    pub recording_id: u64,
     /// The name of the action the recording in progress records into, the one New Action made or
     /// the one selected when Begin Recording started it: Stop gives it the recorded steps. None
     /// when Stop adds a new action, as after Begin Recording with no action selected.
@@ -770,6 +927,10 @@ pub struct UiState {
     /// ([`crate::panels::library_panel`], `ui.libraryPanel`).
     #[serde(default)]
     pub library_panels: Vec<crate::panels::library_panel::LibraryPanel>,
+    /// What each open plug-in panel shows, by plug-in id: its plug-in's last answer and its fields'
+    /// values ([`crate::panels::plugin_panel`]). Not saved: a panel asks its plug-in again.
+    #[serde(skip)]
+    pub plugin_panels: std::collections::BTreeMap<String, crate::panels::plugin_panel::PluginPanel>,
     /// Flattener Preview panel: highlight, overprints, preset and options (`ui.flattenerPreview`).
     #[serde(default)]
     pub flattener_preview: crate::panels::flattener_preview::Settings,
@@ -826,8 +987,9 @@ pub struct UiState {
     #[serde(skip)]
     pub(crate) new_swatch: Option<crate::dialogs::new_swatch::Open>,
     /// Color Wheel panel: the wheel or the box, the box's channel, the slider rows, the
-    /// out-of-gamut shading and the color vision row
-    /// (`ui.colorWheel`, [`crate::panels::color_wheel::deserialize_settings`]).
+    /// out-of-gamut shading, Show Opacity, Show Hex Field, Show Contrast, Contrast For and Contrast
+    /// Background, and the color vision row (`ui.colorWheel`,
+    /// [`crate::panels::color_wheel::deserialize_settings`]).
     #[serde(default, deserialize_with = "crate::panels::color_wheel::deserialize_settings")]
     pub color_wheel: crate::panels::color_wheel::Settings,
     /// Swatches panel: Show Recent Colors in its panel menu, which draws the panel's Recent Colors
@@ -848,12 +1010,17 @@ pub struct UiState {
     /// The Text Import Options confirmed last (`file.place`'s `text` options; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub text_import: Value,
+    /// The text files File › Open opened while Text Import Options was already open, each asked
+    /// about once it closes, the next one first.
+    #[serde(skip)]
+    pub(crate) text_opens: Vec<crate::dialogs::text_import::TextOpen>,
     /// The documents (uids) whose Missing Fonts dialog waits until no dialog is open, the next one to
     /// show first.
     #[serde(skip)]
     pub pending_fonts: Vec<u64>,
-    /// The plug-in (`{id, file, name, label}`) the last launch was loading when it stopped, while
-    /// the user has not chosen what to do about it.
+    /// The plug-ins the last launch was loading when it stopped (`{item, items}`, each
+    /// `{id, file, name, label}`, `item` the first of `items`), while the user has not chosen what
+    /// to do about them.
     #[serde(skip)]
     pub stopped_plugin: Option<Value>,
     /// The open Proof Setup dialog's record: the proof view it found and the one its preview
@@ -877,6 +1044,10 @@ pub struct UiState {
     /// The HP-GL Options chosen last (`document.export` HP-GL options; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub hpgl_options: Value,
+    /// The Cut dialog's settings from its last Export Cut File or Dry Run (null: never used):
+    /// `machine`, the layout fields, and `presets`, each machine's tool settings by machine id.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub cut: Value,
     /// The Recolor Artwork Preserve checkboxes confirmed last (`preserveWhite`, `preserveBlack`,
     /// `preserveGrays`; null: never used): its dialog opens with them (#2960).
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -1169,6 +1340,15 @@ pub struct CustomToolbar {
     /// Older files: the groups torn off it. Read by the conversion, never written.
     #[serde(default, skip_serializing)]
     pub floating: Vec<FloatingFlyout>,
+    /// Its command buttons, after its tools: Command Palette result ids (a command's id, or
+    /// `plugin:`, `effect:` or `panel:` and an id). A command that is gone, such as an uninstalled
+    /// plug-in's, is kept and shows as unavailable until it comes back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    /// The labels given to its command buttons with Rename Button…, keyed by the command's id. A
+    /// button without one shows its command's label.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 /// A category of an edited toolbar: its name (one of the Basic toolbar's; none in the Advanced
@@ -1342,6 +1522,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             legacy_language: None,
+            legacy_window: None,
             brightness: Brightness::MediumDark,
             dock_workspace: std::sync::Arc::new(crate::panel_docking::default_workspace(&[])),
             tools_last_used: Default::default(),
@@ -1400,14 +1581,25 @@ impl Default for UiState {
             help_bar: true,
             view: ViewFlags::default(),
             brush_key_color_pick: None,
+            rearrange_placement: None,
             answering_control: false,
             group_tool: vectorcraft_tools::TOOL_GROUPS.iter().map(|g| g[0].id.to_string()).collect(),
             touch_drawing_tool: None,
             status: String::new(),
+            palette_start_failed: None,
             status_sets: 0,
+            script_print_failures: 0,
+            script_print_failure_notes: Vec::new(),
+            script_print_receipt: None,
             replace_font_warning: None,
+            profile_defaults_warning: None,
+            live_warning: None,
             last_find: None,
+            find_action: None,
             status_notes: None,
+            startup_notes: Vec::new(),
+            status_kept: None,
+            status_plugin_event: None,
             palette_open: false,
             palette_query: String::new(),
             palette_toggled: false,
@@ -1424,6 +1616,7 @@ impl Default for UiState {
             actions_panel: Default::default(),
             script_console_selection: Selection::default(),
             recording: None,
+            recording_id: 0,
             recording_into: None,
             recording_at: None,
             recording_base: None,
@@ -1444,6 +1637,7 @@ impl Default for UiState {
             original_editor: Default::default(),
             color_guide: Default::default(),
             library_panels: vec![],
+            plugin_panels: Default::default(),
             flattener_preview: Default::default(),
             fold_preview: Default::default(),
             color_guide_limit: String::new(),
@@ -1465,6 +1659,7 @@ impl Default for UiState {
             place_link: true,
             place_import_options: true,
             text_import: Value::Null,
+            text_opens: vec![],
             pending_fonts: vec![],
             stopped_plugin: None,
             proof_setup: None,
@@ -1473,6 +1668,7 @@ impl Default for UiState {
             dxf_options: Value::Null,
             eps_options: Value::Null,
             hpgl_options: Value::Null,
+            cut: Value::Null,
             recolor_preserve: Value::Null,
             rearrange_artboards_spacing: Value::Null,
             dxf_import: Value::Null,
@@ -1545,17 +1741,41 @@ mod tests {
     /// storytold/vectorcraft#2719: 100% in the zoom field matches Actual Size when Display Print Size is on.
     #[test]
     fn zoom_percent_honors_display_print_size_baseline() {
-        let print = zoom_baseline(true);
-        assert!(print > zoom_baseline(false), "an inch in 96 points zooms in past one point per point");
-        for display_print_size in [false, true] {
+        let print = zoom_baseline(print_ppi(true, None));
+        assert!(print > zoom_baseline(None), "an inch in 96 points zooms in past one point per point");
+        for display_print_size in [None, print_ppi(true, None)] {
             let baseline = zoom_baseline(display_print_size);
-            assert!((zoom_display_percent(baseline, display_print_size) - 100.0).abs() < 1e-9, "{display_print_size}");
-            assert!((zoom_from_display_percent(100.0, display_print_size) - baseline).abs() < 1e-9, "{display_print_size}");
+            assert!((zoom_display_percent(baseline, display_print_size) - 100.0).abs() < 1e-9, "{display_print_size:?}");
+            assert!((zoom_from_display_percent(100.0, display_print_size) - baseline).abs() < 1e-9, "{display_print_size:?}");
             let up = next_zoom(baseline, true, display_print_size);
             let down = next_zoom(baseline, false, display_print_size);
-            assert!(up > baseline && down < baseline, "{display_print_size}: {down} < {baseline} < {up}");
-            assert!(zoom_display_percent(up, display_print_size) > 100.0, "{display_print_size}");
+            assert!(up > baseline && down < baseline, "{display_print_size:?}: {down} < {baseline} < {up}");
+            assert!(zoom_display_percent(up, display_print_size) > 100.0, "{display_print_size:?}");
         }
+    }
+
+    /// #9051: with Display Print Size on, 100% follows the measured density of the display, so an
+    /// inch of the document takes as many screen points as an inch of that display holds. A
+    /// density that is not finite and positive counts as no measurement.
+    #[test]
+    fn print_size_follows_the_displays_measured_density() {
+        assert_eq!(print_ppi(false, Some(127.0)), None, "the preference off ignores the display");
+        let (dense, sparse) = (print_ppi(true, Some(127.0)), print_ppi(true, Some(91.0)));
+        assert!(zoom_baseline(dense) > zoom_baseline(print_ppi(true, None)), "a denser display than the reference zooms 100% further in");
+        assert!(zoom_baseline(sparse) < zoom_baseline(print_ppi(true, None)), "a sparser one zooms it out");
+        assert!((zoom_baseline(dense) * 72.0 - 127.0).abs() < 1e-9, "an inch of the document fills an inch of the display");
+        for wrong in [Some(0.0), Some(-5.0), Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY), None] {
+            assert_eq!(print_ppi(true, wrong), print_ppi(true, None), "{wrong:?} is no measurement");
+        }
+        assert_eq!(print_ppi(true, Some(23.15)), Some(23.15), "a display at a large scale factor has few points to an inch");
+        assert_eq!(print_ppi(true, Some(1600.0)), Some(1600.0), "and one at a scale below 1 many");
+        assert_eq!(zoom_label(zoom_from_display_percent(100.0, dense), dense), "100%");
+        let thin = print_ppi(true, Some(40.0));
+        assert!(next_zoom(0.0313, false, thin) >= 0.0313, "the last stop down stays in the zoom range");
+        assert!(next_zoom(600.0, true, print_ppi(true, Some(900.0))) <= 640.0, "and the last stop up");
+        let reference = print_ppi(true, None);
+        assert!(next_zoom(0.0313, false, reference) <= 0.0313, "past the last stop, zooming out does not zoom in");
+        assert!(next_zoom(640.0, true, thin) >= 640.0, "nor zooming in out");
     }
 
     #[test]
@@ -1564,7 +1784,7 @@ mod tests {
         let first = doc.artboards[0].clone();
         for id in [2, 3] {
             let x0 = f64::from(id - 1) * 150.0;
-            doc.artboards.push(vectorcraft_doc::Artboard { id, rect: vectorcraft_geom::Rect::new(x0, 0.0, x0 + 100.0, 100.0), ..first.clone() });
+            doc.artboards.push(vectorcraft_doc::Artboard { id, rect: craft_geom::Rect::new(x0, 0.0, x0 + 100.0, 100.0), ..first.clone() });
         }
         let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
         for (opened, active) in [(Some(3), 2), (None, 0), (Some(9), 0)] {

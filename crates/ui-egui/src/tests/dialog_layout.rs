@@ -1,0 +1,261 @@
+//! Where the parameter dialogs draw their rows: option rows stand beside or under the choice they belong to, and
+//! every check box and picker shows its name.
+
+use egui::{Pos2, Rect};
+use egui_kittest::kittest::{NodeT, Queryable};
+use serde_json::{Value, json};
+use vectorcraft_engine::Session;
+
+use crate::VectorcraftApp;
+
+type Window = egui_kittest::Harness<'static, VectorcraftApp>;
+
+/// A document with one selected rectangle, in a window that runs whole app frames.
+fn window() -> Window {
+    window_in(egui::vec2(1200.0, 900.0))
+}
+
+/// [`window`] at `size` points.
+fn window_in(size: egui::Vec2) -> Window {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 120, "height": 90})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(size).build_ui_state(
+        move |ui, app: &mut VectorcraftApp| {
+            if !std::mem::replace(&mut fonts, true) {
+                crate::testing::install(ui.ctx());
+                return;
+            }
+            app.tick(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    let root = h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default();
+    root.inner_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
+    root.focused = Some(true);
+    for _ in 0..2 {
+        step(&mut h);
+    }
+    h
+}
+
+/// One frame as the hosts run the window's; the commands it fired run as the next frame begins.
+fn step(h: &mut Window) {
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.adopt_context(&ctx);
+    craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
+    h.step();
+    crate::testing::run_fired(h.state_mut(), &ctx);
+}
+
+/// The texts the window paints with `command` run, each with where it was drawn, a field label's colon left off.
+fn texts(command: &str, params: Value) -> Vec<(String, Rect)> {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), command, params);
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    crate::tests_labels::text_shapes(h.output())
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().trim().trim_end_matches(':').to_owned(), transform * t.visual_bounding_rect()))
+        .collect()
+}
+
+/// Where each painted `label` was drawn, top to bottom.
+fn all(texts: &[(String, Rect)], label: &str) -> Vec<Rect> {
+    let mut found: Vec<Rect> = texts.iter().filter(|(t, _)| t == label).map(|(_, r)| *r).collect();
+    found.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    found
+}
+
+/// The one painted `label`.
+fn one(texts: &[(String, Rect)], label: &str) -> Rect {
+    let found = all(texts, label);
+    assert_eq!(found.len(), 1, "`{label}` drawn {} times in {:?}", found.len(), texts.iter().map(|t| &t.0).collect::<Vec<_>>());
+    found[0]
+}
+
+/// `b` stands on `a`'s line, to its right.
+fn beside(a: Rect, b: Rect) -> bool {
+    (a.center().y - b.center().y).abs() < a.height() / 2.0 && b.left() > a.right()
+}
+
+/// The Transform effect names its Reflect X, Reflect Y and Random check boxes.
+#[test]
+fn the_transform_effect_names_its_reflect_options() {
+    let shown = texts("effect.dialog", json!({"effect": "distort.transform"}));
+    for label in ["Reflect X", "Reflect Y", "Random"] {
+        one(&shown, label);
+    }
+}
+
+/// Transform Each names its reference point picker.
+#[test]
+fn transform_each_names_its_reference_point() {
+    let shown = texts("object.transformEach", json!({}));
+    one(&shown, "Reference Point");
+}
+
+/// Roughen's Relative and Absolute stand on one line, and so do Smooth and Corner.
+#[test]
+fn roughen_puts_each_choice_on_one_line() {
+    let shown = texts("effect.dialog", json!({"effect": "distort.roughen"}));
+    assert!(beside(one(&shown, "Relative"), one(&shown, "Absolute")), "Relative, then Absolute on its line");
+    // The Properties panel also shows a Corner row; the dialog's Corner is the one on Smooth's line.
+    let smooth = one(&shown, "Smooth");
+    assert!(all(&shown, "Corner").into_iter().any(|corner| beside(smooth, corner)), "Smooth, then Corner on its line");
+}
+
+/// The Corners dialog's Relative and Absolute stand on one line.
+#[test]
+fn corners_puts_relative_and_absolute_on_one_line() {
+    let shown = texts("ui.corners", json!({}));
+    assert!(beside(one(&shown, "Relative"), one(&shown, "Absolute")), "Relative, then Absolute on its line");
+}
+
+/// Drop Shadow's color row stands under the Color choice, before Darkness, and the Darkness row under Darkness.
+#[test]
+fn drop_shadow_rows_stand_under_their_choice() {
+    let shown = texts("effect.dialog", json!({"effect": "stylize.dropShadow"}));
+    let mut order: Vec<(f32, &str)> = ["Color", "Darkness"].iter().flat_map(|l| all(&shown, l).into_iter().map(move |r| (r.top(), *l))).collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let labels: Vec<&str> = order.iter().map(|(_, l)| *l).collect();
+    assert_eq!(labels, ["Color", "Color", "Darkness", "Darkness"], "each choice, then its row");
+}
+
+/// Print's Range field stands under the Range choice, before Ignore Artboards.
+#[test]
+fn print_range_stands_under_its_choice() {
+    let shown = texts("file.print", json!({}));
+    let ignore = one(&shown, "Ignore Artboards (all the art as one page)");
+    let ranges = all(&shown, "Range");
+    assert_eq!(ranges.len(), 2, "the choice and the field");
+    assert!(ranges.iter().all(|r| r.bottom() <= ignore.top()), "the Range field before Ignore Artboards");
+}
+
+/// Export As's artboard range field is named Range for assistive technology, and the Range choice stays the only Range
+/// drawn.
+#[test]
+fn export_as_names_its_range_field() {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), "file.exportAs", json!({}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let fields: Vec<String> = h
+        .query_all_by_role(egui::accesskit::Role::TextInput)
+        .filter_map(|n| n.accesskit_node().label().map(|l| l.trim_end_matches(':').to_owned()))
+        .collect();
+    assert!(fields.iter().any(|l| l == "Range"), "no text field named Range in {fields:?}");
+    let shown: Vec<(String, Rect)> = crate::tests_labels::text_shapes(h.output())
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().trim().trim_end_matches(':').to_owned(), transform * t.visual_bounding_rect()))
+        .collect();
+    one(&shown, "Range");
+}
+
+/// The texts painted wholly inside their clip and the screen, each with where it was drawn.
+fn seen(h: &Window, screen: Rect) -> Vec<(String, Rect)> {
+    let mut found = vec![];
+    for (shape, transform, clip) in crate::tests_labels::painted_shapes(&h.output().shapes) {
+        let egui::Shape::Text(t) = shape else { continue };
+        let rect = transform * t.visual_bounding_rect();
+        if clip.intersect(screen).expand(0.5).contains_rect(rect) {
+            found.push((t.galley.text().trim().to_owned(), rect));
+        }
+    }
+    found
+}
+
+/// Scroll the wheel down over the middle of the screen in small steps, far enough to reach the end of a window;
+/// the texts [`seen`] on the way.
+fn scroll_down(h: &mut Window, screen: Rect) -> Vec<(String, Rect)> {
+    let mut found = vec![];
+    h.input_mut().events.push(egui::Event::PointerMoved(screen.center()));
+    for _ in 0..80 {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -50.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::default(),
+            source: egui::MouseWheelSource::Unknown,
+        });
+        step(h);
+        found.extend(seen(h, screen));
+    }
+    for _ in 0..4 {
+        step(h);
+    }
+    found.extend(seen(h, screen));
+    found
+}
+
+/// Dialogs whose lists or rows fit themselves to the screen stay on a short screen with every
+/// button and their lists in reach, by scrolling when their lists or rows are at their smallest.
+#[test]
+fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
+    const SET: &str = "/Menus {\n /Edit {\n  /Acme\\ Undo { /Context 0 /Modifiers 11 /Represent 0 /Key 902 }\n }\n}\n";
+    type Open = fn(&mut VectorcraftApp);
+    // A dialog, how it opens, its buttons, text in its lists or rows, and screen heights with whether
+    // that text is then in reach.
+    type Case = (&'static str, Open, &'static [&'static str], &'static [&'static str], &'static [(f32, bool)]);
+    let opens: [Case; 2] = [
+        (
+            "Import Shortcut Set",
+            |app| {
+                let data = vectorcraft_format::base64_encode(SET.as_bytes());
+                app.run("ui.shortcutImportDialog", json!({"name": "Set.kys", "dataBase64": data})).unwrap();
+            },
+            &["Import as New Set", "Cancel Import"],
+            &["Acme Undo"],
+            &[(600.0, true), (400.0, true), (300.0, false)],
+        ),
+        (
+            "Transform Each",
+            |app| crate::menus::invoke(app, "object.transformEach", json!({})),
+            &["OK", "Cancel", "Copy"],
+            &["Horizontal:"],
+            &[(200.0, true), (150.0, true), (120.0, true), (90.0, false)],
+        ),
+    ];
+    // The Keyboard Shortcuts window behind Import Shortcut Set lists the language commands in their own
+    // scripts, which need the craft-fonts faces. A craft-fonts checkout without a Gujarati face (the one
+    // CI pins) draws the Gujarati name as a box: this test checks where rows stand, not glyph coverage.
+    let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
+    let mut wrong = vec![];
+    for (name, open, labels, rows, heights) in opens {
+        if name == "Import Shortcut Set" && !has("Deva") {
+            eprintln!("skipped Import Shortcut Set: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+            continue;
+        }
+        for &(height, rows_seen) in heights {
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, height));
+            let mut h = window_in(screen.size());
+            if name == "Import Shortcut Set" && !has("Gujr") {
+                h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            }
+            open(h.state_mut());
+            for _ in 0..6 {
+                step(&mut h);
+            }
+            let top = seen(&h, screen);
+            let scrolled = scroll_down(&mut h, screen);
+            let end = seen(&h, screen);
+            let reached = |label: &str| top.iter().chain(&scrolled).any(|(s, _)| s == label);
+            for label in labels {
+                if !reached(label) {
+                    wrong.push(format!("{name} at {height}: {label} cannot be scrolled into view: {top:?} {end:?}"));
+                }
+            }
+            let row_reached = |row: &str| top.iter().chain(&scrolled).any(|(s, _)| s.contains(row));
+            if rows_seen && !rows.iter().any(|r| row_reached(r)) {
+                wrong.push(format!("{name} at {height}: its lists or rows cannot be scrolled into view: {top:?} {end:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

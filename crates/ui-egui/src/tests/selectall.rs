@@ -2,7 +2,8 @@
 //! a focused text field selects its own text, the Type tool editing selects the text being edited,
 //! the Artboards panel selects every artboard after a click on one of its rows with the Artboard
 //! tool, and only otherwise are all the objects selected. The clipboard keys follow it too: Copy
-//! and Cut copy the text selected in a field or in a panel's label before the art.
+//! and Cut copy the text selected in a field or in a panel's label before the art. Tab while the
+//! Type tool edits types a tab and leaves the panels.
 
 use egui::accesskit::{Node, NodeId};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
@@ -206,6 +207,51 @@ fn cmd_a_while_editing_type_selects_all_of_its_text() {
     assert!(names.contains(&json!("Z")), "{names:?}");
 }
 
+/// #10817: while the Type tool edits, Tab types a tab character and Shift+Tab does nothing; neither
+/// hides the panels. Once the edit ends, Tab hides them again.
+#[test]
+fn tab_while_editing_type_types_a_tab_and_keeps_the_panels() {
+    let mut a = App::new();
+    a.app.select_tool("type");
+    let view = a.app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        a.app.session.pointer(&PointerEvent::new(kind, 100.0, 200.0), view).unwrap();
+    }
+    a.frame(vec![]);
+    a.frame(vec![Event::Text("abc".into())]);
+    let text = |a: &App| {
+        let (id, _, _) = crate::panels::character::text_editing(&a.app).expect("the Type tool edits");
+        match &a.app.session.active().unwrap().doc.node(id).unwrap().kind {
+            vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+            _ => panic!("not text"),
+        }
+    };
+    assert_eq!(text(&a), "abc");
+    assert!(crate::panel_docking::panels_shown(&a.app));
+    // A press and its release, as a keyboard sends them.
+    let tap = |key, modifiers| [press(key, modifiers), Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }];
+    a.frame(tap(Key::Tab, Modifiers::NONE).to_vec());
+    a.frame(vec![]);
+    assert_eq!(text(&a), "abc\t", "Tab types a tab");
+    assert!(crate::panel_docking::panels_shown(&a.app), "Tab leaves the panels");
+    a.frame(tap(Key::Tab, Modifiers::SHIFT).to_vec());
+    a.frame(vec![]);
+    assert_eq!(text(&a), "abc\t", "Shift+Tab types nothing");
+    assert!(crate::panel_docking::panels_shown(&a.app), "Shift+Tab leaves the panels");
+    // Two taps in one frame type two tabs.
+    a.frame([tap(Key::Tab, Modifiers::NONE), tap(Key::Tab, Modifiers::NONE)].concat());
+    a.frame(vec![]);
+    assert_eq!(text(&a), "abc\t\t\t");
+    assert!(crate::panel_docking::panels_shown(&a.app));
+    // Escape ends the edit: Tab hides the panels again.
+    a.frame(tap(Key::Escape, Modifiers::NONE).to_vec());
+    a.frame(vec![]);
+    assert!(crate::panels::character::text_editing(&a.app).is_none(), "the edit ended");
+    a.frame(tap(Key::Tab, Modifiers::NONE).to_vec());
+    a.frame(vec![]);
+    assert!(!crate::panel_docking::panels_shown(&a.app), "Tab hides the panels outside an edit");
+}
+
 /// With the Artboard tool, Cmd+A after a click on an Artboards panel row selects every artboard
 /// and leaves the active artboard and the art as they are; so does the macOS menu bar's Select All.
 /// After a press on the canvas, with the panel closed, or with the Selection tool, Cmd+A selects
@@ -297,13 +343,11 @@ fn the_clipboard_keys_in_a_focused_field_edit_its_text() {
 
 /// The rectangle of the text `text` painted last in a frame's output.
 fn text_rect(out: &egui::FullOutput, text: &str) -> Rect {
-    out.shapes
-        .iter()
+    crate::tests_labels::text_shapes(out)
+        .into_iter()
         .rev()
-        .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
-            _ => None,
-        })
+        .find(|(shape, ..)| shape.galley.text() == text)
+        .map(|(shape, transform)| transform * shape.galley.rect.translate(shape.pos.to_vec2()))
         .unwrap_or_else(|| panic!("no {text:?} painted"))
 }
 
@@ -378,6 +422,79 @@ fn copy_and_cut_copy_the_text_selected_in_a_panel_label() {
     a.focused = true;
     assert!(copied(&copy).is_empty(), "no label copied {length}");
     assert!(copied(&after).iter().any(|t| t.starts_with("<?xml")), "Copy copied the art");
+}
+
+/// #8432: a click on a Document Info value copies the whole value and says so in the status bar, and
+/// leaves the art. A double click copies it once, and a drag across the value or a Shift-click on
+/// it copies nothing. The click's own position and keys count, not where the pointer and the keys
+/// are at the end of its frame.
+#[test]
+fn a_click_on_a_document_info_value_copies_it() {
+    let mut a = App::new();
+    let out = show_document_info(&mut a);
+    let length = "234 pt";
+    let at = text_rect(&out, length).center();
+    // Each step's frames, and what they copied.
+    let copies = |a: &mut App, frames: Vec<Vec<Event>>| frames.into_iter().flat_map(|events| copied(&a.frame(events))).collect::<Vec<_>>();
+    let (status, sets) = (a.app.ui.status.clone(), a.app.ui.status_sets);
+    let clicked = copies(&mut a, vec![vec![Event::PointerMoved(at)], vec![click(at, true)], vec![click(at, false)], vec![]]);
+    assert_eq!(clicked, [length], "a click copies the value, once");
+    assert!(a.app.ui.status_sets != sets && a.app.ui.status != status, "the status bar says it was copied");
+    assert_eq!(a.selected(), 1, "the art stays selected");
+    assert!(a.app.session.clipboard.is_empty(), "no art copied");
+    a.time += 1.0;
+    let twice = copies(&mut a, vec![vec![click(at, true)], vec![click(at, false)], vec![click(at, true)], vec![click(at, false)], vec![]]);
+    assert_eq!(twice, [length], "a double click copies the value once");
+    a.time += 1.0;
+    let (from, to) = (text_rect(&out, length).left_center() + vec2(1.0, 0.0), text_rect(&out, length).right_center() - vec2(1.0, 0.0));
+    let mut drag = vec![vec![Event::PointerMoved(from)], vec![click(from, true)]];
+    drag.extend((1..=4).map(|k| vec![Event::PointerMoved(from + (to - from) * k as f32 / 4.0)]));
+    drag.extend([vec![click(to, false)], vec![]]);
+    assert!(copies(&mut a, drag).is_empty(), "a drag selects and copies nothing");
+    a.time += 1.0;
+    let shift = Event::ModifiersChanged(Modifiers::SHIFT);
+    let shift_click =
+        |at: Pos2, pressed: bool| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT };
+    let extended = copies(
+        &mut a,
+        vec![
+            vec![shift.clone(), Event::PointerMoved(at)],
+            vec![shift_click(at, true)],
+            vec![shift_click(at, false)],
+            vec![Event::ModifiersChanged(Modifiers::NONE)],
+        ],
+    );
+    assert!(extended.is_empty(), "a Shift-click copies nothing");
+    a.time += 1.0;
+    // Shift let go in the frame of the release: the click was still a Shift-click.
+    let let_go = copies(
+        &mut a,
+        vec![
+            vec![shift, Event::PointerMoved(at)],
+            vec![shift_click(at, true)],
+            vec![shift_click(at, false), Event::ModifiersChanged(Modifiers::NONE)],
+            vec![],
+        ],
+    );
+    assert!(let_go.is_empty(), "a Shift-click copies nothing when Shift is let go in the same frame");
+    a.time += 1.0;
+    // Released on the length, then moved onto the Paths count in the same frame.
+    let there = text_rect(&out, "2").center();
+    let moved =
+        copies(&mut a, vec![vec![Event::PointerMoved(at)], vec![click(at, true)], vec![click(at, false), Event::PointerMoved(there)], vec![]]);
+    assert_eq!(moved, [length], "a click copies the value it was released on, not the one the pointer moved to");
+    a.time += 1.0;
+    // A click on the Paths count, then a drag across the length, in one frame.
+    let (from, to) = (text_rect(&out, length).left_center() + vec2(1.0, 0.0), text_rect(&out, length).right_center() - vec2(1.0, 0.0));
+    let both = copies(
+        &mut a,
+        vec![
+            vec![Event::PointerMoved(there)],
+            vec![click(there, true), click(there, false), Event::PointerMoved(from), click(from, true), Event::PointerMoved(to), click(to, false)],
+            vec![],
+        ],
+    );
+    assert!(!both.iter().any(|t| t == length), "a drag after a click in the same frame does not copy the dragged value");
 }
 
 /// Drag across a label in a window of its own (a floating panel's), selecting its text there. The
@@ -478,11 +595,12 @@ fn panel_text_copied_before_the_art_formats_are_written_stays_on_the_clipboard()
             a.focused = false;
             let copy = a.menu(id);
             a.focused = true;
-            copy
+            // A fired command reaches the field in the next pass.
+            [copied(&copy), copied(&a.frame(vec![]))].concat()
         } else {
-            clipboard_chord(&mut a, event).0
+            copied(&clipboard_chord(&mut a, event).0)
         };
-        assert_eq!(copied(&copy), [length], "{id} copies the selected value (menu: {menu})");
+        assert_eq!(copy, [length], "{id} copies the selected value (menu: {menu})");
         assert_eq!(a.selected(), 1, "{id} leaves the art (menu: {menu})");
         drop(hold);
         crate::background::wait_all(&mut a.app);
@@ -493,12 +611,11 @@ fn panel_text_copied_before_the_art_formats_are_written_stays_on_the_clipboard()
 /// The centre of the text `label` painted last (in the topmost layer) in a frame's output; with
 /// `title`, the first one painted (the menu bar's).
 fn text_at(out: &egui::FullOutput, label: &str, title: bool) -> Pos2 {
-    let mut shapes: Box<dyn Iterator<Item = _>> = if title { Box::new(out.shapes.iter()) } else { Box::new(out.shapes.iter().rev()) };
-    shapes
-        .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text().trim() == label => Some(Rect::from_min_size(t.pos, t.galley.size()).center()),
-            _ => None,
-        })
+    let shapes = crate::tests_labels::text_shapes(out);
+    let label_matches = |(shape, _): &(&egui::epaint::TextShape, egui::emath::TSTransform)| shape.galley.text().trim() == label;
+    let found = if title { shapes.into_iter().find(label_matches) } else { shapes.into_iter().rev().find(label_matches) };
+    found
+        .map(|(shape, transform)| transform * Rect::from_min_size(shape.pos, shape.galley.size()).center())
         .unwrap_or_else(|| panic!("no {label:?} painted"))
 }
 

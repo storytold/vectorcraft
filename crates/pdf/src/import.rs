@@ -13,13 +13,13 @@ use craft::pdf::interpret::{
 };
 use craft::pdf::syntax::object::Name;
 use craft::pdf::syntax::page::Page;
+use craft_geom::{FillRule, PathData};
 use kurbo::{Affine, BezPath, PathEl, Rect, Shape};
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, ColorMode, Dash, Document, FillLayer, ImageBlob, ImageObject, Knockout, LayerColor, LineCap, LineJoin,
     Node, NodeId, NodeKind, OpacityMask, PatternDef, StrokeLayer,
 };
-use vectorcraft_geom::{FillRule, PathData};
 
 use crate::import_color::{Colors, Native};
 use crate::import_mask::{MaskSpec, contains, is_rectangle, luminance, mask_spec, white_cover};
@@ -38,14 +38,15 @@ mod entry;
 mod reshaped;
 mod state;
 
+pub(crate) use cid::replacement;
 #[cfg(test)]
 pub(crate) use cid::{CidText, font_chars, identify_glyph, unify_radical};
-#[cfg(any(test, feature = "read-count"))]
-pub use entry::imports_of;
 pub use entry::{
-    INVISIBLE_TEXT_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
-    holds_outlines, import, import_opened, import_with_report, is_glyph_outlines, is_outlines_note,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, UNMATCHED_GLYPHS_NOTE,
+    UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened, import_with_report, is_glyph_outlines, is_outlines_note,
 };
 #[cfg(test)]
 pub(crate) use entry::{TEST_MAX_OBJECTS, import_with_reader_options, read};
+#[cfg(any(test, feature = "read-count"))]
+pub use entry::{form_content_of, function_evaluations_of, imports_of};
 pub(crate) use state::{closed_subpaths, round3};

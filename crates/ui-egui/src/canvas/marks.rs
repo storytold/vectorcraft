@@ -20,10 +20,10 @@ use craft::ui::fonts::FontRef;
 use craft::ui::primitives::{DocRun, DocText, Draw, PaintShape, StrokeWidth};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use craft_geom::{BezPath, Point, Rect};
 use egui::{Color32, Pos2, Response, Vec2};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 use vectorcraft_engine::DocState;
-use vectorcraft_geom::{BezPath, Point, Rect};
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_tools::Overlay;
 
@@ -65,6 +65,11 @@ const WAVE_MAX: usize = 4_000;
 /// The most words underlined in one text object: past it the rest of the object isn't checked, so a
 /// long story of unknown words costs one check's worth.
 const MAX_UNDERLINED: usize = 1_000;
+
+/// The radius of a missing link's badge and the size of its question mark, in screen points: the
+/// same at every zoom.
+const MISSING_BADGE_RADIUS: f32 = 7.0;
+const MISSING_BADGE_TEXT: f32 = 11.0;
 
 /// The marks Show Hidden Characters drew on each text object in the last pass
 /// ([`crate::CanvasCache::hidden_chars`]). Each is kept with the node it was laid out from: an edited
@@ -108,6 +113,17 @@ pub struct SpellingMarks {
     pub(super) lines: HashMap<NodeId, (Arc<Node>, Underlines)>,
 }
 
+/// The visible text objects of a document, depth first in paint order ([`TextNodes`]).
+pub(super) type TextList = Arc<Vec<Arc<Node>>>;
+
+/// The visible text objects of the active document, for (document uid, revision): Show Hidden
+/// Characters and Auto Spell Check draw over them every pass ([`crate::CanvasCache::text_nodes`]).
+/// A pass that draws neither drops them ([`marks_of`]).
+#[derive(Default)]
+pub struct TextNodes {
+    pub(super) list: Option<((u64, u64), TextList)>,
+}
+
 /// One print tile on the screen: its paper edge and its number.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Tile {
@@ -147,6 +163,16 @@ pub(crate) struct Marks {
     fade: Vec<[Pos2; 4]>,
     bleed: Vec<BezPath>,
     artboard_marks: Vec<BezPath>,
+    /// View › Show Missing Links: each visible missing linked image or placed document in view, as
+    /// its box on the screen and where its badge sits (the box's top left corner in the document).
+    pub(crate) missing: Vec<([Pos2; 4], Pos2)>,
+}
+
+/// Drops the hidden-character and spelling memos and the text nodes they hold.
+pub(crate) fn release_text_marks(app: &mut VectorcraftApp) {
+    app.canvas.hidden_chars.marks.clear();
+    app.canvas.spelling = SpellingMarks::default();
+    app.canvas.text_nodes = TextNodes::default();
 }
 
 /// The marks of one canvas pass over `view`. The memos of [`crate::CanvasCache`] are kept while their
@@ -166,14 +192,18 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
     if !spelling_gate {
         app.canvas.spelling = SpellingMarks::default();
     }
+    if !hidden_gate && !spelling_gate {
+        app.canvas.text_nodes = TextNodes::default();
+    }
     let fades = artboards::fades_outside_artboards(app);
     let shows_artboards = artboards::shows_artboards(app);
     let Some(st) = app.session.active() else {
-        app.canvas.hidden_chars.marks.clear();
-        app.canvas.spelling = SpellingMarks::default();
+        release_text_marks(app);
         return m;
     };
     let key = (st.uid, st.revision);
+    // The link watcher's last scan: nothing here reads files.
+    m.missing = missing_links(st, view);
     if fades && let Some(shown) = app.view() {
         m.fade = artboards::fade_quads(view, &artboards::frames(app, st, shown, shown.outline));
     }
@@ -181,11 +211,16 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         m.bleed = artboards::bleed_paths(st);
         m.artboard_marks = artboards::mark_paths(st, view.zoom);
     }
-    if hidden_gate {
-        collect_hidden(st, view, &mut app.canvas.hidden_chars, &mut m.hidden);
-    }
-    if spelling_gate {
-        collect_spelling(st, view, &mut app.canvas.spelling, &mut m.spelling);
+    if hidden_gate || spelling_gate {
+        // Both draw over the same text objects, found among the document's other objects once
+        // for each revision.
+        let texts = cached(&mut app.canvas.text_nodes.list, key, || text_nodes(&st.doc.layers));
+        if hidden_gate {
+            collect_hidden(&texts, view, &mut app.canvas.hidden_chars, &mut m.hidden);
+        }
+        if spelling_gate {
+            collect_spelling(st, &texts, view, &mut app.canvas.spelling, &mut m.spelling);
+        }
     }
     if inside_gate
         && let Some(id) = app.session.draw_inside
@@ -267,14 +302,34 @@ fn cached<T>(slot: &mut Option<((u64, u64), Arc<T>)>, key: (u64, u64), make: imp
     v
 }
 
-/// Depth first in paint order, leaving out hidden objects and what is inside them.
-fn walk(nodes: &[Arc<Node>], f: &mut impl FnMut(&Arc<Node>)) {
-    for n in nodes.iter().filter(|n| n.visible) {
-        f(n);
-        if let Some(children) = n.children() {
-            walk(children, f);
+/// The text objects in `layers`, depth first in paint order, leaving out hidden objects and what
+/// is inside them.
+fn text_nodes(layers: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    fn walk(nodes: &[Arc<Node>], out: &mut Vec<Arc<Node>>) {
+        for n in nodes.iter().filter(|n| n.visible) {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                out.push(n.clone());
+            }
+            if let Some(children) = n.children() {
+                walk(children, out);
+            }
         }
     }
+    let mut out = Vec::new();
+    walk(layers, &mut out);
+    out
+}
+
+/// The missing links [`DocState::marked_missing_links`] marks in view: each one's box on the screen
+/// (following a turned view) and its badge's place.
+fn missing_links(st: &DocState, view: &CanvasView) -> Vec<([Pos2; 4], Pos2)> {
+    st.marked_missing_links()
+        .into_iter()
+        .filter_map(|id| st.doc.node(id))
+        .filter(|n| in_view(n, view))
+        .filter_map(|n| n.geometric_bounds())
+        .map(|b| (view.quad(b), view.to_screen(Point::new(b.x0, b.y0))))
+        .collect()
 }
 
 /// Whether `n`'s box meets the part of the document the view shows (the box round the view's
@@ -286,7 +341,7 @@ fn in_view(n: &Node, view: &CanvasView) -> bool {
 
 /// The marks of the visible text objects in view, laid out again only for the objects the memo
 /// doesn't hold as they are now. The objects not shown this pass are dropped from the memo.
-fn collect_hidden(st: &DocState, view: &CanvasView, kept: &mut HiddenChars, out: &mut Vec<PlacedMark>) {
+fn collect_hidden(texts: &[Arc<Node>], view: &CanvasView, kept: &mut HiddenChars, out: &mut Vec<PlacedMark>) {
     let mut last = std::mem::take(&mut kept.marks);
     // The inputs are read before any layout: when fonts load during this pass, the next pass lays
     // all type out again.
@@ -295,10 +350,10 @@ fn collect_hidden(st: &DocState, view: &CanvasView, kept: &mut HiddenChars, out:
         last.clear();
         kept.inputs = inputs;
     }
-    walk(&st.doc.layers, &mut |n| {
-        let NodeKind::Text(tx) = &n.kind else { return };
+    for n in texts {
+        let NodeKind::Text(tx) = &n.kind else { continue };
         if !in_view(n, view) {
-            return;
+            continue;
         }
         let marks = match last.remove(&n.id) {
             Some((was, marks)) if Arc::ptr_eq(&was, n) => marks,
@@ -306,12 +361,12 @@ fn collect_hidden(st: &DocState, view: &CanvasView, kept: &mut HiddenChars, out:
         };
         out.extend_from_slice(&marks);
         kept.marks.insert(n.id, (n.clone(), marks));
-    });
+    }
 }
 
 /// The Auto Spell Check segments of the visible text objects in view, checked again only for the
 /// objects the memo doesn't hold as they are now.
-fn collect_spelling(st: &DocState, view: &CanvasView, kept: &mut SpellingMarks, out: &mut Vec<(Point, Point)>) {
+fn collect_spelling(st: &DocState, texts: &[Arc<Node>], view: &CanvasView, kept: &mut SpellingMarks, out: &mut Vec<(Point, Point)>) {
     let mut last = std::mem::take(&mut kept.lines);
     let inputs = SpellingInputs {
         fonts: vectorcraft_text::FontDb::global().generation(),
@@ -325,10 +380,10 @@ fn collect_spelling(st: &DocState, view: &CanvasView, kept: &mut SpellingMarks, 
         last.clear();
         kept.inputs = Some(inputs);
     }
-    walk(&st.doc.layers, &mut |n| {
-        let NodeKind::Text(tx) = &n.kind else { return };
+    for n in texts {
+        let NodeKind::Text(tx) = &n.kind else { continue };
         if !auto_spell_checks(n) || !in_view(n, view) {
-            return;
+            continue;
         }
         let lines = match last.remove(&n.id) {
             Some((was, lines)) if Arc::ptr_eq(&was, n) => lines,
@@ -336,7 +391,7 @@ fn collect_spelling(st: &DocState, view: &CanvasView, kept: &mut SpellingMarks, 
         };
         out.extend_from_slice(&lines);
         kept.lines.insert(n.id, (n.clone(), lines));
-    });
+    }
 }
 
 /// Draw Inside's arms on the screen: round the corners of `bounds` (a few pixels outside the
@@ -414,7 +469,7 @@ impl HiddenMarks {
         // The ascent of the line holding `byte`, which sizes the mark.
         let ascent = |byte: usize| lay.lines.iter().find(|l| (l.start..l.end).contains(&byte)).or(lay.lines.first()).map_or(0.0, |l| l.ascent);
         let place = |mark: HiddenMark, at: Point, anchor: MarkAnchor, byte: usize| PlacedMark::new(mark, tx.xf * at, anchor, ascent(byte));
-        let along = |angle: f64| vectorcraft_geom::Vec2::new(angle.cos(), angle.sin());
+        let along = |angle: f64| craft_geom::Vec2::new(angle.cos(), angle.sin());
         let mut out = vec![];
         // A list marker's glyphs and a hyphen the layout adds at a break (length 0) stand for no
         // character. Glyphs before the start of an open path draw nothing. A character drawn with
@@ -484,8 +539,10 @@ impl HiddenMarks {
 pub struct ArtMarksStyle {
     #[style(metrics)]
     metrics: Metrics,
-    /// The artboards' bleed and marks.
-    line: StyleColor,
+    /// The artboards' bleed outline.
+    bleed: StyleColor,
+    /// The artboards' marks (cross hairs, centre mark, video-safe areas).
+    marks: StyleColor,
     /// The spelling waves.
     bad: StyleColor,
 }
@@ -514,6 +571,8 @@ pub(crate) struct ArtMarks<'a> {
     arm_color: [u8; 3],
     /// The print tiles.
     tiles: &'a [Tile],
+    /// The missing links' boxes and badges.
+    missing: &'a [([Pos2; 4], Pos2)],
 }
 
 impl<'a> ArtMarks<'a> {
@@ -530,6 +589,7 @@ impl<'a> ArtMarks<'a> {
             arms: &marks.arms,
             arm_color: marks.arm_color,
             tiles: &marks.tiles,
+            missing: &marks.missing,
         }
         .label(label)
     }
@@ -546,7 +606,12 @@ impl Component for ArtMarks<'_> {
     type Output = Response;
 
     fn style(cx: &StyleCx<'_>, _: ArtMarksStyleKey) -> ArtMarksStyle {
-        ArtMarksStyle { metrics: Metrics::new(), line: cx.color(cx.tokens.color.overlay.line), bad: cx.tone(Tone::Bad) }
+        ArtMarksStyle {
+            metrics: Metrics::new(),
+            bleed: cx.color(cx.tokens.color.status.bad.solid),
+            marks: cx.color(cx.tokens.color.overlay.grid),
+            bad: cx.tone(Tone::Bad),
+        }
     }
 
     fn measure(&mut self, _: &MeasureCx<'_, Self>) -> Vec2 {
@@ -560,12 +625,12 @@ impl Component for ArtMarks<'_> {
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let style = &cx.style;
         let draw = ui.draw();
-        for quad in self.fade {
-            draw.data_fill(&PaintShape::Polygon(quad.to_vec()), FADE_OUTSIDE);
-        }
-        for path in self.bleed.iter().chain(self.artboard_marks) {
+        let pieces: Vec<_> = self.fade.iter().map(|quad| quad.to_vec()).collect();
+        draw.data_fill_tiled(&pieces, FADE_OUTSIDE);
+        let bleed = self.bleed.iter().map(|path| (path, style.bleed));
+        for (path, color) in bleed.chain(self.artboard_marks.iter().map(|path| (path, style.marks))) {
             for (points, closed) in path_runs(&self.view, path) {
-                draw.stroke(&PaintShape::Path(ring(points, closed)), StrokeWidth::Thin, style.line);
+                draw.stroke(&PaintShape::Path(ring(points, closed)), StrokeWidth::Thin, color);
             }
         }
         draw.faded(BAND_SHARE, |d| {
@@ -583,6 +648,9 @@ impl Component for ArtMarks<'_> {
         }
         for tile in self.tiles {
             paint_tile(&draw, tile);
+        }
+        for (quad, at) in self.missing {
+            paint_missing(&draw, quad, *at, style.bad);
         }
     }
 
@@ -611,6 +679,16 @@ fn paint_tile(draw: &Draw<'_>, tile: &Tile) {
     draw.stroke(&PaintShape::Path(tile.edge.clone()), StrokeWidth::Hairline, color);
     let run = [DocRun::new(tile.label.as_str(), FontRef::proportional(), TILE_NUMBER_SIZE, color)];
     let room = egui::Rect::from_min_size(tile.at, Vec2::new(TILE_NUMBER_SIZE * 0.7 * tile.label.len().max(1) as f32, TILE_NUMBER_SIZE * 1.4));
+    draw.doc(room, &DocText::new(&run));
+}
+
+/// One missing link: a thick outline round its box and, at the box's corner, a filled badge with a
+/// question mark, so the mark doesn't rely on its colour alone.
+fn paint_missing(draw: &Draw<'_>, quad: &[Pos2; 4], at: Pos2, color: StyleColor) {
+    draw.stroke(&PaintShape::Path(ring(quad.to_vec(), true)), StrokeWidth::Thick, color);
+    draw.fill(&PaintShape::Circle(at, MISSING_BADGE_RADIUS), color);
+    let run = [DocRun::new("?", FontRef::proportional(), MISSING_BADGE_TEXT, DataColor::new(Color32::WHITE))];
+    let room = egui::Rect::from_min_size(at - Vec2::new(MISSING_BADGE_TEXT * 0.3, MISSING_BADGE_TEXT * 0.7), Vec2::splat(MISSING_BADGE_TEXT * 1.4));
     draw.doc(room, &DocText::new(&run));
 }
 
@@ -793,4 +871,66 @@ pub(in crate::canvas) fn live_paint_gap_overlays(app: &mut VectorcraftApp) -> Ve
         }
     };
     gaps.to_vec()
+}
+
+/// Teeth View → Show Curvature Comb draws on each segment.
+const COMB_SAMPLES: usize = 16;
+/// The comb's length at zoom 1, in screen points squared: a curve that bends with a radius of
+/// 100 screen points has teeth 20 screen points long at any zoom. VectorCraft's own value.
+const COMB_SCALE: f64 = 2000.0;
+
+/// View → Show Curvature Comb: on each selected path, and each path of a selected compound path, a
+/// tooth along the normal at evenly spaced points of every segment, as long as the curvature there,
+/// and a line through the teeth's tips, in the path's layer color. At most
+/// [`craft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
+/// number of segments, so a large selection gets fewer teeth everywhere.
+pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64) -> Vec<Overlay> {
+    use craft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
+    let Some(st) = app.session.active() else { return vec![] };
+    if !(zoom.is_finite() && zoom > 0.0) {
+        return vec![];
+    }
+    let scale = COMB_SCALE / (zoom * zoom);
+    let mut paths = vec![];
+    for &id in &st.selection.objects {
+        let Some(n) = st.doc.node(id).filter(|n| !n.is_guide()) else { continue };
+        let color = st.doc.layer_color(id);
+        match &n.kind {
+            NodeKind::Compound { children, .. } => paths.extend(children.iter().filter_map(|c| c.path_data()).map(|pd| (pd, color))),
+            _ => paths.extend(n.path_data().map(|pd| (pd, color))),
+        }
+    }
+    let all: Vec<_> =
+        paths.iter().flat_map(|(pd, color)| pd.subpaths.iter().map(move |sp| (sp, *color))).filter(|(sp, _)| sp.segment_count() > 0).collect();
+    // With more subpaths than the teeth allow 2 each, every k-th subpath gets a comb.
+    let stride = (all.len() * 2).div_ceil(MAX_COMB_TEETH).max(1);
+    let chosen: Vec<_> = all.into_iter().step_by(stride).collect();
+    // Each chosen subpath has 2 teeth set aside; the rest are shared by number of segments.
+    let total: usize = chosen.iter().map(|(sp, _)| sp.segment_count()).sum();
+    let spare = MAX_COMB_TEETH.saturating_sub(2 * chosen.len());
+    let mut o = vec![];
+    for (sp, color) in chosen {
+        let extra = (spare as u128) * (sp.segment_count() as u128) / (total.max(1) as u128);
+        let share = 2usize.saturating_add(usize::try_from(extra).unwrap_or(usize::MAX));
+        let teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        let mut envelope = BezPath::new();
+        for t in &teeth {
+            o.push(Overlay::Line { a: t.at, b: t.tip, color, dashed: false });
+            if t.start {
+                envelope.move_to(t.tip);
+            } else {
+                envelope.line_to(t.tip);
+            }
+        }
+        // A closed subpath combed all the way round ends where it starts: the line closes there.
+        if let Some(first) = teeth.first()
+            && comb_closes(sp, &teeth)
+        {
+            envelope.line_to(first.tip);
+        }
+        if teeth.len() > 1 {
+            o.push(Overlay::Path { path: envelope, color, width: 1.0, dashed: false });
+        }
+    }
+    o
 }

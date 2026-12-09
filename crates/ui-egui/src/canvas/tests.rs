@@ -1,18 +1,18 @@
 use craft::pages::ui::marks::{HiddenMark, MarkAnchor, PlacedMark};
 use craft::ui::dialog::StackDialog;
+use craft_geom::Shape as _;
+use craft_geom::{Affine, Point};
 use egui::{Color32, Pos2, Shape, pos2, vec2};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Shape as _;
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_tools::{Cursor, Mods, Overlay, PointerEvent, PointerKind};
 
 use super::artboards::names_an_artboard;
 use super::cursor::still_wait;
 use super::fill::{fill_view, polygon_area};
 use super::marks::{HiddenMarks, thread_overlays};
-use super::outline::{node_outline, walk_drawn};
-use super::raster::{frame_view, pixel_region, placed_changes, placed_key_at, placed_since, poll_worker};
+use super::outline::{ViewHides, node_outline, walk_drawn};
+use super::raster::{follow_key, frame_view, pixel_region, placed_changes, placed_key_at, placed_since, poll_worker};
 use super::*;
 use crate::CacheKey;
 use crate::panels::actions::tests_support::{cancel_dialog, is_open};
@@ -31,9 +31,13 @@ fn shaper_selection_highlights_only_the_visible_result() {
     let g = st.doc.node(st.selection.objects[0]).unwrap();
     assert!(g.extras().shaper.is_some());
     let symbols = st.doc.symbol_boxes();
-    let bounds = node_outline(g, &symbols).bounding_box();
+    let bounds = node_outline(g, &symbols, ViewHides::default()).bounding_box();
     assert!((bounds.x0 - 100.0).abs() < 0.01 && (bounds.x1 - 200.0).abs() < 0.01, "{bounds:?}");
-    assert_eq!(node_outline(st.doc.node(line).unwrap(), &symbols).bounding_box().x0, 50.0, "an isolated original still shows its full outline");
+    assert_eq!(
+        node_outline(st.doc.node(line).unwrap(), &symbols, ViewHides::default()).bounding_box().x0,
+        50.0,
+        "an isolated original still shows its full outline"
+    );
 }
 
 #[test]
@@ -50,7 +54,95 @@ fn a_symbol_instance_is_outlined_around_its_art() {
             inst = Some(n);
         }
     });
-    assert_eq!(node_outline(inst.unwrap(), &st.doc.symbol_boxes()).bounding_box(), Rect::new(20.0, 30.0, 40.0, 50.0));
+    assert_eq!(node_outline(inst.unwrap(), &st.doc.symbol_boxes(), ViewHides::default()).bounding_box(), Rect::new(20.0, 30.0, 40.0, 50.0));
+}
+
+/// The points of `bp`'s move and line elements, in order.
+fn outline_points(bp: &craft_geom::BezPath) -> Vec<Point> {
+    use craft_geom::kurbo::PathEl;
+    bp.elements()
+        .iter()
+        .filter_map(|el| match el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => Some(*p),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `got` are the points `want`, each within 1e-9, a last point of `got` that repeats its
+/// first left out.
+fn same_points(got: &[Point], want: &[Point]) -> bool {
+    let near = |a: &Point, b: &Point| a.distance(*b) < 1e-9;
+    let got = match got {
+        [first, rest @ .., last] if !rest.is_empty() && near(first, last) => &got[..got.len() - 1],
+        _ => got,
+    };
+    got.len() == want.len() && got.iter().zip(want).all(|(a, b)| near(a, b))
+}
+
+/// Puts `n` in perspective, drawn through `h`.
+fn in_perspective(n: &mut Node, h: craft_geom::Homography) {
+    let at = vectorcraft_doc::PerspectiveAttachment { projection: Some(h.to_array()), ..vectorcraft_doc::PerspectiveAttachment::new("left", 0.0) };
+    n.extras_mut().perspective = Some(Box::new(at));
+}
+
+#[test]
+fn a_turned_or_skewed_symbol_instance_is_outlined_along_its_frame() {
+    // The 20 × 20 square symbol of the test above, its instance at (20, 30).
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120"><defs><symbol id="Star"><path d="M0 0H20V20H0Z" fill="#e0a000"/></symbol></defs><use href="#Star" x="20" y="30"/></svg>"##;
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "star.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+    let st = s.active().unwrap();
+    let mut inst = None;
+    st.doc.walk(|n| {
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            inst = Some(n.clone());
+        }
+    });
+    let inst = inst.unwrap();
+    let symbols = st.doc.symbol_boxes();
+    let square = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)].map(|(x, y)| Point::new(x, y));
+    let placed = |a: Affine| {
+        let mut n = inst.clone();
+        let NodeKind::SymbolInstance { xf, .. } = &mut n.kind else { panic!("an instance") };
+        *xf = a * *xf;
+        let xf = *xf;
+        (n, square.map(|p| xf * p))
+    };
+    for (case, a) in [
+        ("unturned", Affine::IDENTITY),
+        ("turned 30 degrees", Affine::rotate_about(30f64.to_radians(), Point::new(30.0, 40.0))),
+        ("skewed", Affine::skew(0.5, 0.0)),
+    ] {
+        let (n, frame) = placed(a);
+        let got = outline_points(&node_outline(&n, &symbols, ViewHides::default()));
+        assert!(same_points(&got, &frame), "{case}: {got:?} is not the frame {frame:?}");
+    }
+    // In perspective, the frame's corners go through the projection.
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.004, 0.0, 1.0]]);
+    let mut n = inst.clone();
+    in_perspective(&mut n, h);
+    let (_, flat) = placed(Affine::IDENTITY);
+    let drawn = flat.map(|p| h.apply(p).unwrap());
+    let got = outline_points(&node_outline(&n, &symbols, ViewHides::default()));
+    assert!(same_points(&got, &drawn), "in perspective: {got:?} is not the projected frame {drawn:?}");
+}
+
+#[test]
+fn type_in_perspective_is_outlined_by_its_projected_box() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let r = s.execute("text.create", &json!({"x": 100, "y": 150, "text": "Hello world", "size": 24})).unwrap();
+    let id = vectorcraft_doc::NodeId(r["id"].as_u64().unwrap());
+    let st = s.active().unwrap();
+    let mut n = st.doc.node(id).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("type") };
+    let b = t.bounds().unwrap();
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.002, 0.0, 1.0]]);
+    in_perspective(&mut n, h);
+    let drawn = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| h.apply(Point::new(x, y)).unwrap());
+    let got = outline_points(&node_outline(&n, &st.doc.symbol_boxes(), ViewHides::default()));
+    assert!(same_points(&got, &drawn), "{got:?} is not the projected box {drawn:?}");
 }
 
 /// One headless canvas frame on an 800 × 600 window.
@@ -138,6 +230,176 @@ fn a_release_ends_the_image_trace_hold_without_the_panel() {
     frame(&mut app, &ctx, vec![press(false)]);
 }
 
+/// The canvas decides which tool's marks and widgets to show for the pointer where it is in the same frame: once a
+/// Cmd-click has armed Select Behind, over the selected blend a Cmd press selects behind, so the Selection tool's
+/// stay; moved away in the next frame, where Cmd lends Direct Selection, they are Direct Selection's in that frame.
+#[test]
+fn the_shown_tool_follows_the_pointer_in_the_frame_it_moves() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = |v: serde_json::Value| v["id"].as_u64().unwrap();
+    // Behind the blend, an object to select behind.
+    app.session.execute("shape.rectangle", &json!({"x": 20, "y": 120, "width": 360, "height": 160})).unwrap();
+    let a = id(app.session.execute("shape.rectangle", &json!({"x": 60, "y": 160, "width": 80, "height": 80})).unwrap());
+    let b = id(app.session.execute("shape.rectangle", &json!({"x": 260, "y": 160, "width": 80, "height": 80})).unwrap());
+    app.session.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let blend = id(app.session.execute("object.blend.make", &json!({})).unwrap());
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let xf = app.canvas_view().unwrap();
+    let held = |events: Vec<egui::Event>| std::iter::once(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)).chain(events).collect();
+    let cmd_frame = |app: &mut VectorcraftApp, at: Point| {
+        frame(app, &ctx, held(vec![egui::Event::PointerMoved(xf.to_screen(at))]));
+        app.session.hover_tool_id(&Mods { cmd: true, ..Default::default() })
+    };
+    // A Cmd-click on empty canvas arms Select Behind; Cmd stays held.
+    let empty = xf.to_screen(Point::new(200.0, 380.0));
+    let button =
+        |pressed| egui::Event::PointerButton { pos: empty, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::COMMAND };
+    frame(&mut app, &ctx, held(vec![egui::Event::PointerMoved(empty), button(true)]));
+    frame(&mut app, &ctx, held(vec![button(false)]));
+    assert!(app.session.behind_armed());
+    app.session.execute("select.set", &json!({"ids": [blend]})).unwrap();
+    // Inside the first key object, away from its anchors and the spine.
+    assert_eq!(cmd_frame(&mut app, Point::new(80.0, 175.0)), "selection", "over the selected blend, the press selects behind");
+    assert_eq!(cmd_frame(&mut app, Point::new(200.0, 380.0)), "directSelection", "away from it, in the same frame");
+}
+
+/// One headless canvas frame with `events` → the points it paints: the centres of circles and rectangles and the
+/// points of lines and paths. The selection's anchor marks paint as the shapes their mesh is made of.
+fn painted_points(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Pos2> {
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+    super::selection::tests::RAW_MARKS.with(|on| on.set(true));
+    let mut out = ctx.run_ui(raw, |ui| show(app, ui));
+    super::selection::tests::RAW_MARKS.with(|on| on.set(false));
+    out.textures_delta.clear();
+    let mut points = vec![];
+    for shape in flat_shapes(out.shapes) {
+        match shape {
+            Shape::Circle(c) => points.push(c.center),
+            Shape::Rect(r) => points.push(r.rect.center()),
+            Shape::LineSegment { points: ends, .. } => points.extend_from_slice(&ends),
+            Shape::Path(p) => points.extend_from_slice(&p.points),
+            _ => {}
+        }
+    }
+    points
+}
+
+/// A document with smart guides and the task bar off, every frame drawn on this thread.
+fn drag_app() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.ui.view.smart_guides = false;
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    app
+}
+
+fn press(at: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+}
+
+/// A drag with the Selection tool draws the moved object's marks in the frame the pointer moves: at the corner the
+/// object has after that frame's event, and none at the corner it had before it.
+#[test]
+fn a_selection_drag_draws_its_marks_in_the_frame_the_pointer_moves() {
+    selection_drag_marks_follow(drag_app());
+}
+
+/// With Show Bounding Box While Moving and Drawing on, a Selection tool drag draws the bounding box and its handles in
+/// the frame the pointer moves: at the corner the object has after that frame's event, and none at the corner it had
+/// before it.
+#[test]
+fn a_selection_drag_draws_its_bounding_box_in_the_frame_the_pointer_moves() {
+    let mut app = drag_app();
+    app.session.prefs.bounding_box_while_moving_and_drawing = true;
+    selection_drag_marks_follow(app);
+}
+
+/// Drags a selected rectangle with the Selection tool in six frames and checks each frame that moved it: a mark at
+/// its corner after the frame's event, none at its corner before.
+fn selection_drag_marks_follow(mut app: VectorcraftApp) {
+    let id = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let xf = app.canvas_view().unwrap();
+    let corner = |app: &VectorcraftApp| {
+        let b = app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap();
+        xf.to_screen(Point::new(b.x0, b.y0))
+    };
+    let start = xf.to_screen(Point::new(180.0, 120.0));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+    frame(&mut app, &ctx, vec![press(start, true)]);
+    let mut moved = 0;
+    for i in 1..=6 {
+        let before = corner(&app);
+        let points = painted_points(&mut app, &ctx, vec![egui::Event::PointerMoved(start + vec2(12.0, 7.0) * i as f32)]);
+        let after = corner(&app);
+        if after.distance(before) < 4.0 {
+            continue;
+        }
+        moved += 1;
+        let near = |q: Pos2| points.iter().any(|p| p.distance(q) < 1.0);
+        assert!(near(after), "move {i}: a mark at the corner after the move, {after:?}");
+        assert!(!near(before), "move {i}: no mark at the corner before it, {before:?}");
+    }
+    assert!(moved >= 4, "the drag moves the object: {moved} frames");
+}
+
+/// With one rectangle selected, the canvas outlines its copies, which Start Global Edit would take, at their corners.
+#[test]
+fn the_canvas_outlines_the_objects_global_edit_would_take() {
+    let mut app = drag_app();
+    let rect = |app: &mut VectorcraftApp, x: f64| {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap()
+    };
+    let key = rect(&mut app, 20.0);
+    let copies = [rect(&mut app, 120.0), rect(&mut app, 220.0)];
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [key]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let xf = app.canvas_view().unwrap();
+    let points = painted_points(&mut app, &ctx, vec![]);
+    for id in copies {
+        let b = app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap();
+        for corner in [Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)] {
+            let at = xf.to_screen(corner);
+            assert!(points.iter().any(|p| p.distance(at) < 1.0), "copy {id} is outlined at {at:?}");
+        }
+    }
+}
+
+/// A Pen drag draws the handle it pulls out in the frame the pointer moves: its end at that frame's pointer, and
+/// none at the pointer of the frame before.
+#[test]
+fn a_pen_drag_draws_its_handle_in_the_frame_the_pointer_moves() {
+    let mut app = drag_app();
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("pen");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let xf = app.canvas_view().unwrap();
+    let start = xf.to_screen(Point::new(105.0, 155.0));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+    frame(&mut app, &ctx, vec![press(start, true)]);
+    let mut before = start;
+    for i in 1..=6 {
+        let at = start + vec2(9.0, 5.0) * i as f32;
+        let points = painted_points(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        let near = |q: Pos2| points.iter().any(|p| p.distance(q) < 1.0);
+        assert!(near(at), "move {i}: the handle's end at this frame's pointer, {at:?}");
+        if i > 1 {
+            assert!(!near(before), "move {i}: no handle end at the pointer of the frame before, {before:?}");
+        }
+        before = at;
+    }
+}
+
 /// A click with the Selection tool inside an artboard makes it the active one, and Paste in
 /// Place then pastes onto it, where the objects were on their own artboard (#693).
 #[test]
@@ -164,6 +426,23 @@ fn a_click_activates_its_artboard_and_paste_in_place_goes_onto_it() {
         .collect();
     let b = app.session.active().unwrap().doc.bounds_of(&ids, false).unwrap();
     assert_eq!((b.x0, b.y0), (boards[2].x0 + 10.0, boards[2].y0 + 15.0));
+}
+
+/// Copy uses the active board as its origin even when selected art lies on a different board.
+#[test]
+fn copy_and_paste_use_the_active_source_and_destination_artboards() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let origin = Point::new(boards[1].x0 + 10.0, boards[1].y0 + 15.0);
+    app.run("shape.rectangle", json!({"x": origin.x, "y": origin.y, "width": 20, "height": 20})).unwrap();
+    app.views[0].artboard = 0;
+    app.run("edit.copy", json!({})).unwrap();
+    app.views[0].artboard = 2;
+    let pasted = app.run("edit.pasteInPlace", json!({})).unwrap();
+    let id = vectorcraft_doc::NodeId(pasted["ids"][0].as_u64().unwrap());
+    let bounds = app.session.active().unwrap().doc.bounds_of(&[id], false).unwrap();
+    assert_eq!(bounds.origin(), origin + (boards[2].origin() - boards[0].origin()));
 }
 
 /// A Shift-click with the Selection tool on an empty spot inside an artboard makes it the active
@@ -505,6 +784,198 @@ fn cmd_with_another_tool_drags_with_the_selection_tool_used_last() {
     assert_eq!(cmd_drag(&mut app, inside, inside), "selection");
 }
 
+/// One frame of the whole app on `ctx` with `events`, in a 1600 × 850 window, as the hosts run it.
+fn app_step(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0));
+    crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+}
+
+/// A Rectangle tool on a new 400 × 300 document in the whole app, after three frames, with Smart
+/// Guides and Snap to Point off → (the app, its context, the canvas view).
+fn rectangle_tool() -> (VectorcraftApp, egui::Context, craft::behavior::CanvasView) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.ui.view.smart_guides = false;
+    app.ui.view.snap_to_point = false;
+    app.select_tool("rectangle");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let xf = app.canvas_view().unwrap();
+    (app, ctx, xf)
+}
+
+/// The bounds of the paths in the active document.
+fn drawn_paths(app: &VectorcraftApp) -> Vec<Rect> {
+    let mut found = vec![];
+    app.session.active().unwrap().doc.walk(|n| {
+        if n.path_data().is_some() {
+            found.extend(n.geometric_bounds());
+        }
+    });
+    found
+}
+
+/// A primary button event at `pos` with `modifiers` held.
+fn primary(pos: Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }
+}
+
+/// A press or release of Space.
+fn space_key(pressed: bool) -> egui::Event {
+    egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+/// A tool drag ends with the modifiers held when its button went up. Shift let go after the
+/// release in the same frame still constrains the Rectangle tool's rectangle to a square, Shift
+/// pressed after the release does not constrain it, and Alt held only at the release draws it
+/// from its center.
+#[test]
+fn tool_drag_ends_with_the_modifiers_of_its_button_release() {
+    let draw = |held: egui::Modifiers, after: egui::Modifiers| {
+        let (mut app, ctx, xf) = rectangle_tool();
+        let (from, to) = (xf.to_screen(Point::new(100.0, 100.0)), xf.to_screen(Point::new(160.0, 130.0)));
+        let none = egui::Modifiers::NONE;
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+        app_step(&mut app, &ctx, vec![primary(from, true, none)]);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+        app_step(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(to), egui::Event::ModifiersChanged(held), primary(to, false, held), egui::Event::ModifiersChanged(after)],
+        );
+        app_step(&mut app, &ctx, vec![egui::Event::ModifiersChanged(none)]);
+        let paths = drawn_paths(&app);
+        assert_eq!(paths.len(), 1, "the drag draws one rectangle");
+        paths[0]
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    let r = draw(egui::Modifiers::SHIFT, egui::Modifiers::NONE);
+    assert!(near(r.width(), r.height()), "Shift held at the release draws a square: {r:?}");
+    let r = draw(egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+    assert!(near(r.width(), 60.0) && near(r.height(), 30.0), "Shift pressed after the release does not constrain: {r:?}");
+    let r = draw(egui::Modifiers::ALT, egui::Modifiers::NONE);
+    assert!(near(r.width(), 120.0) && near(r.x0, 40.0), "Alt held at the release draws from the center: {r:?}");
+}
+
+/// Shift pressed only in the frame of a tool drag's release, with the pointer held still since
+/// the drag's last frame, still constrains the Rectangle tool's rectangle to a square.
+#[test]
+fn shift_pressed_at_a_still_release_constrains_the_tool_drag() {
+    let (mut app, ctx, xf) = rectangle_tool();
+    let (from, to) = (xf.to_screen(Point::new(100.0, 100.0)), xf.to_screen(Point::new(160.0, 130.0)));
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(from), primary(from, true, egui::Modifiers::NONE)]);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
+    app_step(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT), primary(to, false, egui::Modifiers::SHIFT)]);
+    app_step(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    let paths = drawn_paths(&app);
+    assert_eq!(paths.len(), 1, "the drag draws one rectangle");
+    assert!((paths[0].width() - paths[0].height()).abs() < 1e-3, "Shift pressed at a still release draws a square: {:?}", paths[0]);
+}
+
+/// The move in the frame of a tool drag's release counts for the drag: the Rectangle tool's last
+/// move sizes the rectangle, and with Space held through the release it moves the rectangle
+/// instead, at the size the drag had before that move.
+#[test]
+fn the_move_of_a_releasing_frame_counts_for_the_tool_drag() {
+    let draw = |space: bool| {
+        let (mut app, ctx, xf) = rectangle_tool();
+        let (from, to) = (xf.to_screen(Point::new(100.0, 100.0)), xf.to_screen(Point::new(160.0, 130.0)));
+        let none = egui::Modifiers::NONE;
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(from), primary(from, true, none)]);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+        if space {
+            app_step(&mut app, &ctx, vec![space_key(true)]);
+        }
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(to), primary(to, false, none)]);
+        app_step(&mut app, &ctx, if space { vec![space_key(false)] } else { vec![] });
+        let paths = drawn_paths(&app);
+        assert_eq!(paths.len(), 1, "the drag draws one rectangle");
+        paths[0]
+    };
+    assert_eq!(draw(false), Rect::new(100.0, 100.0, 160.0, 130.0), "the last move sizes the rectangle");
+    assert_eq!(draw(true), Rect::new(130.0, 115.0, 160.0, 130.0), "with Space held through the release the last move moves it");
+}
+
+/// How many times each frame of `steps` builds the menus' states again, with the Selection tool and a 60 × 30
+/// rectangle at (100, 100) selected and the pointer resting over its middle (`steps` gets that point). The menus are
+/// also built again when a process-wide catalog changes, so the fonts and plug-ins are held steady against tests
+/// running alongside for the whole run, and the steps run again on a new app, at most 20 times, until the other
+/// catalogs held still through them.
+fn selection_tool_rebuilds(steps: impl Fn(Pos2, &craft::behavior::CanvasView) -> Vec<Vec<egui::Event>>) -> (VectorcraftApp, Vec<u64>) {
+    let fonts = vectorcraft_text::FontDb::global();
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+    let catalogs = || {
+        (
+            crate::menus::plugin_revision(),
+            fonts.generation(),
+            fonts.installed_fonts_ready(),
+            crate::scripts_menu::revision(),
+            crate::dialogs::proof_setup::saved_revision(),
+        )
+    };
+    let run = || {
+        let (mut app, ctx, xf) = rectangle_tool();
+        let id = app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 60, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        app.select_tool("selection");
+        app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let from = xf.to_screen(Point::new(130.0, 115.0));
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+        for _ in 0..2 {
+            app_step(&mut app, &ctx, vec![]);
+        }
+        let mut rebuilt = vec![];
+        for events in steps(from, &xf) {
+            let before = app.menus.rebuilds;
+            app_step(&mut app, &ctx, events);
+            rebuilt.push(app.menus.rebuilds - before);
+        }
+        (app, rebuilt)
+    };
+    (0..20)
+        .find_map(|_| {
+            let before = catalogs();
+            let out = run();
+            (catalogs() == before).then_some(out)
+        })
+        .unwrap_or_else(|| panic!("tests running alongside kept changing the font and plug-in catalogs"))
+}
+
+/// A Selection tool move builds the menus' states again once, for the release that commits it. Its press lands on the
+/// canvas, and the frame the move begins in and the frames of its previews, which change the document's revision, keep
+/// them.
+#[test]
+fn a_selection_move_rebuilds_the_menus_for_its_release_only() {
+    let none = egui::Modifiers::NONE;
+    let (app, rebuilt) = selection_tool_rebuilds(|from, xf| {
+        let to = xf.to_screen(Point::new(170.0, 135.0));
+        let mut steps = vec![vec![primary(from, true, none)]];
+        steps.extend((1..=8).map(|i| vec![egui::Event::PointerMoved(from.lerp(to, i as f32 / 8.0))]));
+        steps.push(vec![primary(to, false, none)]);
+        steps.extend([vec![], vec![], vec![]]);
+        steps
+    });
+    assert_eq!(drawn_paths(&app), vec![Rect::new(140.0, 120.0, 200.0, 150.0)], "the drag moves the rectangle");
+    assert_eq!(rebuilt[..9].iter().sum::<u64>(), 0, "the press and the 8 moves keep the menus: {rebuilt:?}");
+    assert_eq!(rebuilt.iter().sum::<u64>(), 1, "the release that commits the move rebuilds them once: {rebuilt:?}");
+}
+
+/// A click on the selected rectangle that leaves it where it was, and F20 pressed and released with no field or dialog
+/// taking it and no command on it, change nothing the menus show: no frame builds the menus' states again.
+#[test]
+fn a_canvas_click_that_changes_nothing_keeps_the_menus() {
+    let none = egui::Modifiers::NONE;
+    let f20 = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: none };
+    let (app, rebuilt) = selection_tool_rebuilds(|from, _| {
+        vec![vec![primary(from, true, none)], vec![primary(from, false, none)], vec![f20(true)], vec![f20(false)], vec![], vec![]]
+    });
+    assert_eq!(drawn_paths(&app), vec![Rect::new(100.0, 100.0, 160.0, 130.0)], "the click leaves the rectangle where it was");
+    assert_eq!(app.session.active().map(|d| d.selection.objects.len()), Some(1), "the rectangle stays selected");
+    assert_eq!(rebuilt, [0; 6], "rebuilds in each frame: press, release, a key press and release, 2 idle");
+}
+
 /// #6369: only the selection box remains over the temporary halftone, and the original
 /// selection's outlines come back when Preview is turned off or the dialog is cancelled.
 #[test]
@@ -520,7 +991,8 @@ fn halftone_preview_hides_dot_outlines_and_keeps_selection_bounds() {
     app.ui_ctx = Some(ctx.clone());
     // Whether the selection shows its objects' outlines; the box around it shows throughout.
     let outlined = |app: &mut VectorcraftApp| {
-        assert!(super::widgets::bounding_box(app, egui::Modifiers::NONE).is_some(), "the selection box is still drawn");
+        let tool = app.session.tool_id();
+        assert!(super::widgets::bounding_box(app, tool).is_some(), "the selection box is still drawn");
         let app = &*app;
         let st = app.session.active().unwrap();
         !super::selection::outlines(app, st).is_empty()
@@ -570,6 +1042,48 @@ fn halftone_preview_hides_dot_outlines_and_keeps_selection_bounds() {
     assert!(outlined(&mut app), "OK brings ordinary outlines back on the applied dots");
 }
 
+#[test]
+fn halftone_waits_for_the_drawing_that_opened_the_preview() {
+    use crate::dialogs::{halftone, host};
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let draw = |app: &mut VectorcraftApp, x| {
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("shape.ellipse", json!({"x": x, "y": 40, "width": 60, "height": 40})).unwrap();
+        app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    };
+    draw(&mut app, 40);
+    let first = app.session.doc().unwrap().doc.clone();
+    draw(&mut app, 200);
+    let second = app.session.doc().unwrap().doc.clone();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("ui.menuDialog", json!({"command": halftone::CMD})).unwrap();
+    host::pump(&mut app, &ctx);
+    assert!(halftone::previewing(&app));
+    let id = app.effect_dialogs.halftone.as_ref().unwrap().id;
+
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    app.session.begin_interaction("Other drawing's edit").unwrap();
+    let dialogs = app.dialogs().unwrap();
+    dialogs.with(|h| h.set_json_field(&ctx, id, "frequency", json!(25))).unwrap();
+    host::pump(&mut app, &ctx);
+    assert_eq!(app.session.doc().unwrap().doc, second);
+    assert_eq!(app.session.doc().unwrap().interaction.as_ref().unwrap().label, "Other drawing's edit");
+    dialogs.with(|h| h.confirm_by_id(&ctx, id));
+    host::pump(&mut app, &ctx);
+    assert!(app.any_dialog_open());
+    assert_eq!(app.session.doc().unwrap().doc, second);
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    host::pump(&mut app, &ctx);
+    assert!(halftone::previewing(&app));
+    crate::tests::picks::answer_dialog(&mut app, id, &[], true);
+    assert!(!app.any_dialog_open());
+    assert_ne!(app.session.doc().unwrap().doc, first);
+    assert_eq!(app.session.documents()[1].doc, second);
+}
+
 // One headless canvas frame → the shapes drawn, `Shape::Vec`s flattened.
 fn shapes(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<Shape> {
     let (shapes, mut delta) = frame_output(app, ctx);
@@ -577,17 +1091,10 @@ fn shapes(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<Shape> {
     shapes
 }
 
-/// The shapes of a frame's output, `Shape::Vec`s flattened: the canvas's picture slot holds the art's.
+/// The shapes of a frame's output, `Shape::Vec`s and retained paint chunks flattened: the canvas's
+/// picture slot holds the art's.
 fn flat_shapes(clipped: Vec<egui::epaint::ClippedShape>) -> Vec<Shape> {
-    fn flat(s: Shape, out: &mut Vec<Shape>) {
-        match s {
-            Shape::Vec(v) => v.into_iter().for_each(|s| flat(s, out)),
-            s => out.push(s),
-        }
-    }
-    let mut v = vec![];
-    clipped.into_iter().for_each(|c| flat(c.shape, &mut v));
-    v
+    crate::tests_labels::flat_painted_shapes(&clipped)
 }
 
 /// One headless canvas frame → the shapes drawn ([`flat_shapes`]) and the textures uploaded by it
@@ -635,6 +1142,144 @@ fn an_edit_renders_only_its_part_of_the_canvas() {
     assert!(canvas(&app, delta).is_some_and(|(pos, _)| pos.is_none()), "a new view renders all of it");
 }
 
+/// An edit over art that a part of the canvas would draw with other pixels than the whole canvas
+/// does ([`vectorcraft_render::FrameStats::view_sized`]) renders all of it, on this thread too,
+/// and shows what a fresh renderer draws: a blur cropped to the view, which the frame shown drew,
+/// and an inner glow that fits the view but not the part the edit changed.
+#[test]
+fn an_edit_over_art_drawn_for_the_frames_size_renders_all_of_it() {
+    keeping_color_settings(an_edit_over_art_drawn_for_the_frames_size);
+}
+
+fn an_edit_over_art_drawn_for_the_frames_size() {
+    for cropped in [true, false] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.ui.task_bar = false;
+        app.ui.view.rulers = false;
+        app.canvas.worker_started = true; // every frame on this thread, however long it takes
+        app.canvas.renderer.threads = 2;
+        let (rect, effect) = if cropped {
+            (json!({"x": 0, "y": 0, "width": 400, "height": 300}), json!({"effect": "blur.gaussian", "params": {"radius": 8}}))
+        } else {
+            (json!({"x": 150, "y": 110, "width": 100, "height": 80}), json!({"effect": "stylize.innerGlow", "params": {"blur": 8}}))
+        };
+        let art = app.run("shape.rectangle", rect).unwrap()["id"].clone();
+        let mut effect = effect;
+        effect["ids"] = json!([art]);
+        app.run("effect.apply", effect).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 145, "y": 105, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let outside = app.run("shape.rectangle", json!({"x": 5000, "y": 5000, "width": 10, "height": 10})).unwrap()["id"].clone();
+        app.run("select.none", json!({})).unwrap();
+        let ctx = crate::testing::ui_context();
+        shapes(&mut app, &ctx);
+        // A new view: the next frame renders whole.
+        if let Some(vm) = app.view_mut() {
+            (vm.zoom, vm.center) = if cropped { (16.0, Point::new(150.0, 110.0)) } else { (1.5, Point::new(200.0, 150.0)) };
+        }
+        // Where the canvas texture changed in a frame, and its pixels there.
+        let canvas = |app: &VectorcraftApp, mut delta: egui::TexturesDelta| {
+            let tex = app.canvas.texture.as_ref().map(|t| t.id());
+            let set = delta.set.iter().find(|(t, _)| tex == Some(**t)).and_then(|(_, d)| d.last()).map(|d| {
+                let egui::ImageData::Color(img) = &d.image;
+                (d.pos, img.pixels.clone())
+            });
+            delta.clear();
+            set
+        };
+        let (_, delta) = frame_output(&mut app, &ctx);
+        assert!(canvas(&app, delta).is_some_and(|(pos, _)| pos.is_none()), "the first frame renders all of it");
+        assert_eq!(app.canvas.renderer.stats.view_sized > 0, cropped, "the frame shown drew art for its size: {cropped}");
+        assert_eq!(app.canvas.whole_frames, cropped, "the frame records whether its art depends on its size");
+        app.run("paint.setFill", json!({"color": "#00ff00", "ids": [outside]})).unwrap();
+        let (_, delta) = frame_output(&mut app, &ctx);
+        assert!(canvas(&app, delta).is_none(), "an edit outside the view does not upload a new canvas");
+        app.run("paint.setFill", json!({"color": "#ff0000", "ids": [id]})).unwrap();
+        let (_, delta) = frame_output(&mut app, &ctx);
+        let (pos, edited) = canvas(&app, delta).expect("the edit shows");
+        assert!(pos.is_none(), "the edit renders all of it, cropped: {cropped}");
+        assert_eq!(app.canvas.whole_frames, cropped, "the replacement records its own render stats");
+        app.canvas.renderer = vectorcraft_render::Renderer::new();
+        app.canvas.renderer.threads = 2;
+        app.canvas.key = None;
+        let (_, delta) = frame_output(&mut app, &ctx);
+        let fresh = canvas(&app, delta).map(|(_, px)| px);
+        assert!(fresh.as_ref() == Some(&edited), "what a fresh renderer draws, cropped {cropped}: {}", differing(&edited, fresh.as_deref()));
+    }
+}
+
+#[test]
+fn web_partial_redraws_skip_unchanged_view_sensitive_art() {
+    keeping_color_settings(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300, "colorMode": "rgb"})).unwrap();
+        app.ui.task_bar = false;
+        app.ui.view.rulers = false;
+        app.canvas.worker_started = true;
+        app.canvas.waits_for_still = true;
+        app.canvas.renderer.threads = 0;
+        let glow = app.run("shape.rectangle", json!({"x": 55, "y": 70, "width": 55, "height": 55})).unwrap()["id"].clone();
+        app.run("effect.apply", json!({"ids": [glow], "effect": "stylize.innerGlow", "params": {"blur": 8}})).unwrap();
+        let large = app.run("shape.rectangle", json!({"x": -980, "y": -700, "width": 965, "height": 1010})).unwrap()["id"].clone();
+        app.run("effect.apply", json!({"ids": [large], "effect": "texture.texturizer", "params": {}})).unwrap();
+        let far = app.run("shape.rectangle", json!({"x": 300, "y": 200, "width": 12, "height": 12})).unwrap()["id"].clone();
+        let near = app.run("shape.rectangle", json!({"x": 60, "y": 80, "width": 12, "height": 12})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"ids": [near], "color": "#ffffff"})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        let ctx = crate::testing::ui_context();
+        shapes(&mut app, &ctx);
+        if let Some(vm) = app.view_mut() {
+            (vm.zoom, vm.center) = (1.2, Point::new(200.0, 150.0));
+        }
+        // Start from a full raster at the chosen view rather than waiting for the reprojected view to settle.
+        app.canvas.key = None;
+        let read = |app: &mut VectorcraftApp| {
+            let (_, mut delta) = frame_output(app, &ctx);
+            let tex = app.canvas.texture.as_ref().unwrap().id();
+            delta.set.remove(&tex).and_then(|mut uploads| uploads.pop()).expect("the edit uploads canvas pixels")
+        };
+        let first = read(&mut app);
+        assert!(first.pos.is_none());
+        assert!(app.canvas.renderer.stats.view_sized > 0, "single-threaded filter layers depend on the frame size");
+        let egui::ImageData::Color(first) = first.image;
+        let mut composed = (*first).clone();
+        for color in ["#ff0000", "#00ff00"] {
+            app.run("paint.setFill", json!({"ids": [far], "color": color})).unwrap();
+            let delta = read(&mut app);
+            let [x, y] = delta.pos.expect("an edit away from the glow uploads only a patch");
+            let egui::ImageData::Color(patch) = delta.image;
+            for row in 0..patch.height() {
+                let start = (y + row) * composed.width() + x;
+                composed.pixels[start..start + patch.width()].copy_from_slice(&patch.pixels[row * patch.width()..(row + 1) * patch.width()]);
+            }
+        }
+        let key = app.canvas.key.as_ref().unwrap();
+        let view = app.canvas_view().unwrap();
+        let (w, h, view) = frame_view(key.pixel, (key.w, key.h), &view, key.ppp);
+        let (doc, still) = app.canvas.shown.as_ref().unwrap();
+        let drag = vectorcraft_render::RenderOptions { interacting: true, dragging: true, ..still.clone() };
+        let mut cold = vectorcraft_render::Renderer::new();
+        cold.threads = 0;
+        cold.render(doc, w, h, view, &drag);
+        assert!(cold.stats.previewed > 0, "a cold renderer draws the large effect at drag resolution");
+        app.canvas.renderer.render(doc, w, h, view, &drag);
+        assert_eq!(app.canvas.renderer.stats.previewed, 0, "distant canvas patches left the full-resolution effect available for the drag");
+
+        // The old glow's bounds survive successive partial renders, even though neither draws it.
+        app.run("paint.setFill", json!({"ids": [near], "color": "#0202ee"})).unwrap();
+        let overlap = read(&mut app);
+        assert!(overlap.pos.is_none(), "editing inside the old glow's bounds renders the whole frame");
+        app.run("paint.setFill", json!({"ids": [near], "color": "#ffffff"})).unwrap();
+        let restored = read(&mut app);
+        assert!(restored.pos.is_none());
+        let egui::ImageData::Color(restored) = restored.image;
+        assert_eq!(restored.size, composed.size);
+        assert!(restored.pixels == composed.pixels, "partial updates equal a full redraw: {}", differing(&composed.pixels, Some(&restored.pixels)));
+        app.run("effect.apply", json!({"ids": [far], "effect": "stylize.innerGlow", "params": {"blur": 8}})).unwrap();
+        assert!(read(&mut app).pos.is_none(), "the new glow in the part also requires a whole frame");
+    });
+}
+
 /// A canvas more device pixels across than the largest texture side the display supports renders
 /// its art at fewer pixels a point, within that size, and draws it over the whole canvas. Pixel
 /// Preview's region of document pixels stays within it too.
@@ -674,6 +1319,45 @@ fn the_art_renders_within_the_largest_texture_side() {
     assert_eq!(pixel_region(&view, 1024), None, "more than the display's largest texture");
 }
 
+/// On a display of 2 pixels a point, a canvas whose corner falls between device pixels still draws
+/// its art's frame on whole device pixels at its own size, so each frame pixel covers one device
+/// pixel and a stroke's edges stay sharp instead of spreading over two device pixels.
+#[test]
+fn the_art_lands_on_whole_device_pixels() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width":400,"height":300})).unwrap();
+    app.canvas.worker_started = true; // every frame on this thread
+    let ctx = crate::testing::ui_context();
+    ctx.set_pixels_per_point(2.0);
+    let mut shapes = vec![];
+    // The first frame sets the pixels a point, the second draws at them.
+    for _ in 0..2 {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(pos2(31.3, 19.7), vec2(800.3, 600.35))), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| show(&mut app, ui));
+        out.textures_delta.clear();
+        shapes = flat_shapes(out.shapes);
+    }
+    let ppp = ctx.pixels_per_point();
+    assert_eq!(ppp, 2.0);
+    let rect = app.canvas_view().unwrap().rect;
+    let off_grid = |c: f32| ((c * ppp) - (c * ppp).round()).abs() > 0.01;
+    assert!(off_grid(rect.min.x) || off_grid(rect.min.y), "the canvas {rect:?} starts between device pixels");
+    let tex = app.canvas.texture.as_ref().expect("a rendered frame");
+    let (tid, size) = (tex.id(), tex.size());
+    let drawn = shapes
+        .iter()
+        .find_map(|s| match s {
+            Shape::Mesh(m) if m.texture_id == tid => Some(m.calc_bounds()),
+            _ => None,
+        })
+        .expect("the frame is drawn");
+    for (c, what) in [(drawn.min.x, "left"), (drawn.min.y, "top")] {
+        assert!(!off_grid(c), "the frame's {what} edge {c} is not on a device pixel");
+    }
+    assert!((drawn.width() * ppp - size[0] as f32).abs() < 0.01, "{} device pixels across for {} frame pixels", drawn.width() * ppp, size[0]);
+    assert!((drawn.height() * ppp - size[1] as f32).abs() < 0.01, "{} device pixels down for {} frame pixels", drawn.height() * ppp, size[1]);
+}
+
 /// `rgb` as the display transform `t` shows it.
 fn convert8(t: &craft::color_ui::display::DisplayTransform, rgb: [u8; 3]) -> [u8; 3] {
     let mut px = [rgb[0], rgb[1], rgb[2], 255];
@@ -682,15 +1366,18 @@ fn convert8(t: &craft::color_ui::display::DisplayTransform, rgb: [u8; 3]) -> [u8
 }
 
 /// Run a test that compares two renders with the color settings that are active when it starts,
-/// and the default proof view. A test on another thread can change the process's active settings;
-/// this thread keeps its own. The proof view is the whole process's, so it is held still.
+/// and the default proof view. A test on another thread can change the process's active and working
+/// settings; this thread keeps its own. The proof view is the whole process's, so it is held still.
 fn keeping_color_settings(test: fn()) {
     let _view = crate::testing::DefaultProofView::new();
     vectorcraft_color::cms::with_active(vectorcraft_color::cms::active(), test);
 }
 
 /// A placed document's bitmap made in the background renders the canvas again only where the
-/// objects showing its file are: both copies of the file are in the part rendered again.
+/// objects showing its file are: both copies of the file are in the part rendered again. A change
+/// of the fonts renders all of the canvas of a document that shows a placed document, so the fonts
+/// are held steady from before the first frame: the app's background scan of the installed fonts
+/// has finished, and no test running alongside changes them.
 #[test]
 fn a_ready_placed_document_bitmap_renders_only_its_part_of_the_canvas() {
     keeping_color_settings(a_ready_placed_bitmap);
@@ -702,6 +1389,7 @@ fn a_ready_placed_bitmap() {
     app.ui.task_bar = false;
     app.ui.view.rulers = false;
     app.canvas.worker_started = true; // every frame on this thread, however long it takes
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     // A document of one 60 × 30 artboard with a rectangle, placed linked twice.
     let mut src = Session::new();
     src.execute("file.new", &json!({"width": 60, "height": 30})).unwrap();
@@ -876,6 +1564,88 @@ fn the_canvas_is_drawn_through_the_display_profile_while_the_preference_is_on() 
     assert_eq!(count(&mut app, red), Some(srgb));
 }
 
+/// With a display profile, in Overprint Preview translucent art around the artboards is blended
+/// with the white canvas before the conversion, as art over the paper is. With the preview off it
+/// converts alone, over the pasteboard.
+#[test]
+fn translucent_art_around_the_artboards_is_blended_with_overprint_previews_white_canvas() {
+    keeping_color_settings(translucent_art_around_the_artboards);
+}
+
+fn translucent_art_around_the_artboards() {
+    use crate::display_profile::{Found, Reading};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.canvas.worker_started = true; // every frame on this thread
+    // Left of the artboard.
+    let outside = app.run("shape.rectangle", json!({"x": -60, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"ids": [outside], "color": "#00ff00"})).unwrap();
+    app.run("transparency.set", json!({"ids": [outside], "opacity": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    // The whole art raster one frame uploads: its width and its pixels.
+    let upload = |app: &mut VectorcraftApp| -> Option<(usize, Vec<egui::Color32>)> {
+        let (_, mut delta) = frame_output(app, &ctx);
+        let art = app.canvas.texture.as_ref()?.id();
+        let up = delta.set.iter().find(|e| e.0.eq(&art)).and_then(|e| e.1.last()).filter(|d| d.pos.is_none()).map(|d| {
+            let egui::ImageData::Color(img) = &d.image;
+            (img.width(), img.pixels.clone())
+        });
+        delta.clear();
+        up
+    };
+    upload(&mut app).expect("the first frame");
+    let v = app.view_mut().unwrap();
+    (v.zoom, v.center) = (1.0, Point::new(120.0, 150.0));
+    upload(&mut app).expect("the view at 100%");
+    let p3 = crate::display_profile::tests::p3();
+    let t = crate::display_profile::tests::transform();
+    app.display_profile.report(Reading { display: Some("DP-1".into()), found: Found::Profile { icc: p3, from: "test".into() } });
+    upload(&mut app).expect("drawn again, converted");
+    let white = convert8(&t, [255; 3]);
+    // What the canvas shows of pixel `c` over the converted paper `under`, as egui blends it.
+    let over = |c: egui::Color32, under: [u8; 3]| {
+        let k = 255 - u32::from(c.a());
+        [0, 1, 2].map(|i| u32::from(c.to_array()[i]) + (u32::from(under[i]) * k + 127) / 255)
+    };
+    let plain = |s: egui::Color32| {
+        let mut px = s.to_array();
+        t.apply_premultiplied_rgba8(&mut px);
+        egui::Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3])
+    };
+    // The pixel at the translucent rectangle's center, in sRGB (the display profile's preference
+    // off) and as the canvas shows it (on).
+    let pixel = |app: &mut VectorcraftApp| {
+        app.session.prefs.monitor_profile_display = false;
+        let (width, srgb) = upload(app).expect("drawn in sRGB");
+        let key = app.canvas.key.clone().unwrap();
+        let (_, _, view) =
+            frame_view(None, (key.w, key.h), &CanvasView::new(egui::Rect::NOTHING, Point::new(key.cx, key.cy), key.zoom).rotation(key.rot), key.ppp);
+        let at = view * Point::new(-40.0, 120.0);
+        let at = at.y as usize * width + at.x as usize;
+        app.session.prefs.monitor_profile_display = true;
+        let (_, shown) = upload(app).expect("drawn again, converted");
+        (srgb[at], shown[at], app.canvas.key.clone().unwrap())
+    };
+    let (s, c, key) = pixel(&mut app);
+    assert!((50..=205).contains(&s.a()), "the 50% fill: {s:?}");
+    assert!(key.backdrop.as_ref().is_some_and(|b| b.everywhere.is_none()), "Preview: the pasteboard is no paper");
+    assert_eq!(c, plain(s), "over the pasteboard the art converts alone");
+    app.run("view.overprintPreview", json!({"on": true})).unwrap();
+    let (s, c, key) = pixel(&mut app);
+    assert!((50..=205).contains(&s.a()), "the 50% fill: {s:?}");
+    assert_eq!(key.backdrop.as_ref().and_then(|b| b.everywhere), Some([255; 3]), "the white canvas is paper");
+    let k = 255 - u32::from(s.a());
+    let mix = [0, 1, 2].map(|j| (u32::from(s.to_array()[j]) + (255 * k + 127) / 255).min(255) as u8);
+    let (want, got) = (convert8(&t, mix), over(c, white));
+    assert!((0..3).all(|j| got[j].abs_diff(u32::from(want[j])) <= 1), "{got:?} shown, {want:?} wanted");
+    // The test tells the two apart: the fill converted alone shows another color over the white canvas.
+    let alone = over(plain(s), white);
+    assert!((0..3).any(|j| alone[j].abs_diff(got[j]) > 2), "{alone:?} and {got:?}");
+}
+
 /// With a display profile, translucent art and the anti-aliased edges of art over the paper are
 /// blended with the paper in sRGB before the conversion: drawn over the converted paper, each such
 /// pixel shows the converted blend. Opaque art, and art over the pasteboard, convert as before. The
@@ -986,7 +1756,8 @@ fn translucent_art_over_the_paper() {
     };
     let worker = crate::canvas::render_job(&mut vectorcraft_render::Renderer::new(), &mut None, &job(&key, &doc)).img;
     let near = |a: &[u8], b: egui::Color32| a.iter().zip(b.to_array()).all(|(x, y)| x.abs_diff(y) <= 1);
-    assert!(worker.pixels.as_chunks::<4>().0.iter().zip(&shown).all(|(a, b)| near(a, *b)), "the worker's frame matches");
+    let worker: &[u8] = bytemuck::cast_slice(&worker.pixels);
+    assert!(worker.as_chunks::<4>().0.iter().zip(&shown).all(|(a, b)| near(a, *b)), "the worker's frame matches");
     // An edit renders its part again, blended too.
     app.run("paint.setFill", json!({"ids": [half], "color": "#0000ff"})).unwrap();
     let (pos, part_w, part) = upload(&mut app).expect("the edit shows");
@@ -994,7 +1765,7 @@ fn translucent_art_over_the_paper() {
     let key = app.canvas.key.clone().unwrap();
     let doc = app.session.active().unwrap().doc.clone();
     let whole = crate::canvas::render_job(&mut vectorcraft_render::Renderer::new(), &mut None, &job(&key, &doc)).img;
-    let whole = whole.pixels.as_chunks::<4>().0;
+    let whole = bytemuck::cast_slice::<u32, u8>(&whole.pixels).as_chunks::<4>().0;
     for (i, c) in part.iter().enumerate() {
         let at = (y0 + i / part_w) * view_w as usize + x0 + i % part_w;
         assert!(near(&whole[at], *c), "the part matches the whole frame at {at}: {c:?}, {:?}", whole[at]);
@@ -1320,16 +2091,22 @@ fn dragging_with_raster_effects() {
 }
 
 /// A tool's drag on the canvas renders with `dragging` (#2558). At 3200% a rectangle with
-/// Texturizer covers more than the raster budget, so no raster is kept for it, and each frame
-/// of a Selection tool drag draws its filtered content at the drag's lower resolution. The
+/// Texturizer covers more than the raster budget, so its raster is cropped to the view: the first
+/// frame of a Selection tool drag filters its content at the drag's lower resolution, and the
+/// next moves that raster with the rectangle. The
 /// frame after the drag draws what a fresh renderer draws. A dialog's preview, an interaction
 /// without a drag, renders without `dragging` and draws the same.
 #[test]
 fn a_drag_on_the_canvas_draws_raster_effects_at_a_lower_resolution() {
-    keeping_color_settings(a_drag_at_a_lower_resolution);
+    keeping_color_settings(|| a_drag_at_a_lower_resolution(false));
 }
 
-fn a_drag_at_a_lower_resolution() {
+#[test]
+fn a_whole_drag_preview_keeps_the_next_canvas_render_whole() {
+    keeping_color_settings(|| a_drag_at_a_lower_resolution(true));
+}
+
+fn a_drag_at_a_lower_resolution(fits_frame: bool) {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     app.canvas.worker_started = true; // render on this thread
@@ -1352,7 +2129,7 @@ fn a_drag_at_a_lower_resolution() {
     };
     run(&mut app, vec![]);
     if let Some(vm) = app.view_mut() {
-        (vm.zoom, vm.center) = (32.0, Point::new(200.0, 155.0));
+        (vm.zoom, vm.center) = (if fits_frame { 6.4 } else { 32.0 }, Point::new(200.0, 155.0));
     }
     let still = run(&mut app, vec![]).expect("the zoomed view renders");
     assert_eq!(app.canvas.renderer.stats.previewed, 0, "a still frame");
@@ -1360,10 +2137,21 @@ fn a_drag_at_a_lower_resolution() {
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     run(&mut app, vec![egui::Event::PointerMoved(at)]);
     run(&mut app, vec![button(at, true)]);
+    if fits_frame {
+        // Force the first move to draw a whole frame without a previous effect raster.
+        app.canvas.renderer = vectorcraft_render::Renderer::new();
+        app.canvas.key = None;
+    }
     for step in [1.0, 2.0] {
         let drawn = run(&mut app, vec![egui::Event::PointerMoved(at + vec2(13.0, 7.0) * step)]).expect("each frame of the drag renders");
         assert!(app.canvas.key.as_ref().is_some_and(|k| k.interacting && k.dragging), "step {step}");
-        assert_eq!(app.canvas.renderer.stats.previewed, 1, "the filtered content, step {step}");
+        // Cropped to the view, the first frame's raster moves with the rectangle on the second.
+        let filtered = usize::from(fits_frame || step == 1.0);
+        assert_eq!(app.canvas.renderer.stats.previewed, filtered, "the filtered content, step {step}");
+        if fits_frame {
+            assert_eq!(app.canvas.renderer.stats.view_sized, 0, "only the drag budget reduced the raster");
+            assert!(app.canvas.whole_frames, "a whole drag preview cannot accept a full-resolution patch");
+        }
         assert!(app.canvas.moved);
         assert!(drawn != still, "the rectangle moved, step {step}");
     }
@@ -1377,9 +2165,15 @@ fn a_drag_at_a_lower_resolution() {
     assert!(fresh.as_ref() == Some(&after), "the frame after the drag is what a fresh renderer draws: {}", differing(&after, fresh.as_deref()));
     // A dialog's preview: an interaction, and no drag.
     app.session.begin_interaction("Texturizer").unwrap();
-    assert!(run(&mut app, vec![]) == Some(after), "a dialog's preview draws the effect at full resolution");
+    app.session.preview("effect.setParams", &json!({"index": 0, "item": null, "ids": [id], "params": {"relief": 20}})).unwrap();
+    let preview = run(&mut app, vec![]).expect("the preview renders");
+    assert!(preview != after, "the preview changes the art");
     assert!(app.canvas.key.as_ref().is_some_and(|k| k.interacting && !k.dragging));
     assert_eq!(app.canvas.renderer.stats.previewed, 0);
+    app.canvas.renderer = vectorcraft_render::Renderer::new();
+    app.canvas.key = None;
+    let fresh = run(&mut app, vec![]);
+    assert!(fresh.as_ref() == Some(&preview), "a dialog's preview draws the effect at full resolution: {}", differing(&preview, fresh.as_deref()));
 }
 
 /// Where frame `b` differs from `a`: how many pixels, the first, and the largest channel difference.
@@ -1474,10 +2268,10 @@ fn a_drag_over_a_wide_blur() {
     }
 }
 
-/// An interaction's frames stay on the worker once it drew the frame shown, however fast that
-/// frame was: the worker's renderer keeps the effect rasters that made it fast, and this
-/// thread's renderer, without them, would draw the next frame slowly. Without a frame from the
-/// worker, a fast frame renders on this thread as before.
+/// An interaction's whole frames (here after a new zoom) stay on the worker once it drew the frame
+/// shown, however fast that frame was: the worker's renderer keeps the effect rasters that made it
+/// fast, and this thread's renderer, without them, would draw the next frame slowly. Without a
+/// frame from the worker, a fast frame renders on this thread as before.
 #[test]
 fn an_interaction_stays_on_the_worker_that_drew_the_frame_shown() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -1490,6 +2284,9 @@ fn an_interaction_stays_on_the_worker_that_drew_the_frame_shown() {
         app.canvas.worker = crate::render_worker::Worker::spawn(ctx.clone());
         (app.canvas.from_worker, app.canvas.last_ms) = (from_worker, 1.0);
         app.session.begin_interaction("Preview").unwrap();
+        if let Some(vm) = app.view_mut() {
+            vm.zoom *= 1.25;
+        }
         shapes(&mut app, &ctx);
         let pending = app.canvas.worker.as_ref().and_then(|w| w.pending.as_ref()).is_some_and(|k| k.interacting);
         assert_eq!(pending, from_worker, "sent to the worker: {from_worker}");
@@ -1500,6 +2297,98 @@ fn an_interaction_stays_on_the_worker_that_drew_the_frame_shown() {
         app.canvas.worker = None;
         shapes(&mut app, &ctx);
     }
+}
+
+/// A Pen drag over a frame the worker drew draws the press's anchor and each move's curve into
+/// that frame, here, in the frame of the press or the move: each shows the document's revision and
+/// queues nothing on the worker. When the frame shown drew effect rasters
+/// from before their objects moved, when a part drawn here would have differed from it, or when
+/// the part's share of the whole frame's time is over 8 ms, the next move renders on the worker,
+/// and the moves after the worker's frame are drawn here again. A frame of an older revision on
+/// its way does not hold a move back.
+#[test]
+fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..60 {
+        let (x, y) = (f64::from(i % 10) * 40.0, f64::from(i / 10) * 50.0);
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 30, "height": 30})).unwrap();
+    }
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.ui.view.smart_guides = false;
+    app.canvas.worker_started = true; // the first frame renders on this thread
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let (worker, mut side) = WorkerSide::start();
+    app.canvas.worker = Some(worker);
+    app.canvas.last_ms = 50.0;
+    // A new zoom: the frame shown is the worker's.
+    if let Some(vm) = app.view_mut() {
+        vm.zoom *= 1.25;
+    }
+    frame(&mut app, &ctx, vec![]);
+    assert!(side.render());
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.canvas.from_worker, "the worker drew the frame shown");
+    app.select_tool("pen");
+    let revision = |app: &VectorcraftApp| Some(app.session.active().unwrap().revision);
+    let shown = |app: &VectorcraftApp| app.canvas.key.as_ref().map(|k| k.revision);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let mut at = app.canvas_view().unwrap().to_screen(Point::new(105.0, 155.0));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    frame(&mut app, &ctx, vec![button(at, true)]);
+    assert_eq!(shown(&app), revision(&app), "the press's anchor, the first frame of the drag, is drawn in its own frame");
+    assert!(app.canvas.key.as_ref().is_some_and(|k| k.interacting), "the press's frame is the interaction's");
+    assert!(side.jobs.try_recv().is_err(), "the press queues nothing on the worker");
+    let mut drag = |app: &mut VectorcraftApp| {
+        at += vec2(9.0, 5.0);
+        frame(app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    };
+    for step in 0..6 {
+        drag(&mut app);
+        assert_eq!(shown(&app), revision(&app), "move {step}: the curve is drawn in its own frame");
+        assert!(side.jobs.try_recv().is_err(), "move {step}: nothing is queued on the worker");
+    }
+    for case in ["moved", "differs", "slow"] {
+        match case {
+            "moved" => app.canvas.moved = true,
+            "differs" => app.canvas.whole_frames = true,
+            _ => app.canvas.last_ms = 10_000.0,
+        }
+        drag(&mut app);
+        assert!(shown(&app) < revision(&app), "{case}: the move is not drawn here");
+        assert!(side.render(), "{case}: the move renders on the worker");
+        drag(&mut app);
+        assert_eq!(shown(&app), revision(&app), "{case}: after the worker's frame, the next move is drawn here");
+        assert!(!app.canvas.whole_frames, "{case}");
+    }
+    // A worker's frame that drew art in a way that depends on its size: the move after it renders
+    // on the worker too.
+    app.canvas.whole_frames = true;
+    drag(&mut app);
+    let job = side.jobs.try_iter().last().expect("the move is on the worker");
+    let done = crate::render_worker::render(&mut side.renderer, &mut side.kept, job);
+    side.done.send(crate::render_worker::Done { ms: 50.0, view_sized: true, ..done }).unwrap();
+    drag(&mut app);
+    assert!(app.canvas.whole_frames, "the frame shown drew art that depends on its size");
+    assert!(shown(&app) < revision(&app) && side.render(), "the move after it renders on the worker");
+    drag(&mut app);
+    assert_eq!(shown(&app), revision(&app), "after the next worker frame, the move is drawn here");
+    // A frame on its way of an older revision: the next move is drawn here, and that frame is not
+    // shown when it arrives.
+    app.canvas.whole_frames = true;
+    drag(&mut app);
+    assert!(app.canvas.worker.as_ref().is_some_and(|w| w.pending.is_some()), "a frame is on its way");
+    app.canvas.whole_frames = false;
+    for late in [false, true] {
+        if late {
+            assert!(side.render());
+        }
+        drag(&mut app);
+        assert_eq!(shown(&app), revision(&app), "drawn here, the frame on its way arrived: {late}");
+    }
+    frame(&mut app, &ctx, vec![button(at, false)]);
+    app.canvas.worker = None;
 }
 
 /// The frame after an interaction renders without `interacting` also when the interaction
@@ -1664,9 +2553,11 @@ fn cached_frames_keep_their_scale() {
             );
         }
         // Deliver the actual replacement and verify that it replaces the cached key.
-        let img = app.canvas.renderer.render(&job.doc, job.w, job.h, job.view, &job.opts);
+        let img = app.canvas.renderer.render_words(&job.doc, job.w, job.h, job.view, &job.opts);
         let expected = job.key.clone();
-        completed.send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 1.0, moved: 0, reused: false }).unwrap();
+        completed
+            .send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 1.0, moved: 0, reused: false, view_sized: false })
+            .unwrap();
         frame(&mut app, size, new_ppp);
         assert_eq!(app.canvas.key.as_ref(), Some(&expected), "the worker's frame arrived");
     }
@@ -1804,9 +2695,11 @@ fn a_pan_fills_the_area() {
     assert!(!fill_job.may_copy && !fill_job.may_keep, "the fill worker copies nothing and holds no frame");
     assert!(app.canvas.fill.is_none(), "nothing to draw until the fill arrives");
     // The fill arrives; the next frame draws it, and asks for no other fill.
-    let img = app.canvas.renderer.render(&fill_job.doc, fill_job.w, fill_job.h, fill_job.view, &fill_job.opts);
+    let img = app.canvas.renderer.render_words(&fill_job.doc, fill_job.w, fill_job.h, fill_job.view, &fill_job.opts);
     let (doc, opts) = (fill_job.doc, fill_job.opts);
-    fill_completed.send(crate::render_worker::Done { key: fill_job.key, doc, opts, img, ms: 5.0, moved: 0, reused: false }).unwrap();
+    fill_completed
+        .send(crate::render_worker::Done { key: fill_job.key, doc, opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false })
+        .unwrap();
     let (meshes, pixels) = frame(&mut app);
     assert!(fill_jobs.try_recv().is_err(), "the fill covers the canvas");
     assert_eq!(app.canvas.key.as_ref(), Some(&old), "the last frame is still shown");
@@ -1850,12 +2743,16 @@ fn a_pan_fills_the_area() {
     assert_eq!(Some(&next.key), app.canvas.worker.as_ref().unwrap().pending.as_ref());
     app.view_mut().unwrap().center = Point::new(250.0, 150.0);
     // That fill finishes after the worker's frame: it is taken and not kept.
-    let img = app.canvas.renderer.render(&next.doc, next.w, next.h, next.view, &next.opts);
-    fill_completed.send(crate::render_worker::Done { key: next.key, doc: next.doc, opts: next.opts, img, ms: 5.0, moved: 0, reused: false }).unwrap();
+    let img = app.canvas.renderer.render_words(&next.doc, next.w, next.h, next.view, &next.opts);
+    fill_completed
+        .send(crate::render_worker::Done { key: next.key, doc: next.doc, opts: next.opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false })
+        .unwrap();
     // The worker's frame arrives: it covers the canvas, and the fill is no longer drawn or kept.
-    let img = app.canvas.renderer.render(&job.doc, job.w, job.h, job.view, &job.opts);
+    let img = app.canvas.renderer.render_words(&job.doc, job.w, job.h, job.view, &job.opts);
     let expected = job.key.clone();
-    completed.send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 50.0, moved: 0, reused: false }).unwrap();
+    completed
+        .send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 50.0, moved: 0, reused: false, view_sized: false })
+        .unwrap();
     let (meshes, _) = frame(&mut app);
     assert_eq!(app.canvas.key.as_ref(), Some(&expected), "the worker's frame is shown");
     assert!(app.canvas.fill.is_none() && meshes.iter().all(|m| m.texture_id != fill_tex), "the fill is dropped");
@@ -2206,6 +3103,69 @@ fn the_canvas_key_takes_the_documents_placed_value() {
     assert_eq!(app.canvas.key.as_ref().map(|k| k.placed), Some(marked));
 }
 
+/// A document's [`CacheKey::fonts`] moves to the layout inputs when they change while it shows a
+/// placed document (in its layers, or in the art of a symbol), whose file's type its frame draws;
+/// a document without one keeps its value, and a closed document's value is dropped.
+#[test]
+fn a_documents_font_key_follows_the_fonts_while_it_shows_a_placed_document() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let plain = session.active().unwrap().uid;
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 60, "height": 30})).unwrap();
+    src.execute("text.create", &json!({"x": 5, "y": 20, "text": "Card", "font": "Inter"})).unwrap();
+    let dir = std::env::temp_dir().join(format!("vectorcraft-font-key-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("card.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&src.active().unwrap().doc)).unwrap();
+    session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let r = session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [60, 50]})).unwrap();
+    let placing = session.active().unwrap().uid;
+    let key = |keys: &mut std::collections::HashMap<u64, (u64, u64)>, session: &Session, uid: u64, now: u64| {
+        let st = session.documents().iter().find(|d| d.uid == uid).unwrap();
+        follow_key(keys, session, st, now, vectorcraft_render::draws_placed_documents)
+    };
+    let mut keys = std::collections::HashMap::new();
+    assert_eq!(key(&mut keys, &session, placing, 5), 5, "checked for the first time, showing a placed document");
+    assert_eq!(key(&mut keys, &session, placing, 6), 6, "the fonts changed");
+    assert_eq!(key(&mut keys, &session, plain, 6), 0, "no placed document");
+    assert_eq!(key(&mut keys, &session, plain, 7), 0, "no placed document after a change either");
+    // The placed document made into a symbol's art, and left out of the layers.
+    let id = r["ids"][0].as_u64().unwrap();
+    session.execute("symbol.new", &json!({"name": "Card", "ids": [id]})).unwrap();
+    if session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).is_some() {
+        session.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+    }
+    let st = session.active().unwrap();
+    let mut in_layers = false;
+    st.doc.walk(|n| in_layers |= matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_)));
+    assert!(!in_layers && !st.doc.symbols.is_empty(), "the placed document is only in symbol art");
+    assert_eq!(key(&mut keys, &session, placing, 8), 8, "a placed document in symbol art");
+    let index = session.documents().iter().position(|d| d.uid == plain).unwrap();
+    session.execute("file.close", &json!({"index": index})).unwrap();
+    assert_eq!(key(&mut keys, &session, placing, 9), 9);
+    assert_eq!(keys.keys().copied().collect::<Vec<_>>(), [placing], "the closed document's value is dropped");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The canvas key takes the document's value from [`super::raster::font_key`].
+#[test]
+fn the_canvas_key_takes_the_documents_font_value() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 200, "height": 200})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let uid = app.session.active().unwrap().uid;
+    let marked = 0x5eed_u64;
+    app.canvas.font_keys.insert(uid, (vectorcraft_text::shared_layout_inputs(), marked));
+    let ctx = crate::testing::ui_context();
+    // Fonts loaded meanwhile check the document again, and it shows no placed document: it keeps
+    // the value.
+    shapes(&mut app, &ctx);
+    assert_eq!(app.canvas.key.as_ref().map(|k| k.fonts), Some(marked));
+}
+
 /// A frame shown at one [`CacheKey::placed`] value and drawn again at the next looks at the
 /// bitmaps made since the last check before the change: those made earlier were of other
 /// documents' files, and past 256 bitmaps they are no longer known ([`placed_since`]).
@@ -2282,6 +3242,77 @@ fn pixel_preview_smooths_bitmaps_only_when_asked() {
     assert!(smooth(&mut app), "Pixel Preview, on");
 }
 
+/// File Handling › Display Bitmaps as Anti-aliased Images (#10712): on by default, the canvas
+/// smooths images out of Pixel Preview as it always has; off, it draws them with each pixel taking
+/// its nearest image pixel. Pixel Preview keeps following its own preference.
+#[test]
+fn every_view_smooths_bitmaps_unless_turned_off() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    let smooth = |app: &mut VectorcraftApp| {
+        let (_, mut delta) = frame_output(app, &ctx);
+        delta.clear();
+        app.canvas.key.as_ref().map(|k| k.smooth_images).unwrap()
+    };
+    assert!(smooth(&mut app), "on by default");
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": false})).unwrap();
+    assert!(!smooth(&mut app), "off: nearest sampling in Preview");
+    app.run("prefs.set", json!({"key": "antiAliasedBitmaps", "value": true})).unwrap();
+    app.ui.view.pixel_preview = true;
+    app.view_mut().unwrap().zoom = 8.0;
+    assert!(smooth(&mut app), "Pixel Preview follows its own preference");
+    app.ui.view.pixel_preview = false;
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": true})).unwrap();
+    assert!(smooth(&mut app), "on again");
+}
+
+/// File Handling › Display Bitmaps as Anti-aliased Images (#10712), in the canvas's pixels: a 2×2
+/// black and white checker zoomed far in shows only black and white with the setting off, and a
+/// ramp of greys between its squares with it on.
+#[test]
+fn a_zoomed_in_bitmap_shows_hard_pixels_with_smoothing_off() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    let img = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba(if (x + y) % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = vectorcraft_format::base64_encode(&png);
+    app.run("file.place", json!({"name": "checker.png", "dataBase64": data, "link": false, "at": [200, 150]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    // How many pixels of the canvas's middle row, across the checker's top row, are neither its
+    // black nor its white.
+    let greys = |app: &mut VectorcraftApp| {
+        let (_, mut delta) = frame_output(app, &ctx);
+        let art = app.canvas.texture.as_ref().unwrap().id();
+        let (w, h, px) = delta
+            .set
+            .iter()
+            .find(|e| e.0.eq(&art))
+            .and_then(|e| e.1.last())
+            .map(|d| {
+                let egui::ImageData::Color(img) = &d.image;
+                (img.width(), img.height(), img.pixels.clone())
+            })
+            .expect("the art rendered");
+        delta.clear();
+        // The checker is centered in the view, 2 pt square at a zoom of 32: 64 pixels a side.
+        let (cx, y) = (w / 2, h / 2 - 16);
+        (cx - 28..cx + 28).filter(|x| (16..240).contains(&px[y * w + x].r())).count()
+    };
+    frame_output(&mut app, &ctx).1.clear(); // the first frame fits the view to the artboard
+    let view = app.view_mut().unwrap();
+    (view.zoom, view.center) = (32.0, Point::new(200.0, 150.0));
+    assert!(greys(&mut app) >= 8, "on by default: a ramp from black to white");
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": false})).unwrap();
+    assert_eq!(greys(&mut app), 0, "off: each pixel is black or white");
+}
+
 /// Appearance of Black › On Screen (#394): Display All Blacks Accurately (the default) shows
 /// pure CMYK black through the CMYK profile, a dark grey; Display All Blacks as Rich Black
 /// shows it as RGB black. A rich black shows the same either way.
@@ -2326,6 +3357,157 @@ fn appearance_of_black_on_screen_shows_pure_black_as_rgb_black() {
     fill(&mut app, [0, 0, 0, 100]);
     app.run("prefs.set", json!({"key": "blackOnScreen", "value": "accurate"})).unwrap();
     assert!(near(middle(&mut app).expect("re-rendered"), accurate), "accurate again");
+}
+
+/// A change of the color settings, and a profile in use loaded again under its name, re-render the
+/// canvas through the new conversion. They raise the documents' revisions but leave the art as it
+/// is, so [`super::raster::changed_pixels`] finds no part of the frame shown that changed: the
+/// frame's key holds the color settings and the loaded profiles' generation. A frame with nothing
+/// changed renders nothing.
+#[test]
+fn color_settings_and_a_reloaded_profile_render_the_canvas_again() {
+    const CHILD: &str = "VECTORCRAFT_TEST_CANVAS_COLOR_SETTINGS";
+    if std::env::var_os(CHILD).is_none() {
+        // Color settings and loaded profiles are process-wide: change them in a separate test process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "canvas::tests::color_settings_and_a_reloaded_profile_render_the_canvas_again", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated canvas color test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    use vectorcraft_color::cms;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    // Larger than the view: the middle of the art's raster is its fill.
+    let id = app.run("shape.rectangle", json!({"x": -5000, "y": -5000, "width": 10000, "height": 10000})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"ids": [id], "color": {"c": 60, "m": 10, "y": 80, "k": 0}})).unwrap();
+    let ctx = crate::testing::ui_context();
+    // The middle pixel of the art's raster uploaded by one frame, None when it was not re-rendered.
+    let middle = |app: &mut VectorcraftApp| -> Option<[u8; 4]> {
+        let (_, mut delta) = frame_output(app, &ctx);
+        let art = app.canvas.texture.as_ref().unwrap().id();
+        let px = delta.set.iter().find(|e| e.0.eq(&art)).and_then(|e| e.1.last()).map(|d| {
+            let egui::ImageData::Color(img) = &d.image;
+            let [w, h] = img.size;
+            img.pixels[h / 2 * w + w / 2].to_array()
+        });
+        delta.clear();
+        px
+    };
+    let ink = vectorcraft_color::Color::cmyk(0.6, 0.1, 0.8, 0.0);
+    let through = |cmyk: &str| {
+        let c = cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..cms::working_settings() }).unwrap().display_rgb(&ink);
+        c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+    };
+    let near = |a: [u8; 4], b: [u8; 3]| a[..3].iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 3);
+    let (generic, device) = (through(cms::GENERIC_CMYK), through(cms::DEVICE_CMYK));
+    assert!(!near([generic[0], generic[1], generic[2], 255], device), "the two CMYK spaces draw the ink differently: {generic:?}, {device:?}");
+
+    let first = middle(&mut app).expect("the first frame renders the art");
+    assert!(near(first, generic), "through the working CMYK space: {first:?}, not {generic:?}");
+    assert_eq!(middle(&mut app), None, "nothing changed: no re-render");
+    app.run("edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    let shown = middle(&mut app).expect("Color Settings re-render the canvas");
+    assert!(near(shown, device), "through the new working CMYK space: {shown:?}, not {device:?}");
+    assert_eq!(middle(&mut app), None, "nothing changed since: no re-render");
+    app.run("edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
+    assert!(near(middle(&mut app).expect("re-rendered"), generic), "back to the first working space");
+
+    // A built-in CMYK profile's file renamed `name`: padded with spaces, which names drop.
+    let renamed = |builtin: &str, name: &str| {
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        let mut bytes = cms::icc_bytes(builtin).unwrap().to_vec();
+        let (from, to) = (utf16(builtin), utf16(&format!("{name:<width$}", width = builtin.len())));
+        let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+        bytes[at..at + to.len()].copy_from_slice(&to);
+        bytes
+    };
+    let name = "Canvas Reload CMYK";
+    let dir = vectorcraft_testkit::temp_dir("canvas-reload-cmyk");
+    let load = |app: &mut VectorcraftApp, builtin: &str| {
+        let path = dir.join(format!("{}.icc", builtin.len()));
+        std::fs::write(&path, renamed(builtin, name)).unwrap();
+        let r = app.run("color.loadProfile", json!({"path": path.to_str().unwrap()})).unwrap();
+        assert_eq!(r["name"], name);
+    };
+    load(&mut app, cms::GENERIC_CMYK);
+    app.run("edit.assignProfile", json!({"cmyk": name})).unwrap();
+    let assigned = middle(&mut app).expect("assigning a profile re-renders the canvas");
+    assert!(near(assigned, generic), "through the assigned copy of the working space: {assigned:?}, not {generic:?}");
+    assert_eq!(middle(&mut app), None, "nothing changed: no re-render");
+    // The same name, the settings as they were: only the profile's file is new.
+    load(&mut app, cms::DEVICE_CMYK);
+    let reloaded = middle(&mut app).expect("the profile loaded again re-renders the canvas");
+    assert!(near(reloaded, device), "through the profile's new file: {reloaded:?}, not {device:?}");
+    assert_eq!(middle(&mut app), None, "nothing changed since: no re-render");
+
+    // A proof of the working CMYK space converts through the working settings. With the document's
+    // assigned profile in place of the working CMYK space, a new working CMYK space leaves the
+    // active settings as they were and changes only the proof.
+    app.run("view.proofSetup", json!({"target": "workingCmyk"})).unwrap();
+    app.run("view.proofColors", json!({"on": true})).unwrap();
+    let proofed = middle(&mut app).expect("Proof Colors re-renders the canvas");
+    assert_eq!(middle(&mut app), None, "nothing changed: no re-render");
+    let active = cms::active_settings();
+    app.run("edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    let reproofed = middle(&mut app).expect("a new working CMYK space re-renders the proof");
+    assert_eq!(cms::active_settings(), active, "the assigned profile keeps the active settings");
+    assert!(!near(reproofed, [proofed[0], proofed[1], proofed[2]]), "the proof through the new working CMYK space: {reproofed:?}, not {proofed:?}");
+    assert_eq!(middle(&mut app), None, "nothing changed since: no re-render");
+}
+
+/// A frame from the render worker whose color key is not the current one is not shown, and the
+/// canvas asks for the frame again. The worker converts colors with the settings in force while it
+/// renders, so a frame asked for before a change of the color settings may hold colors of the new
+/// settings under the old key, and a return to the old settings would keep it.
+#[test]
+fn a_worker_frame_of_other_color_settings_is_not_shown() {
+    keeping_color_settings(a_worker_frame_of_other_color_settings);
+}
+
+fn a_worker_frame_of_other_color_settings() {
+    use vectorcraft_color::cms;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true;
+    let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(1.0), ..Default::default() };
+        ctx.run_ui(raw, |ui| show(app, ui)).textures_delta.clear();
+    };
+    frame(&mut app);
+    done_tx.send(finished(&jobs.try_recv().expect("the first frame"))).unwrap();
+    frame(&mut app);
+    let first = app.canvas.key.clone().expect("the first frame is shown");
+
+    // A pan's frame goes to the worker, and the color settings change before it is finished.
+    app.view_mut().unwrap().center.x += 5.0;
+    frame(&mut app);
+    let pan = jobs.try_recv().expect("the pan's frame goes to the worker");
+    let settings = cms::ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..cms::active_settings() };
+    assert_ne!(settings, cms::active_settings(), "other color settings");
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        done_tx.send(finished(&pan)).unwrap();
+        frame(&mut app);
+        assert_eq!(app.canvas.key.as_ref(), Some(&first), "the pan's frame, of other color settings, is not shown");
+        let again = jobs.try_recv().expect("the pan's frame is asked for with the current color settings");
+        assert_ne!(again.key.color, pan.key.color);
+    });
+    // Back to the settings in the pan's key: the pan's frame is asked for again.
+    frame(&mut app);
+    let back = jobs.try_recv().expect("the pan's frame is asked for again");
+    assert_eq!(back.key, pan.key);
 }
 
 #[test]
@@ -2421,7 +3603,7 @@ fn hidden_corner_widgets_do_not_answer_the_pointer() {
         c.style(&c.all()).0
     };
     let drag = |app: &mut VectorcraftApp, from: Point| {
-        let (view, to) = (app.view_info(), from + vectorcraft_geom::Vec2::new(10.0, 10.0));
+        let (view, to) = (app.view_info(), from + craft_geom::Vec2::new(10.0, 10.0));
         for (kind, at) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
             app.session.pointer(&PointerEvent::new(kind, at.x, at.y), view).unwrap();
         }
@@ -2475,7 +3657,7 @@ fn a_hidden_bounding_box_and_type_widget_do_not_answer_the_pointer() {
     let scale = |app: &mut VectorcraftApp| {
         let b = bx(app);
         let corner = b.to_doc() * Point::new(b.rect.x1, b.rect.y1);
-        let (view, to) = (app.view_info(), corner + vectorcraft_geom::Vec2::new(30.0, 0.0));
+        let (view, to) = (app.view_info(), corner + craft_geom::Vec2::new(30.0, 0.0));
         for (kind, at) in [(PointerKind::Down, corner), (PointerKind::Drag, to), (PointerKind::Up, to)] {
             app.session.pointer(&PointerEvent::new(kind, at.x, at.y), view).unwrap();
         }
@@ -2583,7 +3765,7 @@ fn line_ends(marks: &[PlacedMark]) -> Vec<PlacedMark> {
 fn hidden_characters_mark_tabs_nonbreaking_spaces_and_discretionary_hyphens() {
     use HiddenMark::*;
     let text = "a b\tc\u{00A0}d\u{202F}e\u{2003}f\u{2009}g\u{200A}h\u{00AD}i";
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(10.0, 50.0), text, vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 50.0), text, vectorcraft_doc::CharStyle::default());
     let marks = HiddenMarks::of(&t);
     assert_eq!(char_marks(&marks), [Tab, NoBreakSpace, NarrowNoBreakSpace, FixedSpace, FixedSpace, FixedSpace, DiscretionaryHyphen]);
     assert_eq!(marks_of_kind(&marks, Space).len(), 1, "only the plain space has a dot");
@@ -2598,17 +3780,17 @@ fn hidden_characters_mark_tabs_nonbreaking_spaces_and_discretionary_hyphens() {
 #[test]
 fn hidden_characters_mark_forced_line_breaks() {
     use HiddenMark::*;
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "ab\u{2028}cd\nef", vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "ab\u{2028}cd\nef", vectorcraft_doc::CharStyle::default());
     let marks = HiddenMarks::of(&t);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     assert_eq!(lay.lines.len(), 3);
     let [brk] = marks_of_kind(&marks, LineBreak)[..] else { panic!("one line break mark: {marks:?}") };
     let first = &lay.lines[0];
-    assert_eq!(brk.at, t.xf * vectorcraft_geom::Point::new(first.x1 + 1.0, first.baseline));
+    assert_eq!(brk.at, t.xf * craft_geom::Point::new(first.x1 + 1.0, first.baseline));
     let ends: Vec<_> = line_ends(&marks).iter().map(|e| (e.mark, e.at.y)).collect();
     assert_eq!(ends, [(ParagraphEnd, lay.lines[1].baseline), (StoryEnd, lay.lines[2].baseline)]);
     // A story that ends with a forced line break: its mark, and # on the empty line after it.
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "ab\u{2028}", vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "ab\u{2028}", vectorcraft_doc::CharStyle::default());
     let marks = HiddenMarks::of(&t);
     let ends: Vec<_> = line_ends(&marks).iter().map(|e| e.mark).collect();
     assert_eq!((marks_of_kind(&marks, LineBreak).len(), ends), (1, vec![StoryEnd]));
@@ -2620,11 +3802,11 @@ fn hidden_characters_mark_forced_line_breaks() {
 fn hidden_characters_mark_a_discretionary_hyphen_at_a_break_once() {
     let style = vectorcraft_doc::CharStyle::default();
     let db = vectorcraft_text::FontDb::global();
-    let word = vectorcraft_text::layout(db, &vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "coco-", style.clone()));
+    let word = vectorcraft_text::layout(db, &vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "coco-", style.clone()));
     let width = word.lines[0].x1 - word.lines[0].x0 + 2.0;
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "coco\u{00AD}co", style);
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "coco\u{00AD}co", style);
     t.kind = vectorcraft_doc::text::TextKind::Area {
-        frame: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::Rect::new(0.0, 0.0, width, 400.0).to_path(0.1)),
+        frame: craft_geom::PathData::from_bezpath(&craft_geom::Rect::new(0.0, 0.0, width, 400.0).to_path(0.1)),
     };
     let lay = vectorcraft_text::layout(db, &t);
     assert_eq!(lay.lines.len(), 2, "the line breaks at the discretionary hyphen");
@@ -2636,13 +3818,13 @@ fn hidden_characters_mark_a_discretionary_hyphen_at_a_break_once() {
 /// hangs below the column's last character.
 #[test]
 fn hidden_characters_follow_vertical_type() {
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "a b\nc", vectorcraft_doc::CharStyle::default());
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "a b\nc", vectorcraft_doc::CharStyle::default());
     t.vertical = true;
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let space = lay.glyphs.iter().find(|g| g.byte == 1).unwrap();
     let marks = HiddenMarks::of(&t);
     let [dot] = marks_of_kind(&marks, HiddenMark::Space)[..] else { panic!("one dot: {marks:?}") };
-    let middle = t.xf * vectorcraft_geom::Point::new(space.origin.x, space.origin.y + space.advance / 2.0);
+    let middle = t.xf * craft_geom::Point::new(space.origin.x, space.origin.y + space.advance / 2.0);
     assert!((dot.at.y - middle.y).abs() < 1e-9, "{dot:?} {space:?}");
     let end = line_ends(&marks)[0];
     assert_eq!((end.mark, end.anchor), (HiddenMark::ParagraphEnd, MarkAnchor::Top));
@@ -2653,20 +3835,20 @@ fn hidden_characters_follow_vertical_type() {
 /// In a right-to-left paragraph ¶ goes at the line's left end, where the paragraph ends.
 #[test]
 fn hidden_characters_end_a_right_to_left_line_at_its_left() {
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "אב גד\nהו", vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "אב גד\nהו", vectorcraft_doc::CharStyle::default());
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     assert!(lay.lines[0].rtl);
     let end = line_ends(&HiddenMarks::of(&t))[0];
     assert_eq!((end.mark, end.anchor), (HiddenMark::ParagraphEnd, MarkAnchor::End));
-    assert_eq!(end.at.x, (t.xf * vectorcraft_geom::Point::new(lay.lines[0].x0 - 1.0, lay.lines[0].baseline)).x);
+    assert_eq!(end.at.x, (t.xf * craft_geom::Point::new(lay.lines[0].x0 - 1.0, lay.lines[0].baseline)).x);
 }
 
 /// Type on a path has the marks over its characters and # after its last one.
 #[test]
 fn hidden_characters_mark_type_on_a_path() {
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "a b\tc", vectorcraft_doc::CharStyle::default());
-    let path = vectorcraft_geom::Line::new((0.0, 100.0), (600.0, 100.0)).to_path(0.1);
-    t.kind = vectorcraft_doc::text::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "a b\tc", vectorcraft_doc::CharStyle::default());
+    let path = craft_geom::Line::new((0.0, 100.0), (600.0, 100.0)).to_path(0.1);
+    t.kind = vectorcraft_doc::text::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
     let marks = HiddenMarks::of(&t);
     assert_eq!(marks_of_kind(&marks, HiddenMark::Space).len(), 1);
     assert_eq!(char_marks(&marks), [HiddenMark::Tab]);
@@ -2677,19 +3859,21 @@ fn hidden_characters_mark_type_on_a_path() {
 /// bullet, which stands for no character.
 #[test]
 fn hidden_characters_mark_no_space_at_a_bullet() {
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, " Item two", vectorcraft_doc::CharStyle::default());
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, " Item two", vectorcraft_doc::CharStyle::default());
     let dots = |t: &vectorcraft_doc::TextObject| marks_of_kind(&HiddenMarks::of(t), HiddenMark::Space).len();
     let plain = dots(&t);
     t.para.list = Some(vectorcraft_doc::text::ParaList::bulleted(vectorcraft_doc::text::Bullet::Dot));
     assert_eq!((plain, dots(&t)), (2, 2));
 }
 
-/// General › Display Print Size at 100% Zoom (#394): Actual Size shows the document larger with it
-/// on (an inch at 96 screen points) than off (a point at a point), and reads 100% either way.
+/// General › Display Print Size at 100% Zoom (#394, #9051): Actual Size shows the document larger
+/// with it on (an inch at 96 screen points where no display was measured) than off (a point at a
+/// point), and reads 100% either way.
 #[test]
 fn view_actual_size_follows_display_print_size() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
     let ctx = crate::testing::ui_context();
     // Frames as the hosts run them: the zoom stops come from the preferences through the app's frame input.
     let frame = |app: &mut VectorcraftApp, ctx: &egui::Context, _: Vec<egui::Event>| {
@@ -2704,7 +3888,7 @@ fn view_actual_size_follows_display_print_size() {
         app.run("view.actualSize", json!({})).unwrap();
         frame(app, &ctx, vec![]);
         let view = app.canvas_view().unwrap();
-        let scheme = crate::app::view::zoom_scheme(&app.session.prefs, ctx.pixels_per_point() / ctx.zoom_factor());
+        let scheme = crate::app::view::zoom_scheme(app.print_ppi(), ctx.pixels_per_point() / ctx.zoom_factor());
         (view.zoom, scheme.percent(craft::behavior::canvas::zoom::device(&view, ctx.pixels_per_point())))
     };
     let (off, off_percent) = actual(&mut app);
@@ -2712,6 +3896,42 @@ fn view_actual_size_follows_display_print_size() {
     let (on, on_percent) = actual(&mut app);
     assert!(on > off, "an inch at 96 screen points shows the document larger: {off} → {on}");
     assert!((off_percent - 100.0).abs() < 1e-9 && (on_percent - 100.0).abs() < 1e-9, "both read 100%: {off_percent}, {on_percent}");
+}
+
+/// #9051: with Display Print Size on, Actual Size shows a document inch in an inch of the display
+/// the window is on, from the density the host measured for it. When the window moves to a display
+/// of another density, the view keeps its zoom percentage, so the art keeps its physical size there.
+#[test]
+fn view_actual_size_fills_an_inch_of_the_measured_display() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": true})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp, ctx: &egui::Context| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+        crate::testing::part_frame(app, ctx, raw, show);
+    };
+    let run = |app: &mut VectorcraftApp, id: &str| {
+        app.run(id, json!({})).unwrap();
+        frame(app, &ctx);
+    };
+    frame(&mut app, &ctx);
+    run(&mut app, "view.fitArtboard");
+    let fitted = app.view().unwrap().zoom;
+    assert!(app.set_screen_ppi(Some(127.0)));
+    assert_eq!(app.view().unwrap().zoom, fitted, "the first measurement leaves a fitted view alone");
+    run(&mut app, "view.actualSize");
+    assert!((app.view().unwrap().zoom * 72.0 - 127.0).abs() < 1e-6, "72 pt take the display's 127 points to an inch");
+    assert!(app.set_screen_ppi(Some(91.0)), "the window moved to a sparser display");
+    assert!(!app.set_screen_ppi(Some(91.0)), "the same reading changes nothing");
+    assert!((app.view().unwrap().zoom * 72.0 - 91.0).abs() < 1e-6, "100% still fills an inch");
+    assert_eq!(crate::state::zoom_label(app.view().unwrap().zoom, app.print_ppi()), "100%");
+    assert!(app.set_screen_ppi(None), "the window moved to a display that reports no size");
+    assert!((app.view().unwrap().zoom * 72.0 - 96.0).abs() < 1e-6, "100% there is 96 points to an inch");
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+    let zoom = app.view().unwrap().zoom;
+    assert!(app.set_screen_ppi(Some(110.0)));
+    assert_eq!(app.view().unwrap().zoom, zoom, "off, a move leaves the zoom alone");
 }
 
 /// Fit Artboard in Window fits the active artboard as a turned view shows it: with the second of
@@ -2728,7 +3948,7 @@ fn fit_artboard_fits_the_artboard_turned_with_the_view() {
     frame(&mut app, &ctx, vec![]);
     let view = app.canvas_view().unwrap();
     let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
-    let on_canvas = |r: vectorcraft_geom::Rect| view.quad(r).iter().all(|c| view.rect.contains(*c));
+    let on_canvas = |r: craft_geom::Rect| view.quad(r).iter().all(|c| view.rect.contains(*c));
     assert!(on_canvas(boards[1]), "the turned active artboard is on the canvas: {:?} in {:?}", view.quad(boards[1]), view.rect);
     assert!(!on_canvas(boards[0].union(boards[1])), "fitted to the active artboard, not to both");
 }
@@ -2768,11 +3988,7 @@ fn space_types_a_space_while_editing_text_and_does_not_pan() {
     assert_ne!(shown(&mut app), editing, "Cmd+Space shows the magnifier");
     typing_frame(&mut app, &ctx, vec![button(at, true, Modifiers::COMMAND)]);
     typing_frame(&mut app, &ctx, vec![button(at, false, Modifiers::COMMAND)]);
-    assert_eq!(
-        app.view().unwrap().zoom,
-        crate::state::next_zoom(before.zoom, true, app.session.prefs.display_print_size),
-        "Cmd+Space click zooms in"
-    );
+    assert_eq!(app.view().unwrap().zoom, crate::state::next_zoom(before.zoom, true, app.print_ppi()), "Cmd+Space click zooms in");
     typing_frame(&mut app, &ctx, vec![space(false, Modifiers::COMMAND), Event::ModifiersChanged(Modifiers::NONE)]);
     assert_eq!(plain(&app, id), "a ", "the text is as typed");
 }
@@ -2904,9 +4120,11 @@ fn double_clicking_type_with_the_selection_tool_puts_the_caret_there() {
     let at = xf.to_screen(b.center());
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     timed(&mut app, 1.0, vec![egui::Event::PointerMoved(at), button(true), button(false), button(true), button(false)]);
-    // The framework holds a frame's second press for the next pass.
+    // The framework holds a frame's second press for the next frame; the double-click it completes hands the text
+    // to the Type tool two frames after that.
     timed(&mut app, 1.05, vec![]);
     timed(&mut app, 1.1, vec![]);
+    timed(&mut app, 1.15, vec![]);
     // The Type tool edits the text, with the caret inside it, where it was clicked: typing goes
     // into the text, not to tool shortcuts (X would swap fill and stroke).
     assert_eq!(app.session.tool_id(), "type");
@@ -3047,9 +4265,11 @@ fn double_clicking_type_with_the_direct_selection_tool_puts_the_caret_there() {
     let at = xf.to_screen(b.center());
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     timed(&mut app, 1.0, vec![egui::Event::PointerMoved(at), button(true), button(false), button(true), button(false)]);
-    // The framework holds a frame's second press for the next pass.
+    // The framework holds a frame's second press for the next frame; the double-click it completes hands the text
+    // to the Type tool two frames after that.
     timed(&mut app, 1.05, vec![]);
     timed(&mut app, 1.1, vec![]);
+    timed(&mut app, 1.15, vec![]);
     // The Type tool edits the text, with the caret inside it, where it was clicked: typing goes
     // into the text, not to tool shortcuts.
     assert_eq!(app.session.tool_id(), "type");
@@ -3107,9 +4327,11 @@ fn double_clicking_type_in_a_missing_font_asks_before_editing() {
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     let double_click = |app: &mut VectorcraftApp, time: f64| {
         timed(app, time, vec![egui::Event::PointerMoved(at), button(true), button(false), button(true), button(false)]);
-        // The framework holds a frame's second press for the next pass.
+        // The framework holds a frame's second press for the next frame; the double-click it completes asks two
+        // frames after that.
         timed(app, time + 0.05, vec![]);
         timed(app, time + 0.1, vec![]);
+        timed(app, time + 0.15, vec![]);
     };
     let asking = |app: &VectorcraftApp| app.dialogs().unwrap().with(|h| h.is_open::<crate::dialogs::confirm::MissingFontQuestion>());
     double_click(&mut app, 1.0);
@@ -3118,7 +4340,10 @@ fn double_clicking_type_in_a_missing_font_asks_before_editing() {
     // Cancel: nothing is edited, and the document, its undo history and the selection stay.
     let (before, undo, selected) =
         (node(&app), app.session.doc().unwrap().history.undo.len(), app.session.active().unwrap().selection.objects.clone());
+    let cancelled_token = app.missing_font_edit_token.expect("the question's edit token");
     answer(&mut app, false);
+    // A delayed approval for the cancelled question can no longer start an edit.
+    app.session.set_tool_option("missingFontEdit", &json!({"token": cancelled_token, "ok": true}));
     timed(&mut app, 1.5, vec![]);
     assert_eq!(app.session.tool_options()["editing"], json!(null));
     assert!(!app.session.tool_wants_text());
@@ -3128,6 +4353,16 @@ fn double_clicking_type_in_a_missing_font_asks_before_editing() {
     // A new double-click asks again; OK edits with the caret where the type was clicked.
     double_click(&mut app, 3.0);
     assert!(asking(&app), "asked again");
+    let replaced_token = app.missing_font_edit_token;
+    // A Type press sent through automation can replace the prompt before the user answers.
+    let view = app.view_info();
+    let point = Point::new(b.x0 + b.width() * 0.25, b.center().y);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, point.x, point.y), view);
+    }
+    assert_ne!(app.missing_font_edit_token, replaced_token);
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert!(asking(&app), "the replacement question is open");
     answer(&mut app, true);
     timed(&mut app, 3.5, vec![]);
     assert!(!asking(&app));
@@ -3209,9 +4444,11 @@ fn escape_while_editing_in_isolation_returns_to_selection_tool_and_keeps_isolati
 
     // 1st double-click on group enters isolation mode.
     timed(&mut app, 1.0, vec![egui::Event::PointerMoved(at), button(true), button(false), button(true), button(false)]);
-    // The framework holds a frame's second press for the next pass.
+    // The framework holds a frame's second press for the next frame; the double-click it completes isolates the group
+    // two frames after that.
     timed(&mut app, 1.05, vec![]);
     timed(&mut app, 1.1, vec![]);
+    timed(&mut app, 1.15, vec![]);
     assert!(app.session.active().unwrap().isolation.is_some(), "should be in isolation mode");
     assert_eq!(app.session.tool_id(), "selection");
 
@@ -3421,6 +4658,38 @@ fn plain(app: &VectorcraftApp, id: u64) -> String {
     }
 }
 
+/// While the Type tool edits text, a click in the text and an arrow key, which move the caret without an edit, build
+/// the menus' states again: the type rows read the caret's range.
+#[test]
+fn a_click_or_a_key_in_edited_text_rebuilds_the_menus() {
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(101.0, 100.0));
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let left = |pressed| Event::Key { key: egui::Key::ArrowLeft, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let rebuilds = |app: &mut VectorcraftApp, steps: Vec<Vec<Event>>| {
+        let before = app.menus.rebuilds;
+        for events in steps {
+            typing_frame(app, &ctx, events);
+        }
+        app.menus.rebuilds - before
+    };
+    let click = || vec![vec![Event::PointerMoved(at), button(true)], vec![button(false)]];
+    // The first click puts the caret there; the second leaves the document's revision as it is.
+    rebuilds(&mut app, click());
+    let revision = app.session.active().map(|d| d.revision);
+    assert!(rebuilds(&mut app, click()) > 0, "a click in the text");
+    assert_eq!(app.session.active().map(|d| d.revision), revision, "the click changes no revision");
+    assert!(rebuilds(&mut app, vec![vec![left(true)], vec![left(false)]]) > 0, "an arrow key in the text");
+    assert_eq!(plain(&app, id), "abc", "neither edits the text");
+    assert!(app.session.tool_wants_text(), "editing goes on");
+}
+
 /// Starts editing new point type with the Type tool; returns its id.
 fn start_typing(app: &mut VectorcraftApp, ctx: &egui::Context) -> u64 {
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -3434,6 +4703,64 @@ fn start_typing(app: &mut VectorcraftApp, ctx: &egui::Context) -> u64 {
     typing_frame(app, ctx, vec![click(at, false)]);
     assert!(app.session.tool_wants_text());
     app.session.active().unwrap().selection.objects[0].0
+}
+
+/// With every pass taking 0.3 s, T tapped once chooses the Type tool for good: its release reaches the app in
+/// the pass after its press. A click on the canvas then starts point type and the keys type into it, also when
+/// T's release and the click's press come in one pass.
+#[test]
+fn a_tapped_type_tool_key_keeps_the_type_tool_when_each_pass_is_slow() {
+    use egui::Event;
+    for release_with_press in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 640, "height": 480})).unwrap();
+        let ctx = crate::testing::ui_context();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+            time += 0.3;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            crate::testing::app_frame(app, &ctx, raw)
+        };
+        frame(&mut app, vec![]);
+        let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 200.0));
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let [down, up] = tap(egui::Key::T);
+        frame(&mut app, vec![Event::PointerMoved(at), down, Event::Text("t".into())]);
+        if release_with_press {
+            frame(&mut app, vec![up, button(true)]);
+        } else {
+            frame(&mut app, vec![up]);
+            frame(&mut app, vec![button(true)]);
+        }
+        frame(&mut app, vec![button(false)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.session.tool_id(), "type", "release with the press: {release_with_press}");
+        let id = app.session.tool_options()["editing"].as_u64().expect("the click starts point type");
+        frame(&mut app, vec![Event::Text("X".into())]);
+        assert_eq!(plain(&app, id), "X", "release with the press: {release_with_press}");
+    }
+}
+
+#[test]
+fn the_canvas_type_editor_uses_the_interface_language() {
+    use crate::i18n::LangExt as _;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let former = crate::i18n::current();
+    start_typing(&mut app, &ctx);
+    crate::i18n::set_current(crate::i18n::Lang::from_code("fr").unwrap());
+    let out = typing_frame(&mut app, &ctx, vec![egui::Event::Text("Bonjour".into())]);
+    crate::i18n::set_current(former);
+
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+    assert!(nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::MultilineTextInput && node.label() == Some("Texte")));
 }
 
 /// Returns a key press and its release.
@@ -3468,6 +4795,73 @@ fn the_type_tool_takes_text_and_editing_keys_in_the_order_they_came() {
     typing_frame(&mut app, &ctx, [tap(egui::Key::Home).to_vec(), vec![preedit("k", 1)]].concat());
     typing_frame(&mut app, &ctx, vec![preedit("", 0), egui::Event::Ime(egui::ImeEvent::Commit("k".into()))]);
     assert_eq!(plain(&app, id), "0abx9t\tupq1\n\nk2");
+}
+
+/// A caret rotated onto its side still hosts a focused editor rather than leaving keys to the canvas.
+#[test]
+fn rotated_point_and_area_text_keep_the_editor_keys() {
+    // Vertical type turns every glyph a quarter turn, so its caret is horizontal at 0°.
+    for (area, vertical, angle) in [(false, false, 0.0_f64), (false, false, 90.0), (true, false, -90.0), (true, false, 89.0), (false, true, 0.0)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 640, "height": 480})).unwrap();
+        let y = if area { 195.0 } else { 248.0 };
+        let mut params = json!({"x": 210, "y": y, "text": "Seed word", "size": 36, "vertical": vertical});
+        if area {
+            params["area"] = json!({"width": 210, "height": 120});
+        }
+        let made = app.session.execute("text.create", &params).unwrap();
+        let id = made["id"].as_u64().unwrap();
+        app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let origin = Point::new(255.0, 232.0);
+        if angle != 0.0 {
+            app.session.execute("object.rotate", &json!({"angle": angle, "origin": [origin.x, origin.y]})).unwrap();
+        }
+        app.select_tool("type");
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            crate::testing::app_frame(app, &ctx, raw)
+        };
+        frame(&mut app, vec![]);
+        let local = if vertical {
+            let b = &made["bounds"];
+            let at = |k: &str| b[k].as_f64().unwrap();
+            Point::new(at("x") + at("width") / 2.0, at("y") + at("height") / 2.0)
+        } else {
+            Point::new(226.0, if area { 219.0 } else { 237.0 })
+        };
+        let at = app.canvas_view().unwrap().to_screen(origin + (Affine::rotate(-angle.to_radians()) * (local - origin).to_point()).to_vec2());
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![egui::Event::PointerMoved(at), press(true)]);
+        frame(&mut app, vec![press(false)]);
+        frame(&mut app, vec![]);
+        let out = frame(&mut app, tap(egui::Key::End).to_vec());
+        assert_eq!(app.session.tool_options()["editing"], json!(id), "{area} {vertical} {angle}");
+        assert_eq!(app.session.tool_options()["caret"], json!(9), "End goes to the editor at {angle}");
+        let tree = out.platform_output.accesskit_update.expect("the canvas accessibility tree");
+        assert!(tree.nodes.iter().any(|(id, node)| *id == tree.focus && node.role() == egui::accesskit::Role::MultilineTextInput));
+
+        frame(&mut app, vec![egui::Event::Text("X".into())]);
+        assert_eq!(plain(&app, id), "Seed wordX");
+        frame(&mut app, tap(egui::Key::Backspace).to_vec());
+        assert_eq!(plain(&app, id), "Seed word");
+        // In a vertical column the caret steps back a character with Up Arrow.
+        frame(&mut app, tap(if vertical { egui::Key::ArrowUp } else { egui::Key::ArrowLeft }).to_vec());
+        assert_eq!(app.session.tool_options()["caret"], json!(8));
+        frame(&mut app, vec![egui::Event::Paste("!".into())]);
+        assert_eq!(plain(&app, id), "Seed wor!d");
+        let screen_mode = app.ui.screen_mode;
+        frame(&mut app, tap(egui::Key::F).to_vec());
+        assert_eq!(app.ui.screen_mode, screen_mode);
+    }
 }
 
 /// Enter keeps each key event's modifiers while sharing a frame with typed text.
@@ -3638,7 +5032,7 @@ fn a_modifier_changed_mid_scale_applies_with_the_pointer_held_still() {
     with(&mut app, vec![Event::PointerMoved(to)], Modifiers::NONE);
     assert!(near(height(&app), 50.0), "a free scale keeps the height: {}", height(&app));
     with(&mut app, vec![], Modifiers::SHIFT);
-    assert!(near(height(&app), 100.0), "Shift scales proportionally at once: {}", height(&app));
+    assert!(near(height(&app), 90.0), "Shift scales proportionally at once: {}", height(&app));
     with(&mut app, vec![], Modifiers::NONE);
     assert!(near(height(&app), 50.0), "releasing Shift frees it at once: {}", height(&app));
     with(&mut app, vec![button(to, false)], Modifiers::NONE);
@@ -3856,6 +5250,25 @@ fn a_flip_during_a_press_waits_for_the_release() {
     assert_eq!(app.session.journal.last().unwrap().0, "path.freehand", "the stroke ends with the Paintbrush");
     frame(&mut app, &ctx, vec![]);
     assert_eq!(app.session.tool_id(), "eraser", "the frame after the release");
+}
+
+/// A selected Hand tracks its drag in the framework, outside the document tool's grab.
+#[test]
+fn turning_the_pen_during_a_hand_drag_waits_for_release() {
+    let (mut app, stylus, ctx) = pen_app();
+    app.select_tool("hand");
+    let at = app.canvas_view().unwrap().rect.center();
+    let to = at + egui::vec2(30.0, 20.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    stylus.set(tip(0.5));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), button(at, true)]);
+    stylus.set(eraser_end(0.5));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
+    assert_eq!(app.session.tool_id(), "hand");
+    frame(&mut app, &ctx, vec![button(to, false)]);
+    assert_eq!(app.session.tool_id(), "hand");
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "eraser");
 }
 
 /// #764: a tool chosen while the eraser end stands in (the toolbar and shortcuts call
@@ -4197,6 +5610,27 @@ fn the_task_bar_removes_a_selected_images_background() {
     assert_eq!((px.get_pixel(0, 0).0[3], px.get_pixel(10, 10).0[3]), (0, 255), "the white background is cleared, the red dot kept");
 }
 
+/// For one selected image the Contextual Task Bar offers Concept to Vector, which opens its panel;
+/// a rectangle gets no such item.
+#[test]
+fn the_task_bar_opens_concept_to_vector_for_a_selected_image() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let raw = (0..20 * 20).flat_map(|i| if i % 20 < 10 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+    let img = craft_image_codecs::Image::from_raw(20, 20, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let data = vectorcraft_format::base64_encode(&png);
+    app.run("file.place", json!({"name": "half.png", "dataBase64": data, "link": false, "at": [200, 150]})).unwrap();
+    app.select_tool("selection");
+    let actions = task_bar_actions(&mut app);
+    assert!(actions.contains(&"Concept to Vector"), "{actions:?}");
+    click(&mut app, "Concept to Vector");
+    assert!(crate::panel_docking::showing(&app.ui, crate::panels::concept_vector::ID), "{}", app.ui.status);
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    let actions = task_bar_actions(&mut app);
+    assert!(!actions.is_empty() && !actions.contains(&"Concept to Vector"), "{actions:?}");
+}
+
 /// A selected group's Contextual Task Bar offers Ungroup and Isolate. While an opacity mask is
 /// edited, when Enter Isolation Mode is off, a group in the mask art gets Ungroup without Isolate.
 #[test]
@@ -4227,9 +5661,9 @@ fn task_bar_actions(app: &mut VectorcraftApp) -> Vec<&'static str> {
 }
 
 /// The Artboard tool's Contextual Task Bar buttons act on its selected artboards: Resize opens
-/// Artboard Options for the active one, Rearrange All opens Rearrange All Artboards, Export opens
-/// Export for Screens with the selected artboards checked, and Duplicate copies each selected
-/// artboard in one undo step and selects the copies.
+/// Artboard Options for the active one, Rearrange opens Rearrange for the selected artboards,
+/// Export opens Export for Screens with the selected artboards checked, and Duplicate copies each
+/// selected artboard in one undo step and selects the copies.
 #[test]
 fn the_artboard_tools_task_bar_buttons_act_on_the_selected_artboards() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -4245,8 +5679,8 @@ fn the_artboard_tools_task_bar_buttons_act_on_the_selected_artboards() {
     }
     click(&mut app, "Resize");
     assert_eq!(fields_then_cancel::<crate::dialogs::artboard_options::ArtboardOptionsDialog>(&mut app)["index"], json!(2), "Artboard Options");
-    click(&mut app, "Rearrange All");
-    fields_then_cancel::<crate::dialogs::rearrange_artboards::RearrangeArtboardsDialog>(&mut app);
+    click(&mut app, "Rearrange");
+    assert_eq!(fields_then_cancel::<crate::dialogs::rearrange_artboards::RearrangeArtboardsDialog>(&mut app)["indices"], json!([0, 2]), "Rearrange");
     click(&mut app, "Export");
     assert_eq!(fields_then_cancel::<crate::dialogs::ExportForScreensDialog>(&mut app)["boards"], json!([true, false, true]), "Export for Screens");
 
@@ -4342,24 +5776,80 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
         })),
     );
     source.visible = false;
-    let art = Node::path(NodeId(3), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
+    let art = Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
     let mut group = Node::group(NodeId(1), vec![Arc::new(source), Arc::new(art)]);
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
     let symbols = doc.symbol_boxes();
     for view in TraceView::ALL {
         group.extras_mut().trace = Some(Box::new(json!({"view":view.id()})));
         let mut visited = vec![];
-        walk_drawn(&group, &mut |n| visited.push(n.id));
+        walk_drawn(&group, ViewHides::default(), &mut |n| visited.push(n.id));
         assert_eq!(visited.contains(&NodeId(2)), view.shows_source());
-        let want = if view.shows_source() {
-            vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)
-        } else {
-            vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)
-        };
-        assert_eq!(node_outline(&group, &symbols).bounding_box(), want);
+        let want = if view.shows_source() { craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0) } else { craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0) };
+        assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), want);
     }
+    // Without a trace the image is an ordinary hidden member, which the canvas does not draw.
     group.extras_mut().trace = None;
-    assert_eq!(node_outline(&group, &symbols).bounding_box(), vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0));
+    assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0));
+    // A hidden path sent to the back of a trace is not its source image, in any view.
+    let mut path = Node::path(NodeId(4), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
+    path.visible = false;
+    let art = Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
+    let mut group = Node::group(NodeId(1), vec![Arc::new(path), Arc::new(art)]);
+    for view in TraceView::ALL {
+        group.extras_mut().trace = Some(Box::new(json!({"view":view.id()})));
+        assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0), "{view:?}");
+    }
+}
+
+/// A compound path draws every path it holds, hidden ones included, so its highlight outlines them
+/// all; a group, a blend, a repeat, an intertwine and a layer leave out a hidden member, and a
+/// layer the art of a hidden sublayer. A clip group shows its clipping path whether or not it is
+/// hidden, and a hidden object on its own keeps its outline.
+#[test]
+fn a_compound_path_outlines_its_hidden_paths_and_a_group_does_not() {
+    use craft_geom::{FillRule, PathEl};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, LayerColor, NodeId};
+    let rect = |id: u64, r: craft_geom::Rect, visible: bool| {
+        let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(r), Appearance::default());
+        n.visible = visible;
+        Arc::new(n)
+    };
+    let children =
+        || vec![rect(2, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), true), rect(3, craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0), false)];
+    let doc = vectorcraft_doc::Document::new(300.0, 300.0);
+    let symbols = doc.symbol_boxes();
+    let contours = |n: &Node| node_outline(n, &symbols, ViewHides::default()).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    assert_eq!(contours(&Node::new(NodeId(1), NodeKind::Compound { children: children(), rule: FillRule::EvenOdd })), 2, "a compound path");
+    assert_eq!(contours(&Node::new(NodeId(1), NodeKind::Blend { children: children(), spec: Default::default() })), 1, "a blend");
+    assert_eq!(contours(&Node::group(NodeId(1), children())), 1, "a group");
+    assert_eq!(contours(&Node::new(NodeId(1), NodeKind::Intertwine { children: children() })), 1, "an intertwine");
+    assert_eq!(contours(&Node::new(NodeId(1), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(children(), 0.0, 0.0)))), 1, "a repeat");
+    // A clip group shows its clipping path, hidden or not, and none of the art it clips.
+    let clip = |visible: bool| {
+        let mut members = children();
+        members.insert(0, rect(6, craft_geom::Rect::new(10.0, 10.0, 90.0, 90.0), visible));
+        let mut n = Node::group(NodeId(1), members);
+        if let NodeKind::Group { clip, .. } = &mut n.kind {
+            *clip = true;
+        }
+        contours(&n)
+    };
+    assert_eq!((clip(true), clip(false)), (1, 1), "a clip group");
+    // A hidden object that is itself selected keeps its outline.
+    assert_eq!(contours(&rect(7, craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), false)), 1, "a hidden object");
+    let mut layer = Node::layer(NodeId(1), "Layer", LayerColor::Preset(0));
+    let mut sublayer = Node::layer(NodeId(4), "Sublayer", LayerColor::Preset(1));
+    sublayer.visible = false;
+    if let Some(c) = sublayer.children_mut() {
+        c.push(rect(5, craft_geom::Rect::new(150.0, 150.0, 200.0, 200.0), true));
+    }
+    if let Some(c) = layer.children_mut() {
+        c.extend(children());
+        c.push(Arc::new(sublayer));
+    }
+    assert_eq!(contours(&layer), 1, "a layer");
 }
 
 /// #2572: Show Text Threads links a thread's frames from the out port of one to the in port of
@@ -4698,6 +6188,32 @@ fn the_pasteboard_fade_leaves_exports_unchanged() {
     assert_eq!(exports(&mut app), plain);
 }
 
+/// The fade's pieces around the artboard are painted as one mesh with no feathered edges. Each
+/// piece used to be filled on its own and faded out along the edges it shares with the next, so a
+/// lighter line ran from each artboard corner to the edges of the canvas (#10221).
+#[test]
+fn the_pasteboard_fade_is_one_mesh_with_no_seam_between_its_pieces() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("prefs.set", json!({"key": "fadeRegionOutsideArtboard", "value": true})).unwrap();
+    app.select_tool("artboard");
+    let ctx = crate::testing::ui_context();
+    let fade = Color32::from_black_alpha(102);
+    let drawn = shapes(&mut app, &ctx);
+    assert!(super::artboards::fades_outside_artboards(&app));
+    let meshes: Vec<_> = drawn
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == fade) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(meshes.len(), 1, "the fade is one mesh");
+    assert!(meshes[0].vertices.iter().all(|v| v.color == fade), "no vertex of the fade fades out (a feathered edge)");
+    // The pieces surround the artboard: more than one quad's two triangles.
+    assert!(meshes[0].indices.len() > 6, "{} indices", meshes[0].indices.len());
+}
+
 /// Finished worker renders are uploaded whenever they are not older than what is currently
 /// displayed on screen. During continuous edit streams (drag previews, held arrow nudges, or
 /// command bursts) where the document revision advances every frame, intermediate worker frames
@@ -4729,7 +6245,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
     // It is newer than displayed revision 2: it MUST be accepted and uploaded.
     let mut rev5_key = initial_key.clone();
     rev5_key.revision = 5;
-    let img5 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![200; 400] };
+    let img5 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![u32::from_ne_bytes([200; 4]); 100] };
     done_tx
         .send(crate::render_worker::Done {
             key: rev5_key,
@@ -4739,6 +6255,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             ms: 2.5,
             moved: 0,
             reused: false,
+            view_sized: false,
         })
         .unwrap();
 
@@ -4752,7 +6269,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
     // Worker completes an older revision 3 (out of order). It is older than displayed 5, so discarded.
     let mut rev3_key = initial_key.clone();
     rev3_key.revision = 3;
-    let img3 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![150; 400] };
+    let img3 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![u32::from_ne_bytes([150; 4]); 100] };
     done_tx
         .send(crate::render_worker::Done {
             key: rev3_key,
@@ -4762,6 +6279,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             ms: 2.5,
             moved: 0,
             reused: false,
+            view_sized: false,
         })
         .unwrap();
 
@@ -4774,7 +6292,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
     // Worker completes another intermediate revision 8. Newer than displayed 5, so uploaded.
     let mut rev8_key = initial_key.clone();
     rev8_key.revision = 8;
-    let img8 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![180; 400] };
+    let img8 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![u32::from_ne_bytes([180; 4]); 100] };
     done_tx
         .send(crate::render_worker::Done {
             key: rev8_key,
@@ -4784,6 +6302,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             ms: 2.5,
             moved: 0,
             reused: false,
+            view_sized: false,
         })
         .unwrap();
 
@@ -4796,7 +6315,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
     // Finally, the settling frame at revision 10 completes: it is accepted and uploaded.
     let mut rev10_key = initial_key;
     rev10_key.revision = 10;
-    let img10 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![255; 400] };
+    let img10 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![u32::MAX; 100] };
     done_tx
         .send(crate::render_worker::Done {
             key: rev10_key,
@@ -4806,6 +6325,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             ms: 2.5,
             moved: 0,
             reused: false,
+            view_sized: false,
         })
         .unwrap();
 
@@ -4865,8 +6385,17 @@ fn the_contour_bar_sets_corners_and_bakes() {
 
 /// A frame the render worker finished for `job`: white pixels of the job's size.
 fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
-    let img = vectorcraft_render::Rendered { width: job.w, height: job.h, pixels: vec![255; job.w as usize * job.h as usize * 4] };
-    crate::render_worker::Done { key: job.key.clone(), doc: job.doc.clone(), opts: job.opts.clone(), img, ms: 40.0, moved: 0, reused: false }
+    let img = vectorcraft_render::Rendered { width: job.w, height: job.h, pixels: vec![u32::MAX; job.w as usize * job.h as usize] };
+    crate::render_worker::Done {
+        key: job.key.clone(),
+        doc: job.doc.clone(),
+        opts: job.opts.clone(),
+        img,
+        ms: 40.0,
+        moved: 0,
+        reused: false,
+        view_sized: false,
+    }
 }
 
 /// A job for the render worker to pan over a document of `doc`: a view at 100% moved by `(dx, dy)`
@@ -4922,12 +6451,315 @@ fn a_whole_pixel_pan() {
         let frame = render_job(&mut r, &mut kept, &job);
         assert!(frame.reused, "{pan:?}");
         let at = ((64 + pan.1 as i64) * 256 + 128 + pan.0 as i64) as usize * 4;
-        assert_eq!(frame.img.pixels[at..at + 4], [1, 2, 3, 4], "{pan:?}: the marked pixel moved with the art");
+        let mut img = bytemuck::cast_slice::<u32, u8>(&frame.img.pixels).to_vec();
+        assert_eq!(img[at..at + 4], [1, 2, 3, 4], "{pan:?}: the marked pixel moved with the art");
         let whole = vectorcraft_render::Renderer::new().render(&doc, 256, 128, job.view, &job.opts);
-        let mut img = frame.img.pixels;
         img[at..at + 4].copy_from_slice(&whole.pixels[at..at + 4]);
         assert_eq!(img, whole.pixels, "{pan:?}: the same picture as a whole render");
     }
+}
+
+/// Wheel steps of part of a device pixel, at a zoom and center that put the document's origin between device pixels,
+/// move the frame the render worker kept: every frame that may copy from the last one does.
+#[test]
+fn wheel_steps_of_part_of_a_pixel_move_the_kept_frame() {
+    keeping_color_settings(|| {
+        for rulers in [false, true] {
+            for scaling in [1.0, 1.75] {
+                wheel_steps_of_part_of_a_pixel(rulers, scaling);
+            }
+        }
+    });
+}
+
+fn wheel_steps_of_part_of_a_pixel(rulers: bool, scaling: f64) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.ui_scaling = scaling;
+    app.ui.view.rulers = rulers;
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for x in [20, 160, 300] {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 80, "height": 200})).unwrap();
+    }
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    {
+        let v = app.view_mut().unwrap();
+        let zoom = 1.37;
+        let scale = f64::from(scaling as f32);
+        if scaling != 1.0 {
+            assert_ne!((zoom * scale) / scale, zoom, "the UI scaling round trip changes the canvas zoom");
+        }
+        v.zoom = zoom * scale;
+        v.center = Point::new(200.3, 150.7);
+    }
+    app_step(&mut app, &ctx, vec![]);
+    let (worker, jobs, done) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    app.canvas.last_ms = 50.0;
+    let at = app.canvas_view().unwrap().rect.center();
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.3, -0.4),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    let start = app.canvas_view().unwrap().center;
+    let mut r = vectorcraft_render::Renderer::new();
+    let (mut kept, mut copying) = (None, 0);
+    for _ in 0..10 {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), wheel.clone()]);
+        while let Ok(job) = jobs.try_recv() {
+            let may = job.may_copy && kept.is_some();
+            let frame = render_job(&mut r, &mut kept, &job);
+            copying += usize::from(may);
+            if may {
+                assert!(frame.reused, "each new frame of the pan copies the kept frame's pixels, rulers: {rulers}, UI scaling: {scaling}");
+            }
+            let (img, reused) = (frame.img, frame.reused);
+            done.send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 50.0, moved: 0, reused, view_sized: false })
+                .unwrap();
+        }
+    }
+    assert_ne!(app.canvas_view().unwrap().center, start, "the wheel pans the view");
+    assert!(copying >= 3, "the pan asks for new frames: {copying}");
+}
+
+/// Pans by part of a device pixel, each from the view the last one settled on, move the document by whole device pixels
+/// at the view's zoom and rotation, and the parts left over add up: after each step the document is within half a device
+/// pixel of where the pans together put it. A change of more than the center is not a pan.
+#[test]
+fn pans_by_part_of_a_pixel_move_by_whole_device_pixels_and_add_up() {
+    let rect = egui::Rect::from_min_size(pos2(10.5, 7.25), vec2(640.0, 480.0));
+    for (zoom, rotation, ppp) in [(1.37, 0.0, 1.0), (0.613, 30.0, 2.0), (7.9, -75.0, 1.25)] {
+        let start = CanvasView::new(rect, Point::new(203.17, -48.6), zoom).rotation(rotation);
+        let origin = |v: &CanvasView| v.affine() * Point::ZERO;
+        let (mut view, mut owed) = (start, (0.0, 0.0));
+        // Each step moves the document 0.3 points right and 0.45 points up on screen.
+        let step = vec2(0.3, -0.45);
+        for n in 1..=12 {
+            let mut next = view;
+            next.center = view.center - view.unmap_vec(step);
+            let (shown, left) = super::pan_step(view, next, owed, ppp).expect("a pan");
+            let ppp = f64::from(ppp);
+            let (a, b) = (origin(&view), origin(&shown));
+            let wanted = origin(&start) + craft_geom::Vec2::new(f64::from(step.x), f64::from(step.y)) * f64::from(n);
+            for (from, to, want) in [(a.x, b.x, wanted.x), (a.y, b.y, wanted.y)] {
+                let moved = (to - from) * ppp;
+                assert!((moved - moved.round()).abs() < 1e-6, "{zoom} {rotation}° step {n}: moved {moved} device pixels");
+                assert!(((to - want) * ppp).abs() <= 0.5 + 1e-6, "{zoom} {rotation}° step {n}: {} device pixels short", (want - to) * ppp);
+            }
+            assert_eq!((shown.zoom, shown.rotation, shown.rect), (start.zoom, start.rotation, start.rect));
+            (view, owed) = (shown, left);
+        }
+        let mut zoomed = view;
+        zoomed.zoom = zoom * 1.1;
+        assert_eq!(super::pan_step(view, zoomed, owed, ppp), None, "a zoom is not a pan");
+    }
+}
+
+/// A drag (a button held) sets where the view goes: each pass's view stays within half a device pixel of the view the
+/// drag asked for, however many passes it lasts, and moves by whole device pixels from the last one.
+#[test]
+fn a_drag_s_views_stay_within_half_a_pixel_of_the_pointer() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let start = CanvasView::new(rect, Point::new(100.0, 80.0), 1.37);
+    let mut rest = Some(super::PanRest::none(start, 1.0));
+    for n in 1..=20 {
+        // The drag asks for the view at its press moved 0.35 points a pass.
+        let mut asked = start;
+        asked.center = start.center - start.unmap_vec(vec2(0.35, 0.35) * n as f32);
+        let last = rest.unwrap().view;
+        let (view, next) = super::settled_on_device_pixels(rest, asked, false);
+        let [a, b, c] = [last, view, asked].map(|v| v.affine() * Point::ZERO);
+        for (from, to, want) in [(a.x, b.x, c.x), (a.y, b.y, c.y)] {
+            assert!(((to - from) - (to - from).round()).abs() < 1e-6, "pass {n}: whole pixels from the last view");
+            assert!((to - want).abs() <= 0.5 + 1e-6, "pass {n}: {} device pixels from the drag", want - to);
+        }
+        rest = next;
+    }
+}
+
+/// A drag's rounding is not owed to the pans after it: a drag by 0.4 device pixels leaves the view where it was and
+/// nothing owed, so a later step of 0.2 device pixels does not move the view either.
+#[test]
+fn a_drag_leaves_nothing_owed_to_later_pans() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let start = CanvasView::new(rect, Point::new(100.0, 80.0), 1.0);
+    let mut asked = start;
+    asked.center = start.center - start.unmap_vec(vec2(0.4, 0.0));
+    let (view, rest) = super::settled_on_device_pixels(Some(super::PanRest::none(start, 1.0)), asked, false);
+    assert_eq!(view.center, start.center, "a drag by 0.4 device pixels rounds to no move");
+    assert_eq!(rest.map(|rest| rest.owed), Some((0.0, 0.0)), "the drag leaves nothing owed");
+    let mut stepped = view;
+    stepped.center = view.center - view.unmap_vec(vec2(0.2, 0.0));
+    let (after, _) = super::settled_on_device_pixels(rest, stepped, true);
+    assert_eq!(after.center, view.center, "a step of 0.2 device pixels alone does not move the view");
+}
+
+/// A drag pass that leaves the view where it was clears what earlier pans left owed, so a later step of 0.2 device
+/// pixels after 0.4 owed does not move the view by a whole pixel.
+#[test]
+fn a_drag_that_leaves_the_view_in_place_clears_what_is_owed() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let start = CanvasView::new(rect, Point::new(100.0, 80.0), 1.0);
+    let owing = super::PanRest { owed: (0.4, 0.0), ..super::PanRest::none(start, 1.0) };
+    let (view, rest) = super::settled_on_device_pixels(Some(owing), start, false);
+    assert_eq!(view, start, "the drag keeps the view");
+    assert_eq!(rest.map(|rest| rest.owed), Some((0.0, 0.0)), "the drag leaves nothing owed");
+    let mut stepped = view;
+    stepped.center = view.center - view.unmap_vec(vec2(0.2, 0.0));
+    let (after, _) = super::settled_on_device_pixels(rest, stepped, true);
+    assert_eq!(after.center, view.center, "a step of 0.2 device pixels alone does not move the view");
+    // A pass that carries the rest keeps what is owed when the view stays where it was.
+    let (_, kept) = super::settled_on_device_pixels(Some(owing), start, true);
+    assert_eq!(kept.map(|rest| rest.owed), Some((0.4, 0.0)), "a carrying pass keeps what is owed");
+}
+
+/// Steps a tool takes from where the view was (a drag's autoscroll, the Hand's glide) keep the parts of a pixel they
+/// leave: after each pass the view is within half a device pixel of all the steps together.
+#[test]
+fn a_tool_s_steps_keep_the_parts_of_a_pixel_they_leave() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let start = CanvasView::new(rect, Point::new(100.0, 80.0), 1.37);
+    let mut rest = Some(super::PanRest::none(start, 1.25));
+    for n in 1..=12 {
+        let last = rest.unwrap().view;
+        // Each pass the tool moves the view it was given 2.4 device pixels left.
+        let mut asked = last;
+        asked.center = last.center - last.unmap_vec(vec2(-2.4 / 1.25, 0.0));
+        let (view, next) = super::settled_on_device_pixels(rest, asked, true);
+        let moved = (view.affine() * Point::ZERO).x - (start.affine() * Point::ZERO).x;
+        assert!((moved * 1.25 + 2.4 * f64::from(n)).abs() <= 0.5 + 1e-5, "pass {n}: moved {} device pixels", moved * 1.25);
+        rest = next;
+    }
+}
+
+/// A Hand drag by parts of a device pixel, at a zoom and center that put the document's origin between device pixels,
+/// ends where the pointer let go: the document is within half a device pixel of where the drag puts it, after the
+/// release too.
+#[test]
+fn a_hand_drag_by_parts_of_a_pixel_ends_where_the_pointer_lets_go() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("hand");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    {
+        let v = app.view_mut().unwrap();
+        v.zoom = 1.37;
+        v.center = Point::new(200.3, 150.7);
+    }
+    app_step(&mut app, &ctx, vec![]);
+    let start = app.canvas_view().unwrap();
+    let at = start.rect.center();
+    let end = at + vec2(17.7, 12.35);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), press(at, true)]);
+    for to in [at + vec2(13.7, 9.35), end] {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
+    }
+    let origin = |v: &CanvasView| v.affine() * Point::ZERO;
+    let wanted = origin(&start) + craft_geom::Vec2::new(f64::from(end.x - at.x), f64::from(end.y - at.y));
+    let near = |app: &VectorcraftApp, when: &str| {
+        let got = origin(&app.canvas_view().unwrap());
+        assert!((got.x - wanted.x).abs() <= 0.5 + 1e-6 && (got.y - wanted.y).abs() <= 0.5 + 1e-6, "{when}: {got:?}, the drag puts it at {wanted:?}");
+    };
+    near(&app, "dragging");
+    app_step(&mut app, &ctx, vec![press(end, false)]);
+    app_step(&mut app, &ctx, vec![]);
+    near(&app, "released");
+}
+
+/// A middle-button drag at 1.25 device pixels a point moves the view by whole device pixels and keeps the parts of a
+/// pixel each move leaves: after moves of one point each the document is within half a device pixel of the pointer.
+#[test]
+fn a_middle_button_drag_keeps_the_parts_of_a_pixel_it_moves() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0));
+        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.25);
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    {
+        let v = app.view_mut().unwrap();
+        v.zoom = 1.37;
+        v.center = Point::new(200.3, 150.7);
+    }
+    step(&mut app, vec![]);
+    assert_eq!(ctx.pixels_per_point(), 1.25);
+    let start = app.canvas_view().unwrap();
+    let at = start.rect.center();
+    let middle =
+        |at: Pos2, pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Middle, pressed, modifiers: Default::default() };
+    step(&mut app, vec![egui::Event::PointerMoved(at), middle(at, true)]);
+    let mut to = at;
+    for _ in 0..8 {
+        to += vec2(1.0, 0.0);
+        step(&mut app, vec![egui::Event::PointerMoved(to)]);
+    }
+    let origin = |v: &CanvasView| v.affine() * Point::ZERO;
+    let (got, from) = (origin(&app.canvas_view().unwrap()), origin(&start));
+    let moved = (got.x - from.x) * 1.25;
+    assert!((moved - f64::from(to.x - at.x) * 1.25).abs() <= 0.5 + 1e-6, "moved {moved} device pixels for {} points", to.x - at.x);
+    assert!(((got.y - from.y) * 1.25).abs() <= 0.5 + 1e-6, "no move down");
+    step(&mut app, vec![middle(to, false)]);
+}
+
+/// A fit the app asks for after a pan by parts of a device pixel, at the zoom the pan kept, puts the view at the fitted
+/// center exactly: the pan's leftover part of a pixel does not round it.
+#[test]
+fn a_fit_after_a_pan_by_part_of_a_pixel_keeps_its_exact_center() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0));
+        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.25);
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    let fitted = app.canvas_view().unwrap();
+    let at = fitted.rect.center();
+    // The pans start from a view whose document origin is between device pixels of the fitted one.
+    {
+        let v = app.view_mut().unwrap();
+        v.center = Point::new(v.center.x + 0.37, v.center.y + 0.21);
+    }
+    step(&mut app, vec![]);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.3, -0.45),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![egui::Event::PointerMoved(at), wheel.clone()]);
+    }
+    let panned = app.canvas_view().unwrap();
+    assert_ne!(panned.center, fitted.center, "the wheel pans the view");
+    assert_eq!(panned.zoom, fitted.zoom, "the pan keeps the zoom");
+    assert!(app.view().unwrap().pan_rest.is_some(), "the pan keeps a rest");
+    app.view_mut().unwrap().fitted = false;
+    step(&mut app, vec![]);
+    let refit = app.canvas_view().unwrap();
+    assert_eq!(refit.zoom, fitted.zoom, "the fit gives the same zoom");
+    let (got, want) = (refit.affine() * Point::ZERO, fitted.affine() * Point::ZERO);
+    assert!((got.x - want.x).abs() < 1e-6 && (got.y - want.y).abs() < 1e-6, "the fit is not rounded: {got:?}, fitted at {want:?}");
 }
 
 /// Installing, replacing or removing a plug-in draws a document with a plug-in effect again, and a
@@ -4974,6 +6806,155 @@ fn a_plug_in_change() {
     app.run("plugin.remove", json!({"id": id})).unwrap();
     shapes(&mut app, &ctx);
     assert_ne!(plugins(&app), after, "drawn again once the plug-in was removed");
+}
+
+/// Installing, replacing or removing a plug-in draws a document again when its only plug-in effect
+/// is in the file of a placed document, and a pan from the frame drawn before the change renders
+/// whole instead of copying its pixels. The other tests share the plug-in registry, and the
+/// plug-in is removed after.
+#[test]
+fn a_plug_in_change_draws_a_placed_document_s_plug_in_effects_again() {
+    keeping_color_settings(a_plug_in_change_in_a_placed_document);
+}
+
+fn a_plug_in_change_in_a_placed_document() {
+    use vectorcraft_plugins::wat as tpl;
+    let id = "test.canvas.placed-redraw";
+    let module = vectorcraft_format::base64_encode(&wat::parse_str(tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1)).unwrap());
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("plugin.install", json!({"dataBase64": module})).unwrap();
+    // The placed file: a rectangle with the plug-in effect.
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 70, "height": 40})).unwrap();
+    let rect = src.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 70, "height": 40})).unwrap()["id"].clone();
+    src.execute("effect.apply", &json!({"effect": vectorcraft_plugins::effect::effect_id(id), "ids": [rect]})).unwrap();
+    let dir = std::env::temp_dir().join(format!("vectorcraft-placed-plugins-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("badge.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&src.active().unwrap().doc)).unwrap();
+    app.session.execute("file.new", &json!({"width": 256, "height": 128})).unwrap();
+    app.session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [100, 60]})).unwrap();
+    let mut own = false;
+    app.session.active().unwrap().doc.walk(|n| own |= vectorcraft_render::effects::has_plugin_effect(n));
+    assert!(!own, "the document's own art has no plug-in effect");
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    shapes(&mut app, &ctx);
+    let plugins = |app: &VectorcraftApp| app.canvas.key.as_ref().expect("a frame was rendered").plugins;
+    let before = app.canvas.key.clone().expect("a frame was rendered");
+    app.run("plugin.install", json!({"dataBase64": module})).unwrap();
+    shapes(&mut app, &ctx);
+    let after = plugins(&app);
+    assert_ne!(after, before.plugins, "drawn again once the plug-in used in the placed file was replaced");
+    // The worker's frame from before the change gives no pixels to the next pan.
+    let doc = app.session.active().unwrap().doc.clone();
+    let at_100 = CacheKey { zoom: 1.0, rot: 0.0, ppp: 1.0, pixel: None, ..before };
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    render_job(&mut r, &mut kept, &pan_job(&doc, &at_100, (0.0, 0.0)));
+    let pan = pan_job(&doc, &CacheKey { plugins: after, ..at_100.clone() }, (10.0, 0.0));
+    assert!(!render_job(&mut r, &mut kept, &pan).reused, "copied from the frame before the change");
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+    shapes(&mut app, &ctx);
+    assert_ne!(plugins(&app), after, "drawn again once the plug-in used in the placed file was removed");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Adding a missing font redraws the whole canvas in the next frame, makes the placed document's
+/// bitmap again, and changes the placed type's pixels once that bitmap arrives. This test runs in
+/// its own process because fonts are shared by the whole process.
+#[test]
+fn a_font_change_draws_a_document_showing_a_placed_document_again() {
+    if !crate::testing::in_own_process("canvas::tests::a_font_change_draws_a_document_showing_a_placed_document_again") {
+        return;
+    }
+    keeping_color_settings(a_font_change_with_a_placed_document);
+}
+
+fn a_font_change_with_a_placed_document() {
+    // The placed file draws in a substitute until its requested font is available.
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 70, "height": 40})).unwrap();
+    src.execute("text.create", &json!({"x": 5, "y": 30, "text": "Card", "font": "Placedredraw Sans", "size": 30})).unwrap();
+    let dir = std::env::temp_dir().join(format!("vectorcraft-placed-fonts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("card.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&src.active().unwrap().doc)).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 256, "height": 128})).unwrap();
+    app.session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [100, 60]})).unwrap();
+    let mut own = false;
+    app.session.active().unwrap().doc.walk(|n| own |= matches!(n.kind, vectorcraft_doc::NodeKind::Text(_)));
+    assert!(!own, "the document's own art has no type");
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    // Keep the canvas picture as the texture uploads replace or patch it.
+    let apply = |app: &VectorcraftApp, mut delta: egui::TexturesDelta, picture: &mut Option<egui::ColorImage>| {
+        let tex = app.canvas.texture.as_ref().map(|t| t.id());
+        let updates = tex.and_then(|t| delta.set.get(&t));
+        let uploaded = updates.is_some_and(|updates| !updates.is_empty());
+        let whole = updates.and_then(|updates| updates.last()).is_some_and(|d| d.pos.is_none());
+        if let Some(updates) = updates {
+            for update in updates {
+                let egui::ImageData::Color(image) = &update.image;
+                if let Some([x, y]) = update.pos {
+                    let picture = picture.as_mut().expect("a canvas image precedes its patches");
+                    assert!(x + image.size[0] <= picture.size[0] && y + image.size[1] <= picture.size[1]);
+                    for row in 0..image.size[1] {
+                        let start = (y + row) * picture.size[0] + x;
+                        let source = row * image.size[0];
+                        picture.pixels[start..start + image.size[0]].copy_from_slice(&image.pixels[source..source + image.size[0]]);
+                    }
+                } else {
+                    *picture = Some(image.as_ref().clone());
+                }
+            }
+        }
+        delta.clear();
+        (uploaded, whole)
+    };
+    // The placed document's bitmap arrives from another thread and draws the canvas again; then a
+    // frame draws nothing.
+    let settle = |app: &mut VectorcraftApp, picture: &mut Option<egui::ColorImage>| {
+        for _ in 0..20 {
+            while vectorcraft_render::placed_document::busy() {
+                std::thread::yield_now();
+            }
+            let (_, delta) = frame_output(app, &ctx);
+            if !apply(app, delta, picture).0 {
+                return;
+            }
+        }
+        panic!("the canvas did not settle within 20 frames");
+    };
+    let mut picture = None;
+    let (_, delta) = frame_output(&mut app, &ctx);
+    assert!(apply(&app, delta, &mut picture).1, "the first frame renders all of it");
+    settle(&mut app, &mut picture);
+    let before_pixels = picture.as_ref().expect("the canvas has a picture").pixels.clone();
+    // The canvas picture holds the art over transparent pixels: the type is its opaque pixels.
+    let inked = |pixels: &[egui::Color32]| pixels.iter().filter(|p| p.a() >= 128).count();
+    let ink_before = inked(&before_pixels);
+    let before = app.canvas.key.as_ref().expect("a frame was rendered").fonts;
+    let made = vectorcraft_render::placed_document::generation();
+    // Inter's outlines, which differ from the substitute's.
+    let font = vectorcraft_text::test_fonts::named_copy(true, ("Placedredraw Sans", "Regular", "Version 1.000", "PlacedredrawSans-Regular"));
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font.expect("the test font builds")), 1, "the font is new");
+    let (_, delta) = frame_output(&mut app, &ctx);
+    assert!(apply(&app, delta, &mut picture).1, "the frame after the font was added renders all of it");
+    let after = app.canvas.key.as_ref().expect("a frame was rendered").fonts;
+    assert_ne!(after, before, "drawn again once a font was added");
+    settle(&mut app, &mut picture);
+    assert!(vectorcraft_render::placed_document::generation() > made, "the placed document's bitmap is made again");
+    // The glyphs of "Card" at 30 pt cover thousands of pixels; a frame drawn without the new
+    // bitmap differs from the one before in a few dozen at most.
+    let changed = picture.as_ref().expect("the canvas has a picture").pixels.iter().zip(&before_pixels).filter(|(a, b)| a != b).count();
+    assert!(changed > 1000, "the placed type draws in the font that was added: {changed} pixels changed");
+    // The two faces draw "Card" with ink of a similar area.
+    let ink_after = inked(&picture.as_ref().expect("the canvas has a picture").pixels);
+    assert!(ink_before > 300, "the substitute draws the type: {ink_before} inked pixels");
+    assert!(ink_after * 2 >= ink_before, "the replacement keeps the type: {ink_after} inked pixels after, {ink_before} before");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A frame does not copy from the last one when the view moves by part of a pixel or over half the
@@ -5034,6 +7015,7 @@ fn a_frame_renders_whole() {
         ("Pixel Preview", other_key(&|k| k.pixel = Some([0, 0, 256, 128]))),
         ("placed bitmaps", other_key(&|k| k.placed += 1)),
         ("plug-ins", other_key(&|k| k.plugins += 1)),
+        ("fonts", other_key(&|k| k.fonts += 1)),
         ("outline", other_opts(&|o| o.outline = true)),
         ("proof", other_opts(&|o| o.proof = Some(Default::default()))),
         ("overprint preview", other_opts(&|o| o.overprint_preview = true)),
@@ -5186,11 +7168,12 @@ fn worker_frames_match_a_fresh_render() {
         let frame = render_job(&mut r, &mut kept, &job);
         assert_eq!(frame.reused, copies, "{name}");
         let whole = vectorcraft_render::Renderer::new().render(&job.doc, job.w, job.h, job.view, &job.opts);
+        let pixels: &[u8] = bytemuck::cast_slice(&frame.img.pixels);
         if copies {
-            let off = frame.img.pixels.iter().zip(&whole.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+            let off = pixels.iter().zip(&whole.pixels).map(|(a, b)| a.abs_diff(*b)).max();
             assert!(off.is_some_and(|d| d <= 1), "{name}: {off:?}");
         } else {
-            assert_eq!(frame.img.pixels, whole.pixels, "{name}");
+            assert!(pixels == whole.pixels.as_slice(), "{name}");
         }
     }
 }
@@ -5216,9 +7199,9 @@ fn a_pan_over_art() {
         app.session.active().unwrap().doc.clone()
     };
     let group_glow = {
+        use craft_geom::{Rect, shapes::rectangle};
         use vectorcraft_doc::Appearance;
         use vectorcraft_doc::color::{BlendMode, Color, Paint};
-        use vectorcraft_geom::{Rect, shapes::rectangle};
         let mut d = vectorcraft_doc::Document::new(1600.0, 1200.0);
         let basic = |c: Color| Appearance::basic(Paint::solid(c), Paint::None, 0.0);
         let wide = Node::path(d.alloc_id(), rectangle(Rect::new(100.0, 100.0, 1590.0, 900.0)), basic(Color::rgb(0.9, 0.8, 0.3)));
@@ -5249,7 +7232,7 @@ fn a_pan_over_art() {
         let pan = job(-40.0);
         let frame = render_job(&mut r, &mut kept, &pan);
         let whole = vectorcraft_render::Renderer::new().render(&pan.doc, pan.w, pan.h, pan.view, &pan.opts);
-        let off = frame.img.pixels.iter().zip(&whole.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+        let off = bytemuck::cast_slice::<u32, u8>(&frame.img.pixels).iter().zip(&whole.pixels).map(|(a, b)| a.abs_diff(*b)).max();
         assert!(off.is_some_and(|d| d <= 1), "{name}: a channel differs by {off:?}");
         assert!(!frame.reused, "{name}: the pan renders whole");
         assert!(kept.is_none(), "{name}: the frame is not kept");
@@ -5332,7 +7315,8 @@ fn a_pan_after_the_settling_frame() {
         let job = jobs.try_recv().unwrap_or_else(|_| panic!("{name}: the canvas asks for a frame"));
         let f = render_job(&mut r, &mut kept, &job);
         assert_eq!(f.reused, copies, "{name}");
-        let done = crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img: f.img, ms: 40.0, moved: f.moved, reused: f.reused };
+        let (key, doc, opts, img) = (job.key, job.doc, job.opts, f.img);
+        let done = crate::render_worker::Done { key, doc, opts, img, ms: 40.0, moved: f.moved, reused: f.reused, view_sized: f.view_sized };
         done_tx.send(done).unwrap();
     };
     frame(&mut app, 1.0);
@@ -5456,22 +7440,62 @@ fn the_render_worker_waits_for_a_frame_only_as_long_as_asked() {
     let job = jobs.try_recv().expect("a job to finish");
 
     let (mut w, _, done_tx) = crate::render_worker::Worker::test_channel();
-    let t0 = std::time::Instant::now();
-    assert!(w.wait(std::time::Duration::from_millis(20)).is_none());
-    assert!(t0.elapsed() >= std::time::Duration::from_millis(20), "waited the time asked");
+    // No frame finishes: the time is up at once.
+    assert!(w.wait(std::time::Duration::ZERO).is_none(), "nothing once the time is up");
 
     w.pending = Some(job.key.clone());
     done_tx.send(finished(&job)).unwrap();
-    assert_eq!(w.wait(std::time::Duration::from_secs(5)).map(|d| d.key), Some(job.key.clone()), "finished before the wait");
+    assert_eq!(w.wait(super::raster::FIRST_FRAME_GRACE).map(|d| d.key), Some(job.key.clone()), "finished before the wait");
     assert!(w.pending.is_none());
 
+    // The frame is sent once both sides reach the barrier; with no time limit, the wait returns
+    // it whether it arrives before or during the wait.
     let late = finished(&job);
-    let sender = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        done_tx.send(late).unwrap();
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let sender = std::thread::spawn({
+        let ready = ready.clone();
+        move || {
+            ready.wait();
+            done_tx.send(late).unwrap();
+        }
     });
-    assert!(w.wait(std::time::Duration::from_secs(5)).is_some(), "finished during the wait");
+    ready.wait();
+    assert!(w.wait(std::time::Duration::MAX).is_some(), "finished during the wait");
     sender.join().unwrap();
+}
+
+/// A document's first frame that the worker finishes within the wait (`FIRST_FRAME_GRACE`) shows
+/// in the frame that queued it, with no frame of bare paper; one that is not finished in time shows
+/// once it lands ([`a_documents_first_frame_renders_on_the_worker`]).
+#[test]
+fn a_first_frame_finished_within_the_wait_shows_in_the_frame_that_queued_it() {
+    keeping_color_settings(a_first_frame_finished_within_the_wait);
+}
+
+fn a_first_frame_finished_within_the_wait() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true;
+    let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    // The worker finishes the job as soon as it receives it, and the canvas waits for it.
+    super::raster::TEST_FIRST_FRAME_GRACE.with(|g| g.set(std::time::Duration::MAX));
+    let answer = std::thread::spawn(move || {
+        let job = jobs.recv().expect("the first frame is queued on the worker");
+        done_tx.send(finished(&job)).unwrap();
+        job.key
+    });
+    let ctx = crate::testing::ui_context();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(200.0, 150.0))), ..Default::default() };
+    ctx.run_ui(raw, |ui| show(&mut app, ui)).textures_delta.clear();
+    assert!(app.canvas.texture.is_some(), "shown in the frame that queued it");
+    assert!(app.canvas.from_worker);
+    // Dropping the worker ends the answering thread's wait for a job if none was queued.
+    let worker = app.canvas.worker.take().expect("the worker");
+    assert!(worker.pending.is_none(), "the job is done");
+    drop(worker);
+    let key = answer.join().expect("the first frame was queued on the worker");
+    assert_eq!(app.canvas.key.as_ref(), Some(&key));
 }
 
 /// An edit to a 3D effect renders the part it changed on this thread, measured by the renderer
@@ -5595,4 +7619,331 @@ fn a_move_stops_snapping_to_guides_hidden_during_it() {
         // Within the precision of the pointer's f32 screen points.
         assert!((centre - xf.to_doc(near).x).abs() < 1e-4 || snaps, "{hide:?}: unsnapped, it follows the pointer: {centre}");
     }
+}
+
+/// The canvas measures the art and the artboards once per document revision, not in every pass: frames that change
+/// nothing measure nothing, an edit measures once, and two open documents keep a measure each.
+#[test]
+fn the_canvas_measures_the_document_once_per_revision() {
+    let measures = || crate::app::view::CONTENT_MEASURES.with(std::cell::Cell::get);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..20 {
+        let x = f64::from(i) * 15.0;
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
+    }
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let before = measures();
+    for _ in 0..10 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(measures() - before, 0, "frames that change nothing measure nothing");
+    app.session.execute("shape.rectangle", &json!({"x": 500, "y": 400, "width": 10, "height": 10})).unwrap();
+    for _ in 0..5 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(measures() - before, 1, "an edit measures once");
+    let win = crate::doc_windows::current(&app).unwrap();
+    let scheme = crate::app::view::zoom_scheme(None, 1.0);
+    let size = super::view_target(&mut app, win, &scheme).document;
+    assert!(size.width >= 510.0 && size.height >= 410.0, "the new rectangle is in the size: {size:?}");
+
+    app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let before = measures();
+    for _ in 0..5 {
+        for index in 0..2 {
+            let _ = super::view_target(&mut app, (index, 0), &scheme);
+        }
+    }
+    assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
+}
+
+/// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
+/// tool for it in every frame, which hit-tests the art under the pointer each time (#2452). Once the view has been
+/// still for `HOVER_STILL_SECS`, the tool is asked again.
+#[test]
+fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
+    let asks = || super::tool_adapter::CURSOR_ASKS.with(std::cell::Cell::get);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..20 {
+        let x = f64::from(i) * 15.0;
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
+    }
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let at = app.canvas_view().unwrap().rect.center();
+    // The pointer comes in and rests, and the view is still: the tool gives its cursor.
+    for _ in 0..12 {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    }
+    assert!(asks() > 0, "the tool gives the cursor over a still view");
+    let wheel = |dy: f32| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    let before = (asks(), app.canvas_view().unwrap().center);
+    for i in 0..10 {
+        app_step(&mut app, &ctx, vec![wheel(if i % 2 == 0 { -2.0 } else { 3.0 })]);
+    }
+    assert_ne!(app.canvas_view().unwrap().center, before.1, "the wheel pans the view");
+    assert_eq!(asks() - before.0, 0, "no frame of the pan asks the tool for its cursor");
+    // Still for longer than HOVER_STILL_SECS (egui steps 1/60 s per frame here): the tool is asked again.
+    let before = asks();
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    }
+    assert!(asks() > before, "once the view is still, the tool gives the cursor again");
+}
+
+/// A physical wheel over the pasteboard uses the point under the cursor. Ctrl instead
+/// scrolls sideways when Zoom with Mouse Wheel is off and the Ctrl-wheel preference is on.
+#[test]
+fn the_pasteboard_wheel_follows_the_pointer_and_the_horizontal_scroll_preference() {
+    let (mut app, ctx, _) = rectangle_tool();
+    app.session.prefs.zoom_with_mouse_wheel = true;
+    app.session.prefs.ctrl_wheel_scrolls_sideways = true;
+    let view = app.view_mut().unwrap();
+    // Inside the scroll bars' range, which a wheel pan keeps the view in.
+    view.center = Point::new(-150.0, -120.0);
+    view.zoom = 1.0;
+    view.fitted = true;
+    app_step(&mut app, &ctx, vec![]);
+    let before = app.canvas_view().unwrap();
+    let at = before.rect.center() + vec2(70.0, 60.0);
+    let anchor = before.to_doc(at);
+    assert!(anchor.x < 0.0 && anchor.y < 0.0);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    let wheel = |modifiers| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    app_step(&mut app, &ctx, vec![wheel(egui::Modifiers::NONE)]);
+    let zoomed = app.canvas_view().unwrap();
+    assert!(zoomed.zoom > before.zoom);
+    assert!(zoomed.to_doc(at).distance(anchor) < 0.01);
+    let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+    app_step(&mut app, &ctx, vec![wheel(ctrl)]);
+    // Animated Zoom eases a wheel zoom over the passes after its notch: let it finish before the sideways pan.
+    let mut passes = 0;
+    loop {
+        let zoom = app.canvas_view().unwrap().zoom;
+        app_step(&mut app, &ctx, vec![]);
+        if app.canvas_view().unwrap().zoom == zoom {
+            break;
+        }
+        passes += 1;
+        assert!(passes < 120, "the eased wheel zoom finishes");
+    }
+    let ctrl_zoomed = app.canvas_view().unwrap();
+    assert!(ctrl_zoomed.zoom > zoomed.zoom, "Ctrl-wheel zooms when Zoom with Mouse Wheel is on");
+
+    app.session.prefs.zoom_with_mouse_wheel = false;
+    app_step(&mut app, &ctx, vec![wheel(ctrl)]);
+    let panned = app.canvas_view().unwrap();
+    assert_ne!(panned.center.x, ctrl_zoomed.center.x);
+    assert_eq!((panned.center.y, panned.zoom), (ctrl_zoomed.center.y, ctrl_zoomed.zoom));
+    app.session.prefs.ctrl_wheel_scrolls_sideways = false;
+    assert!(!crate::app::view::navigation(&app.session.prefs).ctrl_wheel_sideways);
+}
+
+/// Alt+wheel notches keep the document point under the pointer still when the pointer is over art above the first
+/// artboard and over the empty pasteboard beside it, as they do over the artboard.
+#[test]
+fn alt_wheel_zoom_off_the_artboard_keeps_the_point_under_the_pointer() {
+    let alt_wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::ALT,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    let cases = [("art above the artboard", -400.0, Point::new(150.0, -350.0)), ("pasteboard", 40.0, Point::new(-200.0, 50.0))];
+    for (case, art_y, pointer_doc) in cases {
+        let (mut app, ctx, _) = rectangle_tool();
+        for i in 0..10 {
+            app.session.execute("shape.rectangle", &json!({"x": f64::from(i) * 30.0, "y": art_y, "width": 20, "height": 20})).unwrap();
+        }
+        app.select_tool("selection");
+        let view = app.view_mut().unwrap();
+        view.center = Point::new(pointer_doc.x + 60.0, pointer_doc.y + 40.0);
+        view.zoom = 1.0;
+        view.fitted = true;
+        app_step(&mut app, &ctx, vec![]);
+        let at = app.canvas_view().unwrap().to_screen(pointer_doc);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        let before = app.canvas_view().unwrap();
+        let anchor = before.to_doc(at);
+        assert!(anchor.distance(pointer_doc) < 0.01, "{case}: the pointer starts over {pointer_doc:?}");
+        let mut zoom = before.zoom;
+        for notch in 0..3 {
+            app_step(&mut app, &ctx, vec![alt_wheel()]);
+            let now = app.canvas_view().unwrap();
+            assert!(now.zoom > zoom, "{case}: notch {notch} zooms in");
+            zoom = now.zoom;
+            let drift = now.to_doc(at).distance(anchor);
+            assert!(drift < 0.01, "{case}: notch {notch} moves the point under the pointer by {drift} pt");
+        }
+    }
+}
+
+/// Artboards made with no spacing touch, and the canvas paints every artboard's drop shadow before any artboard's
+/// paper, so the lower artboard's shadow does not darken the upper one along the shared edge.
+#[test]
+fn touching_artboards_cast_no_shadow_on_each_other() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200, "artboards": 2, "artboardLayout": {"layout": "column", "spacing": 0}})).unwrap();
+    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|ab| ab.rect).collect();
+    assert_eq!(boards[0].y1, boards[1].y0, "the artboards touch");
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    let _ = shapes(&mut app, &ctx);
+    let view = app.view_mut().unwrap();
+    (view.zoom, view.center) = (1.0, Point::new(100.0, 200.0));
+    let all = shapes(&mut app, &ctx);
+    let papers: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s, Shape::Mesh(m) if m.texture_id == egui::TextureId::default() && m.vertices.first().is_some_and(|v| v.color == Color32::WHITE)))
+        .map(|(at, _)| at)
+        .collect();
+    let shadows: Vec<usize> = all.iter().enumerate().filter(|(_, s)| matches!(s, Shape::Rect(r) if r.blur_width > 0.0)).map(|(at, _)| at).collect();
+    assert_eq!((papers.len(), shadows.len()), (2, 2), "each artboard paints its paper and casts a shadow");
+    assert!(shadows.iter().all(|s| papers.iter().all(|p| s < p)), "every shadow lies under both papers: shadows {shadows:?}, papers {papers:?}");
+}
+
+#[test]
+fn artboard_shadow_preference_changes_only_normal_preview() {
+    let _proof = crate::testing::DefaultProofView::new();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 180, "artboards": 2, "artboardLayout": {"layout": "column", "spacing": 20}})).unwrap();
+    app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+    let names: Vec<_> = app
+        .session
+        .active()
+        .unwrap()
+        .doc
+        .artboards
+        .iter()
+        .enumerate()
+        .map(|(index, artboard)| format!("{:02} - {}", index + 1, artboard.name))
+        .collect();
+    let export = |app: &mut VectorcraftApp| app.run("document.export", json!({"format": "png"})).unwrap();
+    let before_export = export(&mut app);
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    let _ = shapes(&mut app, &ctx);
+    let view = app.view_mut().unwrap();
+    (view.zoom, view.center) = (1.0, Point::new(100.0, 190.0));
+    let paint = |app: &mut VectorcraftApp| {
+        let output = shapes(app, &ctx);
+        let shadow = output.iter().filter(|s| matches!(s, Shape::Rect(r) if r.blur_width > 0.0)).count();
+        let paper = output
+            .iter()
+            .filter(|s| {
+                matches!(s, Shape::Mesh(m) if m.texture_id == egui::TextureId::default()
+            && m.vertices.first().is_some_and(|v| v.color == Color32::WHITE))
+            })
+            .count();
+        let named = names.iter().all(|name| output.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == name.as_str())));
+        (shadow, paper, named)
+    };
+    assert_eq!(paint(&mut app), (2, 2, true), "normal Preview casts both shadows by default");
+
+    app.run("prefs.set", json!({"key": "showArtboardShadows", "value": false})).unwrap();
+    assert_eq!(paint(&mut app), (0, 2, true), "normal Preview still paints both named boards");
+    assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::Line);
+    assert_eq!(export(&mut app), before_export, "the same artwork exports with shadows off");
+
+    app.run("view.proofColors", json!({"on": true})).unwrap();
+    assert!(vectorcraft_render::proof::active_proof().is_some());
+    assert!(!vectorcraft_render::proof::overprint_preview_on());
+    assert_eq!(paint(&mut app).0, 2, "Proof Colors keeps both shadows with the preference off");
+    assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::DropShadow);
+    app.run("view.proofColors", json!({"on": false})).unwrap();
+    assert_eq!(paint(&mut app), (0, 2, true), "turning Proof Colors off restores normal Preview");
+
+    app.run("view.outline", json!({})).unwrap();
+    assert_eq!(paint(&mut app).0, 0);
+    assert_eq!(super::artboards::border(&app, true), craft::ui::canvas::PageBorder::Line);
+    app.run("view.outline", json!({})).unwrap();
+    for mode in ["view.pixelPreview", "view.trimView"] {
+        app.run(mode, json!({})).unwrap();
+        assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::DropShadow, "{mode}");
+        app.run(mode, json!({})).unwrap();
+    }
+    for show in [false, true] {
+        app.run("prefs.set", json!({"key": "showArtboardShadows", "value": show})).unwrap();
+        app.run("view.overprintPreview", json!({"on": true})).unwrap();
+        assert_eq!(paint(&mut app).0, 0);
+        assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::None);
+        app.run("view.overprintPreview", json!({"on": false})).unwrap();
+    }
+    assert_eq!(paint(&mut app), (2, 2, true), "turning the preference on restores normal Preview");
+}
+
+#[test]
+fn the_worker_s_frame_reaches_its_texture_image_in_the_buffer_it_was_rendered_into() {
+    let (doc, key) = pan_doc();
+    let mut r = vectorcraft_render::Renderer::new();
+    let job = pan_job(&doc, &key, (0.0, 0.0));
+    let frame = render_job(&mut r, &mut None, &job).img;
+    let at = frame.pixels.as_ptr() as usize;
+    let color = color_image_owned(frame);
+    assert_eq!(color.pixels.as_ptr() as usize, at, "the frame's pixels are handed to the image, not copied");
+    let bytes = vectorcraft_render::Renderer::new().render(&doc, job.w, job.h, job.view, &job.opts);
+    assert!(bytemuck::cast_slice::<Color32, u8>(&color.pixels) == bytes.pixels.as_slice(), "the image holds the frame's pixels");
+    assert_eq!(color.size, [256, 128]);
+    // A raster whose pixels don't match its size gives an empty image of that size.
+    let short = vectorcraft_render::Rendered { width: 3, height: 2, pixels: vec![u32::MAX; 5] };
+    let empty = color_image_owned(short);
+    assert_eq!(empty.pixels.len(), 6, "the empty image has one pixel per position of its size");
+    assert!(empty.size == [3, 2] && empty.pixels.iter().all(|c| *c == Color32::TRANSPARENT), "a raster of the wrong length is not shown");
+}
+
+/// While a 3D and Materials panel control's drag previews a change, the canvas draws rendered 3D
+/// effects at Low quality, and its frames leave the drag running, so the drag stays one undo step;
+/// the frame after the release draws them at the quality they hold.
+#[test]
+fn a_3d_panel_drag_draws_rendered_3d_at_draft_quality() {
+    use crate::panels::{Live, three_d};
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.canvas.worker_started = true; // render on this thread
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"render": {"mode": "rendered", "quality": "high"}}})).unwrap();
+    let undo_len = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
+    let drawn = |app: &mut VectorcraftApp| {
+        shapes(app, &ctx);
+        let (key, (_, opts)) = (app.canvas.key.clone().unwrap(), app.canvas.shown.clone().unwrap());
+        assert_eq!(key.revision, app.session.active().unwrap().revision, "the edit is drawn");
+        (key.three_d_draft, opts.three_d_draft)
+    };
+    assert_eq!(drawn(&mut app), (false, false), "before the drag");
+    let history = undo_len(&app);
+    for depth in [80.0, 120.0] {
+        three_d::send(&mut app, serde_json::Map::from_iter([("depth".to_string(), json!(depth))]), Live::Dragging);
+        assert_eq!(drawn(&mut app), (true, true), "while the drag previews depth {depth}");
+        assert!(app.session.in_interaction(), "the frame leaves the drag at depth {depth} running");
+    }
+    three_d::send(&mut app, serde_json::Map::new(), Live::Released);
+    assert_eq!(drawn(&mut app), (false, false), "after the release");
+    assert_eq!(undo_len(&app), history + 1, "the drag is one undo step");
 }

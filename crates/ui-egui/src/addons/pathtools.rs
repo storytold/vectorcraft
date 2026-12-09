@@ -1,38 +1,42 @@
 //! Path Precision Tools in the interface: its submenu (Object › Plug-ins › Path Precision Tools),
 //! which selects its tools, opens its panels and runs Split / Add Points at Crossings, Set Corners… ([`set_corners`]), Divide into
-//! Dashes ([`dashes`]), Expand Dashes into Paths, Smooth Bridge ([`bridge`]), Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Add Bounding Rectangle… and Add Bounding Circle…; the Anchor Inspector panel (the selected
+//! Dashes ([`dashes`]), Expand Dashes into Paths, Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Common Tangents… (the tangent lines, or circles connected along them, [`tangents`]), Add Bounding Rectangle…, Add Bounding Circle… and Add Inscribed Circle; the Anchor Inspector panel (the selected
 //! anchor's position and handles as numbers, the add-on's anchor edits, the Corner Tool's values,
 //! [`corner`], and the Shared Edge Merge Tool's, [`shared_edge`]); the Parametric Shape panel
-//! ([`shape`]); and its tools' options dialog (a double-click on the tool). Everything acts through `addon.pathtools.*` and
-//! `tool.setOption`.
+//! ([`shape`]); its tools' options dialog (a double-click on the tool); and the Tangent Circle Tool's radius dialog
+//! ([`tangent_circle_radius`]). Everything acts through `addon.pathtools.*` and `tool.setOption`, except that the radius
+//! dialog draws its circle with `shape.circleThroughPoints`. Canceling an Anchor Inspector field edit restores its
+//! opening value: an anchor edit is one undo step that the cancel takes back.
 
-pub mod bridge;
 pub mod corner;
 pub mod dashes;
 pub mod set_corners;
 pub mod shape;
 pub mod shared_edge;
 pub mod tangent_circle;
+pub mod tangent_circle_radius;
+pub mod tangents;
 
-use craft::behavior::ColumnWidth;
+use craft::behavior::{ColumnWidth, EditEvents};
 use craft::menu::Node;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing, clicked};
+use craft::ui::contract::{Bind, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::display::{Divider, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::{Grid, Row};
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::SliderScale;
+use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::addons::tangent_circle as tangent_circle_tool;
 use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, parametric_shape, slide_anchor, trim};
 
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::open_held;
+use crate::edits::{EditPath, apply_event};
 use crate::menus::{Sep, c, cp};
 use crate::panels::empty_state;
 use crate::{VectorcraftApp, fields};
@@ -41,7 +45,7 @@ use crate::{VectorcraftApp, fields};
 pub const ID: &str = "anchorInspector";
 /// The tools' options dialog.
 pub const KIND: &str = "pathToolOptions";
-/// Common Tangents' command, whose menu item opens the command dialog with a Preview.
+/// Common Tangents' command, whose menu item opens its dialog ([`tangents`]).
 pub const COMMON_TANGENTS: &str = "addon.pathtools.commonTangents";
 /// The kinds of tangent Common Tangents' `tangents` picks, and their labels.
 pub const TANGENT_KINDS: &[(&str, &str)] = &[("All", "all"), ("External", "external"), ("Internal", "internal")];
@@ -49,6 +53,8 @@ pub const TANGENT_KINDS: &[(&str, &str)] = &[("All", "all"), ("External", "exter
 /// dialog (Offset, One per Object) with a Preview.
 pub const BOUNDING_RECTANGLE: &str = "addon.pathtools.boundingRectangle";
 pub const BOUNDING_CIRCLE: &str = "addon.pathtools.boundingCircle";
+/// Add Inscribed Circle's command, whose menu item runs it with no dialog.
+pub const INSCRIBED_CIRCLE: &str = "addon.pathtools.inscribedCircle";
 /// The close modes, as `addon.pathtools.close` names them, and their labels.
 const CLOSE_MODES: [(&str, &str); 3] = [("handles", "Keep Handles"), ("straight", "Straight"), ("smooth", "Smooth")];
 /// The Anchor Inspector's anchor edits: X and Y, and each handle's length and angle, label and field side by side.
@@ -69,12 +75,20 @@ const EXTEND_MODES: [(&str, &str); 3] = [("straight", "Straight"), ("bezier", "S
 pub(crate) struct Inspector {
     /// How many points Add Points puts on each segment.
     pub points_per_segment: u32,
+    /// The In and Out Angle fields' last typed values while their edits run; each field shows its handle's angle in
+    /// that value's turn, so `200` stays `200` rather than `-160`.
+    pub angles: [Option<f64>; 2],
 }
 
 impl Default for Inspector {
     fn default() -> Self {
-        Inspector { points_per_segment: 1 }
+        Inspector { points_per_segment: 1, angles: [None; 2] }
     }
+}
+
+/// `degrees` moved by whole turns to lie nearest `near`; unchanged with no `near`.
+fn in_turn_of(degrees: f64, near: Option<f64>) -> f64 {
+    near.map_or(degrees, |near| degrees + 360.0 * ((near - degrees) / 360.0).round())
 }
 
 /// The first selected anchor as the panel shows it: positions less the ruler origin, handles as length and angle.
@@ -129,17 +143,17 @@ pub fn menu() -> Vec<Node> {
         cp("Split at Crossings", "addon.pathtools.crossings", json!({ "cut": true })),
         c("Divide into Dashes…", dashes::COMMAND),
         cp("Expand Dashes into Paths", "addon.pathtools.expandDashes", json!({})),
-        c("Smooth Bridge…", bridge::COMMAND),
         cp("Convert to Parametric Shape", "addon.pathtools.shape.convert", json!({})),
         c("Tangent Circle…", tangent_circle::COMMAND),
-        cp("Common Tangents…", COMMON_TANGENTS, json!({ "tangents": "all", "centerline": false })),
+        c("Common Tangents…", COMMON_TANGENTS),
         cp("Add Bounding Rectangle…", BOUNDING_RECTANGLE, json!({ "offset": 0, "each": false })),
         cp("Add Bounding Circle…", BOUNDING_CIRCLE, json!({ "offset": 0, "each": false })),
+        cp("Add Inscribed Circle", INSCRIBED_CIRCLE, json!({})),
     ]
 }
 
 /// The first direct-selected anchor (path, subpath, anchor) and how many are selected.
-fn first_anchor(app: &VectorcraftApp) -> Option<(vectorcraft_geom::Anchor, usize)> {
+fn first_anchor(app: &VectorcraftApp) -> Option<(craft_geom::Anchor, usize)> {
     let st = app.session.active()?;
     let count = st.selection.anchors.values().map(|a| a.len()).sum();
     let (id, set) = st.selection.anchors.iter().find(|(_, a)| !a.is_empty())?;
@@ -189,42 +203,48 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         empty_state(ui, "dc-anchor-smooth", tl!("No document"), tl!("Open a document to edit its anchor points."));
         return;
     }
+    Stack::new().label(tl!("Anchor Inspector")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| show_inspector(app, ui));
+}
+
+fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
     let readout = readout(app);
     let anchor = readout.anchor.as_ref();
     let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
     let lengths = general_lengths(app);
     let origin = app.ruler_origin();
     let mut points = app.addon_panels.inspector.points_per_segment;
-    let mut set: Option<Value> = None;
+    // Each anchor field's edits this pass, as the `addon.pathtools.setAnchor` params they send.
+    let mut edits: Vec<EditEvents<Option<Value>>> = Vec::new();
     let mut action: Option<(&str, Value)> = None;
     match anchor {
         Some(_) => Text::new(crate::i18n::fmt(tl!("Anchors selected: {count}"), &[("count", &readout.count.to_string())])).show(ui),
         None => Text::new(tl!("Direct-select anchor points to edit them.")).show(ui),
     };
     let enabled = anchor.is_some();
-    let length = |ui: &mut Ui, salt: &'static str, field: NumberField<'static>| typed(field.id_salt(salt).enabled(enabled).show(ui).value());
+    // A cleared field sends no params, and its gesture still begins and ends.
+    let length = |ui: &mut Ui, salt: &'static str, field: NumberField<'static>, to: &dyn Fn(f64) -> Value| {
+        field.id_salt(salt).enabled(enabled).show(ui).edit.events.map(|v| v.map(to))
+    };
+    let mut typed_angles = app.addon_panels.inspector.angles;
     let angle = |ui: &mut Ui, salt: &'static str, v: Option<f64>| {
         let field = NumberField::new(tl!("Angle"), Bind::given(v)).unit_kind(UnitKind::Degrees).fixed_decimals(1);
-        typed(field.id_salt(salt).enabled(enabled).show(ui).value())
+        field.id_salt(salt).enabled(enabled).show(ui).edit.events
     };
     let _ = Grid::new(&COLUMNS).show(ui, |ui, _| {
         for (label, key, v, o) in [("X", "x", anchor.map(|a| a.x), origin.x), ("Y", "y", anchor.map(|a| a.y), origin.y)] {
             Text::new(tl!(label)).show(ui);
-            if let Some(v) = length(ui, key, NumberField::length(tl!(label), Bind::given(v), lengths)) {
-                set = Some(json!({ key: v + o }));
-            }
+            edits.push(length(ui, key, NumberField::length(tl!(label), Bind::given(v), lengths), &|v| json!({ key: v + o })));
         }
         for (label, side, i) in [("In", "in", 0), ("Out", "out", 1)] {
             Text::new(tl!(label)).show(ui);
             // A handle's length is a size: `50%` is half of it.
             let len = fields::size_field(ui, tl!("Length"), anchor.map(|a| a.lengths[i]), lengths);
-            if let Some(v) = length(ui, if i == 0 { "in-length" } else { "out-length" }, len) {
-                set = Some(json!({ format!("{side}Length"): v }));
-            }
+            edits.push(length(ui, if i == 0 { "in-length" } else { "out-length" }, len, &|v| json!({ format!("{side}Length"): v })));
             Text::new("∠").show(ui);
-            if let Some(v) = angle(ui, if i == 0 { "in-angle" } else { "out-angle" }, anchor.and_then(|a| a.angles[i])) {
-                set = Some(json!({ format!("{side}Angle"): v }));
-            }
+            let shown = anchor.and_then(|a| a.angles[i]).map(|v| in_turn_of(v, typed_angles[i]));
+            let events = angle(ui, if i == 0 { "in-angle" } else { "out-angle" }, shown);
+            typed_angles[i] = if events.ended().is_some() { None } else { events.value().copied().flatten().or(typed_angles[i]) };
+            edits.push(events.map(|v| v.map(|v| json!({ format!("{side}Angle"): v }))));
         }
     });
     Divider::horizontal().show(ui);
@@ -238,7 +258,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             action = Some(("addon.pathtools.addPoints", json!({ "count": f64::from(points) })));
         }
         let field = NumberField::new(tl!("Points per segment"), Bind::given(Some(f64::from(points)))).range(1.0..=100.0).fixed_decimals(0);
-        if let Some(v) = typed(field.id_salt("points-per-segment").enabled(selected).show(ui).value()) {
+        // The value the field holds after its events: a cancel's is the opening value.
+        if let Some(v) = typed(field.id_salt("points-per-segment").enabled(selected).show(ui).edit.events.landed()) {
             points = v as u32;
         }
     });
@@ -252,8 +273,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     });
     app.addon_panels.inspector.points_per_segment = points;
-    if let Some(p) = set {
-        run(app, "addon.pathtools.setAnchor", p);
+    app.addon_panels.inspector.angles = typed_angles;
+    // One undo step per gesture; a cancel reverts it.
+    for event in edits.iter().flatten() {
+        apply_event(app, event, &EditPath::Scope, &mut |app, p: &Option<Value>, _| {
+            if let Some(p) = p {
+                run(app, "addon.pathtools.setAnchor", p.clone());
+            }
+        });
     }
     if let Some((id, p)) = action {
         run(app, id, p);
@@ -268,7 +295,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Tools whose options the dialog edits.
 pub fn has_options(tool: &str) -> bool {
-    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID].contains(&tool)
+    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID, trim::ID].contains(&tool)
 }
 
 /// The dialog's values from a tool's options object.
@@ -295,10 +322,27 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
         let modes = EXTEND_MODES.iter().map(|(value, label)| ((*value).to_owned(), tl!(*label).into())).collect();
         return vec![Param::new("mode", tl!("Mode"), ParamKind::choice(modes, Some("straight".into())))];
     }
+    if tool == trim::ID {
+        return vec![Param::new("join", tl!("Join"), ParamKind::bool(true))];
+    }
     if tool == tangent_circle_tool::ID {
         let (lo, hi) = tangent_circle_tool::RADIUS_RANGE;
         let kind = ParamKind::number(Some(lo), Some(hi), tangent_circle_tool::RADIUS, 1.0, 2);
-        return vec![Param::new("radius", tl!("Radius"), kind).length(lengths)];
+        let colors =
+            tangent_circle_tool::COLORS.iter().zip(TANGENT_CIRCLE_COLORS).map(|((name, _), label)| ((*name).to_owned(), tl!(label).into())).collect();
+        let (snap_lo, snap_hi) = tangent_circle_tool::SNAP_RANGE;
+        let snap = ParamKind::number(Some(snap_lo), Some(snap_hi), tangent_circle_tool::SNAP_PX, 1.0, 2);
+        return vec![
+            Param::new("radius", tl!("Radius"), kind).length(lengths),
+            Param::new("addPoints", tl!(tangent_circle_tool::ADD_POINTS), ParamKind::bool(false)),
+            Param::new("center", tl!("Circle Center"), ParamKind::bool(true)),
+            Param::new("radii", tl!("Circle Radii Lines"), ParamKind::bool(true)),
+            Param::new("color", tl!("Color"), ParamKind::choice(colors, Some("red".into()))),
+            Param::new("snapTolerance", tl!("Snap Tolerance"), snap).unit(UnitKind::Pixels),
+            Param::new("snapWithoutGuides", tl!("Snap When Smart Guides Are Off"), ParamKind::bool(true)),
+            Param::new("askRadius", tl!("Ask For Circle Radius"), ParamKind::bool(false)),
+            Param::new("autoUpdateDefault", tl!("Auto-Update Default"), ParamKind::bool(false)),
+        ];
     }
     let (size, tolerance) = (anchor_eraser::SIZE_RANGE, anchor_eraser::TOLERANCE_RANGE);
     vec![
@@ -307,6 +351,9 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
         Param::new("pressure", tl!("Pressure"), ParamKind::bool(false)),
     ]
 }
+
+/// The labels of the Tangent Circle tool's colors ([`tangent_circle_tool::COLORS`]), in its order.
+const TANGENT_CIRCLE_COLORS: [&str; 6] = ["Red", "Blue", "Magenta", "Green", "Black", "Gray"];
 
 /// Open the options of add-on tool `tool` with its current values. OK sets them; when the tool refuses one, the dialog
 /// stays open with the reason.

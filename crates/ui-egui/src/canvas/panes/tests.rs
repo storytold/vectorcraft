@@ -1,12 +1,11 @@
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use craft::behavior::CanvasView;
 use craft::ui::primitives::textures::{CachedTexture, TextureState};
+use craft_geom::{Point, Rect};
 use egui::{Color32, Pos2, Shape, pos2, vec2};
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::{Point, Rect};
 
 use super::*;
 use crate::menus::{Node, enabled};
@@ -39,20 +38,12 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>
 
 /// [`frame`] on a window `size` points large.
 fn frame_in(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>, size: egui::Vec2) -> Vec<Shape> {
-    fn flat(s: Shape, out: &mut Vec<Shape>) {
-        match s {
-            Shape::Vec(v) => v.into_iter().for_each(|s| flat(s, out)),
-            s => out.push(s),
-        }
-    }
     let raw =
         egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)), max_texture_side: Some(8192), events, ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| app.canvas_area(ui));
     // A pane's picture is uploaded once, maybe in this frame: [`wait_ready`] finds it later.
     note_uploads(&mut out.textures_delta);
-    let mut shapes = vec![];
-    out.shapes.into_iter().for_each(|c| flat(c.shape, &mut shapes));
-    shapes
+    crate::tests_labels::flat_painted_shapes(&out.shapes)
 }
 
 /// A texture's picture: its pixels and size.
@@ -140,7 +131,8 @@ fn has_picture(app: &mut VectorcraftApp, ctx: &egui::Context, w: Win, uid: u64) 
 
 /// Run frames with `run` until window `w`'s pane has its picture and the upload of it was seen,
 /// starting from the uploads `seed` holds → the picture and its pixels and size as uploaded. The uploads are handled
-/// once read.
+/// once read. The test context runs the pictures' renders in line ([`crate::testing::ui_context`]), so a picture asked
+/// for in one frame is ready and uploaded within [`READY_FRAMES`] frames on every run.
 fn wait_ready(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
@@ -150,7 +142,7 @@ fn wait_ready(
 ) -> (CachedTexture, (Vec<Color32>, [usize; 2])) {
     let uid = app.session.documents()[w.0].uid;
     let mut uploads = seed;
-    for _ in 0..400 {
+    for frames in 0..=READY_FRAMES {
         if let TextureState::Ready(texture) = picture_of(app, ctx, w, uid)
             && (uploads.iter().flat_map(|d| d.set.iter()).any(|e| *e.0 == texture.id) || UPLOADED.with(|u| u.borrow().contains_key(&texture.id)))
         {
@@ -159,12 +151,17 @@ fn wait_ready(
             uploads.iter_mut().for_each(note_uploads);
             return (texture, picture);
         }
+        if frames == READY_FRAMES {
+            break;
+        }
         let mut out = run(app);
         uploads.push(std::mem::take(&mut out.textures_delta));
-        std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("the pane of window {w:?} never got its picture");
+    panic!("the pane of window {w:?} did not get its picture within {READY_FRAMES} frames");
 }
+
+/// The frames [`wait_ready`] runs for a pane's picture at most.
+const READY_FRAMES: usize = 4;
 
 /// The picture `id` as `uploads` uploaded it, else as a frame of [`frame_in`] did: its pixels and size.
 fn uploaded(uploads: &[egui::TexturesDelta], id: egui::TextureId) -> (Vec<Color32>, [usize; 2]) {
@@ -398,35 +395,6 @@ fn the_tile_items_check_the_layout_the_panes_show() {
     }
 }
 
-/// The Arrange Documents items tile and consolidate through the commands they name.
-#[test]
-fn the_arrange_documents_items_tile_and_consolidate() {
-    let mut app = app_with(3);
-    let items = crate::menus::arrange_documents_items();
-    let items = commands(&items);
-    let labels: Vec<&str> = items.iter().map(|(l, ..)| *l).collect();
-    for item in [
-        "Consolidate All Windows",
-        "Tile",
-        "Tile All Vertically",
-        "Tile All Horizontally",
-        "2-Up Layout",
-        "3-Up Layout",
-        "4-Up Layout",
-        "6-Up Layout",
-    ] {
-        assert!(labels.contains(&item), "the items list {item}");
-    }
-    let choose = |app: &mut VectorcraftApp, label: &str| {
-        let (_, id, p) = items.iter().find(|(l, ..)| *l == label).unwrap_or_else(|| panic!("{label} is listed"));
-        app.run(id, if p.is_null() { json!({}) } else { (*p).clone() }).unwrap();
-    };
-    choose(&mut app, "Tile All Vertically");
-    assert!(app.ui.tiled && app.ui.tile_layout == Layout::Vertical, "{}", app.ui.status);
-    choose(&mut app, "Consolidate All Windows");
-    assert!(!app.ui.tiled);
-}
-
 #[test]
 fn tile_shows_a_pane_for_each_document_fitted_to_it() {
     let mut app = app_with(3);
@@ -651,15 +619,10 @@ fn art_carried_through_a_tab_drops_into_a_third_documents_pane() {
     // A tab's title starts with its document's name (an inactive tab shows the name alone).
     let names: Vec<String> = app.session.documents().iter().map(|d| d.title()).collect();
     let titles = |out: egui::FullOutput| -> Vec<egui::Rect> {
-        let mut t: Vec<_> = out
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Text(t) if names.iter().any(|n| t.galley.text().starts_with(n.as_str())) => {
-                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
-                }
-                _ => None,
-            })
+        let mut t: Vec<_> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .filter(|(t, _)| names.iter().any(|n| t.galley.text().starts_with(n.as_str())))
+            .map(|(t, transform)| transform * egui::Rect::from_min_size(t.pos, t.galley.size()))
             .collect();
         t.sort_by(|a, b| a.left().total_cmp(&b.left()));
         t
@@ -827,6 +790,69 @@ fn other_panes_draw_their_guides_and_selected_objects() {
     assert!(!crate::canvas::selection::outlines(&app, st).is_empty(), "the selected rectangle is outlined in its pane");
 }
 
+/// Another pane crosses a selected linked image from corner to corner, as the current pane does, and outlines a
+/// selected embedded image alone (#9080).
+#[test]
+fn other_panes_cross_a_selected_linked_image() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+    let png = vectorcraft_testkit::temp_dir("panes-linked-image").join("red.png");
+    let image = Image::from_raw(40, 40, ChannelLayout::Rgba, SampleType::U8, [200u8, 40, 40, 255].repeat(40 * 40)).unwrap();
+    std::fs::write(&png, craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap()).unwrap();
+    let mut app = app_with(2);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let mut place = |link: bool, at: [f64; 2]| {
+        app.session.execute("file.place", &json!({"path": png, "link": link, "at": at})).unwrap()["ids"][0].as_u64().unwrap()
+    };
+    let (linked, embedded) = (place(true, [100.0, 100.0]), place(false, [250.0, 100.0]));
+    app.run("window.arrange.tile", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    // How many paths the first document's pane outlines with `id` selected there.
+    let mut paths = |id: u64| {
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let st = &app.session.documents()[0];
+        crate::canvas::selection::outlines(&app, st).iter().map(|o| o.paths.len()).sum::<usize>()
+    };
+    let (linked, embedded) = (paths(linked), paths(embedded));
+    assert_eq!((linked, embedded), (2, 1), "the outline of a linked image and its crossing lines; an embedded image's outline alone");
+}
+
+/// Another pane outlines a selected group's visible members only: hiding a member draws the same outlines as deleting
+/// it.
+#[test]
+fn other_panes_leave_out_a_selected_groups_hidden_members() {
+    let mut app = app_with(2);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let id = |made: serde_json::Value| made["id"].as_u64().unwrap();
+    let shown = id(app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 80})).unwrap());
+    let hidden = id(app.run("shape.ellipse", json!({"x": 200, "y": 100, "width": 90, "height": 60})).unwrap());
+    app.run("select.set", json!({"ids": [shown, hidden]})).unwrap();
+    let group = id(app.run("object.group", json!({})).unwrap());
+    app.run("window.arrange.tile", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    // The paths the first document's pane outlines with the group selected there, after the commands `edit` there.
+    let outlines = |app: &mut VectorcraftApp, edit: &[(&str, serde_json::Value)]| {
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        for (command, params) in edit {
+            app.run(command, params.clone()).unwrap();
+        }
+        app.run("select.set", json!({"ids": [group]})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        frame(app, &ctx, vec![]);
+        frame(app, &ctx, vec![]);
+        let st = &app.session.documents()[0];
+        crate::canvas::selection::outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.elements().to_vec()).collect::<Vec<_>>()
+    };
+    let both = outlines(&mut app, &[]);
+    let without = outlines(&mut app, &[("select.set", json!({"ids": [hidden]})), ("edit.clear", json!({}))]);
+    let with_hidden = outlines(&mut app, &[("edit.undo", json!({})), ("select.set", json!({"ids": [hidden]})), ("object.hide", json!({}))]);
+    assert_ne!(both, without, "the outlines show both members");
+    assert_eq!(with_hidden, without, "a hidden member is not outlined");
+}
+
 #[test]
 fn opening_a_document_while_tiled_fits_each_document_to_its_new_pane() {
     let mut app = app_with(2);
@@ -963,14 +989,15 @@ fn other_panes_draw_through_their_documents_profiles() {
     let fills = |out: &egui::FullOutput, rgb: [u8; 3]| {
         fn any(s: &Shape, f: &dyn Fn(Color32) -> bool) -> bool {
             match s {
-                Shape::Vec(v) => v.iter().any(|s| any(s, f)),
                 Shape::Path(p) => f(p.fill),
                 Shape::Rect(r) => f(r.fill),
                 Shape::Mesh(m) if m.texture_id == egui::TextureId::default() => m.vertices.iter().any(|v| f(v.color)),
                 _ => false,
             }
         }
-        out.shapes.iter().any(|c| any(&c.shape, &|c: Color32| c.a() == 255 && near([c.r(), c.g(), c.b()], rgb)))
+        crate::tests_labels::painted_shapes(&out.shapes)
+            .into_iter()
+            .any(|(s, ..)| any(s, &|c: Color32| c.a() == 255 && near([c.r(), c.g(), c.b()], rgb)))
     };
     let ctx = crate::testing::ui_context();
     let raw = || egui::RawInput {

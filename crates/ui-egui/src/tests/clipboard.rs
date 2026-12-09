@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::addons::dialogs::tests as host;
 use crate::{Services, VectorcraftApp, dialogs, menus};
@@ -126,6 +126,45 @@ fn apply_to_all_answers_the_rest_and_cancel_pastes_nothing() {
     assert!(dialogs::swatch_conflict::id(&app).is_none());
 }
 
+/// The Swatch Conflict fields in docs/control-protocol.md.
+const CONTROL_SWATCH_CONFLICT: [&str; 2] = [
+    "every conflict in the order they are asked about), `choice` (`merge` or `add`) and, with more than one conflict, `applyToAll`",
+    "(with `applyToAll`, answers the rest the same)",
+];
+
+/// Swatch Conflict answered with the requests docs/control-protocol.md gives, sent through the control channel: it
+/// lists `conflicts`, `choice` and `applyToAll`, refuses `index` and `choices`, and Apply to All answers both
+/// conflicts.
+#[test]
+fn the_documented_swatch_conflict_fields_are_the_ones_it_lists() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_SWATCH_CONFLICT);
+    let mut app = conflicting();
+    run(&mut app, "edit.paste", json!({}));
+    let ctx = host::ctx(&app);
+    let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the question is listed");
+    assert_eq!(listed["key"], dialogs::swatch_conflict::KIND, "{listed}");
+    let mut fields: Vec<&str> = listed["fields"].as_object().expect("the question lists its fields").keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["applyToAll", "choice", "conflicts"], "{listed}");
+    let names: Vec<&str> = listed["fields"]["conflicts"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+    assert_eq!(names, ["Brand", "Ink"], "{listed}");
+    for field in ["index", "choices"] {
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": 1}));
+        assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+    }
+    for (method, params) in [
+        ("ui.dialog.set", json!({"field": "choice", "value": "add"})),
+        ("ui.dialog.set", json!({"field": "applyToAll", "value": true})),
+        ("ui.dialog.confirm", json!({})),
+    ] {
+        let r = crate::testing::control_reply(&mut app, method, params.clone());
+        assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+    }
+    host::frame(&mut app);
+    assert!(dialogs::swatch_conflict::id(&app).is_none());
+    assert_eq!(paints(&app), (linked("#ff0000", "Brand 2"), linked("#000000", "Ink 2")), "Add answers both conflicts");
+}
+
 #[test]
 fn ok_pastes_nothing_after_another_document_became_active() {
     let mut app = conflicting();
@@ -142,6 +181,38 @@ fn ok_pastes_nothing_after_another_document_became_active() {
     assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
     app.run("document.activate", json!({"index": 1})).unwrap();
     assert!(objects(&app).is_empty(), "the document it asked in pastes nothing");
+}
+
+#[test]
+fn immediate_swatch_conflict_pastes_nothing_after_destination_revert() {
+    let mut app = conflicting();
+    let dir = vectorcraft_testkit::TempDir::new("immediate-swatch-conflict-revert");
+    let path = dir.join("destination.vectorcraft");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|err| err.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())));
+    run(&mut app, "file.saveAs", json!({"path": path.to_string_lossy()}));
+    rect(&mut app);
+
+    assert_eq!(run(&mut app, "edit.paste", json!({"profileMismatch": "preserveNumbers"}))["dialog"], dialogs::swatch_conflict::KIND);
+    let id = question(&app);
+    host::set(&app, id, "choice", json!("add"));
+    host::set(&app, id, "applyToAll", json!(true));
+    let before = app.session.active().unwrap();
+    let (uid, reverts) = (before.uid, before.reverts);
+    run(&mut app, "file.revert", json!({"confirmed": true}));
+    let restored = app.session.active().unwrap();
+    assert_eq!((restored.uid, restored.reverts), (uid, reverts + 1));
+    assert!(objects(&app).is_empty());
+    assert_eq!(question(&app), id, "the old question is still waiting");
+    let saved = restored.doc.clone();
+    let undo = restored.history.undo.len();
+
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    let after = app.session.active().unwrap();
+    assert!(after.doc == saved, "the old swatch approval must leave the restored drawing intact");
+    assert_eq!(after.history.undo.len(), undo);
+    assert!(dialogs::swatch_conflict::id(&app).is_none());
 }
 
 #[test]
@@ -241,6 +312,27 @@ fn a_paste_check_runs_in_line_when_the_probe_has_stopped() {
     assert!(until(&mut app, true), "the in-line check sees the bitmap");
     super::sysclip::copy_elsewhere(&board, vec![]);
     assert!(!until(&mut app, false), "and stops seeing it once it is gone");
+}
+
+/// While the probe thread runs, no frame asks the app's own clipboard handle whether Paste has
+/// something to take: that check can block for seconds on a slow clipboard owner.
+#[test]
+fn frames_leave_the_paste_check_to_a_running_probe() {
+    let (fake, board) = super::sysclip::fake();
+    let (probe_fake, probe_board) = super::sysclip::fake();
+    super::sysclip::copy_elsewhere(&probe_board, vec![(vectorcraft_engine::cmd::clipboard::PNG, super::sysclip::blue_png())]);
+    let services = Services {
+        clipboard: Some(Box::new(fake)),
+        clipboard_probe: Some(Box::new(move || -> Box<dyn ClipboardBackend> { Box::new(probe_fake) })),
+        ..Default::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+    for _ in 0..20 {
+        super::sysclip::frame(&mut app, vec![]);
+    }
+    assert!(app.clipboard_probe.is_some(), "the probe is running");
+    assert_eq!(super::sysclip::has_calls(&board), 0, "no frame checked the clipboard in line");
 }
 
 #[test]
@@ -472,6 +564,49 @@ fn type_paste_drops_a_refused_copy_it_cannot_track() {
     });
     super::sysclip::copy_elsewhere(&board, vec![(PNG, super::sysclip::blue_png().into_iter().rev().collect())]);
     assert_eq!(paste_at(&mut app, 5), "Own: ");
+}
+
+/// After a Copy whose formats have no text (On Copy: Include SVG Code off) and could not be
+/// written, a paste into type takes nothing, from the menu or a paste event, not the text another
+/// app left on the clipboard. A later copy in another app still pastes.
+#[test]
+fn a_paste_into_type_after_a_refused_textless_copy_takes_nothing() {
+    use vectorcraft_engine::cmd::clipboard::TEXT;
+    let _guard = TEST_CLIP_LOCK.lock().unwrap();
+    let (mut app, board) = super::sysclip::app();
+    run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": false}));
+    let rect = run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [rect]}));
+    super::sysclip::copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+    super::sysclip::refuse_writes(&board, true);
+    run(&mut app, "edit.copy", json!({}));
+    crate::background::wait_all(&mut app);
+    super::sysclip::refuse_writes(&board, false);
+
+    let destination =
+        run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Own: ", "size": 12, "color": "#000000"}))["id"].as_u64().unwrap();
+    let v = app.view_info();
+    let text = |app: &VectorcraftApp| {
+        let node = app.session.doc().unwrap().doc.node(NodeId(destination)).unwrap();
+        let vectorcraft_doc::NodeKind::Text(t) = &node.kind else { panic!() };
+        t.plain_text()
+    };
+    let place = |app: &mut VectorcraftApp| {
+        app.session.select_tool("selection", v).unwrap();
+        app.session.select_tool("type", v).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"id": destination, "start": 5, "end": 5}));
+    };
+    place(&mut app);
+    crate::panels::character::intercept_text_command(&mut app, "edit.paste");
+    assert_eq!(text(&app), "Own: ", "the menu's Paste");
+    place(&mut app);
+    super::sysclip::frame(&mut app, vec![egui::Event::Paste("Old".into())]);
+    assert_eq!(text(&app), "Own: ", "a paste event");
+
+    super::sysclip::copy_elsewhere(&board, vec![(TEXT, b"New".to_vec())]);
+    place(&mut app);
+    crate::panels::character::intercept_text_command(&mut app, "edit.paste");
+    assert_eq!(text(&app), "Own: New", "the later copy");
 }
 
 #[test]

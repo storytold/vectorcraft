@@ -5,10 +5,10 @@ use craft::behavior::{Axis, EditEvent, GesturePhase, Mixed, RulerUnits, TickLabe
 use craft::ui::canvas::{CanvasRulers, GuideDrag, RulerText, Rulers, RulersOutput};
 use craft::ui::contract::Bind;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use super::BodyKind;
@@ -62,7 +62,7 @@ pub(crate) fn units() -> &'static [UnitKind] {
 }
 
 /// Lengths stored in points and shown in `unit`, a bare number read as Numbers Without Units Are Points says.
-fn lengths(app: &VectorcraftApp, unit: Unit) -> LengthUnits {
+pub(crate) fn lengths(app: &VectorcraftApp, unit: Unit) -> LengthUnits {
     crate::fields::bare_points(
         LengthUnits::new(UnitKind::Points, unit_kind(unit), PIXELS_PER_INCH),
         app.session.prefs.numbers_without_units_are_points,

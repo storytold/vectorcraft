@@ -2,7 +2,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft::ui::contract::{Entry, MemoKey, MemoProps};
+use craft::ui::contract::{Entry, MemoKey, MemoProps, Show as _};
+use craft::ui::display::Divider;
 use craft::ui::patterns::presets::PresetRow;
 use craft::ui::primitives::ContentPainterCx;
 use egui::{Rect, Ui};
@@ -105,6 +106,9 @@ impl LibraryKind for SwatchLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.swatch_libraries.path(id).map(str::to_string)
     }
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        Arc::ptr_eq(a, b)
+    }
     /// Ungrouped swatches, then each colour group's folder and swatches, as in the Swatches panel; the browser's Find
     /// narrows them.
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, Swatch>> {
@@ -134,7 +138,7 @@ impl LibraryKind for SwatchLibraries {
         row
     }
     fn thumbs(app: &VectorcraftApp, lib: &Self::Lib) -> PatternSources {
-        PatternSources(lib.iter().filter_map(|w| Some((w.name.clone(), swatchlib::pattern_source(&app.session, w)?))).collect())
+        PatternSources(lib.iter().filter_map(|w| swatchlib::pattern_source(&app.session, w).map(|d| (w.name.clone(), d))).collect())
     }
     /// A pattern library's pattern, or a loaded library's, drawn from the library.
     fn thumb(sources: &PatternSources, cx: &ContentPainterCx<'_>, rect: Rect, w: &Swatch) {
@@ -163,10 +167,10 @@ impl LibraryKind for SwatchLibraries {
         if item(ui, tl!("Default Swatches"), app.session.active().is_some(), None) {
             app.run("swatch.resetDefaults", json!({})).ok();
         }
-        ui.separator();
+        Divider::horizontal().show(ui);
     }
     fn menu_tail(app: &mut VectorcraftApp, ui: &mut Ui) {
-        ui.separator();
+        Divider::horizontal().show(ui);
         // As a command, so its file dialog, shown off the UI thread, loads the library when it
         // answers.
         if item(ui, tl!("Other Library…"), true, None)
@@ -199,12 +203,9 @@ pub(crate) fn load_library(app: &mut VectorcraftApp, params: Value) -> Result<Va
     open_library(app, &json!({ "library": r["library"] }))
 }
 
-/// Other Library…: load the library (or document) at `path`, else one picked in an open dialog
-/// (on the web the picked file arrives later and opens through [`crate::io::open_bytes`]).
+/// Other Library…: load the library (or document) at `path`, else one picked in an open dialog.
 pub(crate) fn other_library(app: &mut VectorcraftApp, path: Option<String>) -> Result<Value, String> {
-    library_panel::pick_library_file(app, path, library_panel::library_pick_filters(SwatchLibraries::KIND), |app, path| {
-        load_library(app, json!({ "path": path }))
-    })
+    library_panel::pick_library_file(app, path, library_panel::library_pick_filters(SwatchLibraries::KIND), load_library)
 }
 
 /// The id prefix of the Window → Swatch Libraries → User Defined slots.

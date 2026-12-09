@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::ops::Deref;
 
+use craft::behavior::IconId;
 use craft::keymap::Mods;
 pub(super) use craft::layers::ui::filter::{FilterObject, FilterState};
 use craft::layers::ui::filter::{LayerFilter, SmartSource};
@@ -35,6 +36,12 @@ pub(super) fn painted_name(n: &Node, name: &str, lang: crate::i18n::Lang) -> Str
 pub(crate) fn shown_name(app: &VectorcraftApp, n: &Node, lang: crate::i18n::Lang) -> String {
     listed_name(n, by_xml_id(app), lang)
 }
+
+/// The glyph of a horizontal ruler guide's row: a line across from a ruler.
+const HORIZONTAL_GUIDE_ICON: &str = "dc-guide-horizontal";
+
+/// The glyph of a vertical ruler guide's row: a line down from a ruler.
+const VERTICAL_GUIDE_ICON: &str = "dc-guide-vertical";
 
 /// Whether Identify Objects By is XML ID.
 fn by_xml_id(app: &VectorcraftApp) -> bool {
@@ -182,12 +189,27 @@ pub(super) struct LayerRows {
     /// The selected objects.
     #[plain_data(assume = "node ids are integers")]
     selected: HashSet<NodeId>,
+    /// The layers and sublayers whose visible, unlocked art ([`Node::layer_art`]) is all selected
+    /// and not empty.
+    #[plain_data(assume = "node ids are integers")]
+    full: HashSet<NodeId>,
+    /// The nodes that hold a selected object below them ([`super::rows::holding`]).
+    #[plain_data(assume = "node ids are integers")]
+    holding: HashSet<NodeId>,
     /// The selected blends, in selection order.
     #[plain_data(assume = "node ids are integers")]
     blends: Vec<NodeId>,
     /// In isolation mode, the isolated node: the top row.
     #[plain_data(assume = "a node id is an integer")]
     root: Option<NodeId>,
+    /// What the display order is built from ([`LayerRows::order_of`]).
+    order: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`LayerRows::children`] was asked on this thread.
+    pub(super) static CHILDREN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`LayerRows`] with the editing state of their document, for the panel's host code in one pass.
@@ -228,7 +250,10 @@ impl LayerRows {
         let ruler = doc.ruler_guides();
         let guide_rows = ruler.iter().enumerate().filter_map(|(i, g)| Some((g.id?, i))).collect();
         let blends = st.selection.objects.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. })));
+        let selected: HashSet<NodeId> = st.selection.objects.iter().copied().collect();
+        let root = st.isolation.and_then(|i| isolated_root(doc, i)).map(|(n, ..)| n.id);
         Self {
+            order: Self::order_of(doc, &st.layers_open, app.ui.layers_panel.layers_only, root),
             doc: doc.clone(),
             opts: app.ui.layers_panel.clone(),
             xml_id: by_xml_id(app),
@@ -239,10 +264,22 @@ impl LayerRows {
             guides: vectorcraft_engine::cmd::guide_indexes(doc, &st.selection.guides),
             ruler,
             guide_rows,
-            selected: st.selection.objects.iter().copied().collect(),
+            full: super::rows::full_layers(doc, &selected),
+            holding: super::rows::holding(doc, &selected),
+            selected,
             blends: blends.collect(),
-            root: st.isolation.and_then(|i| isolated_root(doc, i)).map(|(n, ..)| n.id),
+            root,
         }
+    }
+
+    /// A hash of everything the display order reads ([`LayerTree::children`] and [`LayerTree::is_open`]): the
+    /// document, which an edit replaces and a selection change keeps (its ruler guides and an opacity mask being
+    /// edited are in it), the open rows, Show Layers Only and the isolated node. The selection, the highlighted rows,
+    /// the current layer, the names and the other Panel Options are not in it.
+    fn order_of(doc: &Arc<Document>, open: &OpenRows, layers_only: bool, root: Option<NodeId>) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (Arc::as_ptr(doc) as usize, open.generation(), layers_only, root).hash(&mut hasher);
+        hasher.finish()
     }
 
     /// What the rows of `st` are listed from: the document and its revision (which every edit and
@@ -291,6 +328,17 @@ impl LayerRows {
         self.selected.contains(&id)
     }
 
+    /// Whether `id` is a layer or sublayer whose visible, unlocked art is all selected and not
+    /// empty.
+    pub(super) fn is_full(&self, id: NodeId) -> bool {
+        self.full.contains(&id)
+    }
+
+    /// Whether node `id` holds a selected object below it.
+    pub(super) fn holds_selected(&self, id: NodeId) -> bool {
+        self.holding.contains(&id)
+    }
+
     /// The node ids a row menu's command acts on: every highlighted row when the menu's row is one of
     /// them, else the row's own node.
     pub(super) fn targets(&self, target: &MenuTarget<RowId>) -> Vec<u64> {
@@ -319,12 +367,14 @@ impl LayerRows {
     }
 
     /// Whether rows `moving` (objects only when `objects`) may land inside `group`: never into one of
-    /// them or a row inside it, in isolation mode only inside the isolated art, and only where the
-    /// group takes them ([`super::rows::takes`]).
+    /// them or a row inside it, never into a locked layer or group or one inside a locked layer
+    /// (`layer.move` refuses it), in isolation mode only inside the isolated art, and only where
+    /// the group takes them ([`super::rows::takes`]).
     pub(super) fn lands_in(&self, group: NodeId, moving: &[NodeId], objects: bool) -> bool {
         let Some(g) = self.doc.node(group) else { return false };
         let around = self.doc.ancestry(group).unwrap_or_default();
         !moving.iter().any(|m| around.contains(m))
+            && !vectorcraft_engine::cmd::locked_within(&self.doc, group)
             && self.root.is_none_or(|r| around.contains(&r))
             && super::rows::takes(g, objects, moving, &self.doc)
     }
@@ -411,7 +461,7 @@ impl LayerRows {
             info.dimmed = !self.shown(layer) || !info.visible;
             info.color = Some(self.color(layer));
         }
-        // PLAN: dp.L12's horizontal and vertical guide marks need app icons the icon set lacks; the row keeps the kind's ruler glyph.
+        info.icon = Some(IconId::new(if vertical { VERTICAL_GUIDE_ICON } else { HORIZONTAL_GUIDE_ICON }));
         info.renamable = false;
         info.thumbnail = false;
         info
@@ -433,6 +483,8 @@ impl LayerTree for LayerRows {
     /// The top rows are the layers (only the opacity mask's while one is edited), or in isolation
     /// mode the isolated layer, sublayer, group or object.
     fn children(&self, parent: Option<&RowId>) -> Vec<RowId> {
+        #[cfg(test)]
+        CHILDREN_CALLS.with(|c| c.set(c.get() + 1));
         match parent {
             None => match self.root {
                 Some(root) => vec![RowId::Node(root)],
@@ -461,6 +513,11 @@ impl LayerTree for LayerRows {
 
     fn effects_open(&self, _: &RowId) -> bool {
         false
+    }
+
+    /// The display order changes only with what [`LayerRows::order_of`] hashes: a selection change keeps it.
+    fn order_revision(&self) -> Option<u64> {
+        Some(self.order)
     }
 
     fn info(&self, id: &RowId) -> LayerInfo {

@@ -15,6 +15,7 @@ use craft::ui::runtime::requests::{PathKind, PathRequest};
 use egui::{Pos2, Rect, vec2};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::file_access;
 
 use crate::dialogs::confirm::REPLACE_FILES;
 use crate::{Services, VectorcraftApp, file_asks};
@@ -36,6 +37,10 @@ impl Picker {
     pub(crate) fn answer(&self, paths: &[&str]) {
         self.files.answer(Picked::Paths(paths.iter().map(PathBuf::from).collect()));
     }
+    /// The newest open pick answers `files` by name and contents, as the web's picker does.
+    pub(crate) fn answer_contents(&self, files: &[(&str, &[u8])]) {
+        self.files.answer(Picked::Contents(files.iter().map(|(name, bytes)| ((*name).to_string(), bytes.to_vec())).collect()));
+    }
     /// The newest open Save pick answers `path`, with the index of the file type picked in the panel.
     pub(crate) fn answer_saved(&self, path: &str, file_type: Option<usize>) {
         self.files.answer(Picked::Saved { path: PathBuf::from(path), file_type });
@@ -43,6 +48,10 @@ impl Picker {
     /// The newest open pick is cancelled.
     pub(crate) fn cancel(&self) {
         self.files.answer(Picked::Cancelled);
+    }
+    /// The newest open pick fails with `why`, as the browser's picker does when it cannot read the file.
+    pub(crate) fn fail(&self, why: &str) {
+        self.files.answer(Picked::Failed(why.into()));
     }
     /// The bytes a save through the service (`Files::save`) wrote to `path`.
     pub(crate) fn file(&self, path: &str) -> Option<Vec<u8>> {
@@ -65,11 +74,36 @@ pub(crate) fn scripted_sheets(app: &mut VectorcraftApp, on: bool) -> Picker {
     scripted_files(app, ScriptedFiles::held().sheets(on))
 }
 
+/// [`scripted`] with a browser's file service: picks answer names and contents, not paths.
+pub(crate) fn scripted_browser(app: &mut VectorcraftApp) -> Picker {
+    scripted_files(app, ScriptedFiles::held().in_browser())
+}
+
 /// [`scripted`] with `files` as the app's file service: the app's host carries it, and so does the
 /// window's context, as a frame installs the app's host there.
 fn scripted_files(app: &mut VectorcraftApp, files: ScriptedFiles) -> Picker {
     let files = Arc::new(files);
     install_files(app, files.clone());
+    picker(app, files)
+}
+
+/// [`scripted_browser`] installed as the web shell installs its file service: in the window's context only, while
+/// the app's own host keeps its default service, which has no picker.
+pub(crate) fn scripted_web(app: &mut VectorcraftApp) -> Picker {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    install_window_files(app, files.clone());
+    picker(app, files)
+}
+
+/// Makes `files` the file service of `app`'s window's context only, as the web shell installs its browser service;
+/// the app's own host keeps its service. An app without a window gets one.
+pub(crate) fn install_window_files(app: &mut VectorcraftApp, files: Arc<ScriptedFiles>) {
+    let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
+    app.host.with_files(files).install(&ctx);
+}
+
+/// The [`Picker`] of `files`, with the reader and writer [`scripted`] describes.
+fn picker(app: &mut VectorcraftApp, files: Arc<ScriptedFiles>) -> Picker {
     let written = Rc::new(RefCell::new(Vec::new()));
     let w = written.clone();
     app.services.read.get_or_insert_with(|| Box::new(|_: &str| Ok(SVG.to_vec())));
@@ -192,6 +226,27 @@ fn app() -> VectorcraftApp {
     VectorcraftApp::new(Session::new(), Services::default())
 }
 
+/// File › Open and Install Plug-in ask for no second picker while a file dialog is still open, and
+/// say so; an open picker that fails says why, and opens nothing (#6160).
+#[test]
+fn an_open_picker_is_refused_while_a_dialog_is_open_and_a_failed_one_says_why() {
+    for command in ["file.open", "ui.installPlugin"] {
+        let mut app = app();
+        let picker = scripted(&mut app);
+        asks(&mut app, command);
+        for again in ["file.open", "ui.installPlugin"] {
+            assert_eq!(app.run(again, json!({})), Err(file_asks::busy().to_string()), "{again} after {command}");
+        }
+        assert_eq!(picker.requests().len(), 1, "no second picker waits behind the first after {command}");
+        picker.fail("the file could not be read");
+        settle(&mut app);
+        assert_eq!(app.ui.status, "the file could not be read", "{command}");
+        assert!(app.session.documents().is_empty(), "{command}");
+        asks(&mut app, command);
+        assert_eq!(picker.requests().len(), 2, "{command} asks again once the first answered");
+    }
+}
+
 /// The picks' answers, then the rest of a frame's pumps (Save Changes goes on once its save is written).
 fn settle(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().unwrap_or_default();
@@ -256,19 +311,13 @@ fn frame(
     events: Vec<egui::Event>,
     draw: &impl Fn(&mut VectorcraftApp, &mut egui::Ui),
 ) -> Vec<(String, Rect)> {
-    fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-        match s {
-            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-            _ => {}
-        }
-    }
     let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SCREEN.0, SCREEN.1))), events, ..Default::default() };
     // With the app's frame input, as the window's frames have it: its host carries the file service a dialog picks with.
     let out = crate::testing::part_frame(app, ctx, raw, |app, ui| draw(app, ui));
-    let mut v = vec![];
-    out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-    v
+    crate::tests_labels::text_shapes(&out)
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+        .collect()
 }
 
 /// Where text `label` was drawn (menu items pad theirs).
@@ -394,6 +443,79 @@ fn a_pdf_automation_asked_for_is_not_opened_when_its_save_panel_answers() {
     assert!(matches!(urls.as_slice(), [url] if url.ends_with("/art/mine.pdf")), "{urls:?}");
 }
 
+/// A replace question automation asked while confined to a folder: what Replace allows runs as
+/// automation's, with that folder still the only place it may write, as the answer of a file dialog does.
+#[test]
+fn a_replace_question_goes_on_under_the_access_it_was_asked_with() {
+    let mut app = app();
+    app.ui_ctx = Some(crate::testing::ui_context());
+    let (inside, outside) = (vectorcraft_testkit::TempDir::new("replace-scope-in"), vectorcraft_testkit::TempDir::new("replace-scope-out"));
+    let roots = file_access::AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    let path = inside.join("Art.svg").to_string_lossy().into_owned();
+    let elsewhere = outside.join("Art.svg").to_string_lossy().into_owned();
+    let seen = Rc::new(RefCell::new(None));
+    let s = seen.clone();
+    file_access::confine(roots.as_ref(), || {
+        file_asks::as_automated(&mut app, true, |app| {
+            file_asks::ask_replace(app, &path, "Art", move |app| {
+                *s.borrow_mut() = Some((file_access::check_write(&elsewhere).is_ok(), app.automation_asked()));
+                Ok(Value::Null)
+            })
+        })
+    });
+    assert_eq!(replace_asked(&app).as_deref(), Some("Art.svg"));
+    answer_replace(&mut app, true);
+    assert_eq!(*seen.borrow(), Some((false, true)), "(may write outside the folder, runs as automation's)");
+}
+
+/// The question whether a save or export may replace files, asked by automation confined to a
+/// folder: OK runs the command again with that folder still the only place it may read.
+#[test]
+fn a_replace_files_question_runs_its_command_under_the_access_it_was_asked_with() {
+    let mut app = app();
+    app.ui_ctx = Some(crate::testing::ui_context());
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let (inside, outside) =
+        (vectorcraft_testkit::TempDir::new("replace-files-scope-in"), vectorcraft_testkit::TempDir::new("replace-files-scope-out"));
+    let roots = file_access::AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    let elsewhere = outside.join("Other.svg");
+    std::fs::write(&elsewhere, SVG).unwrap();
+    let elsewhere = elsewhere.to_string_lossy().into_owned();
+    let doc = app.session.active().unwrap().uid;
+    let there = [inside.join("Art.svg").to_string_lossy().into_owned()];
+    file_access::confine(roots.as_ref(), || {
+        file_asks::as_automated(&mut app, true, |app| {
+            crate::dialogs::confirm::ask_replace_files(app, doc, &there, &[], "file.open", json!({ "path": elsewhere }));
+        })
+    });
+    assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(there.to_vec()));
+    answer_replace(&mut app, true);
+    assert!(app.ui.status.contains("outside the read root"), "the file outside the folder is refused: {}", app.ui.status);
+    assert_eq!(app.session.documents().len(), 1, "nothing else opened");
+}
+
+/// A confirmation automation asked while confined to a folder: OK runs its command as automation's,
+/// with that folder still the only place it may read.
+#[test]
+fn a_confirmation_runs_its_command_under_the_access_it_was_asked_with() {
+    let mut app = app();
+    app.ui_ctx = Some(crate::testing::ui_context());
+    let (inside, outside) = (vectorcraft_testkit::TempDir::new("confirm-scope-in"), vectorcraft_testkit::TempDir::new("confirm-scope-out"));
+    let roots = file_access::AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    let elsewhere = outside.join("Other.svg");
+    std::fs::write(&elsewhere, SVG).unwrap();
+    let elsewhere = elsewhere.to_string_lossy().into_owned();
+    file_access::confine(roots.as_ref(), || {
+        file_asks::as_automated(&mut app, true, |app| {
+            crate::dialogs::confirm::ask(app, "Open it?", "", "file.open", json!({ "path": elsewhere }));
+        })
+    });
+    let id = open_dialogs(&app).last().map(|d| d.id).expect("the question is open");
+    answer_dialog(&mut app, id, &[], true);
+    assert!(app.ui.status.contains("outside the read root"), "the file outside the folder is refused: {}", app.ui.status);
+    assert!(app.session.documents().is_empty(), "nothing opened");
+}
+
 /// A Browse row's answer fills the open dialog's field; an answer after the dialog closed does nothing.
 #[test]
 fn a_dialogs_folder_button_fills_its_field_when_the_picker_answers() {
@@ -473,6 +595,37 @@ fn keyboard_shortcuts_export_text_writes_the_format_picked_in_its_save_dialog() 
         assert_eq!(written, path);
         assert!(bytes.starts_with(start), "{path}: {:?}", String::from_utf8_lossy(&bytes[..bytes.len().min(40)]));
     }
+}
+
+/// In the document portal, which takes only the name its save panel answered, Export Text writes
+/// nothing under a name it had to change (`list` with the sheet picked): the panel opens again in the
+/// answer's folder, suggesting `list.pdf` and offering only the sheet, and its answer is written.
+#[test]
+fn keyboard_shortcuts_export_text_asks_again_for_a_name_the_document_portal_did_not_grant() {
+    let portal = "/run/user/1000/doc/a1b2c3d4";
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let files: Rc<RefCell<Vec<String>>> = Default::default();
+    let f = files.clone();
+    app.services.write = Some(Box::new(move |path: &str, _: &[u8]| {
+        f.borrow_mut().push(path.to_string());
+        Ok(())
+    }));
+    app_frame(&app.ui_ctx.clone().unwrap(), &mut app, false);
+    let _ = app.run("shortcuts.exportText", json!({}));
+    picker.answer_saved(&format!("{portal}/list"), Some(1));
+    settle(&mut app);
+    assert!(files.borrow().is_empty(), "nothing is written under a name the portal did not grant: {:?}", files.borrow());
+    let requests = picker.requests();
+    let [_, again] = requests.as_slice() else { panic!("the save panel opens again: {requests:?}") };
+    assert_eq!(again.file_name.as_deref(), Some("list.pdf"));
+    assert_eq!(again.directory.as_deref(), Some(std::path::Path::new(portal)));
+    assert_eq!(again.filters.iter().map(|f| f.extensions.join(",")).collect::<Vec<_>>(), ["pdf"]);
+    assert!(app.ui.status.contains("list.pdf"), "{}", app.ui.status);
+    picker.answer_saved(&format!("{portal}/list.pdf"), Some(0));
+    settle(&mut app);
+    assert_eq!(files.borrow().as_slice(), [format!("{portal}/list.pdf")]);
+    assert_eq!(picker.requests().len(), 2, "a granted name is written without asking again");
 }
 
 /// Keyboard Shortcuts' Import opens a shortcut set another app saved as text (`.kys`) in a review
@@ -727,6 +880,57 @@ fn save_changes_answered_by_a_save_dialog_keeps_the_front_document() {
     assert_eq!(picker.written(), ["/art/b.vectorcraft"], "{}", app.ui.status);
     assert_eq!(app.session.documents().iter().map(|d| d.uid).collect::<Vec<_>>(), [uids[0], uids[2]]);
     assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]), "A is in front again");
+}
+
+/// A modified document read from `path`, marked converted (an older native file) or recovered.
+fn converted_or_recovered(app: &mut VectorcraftApp, path: &str, recovered: bool) {
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    st.path = Some(path.into());
+    st.format = "vectorcraft";
+    st.converted = !recovered;
+    st.recovered = recovered;
+}
+
+/// File › Save on a converted or recovered document asks where to save, suggesting its name in its
+/// folder, writes the answer and leaves the document saved there; the file it was read from is
+/// not written (#11305).
+#[test]
+fn save_of_a_converted_or_recovered_document_asks_where_to_save() {
+    for recovered in [false, true] {
+        let mut app = app();
+        let picker = scripted(&mut app);
+        converted_or_recovered(&mut app, "/art/poster.vectorcraft", recovered);
+        asks(&mut app, "file.save");
+        let request = picker.requests().pop().expect("a Save panel");
+        assert_eq!(request.kind, PickKind::Save);
+        assert_eq!(request.file_name.as_deref(), Some("poster.vectorcraft"), "recovered: {recovered}");
+        assert_eq!(request.directory, Some(PathBuf::from("/art")), "recovered: {recovered}");
+        picker.answer_saved("/art/poster 2.vectorcraft", None);
+        settle(&mut app);
+        assert_eq!(picker.written(), ["/art/poster 2.vectorcraft"], "recovered: {recovered}: {}", app.ui.status);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.path.as_deref(), Some("/art/poster 2.vectorcraft"));
+        assert!(!st.is_dirty() && !st.converted && !st.recovered, "recovered: {recovered}");
+    }
+}
+
+/// Closing a modified converted document: Save Changes' Save asks where to save, and the document
+/// closes once the answer is written (#11305).
+#[test]
+fn save_changes_on_a_converted_document_asks_where_to_save() {
+    let mut app = app();
+    let picker = scripted_sheets(&mut app, false);
+    converted_or_recovered(&mut app, "/art/poster.vectorcraft", false);
+    app.run("file.close", json!({"index": 0})).unwrap();
+    let id = top(&app);
+    answer_dialog(&mut app, id, &[], true);
+    assert_eq!(picker.requests().iter().map(|r| r.kind).collect::<Vec<_>>(), [PickKind::Save], "{}", app.ui.status);
+    picker.answer_saved("/art/poster 2.vectorcraft", None);
+    settle(&mut app);
+    assert_eq!(picker.written(), ["/art/poster 2.vectorcraft"], "{}", app.ui.status);
+    assert!(app.session.documents().is_empty(), "the document closed once it was saved");
 }
 
 /// One whole frame of the app (its logic and its window, then the close path the desktop host runs); `close` presses

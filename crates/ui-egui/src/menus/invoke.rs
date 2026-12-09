@@ -4,10 +4,11 @@ use super::{Value, VectorcraftApp, json};
 /// What a menu click runs: items whose label ends with "…" and that carry default params open a
 /// generic parameter dialog (fields = the defaults) instead of running immediately. A script of the
 /// Scripts folder runs, whatever its name ends with, and so does a proof setup saved in the Proof
-/// Setups folder.
+/// Setups folder. A plug-in command's item runs its command, which opens the plug-in's own dialog.
 pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
     let dialog = label.ends_with('…')
         && p.as_object().is_some_and(|o| !o.is_empty())
+        && !vectorcraft_engine::cmd::plugin::is_command_id(id)
         && !matches!(
             id,
             "effect.dialog"
@@ -55,6 +56,8 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
         crate::dialogs::rearrange_artboards::CMD => crate::dialogs::rearrange_artboards::open(app),
         crate::dialogs::rename_artboards::CMD => crate::dialogs::rename_artboards::open(app),
         crate::dialogs::smart_punctuation::COMMAND => crate::dialogs::smart_punctuation::open(app),
+        // Set Fold Angle… opens on the angle the selected fold lines fold at, and says why while it can change none.
+        crate::addons::packaging::SET_FOLD_ANGLE => crate::addons::packaging::open_dialog(app),
         _ => return None,
     })
 }
@@ -79,6 +82,12 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     // (Recolor Artwork), opens on the art as the gesture left it.
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
+    // So do the plug-ins the launch is still loading, for a command chosen meanwhile that the
+    // engine holds until they install (a plug-in's own command, one that may edit); view commands
+    // and queries go ahead.
+    if vectorcraft_engine::waits_for_plugin_loads(id) {
+        app.session.finish_plugin_loads();
+    }
     // A shortcut or a palette pick on a filter plug-in does nothing while its menu item is dimmed.
     if id == "plugin.dialog" && !enabled(app, id) {
         return;
@@ -90,6 +99,14 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     {
         return;
     }
+    // The Artboard tool's Rearrange (its canvas menu) opens Rearrange for the artboards it lists,
+    // whose OK waits for a click on the canvas.
+    if id == "artboard.rearrange"
+        && let Some(indices) = crate::dialogs::rearrange_artboards::menu_indices(&p)
+    {
+        crate::dialogs::rearrange_artboards::open_selected(app, &indices);
+        return;
+    }
     // Params first: some dialogs' fields take a look through the session (Move's last move).
     if p.as_object().is_none_or(|o| o.is_empty())
         && let Some(opened) = open_menu_dialog(app, id)
@@ -99,8 +116,9 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         }
         return;
     }
-    // A plug-in command with parameters asks for them, from its menu item or its shortcut.
-    if p.as_object().is_none_or(|o| o.is_empty()) && crate::dialogs::plugin::open_command(app, id) {
+    // A plug-in command with parameters asks for them, from its menu item, its shortcut or a
+    // context menu (which gives only `ids`).
+    if crate::dialogs::plugin::open_command(app, id, &p) {
         return;
     }
     if open_view_dialog(app, id, &p) || open_object_dialog(app, id, &p) {
@@ -122,6 +140,21 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         }
         return;
     }
+    // Retype and Find Matching Fonts read the installed fonts off the UI thread, with their
+    // progress; Find more font matches lists what the last search found at once, and before any
+    // search it is a new one.
+    let new_search = match p.get("more") {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
+        Some(serde_json::Value::Bool(true)) => !app.ui.retype.searched,
+        Some(_) => false,
+    };
+    if id == "type.retype" || (id == "retype.find" && new_search) {
+        let r = if id == "type.retype" { crate::retype_runs::start(app, id, p, false) } else { crate::panels::retype::find_in_background(app, &p) };
+        if let Err(e) = r {
+            app.status(e);
+        }
+        return;
+    }
     if let Some(r) = crate::panels::artboards::run_menu_item(app, id, &p) {
         if let Err(e) = r {
             app.status(e);
@@ -138,7 +171,10 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     let r = app.run(id, p);
     app.placing.for_user = false;
     if let Err(e) = r {
-        app.status(e);
+        // The command runner records the status update for Use Profile Defaults.
+        if id != "file.newProfiles.applyDefaults" {
+            app.status(e);
+        }
     } else if matches!(id, "object.pattern.make" | "object.pattern.edit") {
         app.ui.open_panel = Some("patternOptions".into());
     }
@@ -328,6 +364,13 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
                 let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Text Wrap Options", "params": fields}));
             }
             Err(e) => app.status(e.to_string()),
+        }
+        return true;
+    }
+    // Make (Blend): Blend Options on the blend it makes, previewed live; OK makes it.
+    if id == crate::dialogs::blend_options::MAKE_CMD && p.as_object().is_none_or(|o| o.is_empty()) {
+        if let Err(e) = crate::dialogs::blend_options::open_make(app) {
+            app.status(e);
         }
         return true;
     }

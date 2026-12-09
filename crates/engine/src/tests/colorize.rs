@@ -548,7 +548,7 @@ fn flattened_colorized_image_shows_the_art_under_white_pixels() {
     let id = image(&mut s, "gray", gray(false));
     s.edit("Scale image", |d, _| {
         if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
-            im.xf = vectorcraft_geom::Affine::scale(20.0);
+            im.xf = craft_geom::Affine::scale(20.0);
         }
         Ok(())
     })
@@ -560,7 +560,7 @@ fn flattened_colorized_image_shows_the_art_under_white_pixels() {
     options.no_transparency = Some(Default::default());
     options.clip_complex_regions = true;
     let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
-    let region = vectorcraft_geom::Rect::new(0.0, 0.0, 40.0, 20.0);
+    let region = craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0);
     let before = vectorcraft_render::Renderer::new().render_region(doc, region, 1.0, true);
     let after = vectorcraft_render::Renderer::new().render_region(&flat, region, 1.0, true);
     for (x, expected) in [(10, [255, 0, 0]), (30, [0, 0, 255])] {
@@ -776,6 +776,15 @@ fn overprint_black_and_print_fixes_reach_a_colorized_images_color() {
     let v = s.execute("addon.color.printFixes", &json!({"removeWhiteOverprint": true})).unwrap();
     assert_eq!(v["whiteOverprintRemoved"], 1, "{v}");
     assert!(!overprints(&s), "white knocks out again");
+    // A white spot ink is an ink: Remove White Overprint leaves its overprint.
+    s.execute("swatch.new", &json!({"name": "Opaque White", "color": {"c": 0, "m": 0, "y": 0, "k": 0}, "spot": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Opaque White"})).unwrap();
+    s.execute("object.setOverprint", &json!({"fill": true})).unwrap();
+    assert!(overprints(&s), "the spot white overprints");
+    let v = s.execute("addon.color.printFixes", &json!({"removeWhiteOverprint": true})).unwrap();
+    assert_eq!(v["whiteOverprintRemoved"], 0, "{v}");
+    assert!(overprints(&s), "the spot white keeps overprinting");
 }
 
 /// A flattening for a file that writes colorized images in their ink (EPS) keeps the image, and

@@ -2,9 +2,9 @@
 //! (drop shadows, glows, blurs) paint beyond an object: there they reach the object under the
 //! effect, or nothing. Clicks and marquees take art where its geometry effects draw it.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -39,7 +39,7 @@ fn shadow(s: &mut Session, id: NodeId, dx: f64) {
 fn pixel(s: &Session, x: u32, y: u32) -> [u8; 4] {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts).pixel(x, y)
+    vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts).pixel(x, y)
 }
 
 fn press(s: &mut Session, tool: &str, from: (f64, f64), to: (f64, f64), mods: Mods) -> Vec<NodeId> {
@@ -121,7 +121,7 @@ fn a_click_on_an_outer_glow_or_a_gaussian_blur_outside_the_path_selects_what_is_
 fn painted_in(s: &Session, (x0, y0, x1, y1): (u32, u32, u32, u32)) -> Option<(f64, f64)> {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let img = vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let img = vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts);
     (y0..y1)
         .flat_map(|y| (x0..x1).map(move |x| (x, y)))
         .find(|&(x, y)| img.pixel(x, y) != WHITE)
@@ -235,7 +235,7 @@ fn shift_click_direct_selection_and_hover_on_a_drop_shadow_pass_through_it() {
     run(&mut s, "select.set", json!({"ids": [a.0]}));
     let v = ViewInfo::default();
     s.select_tool("selection", v).unwrap();
-    assert_eq!(s.cursor(Point::new(50.0, 50.0), Mods::default(), v), Cursor::Move);
+    assert_eq!(s.cursor(Point::new(50.0, 50.0), Mods::default(), v), Cursor::SelectionMove);
     assert_eq!(s.cursor(Point::new(110.0, 50.0), Mods::default(), v), Cursor::Arrow);
     assert_eq!(s.cursor(Point::new(92.0, 50.0), Mods::default(), v), Cursor::Arrow);
 }

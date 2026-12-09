@@ -18,6 +18,7 @@ use craft::ui::runtime::commands;
 use serde_json::{Value, json};
 
 use crate::file_asks::{self, Owner};
+use crate::i18n::LangExt as _;
 use crate::keymap::{command_of, entry_key, stored, stored_key};
 use crate::menus::Node;
 use crate::shortcut_sheet::PageSize;
@@ -110,6 +111,10 @@ pub struct Entry {
     /// Keyboard Shortcuts adds the key to the entry's name: another entry has the same group and
     /// label ([`distinct_names`]).
     pub shows_key: bool,
+    /// For a plug-in item whose `group` and `label` name the plug-in and its command in the UI
+    /// language from the plug-in's translations: the group and label with the manifest's own text,
+    /// which status and error messages use ([`english_name`]). `None` for every other entry.
+    pub english: Option<(String, String)>,
 }
 
 /// The editor's entries, the Effect menu's effect items and Object › Plug-ins' filter items while
@@ -117,15 +122,20 @@ pub struct Entry {
 pub(crate) struct Snapshot {
     /// The plug-in revision read before the menus were walked.
     pub revision: u64,
+    /// The UI language the menus were walked in, which names plug-in items in a plug-in's own
+    /// translations.
+    pub lang: &'static str,
     pub effects: Arc<[EffectItem]>,
     pub filters: Arc<[FilterItem]>,
     pub entries: Arc<[Entry]>,
 }
 
 /// The entries for the plug-ins installed now: rebuilt when a plug-in is installed or removed, so
-/// a live-effect or filter plug-in installed later has its row, and one removed has none.
+/// a live-effect or filter plug-in installed later has its row, and one removed has none, and when
+/// the UI language changes, so plug-in items show the plug-in's text in it.
 pub(crate) fn snapshot() -> Arc<Snapshot> {
     static LAST: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
+    let lang = crate::i18n::current().code();
     let mut revision = menus::plugin_revision();
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // A test's walk hook runs even when a snapshot of this revision is already stored.
@@ -138,13 +148,13 @@ pub(crate) fn snapshot() -> Arc<Snapshot> {
     };
     #[cfg(not(test))]
     let hooked = false;
-    if let Some(s) = last.filter(|s| s.revision == revision && !hooked) {
+    if let Some(s) = last.filter(|s| s.revision == revision && s.lang == lang && !hooked) {
         return s;
     }
     // When a plug-in is installed or removed during the walk, the entries may not match
     // `revision`, and the keymap cached for it would lack rows or hold extra ones. The menus are
     // walked again at the new revision, and a snapshot that still doesn't match is not cached.
-    let mut s = build_snapshot(revision);
+    let mut s = build_snapshot(revision, lang);
     for _ in 0..8 {
         let now = menus::plugin_revision();
         if now == revision {
@@ -156,13 +166,14 @@ pub(crate) fn snapshot() -> Arc<Snapshot> {
             return s;
         }
         revision = now;
-        s = build_snapshot(revision);
+        s = build_snapshot(revision, lang);
     }
     s
 }
 
-/// The snapshot of the menus as they are now, under plug-in revision `revision`.
-fn build_snapshot(revision: u64) -> Arc<Snapshot> {
+/// The snapshot of the menus as they are now, under plug-in revision `revision`, walked in UI
+/// language `lang`.
+fn build_snapshot(revision: u64, lang: &'static str) -> Arc<Snapshot> {
     // Built without the lock held: the Effect menu is walked anew.
     #[cfg(test)]
     if let Some(f) = tests::WHILE_WALKING.take() {
@@ -180,6 +191,7 @@ fn build_snapshot(revision: u64) -> Arc<Snapshot> {
             group: e.group.clone(),
             is_tool: false,
             shows_key: false,
+            english: vectorcraft_plugins::effect::plugin_id(&e.effect).and_then(|id| own_plugin_text(id, lang, &e.group, &e.label)),
         }))
         .chain(filters.iter().map(|f| Entry {
             key: format!("plugin:{}", f.id),
@@ -187,18 +199,53 @@ fn build_snapshot(revision: u64) -> Arc<Snapshot> {
             group: f.group.clone(),
             is_tool: false,
             shows_key: false,
+            english: own_plugin_text(&f.id, lang, &f.group, &f.label),
         }))
-        .chain(vectorcraft_engine::cmd::plugin::command_specs().into_iter().map(|c| Entry {
-            key: c.id.into(),
-            label: c.label.into(),
-            group: c.menu.join(" › "),
-            is_tool: false,
-            shows_key: false,
+        .chain(vectorcraft_engine::cmd::plugin::command_specs().into_iter().map(|c| {
+            // A plug-in command's label and its plug-in's name in `lang`, as its menu shows them. A
+            // command placed in another menu keeps that menu's path.
+            let own = (c.menu.join(" › "), c.label.to_string());
+            let (label, group) = match vectorcraft_engine::cmd::plugin::command_of(c.id) {
+                Some((plugin, command)) if vectorcraft_engine::cmd::plugin::placed_menu(&plugin, &command).is_some() => {
+                    (plugin.manifest().shown_command_menu_label(&command, lang), own.0.clone())
+                }
+                Some((plugin, command)) => {
+                    let m = plugin.manifest();
+                    let path: Vec<String> = c.menu.iter().take(2).map(|s| s.to_string()).chain([m.shown_name(lang)]).collect();
+                    (m.shown_command_label(&command, lang), path.join(" › "))
+                }
+                None => (own.1.clone(), own.0.clone()),
+            };
+            let english = (own != (group.clone(), label.clone())).then_some(own);
+            Entry { key: c.id.into(), label, group, is_tool: false, shows_key: false, english }
         }))
         .chain(tail.iter().cloned())
         .collect();
     distinct_names(&mut entries);
-    Arc::new(Snapshot { revision, effects, filters, entries: entries.into() })
+    Arc::new(Snapshot { revision, lang, effects, filters, entries: entries.into() })
+}
+
+/// The group and label of plug-in `id`'s menu item, shown as `group` and `label` in UI language
+/// `lang`, with the manifest's own name in place of the name its translations give there
+/// ([`Entry::english`]); `None` when no such plug-in is installed or `lang` shows its own name.
+fn own_plugin_text(id: &str, lang: &str, group: &str, label: &str) -> Option<(String, String)> {
+    use vectorcraft_plugins::permissions;
+    let plugin = vectorcraft_plugins::registry::get(id)?;
+    let m = plugin.manifest();
+    let (shown, own) = (m.shown_name(lang), permissions::display_text(m.name.trim(), permissions::MAX_SHOWN_NAME));
+    if shown == own {
+        return None;
+    }
+    // A plug-in with commands of its own has a submenu named after it.
+    let parts: Vec<&str> = group.split(" › ").collect();
+    let submenu = matches!(parts.as_slice(), ["Object" | "Effect", "Plug-ins", name, ..] if *name == shown);
+    let group = parts.iter().enumerate().map(|(i, s)| if submenu && i == 2 { own.as_str() } else { *s }).collect::<Vec<_>>().join(" › ");
+    let label = match label.strip_prefix(shown.as_str()) {
+        Some(rest) if own.ends_with('…') => format!("{own}{}", rest.trim_start_matches('…')),
+        Some(rest) => format!("{own}{rest}"),
+        None => label.to_string(),
+    };
+    Some((group, label))
 }
 
 /// Every tool, command and panel the editor can give a shortcut; [`listed`] says which it lists.
@@ -212,7 +259,14 @@ fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
     static E: OnceLock<(Vec<Entry>, Vec<Entry>)> = OnceLock::new();
     E.get_or_init(|| {
         let mut v: Vec<Entry> = vectorcraft_tools::catalog::all_tools()
-            .map(|t| Entry { key: format!("tool:{}", t.id), label: t.label.to_string(), group: "Tools".into(), is_tool: true, shows_key: false })
+            .map(|t| Entry {
+                key: format!("tool:{}", t.id),
+                label: t.label.to_string(),
+                group: "Tools".into(),
+                is_tool: true,
+                shows_key: false,
+                english: None,
+            })
             .collect();
         let mut seen = HashSet::new();
         // The commands listed only because an item of the menu bar runs them as a key press would
@@ -226,8 +280,8 @@ fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
             if !own {
                 by_the_menu_bar.insert(c.id);
             }
-            let group = if c.menu.is_empty() { id_group(c.id) } else { c.menu.join(" › ") };
-            v.push(Entry { key: c.id.into(), label: c.label.into(), group, is_tool: false, shows_key: false });
+            let group = command_group(c.id, c.menu);
+            v.push(Entry { key: c.id.into(), label: c.label.into(), group, is_tool: false, shows_key: false, english: None });
         }
         v.extend(crate::state::all_panels().map(|(id, label)| Entry {
             key: format!("panel:{id}"),
@@ -235,6 +289,7 @@ fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
             group: "Window".into(),
             is_tool: false,
             shows_key: false,
+            english: None,
         }));
         // Each effect of the Effect menu comes next, by its own key (#3296): see [`snapshot`].
         let mut tail = vec![];
@@ -246,28 +301,37 @@ fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
             if !own {
                 by_the_menu_bar.insert(id);
             }
-            tail.push(Entry { key: id.to_string(), label: label.to_string(), group: id_group(id), is_tool: false, shows_key: false });
+            tail.push(Entry {
+                key: id.to_string(),
+                label: label.to_string(),
+                group: command_group(id, &[]),
+                is_tool: false,
+                shows_key: false,
+                english: None,
+            });
         }
         // A command listed only because an item of the menu bar runs it can have the group and
         // label of another entry. When that entry is an engine command that no item of the menu bar
-        // runs, the command the item runs keeps the name and the other entry is shown in the group
-        // of its id: File › Export Selection… runs `file.exportSelection`, as the menu item does,
-        // and `document.exportSelection` shows as Document › Export Selection…. Otherwise the
-        // command is left out: Window › Learn stays the Learn panel's entry. Entries that still
-        // have the same name, plug-ins included, are given names of their own by
-        // [`distinct_names`].
+        // runs, the command the item runs keeps the name and the other entry is shown in its own
+        // group ([`own_group`]): File › Export Selection… runs `file.exportSelection`, as the menu
+        // item does, and `document.exportSelection` shows as Document › Export Selection…. When
+        // that is the group the other entry has already, both are listed: Object › Expand… runs
+        // the Expand dialog, and `object.expand` shows its key. Otherwise the command is left out:
+        // Window › Learn stays the Learn panel's entry. Entries that still have the same name,
+        // plug-ins included, are given names of their own by [`distinct_names`].
         let name = |e: &Entry| (e.group.clone(), e.label.clone());
-        let new_names: HashSet<_> = v.iter().chain(&tail).filter(|e| by_the_menu_bar.contains(e.key.as_str())).map(name).collect();
-        for e in v.iter_mut().chain(tail.iter_mut()) {
-            if new_names.contains(&name(e))
-                && !by_the_menu_bar.contains(e.key.as_str())
+        let movable = |e: &Entry| {
+            !by_the_menu_bar.contains(e.key.as_str())
                 && vectorcraft_engine::find_command(&e.key).is_some()
                 && !menu_bar_items().contains_key(e.key.as_str())
-            {
-                e.group = id_group(&e.key);
+        };
+        let new_names: HashSet<_> = v.iter().chain(&tail).filter(|e| by_the_menu_bar.contains(e.key.as_str())).map(name).collect();
+        for e in v.iter_mut().chain(tail.iter_mut()) {
+            if new_names.contains(&name(e)) && movable(e) {
+                e.group = own_group(&e.key);
             }
         }
-        let names: HashSet<_> = v.iter().chain(&tail).filter(|e| !by_the_menu_bar.contains(e.key.as_str())).map(name).collect();
+        let names: HashSet<_> = v.iter().chain(&tail).filter(|e| !by_the_menu_bar.contains(e.key.as_str()) && !movable(e)).map(name).collect();
         let keep = |e: &Entry| !by_the_menu_bar.contains(e.key.as_str()) || !names.contains(&name(e));
         v.retain(keep);
         tail.retain(keep);
@@ -374,15 +438,19 @@ fn build_filter_items() -> Vec<FilterItem> {
     out
 }
 
-/// Entry `e`'s label in the UI language. A plug-in's own name is not translated.
+/// Entry `e`'s label in the UI language. A plug-in's own name and its commands' labels, already in
+/// the UI language from the plug-in's translations, are not translated again.
 pub(crate) fn shown_label(e: &Entry) -> &str {
-    let plugin = e.key.starts_with("plugin:") || e.key.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id).is_some();
+    let plugin = e.key.starts_with("plugin:")
+        || vectorcraft_engine::cmd::plugin::is_command_id(&e.key)
+        || e.key.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id).is_some();
     if plugin { &e.label } else { tl!(&e.label) }
 }
 
-/// A menu path in the UI language, one segment at a time.
+/// A menu path in the UI language, one segment at a time; a plug-in's name after Object › Plug-ins
+/// or Effect › Plug-ins stays as the plug-in gives it ([`crate::dialogs::plugin::translate_path`]).
 pub(crate) fn shown_group(group: &str) -> String {
-    group.split(" › ").map(|s| tl!(s)).collect::<Vec<_>>().join(" › ")
+    crate::dialogs::plugin::translate_path(group, |s| tl!(s))
 }
 
 /// How Keyboard Shortcuts names entry `e`: a tool by its label, the others after their menu, and
@@ -391,9 +459,13 @@ pub(crate) fn shown_name(e: &Entry) -> String {
     name_of(e, &shown_group(&e.group), shown_label(e))
 }
 
-/// [`shown_name`] in English, for a status or error message, which is translated when shown.
+/// [`shown_name`] in English, for a status or error message, which is translated when shown; a
+/// plug-in item by its manifest's own text ([`Entry::english`]).
 fn english_name(e: &Entry) -> String {
-    name_of(e, &e.group, &e.label)
+    match &e.english {
+        Some((group, label)) => name_of(e, group, label),
+        None => name_of(e, &e.group, &e.label),
+    }
 }
 
 /// Entry `e`'s name with its group and label as `group` and `label`.
@@ -401,6 +473,115 @@ fn name_of(e: &Entry, group: &str, label: &str) -> String {
     let name = if e.is_tool || e.group.is_empty() { label.to_string() } else { format!("{group} › {label}") };
     if e.shows_key { format!("{name} ({})", e.key) } else { name }
 }
+
+/// The group of command `id`, whose menu path is `menu`: that path, or for a command no menu holds
+/// the menu path of the item of the menu bar that runs it ([`menu_bar_path`]: Recolor Artwork…
+/// goes under Edit › Edit Colors), or else [`own_group`].
+fn command_group(id: &str, menu: &[&str]) -> String {
+    if !menu.is_empty() {
+        return menu.join(" › ");
+    }
+    menu_bar_path(id).map_or_else(|| own_group(id), str::to_string)
+}
+
+/// The group of a command that neither a menu nor an item of the menu bar holds: the menu path the
+/// items of the menu bar that run the commands of its id's first two parts share (Remove Corners
+/// goes under Object › Plug-ins › Path Precision Tools with Set Corners), else its [`GROUPS`]
+/// entry, else [`id_group`].
+fn own_group(id: &str) -> String {
+    if let Some(path) = family_path(id) {
+        return path.to_string();
+    }
+    GROUPS
+        .iter()
+        .find(|(key, _)| if key.ends_with('.') { id.starts_with(key) } else { id == *key })
+        .map_or_else(|| id_group(id), |(_, g)| g.to_string())
+}
+
+/// The one menu path of the items of the menu bar that run the other commands whose id starts with
+/// the first two parts of an id of three or more parts (`addon.pathtools.`).
+fn family_path(id: &str) -> Option<&'static str> {
+    let mut parts = id.splitn(3, '.');
+    let (Some(a), Some(b), Some(_)) = (parts.next(), parts.next(), parts.next()) else { return None };
+    let prefix = format!("{a}.{b}.");
+    let mut paths = menu_bar_paths().keys().filter(|k| k.starts_with(&prefix) && k.as_str() != id).filter_map(|k| menu_bar_path(k));
+    let first = paths.next()?;
+    paths.all(|p| p == first).then_some(first)
+}
+
+/// The groups of the commands of Keyboard Shortcuts that no menu holds and whose id's first part
+/// is no name: (id, or the start of ids when it ends with `.`; group). A panel's commands go under
+/// the panel's Window menu item (Window › Layers), and a dialog's under the menu or panel that
+/// opens it.
+const GROUPS: &[(&str, &str)] = &[
+    ("addon.", "Object › Plug-ins"),
+    ("app.", "Application"),
+    ("css.", "Window › CSS Properties"),
+    ("docInfo.", "Window › Document Info"),
+    ("imageTrace.", "Window › Image Trace"),
+    ("livePaint.", "Object › Live Paint"),
+    ("plugin.", "Object › Plug-ins"),
+    ("svgFilter.", "SVG Filters"),
+    ("svgInteractivity.", "Window › SVG Interactivity"),
+    ("threeD.", "Window › 3D and Materials"),
+    ("ui.action.", "Window › Actions"),
+    ("ui.actionSet.", "Window › Actions"),
+    ("ui.blendOptions", "Window › Properties"),
+    ("ui.brushObjectOptions", "Window › Brushes"),
+    ("ui.brushOptions", "Window › Brushes"),
+    ("ui.bulletsAndNumbering", "Window › Paragraph"),
+    ("ui.colorGroupOptions", "Window › Swatches"),
+    ("ui.colorGuideOptions", "Window › Color Guide"),
+    ("ui.colorPicker", "Color"),
+    ("ui.colorRgbPercent", "Window › Color"),
+    ("ui.conceptVector.", "Window › Concept to Vector"),
+    ("ui.corners", "Window › Transform"),
+    ("ui.cutDryRun", "File › Cut"),
+    ("ui.dialogReset", "Dialogs"),
+    ("ui.dxfOptionsDialog", "File"),
+    ("ui.epsOptionsDialog", "File"),
+    ("ui.fileInfoDialog", "File"),
+    ("ui.findAndReplace", "Window › Properties"),
+    ("ui.findFontsInFolder", "Type"),
+    ("ui.hpglOptionsDialog", "File"),
+    ("ui.hyphenation", "Window › Paragraph"),
+    ("ui.javascriptFilesDialog", "Window › SVG Interactivity"),
+    ("ui.justification", "Window › Paragraph"),
+    ("ui.layerOptions", "Window › Layers"),
+    ("ui.layersPanelOptions", "Window › Layers"),
+    ("ui.loadAllStyles", "Window › Character Styles"),
+    ("ui.loadCharStyles", "Window › Character Styles"),
+    ("ui.loadParaStyles", "Window › Paragraph Styles"),
+    ("ui.missingFontsDialog", "Type"),
+    ("ui.newArtboard", "Window › Artboards"),
+    ("ui.newBrush", "Window › Brushes"),
+    ("ui.newCharStyle", "Window › Character Styles"),
+    ("ui.newColorGroup", "Window › Swatches"),
+    ("ui.newLayer", "Window › Layers"),
+    ("ui.newParaStyle", "Window › Paragraph Styles"),
+    ("ui.newSwatch", "Window › Swatches"),
+    ("ui.perspectivePlane", "View › Perspective Grid"),
+    ("ui.perspectiveUserPreset1.", "View › Perspective Grid › One Point Perspective"),
+    ("ui.perspectiveUserPreset2.", "View › Perspective Grid › Two Point Perspective"),
+    ("ui.perspectiveUserPreset3.", "View › Perspective Grid › Three Point Perspective"),
+    ("ui.placementOptionsDialog", "Window › Links"),
+    ("ui.rasterEffectsSettingsDialog", "Effect"),
+    ("ui.recolorRedo", "Edit › Edit Colors › Recolor Artwork"),
+    ("ui.recolorUndo", "Edit › Edit Colors › Recolor Artwork"),
+    ("ui.relinkDialog", "Window › Links"),
+    ("ui.rename", "Window › Layers"),
+    ("ui.retype", "Window › Properties"),
+    ("ui.sampleScreenColor", "Color"),
+    ("ui.savePdfDialog", "File"),
+    ("ui.shortcutImportDialog", "Shortcuts"),
+    ("ui.simplifyAuto", "Object › Path › Simplify"),
+    ("ui.simplifyMoreOptions", "Object › Path › Simplify"),
+    ("ui.smoothAuto", "Object › Path › Smooth"),
+    ("ui.spotColors", "Window › Swatches"),
+    ("ui.symbolOptions", "Window › Symbols"),
+    ("ui.tateChuYokoSettings", "Window › Character"),
+    ("ui.warichuSettings", "Window › Character"),
+];
 
 /// The group of a command no menu holds: the first part of its id, capitalised (`edit.x` → "Edit").
 fn id_group(id: &str) -> String {
@@ -410,7 +591,7 @@ fn id_group(id: &str) -> String {
 
 /// Gives entries that have the same group and label names of their own, and leaves the others as
 /// they are. It runs on the whole snapshot, plug-ins included, after [`fixed_entries`] has shown an
-/// engine command in the group of its id or left out a command listed only because an item of the
+/// engine command in its own group ([`own_group`]) or left out a command listed only because an item of the
 /// menu bar runs it:
 /// 1. A command that an item of the menu bar runs, as a key press would run it, is shown under
 ///    that item's menu path ([`menu_bar_path`]): the four Other Library… commands go under Window ›
@@ -425,8 +606,13 @@ fn distinct_names(entries: &mut [Entry]) {
     // The entries of each name that more than one entry has.
     fn shared(entries: &[Entry]) -> Vec<Vec<usize>> {
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        // A plug-in item counts under the name it shows and under its manifest's own name.
         for (i, e) in entries.iter().enumerate() {
-            by_name.entry(english_name(e)).or_default().push(i);
+            let (shown, english) = (name_of(e, &e.group, &e.label), english_name(e));
+            if english != shown {
+                by_name.entry(english).or_default().push(i);
+            }
+            by_name.entry(shown).or_default().push(i);
         }
         by_name.into_values().filter(|list| list.len() > 1).collect()
     }
@@ -614,6 +800,29 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "type.ruby",
 ];
 
+/// UI commands with no default key, no menu bar item and a params doc whose fields are all optional
+/// that a key press can run with no params: each opens its dialog for the selection, the current
+/// item or the panel's selection, or reports in the status bar why it cannot. Rename names the
+/// selection, Color Picker… opens for the proxy in front, Brush Options… for the selected path's
+/// brush, and Layer Options for the highlighted rows.
+pub(crate) const KEY_ONLY_UI: [&str; 15] = [
+    "ui.rename",
+    "ui.colorPicker",
+    "ui.newSwatch",
+    "ui.newColorGroup",
+    "ui.colorGroupOptions",
+    "ui.newBrush",
+    "ui.brushOptions",
+    "ui.layerOptions",
+    "ui.corners",
+    "ui.placementOptionsDialog",
+    "ui.relinkDialog",
+    "ui.perspectivePlane",
+    "ui.bulletsAndNumbering",
+    "ui.missingFontsDialog",
+    "ui.findFontsInFolder",
+];
+
 /// The (label, params) of each menu bar item, by command id.
 fn menu_bar_items() -> &'static HashMap<String, Vec<(String, Value)>> {
     static ITEMS: OnceLock<HashMap<String, Vec<(String, Value)>>> = OnceLock::new();
@@ -666,8 +875,9 @@ pub(crate) fn menu_target(id: &str) -> Option<(String, Value)> {
 /// Is `key` a command with no default shortcut that a key press can't run: no item of the menu
 /// bar runs it without params or with one set of params ([`menu_target`]), it opens no dialog when
 /// run without them (as the Variables panel's commands do), and it is a query, whose answer a key
-/// press drops (Select All Unused), a command of [`NEEDS_A_PARAM`], or a menu command whose params
-/// doc names a field a call must give (File › Document Setup › Units, `{units}`)?
+/// press drops (Select All Unused), a command of [`NEEDS_A_PARAM`], or a command whose params doc
+/// names a field a call must give, with a menu path (File › Document Setup › Units, `{units}`) or
+/// without one (Close Path, `{id}`)?
 pub(crate) fn needs_a_value(key: &str) -> bool {
     static KEYS: OnceLock<HashSet<&'static str>> = OnceLock::new();
     KEYS.get_or_init(|| {
@@ -677,7 +887,7 @@ pub(crate) fn needs_a_value(key: &str) -> bool {
                 c.shortcut.is_none()
                     && !a_menu_bar_item_runs(c.id, c.params)
                     && !crate::dialogs::variables::opens(c.id)
-                    && (!c.journal || NEEDS_A_PARAM.contains(&c.id) || (!c.menu.is_empty() && names_a_required_field(c.params)))
+                    && (!c.journal || NEEDS_A_PARAM.contains(&c.id) || names_a_required_field(c.params))
             })
             .map(|c| c.id)
             .collect()
@@ -694,6 +904,16 @@ fn a_menu_bar_item_runs(id: &str, params: &str) -> bool {
         || menu_target(id).is_some_and(|(target, _)| target != id || !names_a_required_field(params))
 }
 
+/// Is `id` a UI command that fails when it runs with no params: its params doc names a field a call
+/// must give, no item of the menu bar runs it ([`a_menu_bar_item_runs`]), and a key press does not
+/// run it on its own ([`ui_listed_on_its_own`])? `toolbar.addTool` needs a `tool`.
+pub(crate) fn ui_command_needs_params(id: &str) -> bool {
+    crate::menus::UI_COMMANDS
+        .iter()
+        .find(|c| c.0 == id)
+        .is_some_and(|c| names_a_required_field(c.3) && !a_menu_bar_item_runs(c.0, c.3) && !ui_listed_on_its_own(c.0, c.2, c.3))
+}
+
 /// Is engine command `c` listed in Edit › Keyboard Shortcuts whether or not an item of the menu bar
 /// runs it? A command with a menu path of its own is. One without (a panel menu item) is when a key
 /// alone can run it: it has a default key, or it is an undoable command, not an alias, whose params
@@ -704,11 +924,11 @@ fn listed_on_its_own(c: &vectorcraft_engine::CommandSpec) -> bool {
 
 /// Is UI command `id` (default key `sc`, params doc `params`) listed in Edit › Keyboard Shortcuts
 /// whether or not an item of the menu bar runs it? It is when it has a default key or a params doc
-/// of `{}` or `{path…}`. Rename has no default key, and a key press names the selection: it needs
-/// no `id`. Color Picker… has no default key either, and a key press opens it for the proxy in
-/// front.
+/// of `{}` or `{path?…}`, where a call with no path picks a file, or is one of [`KEY_ONLY_UI`]. A
+/// params doc of `{path}` or `{path: …}` (Save Summary…, a Scripts folder script) needs a path, so a
+/// key press alone can't run it.
 fn ui_listed_on_its_own(id: &str, sc: &str, params: &str) -> bool {
-    !sc.is_empty() || params.starts_with("{}") || params.starts_with("{path") || id == "ui.rename" || id == "ui.colorPicker"
+    !sc.is_empty() || params.starts_with("{}") || params.starts_with("{path?") || KEY_ONLY_UI.contains(&id)
 }
 
 /// Does a menu bar item run the command with no params, so that it does what its label says and opens
@@ -789,6 +1009,16 @@ fn outside_marks<'a>(text: &'a str, marks: &'static [char]) -> impl Iterator<Ite
 
 pub fn entry(key: &str) -> Option<Entry> {
     entries().iter().find(|e| e.key == key).cloned()
+}
+
+/// The group and label of plug-in item `key` (`plugin:<id>` or `effect:<id>`) with the manifest's
+/// own text, when the item shows the plug-in's name in the UI language from its translations
+/// ([`Entry::english`]); `None` for every other entry.
+pub(crate) fn own_plugin_text_of(key: &str) -> Option<(String, String)> {
+    if !key.starts_with("plugin:") && !key.starts_with("effect:") {
+        return None;
+    }
+    entries().iter().find(|e| e.key == key).and_then(|e| e.english.clone())
 }
 
 /// Reads a set in the `vectorcraft-shortcuts` form earlier versions wrote: its name (an earlier
@@ -977,7 +1207,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
     let prefs = &app.session.prefs;
     let hold = HoldSetting::new(prefs.hold_shortcuts, prefs.key_hold_delay(), min..=max);
     app.shortcuts_dialog = Some(ShortcutsDialogState {
-        state: DialogState::new().with_tab("tools"),
+        state: DialogState::new(),
         keymap: None,
         window: None,
         hold,
@@ -991,11 +1221,19 @@ fn is_tool(def: &CommandDef) -> bool {
     matches!(def.kind, CommandKind::Tool { .. })
 }
 
-/// The app's rule for the keys a command takes: a tool's shortcut is one key, alone or with Shift.
+/// A tool of the Tools panel: a tool in the app's scope. The tools of a workspace's own dialog
+/// (Content-Aware Fill, Liquify, Select and Mask, Vanishing Point and others) are scoped to that dialog, and neither tab lists them.
+fn is_app_tool(def: &CommandDef) -> bool {
+    is_tool(def) && def.scope.is_app()
+}
+
+/// The app's rule for the keys a command takes: a tool's shortcut is one key, alone or with Shift,
+/// or the tool's own default (the Quick Pen's Alt+P).
 fn accept(def: &CommandDef, binding: &Binding) -> Result<(), String> {
     let t = binding.trigger;
     let one_key = matches!(t.press, PressKind::Single) && !(t.chord.mods.cmd || t.chord.mods.ctrl || t.chord.mods.alt);
-    if is_tool(def) && !t.is_hold() && !one_key {
+    let own_default = def.defaults.iter().any(|d| d.trigger == t);
+    if is_tool(def) && !t.is_hold() && !one_key && !own_default {
         Err(tl!("tool shortcuts must be a single key (optionally with Shift)").to_string())
     } else {
         Ok(())
@@ -1007,7 +1245,8 @@ fn accept(def: &CommandDef, binding: &Binding) -> Result<(), String> {
 fn options() -> Options {
     Options::default().with(|o| {
         o.area_tabs = true;
-        o.areas = vec![Area::new("tools", "Tools", is_tool), Area::new("menu", MENU_COMMANDS, |def| !is_tool(def))];
+        o.own_areas = true;
+        o.areas = vec![Area::new("tools", "Tools", is_app_tool), Area::new("menu", MENU_COMMANDS, |def| !is_tool(def))];
         o.summary = false;
         o.accept = Some(Box::new(accept));
         o.import_formats = vec![Format::new("kys", "Shortcut set", &["kys"]), Format::new("json", "VectorCraft shortcut set", &["json"])];
@@ -1141,9 +1380,20 @@ fn with_set_at(app: &mut VectorcraftApp, path: &str, then: SetReader) -> Result<
     if crate::dialogs::shortcut_import::is_kys(path) {
         return crate::dialogs::shortcut_import::command(app, &json!({ "path": path }));
     }
-    let read = app.services.read.as_ref().ok_or("no file reader")?;
-    let bytes = read(path)?;
+    let bytes = match (&app.services.read_head, &app.services.read) {
+        (Some(read), _) => read(path, (craft::keymap::MAX_EXPORT_BYTES + 1).max(vectorcraft_engine::cmd::shortcutset::READ_LIMIT))?,
+        (None, Some(read)) => read(path)?,
+        _ => return Err("no file reader".into()),
+    };
     then(app, path, &bytes)
+}
+
+/// Bound the original JSON file before parsing or serializing its normalized form.
+fn shortcut_json(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() > craft::keymap::MAX_EXPORT_BYTES {
+        return Err(craft::keymap::ProfileError::TooLarge.to_string());
+    }
+    serde_json::from_slice(bytes).map_err(|e| e.to_string())
 }
 
 /// The dialog's Import…: a set another app saved as text opens its review; a JSON set waits for
@@ -1155,7 +1405,7 @@ fn import_into_dialog(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Res
     if crate::dialogs::shortcut_import::is_text_set(name, bytes) {
         return crate::dialogs::shortcut_import::open(app, name, bytes);
     }
-    let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let v = shortcut_json(bytes)?;
     let text = keymap_json(&v)?;
     if let Some(open) = app.shortcuts_dialog.as_mut() {
         open.pending_import = Some(text);
@@ -1455,29 +1705,49 @@ fn export_text(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     let shown = format.unwrap_or(TextFormat::Text);
     if !crate::io::is_web(app) {
-        let offered: Vec<TextFormat> = format.map_or_else(|| TextFormat::ALL.to_vec(), |f| vec![f]);
-        let request = offered.iter().fold(PickRequest::save(SHORTCUT_SETS).file_name(shown.file_name()), |r, f| f.filter(r));
-        let (km, set) = (keymap.clone(), name.clone());
-        let asked = file_asks::ask(app, request, Owner::Free, move |app, picked| {
-            let Picked::Saved { path, file_type } = picked else { return Err("cancelled".into()) };
-            let answer = path.to_string_lossy().into_owned();
-            let typed = file_type.and_then(|i| offered.get(i)).copied();
-            let picked = format.unwrap_or_else(|| TextFormat::picked(&answer, typed.map(TextFormat::extension)));
-            // The format that `format` names, or that the dialog reports as the type picked, gives
-            // the name its extension. A file already at a path changed that way, which the dialog
-            // did not check, is replaced only after asking.
-            let path = if format.is_some() || typed.is_some() { TextFormat::with_extension(&answer, picked) } else { answer.clone() };
-            if path != answer && std::path::Path::new(&path).exists() {
-                let to = path.clone();
-                return Ok(file_asks::ask_replace(app, &path, &answer, move |app| write_text_file(app, &km, &set, picked, page, Some(to))));
-            }
-            write_text_file(app, &km, &set, picked, page, Some(path))
-        });
+        let asked = ask_text_file(app, format, (shown.file_name(), None), keymap.clone(), name.clone(), page);
         if !asked.is_null() {
             return Ok(asked);
         }
     }
     write_text_file(app, &keymap, &name, shown, page, None)
+}
+
+/// Export Text's save panel, suggesting `file` in `folder` (the last folder used when `None`) and
+/// offering the file type `format` names, or every one. The answer is written as [`export_text`]
+/// says; an answer in the document portal that would be written under another name opens the panel
+/// again with that name in the answer's folder, for the picked format.
+fn ask_text_file(
+    app: &mut VectorcraftApp,
+    format: Option<TextFormat>,
+    (file, folder): (String, Option<std::path::PathBuf>),
+    km: Keymap,
+    set: String,
+    page: PageSize,
+) -> Value {
+    let offered: Vec<TextFormat> = format.map_or_else(|| TextFormat::ALL.to_vec(), |f| vec![f]);
+    let mut request = offered.iter().fold(PickRequest::save(SHORTCUT_SETS).file_name(file), |r, f| f.filter(r));
+    if let Some(folder) = folder {
+        request = request.directory(folder);
+    }
+    file_asks::ask(app, request, Owner::Free, move |app, picked| {
+        let Picked::Saved { path, file_type } = picked else { return Err("cancelled".into()) };
+        let answer = path.to_string_lossy().into_owned();
+        let typed = file_type.and_then(|i| offered.get(i)).copied();
+        let picked = format.unwrap_or_else(|| TextFormat::picked(&answer, typed.map(TextFormat::extension)));
+        // The format that `format` names, or that the dialog reports as the type picked, gives
+        // the name its extension. A file already at a path changed that way, which the dialog
+        // did not check, is replaced only after asking.
+        let path = if format.is_some() || typed.is_some() { TextFormat::with_extension(&answer, picked) } else { answer.clone() };
+        if let Some(again) = crate::io::save::portal_ask_again(app, &answer, &path) {
+            return Ok(ask_text_file(app, Some(picked), again, km, set, page));
+        }
+        if path != answer && std::path::Path::new(&path).exists() {
+            let to = path.clone();
+            return Ok(file_asks::ask_replace(app, &path, &answer, move |app| write_text_file(app, &km, &set, picked, page, Some(to))));
+        }
+        write_text_file(app, &km, &set, picked, page, Some(path))
+    })
 }
 
 /// Writes Export Text's file to `path`; with none, downloads it, or returns it.
@@ -1523,7 +1793,7 @@ fn import_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Result<Va
     if crate::dialogs::shortcut_import::is_text_set(name, bytes) {
         return crate::dialogs::shortcut_import::open(app, name, bytes);
     }
-    let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let v = shortcut_json(bytes)?;
     import_set(app, &v)
 }
 
@@ -1558,7 +1828,6 @@ pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::LangExt as _;
     use craft::keymap::Scopes;
 
     /// Runs `f` again until no plug-in was installed or removed while it ran, and returns what it
@@ -1628,6 +1897,84 @@ mod tests {
         written
     }
 
+    fn imported_json() -> Vec<u8> {
+        br#"{"format":"vectorcraft-shortcuts","version":1,"set":"Studio","overrides":{}}"#.to_vec()
+    }
+
+    /// A valid set padded past the shared file limit must not become acceptable after JSON
+    /// normalization. The real dialog's browser pick leaves its draft and saved preferences alone.
+    #[test]
+    fn the_shortcut_dialog_refuses_oversized_browser_json_before_normalization() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use craft::ui::testing::{Fixture, Room};
+
+        let (mut app, _) = app();
+        open(&mut app);
+        let prefs = serde_json::to_value(&app.session.prefs).unwrap();
+        let overrides = app.shortcut_overrides.clone();
+        let saved = app.ui.shortcut_sets.clone();
+        let app = Rc::new(RefCell::new(app));
+        let shown = Rc::clone(&app);
+        let mut fixture = Fixture::new(move |ui| show(&mut shown.borrow_mut(), ui));
+        fixture.in_room(Room::Window);
+        app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
+        let picker = crate::tests::picks::scripted(&mut app.borrow_mut());
+        fixture.settle();
+        let import = fixture.by_label("Import…").expect("the shortcut dialog's Import button");
+        fixture.click(&import).settle();
+        assert_eq!(picker.requests().len(), 1);
+        let mut large = imported_json();
+        large.resize(craft::keymap::MAX_EXPORT_BYTES + 1, b' ');
+        picker.answer_contents(&[("Studio.json", &large)]);
+        crate::file_asks::poll(&mut app.borrow_mut());
+        {
+            let app = app.borrow();
+            assert!(app.ui.status.contains("shortcut set file too large"), "{}", app.ui.status);
+            let draft = app.shortcuts_dialog.as_ref().unwrap();
+            assert!(draft.pending_import.is_none());
+            assert_eq!(app.shortcut_overrides, overrides);
+            assert_eq!(serde_json::to_value(&app.ui.shortcut_sets).unwrap(), serde_json::to_value(&saved).unwrap());
+            assert_eq!(serde_json::to_value(&app.session.prefs).unwrap(), prefs);
+        }
+        fixture.settle();
+        let import = fixture.by_label("Import…").unwrap();
+        fixture.click(&import).settle();
+        picker.answer_contents(&[("Studio.json", &imported_json())]);
+        crate::file_asks::poll(&mut app.borrow_mut());
+        assert!(app.borrow().shortcuts_dialog.as_ref().unwrap().pending_import.is_some(), "a small set still reaches the draft");
+    }
+
+    /// Direct automation uses the same raw-file bound and a bounded native read when available.
+    #[test]
+    fn shortcut_import_refuses_oversized_native_json_and_accepts_small_json() {
+        let (mut app, _) = app();
+        let prefs = serde_json::to_value(&app.session.prefs).unwrap();
+        let saved = serde_json::to_value(&app.ui.shortcut_sets).unwrap();
+        let requested = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = requested.clone();
+        app.services.read = Some(Box::new(|_| panic!("a bounded reader is available")));
+        app.services.read_head = Some(Box::new(move |path, cap| {
+            seen.set(cap);
+            let mut bytes = imported_json();
+            if path == "/large.json" {
+                bytes.resize(cap, b' ');
+            } else if path == "/limit.json" {
+                bytes.resize(craft::keymap::MAX_EXPORT_BYTES, b' ');
+            }
+            Ok(bytes)
+        }));
+        let error = app.run("shortcuts.import", json!({"path": "/large.json"})).unwrap_err();
+        assert_eq!(error, "shortcut set file too large");
+        assert_eq!(requested.get(), (craft::keymap::MAX_EXPORT_BYTES + 1).max(vectorcraft_engine::cmd::shortcutset::READ_LIMIT));
+        assert_eq!(serde_json::to_value(&app.session.prefs).unwrap(), prefs);
+        assert_eq!(serde_json::to_value(&app.ui.shortcut_sets).unwrap(), saved);
+        let result = app.run("shortcuts.import", json!({"path": "/small.json"})).unwrap();
+        assert_eq!(result["set"], "Studio");
+        assert!(app.run("shortcuts.import", json!({"path": "/limit.json"})).is_ok(), "the exact byte limit is allowed");
+    }
+
     /// A plug-in installed while the menus are walked doesn't leave a snapshot under the revision
     /// read before the walk: the keymap built for that revision would then lack the plug-in's row.
     #[test]
@@ -1683,6 +2030,22 @@ mod tests {
         for text in ["K", "Shift+K"] {
             assert!(accepts(&pen, text), "{text}");
         }
+    }
+
+    /// A tool whose default has a modifier takes that default back after it was cleared; other
+    /// modifier shortcuts for it, and its default for another tool, are still refused.
+    #[test]
+    fn a_tool_takes_back_its_own_default_with_alt() {
+        let (mut app, _ctx) = app();
+        app.run("shortcuts.set", json!({"id": "tool:quickPen", "shortcut": ""})).unwrap();
+        assert_eq!(row(&mut app, "tool:quickPen").unwrap()["shortcut"], Value::Null);
+        app.run("shortcuts.set", json!({"id": "tool:quickPen", "shortcut": "Alt+P"})).unwrap();
+        assert_eq!(row(&mut app, "tool:quickPen").unwrap()["shortcut"], spelled("Alt+P"));
+        for text in ["Alt+Q", "Cmd+P"] {
+            assert!(app.run("shortcuts.set", json!({"id": "tool:quickPen", "shortcut": text})).is_err(), "{text}");
+        }
+        assert!(app.run("shortcuts.set", json!({"id": "tool:pen", "shortcut": "Alt+P", "force": true})).is_err());
+        assert_eq!(row(&mut app, "tool:quickPen").unwrap()["shortcut"], spelled("Alt+P"));
     }
 
     /// `shortcuts.export` writes the set in use as craft-keymap JSON, which `shortcuts.import`
@@ -1992,6 +2355,71 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// Frames of the app with the dialog open ask for no rerun once its first frame has sized it: the commands of its
+    /// set row publish the state they had the frame before.
+    #[test]
+    fn an_open_dialog_asks_for_no_rerun_after_its_first_frame() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let raw =
+            || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), ..Default::default() };
+        for _ in 0..3 {
+            crate::testing::app_frame(&mut app, &ctx, raw());
+        }
+        open(&mut app);
+        crate::testing::app_frame(&mut app, &ctx, raw());
+        for frame in 0..4 {
+            let out = crate::testing::app_frame(&mut app, &ctx, raw());
+            assert_eq!(out.platform_output.num_completed_passes, 1, "frame {frame} after the first is drawn again");
+        }
+    }
+
+    #[test]
+    fn the_dialog_opens_with_only_tools_and_menu_commands() {
+        use egui::accesskit::Role;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let raw = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        for _ in 0..3 {
+            crate::testing::app_frame(&mut app, &ctx, raw());
+        }
+        open(&mut app);
+        for _ in 0..3 {
+            crate::testing::app_frame(&mut app, &ctx, raw());
+        }
+        let nodes = crate::testing::app_frame(&mut app, &ctx, raw()).platform_output.accesskit_update.expect("dialog access tree").nodes;
+        let (_, areas) = nodes.iter().find(|(_, n)| n.role() == Role::TabList && n.label() == Some("Show:")).expect("area tabs");
+        let labels: Vec<_> = areas
+            .children()
+            .iter()
+            .filter_map(|child| nodes.iter().find(|(id, n)| id == child && n.role() == Role::Tab).and_then(|(_, n)| n.label()))
+            .collect();
+        assert_eq!(labels, ["Tools", "Menu Commands"]);
+    }
+
+    /// The Tools tab lists the Tools panel's tools, each once, and none of the tools scoped to a workspace's dialog,
+    /// which the window's keymap also holds.
+    #[test]
+    fn the_tools_tab_lists_only_the_apps_tools() {
+        let (mut app, ctx) = app();
+        open(&mut app);
+        dialog_pass(&mut app, &ctx);
+        dialog_pass(&mut app, &ctx);
+        let keymap = app.shortcuts_dialog.as_ref().and_then(|d| d.keymap.as_ref()).expect("the dialog's keymap");
+        let options = options();
+        let tools = options.areas.iter().find(|a| a.id == "tools").expect("the Tools area");
+        assert!(
+            keymap.catalog().iter().any(|d| is_tool(d) && !d.scope.is_app()),
+            "the window's keymap holds tools of a dialog's scope, which the Tools tab must leave out"
+        );
+        let listed: Vec<String> = keymap.catalog().iter().filter(|d| (tools.rows)(d)).map(|d| d.command.key()).collect();
+        let want: Vec<String> = entries().iter().filter(|e| e.is_tool).map(|e| command_of(&e.key).key()).collect();
+        assert_eq!(listed.iter().collect::<HashSet<_>>(), want.iter().collect::<HashSet<_>>());
+        assert_eq!(listed.len(), want.len(), "each tool is listed once");
+    }
+
     /// An open dialog lists a live-effect plug-in installed while it is open, with the shortcut its
     /// set gives it, and drops the row while the plug-in is removed, keeping that shortcut in the
     /// set.
@@ -2143,6 +2571,8 @@ mod tests {
     #[test]
     fn listed_commands_run_from_a_key_without_a_missing_param() {
         use vectorcraft_testkit::fixtures::Fixture;
+        // The View menu's proof commands change the whole process's proof view.
+        let _view = crate::testing::DefaultProofView::new();
         // These need a state the fixtures lack: text being edited, a pattern being edited, an
         // object linked to a graphic style, a plug-ins folder.
         let context = ["text.insertInline", "pattern.options", "graphicStyle.redefine", "plugin.reload"];
@@ -2166,6 +2596,23 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// A UI command whose params doc starts `{path}` or `{path: …}` needs a path, so it is neither
+    /// listed on its own nor offered as a button; one that starts `{path?` picks a file without one.
+    #[test]
+    fn a_ui_command_that_needs_a_path_is_not_run_without_one() {
+        for id in ["ui.pdfSummary.save", crate::scripts_menu::COMMAND] {
+            let (_, _, sc, params) = menus::UI_COMMANDS.iter().find(|c| c.0 == id).unwrap_or_else(|| panic!("{id} is a UI command"));
+            assert!(!ui_listed_on_its_own(id, sc, params), "{id} is not listed on its own");
+            assert!(ui_command_needs_params(id), "{id} needs a path");
+            assert!(!crate::palette::is_command(id), "{id} is not offered as a toolbar button");
+        }
+        for id in ["shortcuts.export", "file.open"] {
+            let (_, _, sc, params) = menus::UI_COMMANDS.iter().find(|c| c.0 == id).unwrap_or_else(|| panic!("{id} is a UI command"));
+            assert!(ui_listed_on_its_own(id, sc, params) || a_menu_bar_item_runs(id, params), "{id} runs without a path");
+            assert!(!ui_command_needs_params(id), "{id} picks a file without a path");
+        }
+    }
+
     /// #2991: Enter Isolation Mode has no default key but runs on the selection, so it belongs in
     /// Edit › Keyboard Shortcuts.
     #[test]
@@ -2182,8 +2629,8 @@ mod tests {
     /// params, or with the one set of params all its items give) is listed in Edit › Keyboard
     /// Shortcuts, also when the command has no menu path of its own: Set Corners…, whose params doc
     /// names a field a call must give, the Perspective Grid toggles, Edit Custom Dictionary…, a
-    /// query, and Recolor Artwork…, a UI command. Such a command is listed in the group of its id,
-    /// next to the commands of its family that were listed before. A shortcut given to one survives
+    /// query, and Recolor Artwork…, a UI command. Such a command is listed under the menu path of
+    /// the item that runs it. A shortcut given to one survives
     /// a saved set's round trip. Find Next is left out: its menu item gives `find` empty, which the
     /// command rejects. When another entry has the same group and label, the command the menu item
     /// runs keeps the name if no menu item runs the other: File › Export Selection… is
@@ -2207,7 +2654,9 @@ mod tests {
         assert_eq!(shown("file.exportSelection"), Some(("File".into(), "Export Selection…".into())));
         assert_eq!(shown("document.exportSelection"), Some(("Document".into(), "Export Selection…".into())));
         // No command listed only because an item of the menu bar runs it shares its group and label
-        // with another entry.
+        // with another entry, except an engine command that no item of the menu bar runs, whose own
+        // group is the same: that one shows its key.
+        let off_the_bar = |k: &str| vectorcraft_engine::find_command(k).is_some() && !menu_bar_items().contains_key(k);
         let own = |k: &str| {
             vectorcraft_engine::command_specs()
                 .iter()
@@ -2221,13 +2670,19 @@ mod tests {
         for e in v.iter().chain(tail) {
             names.entry((e.group.as_str(), e.label.as_str())).or_default().push(e.key.as_str());
         }
-        let shared: Vec<_> = names.iter().filter(|(_, keys)| keys.len() > 1 && keys.iter().any(|k| !own(k))).collect();
+        let shared: Vec<_> = names
+            .iter()
+            .filter(|(_, keys)| keys.len() > 1 && keys.iter().any(|k| !own(k)) && !keys.iter().filter(|k| own(k)).all(|k| off_the_bar(k)))
+            .collect();
         assert!(shared.is_empty(), "{shared:?}");
+        let keyed = |id: &str| entry(id).map(|e| (e.group, e.label, e.shows_key));
+        assert_eq!(keyed("ui.expandDialog"), Some(("Object".into(), "Expand…".into(), false)));
+        assert_eq!(keyed("object.expand"), Some(("Object".into(), "Expand…".into(), true)));
         for (id, group) in [
-            (crate::addons::pathtools::set_corners::COMMAND, "Addon"),
-            ("perspective.grid.snap", "Perspective"),
-            (crate::dialogs::custom_dictionary::COMMAND, "Text"),
-            ("ui.recolorDialog", "Ui"),
+            (crate::addons::pathtools::set_corners::COMMAND, "Object › Plug-ins › Path Precision Tools"),
+            ("perspective.grid.snap", "View › Perspective Grid"),
+            (crate::dialogs::custom_dictionary::COMMAND, "Edit"),
+            ("ui.recolorDialog", "Edit › Edit Colors"),
         ] {
             let e = entry(id).unwrap_or_else(|| panic!("{id} is listed"));
             assert_eq!(e.group, group, "{id}");
@@ -2329,6 +2784,7 @@ mod tests {
             group: group.into(),
             is_tool: false,
             shows_key: false,
+            english: None,
         };
         let menu = "Object › Plug-ins";
         let mut rows = vec![
@@ -2352,6 +2808,55 @@ mod tests {
                 "Object › Plug-ins › Foo…"
             ]
         );
+    }
+
+    /// The entries are built again when the UI language changes, so Keyboard Shortcuts lists
+    /// plug-in items in the new language.
+    #[test]
+    fn the_entries_are_built_again_when_the_language_changes() {
+        let (en, again, de) = with_steady_plugins(|| {
+            let en = snapshot();
+            let again = snapshot();
+            crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+            let de = snapshot();
+            crate::i18n::set_current(crate::i18n::Lang::EN);
+            (en, again, de)
+        });
+        assert!(Arc::ptr_eq(&en, &again), "kept while nothing changes");
+        assert_eq!((en.lang, de.lang), ("en", "de"));
+    }
+
+    /// A shortcut conflict names a translated plug-in's filter and command by the manifest's own
+    /// text, as status and error messages name every entry in English, while Keyboard Shortcuts
+    /// lists them in the UI language.
+    #[test]
+    fn a_shortcut_conflict_names_a_translated_plugin_by_its_own_text() {
+        let (mut app, ctx) = app();
+        let id = "test.shortcuts.translated.conflict";
+        // Names no other test's plug-in has, since tests running beside this one share the registry.
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"Neaten","kind":"filter","commands":[{{"id":"grow","label":"Grow Rim"}}],"translations":{{"de":{{"name":"Ordnen","commands":{{"grow":{{"label":"Rand wachsen"}}}}}}}}}}"#
+        );
+        let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap();
+        // A frame gives the window's keymap the plug-in's entries.
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+        let (grow, own) = (format!("plugin.{id}.grow"), format!("plugin:{id}"));
+        let set = |app: &mut VectorcraftApp, id: &str, shortcut: Value| app.run("shortcuts.set", json!({"id": id, "shortcut": shortcut}));
+        crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+        let mut conflict = |first: &str, second: &str| {
+            set(&mut app, first, json!("Cmd+Alt+Shift+F7")).unwrap();
+            let err = set(&mut app, second, json!("Cmd+Alt+Shift+F7")).unwrap_err();
+            set(&mut app, first, Value::Null).unwrap();
+            err
+        };
+        let (by_command, by_filter) = (conflict(&grow, &own), conflict(&own, &grow));
+        let label = entry(&grow).map(|e| e.label);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+        assert_eq!(label.as_deref(), Some("Rand wachsen"), "the row is in German");
+        assert!(by_command.ends_with("is already used by Object › Plug-ins › Neaten › Grow Rim"), "{by_command}");
+        assert!(by_filter.ends_with("is already used by Object › Plug-ins › Neaten › Neaten"), "{by_filter}");
     }
 
     /// A command with items in more than one menu is shown under the path of its first item with
@@ -2537,5 +3042,48 @@ mod tests {
         assert!(!listed(&Overrides::default(), &entry) && listed(&saved, &entry));
         assert!(needs_a_value("document.setUnits"));
         assert!(crate::palette::items().iter().all(|(_, id)| id != "document.setUnits"));
+    }
+
+    /// A command no menu holds is grouped under the menu path of the item of the menu bar that runs
+    /// it, or under the menu or panel it belongs to: no entry's group is a run-together id part
+    /// such as "Ui", "ImageTrace" or "ThreeD".
+    #[test]
+    fn commands_no_menu_holds_are_grouped_by_their_menu_or_panel() {
+        let menu_less =
+            |key: &str| vectorcraft_engine::find_command(key).map_or_else(|| menus::UI_COMMANDS.iter().any(|c| c.0 == key), |c| c.menu.is_empty());
+        let mut names: HashSet<String> = ["Tools", "Window"].into_iter().map(String::from).collect();
+        names.extend(crate::state::all_panels().map(|(_, label)| label.to_string()));
+        names.extend(menus::menu_tree().into_iter().map(|(top, _)| top.to_string()));
+        names.extend(menu_bar_paths().values().flatten().flat_map(|(path, _)| path.split(" › ")).map(String::from));
+        // A dialog's commands go under its command's label: Recolor Artwork, Character Style Options.
+        let labels = menus::UI_COMMANDS.iter().map(|c| c.1).chain(vectorcraft_engine::command_specs().iter().map(|c| c.label));
+        names.extend(labels.map(|label| label.trim_end_matches('…').to_string()));
+        let mut wrong = vec![];
+        for e in entries().iter().filter(|e| !e.is_tool && !e.key.contains(':') && menu_less(&e.key)) {
+            if let Some(path) = menu_bar_path(&e.key)
+                && e.group != path
+            {
+                wrong.push(format!("{}: {} is not under {path}", e.key, e.group));
+            }
+            for part in e.group.split(" › ") {
+                let one_word = !part.contains(' ') && part.chars().skip(1).all(|c| !c.is_uppercase());
+                if !names.contains(part) && (!one_word || ["Ui", "App", "Addon", "Css", "Plugin"].contains(&part)) {
+                    wrong.push(format!("{}: {}", e.key, e.group));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Every row of GROUPS groups a listed command.
+        let unused: Vec<_> = GROUPS
+            .iter()
+            .filter(|(key, _)| !entries().iter().any(|e| if key.ends_with('.') { e.key.starts_with(key) } else { e.key == *key }))
+            .collect();
+        assert!(unused.is_empty(), "{unused:?}");
+        let group = |id: &str| entry(id).map(|e| e.group);
+        assert_eq!(group("ui.recolorDialog").as_deref(), Some("Edit › Edit Colors"));
+        assert_eq!(group("ui.rename").as_deref(), Some("Window › Layers"));
+        assert_eq!(group("ui.justification").as_deref(), Some("Window › Paragraph"));
+        assert_eq!(group("ui.conceptVector.cancel").as_deref(), Some("Window › Concept to Vector"));
+        assert_eq!(group("addon.pathtools.cornerRemove").as_deref(), Some("Object › Plug-ins › Path Precision Tools"));
     }
 }

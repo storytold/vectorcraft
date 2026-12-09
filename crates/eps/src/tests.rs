@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, Rect, shapes};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, shapes};
 
 use crate::*;
 
@@ -263,11 +263,11 @@ fn diamond_gradients_are_four_linear_gradients_clipped_to_quadrants() {
 fn spread_gradients_are_written_with_their_stops_repeated() {
     use vectorcraft_color::{GradientGeom, GradientSpread};
     let c = Point::new(100.0, 100.0);
-    let around = GradientGeom { start: c, end: c + vectorcraft_geom::Vec2::new(60.0, -25.0), aspect: 0.7, focal: None };
+    let around = GradientGeom { start: c, end: c + craft_geom::Vec2::new(60.0, -25.0), aspect: 0.7, focal: None };
     let cases = [
         (GradientKind::Linear, GradientGeom { start: Point::new(70.0, 80.0), end: Point::new(150.0, 110.0), aspect: 1.0, focal: None }),
         (GradientKind::Radial, around),
-        (GradientKind::Radial, GradientGeom { focal: Some(c + vectorcraft_geom::Vec2::new(-15.0, 12.0)), ..around }),
+        (GradientKind::Radial, GradientGeom { focal: Some(c + craft_geom::Vec2::new(-15.0, 12.0)), ..around }),
         (GradientKind::Conic, around),
         (GradientKind::Diamond, around),
     ];
@@ -301,12 +301,23 @@ fn spread_gradients_are_written_with_their_stops_repeated() {
 fn a_spread_gradient_without_stops_is_written() {
     use vectorcraft_color::GradientSpread;
     for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
-        let g = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, repeats: 3, ..Gradient::new(kind, vec![]) });
-        let paint = Paint::Gradient(Box::new(g));
-        let d = doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), paint.clone(), paint, 4.0)]);
-        export(&d, &opts(&d), None, None).unwrap();
-        export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap();
-        crate::export_ai_editing(&d, &crate::AiEditingOptions::default()).unwrap();
+        let doc = |spread: GradientSpread| {
+            let g = GradientPaint::new(Gradient { spread, repeats: 3, ..Gradient::new(kind, vec![]) });
+            let paint = Paint::Gradient(Box::new(g));
+            doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), paint.clone(), paint, 4.0)])
+        };
+        let (d, pad) = (doc(GradientSpread::Repeat), doc(GradientSpread::Pad));
+        assert_eq!(page_of(&d, &opts(&d)), page_of(&pad, &opts(&pad)), "{kind:?}: EPS");
+        assert_eq!(
+            export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes,
+            export_legacy_ai(&pad, &LegacyAiOptions::default()).unwrap().bytes,
+            "{kind:?}: legacy .ai"
+        );
+        assert_eq!(
+            crate::export_ai_editing(&d, &crate::AiEditingOptions::default()).unwrap().program,
+            crate::export_ai_editing(&pad, &crate::AiEditingOptions::default()).unwrap().program,
+            "{kind:?}: .ai editing data"
+        );
     }
 }
 
@@ -415,6 +426,61 @@ fn strokes_keep_their_caps_joins_and_dashes() {
     assert!(page.contains("0 0 0 rg\n20 20 m\n80 20 l\n80 80 l\n20 80 l\n20 20 l\nh\nS\n"), "{page}");
 }
 
+/// The page for a square stroked 4 pt with `paint`, aligned `align`.
+fn aligned_stroke_page(align: vectorcraft_doc::StrokeAlign, paint: impl FnOnce(&mut Document) -> Paint) -> String {
+    let d = doc_with(|d| {
+        let paint = paint(d);
+        let mut n = path(d, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Paint::None, paint, 4.0);
+        for i in &mut n.appearance.items {
+            if let AppearanceItem::Stroke(s) = i {
+                s.align = align;
+            }
+        }
+        vec![n]
+    });
+    page_of(&d, &opts(&d))
+}
+
+/// Where the first line of `page` that `matches` is.
+fn line_at(page: &str, matches: impl Fn(&str) -> bool) -> Option<usize> {
+    page.lines().position(matches)
+}
+
+/// A stroke inside or outside a closed path is drawn at twice its width, clipped first: inside to
+/// the path, outside to everything but the path (even-odd), so only its own half shows.
+#[test]
+fn inside_and_outside_strokes_are_clipped_to_their_side_and_drawn_twice_as_wide() {
+    use vectorcraft_doc::StrokeAlign;
+    let black = |_: &mut Document| Paint::solid(Color::BLACK);
+    for (align, clip) in [(StrokeAlign::Inside, "W"), (StrokeAlign::Outside, "W*")] {
+        let page = aligned_stroke_page(align, black);
+        let clip_at = line_at(&page, |l| l == clip);
+        let width_at = line_at(&page, |l| l.starts_with("8 w "));
+        let stroke_at = line_at(&page, |l| l == "S");
+        assert!(clip_at.is_some() && clip_at < width_at && width_at < stroke_at, "{align:?}: {page}");
+        let other = if clip == "W" { "W*" } else { "W" };
+        assert_eq!(line_at(&page, |l| l == other), None, "{align:?}: {page}");
+    }
+    // Centered: the width as set, with no clip.
+    let page = aligned_stroke_page(StrokeAlign::Center, black);
+    assert!(line_at(&page, |l| l.starts_with("4 w ")).is_some(), "{page}");
+    assert_eq!(line_at(&page, |l| l == "W" || l == "W*"), None, "{page}");
+}
+
+/// A stroke painted with a pattern is written as the area it covers, filled with the pattern's
+/// tiles, not as a stroke.
+#[test]
+fn a_pattern_stroke_is_written_as_its_filled_outline() {
+    let pattern = |d: &mut Document| {
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }
+    };
+    let page = aligned_stroke_page(vectorcraft_doc::StrokeAlign::Center, pattern);
+    assert!(page.contains("0 0 1 rg"), "the tile is painted: {page}");
+    assert_eq!(line_at(&page, |l| l == "S" || l.contains("strokepath") || l.contains(" w ")), None, "{page}");
+}
+
 #[test]
 fn transparency_is_written_opaque_with_a_warning() {
     let d = doc_with(|d| {
@@ -446,6 +512,106 @@ fn spot_colours_are_separations_and_overprints_are_kept_or_dropped() {
     let page = checked_page(&ps);
     assert!(page.contains("true op\nVCsp0 setcolorspace 0.5 setcolor\n") && page.contains("false op"), "{page}");
     assert!(!page_of(&d, &EpsOptions { overprint: Overprint::Discard, ..opts(&d) }).contains("true op"));
+}
+
+/// Whether overprinting is on at each fill a page paints, by its `true op` and `false op` lines.
+fn overprint_at_fills(page: &str) -> Vec<bool> {
+    let mut on = false;
+    let mut fills = vec![];
+    for line in page.lines() {
+        match line {
+            "true op" => on = true,
+            "false op" => on = false,
+            l if l == "f" || l.ends_with(" f") || l.ends_with(" f*") || l == "f*" => fills.push(on),
+            _ => {}
+        }
+    }
+    fills
+}
+
+#[test]
+fn tiles_overprint_with_their_overprinting_pattern() {
+    // A rectangle filled with an overprinting pattern whose tile is a white square marked to
+    // overprint and then a cyan one that is not.
+    let mut d = doc_with(|_| vec![]);
+    let square = |d: &mut Document, paint: Paint, overprint: bool| {
+        let mut n = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), paint, Paint::None, 0.0);
+        if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+            f.overprint = overprint;
+        }
+        Arc::new(n)
+    };
+    let tile = vec![square(&mut d, Paint::solid(Color::WHITE), true), square(&mut d, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), false)];
+    d.patterns.push(vectorcraft_doc::PatternDef::new("tile", tile));
+    let mut n = red_rect(&mut d);
+    if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+        f.paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+        f.overprint = true;
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    // The whole pattern overprints, as in PDF export: the white square's own mark does not turn
+    // overprinting off for the cyan square after it, and Discard White Overprint applies to the
+    // pattern fill, not to its tiles.
+    let fills = overprint_at_fills(&page_of(&d, &opts(&d)));
+    assert!(!fills.is_empty() && fills.iter().all(|&on| on), "{fills:?}");
+    // On a plate too.
+    let plate = crate::scene::Scene::new(&d, &opts(&d)).on_plate(true).run();
+    let fills = overprint_at_fills(&plate.body);
+    assert!(!fills.is_empty() && fills.iter().all(|&on| on), "{fills:?}");
+}
+
+/// A white character fill, and a white fill of the type object itself, marked to overprint knock
+/// out with Discard White Overprint and overprint without it.
+#[test]
+fn white_type_fills_knock_out_with_discard_white_overprint() {
+    use vectorcraft_doc::{CharStyle, FillLayer, TextObject};
+    let white = Paint::solid(Color::WHITE);
+    let char_fill = CharStyle { size: 30.0, fill: white.clone(), overprint_fill: true, ..CharStyle::default() };
+    let object_fill = CharStyle { size: 30.0, fill: Paint::None, ..CharStyle::default() };
+    for (i, style) in [char_fill, object_fill].into_iter().enumerate() {
+        let mut d = doc_with(|d| {
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 100.0), "AB", style))));
+            if i == 1 {
+                n.appearance.items = vec![AppearanceItem::Fill(FillLayer { overprint: true, ..FillLayer::new(white.clone()) })];
+            }
+            vec![n]
+        });
+        let fills = overprint_at_fills(&page_of(&d, &opts(&d)));
+        assert!(!fills.is_empty() && fills.iter().all(|&on| !on), "{i}: {fills:?}");
+        d.setup.discard_white_overprint = false;
+        let fills = overprint_at_fills(&page_of(&d, &opts(&d)));
+        assert!(!fills.is_empty() && fills.iter().all(|&on| on), "{i}: {fills:?}");
+    }
+}
+
+/// Discard White Overprint applies to paper white only: a white fill linked to a spot swatch
+/// still overprints, at 100% and 50%; one linked to a global process swatch, at a 0% tint of a
+/// spot swatch, or to a spot swatch without a color (written as process) knocks out.
+#[test]
+fn spot_white_fills_overprint_with_discard_white_overprint() {
+    let white = Paint::solid(Color::WHITE);
+    let cases = [
+        (true, white.clone(), 1.0, true),
+        (true, white.clone(), 0.5, true),
+        (false, white.clone(), 1.0, false),
+        (true, white.clone(), 0.0, false),
+        (true, Paint::None, 1.0, false),
+    ];
+    for (spot, swatch, tint, overprints) in cases {
+        let mut d = doc_with(|_| vec![]);
+        d.swatches.push(Swatch { name: "White Ink".into(), paint: swatch, global: true, spot });
+        let mut n = red_rect(&mut d);
+        if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+            f.paint = Paint::Solid { color: Color::WHITE, swatch: Some("White Ink".into()), tint };
+            f.overprint = true;
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        assert!(d.setup.discard_white_overprint);
+        let fills = overprint_at_fills(&page_of(&d, &opts(&d)));
+        assert_eq!(fills, vec![overprints], "spot: {spot}, tint: {tint}, expected to overprint: {overprints}");
+    }
 }
 
 const GOLD: Color = Color::Cmyk { c: 0.0, m: 0.2, y: 0.8, k: 0.1 };
@@ -1251,6 +1417,27 @@ fn an_overprinting_colorized_image_writes_only_its_process_inks() {
     both.insert(both.default_layer(), usize::MAX, n).unwrap();
     let ps = text(&export(&both, &EpsOptions { level: Level::Three, ..opts(&both) }, None, None).unwrap());
     assert!(ps.contains("VCdn0 setcolorspace") && ps.contains("/DeviceCMYK setcolorspace"), "{ps}");
+}
+
+/// An overprinting colorized image in the tile of an overprinting pattern fill is written in only
+/// the process inks it puts down, as it is outside a pattern, so the inks below it stay.
+#[test]
+fn an_overprinting_colorized_image_in_an_overprinting_pattern_writes_only_its_process_inks() {
+    let mut d = overprinting_colorized_doc(vec![0, 128, 255], Color::cmyk(1.0, 0.0, 0.0, 0.0), true);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let image = d.remove(id).unwrap();
+    d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![image]));
+    let mut n = red_rect(&mut d);
+    if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+        f.paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+        f.overprint = true;
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    for level in Level::ALL {
+        let ps = page_of(&d, &EpsOptions { level, ..opts(&d) });
+        assert!(ps.contains("true op") && ps.contains("VCdn0 setcolorspace") && !ps.contains("/DeviceCMYK setcolorspace"), "{level:?}: {ps}");
+    }
 }
 
 /// On a separation plate, an overprinting colorized image whose color puts none of the plate's ink
@@ -2204,7 +2391,7 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
             "compound path" => {
                 let mut c = Node::new(
                     vectorcraft_doc::NodeId(0),
-                    NodeKind::Compound { children: vec![Arc::new(red(x, false))], rule: vectorcraft_geom::FillRule::NonZero },
+                    NodeKind::Compound { children: vec![Arc::new(red(x, false))], rule: craft_geom::FillRule::NonZero },
                 );
                 c.appearance = line.appearance;
                 c
@@ -2238,15 +2425,15 @@ fn symbol_art_effects_are_written_where_they_draw() {
 
 #[test]
 fn level_preview_and_overprint_ids_read_back() {
-    for l in Level::ALL {
-        assert_eq!(Level::from_id(l.id()), Some(l));
-    }
+    assert_eq!(Level::from_id("3"), Some(Level::Three));
     assert_eq!(Level::from_id("LanguageLevel 2"), Some(Level::Two));
     assert_eq!(Level::from_id("1"), None);
-    for p in Preview::ALL {
-        assert_eq!(Preview::from_id(p.id()), Some(p));
-    }
+    assert_eq!(Level::from_id("23"), None);
+    assert_eq!(Preview::from_id(" TIFFCOLOR "), Some(Preview::TiffColor));
+    assert_eq!(Preview::from_id("tiffBw"), Some(Preview::TiffBlackWhite));
+    assert_eq!(Preview::from_id("tiff"), None);
     assert_eq!(Overprint::from_id("DISCARD"), Some(Overprint::Discard));
+    assert_eq!(Overprint::from_id(""), None);
 }
 
 #[test]

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use craft::pdf::write::backend as krilla;
 use craft::pdf::write::{self, Metadata};
+use craft_geom::{Affine, BezPath, FillRule, Rect};
 use krilla::color::separation::{Color as SepColor, SeparationColorant, SeparationSpace};
 use krilla::color::{cmyk, luma, rgb};
 use krilla::configure::{Archival, PdfVersion};
@@ -19,7 +20,6 @@ use kurbo::{PathEl, Shape, Vec2};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject};
 use vectorcraft_effects::stroke::{self, WrittenShape};
-use vectorcraft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_text::embed::Embedding;
 use vectorcraft_text::{ListMarker, TextLayout};
 
@@ -114,6 +114,9 @@ pub(crate) struct Exporter<'a> {
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate
     /// draws its overprinting fills and strokes ([`vectorcraft_doc::overprint::darken_overprints`]).
     pub darken_overprints: bool,
+    /// Document Setup → Discard White Overprint as it applies to the document's paints, read from
+    /// the document on first use ([`Self::paper_white`]).
+    discard_white: Option<vectorcraft_doc::overprint::DiscardWhite>,
     /// An overprinting fill or stroke was drawn so.
     pub overprinted: bool,
     /// Characters with neither fill nor stroke, or whose fill is drawn as art (outlines filled

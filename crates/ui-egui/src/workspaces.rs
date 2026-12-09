@@ -64,6 +64,10 @@ pub struct WorkspaceRecord {
     /// Tabs closed together by a panel shortcut.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub docking_hidden_groups: Vec<Vec<String>>,
+    /// The panel open from a column collapsed to icons (built-in workspaces: the panel the
+    /// workspace is for; workspaces saved without this field: none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_panel: Option<String>,
     /// The tool each flyout group of the main Tools shows (built-in workspaces: the first).
     pub tools_last_used: LastUsed<String>,
     /// The toolbars made with New Toolbar in this workspace (built-in workspaces: none).
@@ -87,6 +91,7 @@ impl Default for WorkspaceRecord {
             status_bar: true,
             help_bar: true,
             docking_hidden_groups: Vec::new(),
+            open_panel: None,
             tools_last_used: LastUsed::default(),
             toolbars: Vec::new(),
         }
@@ -209,11 +214,21 @@ pub const TOUCH: &str = "Touch";
 /// The id of [`ESSENTIALS`].
 const ESSENTIALS_ID: &str = "essentials";
 
-/// A built-in workspace: its name, the panels it brings to the front of their groups, and its record.
+/// A built-in workspace: its name, the panels it brings to the front of their groups, the number
+/// of columns its Tools panel lays the tools out in, and its record.
 pub struct Builtin {
     pub name: &'static str,
     pub fronts: &'static [&'static str],
+    pub tools_steps: u16,
     pub record: WorkspaceRecord,
+}
+
+impl Builtin {
+    /// The workspace with its Tools panel in two columns (Window › Toolbars › Double Column on).
+    fn double_tools(mut self) -> Self {
+        self.tools_steps = 2;
+        self
+    }
 }
 
 /// The id of a built-in workspace: its lower-case name with dashes.
@@ -226,7 +241,7 @@ pub fn builtins() -> Vec<Builtin> {
     let w = |name: &'static str, fronts: &'static [&'static str], f: &dyn Fn(&mut WorkspaceRecord)| {
         let mut record = WorkspaceRecord::default();
         f(&mut record);
-        Builtin { name, fronts, record }
+        Builtin { name, fronts, tools_steps: 1, record }
     };
     vec![
         w(ESSENTIALS, &[], &|_| {}),
@@ -235,24 +250,30 @@ pub fn builtins() -> Vec<Builtin> {
             x.rulers = true;
             x.toolbar_advanced = true;
             x.task_bar = false;
+            x.open_panel = Some("color".into());
         }),
         w("Automation", &["layers", "actions"], &|x| {
             x.control_bar = true;
             x.toolbar_advanced = true;
+            x.open_panel = Some("actions".into());
         }),
         w("Layout", &["layers", "align"], &|x| {
             x.control_bar = true;
             x.rulers = true;
             x.toolbar_advanced = true;
+            x.open_panel = Some("align".into());
         }),
         w("Painting", &["brushes"], &|x| {
             x.control_bar = true;
             x.toolbar_advanced = true;
-        }),
+            x.open_panel = Some("brushes".into());
+        })
+        .double_tools(),
         w("Printing and Proofing", &["info"], &|x| {
             x.control_bar = true;
             x.rulers = true;
             x.toolbar_advanced = true;
+            x.open_panel = Some("info".into());
         }),
         w("Tracing", &["layers"], &|x| {
             x.control_bar = true;
@@ -263,23 +284,29 @@ pub fn builtins() -> Vec<Builtin> {
             x.control_bar = true;
             x.rulers = true;
             x.toolbar_advanced = true;
+            x.open_panel = Some("character".into());
         }),
         w("Web", &["symbols"], &|x| {
             x.control_bar = true;
             x.rulers = true;
             x.toolbar_advanced = true;
+            x.open_panel = Some("symbols".into());
         }),
         w(TOUCH, &["align"], &|x| {
             x.control_bar = true;
             x.toolbar_advanced = true;
             x.task_bar = true;
+            x.open_panel = Some("align".into());
         }),
     ]
 }
 
 /// The built-ins as the framework's named workspaces.
 fn builtin_set() -> Vec<NamedWorkspace<String>> {
-    builtins().into_iter().map(|b| NamedWorkspace::new(builtin_id(b.name), b.name, crate::panel_docking::default_workspace(b.fronts))).collect()
+    builtins()
+        .into_iter()
+        .map(|b| NamedWorkspace::new(builtin_id(b.name), b.name, crate::panel_docking::builtin_workspace(b.fronts, b.tools_steps)))
+        .collect()
 }
 
 /// The chrome the set stores beside a layout, from `record`. Never read back: the record is the truth.
@@ -290,11 +317,23 @@ fn chrome_of(record: &WorkspaceRecord) -> WorkspaceChrome {
     chrome
 }
 
+/// Whether [`sync_touch_workspace`] with `touch_screen` switches to the Touch workspace.
+pub fn enters_touch(app: &VectorcraftApp, touch_screen: bool) -> bool {
+    app.session.prefs.touch_workspace && touch_screen && !is_current(&app.ui, TOUCH)
+}
+
+/// Whether the current workspace was saved with the Contextual Task Bar on.
+pub(crate) fn saved_task_bar(ui: &UiState) -> bool {
+    saved_record(&ui.workspaces, &ui.workspaces.set.current).task_bar
+}
+
 /// Preferences › Devices › Enable Touch Workspace (#394): on, a touch screen switches to the Touch
 /// workspace; off, or when no touch screen is reported, the workspace before that switch is
 /// restored if Touch was entered automatically. Each switch keeps the layout it leaves and brings
 /// back the one it returns to as it was left, as Window › Workspace does.
 pub fn sync_touch_workspace(app: &mut VectorcraftApp, touch_screen: bool) {
+    // A pending `prefs.reset` applies to the workspace it was run in.
+    crate::prefs_dialog::apply_prefs_resets(app);
     let auto = app.session.prefs.touch_workspace && touch_screen;
     if auto {
         if !is_current(&app.ui, TOUCH) {
@@ -361,6 +400,7 @@ pub fn record(ui: &UiState) -> WorkspaceRecord {
         status_bar: ui.status_bar,
         help_bar: ui.help_bar,
         docking_hidden_groups: ui.docking_hidden_groups.clone(),
+        open_panel: ui.open_panel.clone(),
         tools_last_used: ui.tools_last_used.clone(),
         toolbars: ui.custom_toolbars.clone(),
     }
@@ -386,6 +426,7 @@ fn apply_record(ui: &mut UiState, w: &WorkspaceRecord) {
     ui.status_bar = w.status_bar;
     ui.help_bar = w.help_bar;
     ui.docking_hidden_groups = w.docking_hidden_groups.clone();
+    ui.open_panel = w.open_panel.clone();
     ui.tools_last_used = w.tools_last_used.clone();
     ui.custom_toolbars = w.toolbars.clone();
     crate::custom_toolbars::sanitize(&mut ui.custom_toolbars);
@@ -424,8 +465,17 @@ pub fn switch(app: &mut VectorcraftApp, key: &str) -> Result<String, String> {
     let w = ui.workspaces.edited.get(&id).cloned().unwrap_or_else(|| saved_record(&ui.workspaces, &id));
     apply_record(ui, &w);
     crate::panel_docking::reconcile(&mut ui.dock_workspace);
+    close_stale_flyout(ui);
     crate::panel_docking::show_panels(app);
     Ok(name)
+}
+
+/// Close the open panel when the layout now in use does not show it from a column collapsed to
+/// icons (it was moved, expanded or closed).
+fn close_stale_flyout(ui: &mut UiState) {
+    if ui.open_panel.as_ref().is_some_and(|panel| !crate::panel_docking::layout_of(ui).opens_in_flyout(panel)) {
+        ui.open_panel = None;
+    }
 }
 
 /// Reset the current workspace to the way it was saved, dropping its changes.
@@ -441,6 +491,7 @@ pub fn reset(app: &mut VectorcraftApp) -> String {
     apply_record(ui, &w);
     ui.custom_toolbars = toolbars;
     crate::panel_docking::reconcile(&mut ui.dock_workspace);
+    close_stale_flyout(ui);
     crate::panel_docking::show_panels(app);
     current_name(&app.ui).to_string()
 }
@@ -689,10 +740,62 @@ mod tests {
         switch(&mut app, "Essentials Classic").unwrap();
         assert!(app.ui.control_bar && app.ui.view.rulers && app.ui.toolbar_advanced);
         assert!(front(&app.ui, "color"));
+        assert_eq!(app.ui.open_panel.as_deref(), Some("color"));
         assert_eq!(current_name(&app.ui), "Essentials Classic");
         switch(&mut app, "essentials").unwrap();
         assert!(!app.ui.control_bar && !app.ui.view.rulers);
+        assert_eq!(app.ui.open_panel, None);
         assert_eq!(app.ui.brightness, crate::theme::Brightness::Light);
+    }
+
+    /// A built-in workspace shows the panel it is for, from its collapsed column too: the second
+    /// panel it brings forward (Automation's Actions) as well as the only one (Painting's
+    /// Brushes). A panel closed there stays closed when the workspace is left and switched back
+    /// to, and Reset opens it again.
+    #[test]
+    fn builtin_workspaces_show_their_panel_after_switch_and_reset() {
+        let showing = crate::panel_docking::showing;
+        let mut app = app();
+        for (name, panel) in [("Painting", "brushes"), ("Automation", "actions"), ("Essentials Classic", "color")] {
+            switch(&mut app, name).unwrap();
+            assert!(showing(&app.ui, panel), "{name} shows {panel}");
+        }
+        assert!(crate::panel_docking::layout_of(&app.ui).opens_in_flyout(&"color".to_string()), "Classic's Color opens from its icon");
+        app.ui.open_panel = None;
+        switch(&mut app, ESSENTIALS).unwrap();
+        assert!(!showing(&app.ui, "color"), "Essentials opens no panel");
+        switch(&mut app, "Essentials Classic").unwrap();
+        assert!(!showing(&app.ui, "color"), "Classic comes back as it was left");
+        reset(&mut app);
+        assert!(showing(&app.ui, "color"), "Reset Essentials Classic shows Color again");
+    }
+
+    /// A saved workspace keeps the panel open from its icons, through the preferences' JSON too; a
+    /// workspace saved without that field opens none, and one naming a panel its layout does not
+    /// show from icons opens none either.
+    #[test]
+    fn saved_workspaces_restore_the_open_panel() {
+        let mut app = app();
+        switch(&mut app, "Essentials Classic").unwrap();
+        save_as(&mut app.ui, "Colors").unwrap();
+        switch(&mut app, ESSENTIALS).unwrap();
+        assert_eq!(app.ui.open_panel, None);
+        switch(&mut app, "Colors").unwrap();
+        assert_eq!(app.ui.open_panel.as_deref(), Some("color"));
+        let id = id_of(&app.ui, "Colors");
+        let back: UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+        assert_eq!(back.workspaces.records[&id].open_panel.as_deref(), Some("color"));
+        let mut old = serde_json::to_value(&back.workspaces.records[&id]).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("openPanel").is_some());
+        let old: WorkspaceRecord = serde_json::from_value(old).unwrap();
+        assert_eq!(old.open_panel, None);
+        switch(&mut app, ESSENTIALS).unwrap();
+        app.ui.workspaces.edited.get_mut(&id).unwrap().open_panel = Some("no-such-panel".into());
+        switch(&mut app, "Colors").unwrap();
+        assert_eq!(app.ui.open_panel, None, "switching opens no panel the layout's icons lack");
+        app.ui.workspaces.records.get_mut(&id).unwrap().open_panel = Some("no-such-panel".into());
+        reset(&mut app);
+        assert_eq!(app.ui.open_panel, None, "Reset opens no panel the layout's icons lack");
     }
 
     #[test]
@@ -743,6 +846,36 @@ mod tests {
         for n in ["Essentials", "Essentials Classic", "Painting", "Typography", "Layout", "Tracing", "Web", "Automation", TOUCH] {
             assert!(find(&ui, n).is_some(), "{n}");
         }
+    }
+
+    /// Painting lays the Tools panel out in two columns and Window › Toolbars › Double Column reads
+    /// checked; every other built-in workspace has one column. Switching back to Essentials brings
+    /// back its own column count, as it was left, and Reset Painting gives two columns again.
+    #[test]
+    fn painting_shows_tools_in_two_columns_and_essentials_keeps_its_own() {
+        let steps = |app: &VectorcraftApp| {
+            crate::panel_docking::column_of(crate::panel_docking::layout_of(&app.ui), crate::toolbar::TOOLS).and_then(|(_, column)| column.steps)
+        };
+        let double = |app: &VectorcraftApp| crate::menus::checked(app, "window.toolbarColumns", &json!({}));
+        let mut app = app();
+        assert_eq!((steps(&app), double(&app)), (Some(1), Some(false)), "Essentials starts with one column");
+        for b in builtins() {
+            switch(&mut app, b.name).unwrap();
+            let painting = b.name == "Painting";
+            assert_eq!(steps(&app), Some(if painting { 2 } else { 1 }), "{}", b.name);
+            assert_eq!(double(&app), Some(painting), "Double Column in {}", b.name);
+        }
+        switch(&mut app, ESSENTIALS).unwrap();
+        assert_eq!((steps(&app), double(&app)), (Some(1), Some(false)), "Essentials has one column again");
+        app.run("window.toolbarColumns", json!({"double": true})).unwrap();
+        switch(&mut app, "Painting").unwrap();
+        app.run("window.toolbarColumns", json!({"double": false})).unwrap();
+        switch(&mut app, ESSENTIALS).unwrap();
+        assert_eq!(double(&app), Some(true), "Essentials keeps the two columns it was left with");
+        switch(&mut app, "Painting").unwrap();
+        assert_eq!(double(&app), Some(false), "Painting keeps the one column it was left with");
+        reset(&mut app);
+        assert_eq!((steps(&app), double(&app)), (Some(2), Some(true)), "Reset Painting gives two columns again");
     }
 
     /// A file saved before `WorkspaceSet` names workspaces in any case: the layout remembered under

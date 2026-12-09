@@ -63,6 +63,57 @@ fn settings_lists_every_preferences_page() {
     assert_eq!(crate::prefs_dialog::page(&m.app), Some("Units"));
 }
 
+/// The default shortcut of command `id`, as the shortcut editor lists it.
+fn default_chord(id: &str) -> Option<Chord> {
+    crate::shortcut_editor::default_command_shortcut(id).and_then(crate::keymap::stored::parse_vc)
+}
+
+/// The Settings › General… item of `bar`.
+fn general(bar: &MenuBar) -> &Item {
+    let page = PREF_CATEGORIES[0];
+    bar.items().into_iter().find(|it| it.command.id == "edit.preferences" && it.command.params["category"] == page).expect("Settings › General…")
+}
+
+/// The menu bar hands every item its command's shortcut, so Save, Open, Undo and Group show their keys and AppKit
+/// takes them as key equivalents.
+#[test]
+fn native_items_carry_their_commands_shortcuts() {
+    let m = Mac::new(true);
+    let bar = m.fake.last();
+    for id in ["file.save", "file.open", "edit.undo", "object.group"] {
+        let chord = default_chord(id);
+        assert!(chord.is_some(), "{id} has a default shortcut");
+        assert_eq!(find(&bar, id).shortcut, chord, "{id}");
+    }
+}
+
+/// A command bound to another key shows that key in the menu bar, and its old key is no longer the item's.
+#[test]
+fn a_rebound_command_shows_its_new_key_in_the_menu_bar() {
+    let mut m = Mac::new(true);
+    let old = default_chord("object.group");
+    m.app.run("shortcuts.set", json!({"id": "object.group", "shortcut": "Cmd+Alt+Shift+F8"})).unwrap();
+    m.frame(vec![]);
+    m.frame(vec![]);
+    let shown = find(&m.fake.last(), "object.group").shortcut;
+    assert_eq!(shown, Chord::parse("Cmd+Alt+Shift+F8").ok());
+    assert_ne!(shown, old);
+}
+
+/// Settings › General… carries Preferences' shortcut as the user set it, not the default one.
+#[test]
+fn settings_general_follows_a_rebound_preferences() {
+    let mut m = Mac::new(true);
+    let old = default_chord("edit.preferences");
+    assert_eq!(general(&m.fake.last()).shortcut, old);
+    m.app.run("shortcuts.set", json!({"id": "edit.preferences", "shortcut": "Cmd+Alt+Shift+F8"})).unwrap();
+    m.frame(vec![]);
+    m.frame(vec![]);
+    let shown = general(&m.fake.last()).shortcut;
+    assert_eq!(shown, Chord::parse("Cmd+Alt+Shift+F8").ok());
+    assert_ne!(shown, old);
+}
+
 /// A native menu can't turn a plain item into a check item in place: the app's read of the menus
 /// is guarded by a state key, and these tests count the reads through a fake backend.
 ///
@@ -125,10 +176,7 @@ impl Mac {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
             ..Default::default()
         };
-        let app = &mut self.app;
-        craft::ui::shell::embed::before_input(&self.ctx, |out| app.frame_input(out));
-
-        crate::testing::app_frame(app, &self.ctx, raw)
+        crate::testing::app_frame(&mut self.app, &self.ctx, raw)
     }
 
     /// AppKit chose an item by its key equivalent `sc`. A paste the menu asks the host for
@@ -147,7 +195,7 @@ impl Mac {
 
     /// Where the document's point (`x`, `y`) is on the screen.
     fn on_canvas(&self, x: f64, y: f64) -> Pos2 {
-        self.app.canvas_view().expect("the canvas was shown").to_screen(vectorcraft_geom::Point::new(x, y))
+        self.app.canvas_view().expect("the canvas was shown").to_screen(craft_geom::Point::new(x, y))
     }
 
     /// The canvas's rectangle on the screen.
@@ -307,22 +355,34 @@ fn a_control_port_cancel_of_a_dialog_preview_reads_the_menus() {
 }
 
 /// OK applies the rotation a dialog previews as one undo step: the menus are read then, with Undo
-/// naming it, and not for the angles previewed before.
+/// naming it, and not for the angles previewed before. Once the dialog's angle field no longer takes
+/// the keys, the menus are sent once more without the text-editing gate.
 #[test]
 fn applying_a_dialog_preview_reads_the_menus() {
-    let (m, (read, synced, closed, after)) = undisturbed(|m| {
+    let (m, (read, synced, applied, closed, after)) = undisturbed(|m| {
         m.rotate_preview();
         let read = m.angles(4);
         let synced = m.fake.synced();
         crate::tests_synthetic::control(&mut m.app, &m.ctx, "ui.dialog.confirm", json!({}));
-        // OK applies in the dialog's pass, and its layer is gone from the next one.
+        // The OK enters the next frame's pass and applies there; the dialog's layer and the preview's interaction are
+        // gone two frames later.
         m.frame(vec![]);
         m.frame(vec![]);
-        (read, synced, !m.app.session.in_interaction() && !m.app.any_dialog_open(), m.fake.synced())
+        let applied = m.fake.synced();
+        // The frame after the field gives up the keys sets the gate.
+        for _ in 0..4 {
+            if !m.ctx.egui_wants_keyboard_input() {
+                break;
+            }
+            m.frame(vec![]);
+        }
+        m.frame(vec![]);
+        (read, synced, applied, !m.app.session.in_interaction() && !m.app.any_dialog_open(), m.fake.synced())
     });
     assert_eq!(read, 0, "the menus weren't read while the dialog previewed the angles");
     assert!(closed);
-    assert_eq!(after, synced + 1, "the menus were read");
+    assert_eq!(applied, synced + 1, "the menus were read");
+    assert_eq!(after, synced + 2, "and sent once more when the gate changed");
     assert_eq!(find(&m.fake.last(), "edit.undo").label, "Undo Rotate");
 }
 
@@ -360,7 +420,7 @@ fn the_font_menu_preview_reads_the_menus_when_it_ends() {
         m.app.run("select.none", json!({})).unwrap();
         m.app.run("text.create", json!({"x": 50, "y": 50, "text": "Hi"})).unwrap();
         m.frame(vec![]);
-        let shows = |font: &'static str| move |app: &mut VectorcraftApp| apply_preview(app, owner, Preview::Shows(font.into()));
+        let shows = |font: &'static str| move |app: &mut VectorcraftApp| apply_preview(app, owner, Preview::Shows(font.into()), None);
         assert_eq!(read(m, &shows("Source Serif 4")), 1, "the menus were read as the preview began");
         let between = read(m, &shows("Source Sans 3")) + read(m, &shows("Inter"));
         let ended = read(m, &|app| end_previews(app, &[owner]));
@@ -396,5 +456,26 @@ fn a_key_equivalent_paste_pastes_a_picture_from_another_app() {
         m.frame(vec![]);
         m.frame(vec![]);
         assert_eq!(images(&m), n, "press {n} pastes one picture");
+    }
+}
+
+/// AppKit handles a menu shortcut's key-down before winit delivers the matching key-up.
+/// The two must reach the same input batch, even if this frame can have only one pass.
+#[test]
+fn a_native_undo_and_redo_key_equivalent_each_change_the_canvas_once() {
+    let mut m = Mac::new(true);
+    m.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let id = m.app.run("shape.rectangle", json!({"x": 200, "y": 150, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let id = vectorcraft_doc::NodeId(id);
+    m.frame(vec![]);
+    for (chord, shift, present) in [("Cmd+Z", false, false), ("Cmd+Shift+Z", true, true)] {
+        let mut modifiers = if crate::keymap::platform().is_mac() { Modifiers::MAC_CMD } else { Modifiers::CTRL };
+        modifiers.command = true;
+        modifiers.shift = shift;
+        m.fake.report(MenuEvent::Key(Chord::parse(chord).unwrap()));
+        m.frame(vec![Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers }]);
+        assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} with the native key-up");
+        m.frame(vec![]);
+        assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} was applied once");
     }
 }

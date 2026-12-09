@@ -18,12 +18,12 @@ use craft::ui::primitives::{LoadedPicture, Priority, Revision, ThumbPaint, Thumb
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::StyleCx;
+use craft_geom::Rect as DRect;
 use egui::{Color32, Rect, Shape, Ui, pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::LAYER_COLORS;
-use vectorcraft_geom::Rect as DRect;
 
 use crate::{CanvasCache, VectorcraftApp};
 
@@ -173,8 +173,8 @@ impl ThumbSource<NavKey> for NavThumbs {
         ThumbRender::Later(Box::new(move |_cancel| {
             let options = image_options(key);
             let renderer = if key.solid_dashes { &SOLID_RENDERER } else { &NAV_RENDERER };
-            let image = renderer.with(|r| r.borrow_mut().render_region_with(&doc, region, scale, &options));
-            Ok(LoadedPicture::Image(crate::canvas::color_image(&image)))
+            let image = renderer.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options));
+            Ok(LoadedPicture::Image(crate::canvas::color_image_owned(image)))
         }))
     }
 }
@@ -230,10 +230,12 @@ fn shifted(mut view: CanvasView, region: DRect) -> CanvasView {
     view
 }
 
-/// The `view.setZoom` params for `edited`, a view of the region's frame: the zoom as the status bar
-/// shows it (in print size with `print`), and the centre back in document units.
-fn view_params(edited: &CanvasView, region: DRect, print: bool) -> Value {
-    json!({"zoom": crate::state::zoom_display_percent(edited.zoom, print), "center": [edited.center.x + region.x0, edited.center.y + region.y0]})
+/// The `view.setZoom` params for `edited`, a canvas view of the region's frame at `ui_scaling`: the
+/// zoom as the status bar shows it (with `print` screen points to an inch at 100%,
+/// [`crate::state::print_ppi`]), and the centre back in document units.
+fn view_params(edited: &CanvasView, region: DRect, print: Option<f64>, ui_scaling: f32) -> Value {
+    let zoom = crate::state::View::zoom_of_canvas(edited, ui_scaling);
+    json!({"zoom": crate::state::zoom_display_percent(zoom, print), "center": [edited.center.x + region.x0, edited.center.y + region.y0]})
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -278,14 +280,68 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(edited) = out.view.value()
         && *edited != given
     {
-        let print = app.session.prefs.display_print_size;
-        app.run("view.setZoom", view_params(edited, region, print)).ok();
+        let print = app.print_ppi();
+        let scaling = app.ui_scaling();
+        app.run("view.setZoom", view_params(edited, region, print, scaling)).ok();
+    }
+    if let Some(invalid) = out.invalid_zoom {
+        app.status(invalid.message(&env));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The navigator's picture, with and without solid dashes, holds the pixels it was rendered into.
+    #[test]
+    fn the_navigator_picture_is_handed_to_its_image_without_a_copy() {
+        let doc = Arc::new(vectorcraft_doc::Document::new(200.0, 100.0));
+        let source = NavThumbs::new(&doc, 1, DRect::new(-10.0, -10.0, 210.0, 110.0));
+        for solid_dashes in [false, true] {
+            let key = NavKey { uid: 1, artboard_only: false, solid_dashes };
+            let ThumbRender::Later(job) = source.render(&key, &ThumbRequest::for_cell(60.0, 1.0)) else { panic!("the picture is made on a lane") };
+            crate::canvas::clear_handed_over();
+            let Ok(LoadedPicture::Image(image)) = job(&craft::host::queue::Cancel::new()) else { panic!("the job draws the document") };
+            crate::canvas::assert_handed_over(&image, if solid_dashes { "with solid dashes" } else { "with dashes" });
+        }
+    }
+
+    #[test]
+    fn navigator_reports_a_malformed_zoom_entry() {
+        assert_malformed_zoom_entry_reported(show);
+    }
+
+    #[test]
+    fn status_bar_reports_a_malformed_zoom_entry() {
+        assert_malformed_zoom_entry_reported(crate::chrome::status_bar);
+    }
+
+    fn assert_malformed_zoom_entry_reported(draw: fn(&mut VectorcraftApp, &mut Ui)) {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.view_mut().unwrap().rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(460.0, 260.0));
+        app.run("view.setZoom", json!({"zoom": 100})).unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, draw);
+        panel.app().ui.status.clear();
+        let decimal = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Latin).number_ungrouped(0.2, 1);
+        let mark = decimal.strip_prefix('0').unwrap().strip_suffix('2').unwrap();
+        panel.type_into("Zoom", &format!("80{mark}{mark}2"));
+        {
+            let app = panel.app();
+            assert!((app.view().unwrap().zoom - 0.8).abs() < 1e-9, "applies the valid prefix");
+            assert!(app.ui.status.contains("Closest value inserted"), "reports the partial entry: {:?}", app.ui.status);
+        }
+        panel.app().ui.status.clear();
+        panel.type_into("Zoom", "200");
+        {
+            let app = panel.app();
+            assert!((app.view().unwrap().zoom - 2.0).abs() < 1e-9, "still accepts a valid entry");
+            assert!(!app.ui.status.contains("Closest value inserted"), "does not warn for a valid entry");
+        }
+    }
 
     /// A centre edit of the shifted view reaches `view.setZoom` as the document point it shows, and
     /// an unedited view's centre is shifted by the region's corner.
@@ -298,7 +354,29 @@ mod tests {
         assert_eq!((given.center.x, given.center.y), (210.0, 170.0), "the centre minus the region's corner");
         let mut edited = given;
         edited.center = (100.0, 100.0).into();
-        assert_eq!(view_params(&edited, region, false)["center"], json!([90.0, 80.0]), "the edit plus the region's corner");
+        assert_eq!(view_params(&edited, region, None, 1.0)["center"], json!([90.0, 80.0]), "the edit plus the region's corner");
+    }
+
+    /// At UI Scaling 150% the panel's zoom field shows the zoom `view.setZoom` set, and a zoom typed into it is the
+    /// zoom the view gets, as at 100%: 200% gives the view the zoom `view.setZoom` gives for 200%.
+    #[test]
+    fn the_zoom_field_sets_the_typed_zoom_at_any_ui_scaling() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.session.prefs.ui_scaling = 1.5;
+        app.view_mut().unwrap().rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(460.0, 260.0));
+        app.run("view.setZoom", json!({"zoom": 200})).unwrap();
+        let wanted = app.view().unwrap().zoom;
+        app.run("view.setZoom", json!({"zoom": 100})).unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        assert!((panel.ctx().zoom_factor() - 1.5).abs() < 1e-6, "the interface is zoomed by UI Scaling");
+        let shown = |panel: &crate::tests::panel_harness::Panel| panel.value("Zoom").unwrap_or_default();
+        assert!(shown(&panel).starts_with("100"), "the field shows the zoom view.setZoom set: {}", shown(&panel));
+        panel.type_into("Zoom", "200");
+        let zoom = panel.app().view().unwrap().zoom;
+        assert!((zoom - wanted).abs() < 1e-9, "typing 200% gives the zoom of view.setZoom 200%: {zoom}, not {wanted}");
+        assert!(shown(&panel).starts_with("200"), "the field shows the typed zoom: {}", shown(&panel));
     }
 
     /// The panel menu's rows are titled, checked and enabled as the option says, and each row's
@@ -378,12 +456,11 @@ mod tests {
         use vectorcraft_doc::{Appearance, Document, Node};
         let line = |dash: bool| {
             let mut d = Document::new(100.0, 100.0);
-            let mut bp = vectorcraft_geom::BezPath::new();
+            let mut bp = craft_geom::BezPath::new();
             bp.move_to((10.0, 50.0));
             bp.line_to((90.0, 50.0));
             let id = d.alloc_id();
-            let mut n =
-                Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
+            let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
             n.appearance.stroke_mut().unwrap().dash = dash.then(|| vectorcraft_doc::Dash { pattern: vec![8.0, 8.0], ..Default::default() });
             let l = d.layers[0].id;
             d.insert(Some(l), 0, n).unwrap();
@@ -433,14 +510,14 @@ mod tests {
         d.artboards.push(second);
         let l = d.layers[0].id;
         for (x0, y0, x1, y1) in [(110.0, 20.0, 140.0, 80.0), (20.0, 80.0, 60.0, 130.0)] {
-            let mut bp = vectorcraft_geom::BezPath::new();
+            let mut bp = craft_geom::BezPath::new();
             bp.move_to((x0, y0));
             bp.line_to((x1, y0));
             bp.line_to((x1, y1));
             bp.line_to((x0, y1));
             bp.close_path();
             let id = d.alloc_id();
-            let n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             d.insert(Some(l), 0, n).unwrap();
         }
         let alpha = |artboard_only: bool, x: u32, y: u32| {

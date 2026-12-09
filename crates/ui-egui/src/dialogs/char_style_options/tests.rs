@@ -126,6 +126,177 @@ fn styled(app: &mut VectorcraftApp, attrs: Value, text: &str) -> u64 {
     id
 }
 
+fn options_in_the_first_of_two_documents() -> VectorcraftApp {
+    let mut app = app();
+    styled(&mut app, json!({"size": 24.0}), "Opening document");
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    styled(&mut app, json!({"size": 12.0}), "Other document");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    open(&mut app, "Body");
+    app
+}
+
+#[test]
+fn the_style_preview_stays_in_its_opening_document() {
+    let mut app = options_in_the_first_of_two_documents();
+    let opening = app.session.doc().unwrap().doc.clone();
+    set::<Existing>(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let other = app.session.doc().unwrap().doc.clone();
+    set::<Existing>(&app, "size", json!(18));
+    pump(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, other, "Preview leaves the other document's Body style unchanged");
+    assert!(!app.session.in_interaction());
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    pump(&mut app);
+    assert!(app.session.doc().unwrap().doc.char_styles.iter().any(|style| style.name == "Revised"));
+    cancel::<Existing>(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, opening);
+}
+
+/// After File > Revert the draft neither previews on nor commits to the restored document, and OK is refused.
+#[test]
+fn style_options_refuse_their_draft_after_file_revert() {
+    let mut app = app();
+    styled(&mut app, json!({"size": 24.0}), "Opening document");
+    let dir = vectorcraft_testkit::TempDir::new("char-style-options-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+    open(&mut app, "Body");
+    set::<Existing>(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+
+    app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let restored = app.session.doc().unwrap().doc.clone();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    set::<Existing>(&app, "size", json!(18));
+    pump(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, restored, "Preview leaves the restored document's Body style unchanged");
+    assert!(!ok::<Existing>(&mut app), "the dialog stays open with the refusal");
+    assert_eq!(app.session.doc().unwrap().doc, restored, "OK leaves the restored document's Body style unchanged");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+    let refusal = with_dialog::<Existing, _>(&app, |host, id| host.held_state(id));
+    assert!(matches!(refusal, Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("document was reverted")));
+}
+
+#[test]
+fn a_style_options_confirmation_stays_in_its_opening_document() {
+    let mut app = options_in_the_first_of_two_documents();
+    set::<Existing>(&app, "preview", json!(false));
+    set::<Existing>(&app, "name", json!("Revised"));
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let other = app.session.doc().unwrap().doc.clone();
+    let closed = ok::<Existing>(&mut app);
+
+    assert_eq!(app.session.doc().unwrap().doc, other, "OK leaves the other document's Body style unchanged");
+    assert!(!closed, "the same draft remains available");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    assert!(ok::<Existing>(&mut app));
+    assert!(app.session.doc().unwrap().doc.char_styles.iter().any(|style| style.name == "Revised"));
+}
+
+#[test]
+fn cancelling_style_options_leaves_the_other_documents_gesture() {
+    let mut app = options_in_the_first_of_two_documents();
+    set::<Existing>(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    app.session.begin_interaction("Another gesture").unwrap();
+    app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    let gesture = app.session.doc().unwrap().doc.clone();
+
+    cancel::<Existing>(&mut app);
+
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+}
+
+#[test]
+fn switching_back_leaves_a_new_gesture_in_the_opening_document() {
+    let mut app = options_in_the_first_of_two_documents();
+    set::<Existing>(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.session.begin_interaction("Another gesture").unwrap();
+    app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    let gesture = app.session.doc().unwrap().doc.clone();
+
+    set::<Existing>(&app, "size", json!(18));
+    pump(&mut app);
+    assert!(!ok::<Existing>(&mut app));
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    cancel::<Existing>(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+}
+
+fn options_with_a_newer_gesture() -> VectorcraftApp {
+    let mut app = app();
+    styled(&mut app, json!({"size": 24.0}), "Opening document");
+    open(&mut app, "Body");
+    set::<Existing>(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+    let resets = app.session.tool_resets();
+    app.session.cancel_interaction().unwrap();
+    app.session.begin_interaction("Character Style Options").unwrap();
+    app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    assert_eq!(app.session.tool_resets(), resets);
+    app
+}
+
+#[test]
+fn cancelling_style_options_preserves_a_newer_gesture_in_the_same_document() {
+    let mut app = options_with_a_newer_gesture();
+    let gesture = app.session.doc().unwrap().doc.clone();
+    cancel::<Existing>(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+}
+
+#[test]
+fn style_options_preview_preserves_a_newer_gesture_in_the_same_document() {
+    let mut app = options_with_a_newer_gesture();
+    let gesture = app.session.doc().unwrap().doc.clone();
+    set::<Existing>(&app, "size", json!(18));
+    pump(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+}
+
+#[test]
+fn style_options_confirmation_preserves_a_newer_gesture_in_the_same_document() {
+    let mut app = options_with_a_newer_gesture();
+    let gesture = app.session.doc().unwrap().doc.clone();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    assert!(!ok::<Existing>(&mut app));
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn a_first_style_preview_preserves_an_existing_gesture() {
+    let mut app = app();
+    styled(&mut app, json!({"size": 24.0}), "Opening document");
+    open(&mut app, "Body");
+    app.session.begin_interaction("Character Style Options").unwrap();
+    app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    let gesture = app.session.doc().unwrap().doc.clone();
+    set::<Existing>(&app, "size", json!(18));
+    pump(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+}
+
 #[test]
 fn unchanged_basic_fields_preserve_original_keys() {
     for attrs in [
@@ -515,6 +686,45 @@ fn diacritic_position_fields_show_set_reset_and_commit() {
     assert!(t.runs.iter().all(|r| (r.style.diacritic_horizontal, r.style.diacritic_vertical) == (-120.0, 1000.0)));
 }
 
+/// The number fields read typed text as the app's other number fields do: `6x2`, `10+4`, `200/2%`,
+/// `45°`, a decimal comma, and a length with its unit. `%` and `°` only where the field takes them,
+/// and an exponent is not read.
+#[test]
+fn number_fields_take_field_arithmetic() {
+    let typed = [
+        ("size", "6x2", 12.0),
+        ("tracking", "10+4", 14.0),
+        ("h_scale", "200/2%", 100.0),
+        ("rotation", "45°", 45.0),
+        ("fill_tint", "25*2", 50.0),
+        ("leading", "1 in", 72.0),
+        ("baseline_shift", "\u{2212}2", -2.0),
+        ("kerning", "12,5", 12.5),
+        ("h_scale", "12,5%", 12.5),
+        ("rotation", "12,5°", 12.5),
+    ];
+    for (key, text, want) in typed {
+        let (mut d, _) = dialog_for(json!({}));
+        put(&mut d, key, json!(text));
+        assert_eq!(optional_number(&Values::new(&d), key), Ok(Some(json!(want))), "{key} {text}");
+    }
+    for (key, text) in [
+        ("size", "12°"),
+        ("leading", "50%"),
+        ("tracking", "10%"),
+        ("rotation", "45%"),
+        ("h_scale", "1%2"),
+        ("size", "1e3"),
+        ("h_scale", "1,000"),
+        ("h_scale", "1,000%"),
+        ("rotation", "1,000°"),
+    ] {
+        let (mut d, _) = dialog_for(json!({}));
+        put(&mut d, key, json!(text));
+        assert!(optional_number(&Values::new(&d), key).is_err(), "{key} {text}");
+    }
+}
+
 /// Tsume: empty is unset, an explicit 0 stays set, a typed value stops at 0 and 100, Reset Panel
 /// unsets it, and it commits to the style and the text set in it.
 #[test]
@@ -523,7 +733,7 @@ fn tsume_field_shows_sets_resets_and_commits() {
     assert_eq!(val(&d, "tsume"), json!(""));
     let (mut d, o) = dialog_for(json!({"tsume": 50.0}));
     assert_eq!(val(&d, "tsume"), json!("50.0"));
-    for (typed, kept) in [("0", 0.0), ("25.5", 25.5), ("150", 100.0), ("-5", 0.0)] {
+    for (typed, kept) in [("0", 0.0), ("25.5", 25.5), ("25%", 25.0), ("50/2%", 25.0), ("150", 100.0), ("-5", 0.0)] {
         put(&mut d, "tsume", json!(typed));
         assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"tsume": kept})), "{typed}");
     }
@@ -545,6 +755,41 @@ fn tsume_field_shows_sets_resets_and_commits() {
     assert_eq!(state.doc.char_styles[0].attrs, attrs(json!({"size": 24.0, "tsume": 75.0})));
     let vectorcraft_doc::NodeKind::Text(t) = &state.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text") };
     assert!(t.runs.iter().all(|r| r.style.tsume == 75.0));
+}
+
+/// The Insert Aki, Tsume and diacritic rows each have the Character panel's presets menu beside the field, and a
+/// preset picked from it is the field's value and commits to the style, with each frame drawn once.
+#[test]
+fn aki_tsume_and_diacritic_rows_pick_from_the_character_panel_presets() {
+    use craft::ui::testing::Fixture;
+    let mut fx = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+    fx.room(egui::vec2(900.0, 900.0));
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.ui_ctx = Some(fx.ctx().clone());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    styled(&mut app, json!({"size": 24.0}), "Text");
+    open(&mut app, "Body");
+    set::<Existing>(&app, "tab", json!("advanced"));
+    fx.settle();
+
+    let presets_in_row = |fx: &Fixture, label: &str| {
+        let field = fx.by_label(label).unwrap_or_else(|| panic!("the {label} field"));
+        let tree = fx.tree();
+        tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some("Presets")).filter_map(|key| fx.target(key)).find(|chevron| {
+            chevron.rect.center().y > field.rect.top() && chevron.rect.center().y < field.rect.bottom() && chevron.rect.left() >= field.rect.left()
+        })
+    };
+    for label in ["Insert Aki Left", "Insert Aki Right", "Tsume (%)", "Adjust Horizontal Diacritic Position", "Adjust Vertical Diacritic Position"] {
+        assert!(presets_in_row(&fx, label).is_some(), "{label} has a presets menu");
+    }
+
+    let chevron = presets_in_row(&fx, "Insert Aki Left").unwrap();
+    fx.click(&chevron).settle();
+    let pick = fx.by_label("500").expect("the 500 preset");
+    fx.click(&pick).settle();
+    assert_eq!(fields::<Existing>(&app)["akiLeft"], json!("500"));
+    assert!(ok::<Existing>(&mut app));
+    assert_eq!(app.session.doc().unwrap().doc.char_styles[0].attrs, attrs(json!({"size": 24.0, "akiLeft": 500.0})));
 }
 
 /// The negated tags of the twenty stylistic sets: an explicit empty Stylistic Sets choice.
@@ -762,6 +1007,46 @@ fn color_and_features_preview_cancel_commit_and_new_style() {
     assert!(t.runs.iter().all(|r| r.style.style_name.as_deref() == Some("Body")));
 }
 
+/// Character Color's Fill and Stroke: a paint highlighted with the arrow keys changes no field and leaves the
+/// document as it was, Escape closes the list with the dialog open and nothing changed, and Enter sets the paint.
+#[test]
+fn a_highlighted_character_color_paint_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    for (name, key) in [("Fill", "fill"), ("Stroke", "stroke")] {
+        let mut app = app();
+        styled(&mut app, json!({"size": 24.0}), "Text");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app(), "Body");
+        set::<Existing>(&panel.app(), "tab", json!("color"));
+        panel.frame();
+        panel.frame();
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (fields::<Existing>(&app), app.session.doc().unwrap().doc.clone())
+        };
+        let before = state(&panel);
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted {name} paint changes nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open::<Existing>(&panel.app()), "Escape closes the {name} list, not the dialog");
+        assert_eq!(state(&panel), before, "Escape leaves {name} as it was");
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open::<Existing>(&panel.app()), "Enter in the {name} list keeps the dialog open");
+        assert_ne!(state(&panel).0[key], before.0[key], "Enter sets the {name} paint");
+    }
+}
+
 /// A size or leading below the minimum is refused by OK and runs no preview.
 #[test]
 fn size_and_leading_below_minimum_do_not_preview_or_commit() {
@@ -792,6 +1077,38 @@ fn new_character_style_refuses_size_and_leading_errors_at_ok() {
         assert!(is_open::<Fresh>(&app), "{key} dialog stays open");
         assert_eq!(app.session.doc().unwrap().doc.char_styles.len(), styles, "{key} style count");
     }
+}
+
+/// Character Style Options and New Character Style opened on a tab other than General still show that tab after
+/// their first frames, which measure the dialog before its body runs.
+#[test]
+fn a_style_dialog_opened_on_a_later_tab_keeps_it_through_its_first_frames() {
+    use egui::{Pos2, RawInput, Rect, vec2};
+
+    let mut app = app();
+    app.run("charStyle.new", json!({"name": "Body", "attrs": {}})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+    let mut time = 0.0;
+    let mut frame = |app: &mut VectorcraftApp| {
+        time += 0.25;
+        crate::testing::app_frame(app, &ctx, RawInput { time: Some(time), screen_rect: Some(screen), ..Default::default() });
+    };
+    frame(&mut app);
+    open(&mut app, "Body");
+    set::<Existing>(&app, "tab", json!("advanced"));
+    for _ in 0..5 {
+        frame(&mut app);
+    }
+    assert_eq!(fields::<Existing>(&app)["tab"], json!("advanced"), "Character Style Options left Advanced Character Formats");
+    cancel::<Existing>(&mut app);
+
+    app.run("ui.newCharStyle", json!({})).unwrap();
+    set::<Fresh>(&app, "tab", json!("color"));
+    for _ in 0..5 {
+        frame(&mut app);
+    }
+    assert_eq!(fields::<Fresh>(&app)["tab"], json!("color"), "New Character Style left Character Color");
 }
 
 #[test]

@@ -312,6 +312,145 @@ fn save_remembers_and_writes_and_done_only_remembers() {
     assert!(!dir.join("Untitled-1.png").exists());
 }
 
+const CONTROL_VIEW: [&str; 2] = ["`view` (`original`, `optimized`, `twoUp`, `fourUp`)", "`zoom` (`fit` or a scale, 1 for 100%)"];
+const CONTROL_DONE: &str = r#"ui.dialog.set {field: "choice", value: "done"}"#;
+
+#[test]
+fn the_documented_view_fields_and_done_answer_save_for_web() {
+    crate::testing::assert_documented(
+        "docs/control-protocol.md",
+        include_str!("../../../../../docs/control-protocol.md"),
+        &CONTROL_VIEW.into_iter().chain([CONTROL_DONE]).collect::<Vec<_>>(),
+    );
+    let dir = vectorcraft_testkit::temp_dir("sfw-documented");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.saveForWeb", json!({})).unwrap();
+    frame(&mut app);
+    let send = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let r = crate::testing::control_reply(app, method, params.clone());
+        assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+    };
+    assert_ne!(fields(&app)["view"], json!("fourUp"));
+    for (field, value) in [("view", json!("fourUp")), ("zoom", json!(1)), ("format", json!("png24"))] {
+        send(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+    }
+    frame(&mut app);
+    assert_eq!((fields(&app)["view"].clone(), fields(&app)["zoom"].as_f64()), (json!("fourUp"), Some(1.0)), "the dialog shows the view and zoom set");
+    let path = dir.join("done.png");
+    send(&mut app, "ui.dialog.set", json!({"field": "path", "value": path}));
+    send(&mut app, "ui.dialog.set", json!({"field": "choice", "value": "done"}));
+    send(&mut app, "ui.dialog.confirm", json!({}));
+    settle(&mut app);
+    assert!(!is_open(&app), "Done closes the dialog");
+    assert_eq!(app.session.last_web_settings().format, vectorcraft_engine::cmd::webexport::WebFormat::Png24, "Done remembers the settings");
+    assert!(!path.exists(), "Done writes no file at the explicit path");
+    assert!(!dir.join("Untitled-1.png").exists(), "Done writes no file");
+}
+
+#[test]
+fn save_for_web_download_waits_for_the_original_drawing() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-original-download");
+    let (mut app, downloads) = app(&dir, true);
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "format", json!("png24"));
+    app.run("file.new", json!({"width": 26, "height": 20, "name": "Other drawing"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 26, "height": 20})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+    confirm(&mut app);
+
+    assert!(downloads.borrow().is_empty(), "the other drawing is never downloaded");
+    assert!(is_open(&app));
+    assert_eq!(fields(&app)["format"], "png24");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    save(&mut app);
+    assert_eq!(downloads.borrow().len(), 1);
+}
+
+#[test]
+fn save_for_web_does_not_write_another_drawing_when_the_picker_returns() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-original-picker");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 26, "height": 20, "name": "Other drawing"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 26, "height": 20})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "format", json!("png24"));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let dialog = id(&app);
+    host(&app).with(|h| h.confirm_by_id(&ctx, dialog));
+    settle(&mut app);
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    answer_saves(&mut app);
+    settle(&mut app);
+
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(is_open(&app));
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    save(&mut app);
+    assert!(dir.join("Untitled-1.png").exists());
+}
+
+#[test]
+fn save_for_web_requires_a_fresh_approval_after_file_revert() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-revert-output");
+    let source = vectorcraft_testkit::TempDir::new("sfw-revert-drawing");
+    let (mut app, _) = app(dir.as_ref(), false);
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    let path = source.join("Source.vectorcraft");
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+    let original = app.session.active().unwrap();
+    let (uid, reverts) = (original.uid, original.reverts);
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "format", json!("png24"));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let dialog = id(&app);
+    host(&app).with(|h| h.confirm_by_id(&ctx, dialog));
+    settle(&mut app);
+
+    app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let current = app.session.active().unwrap();
+    assert_eq!((current.uid, current.reverts), (uid, reverts + 1));
+    answer_saves(&mut app);
+    settle(&mut app);
+    assert_eq!(std::fs::read_dir(dir.as_ref()).unwrap().count(), 0);
+    assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");
+
+    close(&mut app);
+    settle(&mut app);
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "format", json!("png24"));
+    save(&mut app);
+    let outputs: Vec<_> = std::fs::read_dir(dir.as_ref()).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(outputs.len(), 1);
+    assert!(std::fs::read(&outputs[0]).unwrap().starts_with(b"\x89PNG"));
+}
+
+/// The remembered Transparency Dither, which the dialog does not show, reaches the file Save writes
+/// and stays remembered after Done.
+#[test]
+fn save_keeps_the_remembered_transparency_dither() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-tdither");
+    let (mut app, _) = app(&dir, false);
+    let mut written = vec![];
+    for method in ["none", "noise"] {
+        app.run("webExport.settings", json!({"format": "gif", "transparency": true, "transparencyDither": method})).unwrap();
+        app.run("file.saveForWeb", json!({})).unwrap();
+        save(&mut app);
+        let path = dir.join("Untitled-1.gif");
+        written.push(std::fs::read(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(app.session.last_web_settings().transparency_dither.id(), method, "remembered");
+        let expected = app.session.execute("document.exportForWeb", &json!({"format": "gif", "transparencyDither": method})).unwrap();
+        assert_eq!(expected["files"][0]["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).as_ref(), written.last());
+    }
+    assert_ne!(written[0], written[1], "the partly transparent edge is dithered");
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert_eq!(app.session.last_web_settings().transparency_dither.id(), "noise");
+}
+
 #[test]
 fn html_output_with_slices_saves_the_page_and_images() {
     let dir = vectorcraft_testkit::temp_dir("sfw-html");
@@ -793,4 +932,19 @@ fn optimize_to_file_size_starts_at_the_size_of_the_art_as_it_is_now() {
     settle(&mut app);
     let bytes = fields(&app)["optimizeK"].as_f64().unwrap() * 1024.0;
     assert!(bytes >= after as f64 && bytes < after as f64 + 2.0, "{bytes} for {after}");
+}
+
+/// `file.saveForWeb` without settings opens the dialog whose `key` its params text names, as `ui.inspect` lists it.
+#[test]
+fn params_text_names_the_dialog_key_ui_inspect_lists() {
+    const COMMAND: &str = "file.saveForWeb";
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
+    let dir = vectorcraft_testkit::temp_dir("sfw-dialog-key");
+    let (mut app, _) = app(&dir, false);
+    app.run(COMMAND, json!({})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let ui = crate::control::inspect(&app, &ctx);
+    let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+    assert_eq!(key, "save-for-web");
+    assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
 }

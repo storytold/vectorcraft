@@ -5,10 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::Rect;
 
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
@@ -1317,6 +1317,23 @@ fn glyph_categories(_: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"family": face.family, "style": face.style, "categories": categories}))
 }
 
+/// A count of the changes of the fonts every open document may draw in (Refresh Font List), in
+/// every session of the process. A document whose [`vectorcraft_doc::Document::type_measured`] is
+/// another value has type laid out in other fonts ([`Session::poll_fonts`]). It starts at 1, so 0
+/// stays "not measured yet".
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// [`GENERATION`] now.
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The fonts every document may draw in changed: every open document's type is measured again
+/// ([`Session::poll_fonts`]).
+fn fonts_changed() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     let db = vectorcraft_text::FontDb::global();
     #[cfg(not(target_arch = "wasm32"))]
@@ -1324,29 +1341,13 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     #[cfg(target_arch = "wasm32")]
     let faces = 0;
     // The canvas redraws type in the fonts available now (renderers lay it out again when the
-    // fonts change), and the bounds follow, also of the type in opacity masks and in the art of
-    // symbols and patterns; that isn't an edit to save. The type in art is laid out first, and the
-    // inline graphics of the type on the layers then take the new bounds of their symbols' art.
-    for d in &mut s.docs {
-        let mut texts = vec![];
-        d.doc.walk(|n| {
-            if matches!(n.kind, NodeKind::Text(_)) {
-                texts.push(n.id);
-            }
-        });
-        if !texts.is_empty() || !art_texts_of(&d.doc).is_empty() {
-            d.change_unsaved(|doc| {
-                let doc = std::sync::Arc::make_mut(doc);
-                edit_art_texts_of(doc, &|_| true, &mut refresh_bounds);
-                doc.resolve_inline_art_with(&mut refresh_bounds);
-                for id in texts {
-                    if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-                        refresh_bounds(t);
-                    }
-                }
-            });
-        }
-        d.revision += 1;
+    // fonts change), and the bounds follow: the type of every open document is laid out again now,
+    // a step of `command.batch` after this one reading it so, and that of every state that comes
+    // back later (Undo, Redo, a canceled preview) once it is current.
+    fonts_changed();
+    // The Type tool takes the text that flowed as it is now, as no edit of its own or a command's.
+    if s.measure_type_in_fonts_now(false).0 {
+        s.notify_text_tool("text.relayout");
     }
     Ok(json!({ "families": db.menu_family_list().len(), "faces": faces }))
 }
@@ -2481,20 +2482,20 @@ mod dirty_tests {
         for i in 0..2000 {
             let art = Node::path(
                 d.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)),
                 vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0),
             );
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: format!("Filler {i}"), art: Arc::new(art) });
         }
         let art = Node::path(
             d.alloc_id(),
-            vectorcraft_geom::shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)),
+            craft_geom::shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)),
             vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0),
         );
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
         let l = d.layers[0].id;
         for i in 0..300 {
-            let xf = vectorcraft_geom::Affine::translate((f64::from(i % 20) * 10.0, f64::from(i / 20) * 10.0));
+            let xf = craft_geom::Affine::translate((f64::from(i % 20) * 10.0, f64::from(i / 20) * 10.0));
             let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
             n.appearance.effects.push(vectorcraft_doc::Effect {
                 id: "stylize.dropShadow".into(),

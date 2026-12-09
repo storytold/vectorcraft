@@ -114,7 +114,17 @@ pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
 /// `text.missingFonts`'s answer for the open document `st`, where searches go by `rules` (this
 /// computer's when `None`).
 pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Value {
-    let fonts: Vec<Value> = missing_fonts(&st.doc)
+    let fonts = missing_font_rows(&st.doc);
+    let mut out = json!({ "count": fonts.len(), "fonts": fonts });
+    if let Some(dir) = fonts_next_to_document(st, rules) {
+        out["fontsNextToDocument"] = json!(dir);
+    }
+    out
+}
+
+/// `text.missingFonts`'s `fonts` rows for `d` ([`missing_fonts`]).
+pub fn missing_font_rows(d: &Document) -> Vec<Value> {
+    missing_fonts(d)
         .into_iter()
         .map(|m| {
             json!({
@@ -122,29 +132,29 @@ pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Valu
                 "resolved": m.resolved.map(|(family, style)| json!({ "family": family, "style": style })),
             })
         })
-        .collect();
-    let mut out = json!({ "count": fonts.len(), "fonts": fonts });
+        .collect()
+}
+
+/// `text.missingFonts`'s `fontsNextToDocument` for the open document `st`, where searches go by
+/// `rules` (this computer's when `None`).
+pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -> Option<String> {
     // File › Package puts the fonts in a `Fonts` folder next to the packaged document. A document
-    // with no file of its own (a `.ai` file another app wrote) looks beside the file it was read
-    // from. The folder is made absolute against the working folder when the path is relative. It is
+    // with no file of its own looks beside the file it was read from. The folder is made
+    // absolute against the working folder when the path is relative. It is
     // offered when a search may start there, as far as the rules tell without listing a folder.
     let beside = st.path.as_deref().or(st.links_from.as_deref());
-    if let Some(dir) = beside.and_then(|p| Path::new(p).parent()).map(|d| d.join("Fonts")).filter(|d| d.is_dir()) {
-        let dir = super::fileio::absolute_path(&dir.to_string_lossy());
-        let system;
-        let rules = match rules {
-            Some(rules) => rules,
-            None => {
-                system = findfiles::Rules::system();
-                &system
-            }
-        };
-        // A confined caller isn't told of a folder outside the folders it may read.
-        if std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()) && crate::file_access::check_read(&dir).is_ok() {
-            out["fontsNextToDocument"] = json!(dir);
+    let dir = beside.and_then(|p| Path::new(p).parent()).map(|d| d.join("Fonts")).filter(|d| d.is_dir())?;
+    let dir = super::fileio::absolute_path(&dir.to_string_lossy());
+    let system;
+    let rules = match rules {
+        Some(rules) => rules,
+        None => {
+            system = findfiles::Rules::system();
+            &system
         }
-    }
-    out
+    };
+    // A confined caller is offered only a folder it may read.
+    (std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()) && crate::file_access::check_read(&dir).is_ok()).then_some(dir)
 }
 
 fn missing(s: &mut Session, _: &Value) -> Result<Value> {

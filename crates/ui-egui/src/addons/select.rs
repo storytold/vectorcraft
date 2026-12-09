@@ -1,8 +1,8 @@
 //! Selection Tools in the interface: its submenu (Object › Plug-ins › Selection Tools) and the
 //! Select by Artboards dialog (#5548), which lists the artboards with their number, name and size,
 //! filters them by name, picks several, fits one in the window on double-click (#5549), and on OK
-//! runs `addon.select.byArtboards` with the relation chosen; and Select by Link Status
-//! ([`link_status`], #5526).
+//! runs `addon.select.byArtboards` with the relation chosen; Select by Link Status
+//! ([`link_status`], #5526); and Edit Points Only ([`points_only`]).
 
 use craft::behavior::{Selection, keyed};
 use craft::i18n::Folder;
@@ -27,17 +27,22 @@ use crate::VectorcraftApp;
 use crate::menus::{Sep, cp};
 
 pub mod link_status;
+pub mod points_only;
 
 /// Select by Artboards, and its dialog's kind.
 pub const COMMAND: &str = "addon.select.byArtboards";
 pub const KIND: &str = "selectByArtboards";
 /// The relations the dialog offers: (value, label).
 const RELATIONS: [(&str, &str); 3] = [("overlap", "Overlapping"), ("inside", "Fully Inside"), ("outside", "Fully Outside")];
+/// The rows the artboard list shows before it scrolls.
+const LIST_ROWS: u16 = 9;
 
 /// Object › Plug-ins › Selection Tools.
 pub fn menu() -> Vec<Node> {
     let mut v = vec![cp("Select by Artboards…", COMMAND, Value::Null), Sep];
     v.extend(link_status::menu());
+    v.push(Sep);
+    v.extend(points_only::menu());
     v
 }
 
@@ -170,6 +175,7 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[(String, String)], go_to: &mut
         .allow_empty(true)
         .activate(ActivateOn::DoubleClick)
         .empty(label(tl!("No artboards match.")))
+        .max_rows(LIST_ROWS)
         .selection(Bind::bound(&mut selection))
         .show_items(ui, &source, &mut |&i, item| match rows.get(i) {
             Some((name, size)) => {
@@ -197,10 +203,7 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[(String, String)], go_to: &mut
     });
     let relations: Vec<Entry<String>> = RELATIONS.iter().map(|&(value, text)| Entry::new(value.to_owned(), label(tl!(text)))).collect();
     Field::new(label(tl!("Select:"))).show(ui, |ui, _| {
-        let picked = Select::new(label(tl!("Select:")), Bind::given(fields.relation.clone()), &relations).show(ui).value().cloned();
-        if let Some(relation) = picked {
-            fields.relation = relation;
-        }
+        Select::new(label(tl!("Select:")), Bind::bound(&mut fields.relation), &relations).show(ui);
     });
 }
 

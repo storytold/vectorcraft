@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use craft::color_ui::ui::ColorPickerDialog;
-use craft::ui::dialog::{DialogId, StackDialog};
+use craft::ui::dialog::{DialogId, HeldOk, StackDialog};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
@@ -208,6 +208,47 @@ fn assign(app: VectorcraftApp, params: Value) -> Recolor {
     r
 }
 
+/// The open Recolor with Preset dialog: its id and its fields.
+fn preset(r: &Recolor) -> Option<(DialogId, Value)> {
+    r.host(|host, _| {
+        let open = host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some(dialogs::recolor_preset::KIND));
+        open.map(|d| (d.id, d.fields.unwrap_or_default()))
+    })
+    .flatten()
+}
+
+/// Field `k` of the open Recolor with Preset dialog; null when it is not open.
+fn preset_field(r: &Recolor, k: &str) -> Value {
+    preset(r).map(|(_, fields)| fields[k].clone()).unwrap_or_default()
+}
+
+/// Sets field `k` of the open Recolor with Preset dialog, as `ui.dialog.set` does.
+fn set_preset(r: &mut Recolor, k: &str, v: Value) -> Result<(), String> {
+    let (id, _) = preset(r).ok_or("no Recolor with Preset")?;
+    r.host(|host, ctx| host.set_json_field(ctx, id, k, v)).unwrap_or_else(|| Err("no window".into()))
+}
+
+/// OK in Recolor with Preset, as `ui.dialog.confirm` gives it, and the frames in which it closes.
+/// `Err` with the reason it was refused, which keeps the dialog open.
+fn confirm_preset(r: &mut Recolor) -> Result<(), String> {
+    let (id, _) = preset(r).ok_or("no Recolor with Preset")?;
+    r.host(|host, ctx| host.confirm_by_id(ctx, id));
+    r.frame().frame();
+    match r.host(|host, _| host.held_state(id)).flatten() {
+        Some(HeldOk::Refused(reason)) => Err(reason.as_str().to_owned()),
+        _ if preset(r).is_some() => Err("Recolor with Preset stayed open".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Cancel in Recolor with Preset, and the frame in which it closes.
+fn cancel_preset(r: &mut Recolor) {
+    if let Some((id, _)) = preset(r) {
+        r.host(|host, ctx| host.cancel_by_id(ctx, id));
+    }
+    r.frame();
+}
+
 #[test]
 fn the_dialog_reduces_previews_and_applies_as_one_undo_step() {
     let mut app = app();
@@ -235,6 +276,25 @@ fn the_dialog_reduces_previews_and_applies_as_one_undo_step() {
     assert_eq!(colors(&mut r.app()), 5);
 }
 
+/// Enter in the field that has the focus is OK: the color group is made with the name typed, and the dialog closes.
+#[test]
+fn enter_in_a_field_is_ok() {
+    let mut r = open(app(), json!({"colors": ["#ff8000", "#0080ff"]}));
+    r.settled();
+    r.set("groupName", json!("Enter Group")).unwrap();
+    r.settled();
+    r.click_label("Color Group:");
+    r.settled();
+    assert!(r.focused().is_some(), "a field of the dialog has the focus");
+    let groups = r.app().session.doc().unwrap().doc.swatch_groups.len();
+    key(&mut r, Key::Enter);
+    assert!(!r.is_open(), "Enter closes Recolor Artwork");
+    let app = r.app();
+    let doc = &app.session.doc().unwrap().doc;
+    assert_eq!(doc.swatch_groups.len(), groups + 1, "Enter makes the color group, as OK does");
+    assert_eq!(doc.swatch_groups.last().map(|g| g.name.as_str()), Some("Enter Group"));
+}
+
 #[test]
 fn presets_open_colour_jobs_and_libraries_and_both_tabs_draw() {
     let mut app = app();
@@ -246,11 +306,14 @@ fn presets_open_colour_jobs_and_libraries_and_both_tabs_draw() {
         .collect();
     assert_eq!(presets.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["1 Color Job…", "2 Color Job…", "3 Color Job…", "Color Library…"]);
     let mut r = open(app, presets[1].1.clone());
+    confirm_preset(&mut r).unwrap();
     r.settled();
     assert_eq!((field(&r, "colors"), field(&r, "method")), (json!(2), json!("scaleTints")));
     assert_eq!(field(&r, "rows").as_array().unwrap().len(), 2);
     r.cancel();
     r.app().run("ui.recolorDialog", presets[3].1.clone()).unwrap();
+    assert_eq!(preset_field(&r, "limitTo"), "web-safe-216", "Color Library asks with the first library chosen");
+    confirm_preset(&mut r).unwrap();
     assert_eq!(field(&r, "limitTo"), "web-safe-216", "Color Library starts on the first library");
     r.settled();
     let web = |k: &Value| vectorcraft_engine::cmd::color_value(k).unwrap().to_rgb().iter().all(|v| ((v * 5.0).round() - v * 5.0).abs() < 1e-3);
@@ -382,6 +445,39 @@ fn a_gray_row_keeps_the_hsb_sliders_while_it_is_edited() {
     assert!(to.as_str().is_some_and(|k| k.starts_with("rgb ")), "{to}");
     assert!(has(&r, "H"), "still HSB after the edit");
     assert_eq!(field(&r, "sliderMode"), json!("hsb"));
+}
+
+#[test]
+fn other_library_picker_only_limits_the_recolor_opening_that_requested_it() {
+    let path = vectorcraft_testkit::temp_dir("recolor-other-library").join("Recolor Test.gpl");
+    std::fs::write(&path, "GIMP Palette\nName: Recolor Test\n#\n12 34 56 Test Color\n").unwrap();
+    let path = path.to_str().unwrap();
+    for reopen in [true, false] {
+        let mut r = open(app(), json!({"colors": ["#123456"], "library": "document"}));
+        let picker = super::picks::scripted(&mut r.app());
+        r.settled();
+        tap(&mut r, "Other Library…");
+        assert_eq!(picker.requests().len(), 1, "the dialog asked for a file");
+        if reopen {
+            r.cancel();
+            assert!(!r.is_open(), "the first opening closed while its answer was pending");
+            r.app().run("ui.recolorDialog", json!({"colors": ["#abcdef"], "library": "document"})).unwrap();
+            r.settled();
+        }
+        assert_eq!(field(&r, "limitTo"), "document");
+
+        picker.answer(&[path]);
+        crate::file_asks::poll(&mut r.app());
+        r.settled();
+        let libraries = r.app().run("swatch.library.list", json!({})).unwrap();
+        let imported = libraries["libraries"].as_array().unwrap().iter().find(|lib| lib["category"] == "loaded").expect("the library still loads");
+        if reopen {
+            assert_eq!(field(&r, "limitTo"), "document", "the reopened dialog keeps its own Limit to Library choice");
+        } else {
+            assert_eq!(field(&r, "limitTo"), imported["id"], "an answer for the current opening selects its library");
+        }
+        r.cancel();
+    }
 }
 
 /// With Limit to Library, a row whose new color is a spot color of the library shows Tint, whose T
@@ -522,6 +618,120 @@ fn a_spot_color_finer_than_the_rows_key_shows_tint() {
     let mut r = assign(app, json!({"library": lib}));
     put(&mut r, "__sel", json!([0]));
     assert!(has(&r, "Tint"), "the spot row shows Tint");
+}
+
+/// The index of the row whose current colors list `k`.
+fn row_of(rows: &Value, k: &str) -> usize {
+    rows.as_array().unwrap().iter().position(|r| r["from"].as_array().is_some_and(|f| f.contains(&json!(k)))).unwrap()
+}
+
+/// A row picked from a spot swatch shows Tint, but not with Limit to Library while the library's
+/// swatch of that color is a process color: `recolor.apply` gives the art the library's swatch,
+/// which links nothing.
+#[test]
+fn a_process_library_swatch_hides_the_tint_of_a_rows_own_spot_swatch() {
+    let mut app = app();
+    let lib = library_of(&mut app, &[json!({"name": "Mix Process", "color": {"c": 0, "m": 1, "y": 0, "k": 0}})]);
+    app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true})).unwrap();
+    art(&mut app, &["cmyk 0 100 0 0"]);
+    let mut r = assign(app, json!({"library": lib}));
+    let mut rows = field(&r, "rows");
+    assert_eq!(rows[0]["to"], json!("cmyk 0 100 0 0"), "{rows}");
+    rows[0]["swatch"] = json!({"name": "Ink", "library": "document"});
+    put(&mut r, "rows", rows);
+    put(&mut r, "__sel", json!([0]));
+    assert!(!has(&r, "Tint"), "no Tint for the library's process swatch");
+    assert!(has(&r, "C"), "the CMYK sliders");
+}
+
+/// With Limit to Library and a Global Adjust, a row shows Tint only when the library's swatch
+/// nearest its adjusted new color is a spot color: `recolor.apply` adjusts the color before it
+/// snaps it to the library.
+#[test]
+fn a_global_adjust_picks_the_library_swatch_that_decides_the_tint() {
+    let mut app = app();
+    let lib = library_of(
+        &mut app,
+        &[
+            json!({"name": "Red Ink", "color": {"c": 0, "m": 1, "y": 1, "k": 0}, "spot": true}),
+            json!({"name": "Dark Red", "color": {"c": 0, "m": 1, "y": 1, "k": 0.5}}),
+        ],
+    );
+    art(&mut app, &["cmyk 0 100 100 0"]);
+    let mut r = assign(app, json!({"library": lib}));
+    put(&mut r, "__sel", json!([0]));
+    assert!(has(&r, "Tint"), "without an adjust the row takes Red Ink: Tint");
+    put(&mut r, "globalAdjust", json!({"brightness": -50.0}));
+    assert!(!has(&r, "Tint"), "the darker red snaps to the process swatch: no Tint");
+}
+
+/// A row picked from a spot swatch of the color group being edited shows Tint while OK leaves the
+/// swatch its color, and not once another row gives the swatch a new color: `recolor.apply` then
+/// links the row's art to nothing.
+#[test]
+fn a_rows_spot_swatch_rewritten_with_another_color_shows_no_tint() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": "cmyk 0 100 0 0", "spot": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Other", "color": "cmyk 100 0 0 0", "spot": true})).unwrap();
+    app.run("swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink", "Other"]})).unwrap();
+    art(&mut app, &["cmyk 0 100 0 0", "cmyk 100 0 0 0"]);
+    let mut r = assign(app, json!({"group": "Inks"}));
+    let mut rows = field(&r, "rows");
+    let (magenta, cyan) = (row_of(&rows, "cmyk 0 100 0 0"), row_of(&rows, "cmyk 100 0 0 0"));
+    rows[cyan]["to"] = json!("cmyk 0 100 0 0");
+    rows[cyan]["swatch"] = json!({"name": "Ink", "library": "document"});
+    put(&mut r, "rows", rows.clone());
+    put(&mut r, "__sel", json!([cyan]));
+    assert!(has(&r, "Tint"), "Ink keeps its color: Tint");
+    rows[magenta]["to"] = json!("rgb 0 255 0");
+    put(&mut r, "rows", rows);
+    assert!(!has(&r, "Tint"), "Ink takes green: no Tint");
+    assert!(has(&r, "C"), "the CMYK sliders");
+}
+
+/// With Limit to Library on the document's swatches, a row whose new color is a spot swatch of the
+/// color group being edited shows Tint while OK leaves the swatch its color, and not once another
+/// row gives the swatch a new color: `recolor.apply` then links the row's art to nothing.
+#[test]
+fn a_library_spot_swatch_rewritten_with_another_color_shows_no_tint() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": "cmyk 0 70 0 20", "spot": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Other", "color": "cmyk 70 0 0 20", "spot": true})).unwrap();
+    app.run("swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink", "Other"]})).unwrap();
+    art(&mut app, &["cmyk 0 70 0 20", "cmyk 70 0 0 20"]);
+    let mut r = assign(app, json!({"group": "Inks"}));
+    // The dialog reduces the art again for the library, which clears the selection.
+    put(&mut r, "limitTo", json!("document"));
+    let mut rows = field(&r, "rows");
+    let (magenta, cyan) = (row_of(&rows, "cmyk 0 70 0 20"), row_of(&rows, "cmyk 70 0 0 20"));
+    rows[cyan]["to"] = json!("cmyk 0 70 0 20");
+    put(&mut r, "rows", rows.clone());
+    put(&mut r, "__sel", json!([cyan]));
+    assert!(has(&r, "Tint"), "Ink keeps its color: Tint");
+    rows[magenta]["to"] = json!("cmyk 70 0 0 20");
+    put(&mut r, "rows", rows);
+    assert!(!has(&r, "Tint"), "Ink takes cyan: no Tint");
+}
+
+/// A row picked from a library's spot swatch keeps Tint when the color group being edited gives a
+/// different document swatch of the same name another color: `recolor.apply` adds the library's
+/// swatch under a free name and links the row's art to it.
+#[test]
+fn a_library_swatch_named_like_a_rewritten_group_swatch_keeps_its_tint() {
+    let mut app = app();
+    let lib = library_of(&mut app, &[json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true})]);
+    app.run("swatch.new", json!({"name": "Ink", "color": "cmyk 0 0 100 0", "spot": true})).unwrap();
+    app.run("swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink"]})).unwrap();
+    art(&mut app, &["cmyk 0 0 100 0", "cmyk 0 100 0 0"]);
+    let mut r = assign(app, json!({"group": "Inks"}));
+    let mut rows = field(&r, "rows");
+    let (yellow, magenta) = (row_of(&rows, "cmyk 0 0 100 0"), row_of(&rows, "cmyk 0 100 0 0"));
+    rows[yellow]["to"] = json!("rgb 0 255 0");
+    rows[magenta]["to"] = json!("cmyk 0 100 0 0");
+    rows[magenta]["swatch"] = json!({"name": "Ink", "library": lib});
+    put(&mut r, "rows", rows);
+    put(&mut r, "__sel", json!([magenta]));
+    assert!(has(&r, "Tint"), "the library's Ink still links: Tint");
 }
 
 /// Reset with the preview on reads the art's own colors again and discards a slider edit: OK then
@@ -675,6 +885,19 @@ fn the_preserve_checkboxes_open_as_they_were_last_confirmed() {
     r.cancel();
     r.app().run("ui.recolorDialog", json!({})).unwrap();
     assert_eq!(preserve(&r), [json!(false), json!(false), json!(true)], "Cancel keeps what OK left");
+}
+
+#[test]
+fn with_every_color_preserved_the_colors_table_says_so_in_its_body() {
+    let mut app = app();
+    art(&mut app, &["#ffffff", "#000000"]);
+    let mut r = assign(app, json!({}));
+    assert!(r.rows().is_empty(), "White and Black are preserved");
+    let note = "No colors to recolor (preserved colors are left out).";
+    let inside = |r: &Recolor| rect(r, "Colors").contains_rect(rect(r, note));
+    assert!(inside(&r), "the note is drawn inside the Colors table, not above its empty rows");
+    r.frame();
+    assert!(inside(&r), "and stays there on the next frame");
 }
 
 fn new_hsb(r: &Recolor) -> Vec<[f32; 3]> {
@@ -1261,6 +1484,402 @@ fn row_context_menu_pick_from_swatches_and_limit_to_library() {
     }
 }
 
+/// A Color Picker opened for a row answers nothing when `ui.dialog.set` changed the rows while it
+/// was open: OK leaves the row now at its index, and that row's swatch, as they are.
+#[test]
+fn a_picker_answer_skips_a_row_that_changed_while_it_was_open() {
+    let mut r = edit(&["#ff0000", "#0000ff"]);
+    let at = marker(&r, 0);
+    right_click(&mut r, at);
+    tap(&mut r, "Color Picker");
+    let (id, key, _) = picker(&r).expect("the marker's Color Picker opens the picker");
+    assert_eq!(key, "0");
+    r.host(|host, ctx| host.set_json_field(ctx, id, "color", json!("#00ff00"))).unwrap().unwrap();
+    let params = json!({"dialog": id.value().to_string()});
+    let check = |r: &Recolor| r.host(|host, _| dialogs::color_picker::check_confirm(&r.app(), host, &params)).unwrap();
+    assert_eq!(check(&r), Ok(()), "an unchanged row takes the answer");
+    let mut swapped = field(&r, "rows");
+    swapped.as_array_mut().unwrap().swap(0, 1);
+    put(&mut r, "rows", swapped.clone());
+    let refused = check(&r).expect_err("ui.dialog.confirm refuses the stale answer");
+    assert!(refused.contains("rows changed"), "{refused}");
+    r.host(|host, ctx| host.confirm_by_id(ctx, id));
+    r.settled();
+    assert!(picker(&r).is_none() && r.is_open(), "back on Recolor Artwork");
+    assert_eq!(field(&r, "rows"), swapped, "neither row takes the answer");
+    assert!(r.app().ui.status.contains("rows changed"), "{}", r.app().ui.status);
+}
+
+/// A Color Picker opened over the dialog, on its color models, has the Color Swatches button that
+/// switches it to the swatches.
+#[test]
+fn a_picker_over_the_dialog_offers_the_color_swatches_view() {
+    let mut r = edit(&["#ff0000", "#0000ff"]);
+    let at = marker(&r, 0);
+    right_click(&mut r, at);
+    tap(&mut r, "Color Picker");
+    assert!(picker(&r).is_some(), "the marker's Color Picker opens the picker");
+    assert!(has(&r, "Color Swatches"), "the picker has the Color Swatches button");
+    tap(&mut r, "Color Swatches");
+    assert!(has(&r, "Color Models"), "the button switches the picker to its swatches");
+}
+
+/// Pick from Swatches opens the picker on its swatches, showing the library that Limit to Library
+/// limits the rows to.
+#[test]
+fn pick_from_swatches_shows_the_limit_to_library_library() {
+    let mut app = app();
+    art(&mut app, &["#ff0000", "#0000ff"]);
+    let lib = library_of(&mut app, &[json!({"name": "Lib Teal", "color": "#008080"}), json!({"name": "Lib Plum", "color": "#8e4585"})]);
+    let mut r = assign(app, json!({"library": lib}));
+    assert_eq!(field(&r, "limitTo"), json!(lib));
+    let at = rect(&r, "New 1").center();
+    right_click(&mut r, at);
+    tap(&mut r, "Pick from Swatches");
+    assert!(picker(&r).is_some(), "Pick from Swatches opens the Color Picker");
+    assert!(has(&r, "Color Models"), "the picker shows its swatches, with the button back to the color models");
+    assert!(has(&r, "Lib Teal") && has(&r, "Lib Plum"), "the swatches are the Limit to Library library's");
+}
+
+/// Each paint under `v`: where it is (`stop` for a gradient stop, `stroke`, `type` for the
+/// characters of a text object, else `fill`), its color, the swatch it is linked to and its tint.
+fn picked_paints(v: &Value, at: &str, out: &mut Vec<(String, Color, Option<String>, f64)>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(c) = m.get("color").and_then(|c| serde_json::from_value::<Color>(c.clone()).ok()) {
+                let (swatch, tint) =
+                    (m.get("swatch").and_then(Value::as_str).map(String::from), m.get("tint").and_then(Value::as_f64).unwrap_or(1.0));
+                out.push((at.to_string(), c, swatch, tint));
+            }
+            // An appearance item is tagged with its `kind`; a text object's characters are its runs.
+            let at = if m.get("kind").and_then(Value::as_str) == Some("stroke") { "stroke" } else { at };
+            for (k, x) in m {
+                let here = match k.as_str() {
+                    "stops" if at != "type" => "stop",
+                    "runs" => "type",
+                    _ => at,
+                };
+                picked_paints(x, here, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| picked_paints(x, at, out)),
+        _ => {}
+    }
+}
+
+fn paints_now(app: &VectorcraftApp) -> Vec<(String, Color, Option<String>, f64)> {
+    let d = &app.session.doc().unwrap().doc;
+    let mut out = vec![];
+    for c in d.layers.iter().filter_map(|l| l.children()) {
+        picked_paints(&serde_json::to_value(c).unwrap(), "fill", &mut out);
+    }
+    out
+}
+
+/// Every number under an `opacity` key under `v`.
+fn opacities_under(v: &Value, out: &mut Vec<f64>) {
+    match v {
+        Value::Object(m) => {
+            out.extend(m.get("opacity").and_then(Value::as_f64));
+            m.values().for_each(|x| opacities_under(x, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| opacities_under(x, out)),
+        _ => {}
+    }
+}
+
+fn opacities_now(app: &VectorcraftApp) -> Vec<f64> {
+    let mut out = vec![];
+    for c in app.session.doc().unwrap().doc.layers.iter().filter_map(|l| l.children()) {
+        opacities_under(&serde_json::to_value(c).unwrap(), &mut out);
+    }
+    out
+}
+
+/// The lightness of a gray other than black and white.
+fn mid_gray(c: &Color) -> Option<f32> {
+    let [r, g, b] = c.to_rgb();
+    ((r - g).abs() < 1e-3 && (g - b).abs() < 1e-3 && r > 0.01 && r < 0.99).then_some(r)
+}
+
+/// Pick from Swatches on row `row`'s New chip, a click on the swatch `name` in the Color Picker and
+/// its OK; the picker's fields before the OK.
+fn pick_swatch_for_row(r: &mut Recolor, row: usize, name: &str) -> Value {
+    let at = rect(r, &format!("New {}", row + 1)).center();
+    right_click(r, at);
+    tap(r, "Pick from Swatches");
+    tap(r, name);
+    let (picker_id, _, picked) = picker(r).expect("Pick from Swatches opens the Color Picker");
+    r.host(|host, ctx| host.confirm_by_id(ctx, picker_id));
+    r.settled();
+    assert!(picker(r).is_none(), "OK closes the picker");
+    picked
+}
+
+#[test]
+fn picking_a_library_swatch_for_a_group_without_art_does_not_import_it() {
+    for kind in [json!({"global": true}), json!({"spot": true})] {
+        for limited in [false, true] {
+            let mut app = app();
+            let mut swatch = json!({"name": "Library Ink", "color": "cmyk 0 100 0 0"});
+            swatch.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+            let lib = library_of(&mut app, &[swatch]);
+            app.run("swatch.newGroup", json!({"name": "Mix", "colors": ["#ff0000"], "keepModel": true})).unwrap();
+            let before = snapshot(&app);
+            let mut r = assign(app, json!({"group": "Mix", "library": lib}));
+            assert_ne!(field(&r, "__art"), json!(true));
+            pick_swatch_for_row(&mut r, 0, "Library Ink");
+            let row = field(&r, "rows")[0].clone();
+            assert!(row.get("swatch").is_none(), "{kind}: {row}");
+            assert_eq!(hex_of(&row["to"]), "#f01796");
+            if !limited {
+                put(&mut r, "limitTo", json!(""));
+            }
+            r.confirm().unwrap();
+            let app = r.app();
+            assert_eq!(group_keys(&app, "Mix"), vec![json!("cmyk 0 100 0 0")]);
+            assert_eq!(app.session.doc().unwrap().doc.swatches, before.swatches, "{kind}, limited={limited}");
+            assert!(app.session.doc().unwrap().doc.swatches_iter().all(|w| w.name != "Library Ink"));
+        }
+    }
+}
+
+/// Gray art placed from an SVG file (fills, a stroke, a group at 50% opacity, `fill-opacity`, an
+/// even-odd compound path, a gradient's stops and type), recolored with one color, Scale Tints or
+/// Preserve Tints and no Limit to Library, takes the swatch picked for its row in the Color Picker's
+/// swatches: a spot or global swatch gives tints of it linked to it, darker grays at higher tints,
+/// with the opacities kept, and editing the swatch recolors every one of them at the same tints; a
+/// process swatch gives tints of its color with no link, as a color picked any other way. With
+/// Preserve Black on, black stays black; with it off, black takes the full ink.
+#[test]
+fn a_swatch_picked_for_a_row_links_the_art_to_it_without_a_library() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80"><rect x="0" y="0" width="20" height="20" fill="#000000"/><rect x="25" y="0" width="20" height="20" fill="#333333" stroke="#808080" stroke-width="2"/><g opacity="0.5"><rect x="50" y="0" width="20" height="20" fill="#808080"/></g><rect x="75" y="0" width="20" height="20" fill="#cccccc" fill-opacity="0.7"/><rect x="100" y="0" width="20" height="20" fill="#ffffff"/><path d="M130 0 L150 0 L150 20 Z M135 5 L145 5 L145 15 Z" fill="#666666" fill-rule="evenodd"/><defs><linearGradient id="g"><stop offset="0" stop-color="#222222"/><stop offset="1" stop-color="#dddddd"/></linearGradient></defs><rect x="160" y="0" width="20" height="20" fill="url(#g)"/><text x="0" y="60" font-size="18" fill="#555555">Gray</text></svg>"##;
+    let path = std::env::temp_dir().join(format!("vectorcraft-recolor-picked-swatch-{}.svg", std::process::id()));
+    std::fs::write(&path, svg).unwrap();
+    let cases = [
+        ("spot", json!({"spot": true}), true, true, "scaleTints"),
+        ("spot, Preserve Black off", json!({"spot": true}), true, false, "scaleTints"),
+        ("spot, Preserve Tints", json!({"spot": true}), true, true, "preserveTints"),
+        ("global", json!({"global": true}), true, true, "scaleTints"),
+        ("process", json!({}), false, true, "scaleTints"),
+    ];
+    for (kind, options, linked, preserve_black, method) in cases {
+        let mut app = app();
+        // The swatches view then shows Ink without scrolling.
+        let doc = &app.session.doc().unwrap().doc;
+        let names: Vec<_> = doc
+            .swatches
+            .iter()
+            .filter(|s| !s.is_reserved())
+            .map(|s| s.name.clone())
+            .chain(doc.swatch_groups.iter().map(|g| g.name.clone()))
+            .collect();
+        app.run("swatch.delete", json!({"names": names})).unwrap();
+        let mut swatch = json!({"name": "Ink", "color": "cmyk 0 100 0 0"});
+        swatch.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        app.run("swatch.new", swatch).unwrap();
+        app.run("file.place", json!({"path": path.to_string_lossy(), "at": [120, 50]})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let before = paints_now(&app);
+        let opacities = opacities_now(&app);
+        assert!(opacities.iter().any(|o| (o - 0.5).abs() < 1e-6) && opacities.iter().any(|o| (o - 0.7).abs() < 1e-6), "{opacities:?}");
+        let black = |c: &Color| c.to_rgb().iter().all(|v| *v < 0.01);
+        // The paints the ink takes: every mid gray, and black too without Preserve Black.
+        let inked: Vec<usize> = (0..before.len()).filter(|&i| mid_gray(&before[i].1).is_some() || !preserve_black && black(&before[i].1)).collect();
+        for at in ["fill", "stroke", "stop", "type"] {
+            assert!(inked.iter().any(|&i| before[i].0 == at), "{kind}: gray {at} paints came in: {before:?}");
+        }
+
+        let mut r = assign(app, json!({"colors": 1}));
+        put(&mut r, "method", json!(method));
+        put(&mut r, "preserveBlack", json!(preserve_black));
+        let rows = field(&r, "rows");
+        let rows = rows.as_array().unwrap();
+        let row = rows.iter().position(|r| !r["exclude"].as_bool().unwrap_or(false)).unwrap();
+        assert_eq!(rows.iter().filter(|r| !r["exclude"].as_bool().unwrap_or(false)).count(), 1, "{kind}: one row: {rows:?}");
+        assert_eq!(field(&r, "limitTo"), json!(""), "no library");
+        let picked = pick_swatch_for_row(&mut r, row, "Ink");
+        assert!(picked["swatch"].is_array(), "{kind}: the picker names the swatch clicked: {picked}");
+        assert!(r.is_open(), "Recolor Artwork stays open");
+        // A process swatch gives the row its color alone.
+        let swatch = linked.then(|| json!({"name": "Ink", "library": "document"}));
+        assert_eq!(field(&r, "rows")[row].get("swatch").cloned(), swatch, "{kind}: the row keeps a global or spot swatch");
+        if linked {
+            assert_eq!(
+                vectorcraft_engine::cmd::color_value(&field(&r, "rows")[row]["to"]).map(|c| ColorKey::of(&c)),
+                Some(ColorKey::of(&Color::cmyk(0.0, 1.0, 0.0, 0.0))),
+                "{kind}: the row's new color is the swatch's, in its own model"
+            );
+        }
+        r.confirm().unwrap();
+        let app = r.app();
+
+        let after = paints_now(&app);
+        assert_eq!(after.len(), before.len(), "{kind}: the art has the same paints");
+        assert_eq!(opacities_now(&app), opacities, "{kind}: the opacities are kept");
+        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+            if !inked.contains(&i) {
+                assert_eq!(a.1, b.1, "{kind}: paint {i} keeps its color");
+            }
+        }
+        for &i in &inked {
+            assert!(mid_gray(&after[i].1).is_none() && !black(&after[i].1), "{kind}: paint {i} took the ink: {:?}", after[i]);
+            assert_eq!(after[i].2.as_deref(), linked.then_some("Ink"), "{kind}: paint {i} linked");
+        }
+        drop(app);
+        if linked {
+            // Darker grays take higher tints.
+            for &i in &inked {
+                for &j in &inked {
+                    let (li, lj) = (mid_gray(&before[i].1).unwrap_or(0.0), mid_gray(&before[j].1).unwrap_or(0.0));
+                    if li < lj - 0.02 {
+                        assert!(after[i].3 > after[j].3, "{kind}: paint {i} is darker than {j} and at a higher tint");
+                    }
+                }
+            }
+            let mut app = r.app();
+            let res = app.run("swatch.edit", json!({"name": "Ink", "color": "cmyk 100 0 0 0"})).unwrap();
+            let edited = paints_now(&app);
+            for &i in &inked {
+                let (at, c, link, tint) = &edited[i];
+                assert_eq!((link.as_deref(), *tint), (Some("Ink"), after[i].3), "{kind}: paint {i} ({at}) keeps its link and tint");
+                assert!(c.to_rgb()[0] < after[i].1.to_rgb()[0] && c != &after[i].1, "{kind}: paint {i} ({at}) shows the edited ink: {c:?}");
+            }
+            // swatch.edit counts every paint that follows it, a gradient as one paint however many
+            // of its stops follow (the art holds one gradient).
+            let stops = inked.iter().filter(|&&i| before[i].0 == "stop").count();
+            let paints = inked.len() - stops + usize::from(stops > 0);
+            assert_eq!(res["relinked"].as_u64(), u64::try_from(paints).ok(), "{kind}: every inked paint follows the swatch: {res}");
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// In an RGB document, a row picked from a CMYK spot swatch keeps the swatch, its tint and its CMYK
+/// color when the Color Picker is opened on it again and closed with OK and no edit: the picker
+/// marks the swatch, and its RGB answer does not replace the swatch's color.
+/// Library references accept an ID or a name in any case and reopen on the same swatch.
+#[test]
+fn reopening_the_picker_on_a_swatch_row_keeps_the_swatch() {
+    for library in ["document", "id", "name"] {
+        let mut app = app();
+        let swatch = json!({"name": "Ink", "color": "cmyk 0 12.34 0 0", "spot": true});
+        let id = if library == "document" {
+            app.run("swatch.new", swatch).unwrap();
+            "document".to_string()
+        } else {
+            library_of(&mut app, &[swatch])
+        };
+        let reference = if library == "name" {
+            vectorcraft_engine::cmd::swatchlib::library(&app.session, &id).unwrap().0.name.to_uppercase()
+        } else {
+            id.clone()
+        };
+        art(&mut app, &["#808080"]);
+        let mut r = assign(app, json!({}));
+        let mut rows = field(&r, "rows");
+        rows[0]["to"] = json!("cmyk 0 12.34 0 0");
+        rows[0]["swatch"] = json!({"name": "Ink", "library": reference});
+        rows[0]["tint"] = json!(40.0);
+        put(&mut r, "rows", rows.clone());
+        let at = rect(&r, "New 1").center();
+        right_click(&mut r, at);
+        tap(&mut r, "Pick from Swatches");
+        let (picker_id, _, picked) = picker(&r).expect("Pick from Swatches opens the Color Picker");
+        assert!(picked["swatch"].is_array(), "the row's swatch is marked: {picked}");
+        r.host(|host, ctx| host.confirm_by_id(ctx, picker_id));
+        r.settled();
+        assert!(picker(&r).is_none() && r.is_open(), "back on Recolor Artwork");
+        let row = field(&r, "rows")[0].clone();
+        rows[0]["swatch"]["library"] = json!(id);
+        assert_eq!((&row["swatch"], &row["tint"], &row["to"]), (&rows[0]["swatch"], &rows[0]["tint"], &rows[0]["to"]), "{row}");
+    }
+}
+
+/// Save Changes with a nonzero Global Adjust and no Limit to Library clears a row's suppressed
+/// swatch and tint even when its new color is unchanged. The link stays absent after a save that
+/// changes linked art, a save that leaves it unchanged, and OK.
+#[test]
+fn saving_a_global_adjust_does_not_restore_suppressed_swatch_links() {
+    for changes_art in [false, true] {
+        let mut app = app();
+        art(&mut app, &["#ff0000", "#0000ff"]);
+        app.run("swatch.newGroup", json!({"name": "Linked", "fromArtwork": true, "toGlobal": true})).unwrap();
+        art(&mut app, &["#808080"]);
+        app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "spot": true})).unwrap();
+        let mut r = assign(app, json!({"group": "Linked"}));
+        put(&mut r, "colors", json!(3));
+        let mut rows = field(&r, "rows");
+        let gray = row_of(&rows, "rgb 128 128 128");
+        rows[gray]["to"] = json!("rgb 255 0 0");
+        rows[gray]["swatch"] = json!({"name": "Ink", "library": "document"});
+        rows[gray]["tint"] = json!(40.0);
+        if changes_art {
+            let red = row_of(&rows, "rgb 255 0 0");
+            rows[red]["to"] = json!("rgb 0 255 0");
+        }
+        put(&mut r, "rows", rows);
+        put(&mut r, "globalAdjust", json!({"brightness": 20.0}));
+        assert!(paints_now(&r.app()).iter().all(|(_, _, swatch, _)| swatch.as_deref() != Some("Ink")));
+        r.act("save").unwrap();
+        r.settled();
+        let rows = field(&r, "rows");
+        let row = &rows[row_of(&rows, "rgb 128 128 128")];
+        assert!(row.get("swatch").is_none() && row.get("tint").is_none(), "{changes_art}: {row}");
+        assert_eq!(hex_of(&row["to"]), "#ff0000", "the adjustment leaves saturated red unchanged");
+        assert_eq!(field(&r, "globalAdjust")["saturation"], json!(0.0));
+        r.confirm().unwrap();
+        let paints = paints_now(&r.app());
+        assert!(paints.iter().all(|(_, _, swatch, _)| swatch.as_deref() != Some("Ink")));
+        assert!(paints.iter().any(|(_, c, swatch, _)| c.to_hex() == "#ff0000" && swatch.is_none()));
+    }
+}
+
+/// A spot swatch picked after a process swatch of the same name and color cannot be told apart by
+/// `recolor.apply`: the row keeps no swatch, the status line says so, and the art takes the color
+/// unlinked.
+#[test]
+fn picking_a_spot_after_a_process_swatch_of_the_same_name_and_color_reports_the_lost_link() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Duplicate Ink", "color": "#ff0000"})).unwrap();
+    let index = {
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let mut spot = doc.swatches.iter().find(|w| w.name == "Duplicate Ink").unwrap().clone();
+        spot.spot = true;
+        spot.global = true;
+        let index = doc.swatches.iter().filter(|w| w.paint.color().is_some()).count();
+        doc.swatches.push(spot);
+        index
+    };
+    art(&mut app, &["#808080"]);
+    let mut r = assign(app, json!({}));
+    let mut rows = field(&r, "rows");
+    rows[0]["to"] = json!("#ff0000");
+    rows[0]["swatch"] = json!({"name": "Duplicate Ink", "library": "document"});
+    rows[0]["tint"] = json!(40.0);
+    put(&mut r, "rows", rows);
+    let at = rect(&r, "New 1").center();
+    right_click(&mut r, at);
+    tap(&mut r, "Pick from Swatches");
+    let (id, _, _) = picker(&r).unwrap();
+    r.host(|host, ctx| host.set_json_field(ctx, id, "swatch", json!([0, index]))).unwrap().unwrap();
+    assert_eq!(picker(&r).unwrap().2["swatch"], json!([0, index]), "the picker selects the second duplicate");
+    assert!(!r.app().ui.status.contains("could not be kept"), "the warning appears on OK");
+    r.host(|host, ctx| host.confirm_by_id(ctx, id));
+    r.settled();
+    assert!(picker(&r).is_none() && r.is_open());
+    let row = field(&r, "rows")[0].clone();
+    assert!(row.get("swatch").is_none() && row.get("tint").is_none(), "{row}");
+    let status = r.app().ui.status.clone();
+    assert!(status.contains("could not be kept") && status.contains("another swatch has its name and color"), "{status}");
+    put(&mut r, "__sel", json!([0]));
+    assert!(!has(&r, "Tint"));
+    r.confirm().unwrap();
+    let paints = paints_now(&r.app());
+    assert!(!paints.is_empty());
+    assert!(paints.iter().all(|(_, c, swatch, _)| ColorKey::of(c) == ColorKey::of(&Color::rgb(1.0, 0.0, 0.0)) && swatch.is_none()));
+}
+
 /// Undo Changes and Redo Changes step back and forward through the dialog's own color edits, and
 /// the art previews each step; the document's undo history is unchanged until OK, which records
 /// one step. Both buttons start disabled, and a new edit after Undo Changes leaves nothing to redo.
@@ -1444,4 +2063,255 @@ fn the_recolor_undo_and_redo_commands_preview_the_step() {
     r.app().run("ui.recolorRedo", json!({})).unwrap();
     assert_eq!(fills(&r.app()), adjusted, "Redo Changes previews the step after");
     r.cancel();
+}
+
+/// Edit › Edit Colors › Recolor with Preset asks whether to limit the colors to a swatch library
+/// before Recolor Artwork opens: Cancel opens nothing, and OK opens Recolor Artwork with the
+/// preset's colors and the library chosen.
+#[test]
+fn recolor_with_preset_asks_for_a_library_first() {
+    let mut r = Recolor::new(app());
+    assert!(r.app().run("ui.recolorDialog", json!({"colors": 1, "preset": true})).is_err(), "nothing selected");
+    assert!(preset(&r).is_none());
+    art(&mut r.app(), &["#333333", "#999999"]);
+    for (p, why) in [
+        (json!({"colors": 1, "preset": 1}), "`preset` is true or false"),
+        (json!({"colors": 0, "preset": true}), "a preset has at least one color"),
+        (json!({"colors": 1, "preset": true, "group": "Grays"}), "a preset takes no group"),
+    ] {
+        assert!(r.app().run("ui.recolorDialog", p).is_err(), "{why}");
+    }
+    assert!(preset(&r).is_none() && !r.is_open());
+    let presets: Vec<Value> = crate::menus::menu_entries(&r.app())
+        .iter()
+        .filter(|e| e.path.last().is_some_and(|p| p == "Recolor with Preset"))
+        .map(|e| e.params.clone())
+        .collect();
+    assert_eq!(presets.len(), 4);
+    for p in &presets {
+        r.app().run("ui.recolorDialog", p.clone()).unwrap();
+        r.settled();
+        assert!(preset(&r).is_some() && !r.is_open(), "{p}");
+        cancel_preset(&mut r);
+        assert!(preset(&r).is_none() && !r.is_open(), "Cancel opens nothing: {p}");
+    }
+    // A preset opened over Recolor Artwork's preview rolls the preview back.
+    let start = colors(&mut r.app());
+    r.app().run("ui.recolorDialog", json!({})).unwrap();
+    r.set("colors", json!(1)).unwrap();
+    r.set("method", json!("exact")).unwrap();
+    r.settled();
+    assert_eq!(colors(&mut r.app()), 1, "previewed");
+    r.app().run("ui.recolorDialog", presets[0].clone()).unwrap();
+    assert!(preset(&r).is_some());
+    assert_eq!(colors(&mut r.app()), start, "the preview is rolled back");
+    r.settled();
+    assert!(!r.is_open(), "Recolor Artwork closed");
+    assert_eq!(preset_field(&r, "limitTo"), json!(""), "a color job starts on None");
+    set_preset(&mut r, "limitTo", json!("document")).unwrap();
+    // OK with nothing to recolor leaves the dialog open.
+    r.app().run("select.none", json!({})).unwrap();
+    assert!(confirm_preset(&mut r).is_err());
+    assert!(preset(&r).is_some() && !r.is_open(), "the dialog stays");
+    r.app().run("select.all", json!({})).unwrap();
+    confirm_preset(&mut r).unwrap();
+    assert!(r.is_open());
+    assert_eq!((field(&r, "colors"), field(&r, "method"), field(&r, "limitTo")), (json!(1), json!("scaleTints"), json!("document")));
+    // Recolor Artwork opened over its own preview rolls that preview back too.
+    r.set("method", json!("exact")).unwrap();
+    r.set("limitTo", json!("")).unwrap();
+    r.settled();
+    assert_eq!(colors(&mut r.app()), 1, "previewed");
+    r.app().run("ui.recolorDialog", json!({})).unwrap();
+    assert_eq!(colors(&mut r.app()), start, "the preview is rolled back");
+    r.cancel();
+}
+
+/// Recolor Artwork opened on a colour group over its own preview of that group starts on the
+/// group's colours as the rolled-back preview leaves them.
+#[test]
+fn reopening_a_group_over_its_preview_starts_on_the_groups_colours() {
+    let mut app = app();
+    art(&mut app, &["#ff0000", "#0000ff"]);
+    let before = group_keys(&app, "Brights");
+    let mut r = open(app, json!({"group": "Brights"}));
+    r.settled();
+    let mut rows = field(&r, "rows");
+    rows[1]["to"] = json!("rgb 1 2 3");
+    r.set("rows", rows).unwrap();
+    r.settled();
+    assert_ne!(group_keys(&r.app(), "Brights"), before, "the preview changes the group");
+    r.app().run("ui.recolorDialog", json!({"group": "Brights"})).unwrap();
+    assert_eq!(group_keys(&r.app(), "Brights"), before, "the preview is rolled back");
+    assert_eq!(field(&r, "__assign"), json!(before), "the new dialog starts on the group's colours");
+    r.cancel();
+}
+
+/// Recolor Artwork opened on a colour group over a preview that renames it finds the group by its
+/// name without the preview; an unknown group leaves the open dialog as it is.
+#[test]
+fn reopening_a_group_over_a_preview_that_renames_it_finds_the_group() {
+    let mut app = app();
+    art(&mut app, &["#ff0000", "#0000ff"]);
+    let before = group_keys(&app, "Brights");
+    let mut r = open(app, json!({"group": "Brights"}));
+    r.settled();
+    r.set("groupName", json!("Renamed")).unwrap();
+    r.settled();
+    let named = |r: &Recolor, n: &str| r.app().session.doc().unwrap().doc.swatch_groups.iter().any(|g| g.name == n);
+    assert!(named(&r, "Renamed") && !named(&r, "Brights"), "the preview renames the group");
+    assert!(r.app().run("ui.recolorDialog", json!({"group": "Nope"})).is_err());
+    assert_eq!(field(&r, "groupName"), json!("Renamed"), "an unknown group leaves the dialog open");
+    r.app().run("ui.recolorDialog", json!({"group": "Brights"})).unwrap();
+    assert!(named(&r, "Brights") && !named(&r, "Renamed"), "the preview is rolled back");
+    assert_eq!(field(&r, "__assign"), json!(before), "the new dialog starts on the group's colours");
+    r.cancel();
+}
+
+/// A `library` or `group` that is not a string is an error, with or without a preset, and opens
+/// no dialog.
+#[test]
+fn recolor_rejects_a_library_or_group_that_is_not_a_string() {
+    let mut app = app();
+    art(&mut app, &["#ff0000", "#0000ff"]);
+    let mut r = Recolor::new(app);
+    for p in [
+        json!({"colors": 1, "library": 123}),
+        json!({"preset": true, "colors": 1, "library": 123}),
+        json!({"preset": true, "colors": 1, "library": true}),
+        json!({"group": 5}),
+        json!({"group": ["Brights"]}),
+    ] {
+        assert!(r.app().run("ui.recolorDialog", p.clone()).is_err(), "{p}");
+        assert!(!r.is_open() && preset(&r).is_none(), "{p} opens no dialog");
+    }
+    r.app().run("ui.recolorDialog", json!({"colors": 1, "library": null, "group": null})).unwrap();
+    assert_eq!(field(&r, "limitTo"), json!(""), "a null library is no limit");
+    r.cancel();
+}
+
+/// Every paint under `v`, in order: its color, the swatch it is linked to and its tint.
+fn paints_in(v: &Value, out: &mut Vec<(Color, Option<String>, f64)>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(c) = m.get("color").and_then(|c| serde_json::from_value::<Color>(c.clone()).ok()) {
+                out.push((c, m.get("swatch").and_then(Value::as_str).map(String::from), m.get("tint").and_then(Value::as_f64).unwrap_or(1.0)));
+            }
+            m.values().for_each(|x| paints_in(x, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| paints_in(x, out)),
+        _ => {}
+    }
+}
+
+/// Every number under an `opacity` key under `v`, in order.
+fn opacities_in(v: &Value, out: &mut Vec<f64>) {
+    match v {
+        Value::Object(m) => {
+            out.extend(m.get("opacity").and_then(Value::as_f64));
+            m.values().for_each(|x| opacities_in(x, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| opacities_in(x, out)),
+        _ => {}
+    }
+}
+
+/// The art of every layer as saved.
+fn art_json(app: &VectorcraftApp) -> Value {
+    let d = &app.session.doc().unwrap().doc;
+    Value::Array(d.layers.iter().filter_map(|l| l.children()).map(|c| serde_json::to_value(c).unwrap()).collect())
+}
+
+fn art_paints(app: &VectorcraftApp) -> Vec<(Color, Option<String>, f64)> {
+    let mut out = vec![];
+    paints_in(&art_json(app), &mut out);
+    out
+}
+
+/// A gray other than black or white, with its lightness.
+fn gray(c: &Color) -> Option<f32> {
+    let [r, g, b] = c.to_rgb();
+    ((r - g).abs() < 1e-3 && (g - b).abs() < 1e-3 && r > 0.01 && r < 0.99).then_some(r)
+}
+
+/// Gray art placed from an SVG file (fills, a stroke, a group at 50% opacity, `fill-opacity`, a
+/// compound path, a gradient's stops and type) with a 1 Color Job of Recolor with Preset limited
+/// to the document's swatches and a spot or global ink picked for its row becomes tints of that
+/// ink linked to its swatch, darker grays at higher tints, with its opacities kept; editing the
+/// swatch then recolors the art at the same tints. A process swatch gives tints of its color with
+/// no link.
+#[test]
+fn a_one_color_job_limited_to_document_swatches_links_gray_art_to_the_ink() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80"><rect x="0" y="0" width="20" height="20" fill="#000000"/><rect x="25" y="0" width="20" height="20" fill="#333333" stroke="#808080" stroke-width="2"/><g opacity="0.5"><rect x="50" y="0" width="20" height="20" fill="#808080"/></g><rect x="75" y="0" width="20" height="20" fill="#cccccc" fill-opacity="0.7"/><rect x="100" y="0" width="20" height="20" fill="#ffffff" stroke="#000000"/><path d="M130 0 L150 0 L150 20 Z M135 5 L145 5 L145 15 Z" fill="#666666" fill-rule="evenodd"/><defs><linearGradient id="g"><stop offset="0" stop-color="#222222"/><stop offset="1" stop-color="#dddddd"/></linearGradient></defs><rect x="160" y="0" width="20" height="20" fill="url(#g)"/><text x="0" y="60" font-size="18" fill="#555555">Ink</text></svg>"##;
+    let path = std::env::temp_dir().join(format!("vectorcraft-recolor-preset-{}.svg", std::process::id()));
+    std::fs::write(&path, svg).unwrap();
+    for (kind, options, linked) in [("spot", json!({"spot": true}), true), ("global", json!({"global": true}), true), ("process", json!({}), false)] {
+        let mut r = Recolor::new(app());
+        let mut swatch = json!({"name": "Ink", "color": "cmyk 0 100 0 0"});
+        swatch.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        r.app().run("swatch.new", swatch).unwrap();
+        r.app().run("file.place", json!({"path": path.to_string_lossy(), "at": [120, 50]})).unwrap();
+        r.app().run("select.all", json!({})).unwrap();
+        let before = art_paints(&r.app());
+        let grays: Vec<usize> = (0..before.len()).filter(|&i| gray(&before[i].0).is_some()).collect();
+        assert!(grays.len() >= 9, "{kind}: the fills, the stroke, the stops and the type are gray: {before:?}");
+        let mut opacities = vec![];
+        opacities_in(&art_json(&r.app()), &mut opacities);
+        assert!(opacities.iter().any(|o| (o - 0.5).abs() < 1e-6), "the group's opacity came in: {opacities:?}");
+        assert!(opacities.iter().any(|o| (o - 0.7).abs() < 1e-6), "the fill opacity came in: {opacities:?}");
+
+        let job = crate::menus::menu_entries(&r.app()).iter().find(|e| e.label == "1 Color Job…").unwrap().params.clone();
+        r.app().run("ui.recolorDialog", job).unwrap();
+        set_preset(&mut r, "limitTo", json!("document")).unwrap();
+        confirm_preset(&mut r).unwrap();
+        r.settled();
+        let ink = r.app().session.doc().unwrap().doc.swatch("Ink").unwrap().paint.color().unwrap();
+        let mut rows = field(&r, "rows").as_array().unwrap().clone();
+        let row = rows.iter().position(|r| !r["exclude"].as_bool().unwrap_or(false)).unwrap();
+        assert!(rows.iter().enumerate().all(|(i, r)| i == row || r["exclude"].as_bool().unwrap_or(false)), "one row: {rows:?}");
+        rows[row]["to"] = json!(ColorKey::of(&ink).to_string());
+        r.set("rows", Value::Array(rows)).unwrap();
+        r.settled();
+        r.confirm().unwrap();
+        assert!(!r.is_open());
+
+        let after = art_paints(&r.app());
+        assert_eq!(after.len(), before.len(), "{kind}: the art has the same paints");
+        let mut kept = vec![];
+        opacities_in(&art_json(&r.app()), &mut kept);
+        assert_eq!(kept, opacities, "{kind}: the opacities are kept");
+        for &i in &grays {
+            let (c, link, tint) = &after[i];
+            assert!(gray(c).is_none(), "{kind}: paint {i} is no longer gray: {c:?}");
+            assert_eq!(link.is_some(), linked, "{kind}: paint {i} linked: {link:?}");
+            if linked {
+                assert_eq!(link.as_deref(), Some("Ink"));
+                assert!(*tint > 0.0 && *tint <= 1.0, "{kind}: paint {i} at a tint: {tint}");
+            }
+        }
+        for (i, c) in before.iter().enumerate().filter(|(i, _)| !grays.contains(i)) {
+            assert_eq!(after[i].0, c.0, "{kind}: black and white are kept");
+        }
+        for &a in &grays {
+            for &b in &grays {
+                if gray(&before[a].0) < gray(&before[b].0) {
+                    if linked {
+                        assert!(after[a].2 > after[b].2, "{kind}: a darker gray takes more ink: {:?} {:?}", after[a], after[b]);
+                    } else {
+                        assert_ne!(after[a].0, after[b].0, "{kind}: grays of different lightness get different colors: {a} {b}");
+                    }
+                }
+            }
+        }
+        if linked {
+            r.app().run("swatch.edit", json!({"name": "Ink", "color": "cmyk 100 0 0 0"})).unwrap();
+            let edited = art_paints(&r.app());
+            for &i in &grays {
+                assert_eq!(edited[i].1.as_deref(), Some("Ink"), "{kind}: paint {i} stays linked");
+                assert!((edited[i].2 - after[i].2).abs() < 1e-6, "{kind}: paint {i} keeps its tint");
+                assert_ne!(edited[i].0, after[i].0, "{kind}: paint {i} takes the edited ink");
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
 }

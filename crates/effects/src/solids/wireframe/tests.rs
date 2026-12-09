@@ -1,7 +1,7 @@
+use craft_geom::{BezPath, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId};
-use vectorcraft_geom::{BezPath, Rect};
 
 use super::*;
 
@@ -418,12 +418,27 @@ fn expanding_a_revolve_in_wireframe_mode_gives_the_edges() {
     assert!(art.iter().all(|(_, filled, stroke)| !filled && stroke.as_ref().is_some_and(|s| s.width == WIRE_WEIGHT)));
 }
 
-/// `render` is checked before an edit: an object holding only `mode`, `shaded` or `wireframe`, and
-/// only on the panel's four effects.
+/// `render` is checked before an edit: an object holding only `mode` (shaded, wireframe or
+/// rendered), `quality` (low, medium or high), `resolution` (null or 1 to 2400), `background`
+/// (transparent or white) and `colorModel` (document, grayscale or bitmap), and only on the panel's
+/// four effects.
 #[test]
 fn render_settings_are_validated() {
     for id in WIRE {
-        for good in [json!({}), json!({"render": {}}), json!({"render": {"mode": "shaded"}}), json!({"render": {"mode": "wireframe"}})] {
+        for good in [
+            json!({}),
+            json!({"render": {}}),
+            json!({"render": {"mode": "shaded"}}),
+            json!({"render": {"mode": "wireframe"}}),
+            json!({"render": {"mode": "rendered"}}),
+            json!({"render": {"mode": "rendered", "quality": "high", "resolution": 300, "background": "white"}}),
+            json!({"render": {"mode": "rendered", "quality": "low", "resolution": null, "background": "transparent"}}),
+            json!({"render": {"resolution": 1}}),
+            json!({"render": {"resolution": 2400}}),
+            json!({"render": {"mode": "rendered", "colorModel": "document"}}),
+            json!({"render": {"mode": "rendered", "colorModel": "grayscale"}}),
+            json!({"render": {"colorModel": "bitmap"}}),
+        ] {
             assert_eq!(crate::validate_three_d_params(id, &good), Ok(()), "{id} {good}");
         }
         for bad in [
@@ -431,10 +446,24 @@ fn render_settings_are_validated() {
             json!({"render": null}),
             json!({"render": {"mode": "raytrace"}}),
             json!({"render": {"mode": true}}),
-            json!({"render": {"mode": "wireframe", "quality": "high"}}),
+            json!({"render": {"mode": "rendered", "quality": "ultra"}}),
+            json!({"render": {"mode": "rendered", "resolution": 0.5}}),
+            json!({"render": {"mode": "rendered", "resolution": 2401}}),
+            json!({"render": {"mode": "rendered", "resolution": "300"}}),
+            json!({"render": {"mode": "rendered", "background": "black"}}),
+            json!({"render": {"mode": "rendered", "samples": 4}}),
+            json!({"render": {"mode": "rendered", "colorModel": "rgb"}}),
+            json!({"render": {"mode": "rendered", "colorModel": "Grayscale"}}),
+            json!({"render": {"mode": "rendered", "colorModel": null}}),
+            json!({"render": {"mode": "rendered", "colorModel": 1}}),
         ] {
             let e = crate::validate_three_d_params(id, &bad).unwrap_err();
-            assert_eq!(e, "`render` must be an object holding only `mode`, set to shaded or wireframe", "{id} {bad}");
+            assert_eq!(
+                e,
+                "`render` must be an object holding only mode (shaded, wireframe or rendered), quality (low, medium or high), resolution (null \
+                 or a number from 1 to 2400), background (transparent or white) and colorModel (document, grayscale or bitmap)",
+                "{id} {bad}"
+            );
         }
         // The command check on the object refuses it too.
         let n = solid_square(id, json!({}));
@@ -466,14 +495,16 @@ fn wireframe_mode_is_checked_against_the_edges_it_draws() {
     assert!(refused.contains("simplify the gradient"), "{refused}");
     assert_eq!(crate::validate_revolve(&n, &wire), Ok(()));
     n.appearance.effects.push(crate::new_effect(crate::REVOLVE, &wire).unwrap());
-    assert!(leaves(&drawn(&n)).iter().all(|(_, filled, stroke)| !filled && stroke.is_some()));
+    let edges = leaves(&drawn(&n));
+    assert!(!edges.is_empty() && edges.iter().all(|(_, filled, stroke)| !filled && stroke.is_some()), "{} pieces", edges.len());
     // On the fill.
     let fx = n.appearance.effects.remove(0);
     let at = n.appearance.items.iter().position(|i| matches!(i, AppearanceItem::Fill(_))).unwrap();
     assert!(crate::revolve::validate_item_revolve(&n, &shaded, at, 0).is_err());
     assert_eq!(crate::revolve::validate_item_revolve(&n, &wire, at, 0), Ok(()));
     n.appearance.items[at].effects_mut().push(fx);
-    assert!(leaves(&drawn(&n)).iter().all(|(_, filled, stroke)| !filled && stroke.is_some()));
+    let edges = leaves(&drawn(&n));
+    assert!(!edges.is_empty() && edges.iter().all(|(_, filled, stroke)| !filled && stroke.is_some()), "{} pieces", edges.len());
 }
 
 /// A 3D (Classic) effect ignores a `render` it does not take in a loaded file: it draws as before.

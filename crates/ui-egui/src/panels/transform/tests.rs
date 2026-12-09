@@ -20,7 +20,7 @@ fn pt(v: f64) -> String {
 
 /// A shown angle, in degrees.
 fn degrees(p: &Panel, name: &str) -> Option<f64> {
-    p.value(name)?.trim_end_matches('°').trim_end().parse().ok()
+    vectorcraft_doc::parse_number(&vectorcraft_doc::decimal_point(p.value(name)?.trim_end_matches('°').trim_end()))
 }
 
 /// The state of panel-menu row `id`, as the panel menus' states give it.
@@ -158,11 +158,159 @@ fn a_rectangle_shows_linked_and_unlinked_corner_types() {
     assert!(!p.shows("Corner") && p.shows("Top Left Corner") && p.shows("Bottom Left Corner"));
 }
 
+/// Checks a live rectangle's Corner menu `menu` drawn by `draw`, with Corner Radius linked
+/// (`single`) or not: a kind highlighted in the open menu leaves the rectangle as it is, Escape
+/// closes the menu with the kind and the undo history unchanged, and Enter sets the highlighted
+/// kind, on the corners `changed` marks, as one undo step.
+fn check_corner_kind_menu(draw: fn(&mut VectorcraftApp, &mut Ui), single: bool, menu: &str, changed: [bool; 4]) {
+    use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::{LiveCorners, NodeId};
+    let mut app = new_app();
+    let id = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80, "radius": 10})).unwrap()["id"].as_u64().unwrap();
+    set_pref(&mut app, "singleCornerRadius", single);
+    let mut p = Panel::new(app, draw);
+    let kinds = |p: &Panel| {
+        let app = p.app();
+        let corners = LiveCorners::of(app.session.active().unwrap().doc.node(NodeId(id)).unwrap()).unwrap();
+        [0, 1, 2, 3].map(|k| corners.kind(k))
+    };
+    let original = p.app().session.active().unwrap().doc.clone();
+    assert_eq!(kinds(&p), [CornerKind::ALL[0]; 4]);
+    let undo = undo_depth(&p.app());
+
+    p.click_role(menu, Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    assert!(p.app().session.active().unwrap().doc == original, "{menu}: highlighting a kind leaves the rectangle as it was");
+    p.key(Key::Escape, Modifiers::NONE);
+    assert!(p.shows(menu), "{menu}: the panel still shows the menu after Escape");
+    assert!(p.app().session.active().unwrap().doc == original, "{menu}: Escape leaves the rectangle as it was");
+    assert_eq!(undo_depth(&p.app()), undo, "{menu}: Escape records no undo step");
+
+    p.click_role(menu, Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    p.key(Key::Enter, Modifiers::NONE);
+    let expected = changed.map(|c| if c { CornerKind::ALL[1] } else { CornerKind::ALL[0] });
+    assert_eq!(kinds(&p), expected, "{menu}: Enter sets the highlighted kind");
+    assert_eq!(undo_depth(&p.app()), undo + 1, "{menu}: the kind is one undo step");
+}
+
+/// The Transform panel's Corner menu for all four corners of a live rectangle applies only the
+/// kind chosen.
+#[test]
+fn transform_panel_rectangle_corner_kind_applies_only_when_chosen() {
+    check_corner_kind_menu(show, true, "Corner", [true; 4]);
+}
+
+/// The Transform panel's Corner menu for one corner of a live rectangle applies only the kind
+/// chosen.
+#[test]
+fn transform_panel_single_rectangle_corner_kind_applies_only_when_chosen() {
+    check_corner_kind_menu(show, false, "Top Right Corner", [false, true, false, false]);
+}
+
+/// The Properties panel's Corner menu for all four corners of a live rectangle applies only the
+/// kind chosen.
+#[test]
+fn properties_panel_rectangle_corner_kind_applies_only_when_chosen() {
+    check_corner_kind_menu(crate::panels::properties::transform_section, true, "Corner", [true; 4]);
+}
+
+/// The Properties panel's Corner menu for one corner of a live rectangle applies only the kind
+/// chosen.
+#[test]
+fn properties_panel_single_rectangle_corner_kind_applies_only_when_chosen() {
+    check_corner_kind_menu(crate::panels::properties::transform_section, false, "Top Right Corner", [false, true, false, false]);
+}
+
+/// The four corner labels of an unlinked Corner Radius, in the Transform panel and in the
+/// Properties panel, start at one edge of their column whatever their widths, and the radius
+/// fields after them line up.
+#[test]
+fn unlinked_corner_labels_start_in_one_column() {
+    use craft::ui::contract::Role;
+    let corners = ["Top Left", "Top Right", "Bottom Right", "Bottom Left"];
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::transform_section] {
+        let mut app = new_app();
+        app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80, "radius": 10})).unwrap();
+        set_pref(&mut app, "singleCornerRadius", false);
+        let p = Panel::new(app, draw);
+        let labels = corners.map(|name| p.rect_role(name, Role::LABEL));
+        let fields = corners.map(|name| p.rect_role(name, Role::SPIN_BUTTON));
+        assert!(labels[2].width() > labels[0].width() + 1.0, "Bottom Right {:?} is wider than Top Left {:?}", labels[2], labels[0]);
+        for (name, (label, field)) in corners.iter().zip(labels.iter().zip(&fields)) {
+            assert!((label.left() - labels[0].left()).abs() < 0.5, "{name} starts at {}, Top Left at {}", label.left(), labels[0].left());
+            assert!((field.left() - fields[0].left()).abs() < 0.5, "{name}'s field starts at {}, Top Left's at {}", field.left(), fields[0].left());
+        }
+    }
+}
+
+/// An app with a live rectangle selected whose Corner Radius is linked.
+fn linked_rectangle_app() -> VectorcraftApp {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80, "radius": 10})).unwrap();
+    set_pref(&mut app, "singleCornerRadius", true);
+    app
+}
+
+/// An app with the Direct Selection tool chosen and corner 2 of a star selected.
+fn star_corner_app() -> VectorcraftApp {
+    let mut app = new_app();
+    let star = app.run("shape.star", json!({"cx": 200, "cy": 150, "radius1": 80, "radius2": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": star, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    app
+}
+
+/// A Corner select in a column of number fields is one number cell wide, as the Corner Radius field of its column
+/// is: a live rectangle's linked Corner and a live polygon's Corner, in the Transform panel and the Properties panel's
+/// Transform section, and the Corner of a path's Direct-Selected corners in the Properties panel. Each still opens,
+/// and Enter sets the kind highlighted in its list on the corner it reads.
+#[test]
+fn corner_selects_are_as_wide_as_the_corner_radius_field() {
+    use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::LiveCorners;
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    /// A case's name, the app it starts from, the panel it draws and the corner whose kind it reads.
+    type Case = (&'static str, fn() -> VectorcraftApp, Draw, usize);
+    let transform = show as Draw;
+    let properties = crate::panels::properties::transform_section as Draw;
+    let cases: [Case; 5] = [
+        ("Transform panel, linked rectangle", linked_rectangle_app, transform, 0),
+        ("Properties panel, linked rectangle", linked_rectangle_app, properties, 0),
+        ("Transform panel, polygon", || polygon_app(6), transform, 0),
+        ("Properties panel, polygon", || polygon_app(6), properties, 0),
+        ("Properties panel, Direct-Selected corner", star_corner_app, crate::panels::properties::show, 2),
+    ];
+    for (case, app, draw, corner) in cases {
+        let mut p = Panel::new(app(), draw);
+        let select = p.rect_role("Corner", Role::COMBO_BOX);
+        let field = p.rect_role("Corner Radius", Role::SPIN_BUTTON);
+        assert!(
+            (select.width() - field.width()).abs() < 0.5,
+            "{case}: the Corner select is {} wide, the Corner Radius field {}",
+            select.width(),
+            field.width()
+        );
+        let kind = |p: &Panel| LiveCorners::of(&first_selected(&p.app()).unwrap()).unwrap().kind(corner);
+        assert_eq!(kind(&p), CornerKind::ALL[0], "{case}");
+        let undo = undo_depth(&p.app());
+        p.click_role("Corner", Role::COMBO_BOX);
+        p.key(Key::ArrowDown, Modifiers::NONE);
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(kind(&p), CornerKind::ALL[1], "{case}: Enter sets the highlighted kind");
+        assert_eq!(undo_depth(&p.app()), undo + 1, "{case}: the kind is one undo step");
+    }
+}
+
 /// A corner kind set with no live rectangle selected leaves the selected polygon, the document and
 /// its undo history as they are.
 #[test]
 fn a_rectangle_corner_kind_without_a_selected_rectangle_changes_nothing() {
-    use vectorcraft_geom::shapes::CornerKind::Chamfer;
+    use craft_geom::shapes::CornerKind::Chamfer;
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
     app.run("shape.polygon", json!({"cx": 150, "cy": 150, "radius": 40, "sides": 6})).unwrap();
@@ -179,7 +327,7 @@ fn a_rectangle_corner_kind_without_a_selected_rectangle_changes_nothing() {
 /// merge first, and sets the kind on the live rectangles selected after it.
 #[test]
 fn a_rectangle_corner_kind_applies_a_merge_on_another_thread_first() {
-    use vectorcraft_geom::shapes::CornerKind::Chamfer;
+    use craft_geom::shapes::CornerKind::Chamfer;
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
@@ -189,14 +337,7 @@ fn a_rectangle_corner_kind_applies_a_merge_on_another_thread_first() {
     app.run("select.all", json!({})).unwrap();
     app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
     let view = app.view_info();
-    let at = |kind| PointerEvent {
-        kind,
-        pos: vectorcraft_geom::Point::new(15.0, 10.0),
-        mods: Mods::default(),
-        pressure: 1.0,
-        backquote: false,
-        pen: None,
-    };
+    let at = |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
     crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
     app.session.tool_poll(view, true).unwrap();
     crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
@@ -354,6 +495,61 @@ fn the_artboard_tool_shows_the_active_artboard() {
     assert!(!p.shows("Rotate"));
 }
 
+/// #11163: in the Control bar's Transform popover each field's label stands beside its field and every field shows
+/// whole inside the popover, with the Artboard tool (one artboard and two), with ruler guides selected, and with art
+/// selected.
+#[test]
+fn the_transform_popover_shows_its_fields_whole_beside_their_labels() {
+    use craft::ui::contract::Role;
+    fn artboards(n: usize) -> VectorcraftApp {
+        let mut app = new_app();
+        for i in 1..n {
+            app.run("artboard.new", json!({"x": 400.0 * i as f64, "y": 0, "width": 200, "height": 100})).unwrap();
+        }
+        app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+        app
+    }
+    fn guides() -> VectorcraftApp {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+        app.run("guide.add", json!({"vertical": false, "pos": 45})).unwrap();
+        app.run("guide.select", json!({"indexes": [0, 1]})).unwrap();
+        app
+    }
+    fn art() -> VectorcraftApp {
+        let mut app = new_app();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 30})).unwrap();
+        app
+    }
+    /// A view's name, the document that shows it, and its two fields by name with the label painted beside each.
+    type Case = (&'static str, fn() -> VectorcraftApp, [(&'static str, &'static str); 2]);
+    let cases: [Case; 4] = [
+        ("one artboard", || artboards(1), [("Width", "W"), ("Height", "H")]),
+        ("two artboards", || artboards(2), [("Width", "W"), ("Height", "H")]),
+        ("guides", guides, [("X", "X"), ("Y", "Y")]),
+        ("art", art, [("Width", "W"), ("Height", "H")]),
+    ];
+    for (view, make, fields) in cases {
+        let mut p = Panel::new(make(), link);
+        p.click("Transform");
+        assert!(p.app().ui.transform_panel.popover, "{view}: the link opens the popover");
+        let popover = p.rect_role("Transform", Role::DIALOG);
+        let rects = fields.map(|(name, _)| p.rect_role(name, Role::SPIN_BUTTON));
+        for ((name, label), field) in fields.into_iter().zip(rects) {
+            assert!(popover.contains_rect(field), "{view}: {name} {field:?} shows whole inside the popover {popover:?}");
+            let seen = p.seen_rect_role(name, Role::SPIN_BUTTON);
+            assert_eq!(seen, Some(field), "{view}: no clip cuts {name} {field:?}");
+            let labels: Vec<_> =
+                p.painted(label).into_iter().zip(p.painted_clips(label)).filter(|(l, clip)| clip.contains_rect(*l)).map(|(l, _)| l).collect();
+            assert!(
+                labels.iter().any(|l| popover.contains_rect(*l) && field.y_range().contains(l.center().y) && l.right() <= field.left()),
+                "{view}: the label {label} {labels:?} stands beside {name} {field:?}"
+            );
+        }
+        assert!(!rects[0].intersects(rects[1]), "{view}: {} and {} do not overlap", fields[0].0, fields[1].0);
+    }
+}
+
 /// #1597: with only ruler guides selected the panel shows their X or Y, and nothing of the art.
 #[test]
 fn selected_guides_show_their_position() {
@@ -407,6 +603,61 @@ fn menu_flips_keep_the_reference_point() {
     assert_eq!(app.selection_box().unwrap().rect, Rect::new(120.0, 30.0, 220.0, 80.0));
     app.run("ui.transform.flipVertical", json!({})).unwrap();
     assert_eq!(app.selection_box().unwrap().rect, Rect::new(120.0, -20.0, 220.0, 30.0));
+}
+
+/// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:
+/// `flip-vertical-2` when it mirrored the path left to right, `flip-horizontal-2` top to bottom. The
+/// flip is undone afterwards.
+fn mirror_icon(app: &mut VectorcraftApp, cmd: &str) -> IconId {
+    let anchors = |app: &VectorcraftApp| -> Vec<Point> {
+        let n = first_selected(app).unwrap();
+        let Some(path) = n.path_data() else { panic!("a path") };
+        path.subpaths[0].anchors.iter().map(|a| a.p).collect()
+    };
+    let before = anchors(app);
+    app.run(cmd, json!({})).unwrap();
+    let after = anchors(app);
+    app.run("edit.undo", json!({})).unwrap();
+    let (xs, ys) = (before.iter().map(|p| p.x), before.iter().map(|p| p.y));
+    let (x2, y2) = (
+        xs.clone().fold(f64::INFINITY, f64::min) + xs.fold(f64::NEG_INFINITY, f64::max),
+        ys.clone().fold(f64::INFINITY, f64::min) + ys.fold(f64::NEG_INFINITY, f64::max),
+    );
+    let same = |mirrored: Vec<Point>| mirrored.iter().all(|m| after.iter().any(|a| (*a - *m).hypot() < 1e-6));
+    if same(before.iter().map(|p| Point::new(x2 - p.x, p.y)).collect()) {
+        IconId::new("flip-vertical-2")
+    } else if same(before.iter().map(|p| Point::new(p.x, y2 - p.y)).collect()) {
+        IconId::new("flip-horizontal-2")
+    } else {
+        panic!("{cmd} mirrored {before:?} to {after:?}, neither left-right nor top-bottom")
+    }
+}
+
+/// A triangle turned by `angle` degrees, selected, and the flip buttons' icons for it.
+fn turned_triangle(angle: f64) -> (VectorcraftApp, [IconId; 2]) {
+    let mut app = new_app();
+    app.run("path.create", json!({"d": "M100 40 L200 40 L100 90 Z"})).unwrap();
+    app.run("object.rotate", json!({"angle": angle})).unwrap();
+    let icons = flip_icons(&mut app);
+    (app, icons)
+}
+
+/// #11207: the flips mirror along the selection's turned box, so each flip button shows the icon of
+/// the mirror it makes on the page, upright, a half turn and a quarter turn either way. A box turned
+/// in between shows the icons of the nearer of those. The Properties panel's flip buttons read the
+/// same [`flip_icons`].
+#[test]
+fn flip_icons_show_the_mirror_on_the_page() {
+    for angle in [0.0, -90.0, 90.0, 180.0] {
+        let (mut app, icons) = turned_triangle(angle);
+        for (i, cmd) in [FLIP_HORIZONTAL, FLIP_VERTICAL].into_iter().enumerate() {
+            assert_eq!(icons[i], mirror_icon(&mut app, cmd), "{cmd} at {angle}°");
+        }
+    }
+    let (upright, quarter) = (turned_triangle(0.0).1, turned_triangle(-90.0).1);
+    assert_ne!(upright, quarter);
+    assert_eq!(turned_triangle(30.0).1, upright, "30°");
+    assert_eq!(turned_triangle(-60.0).1, quarter, "-60°");
 }
 
 /// A rectangle filled with a pattern, selected, in a new document.
@@ -576,10 +827,10 @@ fn use_registration_point_for_symbol_follows_a_transformed_instance() {
     ];
     // The registration point (the art's top-left) where the instance's transform puts it.
     let registration = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
-        NodeKind::SymbolInstance { xf, .. } => *xf * vectorcraft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF),
+        NodeKind::SymbolInstance { xf, .. } => *xf * craft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF),
         k => panic!("not an instance: {k:?}"),
     };
-    let near = |a: vectorcraft_geom::Point, b: vectorcraft_geom::Point| (a - b).hypot() < 1e-6;
+    let near = |a: craft_geom::Point, b: craft_geom::Point| (a - b).hypot() < 1e-6;
     for (cmd, params) in &shapes {
         let case = format!("{cmd} {params}");
         let mut app = new_app();
@@ -593,7 +844,7 @@ fn use_registration_point_for_symbol_follows_a_transformed_instance() {
         assert_eq!((p.value("X position"), p.value("Y position")), (Some(pt(q.x)), Some(pt(q.y))), "{case}: X/Y at {q:?}");
         // A new X moves the registration point there.
         p.type_into("X position", &format!("{}", q.x - 40.0));
-        let q = vectorcraft_geom::Point::new(q.x - 40.0, q.y);
+        let q = craft_geom::Point::new(q.x - 40.0, q.y);
         assert!(near(registration(&p.app(), id), q), "{case}: moved to {q:?}, now {:?}", registration(&p.app(), id));
         // The rotation field turns it about the registration point.
         let angle = p.app().selection_box().unwrap().angle;
@@ -668,21 +919,98 @@ fn the_shear_field_takes_angles_from_minus_359_to_359() {
 /// rectangle as it is, record no undo step and put an error in the status bar.
 #[test]
 fn the_shear_field_shows_the_error_for_an_angle_with_no_shear() {
-    for typed in ["90", "-90", "270", "-270", "360", "400", "-400"] {
-        let (before, revision) = (shear_app().selection_box().unwrap(), 0);
-        let _ = revision;
-        let mut p = panel(shear_app());
-        let (rev, undo) = {
-            let app = p.app();
-            (app.session.active().unwrap().revision, app.session.doc().unwrap().history.undo.len())
-        };
-        p.type_into("Shear", typed);
-        let mut app = p.app();
-        assert!(!app.ui.status.is_empty(), "{typed}: an error shows");
-        assert_eq!(app.selection_box().unwrap(), before, "{typed}: nothing moved");
-        assert_eq!(app.session.active().unwrap().revision, rev, "{typed}: unchanged");
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "{typed}: no undo step");
+    for field in ["Shear", "Vertical Shear"] {
+        for typed in ["90", "-90", "270", "-270", "360", "400", "-400"] {
+            let mut app = shear_app();
+            let before = app.selection_box().unwrap();
+            let (revision, undo) = (app.session.active().unwrap().revision, undo_depth(&app));
+            let mut p = panel(app);
+            p.type_into(field, typed);
+            let mut app = p.app();
+            assert!(!app.ui.status.is_empty(), "{field} {typed}: an error shows");
+            assert_eq!(app.selection_box().unwrap(), before, "{field} {typed}: nothing moved");
+            assert_eq!(app.session.active().unwrap().revision, revision, "{field} {typed}: unchanged");
+            assert_eq!(undo_depth(&app), undo, "{field} {typed}: no undo step");
+        }
     }
+}
+
+/// An asymmetric path selected with the top-left reference point at (30, 40).
+fn vertical_shear_app() -> (VectorcraftApp, vectorcraft_doc::NodeId) {
+    let mut app = new_app();
+    let id = app.run("path.create", json!({"anchors": [{"x": 30, "y": 40}, {"x": 90, "y": 60}, {"x": 65, "y": 115}], "closed": true})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.ui.transform_panel.reference_point = 0;
+    (app, vectorcraft_doc::NodeId(id))
+}
+
+fn shear_vertices(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> Vec<Point> {
+    let node = app.session.doc().unwrap().doc.node(id).unwrap();
+    node.path_data().unwrap().subpaths[0].anchors.iter().map(|anchor| anchor.p).collect()
+}
+
+fn assert_vertical_shear(app: &VectorcraftApp, id: vectorcraft_doc::NodeId, before: &[Point], angle: f64) {
+    let after = shear_vertices(app, id);
+    let tangent = angle.to_radians().tan();
+    assert_eq!(after.len(), before.len());
+    for (got, start) in after.iter().zip(before) {
+        assert!((got.x - start.x).abs() < 1e-9);
+        assert!((got.y - start.y - (start.x - 30.0) * tangent).abs() < 1e-9);
+    }
+}
+
+/// Previews use the original reference even when a negative shear moves the bounding box's top.
+#[test]
+fn vertical_shear_previews_and_commits_about_the_selected_reference_point() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    for (typed, sign) in [("30", 1.0), ("-30", -1.0)] {
+        let (app, id) = vertical_shear_app();
+        let original = shear_vertices(&app, id);
+        let depth = undo_depth(&app);
+        let mut p = panel(app);
+        p.click_role("Vertical Shear", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text(typed);
+        p.frame();
+        {
+            let app = p.app();
+            assert_vertical_shear(&app, id, &original, 30.0 * sign);
+            assert_eq!(undo_depth(&app), depth);
+        }
+        p.type_text(".5");
+        p.key(Key::Enter, Modifiers::NONE);
+        let mut app = p.app();
+        assert_vertical_shear(&app, id, &original, 30.5 * sign);
+        assert!(!app.session.in_interaction());
+        assert_eq!(undo_depth(&app), depth + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(shear_vertices(&app, id), original);
+    }
+}
+
+#[test]
+fn vertical_shear_alt_enter_copies_the_path_once() {
+    let (app, id) = vertical_shear_app();
+    let original = shear_vertices(&app, id);
+    let depth = undo_depth(&app);
+    let mut p = panel(app);
+    p.type_into_with("Vertical Shear", "-30", egui::Modifiers::ALT);
+    let mut app = p.app();
+    let [copy] = app.session.doc().unwrap().selection.objects.as_slice() else { panic!("expected one selected copy") };
+    let copy = *copy;
+    assert_ne!(copy, id);
+    assert_eq!(shear_vertices(&app, id), original);
+    assert_vertical_shear(&app, copy, &original, -30.0);
+    assert_eq!(undo_depth(&app), depth + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    let st = app.session.doc().unwrap();
+    assert!(st.doc.node(copy).is_none());
+    assert_eq!(st.selection.objects, [id]);
+    assert_eq!(shear_vertices(&app, id), original);
 }
 
 /// The Align to Pixel Grid checkbox turns the selected paths' pixel-aligned property on, shows a
@@ -962,4 +1290,443 @@ fn a_frame_after_a_shape_shows_the_transform_panel() {
         crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
         assert_eq!(crate::panel_docking::visible(&app, "transform"), on, "on: {on}");
     }
+}
+
+/// The selected live polygon's side count.
+fn polygon_sides(app: &VectorcraftApp) -> u32 {
+    match &first_selected(app).unwrap().kind {
+        NodeKind::Path { live: Some(l), .. } => match **l {
+            LiveShape::Polygon { sides, .. } => sides,
+            ref k => panic!("{k:?}"),
+        },
+        k => panic!("{k:?}"),
+    }
+}
+
+/// An app with a live polygon of `sides` sides selected.
+fn polygon_app(sides: u32) -> VectorcraftApp {
+    let mut app = new_app();
+    app.run("shape.polygon", json!({"cx": 150, "cy": 150, "radius": 50, "sides": 6})).unwrap();
+    if sides != 6 {
+        app.run("object.setLiveShape", json!({ "sides": sides })).unwrap();
+    }
+    app
+}
+
+/// The selected live star's point count and ratio.
+fn star_points(app: &VectorcraftApp) -> (u32, f64) {
+    let l = first_selected(app).unwrap().live_shape().cloned();
+    match l {
+        Some(l @ LiveShape::Star { points, .. }) => (points, l.star_ratio().unwrap()),
+        k => panic!("{k:?}"),
+    }
+}
+
+/// Star Properties' Points field sets a live star's point count past the slider's 20, and its Ratio field sets the
+/// inner radius against the outer one, each in one undo step.
+#[test]
+fn star_points_and_ratio_fields_edit_a_live_star() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    app.run("shape.star", json!({"cx": 150, "cy": 150, "radius1": 50, "radius2": 25, "points": 5})).unwrap();
+    let mut p = Panel::new(app, show);
+    assert_eq!(p.value_role("Points", Role::SLIDER).as_deref(), Some("5"));
+    let depth = undo_depth(&p.app());
+    p.type_into("Points", "12");
+    assert_eq!(star_points(&p.app()).0, 12);
+    assert_eq!(undo_depth(&p.app()), depth + 1);
+    p.type_into("Ratio", "0.3");
+    let (points, ratio) = star_points(&p.app());
+    assert_eq!(points, 12);
+    assert!((ratio - 0.3).abs() < 1e-9, "{ratio}");
+    assert_eq!(undo_depth(&p.app()), depth + 2);
+}
+
+fn undo_depth(app: &VectorcraftApp) -> usize {
+    app.session.doc().unwrap().history.undo.len()
+}
+
+/// Polygon Properties' Sides row has a slider after its field, in the Transform panel and the Properties panel's
+/// Transform section; screen readers read the side count from it.
+#[test]
+fn polygon_sides_slider_is_shared_by_transform_and_properties() {
+    use craft::ui::contract::Role;
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::transform_section] {
+        let p = Panel::new(polygon_app(6), draw);
+        assert_eq!(p.value_role("Sides", Role::SLIDER).as_deref(), Some("6"));
+        assert!(p.rect_role("Sides", Role::SLIDER).left() >= p.rect_role("Sides", Role::SPIN_BUTTON).right(), "the slider follows the field");
+    }
+}
+
+/// A count past the slider's 20 stays as it is while the panel is drawn, and the field and screen readers show it.
+/// A click on the rail then sets a count from 3 to 20 in one undo step, and an arrow key steps it by one in one
+/// undo step.
+#[test]
+fn polygon_sides_above_slider_range_remain_editable() {
+    use craft::ui::contract::Role;
+    let mut p = Panel::new(polygon_app(50), show);
+    let depth = undo_depth(&p.app());
+    let revision = p.app().session.active().unwrap().revision;
+    p.frame();
+    assert_eq!(polygon_sides(&p.app()), 50);
+    assert_eq!(p.app().session.active().unwrap().revision, revision, "drawing the slider leaves the document as it is");
+    assert_eq!(p.value_role("Sides", Role::SLIDER).as_deref(), Some("50"));
+    assert_eq!(p.value_role("Sides", Role::SPIN_BUTTON).as_deref(), Some("50"));
+    p.click_role("Sides", Role::SLIDER);
+    let clicked = polygon_sides(&p.app());
+    assert!((3..=20).contains(&clicked), "{clicked}");
+    assert_eq!(undo_depth(&p.app()), depth + 1, "a click on the rail is one undo step");
+    p.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(polygon_sides(&p.app()), clicked + 1);
+    assert_eq!(undo_depth(&p.app()), depth + 2, "a key step is one undo step");
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(polygon_sides(&p.app()), clicked);
+}
+
+/// A drag on the Sides slider previews the side count and its release records one undo step, which Undo takes
+/// back. Escape during a drag puts the polygon back, and its release then records nothing.
+#[test]
+fn polygon_sides_slider_drag_is_one_undo_step() {
+    use craft::ui::contract::Role;
+    let mut p = Panel::new(polygon_app(6), show);
+    let depth = undo_depth(&p.app());
+    p.drag_hold_role("Sides", Role::SLIDER, egui::vec2(40.0, 0.0));
+    assert!(p.app().session.in_interaction(), "the drag is in progress");
+    let dragged = polygon_sides(&p.app());
+    assert!(dragged > 6, "the drag previews the count: {dragged}");
+    assert_eq!(undo_depth(&p.app()), depth);
+    p.release();
+    assert!(!p.app().session.in_interaction(), "the release ends the drag");
+    assert_eq!(polygon_sides(&p.app()), dragged);
+    assert_eq!(undo_depth(&p.app()), depth + 1, "the whole drag is one undo step");
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(polygon_sides(&p.app()), 6);
+    p.drag_hold_role("Sides", Role::SLIDER, egui::vec2(40.0, 0.0));
+    assert!(polygon_sides(&p.app()) > 6);
+    p.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!p.app().session.in_interaction(), "Escape ends the drag");
+    assert_eq!(polygon_sides(&p.app()), 6, "Escape puts the count back");
+    p.release();
+    assert_eq!(polygon_sides(&p.app()), 6);
+    assert_eq!(undo_depth(&p.app()), depth, "a canceled drag records no undo step");
+}
+
+/// The selected live polygon's corner kind and fill.
+fn polygon_corner_and_fill(app: &VectorcraftApp) -> (Option<craft_geom::shapes::CornerKind>, String) {
+    let n = first_selected(app).unwrap();
+    (crate::panels::corner_style(app, &n).1, format!("{:?}", n.appearance.fill()))
+}
+
+/// Escape in the polygon's open Corner list puts back the kind a highlighted row previewed and records no undo
+/// step. A fill set through automation while the list is open stays after Escape, as its own undo step, which Undo
+/// then takes back.
+#[test]
+fn escape_in_the_corner_list_keeps_an_edit_made_by_automation_meanwhile() {
+    use craft::automation::{ControlRequest, Reply};
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let mut p = Panel::new(polygon_app(6), show);
+    let (kind, fill) = polygon_corner_and_fill(&p.app());
+    let depth = undo_depth(&p.app());
+
+    p.click_role("Corner", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    assert_ne!(polygon_corner_and_fill(&p.app()).0, kind, "the highlighted row previews its kind");
+    p.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(polygon_corner_and_fill(&p.app()), (kind, fill.clone()), "Escape puts the kind back");
+    assert_eq!(undo_depth(&p.app()), depth, "Escape records no undo step");
+
+    p.click_role("Corner", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    let (req, _) = ControlRequest::new("engine.execute", json!({"command": "paint.setFill", "params": {"color": "#ff0000"}}));
+    let Reply::Done(reply) = crate::control::handle(&mut p.app(), p.ctx(), &req) else { panic!("expected an immediate reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    let red = polygon_corner_and_fill(&p.app()).1;
+    assert_ne!(red, fill, "automation sets the fill");
+    p.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(polygon_corner_and_fill(&p.app()), (kind, red), "Escape puts the kind back and keeps the fill");
+    assert_eq!(undo_depth(&p.app()), depth + 1, "the fill is one undo step");
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(polygon_corner_and_fill(&p.app()), (kind, fill), "Undo takes back the fill");
+}
+
+/// A 30 pt square at (0, 0) turned to 20°, and a vertical ruler guide at 60 pt, both selected; and the square's id.
+fn turned_square_and_guide() -> (VectorcraftApp, u64) {
+    let mut app = new_app();
+    let a = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.rotate", json!({"angle": 20, "absolute": true})).unwrap();
+    app.run("guide.add", json!({"vertical": true, "pos": 60})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    (app, a)
+}
+
+/// The angle of object `id`'s box, with `id` selected on its own.
+fn angle_of(app: &mut VectorcraftApp, id: u64) -> f64 {
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.selection_box().unwrap().angle
+}
+
+/// Types `parts[0]` into field `field` of a [`turned_square_and_guide`] panel, draws two frames and checks that the
+/// preview turned the guide into a path while the gesture runs with no undo step, then types `parts[1]` and presses
+/// Enter, and checks that the gesture ended in one undo step. With `key_guide`, makes the guide the key object before
+/// opening the panel. Returns the panel and the square's id.
+fn finish_after_guide_turns(name: &str, draw: fn(&mut VectorcraftApp, &mut Ui), field: &str, parts: [&str; 2], key_guide: bool) -> (Panel, u64) {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, a) = turned_square_and_guide();
+    if key_guide {
+        app.run("select.key", json!({"guide": 0})).unwrap();
+    }
+    let mut p = Panel::new(app, draw);
+    let depth = undo_depth(&p.app());
+    p.click_role(field, Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text(parts[0]);
+    p.frame();
+    p.frame();
+    {
+        let app = p.app();
+        let st = app.session.active().unwrap();
+        assert!(st.selection.guides.is_empty() && st.doc.ruler_guides().is_empty(), "{name} {field}: the preview turns the guide into a path");
+        assert!(app.session.in_interaction(), "{name} {field}: the preview keeps the gesture running");
+        assert_eq!(undo_depth(&app), depth, "{name} {field}: the preview records no undo step");
+    }
+    p.type_text(parts[1]);
+    p.key(Key::Enter, Modifiers::NONE);
+    assert!(!p.app().session.in_interaction(), "{name} {field}: Enter ends the gesture");
+    assert_eq!(undo_depth(&p.app()), depth + 1, "{name} {field}: the whole edit records one undo step");
+    (p, a)
+}
+
+/// A typed Rotate value previews on a turned square and a selected ruler guide. The oblique preview turns the guide
+/// into a path, and the selection's box then measures 0°: the value typed so far stays one gesture, and Enter turns
+/// both to the finished value in one undo step.
+#[test]
+fn a_rotate_preview_that_turns_a_guide_into_a_path_keeps_its_gesture_from_a_turned_square() {
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let (p, a) = finish_after_guide_turns(name, draw, "Rotate", ["30", ".5"], false);
+        let angle = angle_of(&mut p.app(), a);
+        assert!((angle - 30.5).abs() < 1e-9, "{name}: the square turns to 30.5°, the finished value: {angle}");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides().len(), 1, "{name}: Undo restores the ruler guide");
+        let angle = angle_of(&mut p.app(), a);
+        assert!((angle - 20.0).abs() < 1e-9, "{name}: Undo puts the square back at 20°: {angle}");
+    }
+}
+
+/// When the selected ruler guide is the key object for Align, the preview that turns it into a path also clears the key:
+/// the typed Rotate value still stays one gesture and one undo step.
+#[test]
+fn a_rotate_preview_that_turns_the_key_guide_into_a_path_keeps_its_gesture() {
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let (p, a) = finish_after_guide_turns(name, draw, "Rotate", ["30", ".5"], true);
+        let angle = angle_of(&mut p.app(), a);
+        assert!((angle - 30.5).abs() < 1e-9, "{name}: the square turns to 30.5°, the finished value: {angle}");
+    }
+}
+
+/// Another selection made while a Rotate value previews on a square and a ruler guide (here by automation) ends the
+/// field's gesture: the rest of the value typed does not turn the square the preview began with.
+#[test]
+fn a_selection_change_during_a_rotate_preview_ends_its_gesture() {
+    use craft::automation::{ControlRequest, Reply};
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for case in ["b", "a and b", "b and the guide's path", "a and an existing guide path", "a and one of two new guide paths", "another ruler guide"]
+    {
+        let (mut app, a) = turned_square_and_guide();
+        let b = app.run("shape.rectangle", json!({"x": 100, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        let existing_path = if case == "a and an existing guide path" {
+            app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+            app.run("guide.select", json!({"indexes": [1]})).unwrap();
+            app.run("object.rotate", json!({"angle": 30})).unwrap();
+            Some(app.session.active().unwrap().selection.objects[0].0)
+        } else {
+            None
+        };
+        if matches!(case, "a and one of two new guide paths" | "another ruler guide") {
+            app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+        if case == "a and one of two new guide paths" {
+            app.run("guide.select", json!({"indexes": [1], "toggle": true})).unwrap();
+        }
+        let mut p = panel(app);
+        p.click_role("Rotate", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("30");
+        p.frame();
+        assert!(p.app().session.in_interaction(), "{case}: the typed value previews");
+        if case == "a and one of two new guide paths" {
+            let app = p.app();
+            let st = app.session.active().unwrap();
+            assert!(st.selection.guides.is_empty() && st.doc.ruler_guides().is_empty(), "{case}: both ruler guides become paths");
+            assert_eq!(st.selection.objects.len(), 3, "{case}: both new paths are selected with the square");
+        }
+        let path = p.app().session.active().unwrap().selection.objects.iter().find(|id| id.0 != a).map(|id| id.0);
+        let path = path.unwrap_or_else(|| panic!("{case}: the preview turns the guide into a path"));
+        if case == "another ruler guide" {
+            assert!(p.app().session.active().unwrap().selection.guides.is_empty(), "{case}: the remaining ruler guide is not selected");
+            let (req, _) = ControlRequest::new("engine.execute", json!({"command": "guide.select", "params": {"indexes": [0], "toggle": true}}));
+            let Reply::Done(reply) = crate::control::handle(&mut p.app(), p.ctx(), &req) else { panic!("expected an immediate reply") };
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(p.app().session.active().unwrap().selection.guides.len(), 1, "{case}: automation adds the remaining ruler guide");
+        } else {
+            let ids = match case {
+                "b" => vec![b],
+                "a and b" => vec![a, b],
+                "a and an existing guide path" => vec![a, existing_path.unwrap()],
+                "a and one of two new guide paths" => vec![a, path],
+                _ => vec![b, path],
+            };
+            p.app().run("select.set", json!({"ids": ids})).unwrap();
+        }
+        p.frame();
+        assert!(!p.app().session.in_interaction(), "{case}: selecting {case} ends the preview's gesture");
+        let at_a = p.app().session.transform_box(&[vectorcraft_doc::NodeId(a)]).unwrap().angle;
+        assert!((at_a - 30.0).abs() < 1e-6, "{case}: a keeps the 30° its preview gave after {case} was selected: {at_a}");
+        p.type_text(".5");
+        p.key(Key::Enter, Modifiers::NONE);
+        let at_a = angle_of(&mut p.app(), a);
+        assert!((at_a - 30.0).abs() < 1e-6, "{case}: a keeps the 30° its preview gave, not 30.5 finished after {case} was selected: {at_a}");
+    }
+}
+
+/// An automation edit on the same selection ends the Rotate field's gesture, so further typing keeps the edit.
+#[test]
+fn an_edit_during_a_rotate_preview_ends_its_gesture() {
+    use craft::automation::{ControlRequest, Reply};
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (app, a) = turned_square_and_guide();
+    let mut p = panel(app);
+    p.click_role("Rotate", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("30");
+    p.frame();
+    assert!(p.app().session.in_interaction(), "the typed value previews");
+    let selection = p.app().session.active().unwrap().selection.clone();
+    let (req, _) = ControlRequest::new("engine.execute", json!({"command": "object.rotate", "params": {"angle": 15}}));
+    let Reply::Done(reply) = crate::control::handle(&mut p.app(), p.ctx(), &req) else { panic!("expected an immediate reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(p.app().session.active().unwrap().selection, selection, "automation keeps the selection");
+    let automated = p.app().session.transform_box(&[vectorcraft_doc::NodeId(a)]).unwrap().angle;
+    assert!((automated - 45.0).abs() < 1e-6, "automation turns the previewed square by 15°: {automated}");
+    p.frame();
+    assert!(!p.app().session.in_interaction(), "the edit ends the preview's gesture");
+    p.type_text(".5");
+    p.key(Key::Enter, Modifiers::NONE);
+    let angle = angle_of(&mut p.app(), a);
+    assert!((angle - automated).abs() < 1e-6, "further typing keeps the automated rotation: {angle}");
+}
+
+/// A preview that turns the selection by an angle, as the Rotate dialog's does, does not set the Rotate field: while it
+/// runs, the field shows the box's angle, 20° plus 45°.
+#[test]
+fn the_rotate_field_shows_the_boxs_angle_during_a_preview_that_turns_by_an_angle() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, _) = turned_square_and_guide();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let mut p = panel(app);
+    p.click_role("Rotate", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("30");
+    p.frame();
+    {
+        let mut app = p.app();
+        assert_eq!(previewed_angle(&app), Some(30.0), "the field records its preview");
+        app.session.preview("object.rotate", &json!({"angle": 45})).unwrap();
+        // Keep the revision check satisfied so this case checks the absolute-angle guard.
+        let revision = app.session.active().unwrap().revision;
+        app.ui.transform_panel.rotate_preview_left.as_mut().unwrap().1 = revision;
+    }
+    p.frame();
+    let shown = degrees(&p, "Rotate").unwrap();
+    assert!((shown - 65.0).abs() < 1e-6, "the field shows the box's 65°, not the preview's 45: {shown}");
+}
+
+/// With Transform Pattern Only, a Rotate preview turns the tiles alone: while it runs, a Rotate field shows the box's
+/// angle, which stays at 0°.
+#[test]
+fn the_rotate_field_shows_the_boxs_angle_during_a_preview_that_turns_only_the_pattern() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (app, _) = pattern_app();
+    let mut p = panel(app);
+    p.click_role("Rotate", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("30");
+    p.frame();
+    {
+        let mut app = p.app();
+        assert_eq!(previewed_angle(&app), Some(30.0), "the field records its preview");
+        app.run("ui.transform.patternOnly", json!({})).unwrap();
+        let params = with_pattern_switches(&app, json!({"angle": 30, "absolute": true}));
+        app.session.preview("object.rotate", &params).unwrap();
+        // Keep the revision check satisfied so this case checks the objects guard.
+        let revision = app.session.active().unwrap().revision;
+        app.ui.transform_panel.rotate_preview_left.as_mut().unwrap().1 = revision;
+    }
+    p.frame();
+    let shown = degrees(&p, "Rotate").unwrap();
+    assert!(shown.abs() < 1e-6, "the field shows the box's 0°, not the tiles' 30°: {shown}");
+}
+
+/// A running preview of another command, even one with an absolute angle, does not set the Rotate field: the field
+/// shows the box's angle, the 30° the field's own preview left.
+#[test]
+fn the_rotate_field_shows_the_boxs_angle_during_a_preview_of_another_command() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, _) = turned_square_and_guide();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let mut p = panel(app);
+    p.click_role("Rotate", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("30");
+    p.frame();
+    {
+        let mut app = p.app();
+        assert_eq!(previewed_angle(&app), Some(30.0), "the field records its preview");
+        let st = app.session.active_mut().unwrap();
+        let preview = st.interaction.as_mut().and_then(|it| it.preview.as_mut()).unwrap();
+        *preview = ("object.rotateBoundingBox".to_string(), json!({"angle": 45, "absolute": true}));
+    }
+    p.frame();
+    let shown = degrees(&p, "Rotate").unwrap();
+    assert!((shown - 30.0).abs() < 1e-6, "the field shows the box's 30°, not the other command's 45: {shown}");
+}
+
+/// The Rotate field's latest preview belongs to its document: an absolute rotate preview in another document at the
+/// same revision does not set the field, which shows that document's box angle.
+#[test]
+fn the_rotate_field_shows_the_boxs_angle_in_another_document_at_the_same_revision() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, _) = turned_square_and_guide();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let mut p = panel(app);
+    p.click_role("Rotate", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("30");
+    p.frame();
+    {
+        let mut app = p.app();
+        assert_eq!(previewed_angle(&app), Some(30.0), "the field records its preview");
+        let (first, revision) = app.ui.transform_panel.rotate_preview_left.unwrap();
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap();
+        app.session.begin_interaction("Rotate").unwrap();
+        app.session.preview("object.rotate", &json!({"angle": 45, "absolute": true})).unwrap();
+        let st = app.session.active_mut().unwrap();
+        assert_ne!(st.uid, first, "the new document is in front");
+        st.interaction.as_mut().and_then(|it| it.preview.as_mut()).unwrap().1["angle"] = json!(77);
+        st.revision = revision;
+    }
+    p.frame();
+    let shown = degrees(&p, "Rotate").unwrap();
+    assert!((shown - 45.0).abs() < 1e-6, "the field shows the second document's box at 45°, not 77: {shown}");
 }

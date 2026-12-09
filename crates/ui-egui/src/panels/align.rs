@@ -3,12 +3,13 @@
 //! artboard). With the Artboard tool chosen, the buttons align and distribute the artboards the
 //! tool has selected.
 
-use craft::behavior::IconId;
+use craft::behavior::{IconId, Proposal};
 use craft::keymap::CommandRef;
 use craft::ui::bars::{BarItem, BarItems};
 use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
-use craft::ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
 use craft::ui::display::Divider;
+use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::text::NumberField;
@@ -305,7 +306,7 @@ fn bar_items(buttons: impl Iterator<Item = Button>) -> BarItems {
 /// Align panel's Align To says (the key object while there is one), as its own buttons do (#789),
 /// and the selected artboards with the Artboard tool chosen.
 pub(crate) fn align_buttons(_app: &mut VectorcraftApp, ui: &mut Ui) {
-    ui.horizontal(|ui| {
+    Row::new().wrap(true).show(ui, |ui, _| {
         for (icon, b) in align_icons() {
             command_button(ui, bar_glyph(b).unwrap_or(icon), b);
         }
@@ -326,6 +327,28 @@ pub(crate) fn button_enabled(app: &VectorcraftApp, b: &Button) -> bool {
     }
 }
 
+/// Why the Align or Distribute button `b` can't run now, as [`crate::menus::why_off`] answers for
+/// its command: `None` while it can, else `Some` with the reason when one is known. While
+/// [`button_enabled`] dims it, the reason is how many artboards it needs with the Artboard tool
+/// chosen, else the engine's for the object command it runs, whose check `button_enabled` repeats;
+/// otherwise the engine's for the command a click runs.
+pub(crate) fn why_off(app: &VectorcraftApp, b: &Button) -> Option<Option<String>> {
+    if button_enabled(app, b) {
+        return crate::menus::why_off(app, b.command_now(app));
+    }
+    if !on_artboards(app) || app.session.active().is_none() {
+        return Some(vectorcraft_engine::find_command(b.command()).and_then(|c| (c.enabled)(&app.session).err()));
+    }
+    Some(Some(
+        match b {
+            Button::Align(..) | Button::AlignCenters => "select an artboard",
+            Button::Distribute(..) | Button::Spacing(_) if app.ui.align_to == AlignTo::Artboard => "select at least two artboards",
+            Button::Distribute(..) | Button::Spacing(_) => "select at least three artboards",
+        }
+        .to_string(),
+    ))
+}
+
 /// The Control bar's Align content: the align buttons, the Align To menu button showing the choice
 /// of [`shown_align_to`], and the Distribute buttons while they can act (the artboards the Artboard
 /// tool has selected, else two or more objects). The bar's row decides what leaves when it is
@@ -333,7 +356,7 @@ pub(crate) fn button_enabled(app: &VectorcraftApp, b: &Button) -> bool {
 pub(crate) fn control_bar_strip(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (icon, name) = align_to_icon_name(shown_align_to(app), key_is_anchor(app));
     let distributes = if on_artboards(app) { artboards_distribute(app) } else { objects_aligned(app) > 1 };
-    ui.horizontal(|ui| {
+    Row::new().show(ui, |ui, _| {
         bar_items(align_icons().map(|(_, b)| b)).show(ui);
         let button = IconButton::new(IconId::new(icon))
             .label(tl!("Align To:"))
@@ -497,20 +520,13 @@ pub(crate) fn run_align_to(app: &mut VectorcraftApp, v: AlignTo) -> Result<Value
 /// Spacing with its value and Align To. The buttons are commands, so their state and clicks come
 /// from the command layer ([`button_enabled`], [`run_button`]).
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    crate::panels::subheading(tl!("Align Objects:")).show(ui, |ui, _| {
-        ui.horizontal(|ui| {
-            for (icon, b) in align_icons() {
-                command_button(ui, icon, b);
-            }
-        });
-    });
-    crate::panels::subheading(tl!("Distribute Objects:")).show(ui, |ui, _| {
-        ui.horizontal(|ui| {
-            for (icon, b) in distribute_icons() {
-                command_button(ui, icon, b);
-            }
-        });
-    });
+    // The reference app set the buttons apart in groups: left / centre / right of Align Objects
+    // around the both-axes button, and the vertical and horizontal halves of Distribute Objects.
+    let align: Vec<_> = align_icons().collect();
+    crate::panels::subheading(tl!("Align Objects:")).show(ui, |ui, _| button_groups(ui, &[&align[..3], &align[3..4], &align[4..]]));
+    Divider::horizontal().show(ui);
+    let distribute: Vec<_> = distribute_icons().collect();
+    crate::panels::subheading(tl!("Distribute Objects:")).show(ui, |ui, _| button_groups(ui, &[&distribute[..3], &distribute[3..]]));
     if part_hidden(app, HIDE_OPTIONS) {
         return;
     }
@@ -523,30 +539,58 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let lengths = crate::canvas::general_lengths(app);
     let min_spacing = spacing_min(app);
     let mut edited = None;
-    crate::panels::subheading(tl!("Distribute Spacing:")).show(ui, |ui, _| {
-        ui.horizontal(|ui| {
-            command_button(ui, "dc-dist-vspace", Button::Spacing("vertical"));
-            command_button(ui, "dc-dist-hspace", Button::Spacing("horizontal"));
-            // The value is UI state, not a document edit: a landed value is assigned.
-            let field = NumberField::length(tl!("Distribute Spacing"), Bind::given(Some(spacing)), lengths)
-                .step(1.0)
-                .range(min_spacing..=f64::INFINITY)
-                .enabled(sent);
-            edited = field.show(ui).edit.events.landed().cloned().flatten();
+    // With one object selected the buttons align it to the artboard, and Align To shows Artboard.
+    let anchor = key_is_anchor(app);
+    // Distribute Spacing and Align To share a line, a rule between them, as the reference app had them. In a panel
+    // too narrow for that line, Align To goes on the next line and the rule is left out (#11169).
+    let mut groups = |ui: &mut Ui, ruled: bool| {
+        crate::panels::subheading(tl!("Distribute Spacing:")).sizing(Sizing::Content).show(ui, |ui, _| {
+            Row::new().show(ui, |ui, _| {
+                command_button(ui, "dc-dist-vspace", Button::Spacing("vertical"));
+                command_button(ui, "dc-dist-hspace", Button::Spacing("horizontal"));
+                // The value is UI state, not a document edit: a landed value is assigned.
+                let field = NumberField::length(tl!("Distribute Spacing"), Bind::given(Some(spacing)), lengths)
+                    .step(1.0)
+                    .range(min_spacing..=f64::INFINITY)
+                    .enabled(sent);
+                edited = field.show(ui).edit.events.landed().cloned().flatten();
+            });
         });
-    });
+        if ruled {
+            Divider::vertical().show(ui);
+        }
+        crate::panels::subheading(tl!("Align To:")).sizing(Sizing::Content).show(ui, |ui, _| {
+            Row::new().show(ui, |ui, _| {
+                for (id, v) in ALIGN_TO_COMMANDS {
+                    let (icon, _) = align_to_icon_name(v, anchor);
+                    ToggleButton::command(CommandRef::new(id)).icon(IconId::new(icon)).icon_only().show(ui);
+                }
+            });
+        });
+    };
+    // The line is measured in an invisible room as large as the window: measured in the panel, it is never wider than
+    // the panel.
+    let window = egui::Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
+    let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
+    let line = Row::new().id_salt("align-spacing-line").gap(Gap::Section).measure_in(&room, Proposal::Ideal, |ui, _| groups(ui, true));
+    let fits = line.x <= ui.available_width();
+    Row::new().gap(Gap::Section).wrap(!fits).show(ui, |ui, _| groups(ui, fits));
     if let Some(v) = edited {
         app.ui.align_spacing = v;
     }
-    crate::panels::subheading(tl!("Align To:")).show(ui, |ui, _| {
-        // With one object selected the buttons align it to the artboard, and Align To shows Artboard.
-        let anchor = key_is_anchor(app);
-        ui.horizontal(|ui| {
-            for (id, v) in ALIGN_TO_COMMANDS {
-                let (icon, _) = align_to_icon_name(v, anchor);
-                ToggleButton::command(CommandRef::new(id)).icon(IconId::new(icon)).icon_only().show(ui);
-            }
-        });
+}
+
+/// The command buttons of `groups` on one line, a section gap between the groups; a group that does not fit goes on
+/// the next line.
+fn button_groups(ui: &mut Ui, groups: &[&[(&'static str, Button)]]) {
+    Row::new().gap(Gap::Section).wrap(true).show(ui, |ui, _| {
+        for group in groups {
+            Row::new().show(ui, |ui, _| {
+                for (icon, b) in *group {
+                    command_button(ui, icon, *b);
+                }
+            });
+        }
     });
 }
 
@@ -571,13 +615,14 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let hidden = part_hidden(app, HIDE_OPTIONS);
     let prefs = &app.session.prefs;
     states.set(CommandRef::new("ui.align.hideOptions"), CommandState::new().title(if hidden { tl!("Show Options") } else { tl!("Hide Options") }));
-    states.set(CommandRef::new("ui.align.usePreviewBounds"), CommandState::new().checked(prefs.use_preview_bounds));
-    states.set(CommandRef::new("ui.align.cancelKeyObject"), CommandState::new().enabled(align_to(app) == AlignTo::Key));
+    states.set(CommandRef::new("ui.align.usePreviewBounds"), CommandState::new().checked(prefs.use_preview_bounds).title(tl!("Use Preview Bounds")));
+    let cancel = CommandState::new().enabled(align_to(app) == AlignTo::Key).title(tl!("Cancel Key Object"));
+    states.set(CommandRef::new("ui.align.cancelKeyObject"), cancel);
     // The key choice is named for what the key is: Align to Key Anchor while it is an anchor point.
     let key = CommandState::new().enabled(can_choose(app, AlignTo::Key)).checked(shown_align_to(app) == AlignTo::Key);
     states.set(CommandRef::new("align.toKeyObject"), key.title(align_to_icon_name(AlignTo::Key, key_is_anchor(app)).1));
-    states.set(CommandRef::new("ui.align.glyphBoundsPoint"), CommandState::new().checked(prefs.align_glyph_bounds_point));
-    states.set(CommandRef::new("ui.align.glyphBoundsArea"), CommandState::new().checked(prefs.align_glyph_bounds_area));
+    states.set(CommandRef::new("ui.align.glyphBoundsPoint"), CommandState::new().checked(prefs.align_glyph_bounds_point).title(tl!("Point Text")));
+    states.set(CommandRef::new("ui.align.glyphBoundsArea"), CommandState::new().checked(prefs.align_glyph_bounds_area).title(tl!("Area Text")));
 }
 
 /// Runs the Align panel menu command `id`; `None` when `id` is not one of them. The glyph-bounds

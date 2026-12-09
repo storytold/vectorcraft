@@ -3,17 +3,21 @@
 //! filter, into the colours themselves (`addon.color.filter`); below, under Inks, it opens Duotone's
 //! dialog and Print Ink Fixes' (`addon.color.printFixes`). The submenu applies the add-on's live
 //! effects, Duotone and Vector Halftone among them (Effect › Color Effects has them too), opens
-//! Print Ink Fixes, Find Nearest Swatch ([`nearest`]) and Create Swatch Legend ([`legend`]) and
-//! opens the panel.
+//! Print Ink Fixes, Find Nearest Swatch ([`nearest`]), Create Swatch Legend ([`legend`]), Create
+//! Screen Print Marks ([`screen_marks`]) and Randomize Fill Colors ([`random_fill`]) and opens the
+//! panel.
 
 pub mod legend;
 pub mod nearest;
+pub mod random_fill;
+pub mod screen_marks;
 
 use craft::imaging::ui::adjust::{AdjustContext, AdjustField, AdjustSliders};
 use craft::menu::Node;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
 use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
 use egui::Ui;
 use serde_json::{Map, Value, json};
@@ -90,6 +94,12 @@ fn adjustment(i: usize) -> (&'static str, &'static str, &'static [AdjustValue]) 
     ADJUSTMENTS.get(i).copied().unwrap_or(ADJUSTMENTS[0])
 }
 
+/// The adjustments' names in `lang`, in [`ADJUSTMENTS`] order: each effect's name as the Effect
+/// menu, History and Edit › Undo show it ([`crate::i18n::effect_name`]).
+fn adjustment_names(lang: crate::i18n::Lang) -> Vec<String> {
+    ADJUSTMENTS.iter().map(|a| crate::i18n::effect_name(lang, a.0).unwrap_or_else(|| crate::i18n::tr(lang, a.1).to_string())).collect()
+}
+
 /// Object › Plug-ins › Color Effects.
 pub fn menu() -> Vec<Node> {
     let cmd = |(label, id, p): (&'static str, &'static str, Value)| cp(label, id, p);
@@ -105,10 +115,12 @@ pub fn menu() -> Vec<Node> {
         cmd(print_fixes()),
         c("Find Nearest Swatch…", nearest::COMMAND),
         c("Create Swatch Legend…", legend::COMMAND),
+        c("Create Screen Print Marks…", screen_marks::COMMAND),
         Sep,
         // Each selected object's stroke takes its own fill, or the other way (#5530).
         cp("Apply Fill to Stroke", "addon.color.fillToStroke", json!({})),
         cp("Apply Stroke to Fill", "addon.color.strokeToFill", json!({})),
+        c("Randomize Fill Colors…", random_fill::COMMAND),
         Sep,
         sub(
             "Select by Color Kind",
@@ -152,7 +164,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     let mut st = std::mem::take(&mut app.addon_panels.color);
-    let entries: Vec<Entry<usize>> = ADJUSTMENTS.iter().enumerate().map(|(i, a)| Entry::new(i, tl!(a.1).to_string())).collect();
+    let entries: Vec<Entry<usize>> = adjustment_names(crate::i18n::current()).into_iter().enumerate().map(|(i, name)| Entry::new(i, name)).collect();
     FieldGroup::new(tl!("Adjustment").to_string()).show(ui, |ui, _| {
         Field::new(tl!("Adjustment").to_string()).show(ui, |ui, _| {
             Select::new(tl!("Adjustment").to_string(), Bind::bound(&mut st.index), &entries).show(ui);
@@ -178,18 +190,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
     let (id, params) = st.params();
-    let mut command = None;
-    ui.horizontal(|ui| {
+    let (mut command, mut reset) = (None, false);
+    Row::new().show(ui, |ui, _| {
         if Button::new(tl!("Add as Effect").to_string()).show(ui).clicked() {
             command = Some("effect.apply");
         }
         if Button::new(tl!("Apply as Filter").to_string()).show(ui).clicked() {
             command = Some("addon.color.filter");
         }
-        if Button::new(tl!("Reset").to_string()).show(ui).clicked() {
-            st.values.remove(id);
-        }
+        reset = Button::new(tl!("Reset").to_string()).show(ui).clicked();
     });
+    if reset {
+        st.values.remove(id);
+    }
     // Inks: Duotone's and Print Ink Fixes' dialogs, as their menu items open them.
     let mut ink = None;
     crate::panels::section(tl!("Inks").to_string()).show(ui, |ui, _| {

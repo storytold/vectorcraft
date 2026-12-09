@@ -35,7 +35,9 @@ use vectorcraft_eps::{Level, Overprint, Preview};
 
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, CollectionEvent, Show as _, ShowCollection as _, TooltipSpec};
+use craft::ui::contract::{Bind, CollectionEvent, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec};
+use craft::ui::display::Text;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ToggleState};
 use craft::ui::notices::Notice;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
@@ -300,10 +302,11 @@ fn option_rows(f: &Format, o: &FormatOption, menus: &Arc<Menus>, legacy: bool) -
         });
         return vec![row(ParamKind::choice(entries.collect(), None))];
     }
-    // Only the colour preview can keep transparency.
+    // Only the colour preview can keep transparency. The options stand with no caption over them; the option's label
+    // names the group for assistive technology.
     if f.id == "eps" && o.name == "transparentPreview" {
         let kind = ParamKind::radio(vec![("true".into(), tl!("Transparent").into()), ("false".into(), tl!("Opaque").into())], None);
-        return vec![Param::new(o.name, "", kind).enabled_when("previewFormat", "tiffColor")];
+        return vec![Param::new(o.name, label.clone(), kind).stacked_options().enabled_when("previewFormat", "tiffColor")];
     }
     // Type is written as glyph outlines, which need no fonts: the row is on, and never enabled.
     if f.id == "eps" && o.name == "embedFonts" {
@@ -318,8 +321,9 @@ fn option_rows(f: &Format, o: &FormatOption, menus: &Arc<Menus>, legacy: bool) -
             let mut rows = vec![check];
             if matches!(o.name, "separateArtboards" | "useArtboards") {
                 let all = ParamKind::radio(vec![("true".into(), tl!("All").into()), ("false".into(), tl!("Range:").into())], None);
-                rows.push(Param::new("all", "", all).enabled_when(o.name, true));
-                rows.push(Param::new("range", "", ParamKind::text("")).hint("1-3, 5").enabled_when("all", "false"));
+                // Right under the check box, with no caption over the options.
+                rows.push(Param::new("all", "", all).stacked_options().enabled_when(o.name, true));
+                rows.push(Param::new("range", tl!("Range:"), ParamKind::text("")).hide_caption().hint("1-3, 5").enabled_when("all", "false"));
             }
             rows
         }
@@ -399,10 +403,12 @@ fn boards_picker(ui: &mut egui::Ui, fields: &mut DialogFields, menus: &Menus) ->
     let mut boards = picked_boards(fields, n);
     let before = boards.clone();
     let files = board_files(menus.doc.as_deref(), fields.text("path").unwrap_or_default(), &boards);
-    let response = ui
-        .vertical(|ui| {
-            ui.label(tl!("A legacy .ai file holds one artboard: each artboard you check is saved as a separate file."));
-            ui.horizontal(|ui| {
+    let response = Stack::new()
+        .show(ui, |ui, _| {
+            // Each run of the body starts from the checks as they stood: a check flips them, and the body may run twice.
+            boards.clone_from(&before);
+            Notice::new(Tone::Info, tl!("A legacy .ai file holds one artboard: each artboard you check is saved as a separate file.")).show(ui);
+            Row::new().show(ui, |ui, _| {
                 if Button::new(tl!("Select All")).show(ui).clicks > 0 {
                     boards.iter_mut().for_each(|b| *b = true);
                 }
@@ -411,14 +417,14 @@ fn boards_picker(ui: &mut egui::Ui, fields: &mut DialogFields, menus: &Menus) ->
                 }
                 let checked = boards.iter().filter(|b| **b).count();
                 let (count, total) = (checked.to_string(), n.to_string());
-                ui.label(crate::i18n::fmt(tl!("{count} of {total} artboards"), &[("count", &count), ("total", &total)]));
+                Text::new(crate::i18n::fmt(tl!("{count} of {total} artboards"), &[("count", &count), ("total", &total)])).show(ui);
             });
             if !boards.iter().any(|b| *b) {
                 Notice::new(Tone::Warn, tl!("Check an artboard to save.")).show(ui);
             }
             // PLAN: assumed TileGrid::show_items(ui, &source, &mut |key, _| tile) as the framework's stories call it;
             // the checks arrive as `CollectionEvent::Item(key, TilePartEvent::Check { .. })` in `response.events`.
-            let grid = TileGrid::new("Artboards").checks(true).max_rows(BOARD_ROWS).show_items(ui, &Boards(n), &mut |i, _| {
+            let grid = TileGrid::new(tl!("Artboards")).checks(true).max_rows(BOARD_ROWS).show_items(ui, &Boards(n), &mut |i, _| {
                 let on = boards.get(*i).copied().unwrap_or(false);
                 let mut tile = Tile::new(menus.names.get(*i).cloned().unwrap_or_default()).check(if on { ToggleState::On } else { ToggleState::Off });
                 if let Some(file) = files.get(*i).cloned().flatten() {
@@ -444,7 +450,7 @@ fn boards_picker(ui: &mut egui::Ui, fields: &mut DialogFields, menus: &Menus) ->
                 }
             }
         })
-        .response;
+        .output;
     if boards != before || boards_in(fields).is_none() {
         fields.set("boards", FieldValue::Json(json!(boards)));
     }
@@ -476,8 +482,9 @@ impl craft::behavior::ItemSource<usize> for Boards {
 }
 
 /// The native versions VectorCraft writes, newest first, each with the first release that reads
-/// it (the format version each release tag writes: 2 in 0.1, 3 from 0.2, 4 from 0.8).
-const NATIVE_VERSIONS: [(u32, &str); 4] = [(4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
+/// it (the format version each release tag writes: 2 in 0.1, 3 from 0.2, 4 from 0.8, 5 from the
+/// release after 0.25.2).
+const NATIVE_VERSIONS: [(u32, &str); 5] = [(5, "0.25.3"), (4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
 
 /// The native version the dialog will write (the current one unless chosen).
 fn native_version_of(fields: &DialogFields) -> u32 {

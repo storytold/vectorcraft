@@ -4,6 +4,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use craft::ui::runtime::frame::take_output;
 use craft::ui::shell::embed;
 use egui::{Event, Rect, vec2};
 use serde_json::json;
@@ -99,7 +100,7 @@ impl Frames {
             },
             |ui| chrome::control_bar(app, ui),
         );
-        embed::before_input(&self.ctx, |out| app.frame_input(out));
+        let _ = app.frame_input(take_output(&self.ctx));
         let nodes =
             output.platform_output.accesskit_update.take().map(|update| update.nodes.into_iter().map(|(_, node)| node).collect()).unwrap_or_default();
         output.textures_delta.clear();
@@ -113,11 +114,11 @@ impl Frames {
     }
 }
 
-fn node_path(app: &VectorcraftApp, id: NodeId) -> vectorcraft_geom::PathData {
+fn node_path(app: &VectorcraftApp, id: NodeId) -> craft_geom::PathData {
     app.session.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone()
 }
 
-fn corner_state(app: &VectorcraftApp, id: NodeId) -> (vectorcraft_geom::PathData, serde_json::Value, vectorcraft_doc::Selection, usize) {
+fn corner_state(app: &VectorcraftApp, id: NodeId) -> (craft_geom::PathData, serde_json::Value, vectorcraft_doc::Selection, usize) {
     let state = app.session.doc().unwrap();
     let node = state.doc.node(id).unwrap();
     (node.path_data().unwrap().clone(), serde_json::to_value(node.live_shape()).unwrap(), state.selection.clone(), state.history.undo.len())
@@ -186,10 +187,10 @@ fn corner_radius_typing_edits_only_the_selected_corner_and_undo_restores_it() {
     let corners = vectorcraft_doc::LiveCorners::of(node).unwrap();
     assert_eq!(&*corners.base, &base, "the uncut outline does not move");
     assert!(close(corners.radius(1), 6.0));
-    assert_eq!(corners.kind(1), vectorcraft_geom::shapes::CornerKind::Chamfer);
+    assert_eq!(corners.kind(1), craft_geom::shapes::CornerKind::Chamfer);
     for corner in [0, 2, 3] {
         assert_eq!(corners.radius(corner), 0.0);
-        assert_eq!(corners.kind(corner), vectorcraft_geom::shapes::CornerKind::Round);
+        assert_eq!(corners.kind(corner), craft_geom::shapes::CornerKind::Round);
     }
     let logical = std::collections::BTreeSet::from([1]);
     assert_eq!(state.selection.objects, vec![id]);
@@ -261,15 +262,15 @@ fn corner_radius_respects_anchor_group_and_narrow_control_bar_space() {
     let (mut app, id) = ordinary_corner();
     let mut wide = Frames::new(1800.0);
     let shown = wide.settled(&mut app);
-    assert!(shown.radius_field().is_some() && shown.has_text("Corner Radius:"));
+    assert!(shown.radius_field().is_some() && shown.has_text("Corners"));
     app.run("window.control.options", json!({"group": "anchors", "visible": false})).unwrap();
     let hidden = wide.settled(&mut app);
     assert!(hidden.radius_field().is_none());
-    assert!(!hidden.has_text("Corner Radius:"));
+    assert!(!hidden.has_text("Corners"));
     app.run("window.control.options", json!({"group": "anchors", "visible": true})).unwrap();
-    // The label and the field are one row, so a narrow bar leaves out both or neither.
+    // The Corners link and the field are one row, so a narrow bar leaves out both or neither.
     let narrow = Frames::new(400.0).settled(&mut app);
-    assert_eq!(narrow.radius_field().is_some(), narrow.has_text("Corner Radius:"), "the label and the field leave together");
+    assert_eq!(narrow.radius_field().is_some(), narrow.has_text("Corners"), "the link and the field leave together");
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
     app.select_tool("selection");
     assert!(wide.settled(&mut app).radius_field().is_none(), "ordinary whole-path Selection has no anchor controls");

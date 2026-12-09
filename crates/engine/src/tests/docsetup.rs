@@ -475,13 +475,20 @@ fn discard_white_overprint_keeps_white_overprints_in_overprint_preview() {
     s.execute("object.setOverprint", &json!({"fill": true, "ids": [white]})).unwrap();
     let centre = |s: &Session| {
         let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), overprint_preview: true, ..Default::default() };
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 40, 40, vectorcraft_geom::Affine::IDENTITY, &opts).pixel(20, 20)
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 40, 40, craft_geom::Affine::IDENTITY, &opts).pixel(20, 20)
     };
     // On by default: the white knocks out as it will print.
     assert_eq!(centre(&s), [255, 255, 255, 255]);
     s.execute("document.setup", &json!({"discardWhiteOverprint": false})).unwrap();
     let [r, g, b, _] = centre(&s);
     assert!(r > 200 && g < 60 && b < 60, "a white overprint vanishes: {:?}", [r, g, b]);
+    // A white spot ink is an ink: it overprints with the option on too.
+    s.execute("document.setup", &json!({"discardWhiteOverprint": true})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Opaque White", "color": {"c": 0, "m": 0, "y": 0, "k": 0}, "spot": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [white]})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Opaque White"})).unwrap();
+    let [r, g, b, _] = centre(&s);
+    assert!(r > 200 && g < 60 && b < 60, "the spot white overprints: {:?}", [r, g, b]);
 }
 
 #[test]

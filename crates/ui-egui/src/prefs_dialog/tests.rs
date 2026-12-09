@@ -61,6 +61,84 @@ fn field(a: &VectorcraftApp, key: &str) -> Value {
     fields(a).and_then(|f| f.get(key).cloned()).unwrap_or(Value::Null)
 }
 
+#[test]
+fn applying_a_reset_allows_a_later_explicit_document_units_edit() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let mut a = app();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    a.run("document.setUnits", json!({"units": "Inches"})).unwrap();
+    open(&mut a, Some("General"));
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    let mut window = a.prefs.take().unwrap();
+    model::Live { app: &mut a, w: &mut window }.apply().unwrap();
+    a.prefs = Some(window);
+    assert_eq!(a.session.active().unwrap().doc.units, vectorcraft_doc::Unit::Inches);
+    set_field(&mut a, "unitsGeneral", json!("points")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.active().unwrap().doc.units, vectorcraft_doc::Unit::Points);
+}
+
+#[test]
+fn imported_rows_follow_a_later_external_reset() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let data = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"keyboardIncrement": 7}}).to_string();
+    a.run("prefs.import", json!({"data": data})).unwrap();
+    a.run("prefs.reset", json!({"category": "General"})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, Prefs::default().keyboard_increment);
+}
+
+#[test]
+fn a_command_changed_delay_survives_opening_time_normalization() {
+    let mut a = app();
+    a.session.prefs.key_hold_delay = 5.0;
+    open(&mut a, Some("General"));
+    a.run("prefs.set", json!({"key": "keyHoldDelay", "value": 0.6})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.key_hold_delay, 0.6);
+}
+
+#[test]
+fn an_external_reset_keeps_rows_edited_in_preferences() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    set_field(&mut a, "keyboardIncrement", json!(9)).unwrap();
+    let smart = !a.ui.view.smart_guides;
+    set_field(&mut a, "__smartGuides", json!(smart)).unwrap();
+    a.run("prefs.reset", json!({})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, 9.0);
+    assert_eq!(a.ui.view.smart_guides, smart);
+}
+
+#[test]
+fn an_external_editor_reset_requests_a_settings_save() {
+    let mut a = app();
+    a.ui.original_editor = serde_json::from_value(json!({"path": "editor"})).unwrap();
+    a.prefs_changed = false;
+    a.session.execute("prefs.reset", &json!({"category": "File Handling"})).unwrap();
+    a.prefs_changed = false;
+    apply_prefs_resets(&mut a);
+    assert!(a.prefs_changed);
+}
+
+#[test]
+fn apply_refreshes_untouched_rows_from_current_preferences() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 7})).unwrap();
+    open(&mut a, Some("General"));
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 9})).unwrap();
+    set_field(&mut a, "constrainAngle", json!(30)).unwrap();
+    let mut w = a.prefs.take().unwrap();
+    model::Live { app: &mut a, w: &mut w }.apply().unwrap();
+    assert_eq!(w.draft.get::<Value>("keyboardIncrement"), Some(json!(9.0)));
+    assert_eq!(w.opened.get::<Value>("keyboardIncrement"), Some(json!(9.0)));
+    assert_eq!(w.source.get::<Value>("keyboardIncrement"), Some(json!(9.0)));
+    assert!(!w.edited("keyboardIncrement"));
+}
+
 /// One row per kind is saved by OK: the model's value conversion reaches `prefs.set` for each.
 #[test]
 fn ok_saves_every_row_kind() {
@@ -117,6 +195,22 @@ fn canvas_color_choices_paint_the_pasteboard() {
         assert_eq!(canvas_color(&a.session.prefs.canvas_color), want, "{key}");
     }
     assert!(app().run("prefs.set", json!({"key": "canvasColor", "value": "pink"})).is_err());
+}
+
+#[test]
+fn artboard_shadows_are_on_for_old_preferences_and_the_dialog_persists_off() {
+    let mut a = app();
+    a.session.prefs = serde_json::from_value(json!({"canvasColor": "darkGray"})).unwrap();
+    open(&mut a, Some("User Interface"));
+    assert_eq!(field(&a, "showArtboardShadows"), json!(true));
+    set_field(&mut a, "showArtboardShadows", json!(false)).unwrap();
+    confirm(&mut a).unwrap();
+    let saved = serde_json::to_value(&a.session.prefs).unwrap();
+    let mut reopened = app();
+    reopened.session.prefs = serde_json::from_value(saved).unwrap();
+    open(&mut reopened, Some("User Interface"));
+    assert_eq!(field(&reopened, "showArtboardShadows"), json!(false));
+    assert_eq!(field(&reopened, "canvasColor"), json!("darkGray"));
 }
 
 /// #4837: the saved Color Scheme, Accent and Canvas Color are the ones the first frame shows, not
@@ -296,6 +390,408 @@ fn reset_preferences_keeps_an_edit_of_general_units() {
     reset_preferences(&mut b, PromptChoice::Proceed);
     confirm(&mut b).unwrap();
     assert_eq!(b.session.prefs.units_general, Prefs::default().units_general);
+
+    // A document in the default unit, with another unit saved: the row opens showing the default, and the reset
+    // still resets the saved unit.
+    let mut c = app();
+    c.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    c.run("prefs.set", json!({"values": {"unitsGeneral": "inches"}, "documentUnits": false})).unwrap();
+    assert_eq!(c.session.active().unwrap().doc.units.key(), Prefs::default().units_general);
+    open(&mut c, Some("General"));
+    reset_preferences(&mut c, PromptChoice::Proceed);
+    confirm(&mut c).unwrap();
+    assert_eq!(c.session.prefs.units_general, Prefs::default().units_general, "the saved unit is reset");
+    assert_eq!(c.session.active().unwrap().doc.units.key(), Prefs::default().units_general, "the document's units stay");
+}
+
+/// Smart Guides, Snap to Grid and Enable Contextual Task Bar, the UI-only rows.
+fn ui_rows(a: &VectorcraftApp) -> (bool, bool, bool) {
+    (a.ui.view.smart_guides, a.ui.view.snap_to_grid, a.ui.task_bar)
+}
+
+fn set_ui_rows(a: &mut VectorcraftApp, rows: (bool, bool, bool)) {
+    (a.ui.view.smart_guides, a.ui.view.snap_to_grid, a.ui.task_bar) = rows;
+}
+
+/// The Contextual Task Bar workspace `name` was left with.
+fn left_task_bar(a: &VectorcraftApp, name: &str) -> bool {
+    let id = &crate::workspaces::find(&a.ui, name).expect("a workspace").id;
+    a.ui.workspaces.edited.get(id).expect("left").task_bar
+}
+
+/// Reset Preferences returns every UI-only row (Smart Guides, Snap to Grid, Enable Contextual Task Bar) to its
+/// default in the draft, the value a new app shows. OK applies them; Cancel keeps the values in use.
+#[test]
+fn reset_preferences_resets_the_ui_only_rows() {
+    let default = ui_rows(&app());
+    let changed = (!default.0, !default.1, !default.2);
+    let reset_changed = |a: &mut VectorcraftApp| {
+        set_ui_rows(a, changed);
+        open(a, Some("General"));
+        reset_preferences(a, PromptChoice::Proceed);
+    };
+    let mut a = app();
+    reset_changed(&mut a);
+    assert_eq!(
+        (field(&a, "__smartGuides"), field(&a, "__snapToGrid"), field(&a, "__taskBar")),
+        (json!(default.0), json!(default.1), json!(default.2))
+    );
+    assert_eq!(ui_rows(&a), changed, "nothing applied before OK");
+    confirm(&mut a).unwrap();
+    assert_eq!(ui_rows(&a), default, "OK applies the defaults");
+
+    let mut b = app();
+    reset_changed(&mut b);
+    cancel(&mut b);
+    assert!(!is_open(&b));
+    assert_eq!(ui_rows(&b), changed, "Cancel keeps the values in use");
+}
+
+/// A page's own reset also resets the UI-only row of that page, and only that one.
+#[test]
+fn a_page_reset_resets_the_ui_only_row_of_the_page() {
+    let mut a = app();
+    let default = ui_rows(&a);
+    set_ui_rows(&mut a, (!default.0, !default.1, !default.2));
+    // The saved Edit Original choice has no setter outside its module; the UI state's saved form sets it.
+    let chosen = json!({"path": "editor"});
+    let editor = |a: &VectorcraftApp| serde_json::to_value(&a.ui.original_editor).unwrap_or_default();
+    a.ui.original_editor = serde_json::from_value(chosen.clone()).unwrap();
+    let reset_page = |a: &mut VectorcraftApp, page: &str| {
+        open(a, Some(page));
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: &mut *a, w: &mut w }.reset_page(page);
+        a.prefs = Some(w);
+    };
+    reset_page(&mut a, "General");
+    assert_eq!(field(&a, "__taskBar"), json!(default.2), "General: Enable Contextual Task Bar");
+    assert_eq!((field(&a, "__smartGuides"), field(&a, "__snapToGrid")), (json!(!default.0), json!(!default.1)), "the other pages' rows");
+    confirm(&mut a).unwrap();
+    assert_eq!(editor(&a), chosen, "General keeps the Edit Original choice");
+    reset_page(&mut a, "File Handling");
+    confirm(&mut a).unwrap();
+    assert_eq!(editor(&a)["path"], Value::Null, "File Handling resets the Edit Original choice");
+}
+
+/// `prefs.reset` (the Command Palette's Reset Preferences) also returns the UI-only rows to their defaults, as a
+/// batch step too; with a category, only that category's rows; with an unknown or malformed category, none.
+#[test]
+fn prefs_reset_resets_the_ui_only_rows_of_its_category() {
+    let default = ui_rows(&app());
+    let changed = (!default.0, !default.1, !default.2);
+    let mut a = app();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    set_ui_rows(&mut a, changed);
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 7})).unwrap();
+    for bad in [json!("Nowhere"), json!(["General"]), json!(5)] {
+        assert!(a.run("prefs.reset", json!({"category": bad})).is_err(), "{bad}");
+        assert_eq!(ui_rows(&a), changed, "{bad}: an unknown or malformed category resets nothing");
+        assert_eq!(a.session.prefs.keyboard_increment, 7.0, "{bad}: the preferences are kept");
+    }
+    a.run("prefs.reset", json!({"category": "general"})).unwrap();
+    assert_eq!(ui_rows(&a), (changed.0, changed.1, default.2), "General: Enable Contextual Task Bar only");
+    a.run("command.batch", json!({"commands": [{"command": "prefs.reset", "params": {"category": "Guides & Grid"}}]})).unwrap();
+    assert_eq!(ui_rows(&a), (changed.0, default.1, default.2), "Guides & Grid, as a batch step: Snap to Grid only");
+    a.run("prefs.reset", json!({"category": "Smart Guides"})).unwrap();
+    assert_eq!(ui_rows(&a), default, "Smart Guides: Smart Guides");
+    set_ui_rows(&mut a, changed);
+    a.run("prefs.reset", json!({})).unwrap();
+    assert_eq!(ui_rows(&a), default, "every category");
+}
+
+/// A `prefs.reset` run while Preferences is open shows the reset values in the draft, for the categories it reset,
+/// so OK keeps the reset; rows of other categories keep the draft's values.
+#[test]
+fn prefs_reset_while_preferences_is_open_shows_the_reset_values() {
+    let fresh = app();
+    let default = ui_rows(&fresh);
+    let mut a = app();
+    set_ui_rows(&mut a, (!default.0, !default.1, !default.2));
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 7})).unwrap();
+    open(&mut a, Some("General"));
+    a.run("prefs.reset", json!({"category": "General"})).unwrap();
+    assert_eq!(field(&a, "__taskBar"), json!(default.2), "the window shows the reset row");
+    assert_eq!(field(&a, "__smartGuides"), json!(!default.0), "a row of another category keeps its value");
+    confirm(&mut a).unwrap();
+    assert_eq!(ui_rows(&a), (!default.0, !default.1, default.2), "OK keeps the reset");
+    assert_eq!(a.session.prefs.keyboard_increment, fresh.session.prefs.keyboard_increment, "OK keeps the reset preference");
+
+    // Every category, the preference groups included.
+    let group = fresh.session.prefs.to_json()["pixelSnap"].clone();
+    let mut changed = group.clone();
+    let flag = changed.as_object_mut().and_then(|o| o.values_mut().find(|v| v.is_boolean())).expect("a pixelSnap option is a boolean");
+    *flag = json!(!flag.as_bool().unwrap_or_default());
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 7})).unwrap();
+    a.run("prefs.set", json!({"key": "pixelSnap", "value": changed})).unwrap();
+    open(&mut a, Some("General"));
+    assert_eq!(field(&a, "pixelSnap"), changed);
+    a.run("prefs.reset", json!({})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(ui_rows(&a), default, "every category");
+    assert_eq!(a.session.prefs.keyboard_increment, fresh.session.prefs.keyboard_increment);
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"], group, "OK keeps the reset group");
+
+    // Run straight on the session, with OK before the next frame.
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 7})).unwrap();
+    open(&mut a, Some("General"));
+    a.session.execute("prefs.reset", &json!({"category": "General"})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, fresh.session.prefs.keyboard_increment, "OK keeps a reset outside run");
+}
+
+/// Reset Preferences and `prefs.reset` give Enable Contextual Task Bar the value the current workspace was saved
+/// with, which for a workspace saved with the bar off differs from the default.
+#[test]
+fn reset_preferences_gives_the_task_bar_the_workspaces_value() {
+    let off = crate::workspaces::builtins().into_iter().find(|w| !w.record.task_bar).expect("a workspace saved with the bar off");
+    let in_workspace = |a: &mut VectorcraftApp| {
+        crate::workspaces::switch(a, off.name).unwrap();
+        assert!(!a.ui.task_bar, "{} starts with the bar off", off.name);
+        a.ui.task_bar = true;
+    };
+    let mut a = app();
+    in_workspace(&mut a);
+    open(&mut a, Some("General"));
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    assert_eq!(field(&a, "__taskBar"), json!(false), "the draft shows the workspace's value");
+    confirm(&mut a).unwrap();
+    assert!(!a.ui.task_bar, "OK applies the workspace's value");
+
+    let mut b = app();
+    in_workspace(&mut b);
+    b.run("prefs.reset", json!({"category": "General"})).unwrap();
+    assert!(!b.ui.task_bar, "prefs.reset gives the workspace's value");
+    let mut c = app();
+    assert!(c.ui.task_bar, "the default workspace starts with the bar on");
+    c.ui.task_bar = false;
+    c.run("prefs.reset", json!({})).unwrap();
+    assert!(c.ui.task_bar, "the default workspace's value");
+}
+
+/// On a touch screen, OK after Reset Preferences turns Enable Touch Workspace back on: the reset task bar goes to
+/// the workspace left, and Touch keeps its own. With Touch entered automatically while Preferences was open,
+/// clearing Enable Touch Workspace gives the row to the workspace returned to.
+#[test]
+fn ok_sets_the_task_bar_in_the_workspace_outside_touch() {
+    use crate::workspaces::{TOUCH, is_current, switch, sync_touch_workspace};
+    let mut a = app();
+    a.touch_screen = true;
+    a.run("prefs.set", json!({"key": "touchWorkspace", "value": false})).unwrap();
+    switch(&mut a, "Essentials Classic").unwrap();
+    a.ui.task_bar = true;
+    open(&mut a, Some("General"));
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    assert_eq!(field(&a, "touchWorkspace"), json!(true), "the reset turns it on");
+    confirm(&mut a).unwrap();
+    assert!(is_current(&a.ui, TOUCH));
+    assert!(a.ui.task_bar, "Touch keeps its own task bar");
+    assert!(!left_task_bar(&a, "Essentials Classic"), "the workspace left takes the reset value");
+
+    let mut b = app();
+    b.run("prefs.set", json!({"key": "touchWorkspace", "value": true})).unwrap();
+    switch(&mut b, "Essentials Classic").unwrap();
+    open(&mut b, Some("General"));
+    b.touch_screen = true;
+    sync_touch_workspace(&mut b, true);
+    assert!(is_current(&b.ui, TOUCH));
+    set_field(&mut b, "touchWorkspace", json!(false)).unwrap();
+    confirm(&mut b).unwrap();
+    assert!(is_current(&b.ui, "Essentials Classic"));
+    assert!(!b.ui.task_bar, "the workspace returned to takes the row");
+    assert!(left_task_bar(&b, TOUCH), "Touch keeps its own task bar");
+}
+
+/// After an Apply that enters Touch, the task bar row shows Touch's task bar: a later Apply that leaves the row
+/// unedited keeps it, and an edit or a reset of the row reaches it. Leaving Touch with the row unedited gives the
+/// workspace returned to the value it left with.
+#[test]
+fn apply_after_entering_touch_keeps_touchs_task_bar() {
+    use crate::workspaces::{TOUCH, is_current, switch};
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let apply = |a: &mut VectorcraftApp| {
+        let mut w = a.prefs.take().expect("Preferences is open");
+        let r = model::Live { app: &mut *a, w: &mut w }.apply();
+        a.prefs = Some(w);
+        r.unwrap();
+    };
+    let mut a = app();
+    a.touch_screen = true;
+    a.run("prefs.set", json!({"key": "touchWorkspace", "value": false})).unwrap();
+    switch(&mut a, "Essentials Classic").unwrap();
+    a.ui.task_bar = true;
+    open(&mut a, Some("General"));
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    assert_eq!(field(&a, "__taskBar"), json!(false), "the reset row differs from Touch's task bar");
+    apply(&mut a);
+    assert!(is_current(&a.ui, TOUCH));
+    assert!(a.ui.task_bar, "Touch keeps its own task bar");
+    set_field(&mut a, "keyboardIncrement", json!(9)).unwrap();
+    apply(&mut a);
+    assert!(is_current(&a.ui, TOUCH));
+    assert!(a.ui.task_bar, "an Apply without a task bar edit keeps Touch's task bar");
+    assert_eq!(field(&a, "__taskBar"), json!(true), "the row shows Touch's task bar");
+    set_field(&mut a, "__taskBar", json!(false)).unwrap();
+    apply(&mut a);
+    assert!(!a.ui.task_bar, "an edit to the row reaches Touch");
+
+    // Reset Preferences in Touch gives Touch its saved value, the value the row showed before the edit.
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    apply(&mut a);
+    assert!(is_current(&a.ui, TOUCH));
+    assert!(a.ui.task_bar, "the reset reaches Touch");
+
+    // Leaving Touch with the row unedited: the workspace returned to keeps the value it left with.
+    set_field(&mut a, "touchWorkspace", json!(false)).unwrap();
+    apply(&mut a);
+    assert!(is_current(&a.ui, "Essentials Classic"));
+    assert!(!a.ui.task_bar, "the workspace returned to keeps its reset value");
+}
+
+/// A Touch return marker left over from an earlier automatic switch (Window › Workspace does not clear it) does not
+/// change where OK puts the task bar: OK enters Touch from the workspace it leaves, so that workspace takes the row
+/// and Touch keeps its own.
+#[test]
+fn ok_sets_the_task_bar_in_the_workspace_left_with_a_stale_touch_marker() {
+    use crate::workspaces::{TOUCH, is_current, switch};
+    let mut a = app();
+    a.touch_screen = true;
+    a.run("prefs.set", json!({"key": "touchWorkspace", "value": false})).unwrap();
+    a.ui.touch_workspace_restore = Some("Typography".into());
+    switch(&mut a, "Essentials Classic").unwrap();
+    a.ui.task_bar = true;
+    open(&mut a, Some("General"));
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    confirm(&mut a).unwrap();
+    assert!(is_current(&a.ui, TOUCH));
+    assert!(a.ui.task_bar, "Touch keeps its own task bar");
+    assert!(!left_task_bar(&a, "Essentials Classic"), "the workspace left takes the reset value");
+}
+
+/// A `prefs.reset` run straight on the session, outside `VectorcraftApp::run`, resets the UI-only rows in the next
+/// frame, and before the next command switches workspaces.
+#[test]
+fn prefs_reset_outside_run_resets_the_ui_only_rows_in_the_next_frame() {
+    let mut a = app();
+    let default = ui_rows(&a);
+    set_ui_rows(&mut a, (!default.0, !default.1, !default.2));
+    a.session.execute("prefs.reset", &json!({})).unwrap();
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    crate::testing::app_frame(&mut a, &ctx, egui::RawInput::default());
+    assert_eq!(ui_rows(&a), default);
+
+    // Before the next command switches workspaces: the workspace left keeps the reset value.
+    let mut b = app();
+    crate::workspaces::switch(&mut b, "Essentials Classic").unwrap();
+    b.ui.task_bar = true;
+    b.session.execute("prefs.reset", &json!({"category": "General"})).unwrap();
+    b.run("window.workspace", json!({"name": crate::workspaces::ESSENTIALS})).unwrap();
+    assert!(b.ui.task_bar, "Essentials keeps its own task bar");
+    assert!(!left_task_bar(&b, "Essentials Classic"), "the workspace left keeps the reset value");
+}
+
+/// OK writes only the rows changed in Preferences: a preference, a UI-only row or the document's units changed by a
+/// command while the window is open keeps its new value, and a row changed in the window is still written.
+#[test]
+fn ok_keeps_settings_changed_by_commands_while_preferences_is_open() {
+    let mut a = app();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let before = ui_rows(&a);
+    open(&mut a, Some("General"));
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 9})).unwrap();
+    a.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    for id in ["view.smartGuides", "view.snapToGrid", "window.taskBar"] {
+        a.run(id, json!({})).unwrap();
+    }
+    set_field(&mut a, "constrainAngle", json!(30.0)).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, 9.0, "the command's preference");
+    assert_eq!(a.session.active().unwrap().doc.units, vectorcraft_doc::Unit::Millimeters, "the command's units");
+    assert_eq!(ui_rows(&a), (!before.0, !before.1, !before.2), "the commands' UI-only rows");
+    assert_eq!(a.session.prefs.constrain_angle, 30.0, "the row changed in the window");
+    assert_eq!(a.ui.engine_prefs["keyboardIncrement"], json!(9.0), "saved with the UI state");
+
+    // A row changed both ways takes the window's value; Cancel writes nothing.
+    open(&mut a, Some("General"));
+    set_field(&mut a, "keyboardIncrement", json!(3)).unwrap();
+    set_field(&mut a, "constrainAngle", json!(15.0)).unwrap();
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 5})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, 3.0, "the window's value");
+    open(&mut a, Some("General"));
+    set_field(&mut a, "constrainAngle", json!(45.0)).unwrap();
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 6})).unwrap();
+    cancel(&mut a);
+    assert_eq!((a.session.prefs.keyboard_increment, a.session.prefs.constrain_angle), (6.0, 15.0), "Cancel writes nothing");
+
+    // A reset in the window is written even where the row already showed the default: a command changed the
+    // preference after the window opened.
+    let default = Prefs::default().keyboard_increment;
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": default})).unwrap();
+    open(&mut a, Some("General"));
+    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 8})).unwrap();
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.keyboard_increment, default, "the reset is written");
+}
+
+/// A reset in Preferences that leaves a row showing the value it opened with, after a command changed the setting,
+/// still enables Apply, and Apply writes it.
+#[test]
+fn apply_writes_a_reset_of_a_row_a_command_changed() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let live = |a: &mut VectorcraftApp, apply: bool| {
+        let mut w = a.prefs.take().expect("Preferences is open");
+        let mut m = model::Live { app: &mut *a, w: &mut w };
+        let differs = m.differs();
+        if apply {
+            m.apply().unwrap();
+        }
+        a.prefs = Some(w);
+        differs
+    };
+    let mut a = app();
+    let on = a.ui.view.smart_guides;
+    open(&mut a, Some("General"));
+    assert!(!live(&mut a, false), "nothing to apply at open");
+    a.run("view.smartGuides", json!({})).unwrap();
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    assert_eq!(field(&a, "__smartGuides"), json!(on), "the row shows the value it opened with");
+    assert!(live(&mut a, true), "Apply is enabled");
+    assert_eq!(a.ui.view.smart_guides, on, "Apply writes the reset");
+    assert!(!live(&mut a, false), "nothing left to apply");
+}
+
+/// OK with nothing changed in Preferences writes nothing: no preference, no undo step in the document and no save
+/// of the settings.
+#[test]
+fn ok_with_nothing_changed_writes_nothing() {
+    let mut a = app();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let undo = a.session.active().unwrap().history.undo.len();
+    let prefs = a.session.prefs.clone();
+    a.take_prefs_changed();
+    open(&mut a, Some("Units"));
+    confirm(&mut a).unwrap();
+    assert!(!is_open(&a));
+    assert_eq!(a.session.prefs, prefs);
+    assert_eq!(a.session.active().unwrap().history.undo.len(), undo, "no undo step");
+    assert!(!a.take_prefs_changed(), "the settings are not saved again");
+}
+
+/// Enable Contextual Task Bar left alone in Preferences stays with each workspace: a workspace switch while the
+/// window is open keeps the bar of the workspace switched to, and the workspace left keeps its own.
+#[test]
+fn ok_after_a_workspace_switch_keeps_each_workspaces_task_bar() {
+    let off = crate::workspaces::builtins().into_iter().find(|w| !w.record.task_bar).expect("a workspace saved with the bar off");
+    let mut a = app();
+    crate::workspaces::switch(&mut a, crate::workspaces::ESSENTIALS).unwrap();
+    assert!(a.ui.task_bar, "Essentials starts with the bar on");
+    open(&mut a, Some("General"));
+    a.run("window.workspace", json!({"name": off.name})).unwrap();
+    set_field(&mut a, "keyboardIncrement", json!(3)).unwrap();
+    confirm(&mut a).unwrap();
+    assert!(!a.ui.task_bar, "{} keeps its bar off", off.name);
+    assert!(left_task_bar(&a, crate::workspaces::ESSENTIALS), "Essentials keeps its bar on");
 }
 
 #[test]
@@ -305,6 +801,44 @@ fn old_pref_files_keep_their_brightness() {
     a.ui.engine_prefs = Value::Null;
     restore(&mut a);
     assert_eq!(a.session.prefs.ui_brightness, "light");
+}
+
+/// Neither docs/control-protocol.md nor Preferences lists `__titlebarFromEnv` or `__desktopKeepsFrame` as fields.
+/// With the variable set and a desktop that draws the frame, `ui.dialog.set` of either is refused.
+#[test]
+fn the_documented_title_bar_state_is_not_a_preferences_field() {
+    let mut a = app();
+    a.titlebar_from_env = true;
+    a.desktop_keeps_frame = true;
+    open(&mut a, Some("User Interface"));
+    let listed = fields(&a).expect("Preferences is open");
+    assert!(listed.contains_key("systemTitleBar"), "the setting is listed");
+    for field in ["__titlebarFromEnv", "__desktopKeepsFrame"] {
+        assert!(
+            !include_str!("../../../../docs/control-protocol.md").contains(&format!("`{field}`")),
+            "docs/control-protocol.md names {field}, which Preferences does not list"
+        );
+        assert!(!listed.contains_key(field), "{field} is listed");
+        let r = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": field, "value": false}));
+        assert_eq!(r["ok"], false, "Preferences takes {field}: {r}");
+        assert_eq!(r["error"], format!("unknown preference `{field}`"), "{r}");
+    }
+}
+
+#[test]
+fn preferences_explains_unavailable_scratch_disk_and_legacy_clipboard_controls() {
+    let mut a = app();
+    open(&mut a, None);
+    for (key, explanation) in [
+        ("scratchPrimary", "does not use scratch disks yet"),
+        ("scratchSecondary", "does not use scratch disks yet"),
+        ("copyAicb", "do not use a legacy vector clipboard format yet"),
+        ("aicbMode", "does not use it yet"),
+    ] {
+        let (enabled, help) = row_state(&mut a, key).unwrap_or_else(|| panic!("missing row {key}"));
+        assert!(!enabled, "{key} is disabled until its feature is available");
+        assert!(help.is_some_and(|h| h.contains(explanation)), "{key} explains why it is unavailable");
+    }
 }
 
 /// Rows that depend on another setting are dimmed while it does not hold; a row the platform does
@@ -512,6 +1046,41 @@ fn prefs_import_refreshes_an_open_preferences_dialog() {
     assert_eq!(a.ui.engine_prefs["keyboardIncrement"], json!(7.0));
 }
 
+#[test]
+fn browser_import_applies_picked_preferences_and_refreshes_the_draft() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    set_field(&mut a, "keyboardIncrement", json!(9)).unwrap();
+    let picker = crate::tests::picks::scripted(&mut a);
+    a.services.read = None;
+    let data = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"keyboardIncrement": 7}}).to_string();
+    import_preferences(&mut a);
+    picker.answer_contents(&[("preferences.json", data.as_bytes())]);
+    file_asks::poll(&mut a);
+    assert!(same(&field(&a, "keyboardIncrement"), &json!(7.0)));
+    assert_eq!(a.ui.engine_prefs["keyboardIncrement"], json!(7.0));
+    assert_eq!(a.ui.status, "Preferences imported.");
+    assert!(is_open(&a));
+}
+
+#[test]
+fn browser_import_refuses_bad_contents_without_losing_draft_edits() {
+    for bytes in [vec![0xff], vec![b' '; (1 << 20) + 1], b"not JSON".to_vec()] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        set_field(&mut a, "keyboardIncrement", json!(9)).unwrap();
+        let before = a.session.prefs.to_json();
+        let picker = crate::tests::picks::scripted(&mut a);
+        import_preferences(&mut a);
+        picker.answer_contents(&[("preferences.json", &bytes)]);
+        file_asks::poll(&mut a);
+        assert_eq!(a.session.prefs.to_json(), before);
+        assert!(same(&field(&a, "keyboardIncrement"), &json!(9)));
+        assert!(!a.ui.status.is_empty(), "the invalid picked file reports an error");
+        assert_ne!(a.ui.status, "Preferences imported.");
+    }
+}
+
 /// An import that turns Enable Touch Workspace on or off switches the workspace on a touch screen,
 /// as OK in Preferences does.
 #[test]
@@ -525,6 +1094,23 @@ fn prefs_import_of_touch_workspace_switches_the_workspace() {
     assert!(crate::workspaces::is_current(&a.ui, crate::workspaces::TOUCH));
     a.run("prefs.import", json!({ "data": file(false) })).unwrap();
     assert!(crate::workspaces::is_current(&a.ui, "Typography"));
+}
+
+/// A `prefs.reset` run straight on the session, then a touch screen that switches to Touch: the workspace left keeps
+/// the reset value.
+#[test]
+fn a_pending_prefs_reset_applies_before_a_touch_switch() {
+    use crate::workspaces::{TOUCH, is_current, switch, sync_touch_workspace};
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "touchWorkspace", "value": false})).unwrap();
+    switch(&mut a, "Essentials Classic").unwrap();
+    a.ui.task_bar = true;
+    a.session.execute("prefs.reset", &json!({})).unwrap();
+    assert!(a.session.prefs.touch_workspace, "the reset turns Enable Touch Workspace on");
+    sync_touch_workspace(&mut a, true);
+    assert!(is_current(&a.ui, TOUCH));
+    assert!(a.ui.task_bar, "Touch keeps its own task bar");
+    assert!(!left_task_bar(&a, "Essentials Classic"), "the workspace left keeps the reset value");
 }
 
 /// A folder that no folder can be created in, or that is not there, is refused on OK with the
@@ -699,4 +1285,591 @@ fn every_description_names_a_setting_and_fits_in_every_language() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A kept script file grant, as the grants file holds it.
+fn grant(script: &std::path::Path, path: &std::path::Path, sha256: &str, write: bool, folder: bool) -> Value {
+    json!({"script": script.to_string_lossy(), "sha256": sha256, "code": [], "path": path.to_string_lossy(), "write": write, "folder": folder})
+}
+
+/// An app whose session keeps its script data in a new folder for test `name`, with a grants file
+/// beside it that holds `grants`. → The app and the grants file.
+fn app_with_grants(name: &str, grants: Value) -> (VectorcraftApp, std::path::PathBuf) {
+    let base = temp_folder(name);
+    let store = base.join(vectorcraft_engine::script::files::GRANTS_FILE);
+    std::fs::write(&store, serde_json::to_vec_pretty(&json!({"version": 1, "grants": grants})).unwrap()).unwrap();
+    let mut a = app();
+    a.session.attach_script_data(base.join("Script Data"));
+    (a, store)
+}
+
+/// The rows General › Script File Access shows, as (script, path, access, versions).
+fn access_rows(a: &VectorcraftApp) -> Vec<(String, String, String, usize)> {
+    script_access::shown_rows(a.prefs.as_ref().and_then(|w| w.script_access.as_ref()))
+}
+
+/// One frame of General › Script File Access in the window's context with `events` → the texts it drew, each with
+/// its place, and the frame's output.
+fn access_frame(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> (Vec<(String, egui::Rect)>, egui::FullOutput) {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), events, ..Default::default() };
+    let out = crate::testing::part_frame(a, &ctx, raw, |a, ui| {
+        let Some(mut w) = a.prefs.take() else { return };
+        script_access::show(a, &mut w.script_access, ui);
+        a.prefs = Some(w);
+    });
+    (crate::tests_removeanchors::shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes)), out)
+}
+
+/// The texts of General › Script File Access after the frames it lays itself out in.
+fn access_texts(a: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
+    access_frame(a, vec![]);
+    access_frame(a, vec![]).0
+}
+
+/// Click the first text `label` the section draws, with the pointer.
+fn click_access(a: &mut VectorcraftApp, label: &str) {
+    let texts = access_texts(a);
+    let at = texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}` in {texts:?}"));
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    access_frame(a, vec![egui::Event::PointerMoved(at)]);
+    access_frame(a, vec![press(true)]);
+    access_frame(a, vec![press(false)]);
+    access_frame(a, vec![]);
+}
+
+/// Revoke on the section's row `i`, as its button does.
+fn revoke_row(a: &mut VectorcraftApp, i: usize) {
+    let mut w = a.prefs.take().expect("Preferences is open");
+    script_access::revoke(a, &mut w.script_access, i);
+    a.prefs = Some(w);
+}
+
+/// General › Script File Access lists each script and path once, with the widest access any kept
+/// version of the pair has, and Revoke removes every kept version of that pair through
+/// `script.grants.revoke`, so the next run asks again; the other pairs stay.
+#[test]
+fn script_file_access_lists_each_script_and_path_once_and_revoke_removes_them() {
+    let dir = std::env::temp_dir().join("vc-ui-prefs-grants-nowhere");
+    let (a_js, b_js) = (dir.join("a.jsx"), dir.join("b.jsx"));
+    let (out, folder) = (dir.join("out.txt"), dir.join("work"));
+    let grants = json!([
+        grant(&a_js, &out, "1", false, false),
+        grant(&a_js, &out, "2", true, false),
+        grant(&a_js, &folder, "1", true, true),
+        grant(&b_js, &out, "3", false, false),
+    ]);
+    let (mut a, store) = app_with_grants("grants-list", grants);
+    open(&mut a, Some("General"));
+    let (a_s, b_s, out_s, folder_s) = (a_js.to_string_lossy(), b_js.to_string_lossy(), out.to_string_lossy(), folder.to_string_lossy());
+    let row = |s: &str, p: &str, access: &str, n: usize| (s.to_string(), p.to_string(), access.to_string(), n);
+    assert_eq!(
+        access_rows(&a),
+        [row(&a_s, &out_s, "write", 2), row(&a_s, &folder_s, "folder", 1), row(&b_s, &out_s, "read", 1)],
+        "one row for each script and path, sorted by script and then path"
+    );
+    assert_eq!(row_state(&mut a, script_access::KEY).map(|r| r.0), Some(true), "General shows the section");
+    let texts = access_texts(&mut a);
+    let painted = |label: &str| texts.iter().filter(|(t, _)| t == label).count();
+    let note = "Revoke removes the access kept for every version of the script. A folder's access covers everything in it.";
+    for label in ["Script File Access", "Read and write file", "Read and write folder", "Read file", note] {
+        assert_eq!(painted(label), 1, "{label:?} in {texts:?}");
+    }
+    assert_eq!(painted("Revoke"), 3, "a Revoke for each row: {texts:?}");
+    assert_eq!(painted(&a_s), 1, "the script shows once over its rows: {texts:?}");
+    assert_eq!(painted(&out_s), 2, "{texts:?}");
+    let rect = |label: &str| texts.iter().find(|(t, _)| t == label).map(|(_, r)| *r).unwrap_or_else(|| panic!("no `{label}`"));
+    let (path, access, revoke) = (rect(&out_s), rect("Read and write file"), rect("Revoke"));
+    assert!(path.max.x < access.min.x && access.max.x < revoke.min.x, "a row's path, access and Revoke do not overlap: {texts:?}");
+    // The first Revoke is the first row's: a.jsx and out.txt, kept for two versions.
+    click_access(&mut a, "Revoke");
+    assert_eq!(a.ui.status, "Script file access revoked");
+    assert_eq!(access_rows(&a), [row(&a_s, &folder_s, "folder", 1), row(&b_s, &out_s, "read", 1)]);
+    let kept = a.session.execute("script.grants", &json!({})).unwrap();
+    assert_eq!(kept["grants"].as_array().unwrap().len(), 2, "{kept}");
+    let stored: Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+    assert!(stored["grants"].as_array().unwrap().iter().all(|g| !(g["script"] == *a_s && g["path"] == *out_s)), "{stored}");
+    let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+/// A long list scrolls and draws only the lines in view: of 200 rows, the first shows and the last
+/// does not, and fewer than 200 Revoke buttons are drawn.
+#[test]
+fn script_file_access_draws_only_the_rows_in_view() {
+    let dir = std::env::temp_dir().join("vc-ui-prefs-grants-nowhere");
+    let script = dir.join("a.jsx");
+    let paths: Vec<_> = (0..200).map(|n| dir.join(format!("out{n:03}.txt"))).collect();
+    let grants: Vec<Value> = paths.iter().map(|p| grant(&script, p, "1", false, false)).collect();
+    let (mut a, store) = app_with_grants("grants-many", Value::Array(grants));
+    open(&mut a, Some("General"));
+    assert_eq!(access_rows(&a).len(), 200);
+    let texts = access_texts(&mut a);
+    let painted = |label: &str| texts.iter().filter(|(t, _)| t == label).count();
+    let (first, last) = (paths[0].to_string_lossy(), paths[199].to_string_lossy());
+    assert_eq!(painted(&first), 1, "the first row shows: {texts:?}");
+    assert_eq!(painted(&last), 0, "the last row is out of view: {texts:?}");
+    let revokes = painted("Revoke");
+    assert!(revokes > 0 && revokes < 200, "{revokes} Revoke buttons drawn");
+    let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+/// Revoke on a row whose grants were removed elsewhere removes nothing and says so; with no kept
+/// grants the section says there are none, and a session without a settings folder (the web among
+/// them) shows no section.
+#[test]
+fn script_file_access_shows_none_and_a_revoke_of_a_removed_row() {
+    let dir = std::env::temp_dir().join("vc-ui-prefs-grants-nowhere");
+    let (mut a, store) = app_with_grants("grants-gone", json!([grant(&dir.join("a.jsx"), &dir.join("out.txt"), "1", false, false)]));
+    open(&mut a, Some("General"));
+    assert_eq!(access_rows(&a).len(), 1);
+    a.session.execute("script.grants.revoke", &json!({"all": true})).unwrap();
+    revoke_row(&mut a, 0);
+    assert_eq!(a.ui.status, "The script file access was already revoked");
+    assert!(access_rows(&a).is_empty());
+    let texts = access_texts(&mut a);
+    for label in ["Script File Access", "No script has kept file access."] {
+        assert!(texts.iter().any(|(t, _)| t == label), "{label:?} in {texts:?}");
+    }
+    let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    let mut web = app();
+    open(&mut web, Some("General"));
+    assert!(web.prefs.as_ref().unwrap().script_access.is_none());
+    assert_eq!(row_state(&mut web, script_access::KEY), None, "no section without a settings folder");
+    assert!(!fields(&web).unwrap().contains_key(script_access::ROWS));
+    assert!(access_texts(&mut web).is_empty());
+}
+
+/// A kept grant with an empty script or path, which `script.grants` lists and `script.grants.revoke` does not take,
+/// has no row.
+#[test]
+fn script_file_access_leaves_out_a_grant_with_an_empty_script_or_path() {
+    let dir = std::env::temp_dir().join("vc-ui-prefs-grants-nowhere");
+    let (script, path) = (dir.join("a.jsx"), dir.join("out.txt"));
+    let grants = json!([
+        grant(&script, &path, "1", false, false),
+        grant(&script, "".as_ref(), "1", false, false),
+        grant("".as_ref(), &path, "1", false, false)
+    ]);
+    let (mut a, store) = app_with_grants("grants-empty", grants);
+    assert_eq!(a.session.execute("script.grants", &json!({})).unwrap()["grants"].as_array().map(Vec::len), Some(3));
+    open(&mut a, Some("General"));
+    let row = (script.to_string_lossy().into_owned(), path.to_string_lossy().into_owned(), "read".to_string(), 1);
+    assert_eq!(access_rows(&a), [row]);
+    let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+/// Preferences opened with a read root in force shows a script and a path outside it by their file
+/// names alone, as `script.grants` lists them, and `ui.inspect` names them the same way; Revoke
+/// still removes that pair's kept grants, both with the root in force and without it.
+#[test]
+fn script_file_access_revokes_a_pair_outside_the_read_roots() {
+    let dir = std::env::temp_dir().join("vc-ui-prefs-grants-nowhere");
+    let (script, path) = (dir.join("a.jsx"), dir.join("out.txt"));
+    let root = temp_folder("grants-root-in");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+    for confined in [true, false] {
+        let (mut a, store) = app_with_grants("grants-outside-roots", json!([grant(&script, &path, "1", false, false)]));
+        let ctx = a.ui_ctx.clone().expect("a window context");
+        let (shown, inspected) = vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+            open(&mut a, Some("General"));
+            (access_rows(&a), crate::control::inspect(&a, &ctx))
+        });
+        assert_eq!(shown, [("a.jsx".to_string(), "out.txt".to_string(), "read".to_string(), 1)]);
+        // The person's frame draws the rows as the request that opened the window was shown them.
+        let texts = access_texts(&mut a);
+        let whole = dir.to_string_lossy();
+        assert!(texts.iter().any(|(t, _)| t == "a.jsx") && !texts.iter().any(|(t, _)| t.contains(&*whole)), "{texts:?}");
+        let row = &inspected["ui"]["dialog"]["fields"][script_access::ROWS][0];
+        assert_eq!(json!({"script": row["script"], "path": row["path"]}), json!({"script": "a.jsx", "path": "out.txt"}), "{inspected}");
+        let roots_now = if confined { roots.as_ref() } else { None };
+        vectorcraft_engine::file_access::confine(roots_now, || revoke_row(&mut a, 0));
+        assert_eq!(a.ui.status, "Script file access revoked", "confined: {confined}");
+        assert!(access_rows(&a).is_empty(), "confined: {confined}");
+        let stored: Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+        assert!(stored["grants"].as_array().is_some_and(Vec::is_empty), "confined: {confined}: {stored}");
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A grants file that is not well formed or is larger than may be read is refused: Revoke shows
+/// the error, grants nothing and leaves the file and the rows as they were.
+#[test]
+fn script_file_access_revoke_refuses_a_malformed_or_oversized_grants_file() {
+    let dir = std::env::temp_dir().join("vc-ui-prefs-grants-nowhere");
+    let mut oversized = br#"{"version": 1, "grants": []}"#.to_vec();
+    oversized.resize((4 << 20) + 1, b' ');
+    for (name, held) in
+        [("malformed", br#"{"version": 1, "grants": [{"script": "x"}]}"#.to_vec()), ("broken", b"{ not json".to_vec()), ("oversized", oversized)]
+    {
+        let (mut a, store) = app_with_grants(&format!("grants-{name}"), json!([grant(&dir.join("a.jsx"), &dir.join("out.txt"), "1", false, false)]));
+        open(&mut a, Some("General"));
+        let before = access_rows(&a);
+        assert_eq!(before.len(), 1, "{name}");
+        std::fs::write(&store, &held).unwrap();
+        revoke_row(&mut a, 0);
+        assert!(a.ui.status.contains("could not be saved"), "{name}: {}", a.ui.status);
+        assert_eq!(std::fs::read(&store).unwrap(), held, "{name}: the grants file is left as it was");
+        assert_eq!(access_rows(&a), before, "{name}: the rows stay");
+        let listed = a.session.execute("script.grants", &json!({}));
+        assert!(
+            listed.as_ref().is_ok_and(|v| v["grants"].as_array().is_some_and(Vec::is_empty)) || listed.is_err(),
+            "{name}: nothing is granted: {listed:?}"
+        );
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+}
+
+/// Preferences opened over a grants file `script.grants` cannot read (not JSON, or over 4 MiB) shows
+/// why under Script File Access instead of saying that no script has kept file access, and leaves the
+/// file as it was; a grant in the file that is not well formed is left out of the rows.
+#[test]
+fn script_file_access_shows_why_the_grants_file_cannot_be_read() {
+    let dir = std::env::temp_dir().join("vc-ui-prefs-grants-nowhere");
+    let kept = grant(&dir.join("a.jsx"), &dir.join("out.txt"), "1", false, false);
+    let malformed = serde_json::to_vec(&json!({"version": 1, "grants": [kept, {"script": "x"}]})).unwrap();
+    let mut oversized = br#"{"version": 1, "grants": []}"#.to_vec();
+    oversized.resize((4 << 20) + 1, b' ');
+    for (name, held, rows, unread) in
+        [("malformed", malformed, 1, false), ("broken", b"{ not json".to_vec(), 0, true), ("oversized", oversized, 0, true)]
+    {
+        let (mut a, store) = app_with_grants(&format!("grants-unread-{name}"), json!([]));
+        std::fs::write(&store, &held).unwrap();
+        open(&mut a, Some("General"));
+        assert_eq!(access_rows(&a).len(), rows, "{name}");
+        let error = script_access::error(a.prefs.as_ref().and_then(|w| w.script_access.as_ref())).map(str::to_string);
+        assert_eq!(error.is_some(), unread, "{name}: {error:?}");
+        let texts = access_texts(&mut a);
+        if let Some(error) = &error {
+            assert!(error.starts_with("the script file permissions could not be read: "), "{name}: {error:?}");
+            assert!(texts.iter().any(|(t, _)| t == error), "{name}: {texts:?}");
+            assert_eq!(fields(&a).unwrap()[script_access::ERROR], json!(error), "{name}");
+        }
+        assert!(!texts.iter().any(|(t, _)| t == "No script has kept file access."), "{name}: {texts:?}");
+        assert_eq!(std::fs::read(&store).unwrap(), held, "{name}: the grants file is left as it was");
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+}
+
+/// A script or path with control or bidirectional formatting characters shows them as escapes, so
+/// it cannot break its row or draw as another name.
+#[test]
+fn script_file_access_shows_paths_as_plain_text() {
+    let dir = std::env::temp_dir().join("vc-ui-prefs-grants-nowhere");
+    let (script, path) = (dir.join("a\u{202E}txt.jsx"), dir.join("two\nlines.txt"));
+    let (mut a, store) = app_with_grants("grants-plain", json!([grant(&script, &path, "1", false, false)]));
+    open(&mut a, Some("General"));
+    let (script_s, path_s) = (script_access::shown(&script.to_string_lossy()), script_access::shown(&path.to_string_lossy()));
+    assert!(script_s.ends_with("a\\u{202E}txt.jsx") && path_s.ends_with("two\\u{000A}lines.txt"), "{script_s} {path_s}");
+    let texts = access_texts(&mut a);
+    assert!(texts.iter().any(|(t, _)| *t == script_s) && texts.iter().any(|(t, _)| *t == path_s), "{texts:?}");
+    assert!(!texts.iter().any(|(t, _)| t.contains('\u{202E}') || t.contains("two\nlines")), "{texts:?}");
+    let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+/// Two paths that differ only after the characters a row shows keep their whole paths in the Revoke
+/// buttons' screen-reader descriptions, so each button names the grant it removes.
+#[test]
+fn script_file_access_revoke_names_the_whole_path() {
+    let mut long = std::env::temp_dir().join("vc-ui-prefs-grants-nowhere");
+    for _ in 0..11 {
+        long.push("d".repeat(100));
+    }
+    let (script, one, two) = (long.with_file_name("a.jsx"), long.join("1.txt"), long.join("2.txt"));
+    let (mut a, store) = app_with_grants("grants-long", json!([grant(&script, &one, "1", false, false), grant(&script, &two, "1", false, false)]));
+    open(&mut a, Some("General"));
+    access_frame(&mut a, vec![]);
+    let (_, out) = access_frame(&mut a, vec![]);
+    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    let descriptions: Vec<String> =
+        nodes.iter().filter(|(_, n)| n.label() == Some("Revoke")).filter_map(|(_, n)| n.description().map(str::to_string)).collect();
+    for path in [&one, &two] {
+        let whole = path.to_string_lossy();
+        assert!(descriptions.iter().any(|d| d.ends_with(&*whole)), "{whole} in {descriptions:?}");
+    }
+    let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+/// One frame of the Reset All Warning Dialogs row in the window's context with `events` → the texts it drew, each
+/// with its place.
+fn reset_warnings_frame(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), events, ..Default::default() };
+    let out = crate::testing::part_frame(a, &ctx, raw, |a, ui| {
+        let Some(mut w) = a.prefs.take() else { return };
+        let _ = model::Live { app: &mut *a, w: &mut w }.custom_row(ui, "resetWarningDialogs");
+        a.prefs = Some(w);
+    });
+    crate::tests_removeanchors::shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes))
+}
+
+/// Clicks Reset All Warning Dialogs with the pointer.
+fn click_reset_warnings(a: &mut VectorcraftApp) {
+    reset_warnings_frame(a, vec![]);
+    let texts = reset_warnings_frame(a, vec![]);
+    let label = "Reset All Warning Dialogs";
+    let at = texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}` in {texts:?}"));
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    reset_warnings_frame(a, vec![egui::Event::PointerMoved(at)]);
+    reset_warnings_frame(a, vec![press(true)]);
+    reset_warnings_frame(a, vec![press(false)]);
+}
+
+/// General shows Reset All Warning Dialogs beside the warning a Don't Show Again box turned off. With the warning
+/// off, the button turns it back on in the window and OK saves it; with every warning on, the button is dimmed and
+/// a click leaves the row untouched.
+#[test]
+fn reset_all_warning_dialogs_turns_a_dismissed_warning_back_on() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "showExternalScriptWarning", "value": false})).unwrap();
+    open(&mut a, Some("General"));
+    let rows: Vec<(String, String)> = with_pages(&mut a, |pages| {
+        let general = pages.iter().find(|p| p.id == "General").expect("a General page");
+        general.groups.iter().flat_map(|g| g.rows.iter().map(|r| (g.title.unwrap_or_default().to_string(), r.key.to_string()))).collect()
+    });
+    let at = |key: &str| rows.iter().position(|(_, k)| k == key).unwrap_or_else(|| panic!("no {key} in {rows:?}"));
+    let (warning, reset) = (at("showExternalScriptWarning"), at("resetWarningDialogs"));
+    assert!(warning < reset && rows[warning].0 == rows[reset].0, "the button follows the warning's row in its section: {rows:?}");
+
+    click_reset_warnings(&mut a);
+    assert_eq!(field(&a, "showExternalScriptWarning"), json!(true), "the window shows the warning on");
+    assert!(!a.session.prefs.show_external_script_warning, "nothing is saved before OK");
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.show_external_script_warning, "OK saves the warning on");
+
+    open(&mut a, Some("General"));
+    click_reset_warnings(&mut a);
+    assert!(!a.prefs.as_ref().unwrap().touched.contains("showExternalScriptWarning"), "a dimmed button changes nothing");
+}
+
+/// Preferences › AI Integrations (desktop): the page is there while the window has an agents link, it opens by
+/// name, and OK saves an edited agent setting through `prefs.agents` instead of `prefs.set`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ai_integrations_page_saves_the_agent_settings_on_ok() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some("ai integrations"));
+    assert_eq!(page(&a), Some(crate::agents::PAGE_TITLE));
+    assert!(with_pages(&mut a, |pages| pages.iter().any(|p| p.id == crate::agents::PAGE_TITLE && p.custom)));
+    a.prefs.as_mut().unwrap().draft.set("integrations.whenAppClosed", &"error");
+    confirm(&mut a).unwrap();
+    let saved = saved.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
+
+/// Once input injected through the control channel has reached the open window, OK does not save agent settings
+/// changed in it while it stays open: an edit made there (such as a folder typed on AI Integrations that lands in a
+/// later pass) is undone and OK says why. In a window the person opens again, OK saves what they enter.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_does_not_save_agent_settings_edited_while_automation_drove_the_window() {
+    use craft::automation::ControlRequest;
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx)).with_agents(agents);
+    let ctx = crate::testing::ui_context();
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    crate::testing::app_frame(&mut a, &ctx, egui::RawInput::default());
+    let (req, _reply) = ControlRequest::new("ui.key", json!({"key": "A"}));
+    tx.send(req).unwrap();
+    a.run_control(&ctx);
+    for _ in 0..3 {
+        crate::testing::app_frame(&mut a, &ctx, egui::RawInput::default());
+    }
+    assert!(is_open(&a));
+    let read_root = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.draft.get::<String>("integrations.readRoot"));
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/everything");
+    let refused = confirm(&mut a).expect_err("the agent folder edited while automation drove the window is not saved");
+    assert!(refused.contains("person at the keyboard"), "{refused}");
+    assert!(saved.lock().unwrap().is_empty(), "nothing saved");
+    assert!(is_open(&a), "the window stays open");
+    assert_ne!(read_root(&a).as_deref(), Some("/everything"), "the edit is undone in the window");
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/later");
+    a.ui.answering_control = true;
+    assert!(confirm(&mut a).is_err(), "an OK automation sends");
+    a.ui.answering_control = false;
+    assert_eq!(read_root(&a).as_deref(), Some("/later"), "an OK automation sends leaves the draft as it is");
+    assert!(confirm(&mut a).is_err(), "the window stays guarded while it is open");
+    assert!(saved.lock().unwrap().is_empty(), "still nothing saved");
+    cancel(&mut a);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/chosen");
+    confirm(&mut a).unwrap();
+    assert_eq!(saved.lock().unwrap().last().map(|s| s.read_root.clone()), Some("/chosen".to_string()), "the person's own edit");
+}
+
+/// An OK a control request sends saves no agent setting the person changed, and leaves their edit in the window.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_sent_by_automation_keeps_the_persons_agent_edit_unsaved_in_the_window() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/mine");
+    a.ui.answering_control = true;
+    let r = confirm(&mut a);
+    a.ui.answering_control = false;
+    assert!(r.is_err(), "{r:?}");
+    assert!(saved.lock().unwrap().is_empty());
+    assert_eq!(a.prefs.as_ref().and_then(|w| w.draft.get::<String>("integrations.readRoot")).as_deref(), Some("/mine"));
+    confirm(&mut a).unwrap();
+    assert_eq!(saved.lock().unwrap().last().map(|s| s.read_root.clone()), Some("/mine".to_string()));
+}
+
+/// OK sends only the agent settings changed in the window: one changed through `prefs.agents` while Preferences is
+/// open keeps its new value.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.run("prefs.agents", json!({"readRoot": "/elsewhere"})).unwrap();
+    a.prefs.as_mut().unwrap().draft.set("integrations.whenAppClosed", &"error");
+    confirm(&mut a).unwrap();
+    let last = saved.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.read_root, "/elsewhere", "the window did not send back the folder it opened with");
+    assert_eq!(last.when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
+
+/// Without the suite's `AI-MCP` flag, "Let AI agents use this window" is ticked only by the person: an agent's click
+/// through the control channel reaches the window and leaves it off, and the person's own click turns it on.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_the_persons_click_lets_agents_use_the_window() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    const NAME: &str = "Let AI agents use this window";
+    fn pass(a: &mut VectorcraftApp, events: Vec<Event>) -> egui::accesskit::TreeUpdate {
+        let ctx = a.ui_ctx.clone().expect("a window context");
+        let time = ctx.input(|i| i.time) + 0.1;
+        let raw = RawInput {
+            events,
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            focused: true,
+            ..Default::default()
+        };
+        crate::testing::app_frame(a, &ctx, raw).platform_output.accesskit_update.expect("an accessibility tree")
+    }
+    let on = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.draft.get::<bool>("integrations.connectAgents")).unwrap_or(false);
+    let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    for _ in 0..4 {
+        pass(&mut a, vec![]);
+    }
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    // Named by role too, so no other node with the same name (a label beside it) makes the target ambiguous.
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.click", json!({"control": {"name": NAME, "role": "CheckBox"}}));
+    if let craft::automation::Reply::Done(r) = crate::control::handle(&mut a, &ctx, &request) {
+        assert_eq!(r["ok"], true, "the agent's click: {r}");
+    }
+    for _ in 0..3 {
+        pass(&mut a, vec![]);
+    }
+    assert!(a.prefs.as_ref().is_some_and(|w| w.automated), "the agent's click reached the window");
+    assert!(!on(&a), "an agent's click doesn't let agents in");
+    cancel(&mut a);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    let mut tree = pass(&mut a, vec![]);
+    for _ in 0..3 {
+        tree = pass(&mut a, vec![]);
+    }
+    let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(NAME) && n.bounds().is_some()).expect("the checkbox, by its name");
+    let b = node.bounds().unwrap();
+    let at = Pos2::new((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+    pass(&mut a, vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        pass(&mut a, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    pass(&mut a, vec![]);
+    assert!(on(&a), "the person's click");
+}
+
+/// After a frame of the whole app: whether the root it gives the runtime runs right to left, and whether egui's own
+/// widgets are laid out right to left.
+fn interface_rtl(a: &mut VectorcraftApp) -> (bool, bool) {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    crate::testing::app_frame(a, &ctx, egui::RawInput::default());
+    let root = a.frame_input(craft::ui::runtime::frame::take_output(&ctx)).root.direction.is_rtl();
+    (root, ctx.global_style().right_to_left)
+}
+
+/// User Interface › Direction: Language lays an Arabic or Persian interface out right to left and an English one left to
+/// right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
+#[test]
+fn direction_follows_the_language_unless_set() {
+    let mut a = app();
+    assert_eq!(a.session.prefs.ui_direction, "language");
+    assert_eq!(interface_rtl(&mut a), (false, false), "English runs left to right");
+    for rtl in ["ar", "fa"] {
+        a.run("prefs.set", json!({"key": "interfaceLanguage", "value": rtl})).unwrap();
+        assert_eq!(interface_rtl(&mut a), (true, true), "{rtl} runs right to left");
+    }
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "ltr"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (false, false), "Left to Right keeps a Persian interface left to right");
+    a.run("prefs.set", json!({"key": "interfaceLanguage", "value": "en"})).unwrap();
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "rtl"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (true, true), "Right to Left lays an English interface out right to left");
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "language"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (false, false), "back to the language's direction");
+}
+
+/// Direction chosen in Preferences shows before OK, Cancel puts the saved one back, and OK keeps it.
+#[test]
+fn direction_shows_before_ok_and_cancel_restores_it() {
+    let mut a = app();
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiDirection", json!("rtl")).unwrap();
+    assert_eq!(interface_rtl(&mut a), (true, true), "the draft's direction shows while the window is open");
+    cancel(&mut a);
+    assert_eq!(interface_rtl(&mut a), (false, false), "Cancel puts the saved direction back");
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiDirection", json!("rtl")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_direction, "rtl");
+    assert_eq!(interface_rtl(&mut a), (true, true), "OK keeps it");
 }

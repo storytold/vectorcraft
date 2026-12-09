@@ -6,10 +6,10 @@
 
 use std::time::Instant;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, hit};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_render::{RenderOptions, Renderer};
 
 /// Deterministic xorshift in 0..1.
@@ -154,8 +154,8 @@ fn busy_share([idle0, kernel0, user0]: [u64; 3], [idle1, kernel1, user1]: [u64; 
 /// Milliseconds per pointer move of a Direct Selection drag of a handle, then of a segment, of a
 /// 5,000-anchor wave of smooth anchors added on top of the synthetic `n`-path document.
 fn edit_drags(n: usize) -> Result<(f64, f64), String> {
+    use craft_geom::{Anchor, PathData, SubPath, Vec2};
     use vectorcraft_engine::tools::{Mods, PointerEvent, PointerKind};
-    use vectorcraft_geom::{Anchor, PathData, SubPath, Vec2};
     let mut doc = synthetic(n)?;
     let l = doc.layers.first().map(|l| l.id);
     let id = doc.alloc_id();
@@ -307,8 +307,8 @@ fn deep(n: usize) -> Result<(), String> {
     rows.push((format!("redo a nudge ({n} paths)"), median_ms(5, || drop(s.execute("edit.redo", &json!({}))))));
     // Dragging the whole selection with the Selection tool: one pointer move (the preview).
     {
+        use craft_geom::Vec2;
         use vectorcraft_engine::tools::{Mods, PointerEvent, PointerKind};
-        use vectorcraft_geom::Vec2;
         let view = vectorcraft_engine::ViewInfo { zoom: 1.0, ..Default::default() };
         let first = s.doc().map_err(err)?.selection.objects.first().copied();
         let at = first.and_then(|id| s.doc().ok()?.doc.node(id)?.geometric_bounds()).map(|b| b.center());
@@ -629,6 +629,7 @@ mod tests {
 
     /// On Windows `busy_cores` gives a number between 0 and the cores.
     #[cfg(windows)]
+    // test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
     #[test]
     fn windows_reads_how_many_cores_are_busy() {
         let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
@@ -639,6 +640,7 @@ mod tests {
     /// On Windows `rss_mb` gives this process's working set: more than 0 MB and less than
     /// 10,000 MB.
     #[cfg(windows)]
+    // test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
     #[test]
     fn windows_reads_the_working_set() {
         let mb = rss_mb().map(|(mb, _)| mb);
@@ -654,8 +656,7 @@ mod tests {
         let held = rss_mb();
         drop(buffer);
         let (Some((held, _)), Some((now, peak))) = (held, rss_mb()) else {
-            eprintln!("no memory reading (Linux without `ps`): nothing to check");
-            return;
+            panic!("rss_mb gave no memory reading");
         };
         assert!(peak.is_some_and(|peak| peak > held - 16.0), "holding 64 MB: {held:.1} MB, after freeing it: {now:.1} MB, peak {peak:?}");
     }
