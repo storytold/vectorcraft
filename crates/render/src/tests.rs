@@ -1165,6 +1165,47 @@ fn node_thumbnail_reports_the_size_it_draws() {
     }
 }
 
+#[test]
+fn node_thumbnail_inner_glow_skips_an_empty_fill_but_preserves_painted_outlines() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::Effect;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut renderer = Renderer::new();
+    let glow = Effect {
+        id: "stylize.innerGlow".into(),
+        params: serde_json::json!({"blur": 2, "color": "#ffffff", "mode": "normal", "opacity": 100, "source": "edge"}),
+        visible: true,
+    };
+    let mut segment = BezPath::new();
+    segment.move_to((20.0, 15.0));
+    segment.line_to((20.000_000_1, 15.000_000_3));
+    let mut fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    fill.fill_mut().unwrap().effects.push(glow.clone());
+    let empty = Node::path(doc.alloc_id(), PathData::from_bezpath(&segment), fill.clone());
+    let thumbnail = renderer.render_node_thumbnail(&doc, &empty, 32, None).expect("the node has thumbnail bounds");
+    assert_eq!((thumbnail.width, thumbnail.height), (32, 32));
+    assert_eq!(thumbnail.pixels, vec![0; 32 * 32 * 4], "a two-point straight fill has no glow or pixels");
+
+    let mut curved = BezPath::new();
+    curved.move_to((10.0, 30.0));
+    curved.curve_to((10.0, 0.0), (50.0, 0.0), (50.0, 30.0));
+    let curved = Node::path(doc.alloc_id(), PathData::from_bezpath(&curved), fill);
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    stroked.stroke_mut().unwrap().effects.push(glow);
+    let stroked = Node::path(doc.alloc_id(), PathData::from_bezpath(&BezPath::from_svg("M10 10 L50 30").unwrap()), stroked);
+    for node in [curved, stroked] {
+        let effected = renderer.render_node_thumbnail(&doc, &node, 32, None).unwrap();
+        let mut plain = node;
+        for item in &mut plain.appearance.items {
+            item.effects_mut().clear();
+        }
+        let plain = renderer.render_node_thumbnail(&doc, &plain, 32, None).unwrap();
+        assert_ne!(effected.pixels, plain.pixels, "Inner Glow changes a filled curve or a straight stroke");
+        assert!(effected.pixels.chunks_exact(4).any(|pixel| pixel[3] > 0 && pixel[0] > 0), "Inner Glow adds visible light pixels");
+    }
+}
+
 /// A node rendered with `AntiAlias::None` has hard edges, as a page render with that option does.
 #[test]
 fn node_renders_follow_the_anti_alias_option() {

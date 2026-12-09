@@ -10,6 +10,7 @@ use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Ink, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
     blend_mode, effects, fill_rule, peniko,
 };
+use craft_geom::PathEl::{ClosePath, LineTo, MoveTo};
 
 /// The cache slots of placement `k` of a path's Rasterize image ([`Renderer::draw_staged`]) start
 /// at `k << PLACEMENT_SLOT_SHIFT`, past those of its effects and of its fills and strokes.
@@ -1050,6 +1051,11 @@ impl Renderer {
         // Above the content: inner glows, clipped to its outline. An image's glow follows its
         // visible pixels, not its frame (#5308).
         let Some((g, rule)) = content.outline else { return };
+        // Implicitly closing a single straight segment encloses no area. A filter
+        // layer on its empty clip cannot paint, even at thumbnail magnification.
+        if matches!(g.elements(), [MoveTo(_), LineTo(_)] | [MoveTo(_), LineTo(_), ClosePath]) {
+            return;
+        }
         let pixels = matches!(content.node.kind, NodeKind::Image(_));
         for fx in rfx {
             let RasterFx::InnerGlow { mode, opacity, blur, color, center } = fx else { continue };
