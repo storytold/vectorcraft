@@ -12,7 +12,7 @@
 //! leaves the artboard where it was; Shift held once the drag is under way keeps the move or copy
 //! to the level, upright or 45° line, counted from General › Constrain Angle), drag a handle resizes it
 //! (Shift proportional, Alt from centre; with the `scaleArt` option on, Scale Artwork with Artboard,
-//! always proportional, and the art fully inside scales with it), drag on the pasteboard draws a new artboard, Delete removes
+//! always proportional, and the art on it scales with it, as a move takes it), drag on the pasteboard draws a new artboard, Delete removes
 //! the active one (Copy, Cut and Paste take it with its art: `artboard.copy`), the arrow keys move the
 //! selected artboards by the keyboard increment (Shift ten times as far; with their artwork when
 //! `moveArt` is on) and Escape returns to
@@ -83,7 +83,7 @@ pub struct ArtboardTool {
     pub others: Vec<usize>,
     /// Move artwork with the artboard.
     pub move_art: bool,
-    /// Scale artwork with the artboard: a resize takes the art fully inside it along, and keeps the
+    /// Scale artwork with the artboard: a resize takes the art on it along, and keeps the
     /// artboard's proportions.
     pub scale_art: bool,
     drag: Option<Drag>,
