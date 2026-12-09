@@ -19,10 +19,10 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
+use craft_geom::{Affine, BezPath, Point, Vec2};
 use vectorcraft_doc::live::{GradientMesh, MeshQuad};
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
-use vectorcraft_geom::{Affine, BezPath, Point, Vec2};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
 
@@ -279,7 +279,7 @@ const MESH_OUTLINE_MAX_EXTENT: f64 = (1u32 << 24) as f64;
 /// one buffer, so the caller draws the quads.
 fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads: &[MeshQuad], alpha: f32) -> bool {
     let outline = m.outline().to_bezpath();
-    let dev = f.view.transform_rect_bbox(vectorcraft_geom::Shape::bounding_box(&outline));
+    let dev = f.view.transform_rect_bbox(craft_geom::Shape::bounding_box(&outline));
     // The outline is flattened whole in device pixels ([`grown_outline`]): one far past any
     // buffer would make more segments than memory holds, so the caller draws the quads.
     if ![dev.x0, dev.y0, dev.x1, dev.y1].iter().all(|v| v.is_finite())
@@ -328,9 +328,9 @@ fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads:
 /// edge twice, a darker line.
 fn grown_outline(path: &BezPath, grow: f64) -> BezPath {
     let mut rings: Vec<Vec<Point>> = Vec::new();
-    vectorcraft_geom::kurbo::flatten(path, 0.1, |el| match el {
-        vectorcraft_geom::PathEl::MoveTo(p) => rings.push(vec![p]),
-        vectorcraft_geom::PathEl::LineTo(p) => {
+    craft_geom::kurbo::flatten(path, 0.1, |el| match el {
+        craft_geom::PathEl::MoveTo(p) => rings.push(vec![p]),
+        craft_geom::PathEl::LineTo(p) => {
             if let Some(r) = rings.last_mut()
                 && r.last().is_none_or(|q| (*q - p).hypot() > 1e-9)
             {
@@ -621,6 +621,11 @@ impl Renderer {
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
+                let type_outer = self.outline_type_ids.len();
+                // In Outline view, a copy whose converted type is marked as such is made, and
+                // evaluated, again each frame.
+                let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
+                let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
                 let items = self.live_expanded(f.symbols, a, cache);
                 // An evaluation the cache did not keep is made again in the next frame.
                 let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
@@ -635,6 +640,7 @@ impl Renderer {
                     }
                 }
                 self.made_again = outer;
+                self.outline_type_ids.truncate(type_outer);
             }
             _ => {}
         }
@@ -731,7 +737,7 @@ mod tests {
         // with hard edges each was dropped below half coverage, leaving holes through the mesh.
         use vectorcraft_doc::live::MeshPoint;
         let point = |x: f64, y: f64, handles: [(f64, f64); 4]| MeshPoint {
-            p: vectorcraft_geom::Point::new(x, y),
+            p: craft_geom::Point::new(x, y),
             color: vectorcraft_color::Color::rgb(0.7, 0.8, 0.9),
             opacity: 1.0,
             handles: handles.map(|(x, y)| Vec2::new(x, y)),
@@ -824,7 +830,7 @@ mod tests {
     /// A grown square covers half a pixel more on every side, whichever way it winds.
     #[test]
     fn an_outline_grows_by_half_a_pixel_both_ways_round() {
-        for square in [vectorcraft_geom::shapes::rectangle(Rect::new(2.0, 3.0, 10.0, 8.0)).to_bezpath(), {
+        for square in [craft_geom::shapes::rectangle(Rect::new(2.0, 3.0, 10.0, 8.0)).to_bezpath(), {
             let mut p = BezPath::new();
             p.move_to((2.0, 3.0));
             p.line_to((2.0, 8.0));
@@ -833,13 +839,13 @@ mod tests {
             p.close_path();
             p
         }] {
-            let b = vectorcraft_geom::Shape::bounding_box(&grown_outline(&square, 0.5));
+            let b = craft_geom::Shape::bounding_box(&grown_outline(&square, 0.5));
             assert!((b.x0 - 1.5).abs() < 1e-6 && (b.y0 - 2.5).abs() < 1e-6, "{b:?}");
             assert!((b.x1 - 10.5).abs() < 1e-6 && (b.y1 - 8.5).abs() < 1e-6, "{b:?}");
         }
     }
+    use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_doc::{Appearance, EnvelopeKind, Symbol};
-    use vectorcraft_geom::{Affine, Rect, shapes};
 
     /// The key of an envelope around the first of 5,000 symbols, each showing the next, is found on
     /// a 256 KiB stack, and it changes when the last symbol's art changes.

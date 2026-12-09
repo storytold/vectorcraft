@@ -242,6 +242,8 @@ pub struct Prefs {
     /// greys and a blue accent).
     pub ui_color_scheme: String,
     pub canvas_color: String,
+    /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
+    pub show_artboard_shadows: bool,
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
@@ -256,6 +258,10 @@ pub struct Prefs {
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
     /// The list of languages belongs to the shell (`ui-egui` i18n); an unknown code reads as `auto`.
     pub interface_language: String,
+    /// User Interface › Direction: `language` (the default) lays the interface out in the direction of its
+    /// language, right to left for Arabic, Hebrew and Persian; `ltr` and `rtl` choose one direction for every
+    /// language. An unknown value reads as `language`.
+    pub ui_direction: String,
     /// Windows and Linux: use the system's title bar and window buttons instead of the app bar
     /// acting as the title bar (tiling window managers, desktops that draw their own decorations).
     /// Read when the app starts. macOS always uses the system's.
@@ -420,8 +426,8 @@ pub struct Prefs {
     pub web_export_presets: Vec<cmd::webexport::WebPreset>,
     /// The VectorCraft Options a native Save or Save As used last (Preview, Embed ICC Profiles,
     /// Create PDF-Compatible File…; not the artboards it picked, nor Use Compression, which its
-    /// preference decides): `file.formatOptions` offers them for a document not yet saved as a
-    /// native file. Not a Preferences dialog field.
+    /// preference decides, nor the format version): `file.formatOptions` offers them for a
+    /// document not yet saved as a native file. Not a Preferences dialog field.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub native_save_options: serde_json::Map<String, serde_json::Value>,
     /// Save for Web: the settings the dialog opens on (`webExport.settings`); none until set.
@@ -683,6 +689,7 @@ impl Default for Prefs {
             ui_accent: s("coral"),
             ui_color_scheme: s("modern"),
             canvas_color: s("matchUi"),
+            show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             tool_group_labels: false,
             ui_tool_icons: s("classic"),
@@ -691,6 +698,7 @@ impl Default for Prefs {
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             interface_language: s("auto"),
+            ui_direction: s("language"),
             system_title_bar: false,
             app_title_bar: false,
             gpu_performance: true,

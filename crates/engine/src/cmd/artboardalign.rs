@@ -1,9 +1,9 @@
 //! Align and Distribute for artboards: what the Align panel's buttons run while the Artboard tool
 //! is chosen.
 
+use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::Scaling;
-use vectorcraft_geom::{Rect, Vec2};
 
 use super::object::choice;
 use super::panelcmds::{artboard_at, artboards_art, locked_and_hidden, named_or_selected, note_artboards, on_board};

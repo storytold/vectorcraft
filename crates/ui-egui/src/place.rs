@@ -19,11 +19,11 @@ use craft::ui::popover::WholeWindow;
 use craft::ui::primitives::textures::Revision;
 use craft::ui::runtime::drag::{DropMark, DropTarget as FilesTarget, OsFile, OsFiles, WindowDropTarget};
 use craft::ui::style::{ComponentStyle, StyleCx};
+use craft_geom::Point;
 use egui::{Response, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_geom::Point;
 
 use crate::file_asks::Owner;
 use crate::{VectorcraftApp, io};
@@ -722,8 +722,9 @@ pub(crate) fn place_from_cursor(app: &mut VectorcraftApp, p: &Value) {
     let shift_click = p.get("showImportOptions") == Some(&Value::Bool(true));
     let ask = app.place.queue_asks || locked || shift_click;
     let mut p = if ask { clicked_at_full_size(app, p) } else { p.clone() };
+    vectorcraft_engine::cmd::place::hpgl_cursor_click_at_full_size(&mut p);
     if let Some(params) = p.as_object_mut() {
-        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK] {
+        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
             params.remove(key);
         }
     }

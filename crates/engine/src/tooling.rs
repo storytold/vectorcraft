@@ -1,8 +1,8 @@
 //! Hosting the active tool: pointer/key events → actions → commands.
 
+use craft_geom::Point;
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, Selection};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
 use vectorcraft_tools::draw2::FEEDBACK;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
@@ -1554,7 +1554,7 @@ impl Session {
 
     /// The point a path the active tool is drawing goes on from, and the direction the path
     /// arrives there in (see `Tool::drawing_end`).
-    pub fn tool_drawing_end(&mut self, view: ViewInfo) -> Option<(Point, Option<vectorcraft_geom::Vec2>)> {
+    pub fn tool_drawing_end(&mut self, view: ViewInfo) -> Option<(Point, Option<craft_geom::Vec2>)> {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
     }
 
@@ -1764,14 +1764,17 @@ impl Session {
         }
     }
 
-    /// The stop an armed Eyedropper pick samples into ([`ToolContext::gradient_stop`]): the
-    /// selected one, and for a pick armed for a stop of the gradient a tool paints with
-    /// ([`Session::stop_pick`]) only a stop still selected on that gradient.
+    /// The stop the Gradient tool marks and acts on, and an armed Eyedropper pick samples into
+    /// ([`ToolContext::gradient_stop`]): the one shown as selected ([`Session::shown_stop`]), and
+    /// for a pick armed for a stop of the gradient a tool paints with ([`Session::stop_pick`]) only
+    /// a stop still selected on that gradient while the active proxy still shows that gradient.
     fn pick_stop(&self) -> (Option<usize>, bool) {
         let armed = self.stop_pick.filter(|owner| self.tool.returns_to().is_some_and(|id| owner.painter() == Some(id)));
         match armed {
-            Some(owner) => (self.selected_stop().filter(|_| self.gradient_stop.is_some_and(|(_, o)| o == owner)), true),
-            None => (self.selected_stop(), false),
+            Some(owner) => {
+                (self.shown_stop().filter(|_| self.gradient_stop.is_some_and(|(_, o)| o == owner) && self.gradient_owner() == owner), true)
+            }
+            None => (self.shown_stop(), false),
         }
     }
 
@@ -2068,14 +2071,22 @@ impl Session {
                 Action::Exec(cmd, p) if cmd == "file.place" && self.place_cursor_requests => ui.push(UiRequest::Place(p)),
                 // The place cursor's file, read within the roots of whoever loaded the cursor.
                 Action::Exec(cmd, mut p) if cmd == "file.place" => {
+                    crate::cmd::place::hpgl_cursor_click_at_full_size(&mut p);
                     if let Some(params) = p.as_object_mut() {
-                        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK] {
+                        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
                             params.remove(key);
                         }
                     }
                     let roots = self.place_queue_roots.clone();
-                    if let Some(w) = crate::file_access::confine(roots.as_ref(), || self.execute(&cmd, &p))?.get("warning").and_then(Value::as_str) {
-                        ui.push(UiRequest::Status(w.to_string()));
+                    let result = crate::file_access::confine(roots.as_ref(), || self.execute(&cmd, &p))?;
+                    let mut warnings: Vec<_> = result.get("warning").and_then(Value::as_str).into_iter().collect();
+                    for warning in result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        if !warnings.contains(&warning) {
+                            warnings.push(warning);
+                        }
+                    }
+                    if !warnings.is_empty() {
+                        ui.push(UiRequest::Status(warnings.join("; ")));
                     }
                 }
                 Action::Exec(cmd, p) => {
@@ -2212,6 +2223,6 @@ fn outlines_for_selection(doc: &vectorcraft_doc::Document, selection: &Selection
     let objects = if named.is_empty() { &selection.objects } else { &named };
     let nodes = objects.iter().filter_map(|&id| doc.node(id));
     let outlines = vectorcraft_render::drawn_outlines(doc, nodes, FEEDBACK_MAX_POINTS)
-        .unwrap_or_else(|| doc.bounds_of(objects, true).map(|b| vectorcraft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect());
+        .unwrap_or_else(|| doc.bounds_of(objects, true).map(|b| craft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect());
     outlines.into_iter().map(|path| Overlay::Path { path, color: FEEDBACK, width: 1.0, dashed: false }).collect()
 }

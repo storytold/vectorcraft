@@ -283,6 +283,24 @@ fn web_serves_a_face_for_every_offered_language() {
     assert_eq!(offered_codes(true, &web), drawable);
 }
 
+/// Persian is offered in the picker by its own name, on the desktop and on the web, a saved `fa`
+/// preference restores it, and the system locales of Iran and Afghanistan select it.
+#[test]
+fn persian_is_offered_and_a_saved_preference_restores_it() {
+    let fa = lang("fa");
+    assert_eq!(fa.name(), "فارسی");
+    assert!(Lang::for_picker().contains(&fa));
+    assert!(offered_codes(true, &[&["Arab"]]).contains(&"fa") && offered_codes(false, &[]).contains(&"fa"));
+    let saved: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::json!({ "interfaceLanguage": "fa" })).unwrap();
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs = saved;
+    assert_eq!(app.ui_language(), fa);
+    assert_eq!(tr(fa, "Layers"), "لایه‌ها");
+    for tag in ["fa", "FA", "fa-IR", "fa_IR.UTF-8", "fa-AF"] {
+        assert_eq!(shared().match_tag(tag), Some(fa), "{tag}");
+    }
+}
+
 /// A numbered built-in name shows its name before the number translated and the number as it
 /// is; a name with a row of its own uses that row, and any other name comes back unchanged.
 #[test]
@@ -297,11 +315,34 @@ fn numbered_labels_translate_the_name_before_the_number() {
     assert_eq!(numbered_label(Lang::EN, "Grays 12"), "Grays 12");
 }
 
+/// Arabic is offered: the picker lists it, a saved `ar` preference selects it, and its catalog
+/// counts as complete. The web offers it only with an Arabic face to draw it, as Gujarati.
 #[test]
-fn arabic_is_preparatory_and_unavailable_to_users() {
-    assert_eq!(Lang::from_code("ar"), None);
-    assert!(!Lang::for_picker().iter().any(|l| l.code() == "ar"));
-    assert_eq!(Lang::from_pref("ar"), Lang::from_pref("auto"));
+fn arabic_is_offered_and_a_saved_preference_restores_it() {
+    let ar = Lang::from_code("ar").expect("Arabic is offered");
+    assert!(Lang::for_picker().contains(&ar));
+    assert_eq!(Lang::from_pref("ar"), ar);
+    assert!(ar.complete_menus());
+    assert_eq!(tr(ar, "Layers"), "الطبقات");
+    assert!(offered_codes(false, &[]).contains(&"ar"));
+    assert!(!offered_codes(true, &[&["Gujr", "Jpan", "Hang"]]).contains(&"ar"));
+    assert!(offered_codes(true, &[&["Arab"]]).contains(&"ar"));
+}
+
+/// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
+/// `crates/text/web-fonts.txt`), so the web offers Arabic. Checked where the craft-fonts checkout
+/// has the face.
+#[test]
+fn web_offers_arabic_with_the_served_arabic_face() {
+    if !vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Arab")) {
+        eprintln!("skipped: built without craft-fonts, or one without an Arabic face");
+        return;
+    }
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    web.push(&["Jpan"]);
+    assert!(has_face_for("ar", &web), "a served Arabic face counts on the web");
+    assert!(offered_codes(true, &web).contains(&"ar"));
+    assert!(!has_face_for("ar", &[&["Jpan"]]), "without it, nothing draws Arabic on the web");
 }
 
 #[test]
@@ -1195,7 +1236,8 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 /// Prints, per language, the strings its catalog has no row for: menu strings (titles, submenus,
 /// items, headers, command labels and menu paths), `tl!` literals, undo step names and their
 /// templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
-/// status and error messages, PostScript error meanings and default swatch names. The interface
+/// status and error messages, PostScript error meanings, default swatch names and the words of the
+/// Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
 /// `--nocapture`.
@@ -1259,6 +1301,7 @@ fn untranslated_report() {
             RENDER_SITE_ROWS.iter().filter(|(ctx, src)| catalog.get(lang, ctx, src).is_none()).map(|(ctx, src)| format!("{ctx}: {src}"));
         add(code, "render-site labels", render_site.collect());
         add(code, "swatch names", swatch_names.iter().filter(|n| catalog.get(lang, "swatch", n).is_none()).cloned().collect::<BTreeSet<_>>());
+        add(code, "profile question words", framework_word_gaps(&catalog, lang));
     }
 
     // The menu labels as the menus show them, with what menu strings don't hold: the labels
@@ -1339,6 +1382,30 @@ fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
     messages
+}
+
+/// The English text of the words of the Missing Profile and Embedded Profile Mismatch questions that
+/// the catalog of `lang` does not translate. The dialog takes its words from the app's catalogs by
+/// their id or their English text, and so does this lookup.
+fn framework_word_gaps(catalog: &std::sync::Arc<I18n>, lang: Lang) -> std::collections::BTreeSet<String> {
+    use craft::i18n::WordSet as _;
+    let words = craft::i18n::Words::from_i18n(std::sync::Arc::clone(catalog), lang);
+    let untranslated = |w: &&craft::i18n::Word| matches!(words.get(**w), std::borrow::Cow::Borrowed(_));
+    craft::color_ui::ui::ProfileWords::WORDS.iter().filter(untranslated).map(|w| w.english.to_string()).collect()
+}
+
+/// The untranslated report lists the profile questions' words, and leaves out a word whose row the
+/// catalog has.
+#[test]
+fn untranslated_report_checks_the_profile_question_words() {
+    let catalog = shared();
+    let english = framework_word_gaps(&catalog, Lang::EN);
+    for word in ["Leave as is (don't color manage)", "The document \u{201c}{name}\u{201d} does not have an embedded {mode} profile."] {
+        assert!(english.contains(word), "the report skips {word:?}");
+    }
+    let cs = lang("cs");
+    assert_ne!(tr(cs, "Missing Profile"), "Missing Profile", "the catalog has the title's row");
+    assert!(!framework_word_gaps(&catalog, cs).contains("Missing Profile"), "a translated word is not listed");
 }
 
 /// The untranslated report checks the messages of the effects and of the crates whose errors the
@@ -2174,7 +2241,7 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
     "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
-    "nl", "da", "id", "bg", "gu",
+    "nl", "da", "id", "bg", "gu", "fa", "ar",
 ];
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
@@ -2817,7 +2884,7 @@ fn pickers_name_file_types_in_the_interface_language() {
 /// (context, English source) of the labels [`untranslated_report`] lists for a language without
 /// their rows: the file dialogs' filter names, the status bar's timings, New Document's preset
 /// name, the contributor tooltips, the gradient kind in a swatch's description, the printer mark
-/// styles and the label of the 3D gizmo's light.
+/// styles, the label of the 3D gizmo's light and Preflight's Screen output.
 const RENDER_SITE_ROWS: &[(&str, &str)] = &[
     ("file-filter", "All readable files"),
     ("file-filter", "All placeable files"),
@@ -2845,4 +2912,5 @@ const RENDER_SITE_ROWS: &[(&str, &str)] = &[
     ("mark-style", "Japanese"),
     ("", "Roman"),
     ("lighting", "Light"),
+    ("preflight-output", "Screen"),
 ];

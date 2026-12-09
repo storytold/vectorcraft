@@ -198,6 +198,22 @@ fn bad_dxf_options_keep_the_dialog_open() {
     assert_eq!(names(&written), ["/out/a.dxf"]);
 }
 
+/// An Export Selection flag that is not true or false is refused, and is not remembered: the next
+/// export writes.
+#[test]
+fn a_bad_export_selection_flag_is_refused_and_not_remembered() {
+    let (mut app, written) = app(1);
+    app.run("ui.dxfOptionsDialog", json!({"path": "/out/a.dxf", "exportSelection": "false"})).unwrap();
+    frame(&mut app);
+    assert!(try_confirm(&mut app).is_err());
+    assert!(written.borrow().is_empty());
+    assert!(app.ui.dxf_options.get(crate::io::EXPORT_SELECTION).is_none(), "{}", app.ui.dxf_options);
+    app.run("ui.dxfOptionsDialog", json!({"path": "/out/b.dxf"})).unwrap();
+    frame(&mut app);
+    confirm(&mut app);
+    assert_eq!(names(&written), ["/out/b.dxf"]);
+}
+
 /// craft-dwg reads and writes DWG everywhere but wasm32 and FreeBSD on aarch64.
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]

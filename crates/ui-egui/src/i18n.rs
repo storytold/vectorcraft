@@ -84,9 +84,8 @@ fn sources(
 /// fallback, so on the web a language is offered only when every script its text is written in
 /// has a face ([`has_face_for`], with `faces` the script tags of each interface face), including
 /// when restoring a preference. Otherwise its text would be missing-glyph boxes.
-/// Arabic is kept unavailable to users until the shared catalog in `storytold/craft-i18n` is consumed.
 fn offered_codes(web: bool, faces: &[&[&str]]) -> Vec<&'static str> {
-    CATALOGS.iter().map(|(code, ..)| *code).filter(|code| *code != "ar" && (!web || has_face_for(code, faces))).collect()
+    CATALOGS.iter().map(|(code, ..)| *code).filter(|code| !web || has_face_for(code, faces)).collect()
 }
 
 /// Scripts the interface's own faces draw in every build: Latin, Cyrillic and Greek (the craft
@@ -193,7 +192,7 @@ impl LangExt for Lang {
     }
 
     fn complete_menus(self) -> bool {
-        self != Lang::EN && self.code() != "ar"
+        self != Lang::EN
     }
 
     fn from_code(code: &str) -> Option<Lang> {

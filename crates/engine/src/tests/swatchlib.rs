@@ -337,12 +337,12 @@ fn another_documents_swatches_load_as_a_library() {
 #[test]
 fn another_documents_pattern_swatches_of_one_pattern_add_as_separate_swatches() {
     use std::sync::Arc;
-    let turned = vectorcraft_geom::Affine::rotate(0.5);
+    let turned = craft_geom::Affine::rotate(0.5);
     let mut s = session();
     s.edit("Pattern", |d, _| {
-        let path = vectorcraft_geom::shapes::ellipse(vectorcraft_geom::Rect::new(0.0, 0.0, 4.0, 4.0));
+        let path = craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 4.0, 4.0));
         let dot = vectorcraft_doc::Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art());
-        let tile = vectorcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        let tile = craft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
         d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]) });
         let swatch = |name: &str, xf| vectorcraft_color::Swatch {
             name: name.into(),
@@ -350,8 +350,8 @@ fn another_documents_pattern_swatches_of_one_pattern_add_as_separate_swatches() 
             global: false,
             spot: false,
         };
-        d.swatches.push(swatch("Tiles", vectorcraft_geom::Affine::IDENTITY));
-        d.swatches.push(swatch("More tiles", vectorcraft_geom::Affine::IDENTITY));
+        d.swatches.push(swatch("Tiles", craft_geom::Affine::IDENTITY));
+        d.swatches.push(swatch("More tiles", craft_geom::Affine::IDENTITY));
         d.swatches.push(swatch("Turned tiles", turned));
         Ok(())
     })
@@ -367,7 +367,7 @@ fn another_documents_pattern_swatches_of_one_pattern_add_as_separate_swatches() 
         Some(Paint::Pattern { pattern, xf }) if pattern == "Dots" => Some(*xf),
         _ => None,
     };
-    assert_eq!((xf("Tiles"), xf("Turned tiles")), (Some(vectorcraft_geom::Affine::IDENTITY), Some(turned)));
+    assert_eq!((xf("Tiles"), xf("Turned tiles")), (Some(craft_geom::Affine::IDENTITY), Some(turned)));
     let again = run(&mut s, "swatch.library.add", json!({"library": id}));
     assert_eq!(again["added"], json!([]), "{again}");
 }
@@ -380,12 +380,12 @@ fn a_pattern_swatch_named_after_its_pattern_reuses_one_added_in_the_same_call() 
     use std::sync::Arc;
     let mut s = session();
     s.edit("Pattern", |d, _| {
-        let path = vectorcraft_geom::shapes::ellipse(vectorcraft_geom::Rect::new(0.0, 0.0, 4.0, 4.0));
+        let path = craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 4.0, 4.0));
         let dot = vectorcraft_doc::Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art());
-        let tile = vectorcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        let tile = craft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
         d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]) });
         for name in ["Tiles", "Dots"] {
-            let paint = Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+            let paint = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
             d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint, global: false, spot: false });
         }
         Ok(())
@@ -409,13 +409,13 @@ fn a_pattern_painted_with_another_pattern_is_not_matched_by_the_inner_patterns_n
     use vectorcraft_doc::pattern::pattern_paint;
     // `Inner` with a tile of `inner` points, `Dots` painted with it, and swatch `Tiles` painting `Dots`.
     let make = |d: &mut vectorcraft_doc::Document, inner: f64| {
-        let dot = vectorcraft_geom::shapes::ellipse(vectorcraft_geom::Rect::new(0.0, 0.0, 2.0, 2.0));
+        let dot = craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 2.0, 2.0));
         let dot = vectorcraft_doc::Node::path(d.alloc_id(), dot, vectorcraft_doc::Appearance::default_art());
-        let tile = vectorcraft_geom::Rect::new(0.0, 0.0, inner, inner);
+        let tile = craft_geom::Rect::new(0.0, 0.0, inner, inner);
         d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Inner", vec![Arc::new(dot)]) });
-        let square = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
         let square = vectorcraft_doc::Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::basic(pattern_paint("Inner"), Paint::None, 0.0));
-        let tile = vectorcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        let tile = craft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
         d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(square)]) });
         d.swatches.push(vectorcraft_color::Swatch { name: "Tiles".into(), paint: pattern_paint("Dots"), global: false, spot: false });
     };
@@ -439,7 +439,7 @@ fn a_pattern_painted_with_another_pattern_is_not_matched_by_the_inner_patterns_n
     let Some(Paint::Pattern { pattern, .. }) = d.swatch("Tiles 2").map(|w| &w.paint) else { panic!("no pattern swatch Tiles 2: {r}") };
     let inner = d.pattern(pattern).and_then(|p| p.art.first()).map(|n| n.appearance.fill_paint());
     let Some(Paint::Pattern { pattern: inner, .. }) = inner else { panic!("the added pattern is not painted with a pattern: {r}") };
-    assert_eq!(d.pattern(&inner).map(|p| p.tile), Some(vectorcraft_geom::Rect::new(0.0, 0.0, 4.0, 4.0)), "the library's inner pattern");
+    assert_eq!(d.pattern(&inner).map(|p| p.tile), Some(craft_geom::Rect::new(0.0, 0.0, 4.0, 4.0)), "the library's inner pattern");
     let again = run(&mut s, "swatch.library.add", json!({"library": id, "names": ["Tiles"]}));
     assert_eq!((&again["added"], &again["existing"]), (&json!([]), &json!(["Tiles 2"])), "{again}");
 }
@@ -455,9 +455,9 @@ fn a_color_a_pattern_brings_is_not_added_twice_in_one_call() {
     run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#123456", "global": true}));
     s.edit("Pattern", |d, _| {
         let ink = Paint::Solid { color: Color::rgb8(0x12, 0x34, 0x56), swatch: Some("Ink".into()), tint: 1.0 };
-        let square = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
         let square = vectorcraft_doc::Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::basic(ink, Paint::None, 0.0));
-        let tile = vectorcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        let tile = craft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
         d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Squares", vec![Arc::new(square)]) });
         d.swatches.push(vectorcraft_color::Swatch { name: "Tiles".into(), paint: pattern_paint("Squares"), global: false, spot: false });
         // `Ink` goes into a color group of its own.
@@ -492,9 +492,9 @@ fn a_library_pattern_keeps_its_global_color_when_the_document_has_that_name_in_a
     run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#0000ff", "global": true}));
     s.edit("Pattern", |d, _| {
         let ink = Paint::Solid { color: Color::rgb8(0, 0, 0xff), swatch: Some("Ink".into()), tint: 1.0 };
-        let square = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
         let square = vectorcraft_doc::Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::basic(ink, Paint::None, 0.0));
-        let tile = vectorcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        let tile = craft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
         d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Squares", vec![Arc::new(square)]) });
         d.swatches.push(vectorcraft_color::Swatch { name: "Tiles".into(), paint: pattern_paint("Squares"), global: false, spot: false });
         Ok(())
@@ -526,9 +526,9 @@ fn squares_library_and_a_red_ink(s: &mut Session) -> Value {
     run(s, "swatch.new", json!({"name": "Ink", "color": "#0000ff", "global": true}));
     s.edit("Pattern", |d, _| {
         let ink = Paint::Solid { color: Color::rgb8(0, 0, 0xff), swatch: Some("Ink".into()), tint: 1.0 };
-        let square = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
         let square = vectorcraft_doc::Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::basic(ink, Paint::None, 0.0));
-        let tile = vectorcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        let tile = craft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
         d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Squares", vec![Arc::new(square)]) });
         d.swatches.push(vectorcraft_color::Swatch { name: "Tiles".into(), paint: pattern_paint("Squares"), global: false, spot: false });
         Ok(())
@@ -2651,7 +2651,7 @@ fn assert_swatch_applies_with_half_aspect(s: &mut Session, name: &str) {
     let Paint::Gradient(g) = fill else { panic!("{name}: a gradient fill") };
     let geom = g.geom.unwrap();
     assert!(
-        geom.start.distance(vectorcraft_geom::Point::new(150.0, 30.0)) < 1e-9 && (geom.aspect - 0.5).abs() < 1e-9,
+        geom.start.distance(craft_geom::Point::new(150.0, 30.0)) < 1e-9 && (geom.aspect - 0.5).abs() < 1e-9,
         "{name} fits the object with its aspect: {geom:?}"
     );
 }
@@ -2708,7 +2708,7 @@ fn a_pattern_swatch_takes_a_new_pattern_untransformed() {
         run(&mut s, "object.pattern.done", json!({}));
     }
     // A pattern swatch holding a tile transform, as documents saved by older versions can.
-    let moved = vectorcraft_geom::Affine::new([2.0, 0.0, 0.0, 2.0, 15.0, 10.0]);
+    let moved = craft_geom::Affine::new([2.0, 0.0, 0.0, 2.0, 15.0, 10.0]);
     let st = s.doc_mut().unwrap();
     let Some(Paint::Pattern { xf, .. }) = std::sync::Arc::make_mut(&mut st.doc).swatch_mut("Bars").map(|w| &mut w.paint) else {
         panic!("the Bars pattern swatch")
@@ -2846,7 +2846,7 @@ fn pattern_libraries_bring_their_patterns_and_add_each_once() {
     s.edit("Pattern", |d, _| {
         let dot = vectorcraft_doc::Node::path(
             d.alloc_id(),
-            vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 4.0, 4.0)),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 4.0, 4.0)),
             vectorcraft_doc::Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
         );
         d.patterns.push(vectorcraft_doc::PatternDef::new("Polka Dots", vec![std::sync::Arc::new(dot)]));

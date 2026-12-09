@@ -2,9 +2,9 @@
 //! hyphenation, OpenType features, area type options.
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Circle, Shape};
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 fn db() -> &'static FontDb {
     FontDb::global()
@@ -1795,7 +1795,7 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
 /// glyph without its rotation.
 #[test]
 fn baseline_shift_moves_a_rotated_character_across_its_line() {
-    let slanted = vectorcraft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
+    let slanted = craft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
     for on_path in [false, true] {
         for rotation in [0.0, 45.0, 85.0, 90.0, 95.0, -90.0] {
             let at = |shift: f64| {
@@ -1829,7 +1829,9 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
             });
             let u = unrotated.glyphs.iter().find(|g| g.byte == 1).unwrap();
             let (a, b) = ((g.xf * g.unturned).as_coeffs(), u.xf.as_coeffs());
-            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
+            let diffs: Vec<f64> = a.iter().zip(b).map(|(a, b)| (a - b).abs()).collect();
+            assert_eq!(diffs.len(), 6, "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
+            assert!(diffs.iter().all(|&d| d < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
         }
     }
 }

@@ -680,3 +680,31 @@ fn cancelling_an_open_opens_nothing() {
     assert_eq!(app.session.documents().len(), before);
     assert_ne!(app.ui.recent_files.first().map(String::as_str), Some("/art/Big.vectorcraft"));
 }
+
+/// A file opened while a panel shows in its icon column's flyout opens while the flyout stays open: the flyout asks
+/// nothing, so the status bar does not stay at "Opening" (#11312).
+#[test]
+fn a_file_opened_while_a_panel_shows_in_its_flyout_opens() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut time = 0.0;
+    let mut frame = move |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), ..Default::default() });
+    };
+    frame(&mut app);
+    app.run("window.panel.dock", json!({"panel": "imageTrace", "onto": "gradient"})).unwrap();
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the panel shows in its icon column's flyout");
+    let before = app.session.documents().len();
+    start(&mut app, "/art/Second.vectorcraft", bytes("Second"));
+    wait_read(&mut app);
+    frame(&mut app);
+    assert!(app.opening.pending.is_empty(), "the file was opened");
+    assert_eq!(app.session.documents().len(), before + 1);
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Second.vectorcraft"));
+    assert!(!app.ui.status.starts_with("Opening"), "{}", app.ui.status);
+}

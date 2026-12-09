@@ -24,6 +24,7 @@ use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
+use craft::ui::contract::overlay::Anchor as OverlayAnchor;
 use craft::ui::contract::{Bind, Entry, PopupKind, Show as _, ShowContainer as _, Trigger};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::form::Field;
@@ -34,13 +35,13 @@ use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::NumberField;
+use craft_geom::{Point, Rect};
 use egui::{Pos2, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::move_stop;
 use vectorcraft_color::{Color, FreeformPoint, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::GradientEditPaints;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
@@ -51,12 +52,13 @@ use crate::panels::{Live, active_paint, c32};
 /// The dialog kind of the gradient stop popover.
 pub const KIND: &str = "gradientStop";
 
-/// Where the popover opens: at a screen point (from the Gradient panel's chip) or beside the art, from the
-/// chip of a stop on the canvas (a document point).
+/// Where the popover opens: under the Gradient panel's control that opened it, or beside the art, from the chip of
+/// a stop on the canvas (a document point).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Anchor {
-    /// A screen point.
-    Screen(Pos2),
+    /// The screen rect of the panel control that opened it (a stop on the slider, a color chip): the press that
+    /// opens it from that control does not close it.
+    Opener(egui::Rect),
     /// A stop's or point's chip on the canvas, in document coordinates.
     Chip(Point),
 }
@@ -395,8 +397,8 @@ pub(crate) struct GradientStopPopover {
     pub(crate) anchor: Anchor,
     /// The view it shows.
     pub(crate) tab: Tab,
-    /// The screen point it hangs from, as `pump` last placed it.
-    at: Pos2,
+    /// The screen rect it hangs from (a point for an empty rect), as `pump` last placed it.
+    at: egui::Rect,
     panel: ColorPanelState,
     feed: Option<Feed>,
     /// The swatch last picked in the Swatches view and the stop or point it was picked for.
@@ -415,7 +417,7 @@ impl GradientStopPopover {
             target,
             anchor,
             tab: Tab::default(),
-            at: Pos2::ZERO,
+            at: egui::Rect::from_min_size(Pos2::ZERO, egui::Vec2::ZERO),
             panel: ColorPanelState::default(),
             feed: None,
             picked_swatch: None,
@@ -445,7 +447,7 @@ impl StackDialog for GradientStopPopover {
         let Self { feed: Some(feed), tab, panel, filed, at, .. } = self else { return None };
         let mut open = true;
         let shown = Popover::new("Gradient stop", Bind::bound(&mut open))
-            .at_point(*at)
+            .overlay(|overlay| overlay.anchor(OverlayAnchor::Rect(*at)))
             .close_on_enter(true)
             .show(ui, |ui, _| body(ui, feed, tab, panel, filed));
         if shown.inner == Some(true) {
@@ -612,37 +614,42 @@ fn selection_on_screen(app: &VectorcraftApp, quad: impl Fn(Rect) -> [Pos2; 4]) -
     Some(egui::Rect::from_points(&quad(b)))
 }
 
-/// Where the popover opened from a stop's chip at `chip` goes: beside the selected `art` on the
-/// first side of it with room for a popover of `size` in `room` (right, left, below, above), so
-/// the art it recolours stays in view (#862); else beside the chip.
-fn beside_art(chip: egui::Pos2, art: egui::Rect, size: egui::Vec2, room: egui::Rect) -> egui::Pos2 {
+/// Where the popover opened from a stop's chip at `chip` hangs: beside the selected `art` on the
+/// first side of it with room for a popover of `size` in `room` (the end side, the start side,
+/// below, above), so the art it recolors stays in view (#862); else beside the chip. The popover
+/// hangs from its top corner on the start side: the top left, or the top right when `rtl`.
+fn beside_art(chip: egui::Pos2, art: egui::Rect, size: egui::Vec2, room: egui::Rect, rtl: bool) -> egui::Pos2 {
     const GAP: f32 = 12.0;
     let x = (chip.x - size.x / 2.0).clamp(room.left(), (room.right() - size.x).max(room.left()));
     let y = (chip.y - size.y / 2.0).clamp(room.top(), (room.bottom() - size.y).max(room.top()));
-    [
-        egui::pos2(art.right() + GAP, y),
-        egui::pos2(art.left() - GAP - size.x, y),
-        egui::pos2(x, art.bottom() + GAP),
-        egui::pos2(x, art.top() - GAP - size.y),
-    ]
-    .into_iter()
-    .find(|p| room.contains_rect(egui::Rect::from_min_size(*p, size)))
-    .unwrap_or(chip + vec2(14.0, 14.0))
+    let (right, left) = (egui::pos2(art.right() + GAP, y), egui::pos2(art.left() - GAP - size.x, y));
+    let (end, start) = if rtl { (left, right) } else { (right, left) };
+    [end, start, egui::pos2(x, art.bottom() + GAP), egui::pos2(x, art.top() - GAP - size.y)]
+        .into_iter()
+        .find(|p| room.contains_rect(egui::Rect::from_min_size(*p, size)))
+        .map_or_else(|| beside_chip(chip, rtl), |p| if rtl { p + vec2(size.x, 0.0) } else { p })
 }
 
-/// The screen point the popover hangs from.
-fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> Pos2 {
-    match anchor {
-        Anchor::Screen(at) => at,
+/// Where the popover hangs from with no art to go beside: down and toward the end side of `chip`.
+fn beside_chip(chip: egui::Pos2, rtl: bool) -> egui::Pos2 {
+    chip + vec2(if rtl { -14.0 } else { 14.0 }, 14.0)
+}
+
+/// The screen rect the popover hangs from: its opener's rect, else an empty rect at the point beside the art.
+fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> egui::Rect {
+    let at = match anchor {
+        Anchor::Opener(rect) => return rect,
         // PLAN: assumed `CanvasView::{to_screen(Point) -> Pos2, quad(Rect) -> [Pos2; 4]}` and its `rect` field (cv.S4 gives names only).
         Anchor::Chip(chip) => match app.canvas_view() {
             Some(view) => {
                 let at = view.to_screen(chip);
-                selection_on_screen(app, |b| view.quad(b)).map_or(at + vec2(14.0, 14.0), |art| beside_art(at, art, POPOVER_SIZE, view.rect))
+                let rtl = app.ui_direction().is_rtl();
+                selection_on_screen(app, |b| view.quad(b)).map_or(beside_chip(at, rtl), |art| beside_art(at, art, POPOVER_SIZE, view.rect, rtl))
             }
             None => ctx.content_rect().center(),
         },
-    }
+    };
+    egui::Rect::from_min_size(at, egui::Vec2::ZERO)
 }
 
 /// `target`'s values, the document's swatches with the one `picked` for it selected, and what the Color panel shows,
@@ -940,8 +947,13 @@ mod tests {
         app.ui_ctx.clone().unwrap()
     }
 
+    /// A panel control's rect on the screen, for the popover to hang from.
+    fn opener() -> Anchor {
+        Anchor::Opener(egui::Rect::from_min_size(egui::pos2(200.0, 200.0), egui::vec2(16.0, 16.0)))
+    }
+
     fn open_popover(app: &mut VectorcraftApp) {
-        open_at(app, 1, Anchor::Screen(egui::pos2(200.0, 200.0)));
+        open_at(app, 1, opener());
         assert!(is_open(app), "the popover opened");
     }
 
@@ -965,7 +977,7 @@ mod tests {
     fn the_popover_goes_beside_the_art_it_edits() {
         let room = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
         let size = egui::vec2(272.0, 360.0);
-        let place = |art: egui::Rect| egui::Rect::from_min_size(beside_art(art.center(), art, size, room), size);
+        let place = |art: egui::Rect| egui::Rect::from_min_size(beside_art(art.center(), art, size, room, false), size);
         // Room on the right.
         let art = egui::Rect::from_min_max(egui::pos2(300.0, 300.0), egui::pos2(500.0, 450.0));
         assert!(place(art).left() > art.right() && room.contains_rect(place(art)));
@@ -979,7 +991,45 @@ mod tests {
         assert!(place(art).bottom() < art.top());
         // Nowhere to go: beside the chip, as before.
         let art = room.shrink(10.0);
-        assert_eq!(beside_art(art.center(), art, size, room), art.center() + egui::vec2(14.0, 14.0));
+        assert_eq!(beside_art(art.center(), art, size, room, false), art.center() + egui::vec2(14.0, 14.0));
+    }
+
+    /// The popover opened from a stop's chip on the canvas, drawn in an interface laid out left to right and in one
+    /// laid out right to left: beside the art on the end side (right, then left), clear of the art it recolors.
+    #[test]
+    fn the_popover_from_a_chip_goes_beside_the_art_on_the_end_side() {
+        for rtl in [false, true] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            app.session.prefs.ui_direction = if rtl { "rtl" } else { "ltr" }.to_owned();
+            app.run("file.new", json!({"width": 1200, "height": 800})).unwrap();
+            app.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 100, "height": 100})).unwrap();
+            let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 1, "color": "#000000"}]);
+            app.run("paint.setFill", json!({"gradient": {"stops": stops, "start": [500, 350], "end": [600, 350]}})).unwrap();
+            app.select_tool("gradient");
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+                app.dialogs().unwrap().with(|host| host.run(ui));
+                host::pump(app, ui.ctx());
+            });
+            let window = vec2(2000.0, 900.0);
+            panel.room(window);
+            panel.app().view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, window);
+            let view = panel.app().canvas_view().expect("the canvas view");
+            let art = selection_on_screen(&panel.app(), |b| view.quad(b)).expect("the art on the screen");
+            // Room for the popover as drawn, which is wider than POPOVER_SIZE, on both sides.
+            let room = 2.0 * POPOVER_SIZE.x;
+            assert!(art.left() > room && art.right() + room < window.x, "the art {art:?} leaves room for the popover on both sides");
+            open_at(&mut panel.app(), 1, Anchor::Chip(Point::new(550.0, 350.0)));
+            panel.frame();
+            panel.frame();
+            let popover = panel.rect("Gradient stop");
+            assert!(!popover.intersects(art.shrink(1.0)), "rtl {rtl}: the popover {popover:?} is clear of the art {art:?}");
+            if rtl {
+                assert!(popover.right() <= art.left(), "rtl: the popover {popover:?} is left of the art {art:?}");
+            } else {
+                assert!(popover.left() >= art.right(), "ltr: the popover {popover:?} is right of the art {art:?}");
+            }
+        }
     }
 
     fn stops(app: &VectorcraftApp) -> Vec<GradientStop> {
@@ -1370,8 +1420,42 @@ mod tests {
         confirm(&mut app);
         assert_eq!((app.session.selected_stop(), stops(&app)[2].color.to_hex()), (Some(2), "#ff0000".to_string()));
         // A colour that is not `#rrggbb` is refused when it is set.
-        open_at(&mut app, 2, Anchor::Screen(egui::pos2(200.0, 200.0)));
+        open_at(&mut app, 2, opener());
         assert!(set(&app, "color", json!("red")).is_err());
+    }
+
+    /// The gradient stop popover's fields in docs/control-protocol.md.
+    const CONTROL_GRADIENT_STOP: [&str; 2] = [
+        "which `ui.inspect` lists with key null and the fields `tab` (`color` or `swatches`), `color`, `opacity` and `location` for a stop (`spread` for the selected point of a freeform gradient on an object)",
+        "set `color` (hex), `opacity` or `location` (percentages) and `ui.dialog.confirm` to apply them to the selected stop. For the selected point of a freeform gradient on an object, set `spread` (a percentage) instead of `location`",
+    ];
+
+    /// The popover answered with the requests docs/control-protocol.md gives, sent through the control channel: it is
+    /// listed with the documented fields, refuses `index`, `x` and `y`, and confirm moves the selected stop.
+    #[test]
+    fn the_documented_gradient_stop_fields_are_the_ones_the_popover_lists() {
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_GRADIENT_STOP);
+        let mut app = app();
+        open_popover(&mut app);
+        let listed = crate::control::inspect(&app, &ctx(&app))["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the popover is listed");
+        assert_eq!(listed["key"], Value::Null, "{listed}");
+        let mut fields: Vec<&str> = listed["fields"].as_object().expect("the popover lists its fields").keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["color", "location", "opacity", "tab"], "{listed}");
+        for field in ["index", "x", "y"] {
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": 0}));
+            assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+        }
+        for (method, params) in [
+            ("ui.dialog.set", json!({"field": "tab", "value": "swatches"})),
+            ("ui.dialog.set", json!({"field": "location", "value": 25})),
+            ("ui.dialog.confirm", json!({})),
+        ] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+        }
+        assert_eq!((stops(&app)[1].offset * 100.0).round(), 25.0, "the selected stop moves to 25%");
+        assert!(!is_open(&app));
     }
 
     /// Leaving Opacity or Location on text that is not a number cancels the typing, and OK then leaves the stop as it
@@ -1512,7 +1596,7 @@ mod tests {
     #[test]
     fn undo_after_a_stop_crosses_its_neighbor_does_not_edit_the_neighbor() {
         let mut app = app();
-        open_at(&mut app, 0, Anchor::Screen(egui::pos2(200.0, 200.0)));
+        open_at(&mut app, 0, opener());
         assert!(is_open(&app));
         let ctx = ctx(&app);
         let edit = |app: &VectorcraftApp, fields: PopoverFields| {
@@ -1535,7 +1619,7 @@ mod tests {
     #[test]
     fn redo_after_a_stop_crosses_its_neighbor_does_not_reopen_on_the_neighbor() {
         let mut app = app();
-        open_at(&mut app, 0, Anchor::Screen(egui::pos2(200.0, 200.0)));
+        open_at(&mut app, 0, opener());
         let ctx = ctx(&app);
         app.dialogs().unwrap().with(|host| {
             host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.fields.location = Some(75.0);
@@ -1745,7 +1829,7 @@ mod tests {
     }
 
     fn arm_point_sample(panel: &mut crate::tests::panel_harness::Panel, index: usize) {
-        open_at(&mut panel.app(), index, Anchor::Screen(egui::pos2(200.0, 200.0)));
+        open_at(&mut panel.app(), index, opener());
         panel.frame();
         panel.click("Eyedropper: click the art to sample the point's colour");
         assert!(!is_open(&panel.app()));
@@ -1880,5 +1964,40 @@ mod tests {
         let [c, m, y, k] = stop_cmyk(&app.borrow());
         assert!(close([c, m, k, 0.0], [0.40, 0.60, 0.05, 0.0]), "dragged Yellow kept the other channels: {:?}", [c, m, y, k]);
         assert!(y > 0.5, "the drag moved Yellow: {y}");
+    }
+
+    /// The Gradient panel with the dialog host over `app`, drawn and pumped each frame as the window does.
+    fn gradient_panel(app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
+        crate::tests::panel_harness::Panel::new(app, |app, ui| {
+            crate::panels::gradient::show(app, ui);
+            app.dialogs().unwrap().with(|host| host.run(ui));
+            host::pump(app, ui.ctx());
+        })
+    }
+
+    /// Double-clicking a stop on the panel's slider opens the popover, and it stays open: the press that opens it
+    /// lands on the stop, outside the popover. A drag in its color control then recolors the black stop of a CMYK
+    /// document in one undo step.
+    #[test]
+    fn a_stop_double_clicked_on_the_panel_slider_keeps_its_popover_and_takes_a_color_drag() {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        let mut panel = gradient_panel(app);
+        panel.double_click("Color stop 3 of 3");
+        panel.frame();
+        assert!(is_open(&panel.app()), "the popover opened by the double click stays open");
+        assert_eq!(panel.app().session.selected_stop(), Some(2));
+        // The slider's own color popover would show its picker's HSB model menu; the stop popover shows CMYK Sliders.
+        assert!(panel.painted("HSB").is_empty(), "the slider's own color popover does not show beside the stop popover");
+        let undo = panel.app().session.active().unwrap().history.undo.len();
+        let black = panel.rect_role("Black", craft::ui::contract::Role::SLIDER);
+        let along = |f: f32| egui::pos2(black.left() + f * black.width(), black.center().y);
+        panel.drag_between(along(0.95), along(0.05), Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "the drag keeps the popover open");
+        let color = stops(&panel.app())[2].color;
+        let Color::Cmyk { k, .. } = color else { panic!("the stop keeps its CMYK model: {color:?}") };
+        assert!(k < 0.5, "the drag lightened the black stop: {color:?}");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
     }
 }
