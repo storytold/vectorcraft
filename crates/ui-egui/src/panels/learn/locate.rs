@@ -194,7 +194,7 @@ pub(crate) fn find(app: &VectorcraftApp, tool: &'static str, shown_first: bool) 
     if crate::panel_docking::tab_hidden(app) {
         return Err("Tab has hidden the toolbars: press Tab to show them");
     }
-    let home_hides_tools = crate::panel_docking::home_hides_floating_tools(app);
+    let home_hides_tools = crate::panel_docking::home_hides_tools_reveal(app);
     let tools_shown = crate::toolbar::shown(&app.ui);
     let main = crate::toolbar::slots(app)
         .into_iter()

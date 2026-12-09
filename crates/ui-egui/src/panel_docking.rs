@@ -383,6 +383,12 @@ pub(crate) fn home_hides_floating_tools(app: &VectorcraftApp) -> bool {
     crate::menus::home_showing(app) && floating_window(layout_of(&app.ui), "tools").is_some()
 }
 
+/// Revealing a closed Tools palette returns it to its remembered floating place.
+pub(crate) fn home_hides_tools_reveal(app: &VectorcraftApp) -> bool {
+    home_hides_floating_tools(app)
+        || (crate::menus::home_showing(app) && app.ui.dock_workspace.hidden().iter().any(|(id, place)| id == "tools" && place.floating.is_some()))
+}
+
 /// Where a panel with no other destination goes: a panel of the first expanded dock column,
 /// else of any column.
 fn first_dock_panel(layout: &Layout<String>, except: &str) -> Option<String> {

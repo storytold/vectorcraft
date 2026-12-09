@@ -39,6 +39,12 @@ fn a_learn_link_respects_floating_tools_hidden_by_home() {
     super::run(&mut a, "learn.locateTool", json!({"tool": "pen"}));
     assert_eq!(a.ui.status, unavailable["reason"].as_str().unwrap());
 
+    a.run("window.panel.close", json!({"panel": "tools"})).unwrap();
+    assert!(!crate::toolbar::shown(&a.ui));
+    assert_eq!(locate(&mut a, "pen"), unavailable, "restoring the closed palette would also float it on Home");
+    assert!(!crate::toolbar::shown(&a.ui), "an unavailable locate does not reopen Tools");
+    assert!(a.ui.learn_locate.is_none());
+
     a.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     a.run("toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"})).unwrap();
     assert_eq!(locate(&mut a, "pen")["toolbar"], "Mine");
