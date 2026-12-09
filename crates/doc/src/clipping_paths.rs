@@ -33,6 +33,13 @@ impl Document {
     /// instances ([`crate::SymbolOverride::path`]) go on naming the objects they named in their
     /// symbol's art. Only the branches holding a clip to change are copied.
     pub fn put_clipping_paths(&mut self, at: ClippingPathAt) {
+        self.put_clipping_paths_with_native_art(at, 0);
+    }
+
+    /// As [`Self::put_clipping_paths`], but the first `native_roots` mounted roots are temporary
+    /// projections of serialized art. Keep their clipping paths first even in an open document,
+    /// while making their symbol overrides follow the same symbol moves as all other instances.
+    pub fn put_clipping_paths_with_native_art(&mut self, at: ClippingPathAt, native_roots: usize) {
         let mut moved: HashMap<String, Moves> = HashMap::new();
         for s in &mut self.symbols {
             let mut moves = Moves::new();
@@ -41,8 +48,12 @@ impl Document {
                 moved.insert(s.name.clone(), moves);
             }
         }
-        for root in self.other_roots_mut() {
-            put_tree(root, at, &mut Moves::new());
+        let mounted_roots = self.mounted_art.len();
+        let native_start = self.other_roots_mut().count().saturating_sub(mounted_roots);
+        // The temporary roots precede any art already mounted by a caller.
+        for (i, root) in self.other_roots_mut().enumerate() {
+            let order = if (native_start..native_start.saturating_add(native_roots)).contains(&i) { ClippingPathAt::First } else { at };
+            put_tree(root, order, &mut Moves::new());
         }
         if moved.is_empty() {
             return;

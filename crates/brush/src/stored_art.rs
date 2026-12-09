@@ -10,7 +10,7 @@ use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::{Brush, BrushKind, DOC_KEY};
 
-/// The brushes of a document's stored library whose art holds images or placed documents.
+/// A projection of the art in a document's stored brush library.
 #[derive(Default)]
 pub struct StoredArt {
     entries: Vec<Entry>,
@@ -18,7 +18,7 @@ pub struct StoredArt {
     read_entries: usize,
 }
 
-/// A library entry whose brush's art holds images or placed documents.
+/// A library entry included in the art projection.
 struct Entry {
     /// Its index in the stored library.
     slot: usize,
@@ -64,13 +64,24 @@ impl StoredArt {
     /// `{kind: "brush", name, index, tile?}`, with the name and index the brush has in the library as
     /// the Brushes panel lists it ([`crate::library`], a repeated name numbered).
     pub fn read(doc: &Document) -> Self {
+        Self::read_projection(doc, false)
+    }
+
+    /// All recognized stored brush art, including brushes without images or placed documents.
+    /// Uses the same entry matching and preservation as [`Self::read`]. Mount with
+    /// [`Self::mount_as_stored`] when ids must remain unchanged.
+    pub fn read_all(doc: &Document) -> Self {
+        Self::read_projection(doc, true)
+    }
+
+    fn read_projection(doc: &Document, all: bool) -> Self {
         let Some(stored) = doc.unknown.get(DOC_KEY) else { return Self::default() };
         let Some(list) = stored.as_array() else { return Self::default() };
         let listed = crate::parse_library(stored);
         let parsed = list.iter().enumerate().filter_map(|(slot, raw)| Brush::from_json(raw.clone()).ok().map(|b| (slot, raw, b)));
         let mut entries = vec![];
         for (index, (slot, raw, brush)) in parsed.enumerate() {
-            if !brush.art().into_iter().any(holds_files) {
+            if !all && !brush.art().into_iter().any(holds_files) {
                 continue;
             }
             let name = listed.get(index).map_or(brush.name.as_str(), |b| b.name.as_str());
@@ -107,7 +118,7 @@ impl StoredArt {
         }
     }
 
-    /// No stored brush's art holds an image or a placed document.
+    /// The selected projection contains no stored brush art.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

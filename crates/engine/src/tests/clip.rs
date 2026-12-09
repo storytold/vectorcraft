@@ -79,6 +79,10 @@ fn compound_clip_keeps_its_hole_and_release_gives_the_compound_back() {
     let wire = s.execute("document.node", &json!({"id": g.0})).unwrap();
     let decoded: vectorcraft_doc::Node = serde_json::from_value(wire).unwrap();
     assert_eq!(decoded.clipping_path().map(|c| c.id), Some(donut), "the full node round-trips its compound mask");
+    let wire = s.execute("document.json", &json!({})).unwrap();
+    let decoded: vectorcraft_doc::Document = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded.node(g).unwrap().clipping_path().map(|c| c.id), Some(donut), "the full document keeps the same mask identity");
+    assert_eq!(child_ids(&s, g), [art, donut], "JSON queries leave the live display order unchanged");
     let d = &s.doc().unwrap().doc;
     let NodeKind::Group { children, clip: true } = &d.node(g).unwrap().kind else { panic!("a clip group") };
     assert_eq!(children[1].id, donut, "on top");
@@ -108,6 +112,10 @@ fn text_on_top_clips_by_its_glyphs() {
     let b = s.doc().unwrap().doc.node(t).unwrap().geometric_bounds().unwrap();
     select(&mut s, &[art, t]);
     let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    let wire = s.execute("document.json", &json!({})).unwrap();
+    let decoded: vectorcraft_doc::Document = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded.node(g).unwrap().clipping_path().map(|c| c.id), Some(t), "the full document keeps the type mask");
+    assert_eq!(child_ids(&s, g), [art, t], "the live type mask stays on top");
     let d = &s.doc().unwrap().doc;
     let NodeKind::Text(text) = &d.node(t).unwrap().kind else { panic!("still text") };
     assert!(text.runs.iter().all(|r| r.style.fill.is_none() && r.style.stroke.is_none()), "the clipping path loses its paint");
@@ -950,6 +958,105 @@ fn a_brush_made_from_a_clip_with_a_compound_clipping_path_clips_by_it() {
     select(&mut s, &[line]);
     let expanded = s.execute("object.expandBrush", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
     clips_by_the_compound(&clip_in(s.doc().unwrap().doc.node(NodeId(expanded)).unwrap()).unwrap());
+}
+
+/// Synthetic, locally authored brush art: no images, a dynamic instance overriding a real named
+/// path, and a compound mask whose role must survive serialization without a clipping mark.
+#[test]
+fn stored_brush_overrides_follow_symbol_art_without_changing_the_brush_mask() {
+    use craft_geom::Rect;
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, DOC_KEY, stored_art::StoredArt};
+    use vectorcraft_doc::{Appearance, ClippingPathAt, Document, Node, Symbol, SymbolOverride};
+
+    let mut native = Document::new(100.0, 100.0);
+    let rect = |id| Node::path(id, craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 80.0, 80.0)), Appearance::default_art());
+    let mask = Node::new(native.alloc_id(), NodeKind::Compound { children: vec![Arc::new(rect(native.alloc_id()))], rule: Default::default() });
+    let mask_id = mask.id;
+    let mut target = rect(native.alloc_id());
+    target.name = Some("Petal".into());
+    let target_id = target.id;
+    let symbol = Node::new(native.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask.clone()), Arc::new(target)], clip: true });
+    native.symbols.push(Symbol { name: "Flower".into(), art: Arc::new(symbol), dynamic: true });
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut instance = Node::new(native.alloc_id(), NodeKind::SymbolInstance { symbol: "Flower".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1], fill: Some(red.clone()), ..Default::default() }];
+    let instance_id = instance.id;
+    let mut brush_mask = mask;
+    brush_mask.id = native.alloc_id();
+    brush_mask.children_mut().unwrap()[0] = Arc::new(rect(native.alloc_id()));
+    let brush_mask_id = brush_mask.id;
+    let brush_art = Node::new(native.alloc_id(), NodeKind::Group { children: vec![Arc::new(brush_mask), Arc::new(instance.clone())], clip: true });
+    let brush = Brush { name: "Flower stroke".into(), kind: BrushKind::Art(ArtBrush { art: brush_art, ..Default::default() }) };
+    let plain = Brush { name: "Plain".into(), kind: BrushKind::Art(ArtBrush { art: rect(native.alloc_id()), ..Default::default() }) };
+    vectorcraft_brush::store(&mut native, &[brush, plain]);
+    let malformed = json!({"type": "future-brush", "payload": [1, 2, 3]});
+    native.unknown.get_mut(DOC_KEY).unwrap().as_array_mut().unwrap().push(malformed.clone());
+    native.unknown.get_mut(DOC_KEY).unwrap().as_array_mut().unwrap().push(Value::Null);
+    let original_library = native.unknown[DOC_KEY].clone();
+    assert!(StoredArt::read(&native).is_empty(), "the file-only projection excludes this fixture");
+
+    let check = |d: &Document, path: &[u32]| {
+        let brush = vectorcraft_brush::find(d, "Flower stroke").unwrap();
+        let root = brush.art()[0];
+        assert_eq!(root.clipping_path_index(), Some(0), "stored compound mask stays first");
+        assert_eq!(root.clipping_path().unwrap().id, brush_mask_id);
+        let inst = &root.children().unwrap()[1];
+        assert_eq!(inst.id, instance_id, "normalization never renumbers art");
+        assert_eq!(inst.extras().symbol_overrides[0].path, path);
+        let art = &d.symbols[0].art;
+        let named = vectorcraft_doc::symbol_overrides::part(art, path).unwrap();
+        assert_eq!((named.id, named.name.as_deref()), (target_id, Some("Petal")));
+        let drawn = vectorcraft_doc::symbol_overrides::dynamic_art(art, inst);
+        assert_eq!(vectorcraft_doc::symbol_overrides::part(&drawn, path).unwrap().appearance.fill_paint(), red);
+        assert_eq!(d.symbols[0].art.clipping_path().unwrap().id, mask_id);
+        assert_eq!(d.unknown[DOC_KEY][1], original_library[1], "non-clipping brush unchanged");
+        assert_eq!(d.unknown[DOC_KEY][2], malformed, "unrecognized entry preserved");
+        assert!(d.unknown[DOC_KEY][3].is_null(), "malformed entry preserved");
+    };
+    check(&native, &[1]);
+    let mut display = native.clone();
+    vectorcraft_format::put_clipping_paths(&mut display, ClippingPathAt::Top);
+    check(&display, &[0]);
+    let unchanged = display.unknown[DOC_KEY].clone();
+    vectorcraft_format::put_clipping_paths(&mut display, ClippingPathAt::Top);
+    assert_eq!(display.unknown[DOC_KEY], unchanged, "no rewrite when symbols do not move");
+
+    let bytes = vectorcraft_format::save(&display, false);
+    let mut wire: Value = serde_json::from_slice(&bytes).unwrap();
+    let stored_instance = node_json_mut(&mut wire, instance_id).unwrap().clone();
+    let stored_instance: Node = serde_json::from_value(stored_instance).unwrap();
+    assert_eq!(stored_instance.extras().symbol_overrides[0].path, [1], "save follows the wire symbol order");
+    let loaded = vectorcraft_format::load(&bytes).unwrap();
+    check(&loaded, &[0]);
+    check(&vectorcraft_format::load(&vectorcraft_format::save(&native, false)).unwrap(), &[0]);
+
+    let owner = json!({"kind": "test-owner", "name": "mounted instance"});
+    let mut mounted = native.clone();
+    mounted.mounted_art.push((Arc::new(instance), owner.clone()));
+    vectorcraft_format::put_clipping_paths(&mut mounted, ClippingPathAt::Top);
+    check(&mounted, &[0]);
+    assert_eq!(mounted.mounted_art.len(), 1);
+    assert_eq!(mounted.mounted_art[0].1, owner);
+    assert_eq!(mounted.mounted_art[0].0.extras().symbol_overrides[0].path, [0]);
+
+    let mut mounted = native.clone();
+    StoredArt::read_all(&mounted).mount_as_stored(&mut mounted);
+    let owners: Vec<Value> = mounted.mounted_art.iter().map(|(_, owner)| owner.clone()).collect();
+    vectorcraft_format::put_clipping_paths(&mut mounted, ClippingPathAt::Top);
+    check(&mounted, &[0]);
+    assert_eq!(mounted.mounted_art.iter().map(|(_, owner)| owner.clone()).collect::<Vec<_>>(), owners);
+    let root = &mounted.mounted_art[0].0;
+    assert_eq!(root.clipping_path().unwrap().id, brush_mask_id);
+    assert_eq!(root.children().unwrap()[0].extras().symbol_overrides[0].path, [0], "already mounted brush instance follows once");
+
+    let mut s = Session::new();
+    let index = s.add_document(native.clone(), None);
+    check(&s.doc().unwrap().doc, &[0]);
+    assert!(s.replace_document(index, native));
+    check(&s.doc().unwrap().doc, &[0]);
+    let full: Document = serde_json::from_value(s.execute("document.json", &json!({})).unwrap()).unwrap();
+    check(&full, &[1]);
+    check(&s.doc().unwrap().doc, &[0]);
 }
 
 /// Drawing into a clip group's clipping path reuses the group and its existing painted mask.

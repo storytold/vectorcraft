@@ -267,7 +267,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     // A clip's clipping path is saved first, under its art (the art placed documents became too):
     // versions that take a clip's first member as its clipping path read it there, and a compound
     // path or type, whose mark isn't saved, is found there again.
-    d.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    put_clipping_paths(&mut d, vectorcraft_doc::ClippingPathAt::First);
     // The art placed documents became for older versions is rounded too.
     if let Some(decimals) = o.precision {
         d.round_geometry(decimals.min(MAX_PRECISION));
@@ -314,6 +314,25 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
     let out = f(d);
     art.write_back(d);
     out
+}
+
+/// Normalize document clipping order and the override paths in every stored brush. Temporary
+/// brush projections retain native-first order: their non-path clipping marks are not serialized.
+/// Existing mounted art keeps its owners and follows the requested display or wire order.
+pub fn put_clipping_paths(d: &mut Document, at: vectorcraft_doc::ClippingPathAt) {
+    let art = StoredArt::read_all(d);
+    if art.is_empty() {
+        d.put_clipping_paths(at);
+        return;
+    }
+    let mounted = std::mem::take(&mut d.mounted_art);
+    art.mount_as_stored(d);
+    let native_roots = d.mounted_art.len();
+    d.mounted_art.extend(mounted);
+    d.put_clipping_paths_with_native_art(at, native_roots);
+    let mounted = d.mounted_art.split_off(native_roots);
+    art.write_back(d);
+    d.mounted_art = mounted;
 }
 
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
@@ -657,7 +676,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.guides_into_nodes();
     // A clip's clipping path, first in the file, goes on top of its art, marked (after the ruler
     // guides become nodes: it goes under them).
-    doc.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
     // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
     // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
     doc.keep_type_values_in_range();
