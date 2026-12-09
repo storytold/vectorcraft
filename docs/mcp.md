@@ -1524,8 +1524,15 @@ out. These retries continue until the profile loads or the app restarts. `rescan
 when their size and modification time match the previous scan. A profile a setting has used stays as it was
 first read, and listed, until the next start, also when its file changes or is removed. Saved Color Settings that
 name an installed profile whose file was removed leave the defaults, and the desktop app shows a message naming the
-profile, also when a profile of the other kind has that name. OS profile discovery is disabled in the web build
-and when the desktop control channel or headless server has automation roots.
+profile, also when a profile of the other kind has that name. Document-carried profiles in Assign Profile,
+Document Setup and profile-mismatch messages show their description followed by “(document profile)” rather
+than their internal identifier.
+OS profile discovery is disabled in the web build and when the desktop control channel or headless server
+has automation roots, including when agent control is enabled in an already open window.
+In that desktop process, installed profiles stop being listed or loaded and discovery stays disabled even
+if the agent link stops or restarts. Restart VectorCraft with agent control off and without automation roots
+to use installed profiles again. Built-in, explicitly loaded and document-carried profiles remain available;
+the person at the keyboard still opens and saves files as usual.
 View › Proof Setup › Customize… (`ui.proofSetupDialog`, dialog `proofSetup`) sets the custom proof through
 `view.proofSetup`: `target` `"cmyk:<profile>"` or `"rgb:<profile>"` names any CMYK or RGB profile as the device to
 simulate (a profile that is not loaded is an error), `preserveNumbers` sends the colors' numbers in the document's
