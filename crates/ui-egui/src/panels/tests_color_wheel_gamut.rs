@@ -38,44 +38,20 @@ fn uncalibrated_cmyk_marks_nothing() {
     });
 }
 
-/// A profile loaded again under the same name can change which colors are printable while the
-/// color settings stay the same; the panel keeps drawing through the change.
+/// In the wheel's square and in the box, Show Out-of-Gamut Colors changes what the panel draws,
+/// and turning it off again draws the panel as it was.
 #[test]
-fn the_grid_is_computed_again_after_a_profile_is_loaded() {
-    if !crate::testing::in_own_process("panels::tests_color_wheel_gamut::the_grid_is_computed_again_after_a_profile_is_loaded") {
-        return;
+fn the_setting_shades_the_wheel_and_the_box() {
+    for view in ["wheel", "box"] {
+        let mut p = Panel::new(app("#3366cc", view, false));
+        let off = p.fx.frame_shapes();
+        p.run("ui.colorWheel", json!({"gamut": true}));
+        let on = p.fx.frame_shapes();
+        // Compared without printing: a frame holds thousands of shapes.
+        assert!(on != off, "{view}: the shading is drawn");
+        p.run("ui.colorWheel", json!({"gamut": false}));
+        assert!(p.fx.frame_shapes() == off, "{view}: off draws no shading");
     }
-    let mut p = Panel::new(app("#3366cc", "box", true));
-    /// Unregisters the profile when dropped, also after a failed assertion.
-    struct Unregister(&'static str);
-    impl Drop for Unregister {
-        fn drop(&mut self) {
-            cms::unregister_icc(self.0);
-        }
-    }
-    let name = "Color Wheel Gamut Reload CMYK";
-    let bytes = cms::icc_bytes(cms::GENERIC_CMYK).unwrap();
-    cms::register_icc(&bytes, Some(name.into())).unwrap();
-    let _unregister = Unregister(name);
-    p.fx.idle(2);
-    assert!(p.fx.by_label("Color box").is_some());
-}
-
-/// The wheel's square and the Hue box both show with the setting on.
-#[test]
-fn the_wheel_and_the_hue_box_shade_the_same_cells() {
-    let mut p = Panel::new(app("#3366cc", "wheel", true));
-    assert!(p.fx.by_label("Saturation and brightness").is_some());
-    p.run("ui.colorWheel", json!({"view": "box"}));
-    assert!(p.fx.by_label("Color box").is_some());
-}
-
-/// With Show Out-of-Gamut Colors off, the panel still draws and the setting reads off.
-#[test]
-fn with_the_setting_off_no_grid_is_computed() {
-    let p = Panel::new(app("#3366cc", "box", false));
-    assert!(!p.app().ui.color_wheel.gamut);
-    assert!(p.fx.by_label("Color box").is_some());
 }
 
 /// `ui.colorWheel {gamut}` sets the setting and keeps the others; a key set to null keeps its value

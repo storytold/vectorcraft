@@ -480,7 +480,7 @@ mod tests {
     /// Path `k`: a 10 × 10 rectangle painted as [`bench_paint`]. Every 97th path is locked and
     /// every 89th hidden.
     fn bench_path(d: &mut Document, k: usize) -> Node {
-        use vectorcraft_geom::{Rect, shapes};
+        use craft_geom::{Rect, shapes};
         let (x, y) = ((k % 200) as f64 * 20.0, (k / 200) as f64 * 20.0);
         let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, y, x + 10.0, y + 10.0)), bench_paint(k));
         n.locked = k % 97 == 5;
@@ -493,8 +493,8 @@ mod tests {
     /// compound paths among the loose paths. The compound paths alternate red and blue fills, and
     /// a few are locked or hidden.
     fn wand_session(blocks: usize) -> Session {
+        use craft_geom::FillRule;
         use std::sync::Arc;
-        use vectorcraft_geom::FillRule;
         let mut d = Document::new(4000.0, 4000.0);
         let mut k = 0;
         let mut next = |d: &mut Document| {

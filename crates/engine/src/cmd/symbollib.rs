@@ -10,10 +10,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, SymbolNineSlice};
-use vectorcraft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 
 use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_xf, set_natural_size};
 use super::clipboard::Clipboard;
@@ -195,7 +195,7 @@ fn basic_shapes() -> SymbolLibrary {
         ("Hexagon", shapes::polygon(c, 20.0, 6, 0.0), "#1fa39b"),
         ("Star", shapes::star(c, 21.0, 9.0, 5, 0.0), "#f2c233"),
         ("Burst", shapes::star(c, 21.0, 15.0, 12, 0.0), "#e8743b"),
-        ("Arrow", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&arrow, true)), "#4a5a6a"),
+        ("Arrow", craft_geom::PathData::single(craft_geom::SubPath::polyline(&arrow, true)), "#4a5a6a"),
     ];
     let mut doc = Document::new(100.0, 100.0);
     for (name, path, hex) in shapes {
@@ -244,8 +244,8 @@ fn map_markers() -> SymbolLibrary {
     let pin: Vec<Point> = pin.iter().map(|&(x, y)| Point::new(x, y)).collect();
     let flag: Vec<Point> = flag.iter().map(|&(x, y)| Point::new(x, y)).collect();
     let markers = [
-        ("Pin", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pin, true)), "#e74c3c"),
-        ("Flag", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&flag, true)), "#3498db"),
+        ("Pin", craft_geom::PathData::single(craft_geom::SubPath::polyline(&pin, true)), "#e74c3c"),
+        ("Flag", craft_geom::PathData::single(craft_geom::SubPath::polyline(&flag, true)), "#3498db"),
         ("Crosshair", shapes::star(c, 20.0, 5.0, 4, 0.0), "#2c3e50"),
         ("Checkpoint", shapes::polygon(c, 18.0, 4, 0.0), "#27ae60"),
     ];
@@ -305,10 +305,10 @@ fn inventory_icons() -> SymbolLibrary {
     let potion: Vec<Point> = potion.iter().map(|&(x, y)| Point::new(x, y)).collect();
     let key: Vec<Point> = key.iter().map(|&(x, y)| Point::new(x, y)).collect();
     let icons = [
-        ("Sword", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&sword, true)), "#95a5a6"),
-        ("Shield", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&shield, true)), "#3498db"),
-        ("Potion", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&potion, true)), "#9b59b6"),
-        ("Key", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&key, true)), "#f1c40f"),
+        ("Sword", craft_geom::PathData::single(craft_geom::SubPath::polyline(&sword, true)), "#95a5a6"),
+        ("Shield", craft_geom::PathData::single(craft_geom::SubPath::polyline(&shield, true)), "#3498db"),
+        ("Potion", craft_geom::PathData::single(craft_geom::SubPath::polyline(&potion, true)), "#9b59b6"),
+        ("Key", craft_geom::PathData::single(craft_geom::SubPath::polyline(&key, true)), "#f1c40f"),
         ("Gem", shapes::polygon(c, 16.0, 6, 0.0), "#1abc9c"),
     ];
     let mut doc = Document::new(100.0, 100.0);
@@ -350,10 +350,10 @@ fn skill_icons() -> SymbolLibrary {
     let heal: Vec<Point> = heal.iter().map(|&(x, y)| Point::new(x, y)).collect();
     let buff: Vec<Point> = buff.iter().map(|&(x, y)| Point::new(x, y)).collect();
     let icons = [
-        ("Attack", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&attack, true)), "#e74c3c"),
-        ("Defend", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&defend, true)), "#3498db"),
-        ("Heal", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&heal, true)), "#2ecc71"),
-        ("Buff", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&buff, true)), "#f1c40f"),
+        ("Attack", craft_geom::PathData::single(craft_geom::SubPath::polyline(&attack, true)), "#e74c3c"),
+        ("Defend", craft_geom::PathData::single(craft_geom::SubPath::polyline(&defend, true)), "#3498db"),
+        ("Heal", craft_geom::PathData::single(craft_geom::SubPath::polyline(&heal, true)), "#2ecc71"),
+        ("Buff", craft_geom::PathData::single(craft_geom::SubPath::polyline(&buff, true)), "#f1c40f"),
         ("Ult", shapes::star(c, 18.0, 7.0, 8, 0.0), "#9b59b6"),
     ];
     let mut doc = Document::new(100.0, 100.0);

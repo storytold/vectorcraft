@@ -1,9 +1,9 @@
 //! Rich text editing: range edit/style commands, the Type tools through the session, area and
 //! on-path type from paths, Fit Headline, Convert To Area/Point Type.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextKind, TextObject};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -323,7 +323,8 @@ fn optical_set_format_clears_existing_pair_override() {
     let result = s.execute("text.setFormat", &json!({"ids": [id.0], "kerning": "optical"})).unwrap();
     assert_eq!(result["kerning"], "optical");
     let t = obj(&s, id);
-    assert!(t.runs.iter().all(|r| r.style.optical_kerning));
+    assert_eq!(t.plain_text(), "III");
+    assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.optical_kerning), "{:?}", t.runs);
     assert!(t.runs.iter().all(|r| r.style.kerning.is_none()), "choosing Optical clears the manual value");
 }
 
@@ -413,7 +414,7 @@ fn effective_auto_kerning_at_area_line_end_survives_unkerned_wrap() {
     let mut text = TextObject::point(Point::ZERO, "AV", style);
     let mut wrapping_pair = None;
     for width in 80..160 {
-        text.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, f64::from(width), 300.0)) };
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, f64::from(width), 300.0)) };
         let auto = vectorcraft_text::layout(db, &text);
         let mut trial = text.clone();
         vectorcraft_text::edit::style_range(&mut trial.runs, 0, 1, |st| st.kerning = Some(0.0));
@@ -488,8 +489,10 @@ fn char_style_range_past_u32_styles_nothing() {
     let mut s = session();
     let id = text(&mut s, "Hello world");
     s.execute("charStyle.new", &json!({"name": "Big", "attrs": {"size": 40.0}})).unwrap();
+    let before = obj(&s, id);
+    assert!(!before.runs.is_empty() && before.runs.iter().all(|r| r.style.size == 20.0 && r.style.style_name.is_none()), "{:?}", before.runs);
     s.execute("charStyle.apply", &json!({"name": "Big", "id": id.0, "start": 1u64 << 32, "end": (1u64 << 32) + 5})).unwrap();
-    assert!(obj(&s, id).runs.iter().all(|r| r.style.size == 20.0 && r.style.style_name.is_none()), "{:?}", obj(&s, id).runs);
+    assert_eq!(obj(&s, id), before, "no character is styled");
 }
 
 #[test]
@@ -1095,7 +1098,7 @@ fn the_touch_type_tool_drags_a_character() {
     let t = obj(&s, id);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let y = lay.glyphs.iter().find(|g| g.byte == 1).unwrap();
-    let at = t.xf * (y.origin + vectorcraft_geom::Vec2::new(y.advance / 2.0, -10.0));
+    let at = t.xf * (y.origin + craft_geom::Vec2::new(y.advance / 2.0, -10.0));
     click(&mut s, at.x, at.y);
     assert_eq!(s.doc().unwrap().selection.objects, vec![id], "the click selects the type");
     assert_eq!(s.tool_options(), json!({"id": id.0, "start": 1}));
@@ -1134,7 +1137,7 @@ fn touch_type_arrow_keys_nudge_the_selected_character() {
     let t = obj(&s, id);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let y = lay.glyphs.iter().find(|g| g.byte == 1).unwrap();
-    let at = t.xf * (y.origin + vectorcraft_geom::Vec2::new(y.advance / 2.0, -10.0));
+    let at = t.xf * (y.origin + craft_geom::Vec2::new(y.advance / 2.0, -10.0));
     click(&mut s, at.x, at.y);
     let before = glyph_pens(&s, id);
     s.tool_key(vectorcraft_tools::ToolKey::Right, Mods::default(), v).unwrap();
@@ -1854,7 +1857,7 @@ fn type_tool_click_reaches_the_inside_of_a_ligature() {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let g = lay.glyphs.iter().find(|g| g.len == 2).expect("f + i is one glyph");
     let (_, f) = g.carets[0];
-    let p = t.xf * (g.origin + vectorcraft_geom::Vec2::new(g.advance * f + 0.2, -10.0));
+    let p = t.xf * (g.origin + craft_geom::Vec2::new(g.advance * f + 0.2, -10.0));
     click(&mut s, p.x, p.y);
     assert_eq!(s.tool_options()["caret"], json!(1), "between the f and the i");
     key(&mut s, ToolKey::Right, Mods { shift: true, ..Default::default() });
@@ -2008,7 +2011,8 @@ fn the_eyedropper_styles_the_whole_story_that_select_all_selected() {
     let r = s.execute("appearance.copyFrom", &json!({"source": source})).unwrap();
     assert_eq!(r, json!({"ids": [a.0, b.0]}));
     for id in [a, b] {
-        assert!(obj(&s, id).runs.iter().all(|r| (r.style.size - 30.0).abs() < 1e-9), "every character of frame {} takes the size", id.0);
+        let runs = obj(&s, id).runs;
+        assert!(!runs.is_empty() && runs.iter().all(|r| (r.style.size - 30.0).abs() < 1e-9), "every character of frame {} takes the size", id.0);
     }
 }
 
@@ -2223,7 +2227,8 @@ fn a_type_step_keeps_a_story_that_left_the_edited_frame_selected() {
     let c = selected_story_moved_into_a_new_frame(&mut s, a, b);
     // Alt+Right steps the tracking of the selected text, not the kerning at a caret.
     key(&mut s, ToolKey::Right, Mods { alt: true, ..Mods::default() });
-    assert!(obj(&s, c).runs.iter().all(|r| r.style.tracking > 0.0), "every character of the story takes the step");
+    let runs = obj(&s, c).runs;
+    assert!(!runs.is_empty() && runs.iter().all(|r| r.style.tracking > 0.0), "every character of the story takes the step: {runs:?}");
     // A key that does nothing leaves it selected as well.
     key(&mut s, ToolKey::BracketLeft, Mods::default());
     assert!(third_frame_highlighted(&mut s));
@@ -2567,6 +2572,7 @@ fn convert_to_text_in_one_frame_leaves_the_other_frames() {
     let (ta, tb) = (obj(&s, a), obj(&s, b));
     assert_eq!(ta.plain_text(), in_a, "the first frame's text is as it was");
     assert!(ta.para_at(0).list.is_some(), "the first frame stays a list");
+    assert!(tb.paragraph_count() > 1, "{:?}", tb.plain_text());
     assert!((0..tb.paragraph_count()).all(|k| tb.para_at(k).list.is_none()), "the edited frame leaves its list");
     assert!(tb.plain_text().contains("\u{2022}\t"), "the edited frame holds its bullets as characters");
 }
@@ -2991,7 +2997,7 @@ fn touch_type_rtl_move_keeps_rotated_font_placement() {
 
 #[test]
 fn touch_type_rtl_moves_rotated_characters_in_aligned_and_transformed_text() {
-    use vectorcraft_geom::{Affine, Vec2};
+    use craft_geom::{Affine, Vec2};
     use vectorcraft_text::test_fonts::{RIGHT_TO_LEFT_OPTICAL_FAMILY, right_to_left_optical_font};
 
     vectorcraft_text::FontDb::global().add_font(right_to_left_optical_font().unwrap());
@@ -3765,7 +3771,7 @@ fn the_glyph_query_shapes_an_overflowing_character_in_its_paragraph_direction() 
 
         let boxed = create(&mut s, text, rtl, char_ltr, 30.0);
         let lay = vectorcraft_text::layout(db, &obj(&s, boxed));
-        assert!(lay.glyphs.iter().all(|g| g.byte < 2), "{text:?}: the second paragraph overflows");
+        assert!(!lay.glyphs.is_empty() && lay.glyphs.iter().all(|g| g.byte < 2), "{text:?}: only the first paragraph is laid out");
         let r = s.execute("text.glyphAlternates", &json!({"id": boxed.0, "start": at})).unwrap();
         assert_eq!(r["chosen"], json!(face.glyph_for(drawn)), "{text:?}: the glyph drawn when it fits");
     }

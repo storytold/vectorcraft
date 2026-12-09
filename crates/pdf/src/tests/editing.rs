@@ -2,10 +2,10 @@
 //! name) and checked against the pages it was written with.
 
 use craft::pdf::syntax::object::{Name, Object};
+use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::*;
 
