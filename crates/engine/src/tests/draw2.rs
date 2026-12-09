@@ -1760,6 +1760,94 @@ fn eraser_splits_shapes_and_lines() {
 }
 
 #[test]
+fn a_fixed_eraser_drag_keeps_its_cut_shape_with_fewer_anchors() {
+    use vectorcraft_pathops::{BoolOp, boolean};
+
+    let points: Vec<_> = (0..=210)
+        .map(|i| {
+            let y = f64::from(i);
+            (140.0 + 24.0 * (y / 33.0).sin(), 35.0 + y)
+        })
+        .collect();
+    let mut sampled = session();
+    rect(&mut sampled, 45.0, 55.0, 195.0, 165.0);
+    line(&mut sampled, 45.0, 235.0, 240.0, 235.0);
+    sampled.execute("select.none", &json!({})).unwrap();
+    sampled.execute("path.eraseRegion", &json!({"points": points, "size": 10})).unwrap();
+    let mut fitted = session();
+    let source = rect(&mut fitted, 45.0, 55.0, 195.0, 165.0);
+    let source_line = line(&mut fitted, 45.0, 235.0, 240.0, 235.0);
+    let original = path(&fitted, source);
+    let original_line = path(&fitted, source_line);
+    fitted.execute("select.none", &json!({})).unwrap();
+    drag(&mut fitted, "eraser", &points, Mods::default());
+
+    let cut = |s: &Session| -> PathData {
+        let pieces: Vec<_> = paths(s).into_iter().filter(|(_, p)| p.is_closed()).collect();
+        assert_eq!(pieces.len(), 2, "the eraser splits the rectangle in two");
+        assert!(pieces.iter().all(|(_, p)| p.subpaths.len() == 1), "neither piece gains holes");
+        PathData::new(pieces.into_iter().flat_map(|(_, p)| p.subpaths).collect())
+    };
+    let open_cut = |s: &Session| -> Vec<PathData> { paths(s).into_iter().map(|(_, p)| p).filter(|p| !p.is_closed()).collect() };
+    assert_eq!(open_cut(&sampled).len(), 2, "the sampled eraser splits the line in two");
+    assert_eq!(open_cut(&fitted), open_cut(&sampled), "the fitted region does not change the open outline cuts");
+    let sampled = cut(&sampled);
+    let result = cut(&fitted);
+    assert!(sampled.anchor_count() > 100, "the original journal command keeps the sampled cutter");
+    assert!(result.anchor_count() < sampled.anchor_count() / 4, "the fixed-tip gesture fits the curve");
+    assert_eq!(result.bounds(), sampled.bounds(), "the source's outer edges keep their positions");
+    let changed = boolean(&sampled, FillRule::NonZero, &result, FillRule::NonZero, BoolOp::Xor);
+    assert!(area(&changed) < 12.0, "the cut changed {} square points", area(&changed));
+    fitted.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(paths(&fitted), vec![(source, original), (source_line, original_line)], "undo restores the drawing");
+}
+
+#[test]
+fn eraser_fidelity_keeps_corners_loops_and_pressure_tips_sampled() {
+    let corner = (0..90).map(|i| json!([140, 25 + i])).chain((0..90).map(|i| json!([140 + i, 115]))).collect::<Vec<_>>();
+    let pressure = (0..90)
+        .map(|i| {
+            let x = f64::from(i);
+            json!([140.0 + 20.0 * (x / 20.0).sin(), 50.0 + 2.0 * x, x / 89.0])
+        })
+        .collect::<Vec<_>>();
+    let looping = (0..=180)
+        .map(|i| {
+            let angle = f64::from(i) * (std::f64::consts::TAU - 0.12) / 180.0;
+            json!([140.0 + 32.0 * angle.cos(), 140.0 + 32.0 * angle.sin()])
+        })
+        .collect::<Vec<_>>();
+    for (points, mode, variation, keeps_island) in [(corner, "fixed", 0, false), (looping, "fixed", 0, true), (pressure, "pressure", 8, false)] {
+        let cut = |p: &serde_json::Value| {
+            let mut s = session();
+            rect(&mut s, 45.0, 55.0, 195.0, 165.0);
+            s.execute("path.eraseRegion", p).unwrap();
+            paths(&s)
+        };
+        let mut request = json!({"points": points, "size": 16, "sizeMode": mode, "sizeVariation": variation});
+        let sampled = cut(&request);
+        if keeps_island {
+            assert_eq!(sampled.len(), 2, "the nearly closed sweep leaves an island");
+            assert!(sampled.iter().any(|(_, p)| p.subpaths.len() == 2), "the outer piece keeps its hole");
+        }
+        request["fidelity"] = json!(0.03125);
+        assert_eq!(cut(&request), sampled, "{mode}: fidelity leaves the sampled cut unchanged");
+    }
+}
+
+#[test]
+fn eraser_refuses_out_of_range_fidelity_before_cutting() {
+    let mut s = session();
+    let id = rect(&mut s, 45.0, 55.0, 195.0, 165.0);
+    let original = path(&s, id);
+    for fidelity in [json!(0), json!(-0.01), json!(0.1), json!("bad")] {
+        let error = s.execute("path.eraseRegion", &json!({"points": [[140, 35], [140, 245]], "fidelity": fidelity})).unwrap_err();
+        assert!(error.to_string().contains("fidelity"), "{error}");
+        assert_eq!(paths(&s), vec![(id, original.clone())], "a refused fidelity leaves the source untouched");
+    }
+}
+
+#[test]
 fn eraser_removes_small_shape_entirely() {
     let mut s = session();
     rect(&mut s, 100.0, 100.0, 4.0, 4.0);

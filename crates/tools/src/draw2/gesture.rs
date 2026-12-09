@@ -43,7 +43,7 @@ use vectorcraft_brush::{BristleShape, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_pathops as po;
 
-use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
+use super::{ERASER_MAX_FIT_TOLERANCE, FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;
 use crate::{Action, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 use area::{AreaKey, AreaPreview};
@@ -1656,9 +1656,10 @@ impl GestureTool {
                     "mergeOnlySelection": self.merge_only_selection
                 }),
             )],
-            "eraser" => vec![Action::Exec(
-                "path.eraseRegion".into(),
-                json!({
+            // The bounded drag preview follows the samples, as for the Blob Brush. The fixed-tip
+            // filled cut can fit its cutter more closely at higher zoom when it commits.
+            "eraser" => {
+                let mut params = json!({
                     "points": self.stroke_json(),
                     "size": self.size,
                     "sizeMode": self.size_mode.id(),
@@ -1669,8 +1670,12 @@ impl GestureTool {
                     "roundness": self.roundness,
                     "roundnessMode": self.roundness_mode.id(),
                     "roundnessVariation": self.roundness_variation
-                }),
-            )],
+                });
+                if self.tip_modes().iter().all(|mode| *mode == Variation::Fixed) {
+                    params["fidelity"] = json!(fit_tolerance(cx, 0.125).min(ERASER_MAX_FIT_TOLERANCE));
+                }
+                vec![Action::Exec("path.eraseRegion".into(), params)]
+            }
             "knife" if pts.len() >= 2 => vec![Action::Exec("path.knife".into(), json!({"points": points_json(pts)}))],
             "smooth" if pts.len() >= 2 && has_selected_smooth_path(cx) => {
                 vec![Action::Exec(

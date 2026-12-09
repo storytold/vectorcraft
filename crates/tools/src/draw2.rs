@@ -39,6 +39,9 @@ pub const MIN_FIT_TOLERANCE: f64 = MIN_FIDELITY / 640.0;
 /// A change to either range changes this bound with it.
 pub const MAX_FIT_TOLERANCE: f64 = 100.0 / 0.0313;
 
+/// The coarsest document-space fit for a fixed Eraser cutter, equal to the closest Simplify slider setting.
+pub const ERASER_MAX_FIT_TOLERANCE: f64 = 1.0 / 32.0;
+
 /// The lowest Fidelity (screen pixels) the Smooth tool takes.
 pub const SMOOTH_MIN_FIDELITY: f64 = 0.05;
 
