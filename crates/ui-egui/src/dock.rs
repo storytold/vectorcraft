@@ -149,6 +149,8 @@ struct BodyInputs {
     color_options: craft::color_ui::ui::ColorPanelState,
     /// Options shared with the Stroke popover, including the last disabled dash pattern.
     stroke_options: (bool, bool, Option<(Vec<f64>, bool)>),
+    /// The Glyphs category can change without a command when the canvas opens its alternates.
+    glyphs_category: Option<String>,
     /// The browser state shared with a paint chip's Swatches popover. `None` for every panel but Swatches: no other
     /// body reads it.
     swatches: Option<panels::swatches::BodyInputs>,
@@ -184,6 +186,7 @@ impl BodyInputs {
             layers_options: app.ui.layers_panel.clone(),
             color_options: app.ui.color_panel,
             stroke_options: (app.ui.stroke_panel.hide_options, app.ui.stroke_panel.scale_linked, app.ui.stroke_panel.dash_last.clone()),
+            glyphs_category: (id == "glyphs").then(|| app.ui.glyphs_panel.category.clone()),
             swatches: swatches.then(|| panels::swatches::BodyInputs::of(app)),
             swatch_libraries_open: swatches.then(|| panels::library_panel::any_open::<panels::swatches::SwatchLibraries>(&app.ui)),
             font_preview: app.font_preview_owner.is_some(),
