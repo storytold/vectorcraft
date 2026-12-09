@@ -363,7 +363,7 @@ fn a_command_asks_for_a_file_and_goes_on_with_the_answer() {
     let rows: [(&str, PickKind, Answer, Then); 3] = [
         (
             "file.open",
-            PickKind::Open,
+            PickKind::OpenMany,
             |p| p.answer(&["/art/a.svg"]),
             |app, _| {
                 assert_eq!(app.session.documents().len(), 2);
@@ -847,7 +847,8 @@ fn file_open_opens_each_picked_file_in_its_own_tab() {
     assert_eq!(document_paths(&app), [Some("/art/b.svg".to_string()), Some("/art/a.svg".to_string())]);
 }
 
-/// A picked file that can't be read is reported for that file, and the files picked with it still open.
+/// A picked file that can't be read is reported for that file, and the files picked after it open
+/// once the message is closed.
 #[test]
 fn file_open_reports_an_unreadable_file_and_opens_the_others() {
     let mut app = app();
@@ -856,12 +857,16 @@ fn file_open_reports_an_unreadable_file_and_opens_the_others() {
     asks(&mut app, "file.open");
     picker.answer(&["/art/a.svg", "/art/gone.svg", "/art/c.svg"]);
     settle(&mut app);
-    assert_eq!(document_paths(&app), [Some("/art/a.svg".to_string()), Some("/art/c.svg".to_string())]);
     assert_eq!(
         crate::dialogs::confirm::open_message(&app),
         Some(("Can't open “gone.svg”.".to_string(), "no such file".to_string())),
         "a dialog names the file that failed"
     );
+    assert_eq!(document_paths(&app), [Some("/art/a.svg".to_string())], "the next file waits for the message to close");
+    let message = top(&app);
+    answer_dialog(&mut app, message, &[], true);
+    crate::opening::poll(&mut app);
+    assert_eq!(document_paths(&app), [Some("/art/a.svg".to_string()), Some("/art/c.svg".to_string())]);
 }
 
 /// Save Changes' Save, answered by its Save panel, saves and closes the document it asked about,

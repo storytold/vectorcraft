@@ -786,11 +786,19 @@ fn a_page_the_field_refuses_on_tab_places_the_page_it_restores() {
 /// file's Import PDF dialog opens once the first one's OK has opened it, and both files open (#11373).
 #[test]
 fn pdfs_picked_together_ask_for_their_pages_in_turn() {
+    // The files exist on disk: the pages placed from them link to them, and a missing link would ask
+    // a question of its own before the next file opens.
+    let base = std::env::temp_dir().join(format!("vc-pdfs-picked-together-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let (one, two) = (base.join("one.pdf"), base.join("two.pdf"));
+    std::fs::write(&one, three_pages()).unwrap();
+    std::fs::write(&two, three_pages()).unwrap();
+    let (one, two) = (one.to_string_lossy().into_owned(), two.to_string_lossy().into_owned());
     let mut app = app();
-    app.services.read = Some(Box::new(|_: &str| Ok(three_pages())));
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
     let picker = crate::tests::picks::scripted(&mut app);
     crate::tests::picks::asks(&mut app, "file.open");
-    picker.answer(&["/art/one.pdf", "/art/two.pdf"]);
+    picker.answer(&[&one, &two]);
     let ui = ctx(&app);
     crate::tests::picks::poll(&mut app, &ui);
     assert!(is_open(&app), "the first file asks for its pages");
@@ -798,7 +806,11 @@ fn pdfs_picked_together_ask_for_their_pages_in_turn() {
     confirm(&mut app).unwrap();
     crate::opening::poll(&mut app);
     assert!(is_open(&app), "the second file asks once the first opened");
+    assert!(app.opening.queued.is_empty());
     confirm(&mut app).unwrap();
-    let paths: Vec<Option<String>> = app.session.documents().iter().map(|d| d.path.clone()).collect();
-    assert_eq!(paths[1..], [Some("/art/one.pdf".to_string()), Some("/art/two.pdf".to_string())]);
+    let _ = std::fs::remove_dir_all(&base);
+    // A PDF opens as a new, unsaved document named after its file.
+    let titles: Vec<String> = app.session.documents().iter().map(|d| d.title()).collect();
+    assert_eq!(titles.len(), 3, "{titles:?}");
+    assert!(titles[1].starts_with("one") && titles[2].starts_with("two"), "{titles:?}");
 }

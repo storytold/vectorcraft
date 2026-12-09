@@ -2072,10 +2072,12 @@ fn files_picked_together_in_a_dialog_automation_opened_stay_automations() {
     assert!(app.file_dialog_open(), "{r}");
     picker.answer(&[&s(one.clone()), &s(two.clone())]);
     super::picks::poll(&mut app, &ctx);
-    assert!(waiting(&app, first) && !waiting(&app, second), "the second file waits for the first one's question");
-    assert_eq!(app.opening.queued.len(), 1);
+    // The approval asks about the first file; the second is still queued, not yet opened.
+    assert!(waiting(&app, first));
+    assert_eq!(app.opening.queued.len(), 1, "the second file waits for the first one's question");
     assert_eq!(request(&mut app, &tx, "ui.dialog.cancel", json!({}))["ok"], true);
     crate::opening::poll(&mut app);
+    assert!(app.opening.queued.is_empty(), "the second file opens once the first one's question is answered");
     assert!(waiting(&app, second), "{:?}", app.ui.status);
     assert_eq!(install_origin(&app), Some(InstallOrigin::Automation), "the file that waited is still automation's");
     let _ = std::fs::remove_dir_all(base);
