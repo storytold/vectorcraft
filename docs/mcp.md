@@ -13153,6 +13153,11 @@ centered where the view was and goes where new art went (the current layer, the 
 Inside drew into), and Paste in Front and Paste in Back paste next
 to the objects selected when it was given (a second paste given before the first is pasted goes next to the first).
 A Copy or Cut made meanwhile keeps the internal clipboard it made. `edit.paste*` over MCP and scripts reads the bitmap at once.
+When another app's copy is on the clipboard but can't be read (a bitmap over the size limit or one that can't be
+decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste pastes
+nothing, not the internal clipboard, records no undo step, and the status bar
+shows `Couldn't paste from the clipboard: what was copied could not be read`. When the picture's address is on the
+clipboard beside it, the address pastes as text instead.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, EventClipboard, Flavor};
+use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, EventClipboard, Flavor, TryLaterRead};
 use craft_image_codecs::Format::{Bmp, Png, Tiff};
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_engine::Session;
@@ -202,14 +202,16 @@ fn a_file_read_off_the_ui_thread_places_as_one_read_at_once() {
 }
 
 /// Another app's bitmap on the system clipboard, and the text beside it, read as the desktop
-/// hosts read them: with `converts`, the bitmap as the work that makes its flavour
-/// (read later, `None`: it can't be made), which notes the thread it runs
-/// on in `thread`. The work of each read waits for its entry of `holds` to send, when it has
-/// one.
+/// hosts read them: with `converts`, the bitmap as the work that makes its flavour (read later),
+/// which notes the thread it runs on in `thread`. With no bitmap the work finds nothing to paste,
+/// as when the clipboard turns out to hold the copy made here, or with `fails` fails, as when the
+/// picture another app copied can't be read. The work of each read waits for its entry of `holds`
+/// to send, when it has one.
 struct OtherApps {
     bitmap: Option<Flavour>,
     text: Option<Flavour>,
     converts: bool,
+    fails: bool,
     thread: Arc<Mutex<Option<String>>>,
     holds: Vec<Option<std::sync::mpsc::Receiver<()>>>,
 }
@@ -224,7 +226,7 @@ impl ClipboardBackend for OtherApps {
         Ok(0)
     }
     fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
-        Ok(self.read_later(mimes, limit)?.and_then(|read| read()))
+        self.try_read_later(mimes, limit)?.map_or(Ok(None), |read| read())
     }
     fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
         Ok(None)
@@ -235,18 +237,21 @@ impl ClipboardBackend for OtherApps {
     fn has(&mut self, mimes: &[&str]) -> bool {
         mimes.contains(&BITMAP) || (mimes.contains(&TEXT) && self.text.is_some())
     }
-    fn read_later(&mut self, mimes: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+    fn read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Box<dyn FnOnce() -> Option<Flavor> + Send>>, ClipboardError> {
+        Ok(self.try_read_later(mimes, limit)?.map(|read| Box::new(move || read().ok().flatten()) as Box<dyn FnOnce() -> Option<Flavor> + Send>))
+    }
+    fn try_read_later(&mut self, mimes: &[&str], _: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
         if mimes.contains(&TEXT)
             && let Some(text) = self.text.clone()
         {
-            return Ok(Some(Box::new(move || Some(platform(text))) as Later));
+            return Ok(Some(Box::new(move || Ok(Some(platform(text)))) as TryLaterRead));
         }
         if !mimes.contains(&BITMAP) {
             return Ok(None);
         }
-        let (bitmap, thread) = (self.bitmap.clone(), self.thread.clone());
+        let (bitmap, thread, fails) = (self.bitmap.clone(), self.thread.clone(), self.fails);
         if !self.converts {
-            return Ok(bitmap.map(|b| Box::new(move || Some(platform(b))) as Later));
+            return Ok(bitmap.map(|b| Box::new(move || Ok(Some(platform(b)))) as TryLaterRead));
         }
         let hold = if self.holds.is_empty() { None } else { self.holds.remove(0) };
         Ok(Some(Box::new(move || {
@@ -255,13 +260,21 @@ impl ClipboardBackend for OtherApps {
                 let _ = hold.recv();
             }
             *thread.lock().unwrap() = std::thread::current().name().map(str::to_string);
-            bitmap.map(platform)
-        }) as Later))
+            if fails {
+                return Err(ClipboardError::Other("the bitmap can't be converted".into()));
+            }
+            Ok(bitmap.map(platform))
+        }) as TryLaterRead))
     }
 }
 
-/// A clipboard read whose slow part runs off the UI thread.
+/// A test backend's work for [`ClipboardBackend::read_later`].
 type Later = Box<dyn FnOnce() -> Option<Flavor> + Send>;
+
+/// `read`'s work as [`ClipboardBackend::try_read_later`] gives it, for a backend whose work does not fail.
+fn later_as_try(read: Result<Option<Later>, ClipboardError>) -> Result<Option<TryLaterRead>, ClipboardError> {
+    Ok(read?.map(|work| Box::new(move || Ok(work())) as TryLaterRead))
+}
 
 /// No clipboard of the system's, as an app without a host clipboard has: copies stay inside the app.
 fn no_system_clipboard(app: &mut VectorcraftApp) {
@@ -274,7 +287,7 @@ fn pasting_app(background: bool, bitmap: Option<Flavour>, text: Option<&str>, co
     let thread = Arc::new(Mutex::new(None));
     let mut app = app(background);
     let text = text.map(|t| Flavour { mime: TEXT, data: t.as_bytes().to_vec() });
-    app.clipboard = Clipboard::new(OtherApps { bitmap, text, converts, thread: thread.clone(), holds: vec![] });
+    app.clipboard = Clipboard::new(OtherApps { bitmap, text, converts, fails: false, thread: thread.clone(), holds: vec![] });
     let v = app.view_mut().unwrap();
     (v.center, v.fitted) = (craft_geom::Point::new(250.0, 180.0), true);
     (app, thread)
@@ -330,31 +343,48 @@ fn a_bitmap_the_user_pastes_is_read_off_the_ui_thread() {
     }
 }
 
-/// A bitmap that can't be read reports as at once and pastes nothing; one the host can't
-/// convert pastes the internal clipboard as it is, or the address beside it as text, as at
-/// once.
+/// A bitmap that can't be decoded reports as at once and pastes nothing. A picture the host can't
+/// read (`fails`) reports the same and pastes nothing either, not the square copied here, and
+/// records no undo step; with its address beside it, the address pastes as text. A read that finds
+/// nothing from another app pastes the internal clipboard as it is. Each as at once.
 #[test]
 fn a_pasted_bitmap_that_cant_be_read_off_the_ui_thread_reports_as_at_once() {
     let url = "https://example.com/images/cat.png";
-    let cases = [(Some(Flavour { mime: PNG, data: b"not a picture".to_vec() }), None, false), (None, None, true), (None, Some(url), true)];
-    for (bitmap, text, converts) in cases {
+    let not_a_picture = Some(Flavour { mime: PNG, data: b"not a picture".to_vec() });
+    let cases = [(not_a_picture, None, false, false), (None, None, true, false), (None, None, true, true), (None, Some(url), true, true)];
+    for (bitmap, text, converts, fails) in cases {
         let (mut at_once, _) = pasting_app(false, bitmap.clone(), text, converts);
-        let (mut app, _) = pasting_app(true, bitmap, text, converts);
+        let (mut app, _) = pasting_app(true, bitmap.clone(), text, converts);
+        let mut before = vec![];
         for app in [&mut at_once, &mut app] {
+            let held = text.map(|t| Flavour { mime: TEXT, data: t.as_bytes().to_vec() });
+            let clip = OtherApps { bitmap: bitmap.clone(), text: held, converts, fails, thread: Arc::new(Mutex::new(None)), holds: vec![] };
+            app.clipboard = Clipboard::new(clip);
             app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
             app.run("edit.copy", json!({})).unwrap();
+            let copied = app.session.clipboard.clone();
+            let (doc, selection, undo, _) = state(app);
+            before.push((doc, selection, undo));
             crate::menus::invoke(app, "edit.paste", json!({}));
             assert_eq!(app.placing.pending.len(), usize::from(app.placing.off_the_ui_thread));
             placed(app);
+            if fails && text.is_none() {
+                assert!(app.session.clipboard == copied, "the internal clipboard is kept");
+            }
         }
         assert_eq!(app.ui.status, at_once.ui.status);
-        assert!(state(&app) == state(&at_once), "text: {text:?}, converts: {converts}");
+        assert!(state(&app) == state(&at_once), "text: {text:?}, converts: {converts}, fails: {fails}");
         let st = app.session.doc().unwrap();
         let pasted = st.selection.objects.first().and_then(|id| st.doc.node(*id)).map(|n| &n.kind);
-        match (text, converts) {
-            (Some(_), _) => assert!(matches!(pasted, Some(vectorcraft_doc::NodeKind::Text(_))), "the address is pasted as text"),
-            (None, true) => assert!(matches!(pasted, Some(vectorcraft_doc::NodeKind::Path { .. })), "the copied square is pasted"),
-            (None, false) => assert!(app.ui.status.starts_with("Couldn't paste from the clipboard: "), "{}", app.ui.status),
+        match (text, converts, fails) {
+            (Some(_), _, _) => assert!(matches!(pasted, Some(vectorcraft_doc::NodeKind::Text(_))), "the address is pasted as text"),
+            (None, true, true) => {
+                assert_eq!(app.ui.status, "Couldn't paste from the clipboard: what was copied could not be read");
+                let (doc, selection, undo, _) = state(&app);
+                assert!((doc, selection, undo) == before[1], "nothing is pasted and no undo step is recorded");
+            }
+            (None, true, false) => assert!(matches!(pasted, Some(vectorcraft_doc::NodeKind::Path { .. })), "the copied square is pasted"),
+            (None, false, _) => assert!(app.ui.status.starts_with("Couldn't paste from the clipboard: "), "{}", app.ui.status),
         }
     }
 }
@@ -381,6 +411,9 @@ impl ClipboardBackend for Occupied {
     }
     fn read_later(&mut self, _: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
         Err(ClipboardError::Busy)
+    }
+    fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        later_as_try(self.read_later(mimes, limit))
     }
 }
 
@@ -444,6 +477,9 @@ impl ClipboardBackend for OpenedAfterTheBitmap {
         let bitmap = self.bitmap.clone();
         Ok(Some(Box::new(move || Some(platform(bitmap))) as Later))
     }
+    fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        later_as_try(self.read_later(mimes, limit))
+    }
 }
 
 /// A Paste the user gives that has asked for another app's bitmap pastes it when another app
@@ -501,6 +537,9 @@ impl ClipboardBackend for PictureNameAfterTheBitmap {
         self.bitmap_requested = true;
         let bitmap = self.bitmap.clone();
         Ok(Some(Box::new(move || bitmap.map(platform)) as Later))
+    }
+    fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        later_as_try(self.read_later(mimes, limit))
     }
 }
 
@@ -570,6 +609,9 @@ impl ClipboardBackend for OpenedAfterThePictureName {
         let text = Flavour { mime: TEXT, data: b"https://example.com/picture.png".to_vec() };
         Ok(Some(Box::new(move || Some(platform(text))) as Later))
     }
+    fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        later_as_try(self.read_later(mimes, limit))
+    }
 }
 
 /// A Paste the user gives fails with a busy message and leaves the document unchanged when the
@@ -637,6 +679,7 @@ fn a_failed_bitmap_paste_keeps_the_document_the_user_switched_to() {
         bitmap: Some(Flavour { mime: PNG, data: b"not a picture".to_vec() }),
         text: None,
         converts: true,
+        fails: false,
         thread: Arc::new(Mutex::new(None)),
         holds: vec![Some(hold)],
     };
@@ -690,6 +733,7 @@ fn a_paste_queued_after_a_failed_bitmap_uses_the_original_selection() {
             bitmap: Some(Flavour { mime: PNG, data: b"not a picture".to_vec() }),
             text: None,
             converts: true,
+            fails: false,
             thread: Arc::new(Mutex::new(None)),
             holds: vec![Some(hold)],
         });
@@ -1120,7 +1164,7 @@ fn a_paste_given_while_a_pasted_bitmap_is_read_waits_for_it() {
         let (mut app, _) = pasting_app(true, None, None, true);
         let (go, hold) = channel();
         let bitmap = Some(Flavour { mime: PNG, data: picture(Png, 60, 40) });
-        let clip = OtherApps { bitmap, text: None, converts: true, thread: Arc::new(Mutex::new(None)), holds: vec![Some(hold)] };
+        let clip = OtherApps { bitmap, text: None, converts: true, fails: false, thread: Arc::new(Mutex::new(None)), holds: vec![Some(hold)] };
         app.clipboard = Clipboard::new(clip);
         crate::menus::invoke(&mut app, "edit.paste", json!({}));
         assert_eq!(app.placing.pending.len(), 1);
@@ -1128,7 +1172,7 @@ fn a_paste_given_while_a_pasted_bitmap_is_read_waits_for_it() {
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
         app.run("edit.copy", json!({})).unwrap();
         let text = text.map(|t| Flavour { mime: TEXT, data: t.as_bytes().to_vec() });
-        let clip = OtherApps { bitmap: None, text: text.clone(), converts: false, thread: Arc::new(Mutex::new(None)), holds: vec![] };
+        let clip = OtherApps { bitmap: None, text: text.clone(), converts: false, fails: false, thread: Arc::new(Mutex::new(None)), holds: vec![] };
         app.clipboard = Clipboard::new(clip);
         crate::menus::invoke(&mut app, "edit.paste", json!({}));
         let second = app.session.clipboard.clone();
@@ -1201,7 +1245,7 @@ fn a_second_paste_in_front_follows_the_first() {
         let (go, hold) = channel();
         let thread = Arc::new(Mutex::new(None));
         let bitmap = Some(Flavour { mime: PNG, data: picture(Png, 60, 40) });
-        app.clipboard = Clipboard::new(OtherApps { bitmap, text: None, converts: true, thread, holds: vec![None, Some(hold)] });
+        app.clipboard = Clipboard::new(OtherApps { bitmap, text: None, converts: true, fails: false, thread, holds: vec![None, Some(hold)] });
         let rect =
             |app: &mut VectorcraftApp, x: u32| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
         let (a, b) = (rect(&mut app, 10), rect(&mut app, 40));
@@ -1233,7 +1277,7 @@ fn a_paste_beside_a_finished_picture_does_not_follow_another_chain() {
     let (mut app, _) = pasting_app(true, None, None, true);
     let (go, hold) = channel();
     let bitmap = Some(Flavour { mime: PNG, data: picture(Png, 60, 40) });
-    let clip = OtherApps { bitmap, text: None, converts: true, thread: Arc::new(Mutex::new(None)), holds: vec![None, Some(hold)] };
+    let clip = OtherApps { bitmap, text: None, converts: true, fails: false, thread: Arc::new(Mutex::new(None)), holds: vec![None, Some(hold)] };
     app.clipboard = Clipboard::new(clip);
     let rect =
         |app: &mut VectorcraftApp, x: u32| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
@@ -1262,7 +1306,7 @@ fn pastes_in_two_documents_follow_their_own() {
     let (mut app, _) = pasting_app(true, None, None, true);
     let (go, hold) = channel();
     let bitmap = Some(Flavour { mime: PNG, data: picture(Png, 60, 40) });
-    let clip = OtherApps { bitmap, text: None, converts: true, thread: Arc::new(Mutex::new(None)), holds: vec![None, Some(hold)] };
+    let clip = OtherApps { bitmap, text: None, converts: true, fails: false, thread: Arc::new(Mutex::new(None)), holds: vec![None, Some(hold)] };
     app.clipboard = Clipboard::new(clip);
     let rect =
         |app: &mut VectorcraftApp, x: u32| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
