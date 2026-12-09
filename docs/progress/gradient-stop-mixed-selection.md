@@ -1,0 +1,1 @@
+The gradient stop popover edits each selected gradient's stop independently for color drags, swatch picks, color mode changes, opacity and location. Each gradient keeps its other stop fields, placement and appearance rows. A multi-object edit creates one undo step. The mode menu edits the popover's selected stop or point when the selection contains different paints.

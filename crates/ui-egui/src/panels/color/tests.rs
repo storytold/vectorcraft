@@ -550,6 +550,8 @@ fn a_color_drag_keeps_recoloring_the_stop_a_preview_shows() {
     let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
     app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
     app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let before = crate::panels::current_paints(&app).0;
+    let undo = app.session.active().unwrap().history.undo.len();
     app.begin_interaction("Gradient").unwrap();
     let moved = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.75, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
     app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
@@ -562,4 +564,7 @@ fn a_color_drag_keeps_recoloring_the_stop_a_preview_shows() {
     let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("the fill is not a gradient") };
     let hexes: Vec<String> = g.gradient.stops.iter().map(|s| s.color.to_hex()).collect();
     assert_eq!(hexes, ["#808080", "#0000ff", "#000000"], "stop 0 keeps its color and the moved stop takes the final color");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(crate::panels::current_paints(&app).0, before);
 }

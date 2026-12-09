@@ -669,9 +669,50 @@ pub(crate) fn set_stops_keeping_models(app: &mut VectorcraftApp, stops: &[Gradie
     write_stops(app, json!({ "stops": stops_json(stops), "keepModel": true }), select, phase);
 }
 
+/// Edit one stop on each targeted paint, selecting `select` when the gesture ends.
+pub(crate) fn edit_stop(app: &mut VectorcraftApp, index: usize, mut patch: Value, keep_model: bool, select: Option<usize>, phase: Live) {
+    patch["index"] = json!(index);
+    let params = json!({"stop": patch, "keepModel": keep_model, "stroke": !app.session.fill_active});
+    let previous = app.session.previews_stop().then(|| app.session.active()?.interaction.as_ref()?.preview.clone()).flatten();
+    if let Some((command, previous)) = previous {
+        let mut batch = if command == "command.batch" { previous.clone() } else { json!({}) };
+        let mut commands = if command == "command.batch" {
+            previous["commands"].as_array().cloned().unwrap_or_default()
+        } else {
+            vec![json!({"command": command, "params": previous})]
+        };
+        let fields = |params: &Value| {
+            let mut fields = params.clone();
+            if let Some(stop) = fields.get_mut("stop").and_then(Value::as_object_mut) {
+                for (key, value) in stop {
+                    if key != "index" {
+                        *value = Value::Null;
+                    }
+                }
+            }
+            fields
+        };
+        if commands.last().is_some_and(|last| {
+            last["command"] == "paint.editGradient" && last["params"].get("stop").is_some() && fields(&last["params"]) == fields(&params)
+        }) {
+            commands.pop();
+        }
+        commands.push(json!({"command": "paint.editGradient", "params": params}));
+        batch["commands"] = json!(commands);
+        live_run(app, "Gradient", "command.batch", batch, phase);
+        select_written_stop(app, select, phase);
+    } else {
+        write_stops(app, params, select, phase);
+    }
+}
+
 /// Edit the stops with `params` (live while dragging) and, once released, select stop `select`.
 fn write_stops(app: &mut VectorcraftApp, params: Value, select: Option<usize>, phase: Live) {
     edit(app, params, phase);
+    select_written_stop(app, select, phase);
+}
+
+fn select_written_stop(app: &mut VectorcraftApp, select: Option<usize>, phase: Live) {
     if phase == Live::Released
         && let Some(i) = select
         && app.session.selected_stop() != Some(i)
