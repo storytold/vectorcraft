@@ -12491,9 +12491,11 @@ An overhanging background or a group crossing an edge can go with its artboard.
 `artboard.copy`, `artboard.cut`, `artboard.duplicate`, `artboard.move` (with and without `copy`), and
 `artboard.setProps` with `moveArt` or `scaleArt` use these rules. Artboard tool drags use the same rules. Smart Guides
 keep the original artwork as a snap target during Alt-copy and exclude artwork carried by the moving artboards
-during a move. When `lockedAndHidden` is false (Move Locked and Hidden Artwork with Artboard is off), a move, cut,
-or resize with `scaleArt` leaves artwork that also overlaps another locked artboard in place. A copy can take that
-artwork.
+during a move. When `lockedAndHidden` is false (Move Locked and Hidden Artwork with Artboard is off), locked or hidden
+objects and layers stay in place even if they lie wholly inside the active artboard. With that setting off, a move,
+cut, or resize with `scaleArt` leaves artwork that also overlaps another locked artboard in place. A copy can take
+that artwork. Newly drawn or pasted art on a locked artboard is exempt from the locked-artboard rule while it stays
+selected and can go with another unlocked artboard if it meets the ownership and artwork rules above.
 `artboard.move {copy: true, moveArt: true}` is the Artboard tool's Alt-drag. `artboard.duplicate` and `artboard.move`
 also move the pattern tiles of the copies when `patterns` is true (default: prefs `transformPatternTiles`);
 `edit.paste` leaves the tiles of a pasted artboard's art where they were.
