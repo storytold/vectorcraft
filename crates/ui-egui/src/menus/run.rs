@@ -13,7 +13,7 @@ use crate::i18n::LangExt as _;
 
 /// Zoom In (`up`) and Zoom Out: the next zoom stop, the selection in the middle (Selection & Anchor Display › Zoom to
 /// Selection), eased from the view before. The keyboard's own path: it does not wait for a tool edit to finish.
-pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool) -> Result<Value, String> {
+pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool, ease: bool) -> Result<Value, String> {
     let print = app.print_ppi();
     let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
     let before = app.view().copied();
@@ -28,7 +28,8 @@ pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool) -> Result<Value, Str
         }
         None => Err("no document".into()),
     };
-    if let Some(before) = before
+    if ease
+        && let Some(before) = before
         && app.view().is_some_and(|v| v.zoom != before.zoom || v.center != before.center)
     {
         app.ease_view(before);
@@ -498,7 +499,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
     };
     let r = match id {
         "view.snapToPoint" => flag(&mut app.ui.view.snap_to_point),
-        "view.zoomIn" | "view.zoomOut" => zoom_view(app, id == "view.zoomIn"),
+        "view.zoomIn" | "view.zoomOut" => zoom_view(app, id == "view.zoomIn", false),
         "view.setZoom" => {
             let print = app.print_ppi();
             let (zoom, center) = match opt_number(p, "zoom").and_then(|z| Ok((z, opt_point(p, "center")?))) {

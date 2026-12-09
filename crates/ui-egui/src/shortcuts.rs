@@ -132,7 +132,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     // The keyboard's zoom is the view's own: it does not wait for a tool edit to finish, as a menu pick does.
     if fired.source == FireSource::Key && matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut") {
-        if let Err(e) = crate::menus::run::zoom_view(app, command.id == "view.zoomIn") {
+        if let Err(e) = crate::menus::run::zoom_view(app, command.id == "view.zoomIn", true) {
             app.status(e);
         }
         return;

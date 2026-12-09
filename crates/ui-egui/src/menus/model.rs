@@ -136,11 +136,6 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (&app.ui.open_panel, std::sync::Arc::as_ptr(&app.ui.dock_workspace).addr(), app.ui.dock_workspace.revision()).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
     (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open).hash(&mut h);
-    // A dialog that keeps the document canvas open for a live preview enables Zoom In and Zoom Out; one that covers
-    // it disables them, so the key stage leaves their chords to the dialog. Only a dialog changes it, and the palette
-    // keeps the rows available for the window underneath.
-    let canvas_reach = app.any_dialog_open() && !app.ui.palette_open && app.ui_ctx.as_ref().is_some_and(crate::shortcuts::canvas_zoom_reachable);
-    canvas_reach.hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
     hash_listed_names(&app.ui, &mut h);
     let fonts = vectorcraft_text::FontDb::global();
