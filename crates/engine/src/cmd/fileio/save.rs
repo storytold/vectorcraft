@@ -14,8 +14,8 @@ use vectorcraft_doc::Document;
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, Loaded, encode_all, file_stem, format, format_for_name, load, read_file, with_compression_pref,
-    write_encoded,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, encode_all, file_stem, format, format_for_name, load_with, read_file,
+    with_compression_pref, write_encoded,
 };
 use crate::{DocState, Prefs};
 
@@ -1379,9 +1379,12 @@ fn can_revert(s: &Session) -> std::result::Result<(), String> {
 /// is), then replace the document in its tab.
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let index = s.active_index().ok_or(crate::EngineError::NoDocument)?;
-    let path = s.doc()?.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
+    let st = s.doc()?;
+    let path = st.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
+    let svg_open_sizing = st.svg_open_sizing;
     let bytes = read_file(&path).map_err(|e| super::access::naming_in_error(e, &path))?;
-    let Loaded { mut doc, native_pdf_compatible, .. } = load(&path, &bytes)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let opts = LoadOptions { svg_sizing: svg_open_sizing, ..Default::default() };
+    let Loaded { mut doc, native_pdf_compatible, .. } = load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     doc.template = false;
     // The color management policies apply as when the file is opened.
     let (notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
@@ -1389,11 +1392,13 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let uid = s.doc()?.uid;
     crate::cmd::recovery::forget(s, uid);
     s.replace_document(index, doc);
+    let st = s.doc_mut()?;
+    st.svg_open_sizing = svg_open_sizing;
     if policy_changed {
-        s.doc_mut()?.mark_unsaved();
+        st.mark_unsaved();
     }
     if let Some(pdf) = native_pdf_compatible {
-        s.doc_mut()?.save_options.insert("pdfCompatible".into(), json!(pdf));
+        st.save_options.insert("pdfCompatible".into(), json!(pdf));
     }
     let mut reply = json!({ "path": path });
     if !notes.is_empty() {

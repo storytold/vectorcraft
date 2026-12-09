@@ -1085,10 +1085,15 @@ fn open_loaded(
     }
     if saves_back {
         st.format = format.id;
-        // An SVG that reopened as the full document saves as one again: Save keeps Preserve
-        // Editing, as it would after a save of this session (#3867).
-        if restored && matches!(format.id, "svg" | "svgz") {
-            st.save_options.insert("preserveEditing".into(), json!(true));
+        if matches!(format.id, "svg" | "svgz") {
+            st.svg_open_sizing = opts.svg_sizing;
+            if restored {
+                // An SVG reopened as the full document keeps Preserve Editing (#3867).
+                st.save_options.insert("preserveEditing".into(), json!(true));
+            } else if opts.svg_sizing == vectorcraft_svg::ImportSizing::Standard && st.doc.units.svg_unit().is_none() {
+                // Write an explicit physical size so Standard does not scale these points again.
+                st.save_options.insert("units".into(), json!("pt"));
+            }
         }
     }
     st.converted = converted;

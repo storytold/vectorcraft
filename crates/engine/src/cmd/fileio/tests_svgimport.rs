@@ -46,6 +46,43 @@ fn standard_svg_open_keeps_preserved_editing_document_size() {
     assert_eq!(opened.doc().unwrap().doc.artboards[0].rect.width(), 96.0);
 }
 
+/// Ordinary Save writes Standard's converted size in points; repeated opens and Reverts
+/// keep that physical size. Legacy continues to save and reopen bare numbers unchanged.
+#[test]
+fn svg_open_revert_and_ordinary_save_keep_the_chosen_sizing() {
+    let folder = Folder::new("save-sizing");
+    let source = r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+    for extension in ["svg", "svgz"] {
+        for (mode, width, saved_width) in [("standard", 72.0, "72pt"), ("legacy", 96.0, "96")] {
+            let path = folder.file(&format!("{mode}.{extension}"));
+            let bytes = if extension == "svgz" { vectorcraft_svg::compress(source) } else { source.as_bytes().to_vec() };
+            std::fs::write(&path, bytes).unwrap();
+            for _ in 0..3 {
+                let mut session = Session::new();
+                let result = session.execute("document.open", &json!({"path": path, "svgSizing": mode})).unwrap();
+                assert_eq!(result["restored"], false, "{result}");
+                assert_eq!(session.doc().unwrap().doc.artboards[0].rect.width(), width);
+                // Changing the global choice must not change this tab's Revert sizing.
+                session.execute("prefs.set", &json!({"key": "svgImportStandardSizing", "value": mode == "legacy"})).unwrap();
+                // Revert twice before Save also checks that replacement retains the tab's choice.
+                for _ in 0..2 {
+                    session.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+                    assert!(session.doc().unwrap().is_dirty());
+                    session.execute("file.revert", &json!({})).unwrap();
+                    assert!(!session.doc().unwrap().is_dirty());
+                    assert_eq!(session.doc().unwrap().doc.artboards[0].rect.width(), width);
+                }
+                session.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+                session.execute("document.save", &json!({})).unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                assert_eq!(vectorcraft_svg::is_svgz(&bytes), extension == "svgz");
+                let text = vectorcraft_svg::text_of(&bytes).unwrap();
+                assert!(text.contains(&format!("width=\"{saved_width}\"")), "{text}");
+            }
+        }
+    }
+}
+
 /// A fresh folder for one test (removed when dropped).
 struct Folder(PathBuf);
 
