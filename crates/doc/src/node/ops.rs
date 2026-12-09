@@ -227,6 +227,16 @@ impl Node {
         }
     }
 
+    /// The path whose anchors the anchor tools edit, in document space: a path's, or the path of
+    /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt).
+    pub fn anchor_path(&self) -> Option<std::borrow::Cow<'_, PathData>> {
+        match &self.kind {
+            NodeKind::Path { path, .. } => Some(std::borrow::Cow::Borrowed(path)),
+            NodeKind::Text(t) if self.extras().perspective.is_none() => t.type_path().map(std::borrow::Cow::Owned),
+            _ => None,
+        }
+    }
+
     pub fn path_data_mut(&mut self) -> Option<&mut PathData> {
         match &mut self.kind {
             NodeKind::Path { path, .. } => Some(path),
@@ -235,7 +245,7 @@ impl Node {
     }
 
     /// The path a path's or compound path's own strokes follow (a compound's members' together).
-    pub fn stroke_path(&self) -> Option<vectorcraft_geom::BezPath> {
+    pub fn stroke_path(&self) -> Option<craft_geom::BezPath> {
         match &self.kind {
             NodeKind::Path { path, .. } => Some(path.to_bezpath()),
             NodeKind::Compound { children, .. } => {
@@ -244,7 +254,7 @@ impl Node {
                 // every call.
                 let subpaths = || children.iter().filter_map(|c| c.path_data()).flat_map(|pd| &pd.subpaths);
                 let elements = subpaths().filter(|sp| !sp.anchors.is_empty()).map(|sp| 1 + sp.segment_count() + usize::from(sp.closed)).sum();
-                let mut bp = vectorcraft_geom::BezPath::from_vec(Vec::with_capacity(elements));
+                let mut bp = craft_geom::BezPath::from_vec(Vec::with_capacity(elements));
                 subpaths().for_each(|sp| sp.to_bezpath_into(&mut bp));
                 Some(bp)
             }
@@ -295,21 +305,19 @@ impl Node {
                 children
                     .iter()
                     .skip(usize::from(self.extras().shaper.is_some()))
-                    .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.reach(symbols)))
+                    .fold(None, |acc, c| craft_geom::union_opt(acc, c.reach(symbols)))
                     .map(|b| b.inflate(o, o))
             }
-            NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.reach(symbols))),
+            NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.reach(symbols))),
             // The frame and each shape the image's own fills and strokes paint.
             NodeKind::Image(_) => self.with_own_paint(self.geometric(symbols), symbols),
             // Keys and steps placed on a spine, turned to it with Align to Path, can reach past the
             // keys and the spine.
-            NodeKind::Blend { children, spec } => {
-                vectorcraft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols))
-            }
+            NodeKind::Blend { children, spec } => craft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols)),
             // The live geometry effects of a clipping path can move or grow the region it clips to
             // past its plain shape ([`crate::hit::set_clip_region`]).
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
-                vectorcraft_geom::union_opt(self.visual(symbols), children.first().and_then(|c| crate::hit::reshaped_clip_box(c)))
+                craft_geom::union_opt(self.visual(symbols), children.first().and_then(|c| crate::hit::reshaped_clip_box(c)))
             }
             // The live geometry effects of the clipping paths in the art can draw it past its box,
             // and the box takes in each shape the art paints with the geometry effects of the
@@ -335,7 +343,7 @@ impl Node {
                     map.map_or_else(|| xf.transform_rect_bbox(all), |m| m.placement_bounds(all)).inflate(grow, grow)
                 };
                 let o = self.appearance.outset();
-                self.with_own_paint(vectorcraft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
+                self.with_own_paint(craft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
             }
             _ => self.visual(symbols),
         }
@@ -347,7 +355,7 @@ impl Node {
     fn with_own_paint(&self, start: Option<Rect>, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         crate::hit::image_paint(symbols.map(SymbolBoxes::document), self).iter().fold(start, |acc, (bp, _, item)| {
             let o = if let crate::AppearanceItem::Stroke(s) = item { s.reach() } else { 0.0 };
-            vectorcraft_geom::union_opt(acc, (!bp.elements().is_empty()).then(|| bp.bounding_box().inflate(o, o)))
+            craft_geom::union_opt(acc, (!bp.elements().is_empty()).then(|| bp.bounding_box().inflate(o, o)))
         })
     }
 
@@ -396,7 +404,7 @@ impl Node {
     /// The box of [`Node::geometric_bounds`], or of [`Node::geometric_bounds_with`] when `symbols`
     /// is given.
     pub(crate) fn geometric(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
-        let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.geometric(symbols)));
+        let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric(symbols)));
         match &self.kind {
             NodeKind::Path { path, .. } => path.bounds(),
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
@@ -406,7 +414,7 @@ impl Node {
                 .editing_children()
                 .iter()
                 .filter(|c| c.visible || !matches!(self.kind, NodeKind::Layer { .. }))
-                .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.geometric(symbols))),
+                .fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric(symbols))),
             NodeKind::Text(t) => self.projected(t.bounds()),
             // A distorted image is bounded by its corners.
             NodeKind::Image(_) if self.is_distorted_image() => {
@@ -417,7 +425,7 @@ impl Node {
                 let art = symbols.and_then(|s| s.art(symbol)).map_or(SYMBOL_SQUARE, |a| a.geometric);
                 self.projected(Some(xf.transform_rect_bbox(art)))
             }
-            NodeKind::Blend { children, spec } => vectorcraft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
+            NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
             NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
             NodeKind::Mesh(m) => m.bounds(),
             // Each copy is measured where the repeat draws it: `RepeatSpec::transforms` lays the
@@ -428,6 +436,17 @@ impl Node {
             NodeKind::Intertwine { children } => union(children),
             // A ruler guide runs across the canvas (or an artboard): it adds nothing to a box.
             NodeKind::RulerGuide { .. } => None,
+        }
+    }
+
+    /// The box of what a path, or the paths of a compound path, draw before the strokes' reach
+    /// ([`PathData::drawn_bounds`]): lone anchors of closed subpaths count only with `dots`. Other
+    /// members of a compound path count by their geometric box. `None` when nothing is drawn.
+    fn drawn(&self, symbols: Option<&SymbolBoxes>, dots: bool) -> Option<Rect> {
+        match &self.kind {
+            NodeKind::Path { path, .. } => path.drawn_bounds(dots),
+            NodeKind::Compound { .. } => self.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.drawn(symbols, dots))),
+            _ => self.geometric(symbols),
         }
     }
 
@@ -452,12 +471,73 @@ impl Node {
         self.visual(Some(symbols))
     }
 
-    /// The visual box of a group or layer without a clipping path, from the visual boxes of its
-    /// [`Node::editing_children`]: for a walk that measures the members as well.
+    /// A box round a group or layer without a clipping path, from boxes round its
+    /// [`Node::editing_children`], grown by the farthest its own strokes can reach from any path
+    /// ([`Appearance::outset`]): for boxes measured where the members' shapes are not at hand.
+    /// [`Node::visual_of_measured_members`] measures the strokes along the members.
     pub fn visual_of_members(&self, members: impl Iterator<Item = Option<Rect>>) -> Option<Rect> {
         // The container's own strokes paint around its members.
         let o = self.appearance.outset();
-        members.fold(None, vectorcraft_geom::union_opt).map(|b| b.inflate(o, o))
+        members.fold(None, craft_geom::union_opt).map(|b| b.inflate(o, o))
+    }
+
+    /// The visual box of a group or layer without a clipping path, from its
+    /// [`Node::editing_children`] paired with their visual boxes: for a walk that measures the
+    /// members as well. The container's own strokes are measured along the shape of each member
+    /// path and compound path, at any depth in its groups; they paint nothing round images, symbol
+    /// instances, guides and hidden members, and grow the box of any other member by the farthest
+    /// they can reach ([`Appearance::outset`]), measured with `symbols` as in
+    /// [`Node::visual_bounds_with`].
+    pub fn visual_of_measured_members<'a>(
+        &self,
+        members: impl Iterator<Item = (&'a Node, Option<Rect>)>,
+        symbols: Option<&SymbolBoxes>,
+    ) -> Option<Rect> {
+        let stroked = self.appearance.painted_strokes().next().is_some();
+        members.fold(None, |acc, (c, b)| {
+            let own = if stroked { c.strokes_of_container(&self.appearance, Some(b), symbols) } else { None };
+            craft_geom::union_opt(craft_geom::union_opt(acc, b), own)
+        })
+    }
+
+    /// The box the strokes of `appearance`, the appearance of a group or layer that holds this
+    /// object, paint along it, measured with `symbols` as in [`Node::visual_bounds_with`]: the box
+    /// [`Node::visual_of_measured_members`] takes in for this member besides its own visual box.
+    pub fn painted_by_container(&self, appearance: &Appearance, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+        appearance.painted_strokes().next()?;
+        self.strokes_of_container(appearance, None, symbols)
+    }
+
+    /// The box the strokes of `appearance`, a container's, paint along this member, whose visual
+    /// box is `measured` when known: along the shape of a path or compound path, as it measures its
+    /// own strokes ([`Appearance::stroked_bounds`]); along the members of a group or layer without
+    /// a clipping path that is not a compound shape; nothing for a hidden member, a guide, an image
+    /// or a symbol instance, which the strokes do not paint; and the member's visual box grown by
+    /// the farthest the strokes can reach ([`Appearance::outset`]) for anything else.
+    fn strokes_of_container(&self, appearance: &Appearance, measured: Option<Option<Rect>>, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+        if !self.visible || self.is_guide() {
+            return None;
+        }
+        match &self.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(appearance, symbols),
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if !self.is_compound_shape() => {
+                self.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.strokes_of_container(appearance, None, symbols)))
+            }
+            NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
+            _ => {
+                let o = appearance.outset();
+                measured.unwrap_or_else(|| self.visual(symbols)).map(|b| b.inflate(o, o))
+            }
+        }
+    }
+
+    /// The visual box of this path or compound path painted with the strokes of `appearance`,
+    /// measured along its shape ([`Appearance::stroked_bounds`]).
+    fn stroked_by(&self, appearance: &Appearance, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+        // A lone anchor is drawn only as the dot of a round or projecting cap on a closed subpath.
+        let dots = appearance.painted_strokes().any(|s| matches!(s.cap, crate::LineCap::Round | crate::LineCap::Square));
+        let b = self.drawn(symbols, dots).or_else(|| self.geometric(symbols))?;
+        Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }
 
     /// The box of [`Node::visual_bounds`], or of [`Node::visual_bounds_with`] when `symbols` is
@@ -473,21 +553,20 @@ impl Node {
                     clip.geometric(symbols)
                 }
             }
-            NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.visual(symbols))),
-            NodeKind::Layer { .. } | NodeKind::Group { .. } => self.visual_of_members(self.editing_children().iter().map(|c| c.visual(symbols))),
+            NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols))),
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => {
+                self.visual_of_measured_members(self.editing_children().iter().map(|c| (c.as_ref(), c.visual(symbols))), symbols)
+            }
             NodeKind::Blend { children, spec } => {
-                let b = children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.visual(symbols)));
+                let b = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols)));
                 let o = crate::live::max_outset(children, symbols);
-                vectorcraft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
+                craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
             NodeKind::Envelope { content, .. } | NodeKind::Repeat(RepeatSpec { source: content, .. }) => {
                 let o = crate::live::max_outset(content, symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-                let b = self.geometric(symbols)?;
-                Some(self.appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
-            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
             NodeKind::SymbolInstance { symbol, xf } => {
                 let b = match symbols.and_then(|s| Some((s, s.art(symbol)?))) {
                     Some((s, art)) if !s.art_strokes() => xf.transform_rect_bbox(art.geometric),
@@ -539,19 +618,23 @@ impl Node {
         self.children()?.iter().find(|c| c.id == r.path)?.path_data()
     }
 
-    fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
-        // A dimension's measurement moves with it.
-        if let Some(e) = self.extras_if_any()
-            && let Some(dimension) = &mut e.dimension
-        {
+    /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
+    /// end point, and the place a generator's art is drawn again at, with what `sc` scales.
+    fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
+        let Some(e) = self.extras_if_any() else { return };
+        if let Some(dimension) = &mut e.dimension {
             dimension.transform(a);
         }
-        // So does a flare's center and end point.
-        if let Some(e) = self.extras_if_any()
-            && let Some(flare) = &mut e.flare
-        {
+        if let Some(flare) = &mut e.flare {
             flare.transform(a);
         }
+        if let Some(generated) = &mut e.generated {
+            generated.transform(a, sc);
+        }
+    }
+
+    fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
+        self.transform_extras(a, sc);
         // The path the objects are attached to, before it is transformed.
         let on_path_before = self.on_path_data().cloned();
         // A distorted image's placement nearest its corners, before they are transformed (`None`
@@ -1095,6 +1178,6 @@ impl Node {
     /// everywhere for objects without them, such as type, whose boxes stand in).
     pub fn contains_fn(&self) -> impl Fn(Point) -> bool + use<> {
         let shapes = self.clip_shapes(None);
-        move |p| shapes.is_empty() || shapes.iter().any(|(bp, rule)| vectorcraft_geom::hit::fill_contains(bp, *rule, p))
+        move |p| shapes.is_empty() || shapes.iter().any(|(bp, rule)| craft_geom::hit::fill_contains(bp, *rule, p))
     }
 }

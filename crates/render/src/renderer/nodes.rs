@@ -6,6 +6,23 @@ use super::{
 };
 use crate::kept_paths::{self, KeptPath};
 use crate::node_checks::{holds_measured_three_d, measures_three_d};
+use crate::placed_document::{InMode, LayerMode, enter_layer};
+
+/// The key of `a`'s cull bounds in [`Renderer::geom`]: its address, and in its lowest bits what the
+/// bounds depend on besides `a`. For an object other than a path that is the mode it is measured in
+/// ([`LayerMode`]): it sets the mode of the layers in it ([`enter_layer`]), a group's included, and
+/// whether placed documents are crossed ([`vectorcraft_doc::placed_document::Crossed`]), since the
+/// art its effects make from a placed document in it is the crossed box then. Placed documents are
+/// crossed only in a mode. A node's address is aligned to 8 bytes, so no other node has that key.
+fn geom_key(a: &Node) -> usize {
+    let at = std::ptr::from_ref(a) as usize;
+    match a.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => at,
+        _ => at | LayerMode::now().map_or(0, |m| usize::from(m.options) | usize::from(m.outline) << 1 | usize::from(m.images) << 2),
+    }
+}
+
+const _: () = assert!(std::mem::align_of::<Node>() >= 8, "geom_key keeps three bits below a node's address");
 
 fn needs_three_d_bounds(symbols: &SymbolBoxes, node: &Node) -> bool {
     measures_three_d(node)
@@ -34,7 +51,7 @@ impl Renderer {
         if patch.is_some_and(Frame::patch_rejected) {
             return None;
         }
-        let key = Arc::as_ptr(a) as usize;
+        let key = geom_key(a);
         if let Some(e) = self.geom.get_mut(&key)
             && Arc::ptr_eq(&e.node, a)
         {
@@ -53,7 +70,8 @@ impl Renderer {
                 let source = a.extras().trace.is_some().then(|| children.first()).flatten();
                 for c in children {
                     if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
-                        acc = vectorcraft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                        let _mode = enter_layer(c);
+                        acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
                         if patch.is_some_and(Frame::patch_rejected) {
                             return None;
                         }
@@ -156,6 +174,19 @@ impl Renderer {
             self.geom.retain(|_, e| !holds_measured_three_d(&e.node));
             self.brush_library = None;
         }
+    }
+
+    /// How frame `f` draws art ([`LayerMode`]).
+    pub(crate) fn layer_mode(&self, f: &Frame) -> LayerMode {
+        LayerMode { options: f.opts.dim_templates && !f.opts.skip_templates, outline: f.opts.outline, images: self.shows_outline_images(f) }
+    }
+
+    /// Draw and measure art in frame `f`'s mode ([`Self::layer_mode`]) until the guard returned is
+    /// dropped: placed documents' art ([`vectorcraft_doc::PlacedDocument::art`]) is their box
+    /// crossed from corner to corner in Outline mode without Document Setup → Show Images in
+    /// Outline Mode ([`Self::crosses_placed`]), else their file's art.
+    pub(crate) fn cross_placed(&self, f: &Frame) -> InMode {
+        self.layer_mode(f).enter()
     }
 
     /// When a plug-in has been installed or removed since the last check
@@ -266,6 +297,8 @@ impl Renderer {
         if crate::node_checks::left_out(f.opts, f.doc, a) {
             return true;
         }
+        // A layer is measured in the mode its Layer Options draw it in ([`Self::draw_node`]).
+        let _mode = self.layer_mode(f).inside(a).map(LayerMode::enter);
         let bounds = self.frame_bounds_of(f, a);
         if f.patch_rejected() {
             return true;
@@ -362,7 +395,7 @@ impl Renderer {
         // leaves its colors: the frame's, or the ink's in a pattern's tile drawn for that proof.
         let preserving = crate::proof::preserving(f.opts).is_some() || crate::ink::proof_of(f.ink).is_some_and(|p| crate::proof::preserves(&p));
         let plates = if preserving { None } else { f.plates };
-        self.draw_kept_node(&mut mctx, &Frame { mt: false, ink: Ink::Display, plates, ..*f }, &m.art);
+        self.draw_kept_node(&mut mctx, &Frame { mt: false, exact_pans: true, ink: Ink::Display, plates, ..*f }, &m.art);
         let incomplete = self.image_left_out.unwrap_or(false)
             || crate::pattern::images_left_out() > pattern_images_left_out
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
@@ -377,6 +410,13 @@ impl Renderer {
 
     /// Everything [`Self::draw_arc`] does after culling.
     fn draw_arc_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        // A layer with effects of its own draws them in the mode its Layer Options give it, as
+        // `draw_node` draws any other layer.
+        if let Some(mode) = self.layer_mode(f).inside(a) {
+            let opts = RenderOptions { outline: mode.outline, ..f.opts.clone() };
+            let _mode = mode.enter();
+            return self.draw_arc_body(ctx, &Frame { opts: &opts, ..*f }, a);
+        }
         // Fast path for plain paths: cached geometry, opacity folded into the paint.
         // A blend mode on a single plain fill applies per draw (exact for one paint operation);
         // a blend layer would composite the whole viewport.
@@ -459,18 +499,15 @@ impl Renderer {
         // Layer Options on screen: a layer whose Preview is off draws in outline, and Dim Images
         // fades its images, a template's too (exports and thumbnails, which leave templates out,
         // ignore both).
-        if let NodeKind::Layer { preview, dim_images, template, .. } = &n.kind
+        if let NodeKind::Layer { dim_images, .. } = &n.kind
             && f.opts.dim_templates
             && !f.opts.skip_templates
         {
             // A template layer stays in Preview while the view is in Outline (and whatever its own
             // Preview option says): its picture is there to be traced (#1486).
-            if *template && f.opts.outline {
-                let opts = RenderOptions { outline: false, ..f.opts.clone() };
-                return self.draw_node(ctx, &Frame { opts: &opts, ..*f }, n, force);
-            }
-            if !preview && !template && !f.opts.outline {
-                let opts = RenderOptions { outline: true, ..f.opts.clone() };
+            if let Some(mode) = self.layer_mode(f).inside(n) {
+                let opts = RenderOptions { outline: mode.outline, ..f.opts.clone() };
+                let _mode = mode.enter();
                 return self.draw_node(ctx, &Frame { opts: &opts, ..*f }, n, force);
             }
             if let Some(p) = *dim_images {
@@ -481,6 +518,16 @@ impl Renderer {
                 self.dim_images = outer;
                 return;
             }
+        }
+        // In Outline view, the glyph outlines that effects or live objects made of live type (a
+        // group marked as type's outlines with the type's id) draw filled, as the type does. Type
+        // converted to outlines is a group with an id of its own, or one marked as converted type
+        // where it shares an id with live type ([`crate::fx::outline_type_art`]), and stays hollow.
+        if f.opts.outline && !self.outline_type && n.extras().type_outlines && !n.extras().converted_type && self.outline_type_ids.contains(&n.id) {
+            self.outline_type = true;
+            self.draw_layer_node(ctx, f, n);
+            self.outline_type = false;
+            return;
         }
         self.draw_layer_node(ctx, f, n);
     }
@@ -559,12 +606,34 @@ impl Renderer {
                 self.draw_children(ctx, f, children, knockout)
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if f.opts.outline => {
+                // Inside live type (a color glyph's clip box), the clipping path draws hollow and
+                // clips the filled layers, as it does in Preview.
+                if self.outline_type
+                    && let Some((clip, rest)) = children.split_first()
+                    && let Some(region) = self.clip_of(clip)
+                {
+                    self.outline_type = false;
+                    self.draw_outline_member(ctx, f, clip);
+                    self.outline_type = true;
+                    let comp = Composite { clip: Some((&region.0, region.1)), ..Default::default() };
+                    self.group(ctx, f, comp, &mut |r, c, fr| {
+                        for m in rest {
+                            r.draw_outline_member(c, fr, m);
+                        }
+                    });
+                    return;
+                }
                 // A piece of a mesh-warped image: the copy of the image it clips is not crossed.
                 let piece = n.warp_piece_image();
                 for c in children {
                     let outer = self.in_warp_piece;
                     self.in_warp_piece = piece.is_some_and(|image| std::ptr::eq(image, &**c));
+                    // A clipping path only bounds what the type draws (a color glyph's clip box),
+                    // so it stays hollow inside live type.
+                    let type_outer = self.outline_type;
+                    self.outline_type &= !matches!(c.kind, NodeKind::Path { clipping: true, .. });
                     self.draw_outline_member(ctx, f, c);
+                    self.outline_type = type_outer;
                     self.in_warp_piece = outer;
                 }
             }
@@ -763,6 +832,7 @@ impl Renderer {
         if view.shows_outlines() {
             let opts = RenderOptions { outline: true, ..f.opts.clone() };
             let frame = Frame { opts: &opts, ..*f };
+            let _crossed = self.cross_placed(&frame);
             // An Abutting trace's seam fills hold no traced outline: a clip group of paths that are
             // each stroked without a fill or (on a stretched image, the strokes' outlines) filled
             // without a stroke, named "Seam Fills" or, renamed, still the lowest shape, where the
@@ -843,7 +913,7 @@ impl Renderer {
     /// Cull bounds of `n` (symbol instances measured by their art box from `symbols`): cached when
     /// it is a node of the tree being drawn.
     fn node_bounds(&mut self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-        match self.geom.get(&(n as *const Node as usize)) {
+        match self.geom.get(&geom_key(n)) {
             // The entry keeps its node alive, so the address is that node's.
             Some(e) if std::ptr::eq(Arc::as_ptr(&e.node), n) => e.bounds,
             _ => fx::cull_bounds(symbols, n),

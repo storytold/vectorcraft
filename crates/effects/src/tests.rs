@@ -1,11 +1,12 @@
+use craft_geom::{Affine, PathData, Point, Rect, Shape, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::Effect;
-use vectorcraft_geom::{Affine, PathData, Point, Rect, Shape, SubPath, shapes};
 
 use super::*;
 
 mod clipfx;
 mod imageoutline;
+mod loneanchor;
 mod painted;
 mod rasterfollow;
 mod scale;
@@ -246,15 +247,14 @@ fn a_warp_draws_with_the_map_its_version_names() {
 fn a_warp_bends_a_flat_box_as_the_middle_of_its_patch() {
     let anchors = |p: &PathData| p.subpaths.iter().flat_map(|s| s.anchors.clone()).collect::<Vec<_>>();
     let vertical = shapes::line(Point::new(100.0, 0.0), Point::new(100.0, 100.0));
-    let out = run("warp.arc", json!({"bend": 50, "version": 1}), &vertical);
-    assert!(anchors(&out).iter().all(|a| close(a.p.x, 100.0, 1e-9) && close(a.h_in.x, 100.0, 1e-9) && close(a.h_out.x, 100.0, 1e-9)), "{out:?}");
+    let out = anchors(&run("warp.arc", json!({"bend": 50, "version": 1}), &vertical));
+    assert!(out.len() >= 2, "{out:?}");
+    assert!(out.iter().all(|a| close(a.p.x, 100.0, 1e-9) && close(a.h_in.x, 100.0, 1e-9) && close(a.h_out.x, 100.0, 1e-9)), "{out:?}");
     let horizontal = shapes::line(Point::new(0.0, 50.0), Point::new(200.0, 50.0));
     for style in ["bulge", "fisheye", "inflate", "squeeze"] {
-        let out = run(&format!("warp.{style}"), json!({"bend": 50, "version": 1}), &horizontal);
-        assert!(
-            anchors(&out).iter().all(|a| close(a.p.y, 50.0, 1e-9) && close(a.h_in.y, 50.0, 1e-9) && close(a.h_out.y, 50.0, 1e-9)),
-            "{style}: {out:?}"
-        );
+        let out = anchors(&run(&format!("warp.{style}"), json!({"bend": 50, "version": 1}), &horizontal));
+        assert!(out.len() >= 2, "{style}: {out:?}");
+        assert!(out.iter().all(|a| close(a.p.y, 50.0, 1e-9) && close(a.h_in.y, 50.0, 1e-9) && close(a.h_out.y, 50.0, 1e-9)), "{style}: {out:?}");
     }
 }
 
@@ -634,7 +634,7 @@ fn effects_after_a_warp_reshape_an_images_frame_and_not_its_pieces() {
     for (art, by) in [(&art, 0.0), (&moved, 100.0)] {
         let piece = first_image(art).unwrap();
         for p in [Point::new(0.0, 0.0), Point::new(4.0, 0.0), Point::new(4.0, 4.0)] {
-            let want = f2(f1(p)) + vectorcraft_geom::Vec2::new(by, 0.0);
+            let want = f2(f1(p)) + craft_geom::Vec2::new(by, 0.0);
             assert!((piece.xf * p).distance(want) < 1e-6, "{p:?}: {:?} {want:?}", piece.xf * p);
         }
     }
@@ -1117,10 +1117,10 @@ fn transform_copies_before_offset_path_evaluates_without_ram_spike() {
         fx("path.offsetPath", json!({"offset": 10.0, "joins": "round"})),
     ];
     let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
-    let start = std::time::Instant::now();
+    crate::geometry::OFFSET_SUBPATHS.with(|n| n.set(0));
     let out = apply_geometry(&effects, &path, path.bounds().unwrap());
-    let elapsed = start.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "elapsed: {:?}", elapsed);
+    // Offset Path offsets the one rectangle, not the 31 overlapping copies.
+    assert_eq!(crate::geometry::OFFSET_SUBPATHS.with(|n| n.get()), path.subpaths.len());
     assert_eq!(out.subpaths.len(), 31);
 }
 
@@ -1135,10 +1135,10 @@ fn reshape_leaves_within_optimizes_transform_before_terminal_offset_path() {
     let transform = fx("distort.transform", json!({"moveH": 2.0, "moveV": 2.0, "copies": 10}));
     let offset = fx("path.offsetPath", json!({"offset": 4.0, "joins": "round"}));
 
-    let start = std::time::Instant::now();
+    crate::geometry::OFFSET_SUBPATHS.with(|n| n.set(0));
     crate::reshape::reshape_leaves_within(&mut art, &[&transform, &offset], Budget::EFFECTS, None);
-    let elapsed = start.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2));
+    // Offset Path offsets each leaf's one rectangle, not its 11 copies.
+    assert_eq!(crate::geometry::OFFSET_SUBPATHS.with(|n| n.get()), 5);
 
     let children = art.children().unwrap();
     assert_eq!(children.len(), 5);
@@ -1342,10 +1342,11 @@ fn transform_copies_of_images_stop_at_the_reach_limit() {
 fn pucker_bloat_moves_anchors_in_opposite_directions() {
     let bloat = run("distort.puckerBloat", json!({"amount": 50}), &square());
     let a = bloat.subpaths[0].anchors[0].p;
-    assert!(a.x > 0.0 && a.y > 0.0, "bloat pulls corners in: {a:?}");
+    // Half the amount of the way to the centre (50, 50): 25% of 50 pt.
+    assert!((a.x - 12.5).abs() < 1e-9 && (a.y - 12.5).abs() < 1e-9, "bloat pulls corners in: {a:?}");
     let pucker = run("distort.puckerBloat", json!({"amount": -50}), &square());
     let a = pucker.subpaths[0].anchors[0].p;
-    assert!(a.x < 0.0 && a.y < 0.0, "pucker pushes corners out: {a:?}");
+    assert!((a.x + 12.5).abs() < 1e-9 && (a.y + 12.5).abs() < 1e-9, "pucker pushes corners out: {a:?}");
     assert_eq!(run("distort.puckerBloat", json!({"amount": 0}), &square()), square());
 }
 
@@ -1402,14 +1403,11 @@ fn roughen_smooth_makes_no_cusps() {
 
 #[test]
 fn roughen_at_size_0_keeps_the_outline_and_spaces_its_points_evenly() {
-    use vectorcraft_geom::AnchorKind;
-    use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
+    use craft_geom::AnchorKind;
+    use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
     let (a, b) = (Point::new(0.0, 0.0), Point::new(300.0, 0.0));
     let curve = PathData::single(SubPath::new(
-        vec![
-            vectorcraft_geom::Anchor::with_handles(a, a, Point::new(10.0, 40.0)),
-            vectorcraft_geom::Anchor::with_handles(b, Point::new(100.0, 200.0), b),
-        ],
+        vec![craft_geom::Anchor::with_handles(a, a, Point::new(10.0, 40.0)), craft_geom::Anchor::with_handles(b, Point::new(100.0, 200.0), b)],
         false,
     ));
     let ellipse = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 50.0));
@@ -1419,17 +1417,17 @@ fn roughen_at_size_0_keeps_the_outline_and_spaces_its_points_evenly() {
     let mixed = PathData::new(vec![
         SubPath::new(
             vec![
-                vectorcraft_geom::Anchor::corner(a),
-                vectorcraft_geom::Anchor::with_handles(Point::new(100.0, 0.0), Point::new(100.0, 0.0), Point::new(160.0, 20.0)),
-                vectorcraft_geom::Anchor::with_handles(c, Point::new(160.0, 80.0), c),
+                craft_geom::Anchor::corner(a),
+                craft_geom::Anchor::with_handles(Point::new(100.0, 0.0), Point::new(100.0, 0.0), Point::new(160.0, 20.0)),
+                craft_geom::Anchor::with_handles(c, Point::new(160.0, 80.0), c),
             ],
             true,
         ),
         SubPath::new(
             vec![
-                vectorcraft_geom::Anchor::with_handles(d, d, Point::new(220.0, 60.0)),
-                vectorcraft_geom::Anchor::with_handles(e, Point::new(280.0, 60.0), e),
-                vectorcraft_geom::Anchor::corner(f),
+                craft_geom::Anchor::with_handles(d, d, Point::new(220.0, 60.0)),
+                craft_geom::Anchor::with_handles(e, Point::new(280.0, 60.0), e),
+                craft_geom::Anchor::corner(f),
             ],
             false,
         ),
@@ -1519,7 +1517,7 @@ fn zigzag_spaces_ridges_evenly_along_a_straight_line() {
 /// follows a cosine, even where the ridges are much taller than they are apart.
 #[test]
 fn zigzag_smooth_is_a_wave() {
-    use vectorcraft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::ParamCurve;
     let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false));
     for size in [3.0, 30.0] {
         let out = run("distort.zigZag", json!({"ridges": 9, "points": "smooth", "size": size}), &line);
@@ -1560,13 +1558,10 @@ fn zigzag_on_a_circle_is_regular() {
 /// #1554 on an uneven curve: the ridges divide its length, not its parameter, into equal parts.
 #[test]
 fn zigzag_spaces_ridges_by_length_on_an_uneven_curve() {
-    use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
+    use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
     let (a, b) = (Point::new(0.0, 0.0), Point::new(300.0, 0.0));
     let curve = PathData::single(SubPath::new(
-        vec![
-            vectorcraft_geom::Anchor::with_handles(a, a, Point::new(10.0, 40.0)),
-            vectorcraft_geom::Anchor::with_handles(b, Point::new(100.0, 200.0), b),
-        ],
+        vec![craft_geom::Anchor::with_handles(a, a, Point::new(10.0, 40.0)), craft_geom::Anchor::with_handles(b, Point::new(100.0, 200.0), b)],
         false,
     ));
     let c = curve.subpaths[0].segment(0);
@@ -1659,7 +1654,7 @@ fn round_corners_replaces_corners() {
 /// A D: a straight back, a curved bowl, and two corners where the bowl meets the straight
 /// sides (the anchors there carry the bowl's handles).
 fn d_shape() -> PathData {
-    use vectorcraft_geom::Anchor;
+    use craft_geom::Anchor;
     let p = Point::new;
     PathData::new(vec![SubPath::new(
         vec![
@@ -1680,7 +1675,7 @@ fn round_corners_also_rounds_where_a_curve_meets_a_line() {
     assert_eq!(out.anchor_count(), 8);
     assert!(all_finite(&out));
     // Every cut leaves both sides smoothly: no corner is left anywhere.
-    assert!(vectorcraft_geom::corners::path_corners(&out).is_empty(), "{out:?}");
+    assert!(craft_geom::corners::path_corners(&out).is_empty(), "{out:?}");
     let (before, after) = (d.to_bezpath().area().abs(), out.to_bezpath().area().abs());
     assert!(after < before && after > before - 4.0 * 8.0 * 8.0, "{before} -> {after}");
     // The cut at a curve-line corner meets the straight side 8 from the corner.
@@ -1692,7 +1687,7 @@ fn round_corners_also_rounds_where_a_curve_meets_a_line() {
 fn round_corners_keeps_straight_corners_as_they_were() {
     // The D's straight corners are rounded as before, next to the new cuts: same anchors, same
     // quarter-circle handles, and the path still starts at its first corner's rounding.
-    use vectorcraft_geom::Anchor;
+    use craft_geom::Anchor;
     let p = Point::new;
     let k = 8.0 * shapes::KAPPA;
     let out = stylize::round_corners(&d_shape(), 8.0);
@@ -1761,8 +1756,8 @@ fn twist_boundary_handles_follow_the_inward_tangent() {
         assert_eq!(start.p, Point::new(40.0, 30.0));
         assert_eq!(end.p, Point::new(60.0, 30.0));
         for (actual, expected) in [
-            (start.h_out - start.p, vectorcraft_geom::Vec2::new(1.0, -angle.to_radians())),
-            (end.h_in - end.p, vectorcraft_geom::Vec2::new(-1.0, angle.to_radians())),
+            (start.h_out - start.p, craft_geom::Vec2::new(1.0, -angle.to_radians())),
+            (end.h_in - end.p, craft_geom::Vec2::new(-1.0, angle.to_radians())),
         ] {
             assert!(actual.hypot() > 1e-9);
             let error = (actual.x * expected.y - actual.y * expected.x).atan2(actual.dot(expected)).to_degrees().abs();
@@ -1773,7 +1768,7 @@ fn twist_boundary_handles_follow_the_inward_tangent() {
 
 #[test]
 fn twist_large_coordinate_joins_preserve_boundary_sides() {
-    use vectorcraft_geom::Anchor;
+    use craft_geom::Anchor;
 
     let center = 1e16;
     for offset in [32.0, 64.0] {
@@ -1791,7 +1786,7 @@ fn twist_large_coordinate_joins_preserve_boundary_sides() {
         if offset == 64.0 {
             assert_eq!(join.h_out, Point::new(p.x + 6.0, 0.0));
             let actual = join.h_in - join.p;
-            let expected = vectorcraft_geom::Vec2::new(-1.0, std::f64::consts::FRAC_PI_2);
+            let expected = craft_geom::Vec2::new(-1.0, std::f64::consts::FRAC_PI_2);
             let error = actual.cross(expected).atan2(actual.dot(expected)).abs();
             assert!(error < 1e-9, "{actual:?}");
         } else {
@@ -1805,7 +1800,7 @@ fn twist_large_coordinate_joins_preserve_boundary_sides() {
 
 #[test]
 fn twist_fractional_boundary_handles_use_each_sides_derivative() {
-    use vectorcraft_geom::Anchor;
+    use craft_geom::Anchor;
 
     for (bounds, step) in [(Rect::new(40.1, 30.0, 60.3, 30.0), 1.0), (Rect::new(-60.3, 30.0, -40.1, 30.0), 1.0)] {
         for x in [bounds.x0, bounds.x1] {
@@ -1830,7 +1825,7 @@ fn twist_fractional_boundary_handles_use_each_sides_derivative() {
                 let a = angle.to_radians();
                 let expected = if x == bounds.x0 { [(-1.0, 0.0), (1.0, -a)] } else { [(-1.0, a), (1.0, 0.0)] };
                 for (actual, (dx, dy)) in [join.h_in - join.p, join.h_out - join.p].into_iter().zip(expected) {
-                    let expected = vectorcraft_geom::Vec2::new(dx, dy);
+                    let expected = craft_geom::Vec2::new(dx, dy);
                     let error = actual.cross(expected).atan2(actual.dot(expected)).abs();
                     assert!(error < 1e-9, "x={x} angle={angle}: {actual:?}, join={join:?}, source={:?}", line.subpaths[0].anchors[1]);
                 }
@@ -1878,11 +1873,11 @@ fn scribble_does_not_cross_holes() {
     let out = run("stylize.scribble", params, &u).to_bezpath();
     for x in [40.0, 50.0, 60.0] {
         for y in [12.5, 32.5, 52.5] {
-            assert_eq!(vectorcraft_geom::kurbo::Shape::winding(&out, Point::new(x, y)), 0, "scribble covers the notch at ({x}, {y})");
+            assert_eq!(craft_geom::kurbo::Shape::winding(&out, Point::new(x, y)), 0, "scribble covers the notch at ({x}, {y})");
         }
     }
     // The bar below the notch is still hatched.
-    assert_ne!(vectorcraft_geom::kurbo::Shape::winding(&out, Point::new(50.0, 82.5)), 0);
+    assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, 82.5)), 0);
 }
 
 #[test]
@@ -1994,8 +1989,8 @@ fn raster_effects_parse_and_outset() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(r[2], RasterFx::InnerGlow { center: true, .. }));
-    assert!(close(outset(&list, vectorcraft_geom::Rect::ZERO), 10.0 + 9.0, 1e-9));
-    assert_eq!(outset(&[], vectorcraft_geom::Rect::ZERO), 0.0);
+    assert!(close(outset(&list, craft_geom::Rect::ZERO), 10.0 + 9.0, 1e-9));
+    assert_eq!(outset(&[], craft_geom::Rect::ZERO), 0.0);
 }
 
 #[test]
@@ -2022,7 +2017,7 @@ fn rasterize_compose_leaves_the_raster_alone_when_the_sizes_do_not_fit() {
         to_doc: Affine::IDENTITY,
         px: 1.0,
         center: Point::new(1.0, 1.0),
-        size: vectorcraft_geom::Vec2::new(2.0, 2.0),
+        size: craft_geom::Vec2::new(2.0, 2.0),
         channels: pixel::Channels::Rgb,
         line: 1.0,
         extent: std::f64::consts::SQRT_2,
@@ -2080,18 +2075,6 @@ fn bad_params_fall_back_to_defaults() {
     assert_eq!(out, run("distort.roughen", json!({}), &square()));
     let out = run("path.offsetPath", json!({"offset": "12 pt"}), &square());
     assert!(close(out.bounds().unwrap().width(), 124.0, 0.1));
-}
-
-#[test]
-#[ignore]
-fn bench_catalog_lookup() {
-    let t = std::time::Instant::now();
-    let mut n = 0;
-    for _ in 0..10_000 {
-        n += crate::is_geometry("distort.roughen") as usize;
-        n += crate::merged_params("stylize.dropShadow", &serde_json::Value::Null).as_object().unwrap().len();
-    }
-    eprintln!("10k lookups: {:?} ({n})", t.elapsed());
 }
 
 #[test]

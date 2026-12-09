@@ -6,7 +6,55 @@ use super::{
 };
 
 /// Most bytes one filter or image reads.
-pub(super) const MAX_DATA: usize = 1 << 28;
+const MAX_DATA: usize = 1 << 28;
+
+#[cfg(test)]
+thread_local! {
+    /// The most bytes one filter or image reads on this thread ([`MAX_DATA`] unless a test lowered it).
+    static DATA_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_DATA) };
+}
+
+/// The most bytes one filter or image reads: [`MAX_DATA`].
+#[cfg(not(test))]
+pub(super) const fn max_data() -> usize {
+    MAX_DATA
+}
+
+/// The most bytes one filter or image reads: [`DATA_LIMIT`] of this thread.
+#[cfg(test)]
+pub(crate) fn max_data() -> usize {
+    DATA_LIMIT.get()
+}
+
+/// Runs `f` with [`max_data`] set to `limit` on this thread, and restores it afterwards.
+#[cfg(test)]
+pub(crate) fn with_data_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DATA_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(DATA_LIMIT.replace(limit));
+    f()
+}
+
+/// Decoded bytes the measuring of an image's data left out charges one operation for. A program's
+/// budget grows by 64 operations for each byte of it, so the data of one image compressed up to
+/// 1024 to 1 is measured within what its own compressed bytes add.
+const MEASURED_PER_OP: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// How many decoded bytes the measuring of images' data left out on this thread decoded.
+    static MEASURED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`MEASURED`] of this thread.
+#[cfg(test)]
+pub(crate) fn measured() -> u64 {
+    MEASURED.get()
+}
 
 /// Most data sources one image may name (a DeviceN space has up to 32 components).
 const MAX_SOURCES: usize = 32;
@@ -393,7 +441,7 @@ impl Interp<'_> {
                 Stream::Buf { data, pos: 0, rgb }
             }
             p @ Obj::Array { .. } => {
-                let raw = self.gather(&p, MAX_DATA)?;
+                let raw = self.gather(&p, max_data())?;
                 let (data, _, rgb) = decode(&spec, &raw)?;
                 self.charge_decoded(data.len())?;
                 Stream::Buf { data, pos: 0, rgb }
@@ -538,10 +586,10 @@ impl Interp<'_> {
             // it was; the import goes on without the image either way.
             let Some(first) = chain.first() else { return };
             // Measuring decompresses the data, which is charged by the bytes decoded (one operation
-            // per 256, as `spend_bytes` charges) and stops at what the budget still pays for:
-            // data measured again and again (a reusable stream reset in a loop) runs out of the
-            // budget instead of being decoded in full on every pass.
-            let most = usize::try_from(self.ops_left().saturating_mul(256)).unwrap_or(usize::MAX);
+            // per [`MEASURED_PER_OP`]) and stops at what the budget still pays for: data measured
+            // again and again (a reusable stream reset in a loop) runs out of the budget after a
+            // few passes instead of being decoded in full on every pass.
+            let most = usize::try_from(self.ops_left().saturating_mul(MEASURED_PER_OP as u64)).unwrap_or(usize::MAX);
             let (used, decoded) = match &from {
                 Some(r) => match &*r.borrow() {
                     Stream::Buf { data, pos, .. } => encoded_len(first, data.get(*pos..).unwrap_or_default(), most),
@@ -549,7 +597,9 @@ impl Interp<'_> {
                 },
                 None => encoded_len(first, self.lex.data(), most),
             };
-            let paid = self.spend_bytes(decoded).is_ok();
+            #[cfg(test)]
+            MEASURED.set(MEASURED.get().saturating_add(decoded as u64));
+            let paid = self.spend((decoded / MEASURED_PER_OP) as u64).is_ok();
             let Some(used) = used.filter(|_| paid) else {
                 *f.borrow_mut() = Stream::Pending { chain, from };
                 return;
@@ -581,7 +631,7 @@ impl Interp<'_> {
         if last.predictor.is_some() || !matches!(&*last.name, "FlateDecode" | "LZWDecode") {
             return Ok(None);
         }
-        let Some(kept) = row.checked_mul(oh).filter(|k| *k <= MAX_DATA) else { return Ok(None) };
+        let Some(kept) = row.checked_mul(oh).filter(|k| *k <= max_data()) else { return Ok(None) };
         self.alloc(kept)?;
         // The compressed data: what the filters before the last one decode, or the file itself.
         let compressed = if head.is_empty() {
@@ -599,7 +649,7 @@ impl Interp<'_> {
         };
         let (mut rows, mut seen) = (Vec::with_capacity(kept), 0usize);
         // Past the image's data and as much again the data is not an image's: it stops there.
-        let most = row.saturating_mul(s.h).saturating_add(MAX_DATA);
+        let most = row.saturating_mul(s.h).saturating_add(max_data());
         let mut sink = |mut chunk: &[u8]| -> Res {
             while !chunk.is_empty() {
                 let (r, off) = (seen / row.max(1), seen % row.max(1));
@@ -810,7 +860,7 @@ impl Interp<'_> {
                 let (mrow, drow) = (stencil.row_bytes(1), image.row_bytes(n));
                 let total = mrow.saturating_mul(stencil.h).saturating_add(drow.saturating_mul(image.h));
                 // What is read: an image past the pixel cap is reduced from the samples read.
-                charged = total.min(MAX_DATA);
+                charged = total.min(max_data());
                 self.alloc(charged)?;
                 let raw = self.source_bytes(&src, charged)?;
                 by_rows(&raw, (mrow, stencil.h), (drow, image.h))
@@ -819,7 +869,7 @@ impl Interp<'_> {
                 stencil.bpc = image.bpc;
                 (stencil.w, stencil.h) = (image.w, image.h);
                 let row = (image.w * (n + 1) * usize::from(image.bpc)).div_ceil(8);
-                charged = row.saturating_mul(image.h).min(MAX_DATA);
+                charged = row.saturating_mul(image.h).min(max_data());
                 self.alloc(charged)?;
                 let raw = self.source_bytes(&src, charged)?;
                 by_samples(&raw, image.w, image.h, n, image.bpc)
@@ -1001,7 +1051,7 @@ impl Interp<'_> {
                 // skipped), while one within the pixel cap whose samples are still too much data
                 // (16-bit CMYK, say) stops the read with the limit, as before (#3568: such a plane
                 // is refused).
-                let Some(plane) = row.checked_mul(s.h).filter(|p| *p <= MAX_DATA) else {
+                let Some(plane) = row.checked_mul(s.h).filter(|p| *p <= max_data()) else {
                     if step > 1 {
                         return Ok(self.leave_out(&s));
                     }
@@ -1138,7 +1188,7 @@ impl Interp<'_> {
         else {
             return Ok(());
         };
-        let Ok(png) = craft_image_codecs::encode(&rgba, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()) else {
+        let Some(png) = crate::import::png(&rgba) else {
             self.out.warn("an image that couldn't be read was left out");
             return Ok(());
         };
@@ -1165,7 +1215,7 @@ impl Interp<'_> {
         let raw =
             craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, alpha.to_vec())
                 .ok()?;
-        let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
+        let png = crate::import::png(&raw)?;
         let blob = ImageBlob::new("image/png", png);
         let key = blob.content_key();
         self.out.doc.images.entry(key.clone()).or_insert(blob);

@@ -27,9 +27,9 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Weak};
 
-use craft::behavior::{Mixed, Selection, SelectionChange, keyed};
+use craft::behavior::{EditEvent, EditEvents, Mixed, Selection, SelectionChange, keyed};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogOutput, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
@@ -53,6 +53,7 @@ use vectorcraft_doc::text::{LIST_HANGING_INDENT, LIST_LEVELS, MAX_LIST_START, Nu
 use crate::VectorcraftApp;
 use crate::panels::paragraph::BulletGlyph;
 
+use super::host::preview_canvas;
 use super::preview::LivePreview;
 
 /// The dialog kind of Bullets and Numbering.
@@ -131,6 +132,9 @@ pub(crate) struct BulletsDialog {
     active_document: bool,
     held: HeldAnswer<Map<String, Value>>,
     open: bool,
+    /// The canvas the dialog previews on (from [`preview_canvas`]): the modal layer leaves it undimmed, and the wheel
+    /// still moves its view.
+    canvas: Option<egui::Id>,
 }
 
 /// The preview from the opening drawing and the interaction that owns its undo snapshot.
@@ -269,6 +273,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         active_document: true,
         held: HeldAnswer::default(),
         open: true,
+        canvas: preview_canvas(app),
     };
     host.with(|h| h.open(dialog));
     app.bullets_preview = Some(Preview { document, live: LivePreview::default(), selection: None });
@@ -317,8 +322,20 @@ impl BulletsDialog {
     fn level(&mut self, ui: &mut Ui) {
         let value = self.fields.get("listLevel").and_then(Value::as_f64);
         let edit = NumberField::new(tl!("Level:"), Bind::given(value)).range(1.0..=LIST_LEVELS as f64).commit_decimals(0).show(ui);
-        if let Some(Some(v)) = edit.value().copied() {
-            self.fields.insert("listLevel".into(), json!(v));
+        self.land("listLevel", &edit.edit.events);
+    }
+
+    /// Sets `key` to the number its field's `events` leave: the number entered or the number a canceled edit
+    /// restores, and no number where a canceled edit restores a blank field.
+    fn land(&mut self, key: &str, events: &EditEvents<Option<f64>>) {
+        match events.landed() {
+            Some(Some(v)) => {
+                self.fields.insert(key.into(), json!(v));
+            }
+            Some(None) if matches!(events.ended(), Some(EditEvent::Cancel { .. })) => {
+                self.fields.remove(key);
+            }
+            _ => {}
         }
     }
 
@@ -393,9 +410,7 @@ impl BulletsDialog {
                 .enabled(on == Some(true))
                 .id_salt("startNumber")
                 .show(ui);
-            if let Some(Some(v)) = edit.value().copied() {
-                self.fields.insert("startNumber".into(), json!(v));
-            }
+            self.land("startNumber", &edit.edit.events);
         });
     }
 
@@ -404,7 +419,7 @@ impl BulletsDialog {
         let entries = [Entry::new(0usize, tl!("Left")), Entry::new(1, tl!("Right"))];
         let current = self.fields.get("listAlign").and_then(Value::as_str).and_then(|a| ALIGNS.iter().position(|x| *x == a));
         let edit = Select::new(tl!("Alignment:"), Bind::given(current.map_or(Mixed::Mixed, Mixed::Same)), &entries).show(ui);
-        if let Some(&i) = edit.value()
+        if let Some(&i) = edit.events.committed()
             && let Some(a) = ALIGNS.get(i)
         {
             self.fields.insert("listAlign".into(), json!(a));
@@ -415,9 +430,7 @@ impl BulletsDialog {
     fn indent(&mut self, ui: &mut Ui, key: &'static str, label: &'static str) {
         let value = self.fields.get(key).and_then(Value::as_f64);
         let edit = NumberField::length(label, Bind::given(value), self.lengths).range(INDENTS).show(ui);
-        if let Some(Some(v)) = edit.value().copied() {
-            self.fields.insert(key.into(), json!(v));
-        }
+        self.land(key, &edit.edit.events);
     }
 }
 
@@ -564,10 +577,14 @@ impl StackDialog for BulletsDialog {
             FooterButton::new(common.cancel.clone(), DialogRole::Cancel),
         ];
         let mut open = self.open;
+        let canvas = self.canvas;
         let dialog = Dialog::new(tl!("Bullets and Numbering")).buttons(buttons).opened(Bind::bound(&mut open)).refusal(move || refusal.clone());
         let shown = dialog.show(ui, |ui, cx| {
             if finish && !measure::active(ui.ctx()) {
                 cx.request_close_as(CloseReason::Activated);
+            }
+            if let Some(canvas) = canvas {
+                cx.keep_view_open(canvas);
             }
             self.body(ui);
         });
@@ -924,6 +941,48 @@ mod tests {
         assert!(app.run("ui.bulletsAndNumbering", json!({})).is_err(), "no type selected");
     }
 
+    /// Alignment: an entry highlighted with the arrow keys changes no field and leaves the type as it was, Escape
+    /// closes the list with the dialog open and nothing changed, and Enter applies the entry.
+    #[test]
+    fn a_highlighted_alignment_applies_only_once_it_is_chosen() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let id = app.run("text.create", json!({"x": 10, "y": 10, "text": "One\nTwo", "area": {"width": 200, "height": 100}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        panel.app().run("ui.bulletsAndNumbering", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (fields(&app)["listAlign"].clone(), first(&app, id))
+        };
+        let before = state(&panel);
+        assert_eq!(before.0, "left");
+        panel.click_role("Alignment:", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted alignment changes no field and leaves the type as it was");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "Escape closes the list, not the dialog");
+        assert_eq!(state(&panel), before, "Escape leaves the alignment as it was");
+        panel.click_role("Alignment:", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "Enter in the list keeps the dialog open");
+        assert_eq!(state(&panel).0, "right", "Enter applies the alignment");
+    }
+
     /// Cancel puts back what the preview changed: the list, its alignment and the indents.
     #[test]
     fn cancel_puts_the_type_back_as_it_was() {
@@ -1196,5 +1255,42 @@ mod tests {
         pick_preset(&mut app, "bullet", Some("dot"));
         ok(&mut app);
         assert_eq!(first(&app, id).0, Some(ParaList::bulleted(Bullet::Dot).at_level(3)));
+    }
+
+    /// Leaving Level, Start at or an indent on text that is not a number cancels the typing: the field goes back to
+    /// the number it had before it, or to blank where the paragraphs differ, and so does the type.
+    #[test]
+    fn a_canceled_number_edit_restores_the_field_and_the_type() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        let (mut app, id) = app();
+        app.run("text.setFormat", json!({"number": "arabic"})).unwrap();
+        app.run("text.setFormat", json!({"ids": [id], "leftIndent": 30, "start": 0, "end": 0})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1800.0));
+        panel.app().run("ui.bulletsAndNumbering", json!({})).unwrap();
+        panel.frame();
+        set(&mut panel.app(), "startAt", json!(true));
+        panel.frame();
+        assert!(fields(&panel.app()).get("leftIndent").is_none(), "the paragraphs' left indents differ: blank");
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (sent(&app), first(&app, id))
+        };
+        for name in ["Level:", "Start at:", "Left Indent:", "First Line Indent:"] {
+            let before = state(&panel);
+            panel.click_role(name, Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("7");
+            assert_ne!(state(&panel).0, before.0, "typing into {name} proposes a number");
+            panel.type_text("x");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+            assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+            assert_eq!(state(&panel), before, "leaving {name} on text that is not a number restores it");
+        }
     }
 }

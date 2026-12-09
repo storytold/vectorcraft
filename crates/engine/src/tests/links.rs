@@ -4,9 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageObject, LinkInfo, NodeKind, StoredRoot};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -607,7 +607,7 @@ fn update_links_keeps_a_distorted_images_corners() {
     // The far corner of the pixels as the transform alone places them.
     let far = |s: &Session| {
         let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("an image") };
-        im.xf * vectorcraft_geom::Point::new(f64::from(im.width), f64::from(im.height))
+        im.xf * craft_geom::Point::new(f64::from(im.width), f64::from(im.height))
     };
     let far_before = far(&s);
     // Link Info measures the scale where the effective resolution is measured: at the middle.
@@ -680,7 +680,7 @@ fn relink_of_all_instances_keeps_the_corners_of_distorted_images_in_symbols() {
     // The far corner of the pixels as the transform alone places them.
     let far = |s: &Session| {
         let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("an image") };
-        im.xf * vectorcraft_geom::Point::new(f64::from(im.width), f64::from(im.height))
+        im.xf * craft_geom::Point::new(f64::from(im.width), f64::from(im.height))
     };
     let far_before = far(&s);
     // A distorted copy in a symbol shows the same file.
@@ -809,6 +809,49 @@ fn relink_embed_and_unembed_keep_a_distorted_images_corners() {
         assert_eq!(corners(&s), before);
     }
     assert_eq!((image(&s, id).width, image(&s, id).height), (20, 10));
+    assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
+}
+
+/// Place with Replace of a distorted image by an image file keeps its corners, in one undo step:
+/// the new file's pixels fill them, the new image is linked to that file, and its transform is the
+/// old image's scaled to the new pixel size. Undo brings the old image back between the same
+/// corners.
+#[test]
+fn place_with_replace_keeps_a_distorted_images_corners() {
+    let dir = Folder::new("distorted-place-replace");
+    let (photo, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&photo, &png(20, 10, RED));
+    write(&other, &png(60, 20, BLUE));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    // Around the artboard's center, where `centre_colour` looks.
+    s.execute("object.distort", &json!({"corners": [[150, 100], [250, 110], [260, 200], [140, 190]]})).unwrap();
+    let node = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).cloned();
+    let before = node(&s, id).unwrap().image_corners().unwrap();
+    let old_xf = image(&s, id).xf;
+    let undo_len = |s: &Session| s.doc().unwrap().history.undo.len();
+    let undo = undo_len(&s);
+
+    let r = s.execute("file.place", &json!({"path": other, "replace": true})).unwrap();
+    let new = NodeId(r["ids"][0].as_u64().unwrap());
+    assert_eq!(undo_len(&s), undo + 1);
+    assert!(node(&s, id).is_none(), "the old image is replaced");
+    let n = node(&s, new).unwrap();
+    assert!(n.is_distorted_image());
+    assert_eq!(n.image_corners().unwrap(), before);
+    let im = image(&s, new);
+    assert_eq!((im.width, im.height), (60, 20));
+    assert_eq!(im.link.as_ref().map(|l| l.path.as_str()), Some(other.as_str()));
+    let want = old_xf * craft_geom::Affine::scale_non_uniform(20.0 / 60.0, 10.0 / 20.0);
+    let diffs: Vec<f64> = im.xf.as_coeffs().iter().zip(want.as_coeffs()).map(|(a, b)| (a - b).abs()).collect();
+    assert_eq!(diffs.len(), 6, "{:?} against {want:?}", im.xf);
+    assert!(diffs.iter().all(|&d| d < 1e-9), "{:?} against {want:?}", im.xf);
+    assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(node(&s, new).is_none());
+    assert_eq!(node(&s, id).unwrap().image_corners().unwrap(), before);
     assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
 }
 
@@ -1977,7 +2020,7 @@ fn type_read_for_opening_has_the_layout_of_a_font_database_with_no_plans() {
     let mut doc = Document::new(800.0, 600.0);
     let layer = doc.layers[0].id;
     for (text, style) in [("AVAV", &style), ("AVAV", &manual), ("office", &turkish), ("To Wa", &style), ("To Wa", &manual)] {
-        let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(20.0, 120.0), text, style.clone());
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 120.0), text, style.clone());
         let id = doc.alloc_id();
         doc.insert(Some(layer), usize::MAX, vectorcraft_doc::Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
     }

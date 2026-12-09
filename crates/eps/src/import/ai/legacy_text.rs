@@ -15,14 +15,14 @@
 //! (else `name`). Strings in a composite font named `base-CMap` (CJK type) whose `TZ` gives no
 //! encoding pairs are decoded by that predefined CMap instead, and the font is `base`. Strings in a
 //! plain Chinese system font (SimSun, MingLiU and their kin, [`chinese_font_encoding`]) whose
-//! `TZ` gives no encoding pairs are in that font's own encoding, GBK or Big5.
+//! `TZ` turns off the default encoding and gives no pairs are in that font's encoding, GBK or Big5.
 
 use std::sync::Arc;
 
+use craft_geom::AnchorKind;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Burasagari, CharStyle, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun};
-use vectorcraft_geom::AnchorKind;
 
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
 use super::super::obj::V;
@@ -589,15 +589,19 @@ impl Reader<'_> {
                     // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
                     // can't be; a `TZ` without pairs only names the font.
                     let reencoded = st.paired_fonts.contains(name);
+                    // Legacy saves also declare unpaired fonts. Only a TZ that turns off the
+                    // default encoding identifies the plain Chinese font's own bytes.
+                    let own_encoding = !reencoded && st.font_encodings.iter().any(|(font, _, uses_default)| font == name && !uses_default);
                     let (name, cmap, multibyte) = match composite_font(&full).filter(|_| !reencoded) {
                         Some((base, cmap)) => (base, st.cmap_codes(cmap), None),
-                        None => (full.as_str(), None, chinese_font_encoding(&full).filter(|_| !reencoded)),
+                        None if own_encoding => (full.as_str(), None, chinese_font_encoding(&full)),
+                        None => (full.as_str(), None, None),
                     };
                     st.cmap = cmap;
                     st.multibyte = multibyte;
                     // The installed face of that PostScript name, as type from a text document
                     // takes it; else the name split into a family and style.
-                    let text = super::super::super::text::named_font(name, None);
+                    let text = super::super::super::text::named_font(name, None, None);
                     let (family, style, version) = text.unwrap_or_else(|| {
                         let (family, style) = super::super::super::text::family_style(name);
                         (family, style, None)

@@ -140,6 +140,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("objectSelectionByPathOnly", "A click selects a filled object only on its path, not inside its fill."),
     (
+        "selectInsideUnfilledShapes",
+        "A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.",
+    ),
+    (
         "snapToPointTolerance",
         "How near, in pixels, a point must come to an anchor or ruler guide for Snap to Point to snap it; with Smart Guides on, Smart Guides' Snapping Tolerance applies instead.",
     ),
@@ -262,11 +266,13 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "canvasColor",
         "The color of the canvas around the artboards; Match User Interface Brightness takes it from Brightness. Outline view always shows it white.",
     ),
+    ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
     (
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
+    ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
     (
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
@@ -283,6 +289,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("uiScaling", "Makes the interface larger or smaller; art on the canvas keeps its size at the same zoom."),
     ("scaleCursorWithUi", "The tool pointers VectorCraft draws grow and shrink with UI Scaling; off, they keep their size."),
     ("interfaceLanguage", "The language of the interface; Auto uses the system's language. The dialog switches language as soon as you choose one."),
+    (
+        "uiDirection",
+        "Which way the interface is laid out: Language follows the interface language, right to left for Arabic, Hebrew and Persian; Left to Right and Right to Left keep one direction for every language.",
+    ),
     // Performance
     ("gpuPerformance", "Animated Zoom works only while this is on; off, Animated Zoom is dimmed and zooming does not animate."),
     (
@@ -343,8 +353,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("pdfImportEmbeddedFonts", "Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font."),
     (
+        "smoothBitmaps",
+        "Smooths images unless Pixel Preview draws its own pixel raster and uses the setting below. \
+         When off, image pixels have hard edges.",
+    ),
+    (
         "antiAliasedBitmaps",
-        "In Pixel Preview, images are drawn smoothed; off, their pixels show with hard edges. Outside Pixel Preview, images are always smoothed.",
+        "Smooths images while Pixel Preview draws its own pixel raster; otherwise the setting above applies. \
+         When off, image pixels have hard edges.",
     ),
     (
         "updateLinks",
@@ -375,7 +391,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "copyAsSvg",
         "Copy and Cut also give other apps SVG code of the art; on the desktop, the code is not copied as text when the art embeds more than 1 MiB of images.",
     ),
-    ("copyAsPdf", "On Windows, Copy and Cut also give other apps a PDF of the art; the other platforms do not copy a PDF yet."),
+    ("copyAsPdf", "On Windows and macOS, Copy and Cut also give other apps a PDF of the art; the other platforms do not copy a PDF yet."),
     ("copyAicb", "VectorCraft stores this choice, but Copy and Cut do not use a legacy vector clipboard format yet."),
     (
         "aicbMode",

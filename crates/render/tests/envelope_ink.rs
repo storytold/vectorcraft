@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect, Shape};
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Point, Rect, Shape};
 use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
 
 /// The largest distance between the edges of `a` and `b`.

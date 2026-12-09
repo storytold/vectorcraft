@@ -19,9 +19,9 @@ use craft::ui::contract::{
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields};
 use craft::ui::runtime::focus::{ActivateKeys, KeepKeys, KeyUse};
 use craft::ui::style::{ComponentStyle, FocusLook, StyleColor, StyleCx};
+use craft_geom::Point;
 use egui::{Pos2, Rect, Response, Stroke, Vec2, vec2};
 use serde_json::{Value, json};
-use vectorcraft_geom::Point;
 use vectorcraft_three_d::{DEFAULT_LIGHT, Revolve};
 
 use super::revolve::{c3, explicit_lights, light_record, set_light_value};
@@ -432,7 +432,6 @@ pub(crate) fn sphere(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut Cust
         moved.push(craft::behavior::EditEvent::set(craft::behavior::Mixed::Same(behind), !behind, text.into(), None));
         cx.gesture(&moved);
     }
-    ui.add_space(4.0);
     out.edit.response
 }
 

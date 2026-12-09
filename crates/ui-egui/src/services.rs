@@ -60,7 +60,7 @@ pub struct Services {
     /// line, a few times a second.
     pub clipboard_probe: Option<Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>>,
     /// The pen the host reads itself (tablet APIs the window system doesn't route): the same
-    /// handle the host installs for the framework's pointer feed.
+    /// handle the host installs for the framework's pointer feed ([`crate::stylus::share_pen`]).
     pub pen: Option<PenSource>,
     /// Told whether the active tool reads an airbrush pen's finger wheel (Windows: the host opens
     /// the tablet driver's Wintab context only while it does). Without it nothing is told.
@@ -101,6 +101,11 @@ pub struct Services {
     /// Open a file (or a folder) in the system's default app for it (desktop: Edit Original, Show
     /// Package). Without it (the web) those answer with an error.
     pub open_file: Option<RevealFn>,
+    /// Open a `file:` URL of a file the app wrote (View PDF after Saving, Save for Web's and SVG
+    /// Options' Show in Browser) in the web browser (desktop). The UI runtime's link
+    /// opener opens only `http`, `https` and `mailto` links. Without it the URL goes to egui like
+    /// any other link.
+    pub open_file_url: Option<RevealFn>,
     /// Open a file in PhotoCraft where it is installed (desktop: Edit Original of a raster image
     /// with Preferences › File Handling › Use System Defaults for Edit Original off); `Ok(false)`
     /// when it isn't. Without it Edit Original uses `open_file`.
@@ -109,6 +114,10 @@ pub struct Services {
     pub check_application: Option<CheckApplicationFn>,
     /// Launch a native-picked application with one file argument; false only when absent.
     pub open_in_application: Option<OpenApplicationFn>,
+    /// Web: start the workers that check plug-ins being installed and run filters
+    /// ([`crate::plugin_runs`]). Without it a filter that would run on a thread of its own runs at
+    /// once where there are no threads, and a module is checked on the page.
+    pub plugin_workers: Option<Box<dyn crate::plugin_runs::Workers>>,
     /// Where Data Recovery keeps its copies when not in a folder (the web's browser storage;
     /// tests): installed into the session ([`vectorcraft_engine::cmd::recovery`]).
     pub recovery_store: Option<std::sync::Arc<dyn vectorcraft_engine::cmd::recovery::RecoveryStore>>,

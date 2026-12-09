@@ -14,7 +14,7 @@ use vectorcraft_pdf::{
 };
 
 use super::super::flatten::{FlattenOptions, flatten_document, see_through_images};
-use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param};
+use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
 
@@ -169,7 +169,7 @@ fn preset(cmd: &str, name: &str, saved: &[PdfPreset]) -> Result<PdfSettings> {
 /// The settings of the preset `p` names (default: [`default_preset_name`]), before `p`'s options.
 pub fn preset_settings(cmd: &str, p: &Value, saved: &[PdfPreset]) -> Result<PdfSettings> {
     let default = default_preset_name(APP);
-    preset(cmd, str_param(p, "preset").unwrap_or(&default), saved)
+    preset(cmd, text_param(p, "preset", cmd)?.unwrap_or(&default), saved)
 }
 
 /// Merge `over` into `base`: objects key by key (recursively), `null` keeps the base (the
@@ -240,7 +240,7 @@ pub fn settings(cmd: &str, p: &Value) -> Result<PdfSettings> {
 /// [`super::eps::with_flattener`]) written out as options, for the encoders, which know only the
 /// built-in presets. Params naming none come back as they are.
 pub fn expand_preset<'a>(s: &Session, cmd: &str, p: &'a Value) -> Result<Cow<'a, Value>> {
-    let expanded = match str_param(p, "preset") {
+    let expanded = match text_param(p, "preset", cmd)? {
         Some(name) if vectorcraft_pdf::builtin_preset(name, APP).is_none() => {
             let set = settings_with(cmd, p, &s.prefs.pdf_presets)?;
             let mut q = p.clone();
@@ -336,14 +336,14 @@ pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize
     if bleed.iter().all(|b| *b == 0.0) {
         return 0;
     }
-    let trims: Vec<vectorcraft_geom::Rect> = match artboards {
+    let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
         None => doc.artboards.iter().map(|a| a.rect).collect(),
     };
     let symbols = doc.symbol_boxes();
     let mut count = 0;
     // Each object with the clipping path of the layers above it.
-    let mut stack: Vec<(&Node, Option<vectorcraft_geom::Rect>)> = doc.layers.iter().map(|l| (&**l, None)).collect();
+    let mut stack: Vec<(&Node, Option<craft_geom::Rect>)> = doc.layers.iter().map(|l| (&**l, None)).collect();
     while let Some((n, clip)) = stack.pop() {
         if let NodeKind::Layer { template, printable, children, clip: clipping, .. } = &n.kind {
             // An opacity mask decides what shows, so a masked layer's art is not measured.
@@ -384,7 +384,7 @@ enum Drawn {
     /// Nothing: it is hidden, a guide, at 0% opacity, or a path that paints nothing.
     Nothing,
     /// Art within these bounds.
-    Bounds(vectorcraft_geom::Rect),
+    Bounds(craft_geom::Rect),
     /// Art whose bounds aren't known, which is not measured: brush art paints past the visual
     /// bounds by an amount they don't give, an opacity mask hides part of what they hold, and area
     /// type and type on a path are bounded by their frame or path.
@@ -421,7 +421,7 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
         for c in children {
             out = match (out, drawn_bounds(c, symbols)) {
                 (None, _) | (_, Drawn::Unknown) => None,
-                (Some(acc), Drawn::Bounds(b)) => Some(vectorcraft_geom::union_opt(acc, Some(b))),
+                (Some(acc), Drawn::Bounds(b)) => Some(craft_geom::union_opt(acc, Some(b))),
                 (keep, Drawn::Nothing) => keep,
             };
         }
@@ -438,7 +438,7 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
             let art = art.map(|a| region.intersect(a)).filter(|b| b.area() > 0.0);
             match children.first().map_or(Drawn::Nothing, |first| clip_paint_drawn(first, region, symbols)) {
                 Drawn::Unknown => return Drawn::Unknown,
-                Drawn::Bounds(b) => vectorcraft_geom::union_opt(art, Some(b)),
+                Drawn::Bounds(b) => craft_geom::union_opt(art, Some(b)),
                 Drawn::Nothing => art,
             }
         }
@@ -450,13 +450,13 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
 
 /// The region the clipping path of a clip group or clipping layer with `children` clips to: its
 /// geometric bounds, without its strokes.
-fn clip_region(children: &[Arc<Node>], symbols: &vectorcraft_doc::SymbolBoxes) -> Option<vectorcraft_geom::Rect> {
+fn clip_region(children: &[Arc<Node>], symbols: &vectorcraft_doc::SymbolBoxes) -> Option<craft_geom::Rect> {
     children.first()?.geometric_bounds_with(symbols)
 }
 
 /// What clipping path `clip` paints itself ([`Node::clip_paint`]): its fills inside `region`, the
 /// region it clips to, and its strokes over the clipped art, unclipped.
-fn clip_paint_drawn(clip: &Node, region: vectorcraft_geom::Rect, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
+fn clip_paint_drawn(clip: &Node, region: craft_geom::Rect, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
     let paint = clip.clip_paint();
     let mut out = None;
     for (part, clipped) in [(paint.fill, true), (paint.stroke, false)] {
@@ -466,7 +466,7 @@ fn clip_paint_drawn(clip: &Node, region: vectorcraft_geom::Rect, symbols: &vecto
             Drawn::Nothing => {}
             Drawn::Bounds(b) => {
                 let b = if clipped { region.intersect(b) } else { b };
-                out = vectorcraft_geom::union_opt(out, Some(b).filter(|b| b.area() > 0.0));
+                out = craft_geom::union_opt(out, Some(b).filter(|b| b.area() > 0.0));
             }
         }
     }
@@ -476,7 +476,7 @@ fn clip_paint_drawn(clip: &Node, region: vectorcraft_geom::Rect, symbols: &vecto
 /// Whether bounds `b` reach the trim edge `t` (within [`EDGE_TOLERANCE`] on either side of it) on a
 /// side where `bleed` (`[top, bottom, left, right]`) is above 0 and end before the bleed edge there.
 /// Document space has y down.
-fn stops_short(b: vectorcraft_geom::Rect, t: vectorcraft_geom::Rect, [top, bottom, left, right]: [f64; 4]) -> bool {
+fn stops_short(b: craft_geom::Rect, t: craft_geom::Rect, [top, bottom, left, right]: [f64; 4]) -> bool {
     let tol = EDGE_TOLERANCE;
     let across = b.x0 < t.x1 && b.x1 > t.x0;
     let down = b.y0 < t.y1 && b.y1 > t.y0;

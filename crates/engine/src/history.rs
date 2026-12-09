@@ -38,6 +38,9 @@ pub struct HistoryEntry {
     /// The state that changes without an undo step as the next state had it: undo and redo compare
     /// it with `doc` to tell what the step changed.
     pub(crate) unrecorded: Arc<crate::cmd::Unrecorded>,
+    /// The selected gradient stop, midpoint diamond and freeform point as they were, put back with `doc`; `None` for a
+    /// step that keeps them as they are when it is undone or redone.
+    pub(crate) gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
 }
 
 impl Clone for HistoryEntry {
@@ -57,6 +60,7 @@ impl Clone for HistoryEntry {
             color_mode_paints: self.color_mode_paints.clone(),
             color_mode_bytes: self.color_mode_bytes,
             unrecorded: self.unrecorded.clone(),
+            gradient_marks: self.gradient_marks,
         }
     }
 }
@@ -110,6 +114,7 @@ impl HistoryEntry {
             color_mode_paints: None,
             color_mode_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
+            gradient_marks: None,
         }
     }
 
@@ -125,6 +130,12 @@ impl HistoryEntry {
     /// was recorded.
     pub fn effect(&self) -> Option<&'static str> {
         self.effect.filter(|id| effect_step_label(id) == Some(self.label.as_str()))
+    }
+
+    /// A number no other step takes ([`History::step`]). Undo and Redo make the step they move
+    /// with a new number, and so does an edit merged into the newest step.
+    pub fn serial(&self) -> u64 {
+        self.serial
     }
 
     /// The step that undoing (redoing) the step `costs` came from makes: it keeps `doc`, the
@@ -151,6 +162,7 @@ impl HistoryEntry {
             color_mode_paints: None,
             color_mode_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),
+            gradient_marks: None,
         }
     }
 

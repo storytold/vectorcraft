@@ -158,7 +158,7 @@ fn blend_doc() -> (vectorcraft_doc::Document, NodeId, NodeId) {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let key = |id: NodeId, x: f64| {
-        let r = vectorcraft_geom::shapes::rectangle(Rect::new(x, 300.0, x + 20.0, 320.0));
+        let r = craft_geom::shapes::rectangle(Rect::new(x, 300.0, x + 20.0, 320.0));
         std::sync::Arc::new(vectorcraft_doc::Node::path(id, r, vectorcraft_doc::Appearance::default_art()))
     };
     let (g, k1, k2) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
@@ -212,7 +212,7 @@ fn dragging_a_spine_point_moves_it() {
 #[test]
 fn shift_click_picks_several_spine_points_which_drag_together() {
     let (mut d, g, _) = blend_doc();
-    let sp = vectorcraft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(160.0, 310.0), Point::new(210.0, 310.0)], false);
+    let sp = craft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(160.0, 310.0), Point::new(210.0, 310.0)], false);
     let Some(NodeKind::Blend { spec, .. }) = d.node_mut(g).map(|n| &mut n.kind) else { panic!("blend") };
     (spec.spine, spec.key_anchors) = (Some(PathData::single(sp)), vec![0, 2]);
     let mut s = Selection::default();
@@ -249,7 +249,7 @@ fn shift_click_picks_several_spine_points_which_drag_together() {
 /// [`blend_doc`] with a spine through (110, 310), (160, 310) and (210, 310).
 fn blend_doc_with_three_spine_points() -> (vectorcraft_doc::Document, NodeId) {
     let (mut d, g, _) = blend_doc();
-    let sp = vectorcraft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(160.0, 310.0), Point::new(210.0, 310.0)], false);
+    let sp = craft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(160.0, 310.0), Point::new(210.0, 310.0)], false);
     let Some(NodeKind::Blend { spec, .. }) = d.node_mut(g).map(|n| &mut n.kind) else { panic!("blend") };
     (spec.spine, spec.key_anchors) = (Some(PathData::single(sp)), vec![0, 2]);
     (d, g)
@@ -400,8 +400,8 @@ fn spine_segments_bend_with_the_anchor_point_tool_and_direct_selection() {
     let a = drag(&mut DirectSelectionTool::new(false), &straight);
     assert!(!a.iter().any(|x| matches!(x, Action::Preview(c, _) if c == "object.blend.spine.reshapeSegment")), "straight: {a:?}");
     // The spine bent upward: Direct Selection takes it from where it passes.
-    let mut sp = vectorcraft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(210.0, 310.0)], false);
-    sp.bend_segment(0, 0.5, vectorcraft_geom::Vec2::new(0.0, 20.0));
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(210.0, 310.0)], false);
+    sp.bend_segment(0, 0.5, craft_geom::Vec2::new(0.0, 20.0));
     let Some(NodeKind::Blend { spec, .. }) = d.node_mut(g).map(|n| &mut n.kind) else { panic!("blend") };
     (spec.spine, spec.key_anchors) = (Some(PathData::single(sp)), vec![0, 1]);
     let mut t = DirectSelectionTool::new(false);
@@ -434,8 +434,8 @@ fn hit_spine_segment_of_every_spine(cx: &ToolContext, p: Point, tol: f64) -> Opt
 fn blend_doc_with_spread_spine() -> (vectorcraft_doc::Document, NodeId, NodeId, NodeId) {
     let (mut d, g, k1) = blend_doc();
     let Some(rect) = d.layers[0].children().into_iter().flatten().map(|n| n.id).find(|id| *id != g) else { panic!("rectangle") };
-    let mut sp = vectorcraft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(210.0, 310.0)], false);
-    sp.bend_segment(0, 0.5, vectorcraft_geom::Vec2::new(0.0, 20.0));
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(210.0, 310.0)], false);
+    sp.bend_segment(0, 0.5, craft_geom::Vec2::new(0.0, 20.0));
     let Some(NodeKind::Blend { spec, .. }) = d.node_mut(g).map(|n| &mut n.kind) else { panic!("blend") };
     (spec.spine, spec.key_anchors) = (Some(PathData::single(sp)), vec![]);
     (d, g, k1, rect)
@@ -509,7 +509,7 @@ fn selected_spine_check_timing() {
     for i in 0..20_000_u32 {
         let (x, y) = (f64::from(i % 200) * 20.0, f64::from(i / 200) * 20.0);
         let id = d.alloc_id();
-        let r = vectorcraft_geom::shapes::rectangle(Rect::new(x, y, x + 10.0, y + 10.0));
+        let r = craft_geom::shapes::rectangle(Rect::new(x, y, x + 10.0, y + 10.0));
         d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, r, vectorcraft_doc::Appearance::default_art())).unwrap();
     }
     let first_path = d.layers[0].children().into_iter().flatten().map(|n| n.id).next();
@@ -517,12 +517,12 @@ fn selected_spine_check_timing() {
     for i in 0..200_u32 {
         let (x, y) = (f64::from(i % 20) * 200.0, 2050.0 + f64::from(i / 20) * 190.0);
         let key = |id: NodeId, x: f64| {
-            let r = vectorcraft_geom::shapes::rectangle(Rect::new(x, y, x + 20.0, y + 20.0));
+            let r = craft_geom::shapes::rectangle(Rect::new(x, y, x + 20.0, y + 20.0));
             std::sync::Arc::new(vectorcraft_doc::Node::path(id, r, vectorcraft_doc::Appearance::default_art()))
         };
         let (g, k1, k2) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
-        let mut sp = vectorcraft_geom::SubPath::polyline(&[Point::new(x + 10.0, y + 10.0), Point::new(x + 110.0, y + 10.0)], false);
-        sp.bend_segment(0, 0.5, vectorcraft_geom::Vec2::new(0.0, 20.0));
+        let mut sp = craft_geom::SubPath::polyline(&[Point::new(x + 10.0, y + 10.0), Point::new(x + 110.0, y + 10.0)], false);
+        sp.bend_segment(0, 0.5, craft_geom::Vec2::new(0.0, 20.0));
         let spec = vectorcraft_doc::BlendSpec { spine: Some(PathData::single(sp)), ..Default::default() };
         let b = vectorcraft_doc::Node::new(g, NodeKind::Blend { children: vec![key(k1, x), key(k2, x + 100.0)], spec: Box::new(spec) });
         d.insert(Some(l), 0, b).unwrap();
@@ -572,8 +572,8 @@ fn shift_reshapes_a_segment_perpendicular() {
     let s = Selection::default();
     let arch = cx(&d, &s, &p);
     let (mut b, g, _) = blend_doc();
-    let mut sp = vectorcraft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(210.0, 310.0)], false);
-    sp.bend_segment(0, 0.5, vectorcraft_geom::Vec2::new(0.0, 20.0));
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(210.0, 310.0)], false);
+    sp.bend_segment(0, 0.5, craft_geom::Vec2::new(0.0, 20.0));
     let Some(NodeKind::Blend { spec, .. }) = b.node_mut(g).map(|n| &mut n.kind) else { panic!("blend") };
     (spec.spine, spec.key_anchors) = (Some(PathData::single(sp)), vec![0, 1]);
     let mut bs = Selection::default();
@@ -681,7 +681,8 @@ fn a_marquee_selects_frame_anchors_of_area_type() {
     assert_eq!(a[0], Action::Begin("Reshape Type Area".into()));
     assert_eq!(a[1], Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 1], [0, 2]], "dx": 20.0, "dy": 20.0})));
     assert_eq!(t.pointer(&cx2, &ev(PointerKind::Up, 440.0, 360.0)), vec![Action::Commit, Action::Notify(FRAME_PICKED.into())]);
-    // The arrow keys nudge them by the keyboard increment, ten times that with Shift.
+    // The arrow keys nudge them by the keyboard increment, ten times that with Shift, a tenth with
+    // Ctrl/Cmd and one increment with both (#5258).
     let nudged = |anchors: Value, dx: f64, dy: f64| {
         vec![
             Action::Exec("text.reshapeArea".into(), json!({"id": text.0, "anchors": anchors, "dx": dx, "dy": dy})),
@@ -691,6 +692,8 @@ fn a_marquee_selects_frame_anchors_of_area_type() {
     assert!(t.claims_key(&cx2, ToolKey::Right) && !t.claims_key(&cx2, ToolKey::Enter));
     assert_eq!(t.key(&cx2, ToolKey::Right, Mods::default()), nudged(json!([[0, 1], [0, 2]]), 1.0, 0.0));
     assert_eq!(t.key(&cx2, ToolKey::Up, Mods { shift: true, ..Mods::default() }), nudged(json!([[0, 1], [0, 2]]), 0.0, -10.0));
+    assert_eq!(t.key(&cx2, ToolKey::Left, Mods { cmd: true, ..Mods::default() }), nudged(json!([[0, 1], [0, 2]]), -0.1, 0.0));
+    assert_eq!(t.key(&cx2, ToolKey::Down, Mods { shift: true, cmd: true, ..Mods::default() }), nudged(json!([[0, 1], [0, 2]]), 0.0, 1.0));
     // Any other change of the document or the selection (Deselect, then the same type selected
     // again) leaves the type selected whole: the arrow keys are no longer the tool's.
     let mut later = cx(&d, &s, &p);
@@ -878,7 +881,7 @@ fn snap_to_pixel_wins_over_snap_to_last_location_for_a_path_moved_by_its_anchor(
     d.artboards[0].rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(100.3, 100.4, 200.3, 200.4));
+    let square = craft_geom::shapes::rectangle(Rect::new(100.3, 100.4, 200.3, 200.4));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, square, vectorcraft_doc::Appearance::default_art())).unwrap();
     let mut s = Selection::default();
     s.set([id]);
@@ -905,7 +908,7 @@ fn an_anchor_drag_follows_the_while_moving_option() {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(100.3, 100.4, 200.3, 200.4));
+    let square = craft_geom::shapes::rectangle(Rect::new(100.3, 100.4, 200.3, 200.4));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, square, vectorcraft_doc::Appearance::default_art())).unwrap();
     let s = anchors_of(id, &[(0, 0)]);
     let p = paint();
@@ -1062,8 +1065,8 @@ fn crossed_by_pieces(path: &PathData, r: Rect) -> Vec<AnchorRef> {
             if r.contains(a.p) || r.contains(b.p) {
                 continue;
             }
-            let piece = PathData::single(vectorcraft_geom::SubPath::new(vec![*a, *b], false));
-            if vectorcraft_geom::hit::intersects_rect(&piece, r) {
+            let piece = PathData::single(craft_geom::SubPath::new(vec![*a, *b], false));
+            if craft_geom::hit::intersects_rect(&piece, r) {
                 out.push((si, seg));
             }
         }
@@ -1075,12 +1078,12 @@ fn crossed_by_pieces(path: &PathData, r: Rect) -> Vec<AnchorRef> {
 fn curve(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64)) -> PathData {
     let a = Anchor::with_handles(p0.into(), p0.into(), p1.into());
     let b = Anchor::with_handles(p3.into(), p2.into(), p3.into());
-    PathData::single(vectorcraft_geom::SubPath::new(vec![a, b], false))
+    PathData::single(craft_geom::SubPath::new(vec![a, b], false))
 }
 
 fn polyline(points: &[(f64, f64)], closed: bool) -> PathData {
     let pts: Vec<Point> = points.iter().map(|p| (*p).into()).collect();
-    PathData::single(vectorcraft_geom::SubPath::polyline(&pts, closed))
+    PathData::single(craft_geom::SubPath::polyline(&pts, closed))
 }
 
 /// A Direct Selection marquee crosses a segment, with neither of its anchors inside, only where
@@ -1205,14 +1208,11 @@ fn group_selection_picks_a_path_of_a_compound_path() {
     let l = d.layers[0].id;
     let (outer, hole, compound) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
     let rect = |id, a: f64, b: f64| {
-        std::sync::Arc::new(vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()))
+        std::sync::Arc::new(vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()))
     };
     let mut c = vectorcraft_doc::Node::new(
         compound,
-        vectorcraft_doc::NodeKind::Compound {
-            children: vec![rect(outer, 0.0, 200.0), rect(hole, 50.0, 150.0)],
-            rule: vectorcraft_geom::FillRule::EvenOdd,
-        },
+        vectorcraft_doc::NodeKind::Compound { children: vec![rect(outer, 0.0, 200.0), rect(hole, 50.0, 150.0)], rule: craft_geom::FillRule::EvenOdd },
     );
     c.appearance = vectorcraft_doc::Appearance::default_art().into();
     d.insert(Some(l), 0, c).unwrap();
@@ -1241,14 +1241,11 @@ fn group_selection_shift_click_deselects_a_compound_path_member() {
     let l = d.layers[0].id;
     let (outer, hole, compound) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
     let rect = |id, a: f64, b: f64| {
-        std::sync::Arc::new(vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()))
+        std::sync::Arc::new(vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()))
     };
     let mut c = vectorcraft_doc::Node::new(
         compound,
-        vectorcraft_doc::NodeKind::Compound {
-            children: vec![rect(outer, 0.0, 200.0), rect(hole, 50.0, 150.0)],
-            rule: vectorcraft_geom::FillRule::EvenOdd,
-        },
+        vectorcraft_doc::NodeKind::Compound { children: vec![rect(outer, 0.0, 200.0), rect(hole, 50.0, 150.0)], rule: craft_geom::FillRule::EvenOdd },
     );
     c.appearance = vectorcraft_doc::Appearance::default_art().into();
     d.insert(Some(l), 0, c).unwrap();
@@ -1272,7 +1269,7 @@ fn nested_group_doc() -> (vectorcraft_doc::Document, NodeId, NodeId, NodeId, Nod
     let path = |id, x| {
         std::sync::Arc::new(vectorcraft_doc::Node::path(
             id,
-            vectorcraft_geom::shapes::rectangle(Rect::new(x, x, x + 100.0, x + 100.0)),
+            craft_geom::shapes::rectangle(Rect::new(x, x, x + 100.0, x + 100.0)),
             vectorcraft_doc::Appearance::default_art(),
         ))
     };
@@ -1304,6 +1301,129 @@ fn group_selection_distinguishes_selected_leaf_drags_from_clicks() {
     assert!(t.pointer(&context, &down).is_empty());
     assert_eq!(t.key(&context, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
     assert!(t.pointer(&context, &PointerEvent::new(PointerKind::Up, 150.0, 150.0)).is_empty());
+}
+
+/// A path inside a selected group counts as selected whole. With Direct Selection a click on its
+/// fill keeps the group, a drag from its fill or an anchor moves the group whole, and a click on an
+/// anchor selects that anchor alone; its anchors show the selected-anchor cursor and an object
+/// above the group does not take a press on one. With Group Selection a click adds the next group
+/// up and keeps the selection at the outermost one, and a drag moves the selection.
+#[test]
+fn a_press_inside_a_selected_group_keeps_the_group() {
+    let (mut d, inside, _, inner, outer) = nested_group_doc();
+    let p = paint();
+    let mut s = Selection::default();
+    s.set([outer]);
+    let moves = |a: &[Action]| matches!(a, [Action::Begin(n), Action::Preview(c, _)] if n == "Move" && c == "object.transform");
+    for group in [false, true] {
+        let c = cx(&d, &s, &p);
+        let mut t = DirectSelectionTool::new(group);
+        let down = PointerEvent::new(PointerKind::Down, 150.0, 150.0);
+        assert!(t.pointer(&c, &down).is_empty(), "a press on the fill (group: {group})");
+        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 150.0)).is_empty(), "a click on the fill (group: {group})");
+        assert!(t.pointer(&c, &down).is_empty());
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 180.0, 165.0));
+        assert!(moves(&a), "a drag from the fill (group: {group}): {a:?}");
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 180.0, 165.0)), vec![Action::Commit]);
+    }
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    let corner = PointerEvent::new(PointerKind::Down, 100.0, 100.0);
+    assert!(t.pointer(&c, &corner).is_empty(), "a press on an anchor");
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 115.0));
+    assert!(moves(&a), "a drag from an anchor: {a:?}");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Up, 130.0, 115.0));
+    t.pointer(&c, &corner);
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 100.0, 100.0)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": inside.0, "anchors": [[0, 0]], "mode": "set"}))],
+        "a click on an anchor"
+    );
+    assert_eq!(DirectSelectionTool::new(false).cursor(&c, Point::new(100.0, 100.0), Mods::default()), Cursor::DirectAnchorSelected);
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 100.0)).is_empty(), "a press on a segment");
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 100.0));
+    assert!(matches!(a.as_slice(), [Action::Exec(c, v)] if c == "select.segments" && v["id"] == inside.0), "a click on a segment: {a:?}");
+    // Group Selection climbs from a selected inner group to the group around it.
+    let mut climb = Selection::default();
+    climb.set([inner]);
+    let c = cx(&d, &climb, &p);
+    let mut t = DirectSelectionTool::new(true);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 150.0)), vec![Action::Exec("select.add".into(), json!({"ids": [outer.0]}))]);
+    // With two anchors of a path beside the group selected too, the click still selects the anchor
+    // alone: the key anchor is on a path selected itself.
+    let l = d.layers[0].id;
+    let beside = d.alloc_id();
+    let rect = craft_geom::shapes::rectangle(Rect::new(420.0, 420.0, 480.0, 480.0));
+    d.insert(Some(l), usize::MAX, vectorcraft_doc::Node::path(beside, rect, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut mixed = Selection::default();
+    mixed.set([outer, beside]);
+    mixed.anchors.insert(beside, BTreeSet::from([(0, 0), (0, 1)]));
+    let c = cx(&d, &mixed, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &corner).is_empty());
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 100.0, 100.0)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": inside.0, "anchors": [[0, 0]], "mode": "set"}))],
+        "a click on an anchor with anchors of {beside:?} selected"
+    );
+    // An opaque object above the group, over the anchor.
+    let cover = d.alloc_id();
+    let rect = craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 250.0, 250.0));
+    d.insert(Some(l), usize::MAX, vectorcraft_doc::Node::path(cover, rect, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(hovered_anchor(&c, Point::new(100.0, 100.0)), Some((inside, Point::new(100.0, 100.0))), "the anchor under {cover:?} is highlighted");
+    assert_eq!(t.cursor(&c, Point::new(100.0, 100.0), Mods::default()), Cursor::DirectAnchorSelected);
+    assert!(t.pointer(&c, &corner).is_empty(), "a press on an anchor under {cover:?}");
+    assert!(moves(&t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 115.0))));
+}
+
+/// With Direct Selection, a Shift-press on the fill of a path inside a selected group deselects
+/// the path and keeps the group's other objects selected (`select.remove`), and a drag from it
+/// moves nothing. A Shift-press on one of the path's anchors toggles that anchor, which the engine
+/// deselects alone. A Shift-press on a path selected itself still toggles it.
+#[test]
+fn a_shift_press_inside_a_selected_group_deselects_the_path() {
+    let (d, inside, outside, _, outer) = nested_group_doc();
+    let p = paint();
+    let shift = Mods { shift: true, ..Mods::default() };
+    let mut s = Selection::default();
+    s.set([outer]);
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(shift)),
+        vec![Action::Exec("select.remove".into(), json!({"id": inside.0}))],
+        "a Shift-press on the fill"
+    );
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 180.0, 165.0).with_mods(shift)).is_empty(), "a Shift-drag from the fill");
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 180.0, 165.0).with_mods(shift)).is_empty());
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(shift)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": inside.0, "anchors": [[0, 0]], "mode": "toggle"}))],
+        "a Shift-press on an anchor"
+    );
+    let mut both = Selection::default();
+    both.set([inside, outer]);
+    let c = cx(&d, &both, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(shift)),
+        vec![Action::Exec("select.remove".into(), json!({"id": inside.0}))],
+        "a Shift-press on a path selected beside the group around it"
+    );
+    let mut own = Selection::default();
+    own.set([outside]);
+    let c = cx(&d, &own, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 350.0).with_mods(shift)),
+        vec![Action::Exec("select.toggle".into(), json!({"id": outside.0}))],
+        "a Shift-press on a path selected itself"
+    );
 }
 
 /// Isolation mode: a marquee and an anchor click take the path inside the isolated group and
@@ -1384,7 +1504,7 @@ fn with_the_preference_on_a_double_click_on_a_segment_adds_an_anchor_there() {
         assert_eq!((path, si), (id.0, 0));
         let c = top.segment(seg);
         assert!(c.p0.y == 100.0 && c.p3.y == 100.0, "on the top edge: {c:?}");
-        let at = vectorcraft_geom::ParamCurve::eval(&c, t);
+        let at = craft_geom::ParamCurve::eval(&c, t);
         assert!(at.distance(Point::new(150.0, 100.0)) < 1e-6, "at the clicked point: {at:?}");
         assert_eq!(double_click_adds(&on, (100.0, 100.0), Mods::default()), None, "on an anchor");
         assert_eq!(double_click_adds(&on, (150.0, 150.0), Mods::default()), None, "in the middle of the fill");
@@ -1442,7 +1562,7 @@ fn with_the_preference_on_a_double_click_gives_way_to_spine_points_and_reaches_c
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let key = |id: NodeId, x: f64| {
-        let line = vectorcraft_geom::shapes::line(Point::new(x, 310.0), Point::new(x + 40.0, 310.0));
+        let line = craft_geom::shapes::line(Point::new(x, 310.0), Point::new(x + 40.0, 310.0));
         std::sync::Arc::new(vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art()))
     };
     let (g, k1, k2) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
@@ -1498,8 +1618,7 @@ fn group_clicks_in_a_sublayer_stop_below_the_sublayer() {
     let (sub, g, a) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
     d.insert(Some(l), 0, Node::layer(sub, "Sub", LayerColor::Preset(1))).unwrap();
     d.insert(Some(sub), 0, Node::group(g, vec![])).unwrap();
-    d.insert(Some(g), 0, Node::path(a, vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art()))
-        .unwrap();
+    d.insert(Some(g), 0, Node::path(a, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
     let p = paint();
     let alt = Mods { alt: true, ..Default::default() };
     let click = |s: &Selection, group: bool, mods: Mods| {
@@ -1530,8 +1649,7 @@ fn group_clicks_stop_at_a_sublayer_inside_a_group() {
     d.insert(Some(l), 0, Node::group(outer, vec![])).unwrap();
     d.insert(Some(outer), 0, Node::layer(sub, "Sub", LayerColor::Preset(1))).unwrap();
     d.insert(Some(sub), 0, Node::group(g, vec![])).unwrap();
-    d.insert(Some(g), 0, Node::path(a, vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art()))
-        .unwrap();
+    d.insert(Some(g), 0, Node::path(a, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
     let p = paint();
     let alt = Mods { alt: true, ..Default::default() };
     let click = |s: &Selection, group: bool, mods: Mods| {
@@ -1611,7 +1729,7 @@ fn marquee_selects_the_anchors_of_intertwine_members() {
     let path = |id, x| {
         std::sync::Arc::new(vectorcraft_doc::Node::path(
             id,
-            vectorcraft_geom::shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0)),
+            craft_geom::shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0)),
             vectorcraft_doc::Appearance::default_art(),
         ))
     };
@@ -1668,7 +1786,7 @@ fn a_group_selection_marquee_selects_the_members_it_touches_whole() {
     let path = |id, x: f64| {
         vectorcraft_doc::Node::path(
             id,
-            vectorcraft_geom::shapes::rectangle(Rect::new(x, 120.0, x + 100.0, 240.0)),
+            craft_geom::shapes::rectangle(Rect::new(x, 120.0, x + 100.0, 240.0)),
             vectorcraft_doc::Appearance::default_art(),
         )
     };
@@ -1732,16 +1850,22 @@ fn the_centre_point_selects_and_moves_the_object_whole() {
     let c = ToolContext { smart_guides: false, ..cx(&d, &whole, &p) };
     assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 140.0));
-    let moved = json!({"matrix": matrix_json(vectorcraft_geom::Affine::translate(Vec2::new(20.0, -10.0))), "copy": false});
+    let moved = json!({"matrix": matrix_json(craft_geom::Affine::translate(Vec2::new(20.0, -10.0))), "copy": false});
     assert_eq!(a, vec![Action::Begin("Move".into()), Action::Preview("object.transform".into(), moved)]);
     assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 170.0, 140.0)), vec![Action::Commit]);
-    // Unselected, the centre isn't shown and a press there starts a marquee.
+    // Unselected, the centre isn't shown and a press there starts a marquee (with Object Selection
+    // by Path Only, where the inside of the unfilled square takes no press).
     let none = Selection::default();
     let mut t = DirectSelectionTool::new(false);
-    let c = cx(&d, &none, &p);
+    let c = ToolContext { path_only: true, ..cx(&d, &none, &p) };
     assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
     t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 140.0));
     assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))));
+    // Without it and with Select Inside Unfilled Shapes on, a press inside the unfilled square
+    // selects it (#9175).
+    let mut t = DirectSelectionTool::new(false);
+    let c = ToolContext { unfilled_interiors: true, ..cx(&d, &none, &p) };
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)), vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
 }
 
 /// Group Selection: E pressed during a marquee drag makes it select the objects entirely inside
@@ -1751,7 +1875,7 @@ fn e_during_a_group_selection_marquee_selects_the_objects_inside() {
     use vectorcraft_doc::{Appearance, Node};
     let (mut d, id) = doc_with_rect();
     let l = d.layers[0].id;
-    let rect = |id, r| Node::path(id, vectorcraft_geom::shapes::rectangle(r), Appearance::default_art());
+    let rect = |id, r| Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art());
     let (g, a, b) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
     d.insert(Some(l), 1, Node::group(g, vec![])).unwrap();
     d.insert(Some(g), 0, rect(a, Rect::new(100.0, 220.0, 120.0, 240.0))).unwrap();
@@ -1786,7 +1910,7 @@ fn arch_doc() -> (vectorcraft_doc::Document, NodeId) {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let mut sp = vectorcraft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0)], false);
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0)], false);
     sp.anchors[0].h_out = Point::new(100.0, 250.0);
     sp.anchors[1].h_in = Point::new(200.0, 250.0);
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
@@ -1932,7 +2056,7 @@ fn a_short_handle_leaves_its_anchor_to_be_picked() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let mut sp = vectorcraft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0)], false);
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0)], false);
     sp.anchors[0].h_out = Point::new(102.0, 300.0);
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
     let s = anchors_of(id, &[(0, 0)]);
@@ -2026,7 +2150,7 @@ fn two_squares() -> (vectorcraft_doc::Document, NodeId, NodeId) {
     let (mut d, a) = doc_with_rect();
     let l = d.layers[0].id;
     let b = d.alloc_id();
-    let sq = vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0));
+    let sq = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(b, sq, vectorcraft_doc::Appearance::default_art())).unwrap();
     (d, a, b)
 }
@@ -2039,7 +2163,7 @@ fn a_selected_path_s_anchor_is_picked_before_one_above_it() {
     let (mut d, a) = doc_with_rect();
     let top = d.add_layer(None);
     let b = d.alloc_id();
-    let sq = vectorcraft_geom::shapes::rectangle(Rect::new(101.0, 100.0, 201.0, 200.0));
+    let sq = craft_geom::shapes::rectangle(Rect::new(101.0, 100.0, 201.0, 200.0));
     d.insert(Some(top), 0, vectorcraft_doc::Node::path(b, sq, vectorcraft_doc::Appearance::default_art())).unwrap();
     let p = paint();
     let pick = |id: NodeId| vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))];
@@ -2094,7 +2218,7 @@ fn alt_dragged_copies_snap_by_the_anchor_pressed() {
     whole.set([b]);
     let c = cx(&d, &whole, &p);
     let mut t = DirectSelectionTool::new(false);
-    let copy = |dx: f64, dy: f64| json!({"matrix": matrix_json(vectorcraft_geom::Affine::translate(vectorcraft_geom::Vec2::new(dx, dy))), "copy": true, "drawBehind": true});
+    let copy = |dx: f64, dy: f64| json!({"matrix": matrix_json(craft_geom::Affine::translate(craft_geom::Vec2::new(dx, dy))), "copy": true, "drawBehind": true});
     // B's top-left corner, pressed 1 pt off, onto A's bottom-right one.
     let (v, labels) = drag(&mut t, &c, (301.0, 301.0), (203.0, 199.0), alt);
     assert_eq!((v, labels), (copy(-100.0, -100.0), vec!["anchor".to_string()]));
@@ -2121,7 +2245,7 @@ fn alt_during_a_drag_by_an_anchor_toggles_the_copy() {
     let mut t = DirectSelectionTool::new(false);
     // A copy follows Draw Behind (`drawBehind`); a move sends no such key.
     let preview = |dx: f64, dy: f64, copy: bool| {
-        let mut params = json!({"matrix": matrix_json(vectorcraft_geom::Affine::translate(vectorcraft_geom::Vec2::new(dx, dy))), "copy": copy});
+        let mut params = json!({"matrix": matrix_json(craft_geom::Affine::translate(craft_geom::Vec2::new(dx, dy))), "copy": copy});
         if copy {
             params["drawBehind"] = json!(true);
         }
@@ -2132,7 +2256,7 @@ fn alt_during_a_drag_by_an_anchor_toggles_the_copy() {
     // The tool sees the document as previewed: B moved along, not where the copy leaves it.
     let (mut moved, _, b2) = two_squares();
     let l = moved.layers[0].id;
-    let sq = vectorcraft_geom::shapes::rectangle(Rect::new(250.0, 250.0, 350.0, 350.0));
+    let sq = craft_geom::shapes::rectangle(Rect::new(250.0, 250.0, 350.0, 350.0));
     moved.remove(b2).unwrap();
     moved.insert(Some(l), 1, vectorcraft_doc::Node::path(b, sq, vectorcraft_doc::Appearance::default_art())).unwrap();
     let c = cx(&moved, &whole, &p);
@@ -2235,6 +2359,50 @@ fn a_drag_from_a_fill_skips_the_anchors_of_a_path_in_a_selected_group() {
     assert_eq!((v, labels), (json!({"dx": 248.0, "dy": 251.0}), Vec::<String>::new()));
 }
 
+/// #8568: Direct Selection and Group Selection move a path selected whole held by a point of its
+/// edge (a press on the fill 3 points inside the bottom edge holds (150, 200); with Group
+/// Selection also a press on that edge), and with Smart Guides that point lands on another path
+/// ("path"), as with the Selection tool. A press farther inside holds no edge, and the pressed
+/// point does not land on the path.
+#[test]
+fn a_whole_path_held_by_its_edge_lands_on_another_path() {
+    let (a, b) = (Point::new(300.0, 400.0), Point::new(500.0, 300.0));
+    let (mut d, id) = doc_with_rect();
+    let l = d.layers[0].id;
+    let n = d.alloc_id();
+    let line = PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    d.insert(Some(l), 1, Node::path(n, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let off_line = |q: Point| ((b - a).cross(q - a) / (b - a).hypot()).abs();
+    let p = paint();
+    let mut whole = Selection::default();
+    whole.add(id);
+    let c = cx(&d, &whole, &p);
+    let moved = |v: &Value| Vec2::new(v["matrix"][4].as_f64().unwrap_or(f64::NAN), v["matrix"][5].as_f64().unwrap_or(f64::NAN));
+    for group in [false, true] {
+        let presses: &[(f64, f64)] = if group { &[(150.0, 197.0), (150.0, 200.0)] } else { &[(150.0, 197.0)] };
+        for &(x, y) in presses {
+            let mut t = DirectSelectionTool::new(group);
+            // The held point (150, 200) is dropped half a point beside the line.
+            let (v, labels) = drag(&mut t, &c, (x, y), (x + 280.0, y + 135.5), Mods::default());
+            let edge = Point::new(150.0, 200.0) + moved(&v);
+            assert!(off_line(edge) < 1e-9, "group {group}, press ({x}, {y}): the edge lands at {edge:?}, {} off the line", off_line(edge));
+            assert_eq!(labels, vec!["path".to_string()], "group {group}, press ({x}, {y})");
+        }
+        if group {
+            // In Outline view, Group Selection holds the path by its outline.
+            let c = ToolContext { outline: true, ..cx(&d, &whole, &p) };
+            let mut t = DirectSelectionTool::new(group);
+            let (v, labels) = drag(&mut t, &c, (150.0, 200.0), (430.0, 335.5), Mods::default());
+            let edge = Point::new(150.0, 200.0) + moved(&v);
+            assert!(off_line(edge) < 1e-9 && labels == ["path"], "outline: the edge lands at {edge:?} {labels:?}");
+        }
+        let mut t = DirectSelectionTool::new(group);
+        let (v, _) = drag(&mut t, &c, (150.0, 190.0), (430.0, 334.5), Mods::default());
+        let pressed = Point::new(150.0, 190.0) + moved(&v);
+        assert!(off_line(pressed) > 0.4, "group {group}: the pressed point lands at {pressed:?}");
+    }
+}
+
 /// A dragged anchor lands on another path's anchor or segment, lines up with the other anchors
 /// of its own path, and with several selected the one pressed on snaps, the others following.
 #[test]
@@ -2284,7 +2452,7 @@ fn dragged_end_of_a_slanted_line_stays_on_its_direction() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let line = vectorcraft_geom::shapes::line(Point::new(300.0, 400.0), Point::new(380.0, 340.0));
+    let line = craft_geom::shapes::line(Point::new(300.0, 400.0), Point::new(380.0, 340.0));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
     let p = paint();
     let end = anchors_of(id, &[(0, 1)]);
@@ -2307,7 +2475,7 @@ fn dragged_end_of_a_slanted_line_stays_on_its_direction() {
 /// a Shift drag and an end out of reach do not, nor does Group Selection, which moves the path whole.
 #[test]
 fn dragged_line_ends_snap_perpendicular_to_segments_and_tangent_to_curves() {
-    use vectorcraft_geom::{BezPath, PathData, SubPath, shapes};
+    use craft_geom::{BezPath, PathData, SubPath, shapes};
     let near = |v: &serde_json::Value, (x, y): (f64, f64), eps: f64| (v["dx"].as_f64().unwrap() - x).hypot(v["dy"].as_f64().unwrap() - y) < eps;
     // The rect's right side (x = 200) and a circle (centre (500, 500), radius 50), with one more
     // path: its id, and the document.
@@ -2421,7 +2589,7 @@ fn a_move_of_objects_lands_an_edge_on_the_grid() {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let sq = vectorcraft_geom::shapes::rectangle(Rect::new(90.0, 90.0, 135.0, 135.0));
+    let sq = craft_geom::shapes::rectangle(Rect::new(90.0, 90.0, 135.0, 135.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, sq, vectorcraft_doc::Appearance::default_art())).unwrap();
     let p = paint();
     let mut s = Selection::default();
@@ -2525,14 +2693,11 @@ fn direct_selection_click_and_drag_member_of_compound_path() {
     let l = d.layers[0].id;
     let (outer, hole, compound) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
     let rect = |id, a: f64, b: f64| {
-        std::sync::Arc::new(vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()))
+        std::sync::Arc::new(vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()))
     };
     let mut c = vectorcraft_doc::Node::new(
         compound,
-        vectorcraft_doc::NodeKind::Compound {
-            children: vec![rect(outer, 0.0, 200.0), rect(hole, 50.0, 150.0)],
-            rule: vectorcraft_geom::FillRule::EvenOdd,
-        },
+        vectorcraft_doc::NodeKind::Compound { children: vec![rect(outer, 0.0, 200.0), rect(hole, 50.0, 150.0)], rule: craft_geom::FillRule::EvenOdd },
     );
     c.appearance = vectorcraft_doc::Appearance::default_art().into();
     d.insert(Some(l), 0, c).unwrap();
@@ -2593,7 +2758,7 @@ fn shift_clicking_segment_toggles_segment() {
 /// behind has an anchor directly under the click).
 #[test]
 fn clicking_fill_of_open_path_in_front_never_selects_path_behind() {
-    use vectorcraft_geom::{Anchor, SubPath};
+    use craft_geom::{Anchor, SubPath};
     let (mut d, _behind) = doc_with_rect();
     // `behind` has an anchor at (100.0, 100.0).
     // Create an open path in front (id `front`), with a fill, covering (100.0, 100.0).
@@ -2622,12 +2787,12 @@ fn clicking_fill_of_open_path_in_front_never_selects_path_behind() {
 /// can be hit and dragged without being occluded by the background fill.
 #[test]
 fn selected_path_handle_over_background_rect_is_draggable() {
-    use vectorcraft_geom::{Anchor, SubPath};
+    use craft_geom::{Anchor, SubPath};
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     // Background rectangle covering 0..300 with default white fill
     let bg = d.alloc_id();
-    let bg_rect = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0));
+    let bg_rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(bg, bg_rect, vectorcraft_doc::Appearance::default_art())).unwrap();
 
     // Selected path with a Bézier curve whose out-handle is at (150, 150)
@@ -2660,14 +2825,13 @@ fn selected_path_handle_over_background_rect_is_draggable() {
 fn a_click_on_a_dynamic_instance_picks_the_object_under_the_pointer() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, Symbol};
-    let square = |id, x: f64| {
-        Arc::new(Node::path(NodeId(id), vectorcraft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()))
-    };
+    let square =
+        |id, x: f64| Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
     let art = Node::group(NodeId(0), vec![square(0, 0.0), square(0, 20.0)]);
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     d.symbols.push(Symbol { dynamic: true, name: "Pair".into(), art: Arc::new(art) });
     let (l, id) = (d.layers[0].id, d.alloc_id());
-    let xf = vectorcraft_geom::Affine::translate((300.0, 300.0)) * vectorcraft_geom::Affine::scale(2.0);
+    let xf = craft_geom::Affine::translate((300.0, 300.0)) * craft_geom::Affine::scale(2.0);
     d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "Pair".into(), xf })).unwrap();
     let (none, p) = (Selection::default(), paint());
     let down = |d: &vectorcraft_doc::Document, sel: &Selection, group: bool, x: f64, y: f64, m: Mods| {
@@ -2688,7 +2852,7 @@ fn a_click_on_a_dynamic_instance_picks_the_object_under_the_pointer() {
     assert_eq!(down(&d, &sel, false, 350.0, 310.0, Mods::default()), vec![]);
     let outline = DirectSelectionTool::new(false).overlays(&cx(&d, &sel, &p));
     let drawn =
-        outline.iter().find_map(|o| if let Overlay::Path { path, .. } = o { Some(vectorcraft_geom::kurbo::Shape::bounding_box(path)) } else { None });
+        outline.iter().find_map(|o| if let Overlay::Path { path, .. } = o { Some(craft_geom::kurbo::Shape::bounding_box(path)) } else { None });
     assert_eq!(drawn, Some(Rect::new(340.0, 300.0, 360.0, 320.0)));
     // With the part selected, an Alt-click on the instance, or a press on its center point, picks
     // the instance whole again.
@@ -2708,7 +2872,7 @@ fn a_press_on_a_dynamic_instance_passes_over_locked_objects() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, Symbol};
     let square = |x: f64, locked: bool| {
-        let mut n = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art());
+        let mut n = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art());
         n.locked = locked;
         Arc::new(n)
     };
@@ -2717,16 +2881,16 @@ fn a_press_on_a_dynamic_instance_passes_over_locked_objects() {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     d.symbols.push(Symbol { dynamic: true, name: "Locked".into(), art: Arc::new(art) });
     let (l, id) = (d.layers[0].id, d.alloc_id());
-    let xf = vectorcraft_geom::Affine::translate((300.0, 300.0));
+    let xf = craft_geom::Affine::translate((300.0, 300.0));
     d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "Locked".into(), xf })).unwrap();
     let (none, p) = (Selection::default(), paint());
     let down = |x: f64, y: f64| DirectSelectionTool::new(false).pointer(&cx(&d, &none, &p), &PointerEvent::new(PointerKind::Down, x, y));
     assert_eq!(down(305.0, 305.0), vec![Action::Exec("symbol.instance.selectPart".into(), json!({"id": id.0, "path": [0]}))]);
     assert_eq!(down(325.0, 305.0), vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
     // A locked clipping path still clips, but a press on its outline picks the art it clips.
-    let mut clip = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let mut clip = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
     clip.locked = true;
-    let art = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(Rect::new(-10.0, -10.0, 30.0, 30.0)), Appearance::default_art());
+    let art = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(-10.0, -10.0, 30.0, 30.0)), Appearance::default_art());
     let masked = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
     let mut d = d.clone();
     d.symbols[0].art = Arc::new(masked);
@@ -2742,7 +2906,7 @@ fn a_press_on_a_dynamic_instance_passes_over_guides_while_they_cannot_be_picked(
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, Symbol};
     let square = |r: Rect, is_guide: bool| {
-        let mut n = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(r), Appearance::default_art());
+        let mut n = Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::default_art());
         let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("Node::path makes a path") };
         *guide = is_guide;
         Arc::new(n)
@@ -2752,7 +2916,7 @@ fn a_press_on_a_dynamic_instance_passes_over_guides_while_they_cannot_be_picked(
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     d.symbols.push(Symbol { dynamic: true, name: "Guided".into(), art: Arc::new(art) });
     let (l, id) = (d.layers[0].id, d.alloc_id());
-    let xf = vectorcraft_geom::Affine::translate((300.0, 300.0));
+    let xf = craft_geom::Affine::translate((300.0, 300.0));
     d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "Guided".into(), xf })).unwrap();
     let (none, p) = (Selection::default(), paint());
     let part = |path: Value| vec![Action::Exec("symbol.instance.selectPart".into(), json!({"id": id.0, "path": path}))];
@@ -2783,7 +2947,7 @@ fn a_press_on_a_dynamic_instance_passes_over_guides_while_they_cannot_be_picked(
 fn a_press_on_a_clipping_path_in_a_dynamic_instance_picks_it() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, Symbol};
-    let rect = |r: Rect| Arc::new(Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(r), Appearance::default_art()));
+    let rect = |r: Rect| Arc::new(Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::default_art()));
     let art = Node::new(
         NodeId(0),
         NodeKind::Group { children: vec![rect(Rect::new(0.0, 0.0, 20.0, 20.0)), rect(Rect::new(-10.0, -10.0, 30.0, 30.0))], clip: true },
@@ -2791,7 +2955,7 @@ fn a_press_on_a_clipping_path_in_a_dynamic_instance_picks_it() {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     d.symbols.push(Symbol { dynamic: true, name: "Masked".into(), art: Arc::new(art) });
     let (l, id) = (d.layers[0].id, d.alloc_id());
-    let xf = vectorcraft_geom::Affine::translate((300.0, 300.0));
+    let xf = craft_geom::Affine::translate((300.0, 300.0));
     d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "Masked".into(), xf })).unwrap();
     let (none, p) = (Selection::default(), paint());
     let down = |x: f64, y: f64| DirectSelectionTool::new(false).pointer(&cx(&d, &none, &p), &PointerEvent::new(PointerKind::Down, x, y));
@@ -2811,7 +2975,7 @@ fn a_press_on_a_clipping_path_in_a_dynamic_instance_picks_it() {
     sel.set_symbol_part(id, vec![1]);
     let outline = DirectSelectionTool::new(false).overlays(&cx(&d, &sel, &p));
     let drawn =
-        outline.iter().find_map(|o| if let Overlay::Path { path, .. } = o { Some(vectorcraft_geom::kurbo::Shape::bounding_box(path)) } else { None });
+        outline.iter().find_map(|o| if let Overlay::Path { path, .. } = o { Some(craft_geom::kurbo::Shape::bounding_box(path)) } else { None });
     assert_eq!(drawn, Some(Rect::new(310.0, 310.0, 320.0, 320.0)));
 }
 
@@ -2910,7 +3074,7 @@ fn over_selected_part_measures_only_the_paths_near_the_pointer() {
     let squares: Vec<std::sync::Arc<Node>> = (0..400)
         .map(|i| {
             let (x, y) = (f64::from(i % 20) * 50.0, f64::from(i / 20) * 50.0);
-            let r = vectorcraft_geom::shapes::rectangle(Rect::new(x, y, x + 20.0, y + 20.0));
+            let r = craft_geom::shapes::rectangle(Rect::new(x, y, x + 20.0, y + 20.0));
             std::sync::Arc::new(Node::path(d.alloc_id(), r, Appearance::default_art()))
         })
         .collect();
@@ -2936,20 +3100,48 @@ fn select_behind_is_measured_once_for_a_point() {
     let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
     d.insert(Some(l), 0, Node::path(id, square, Appearance::default_art())).unwrap();
     // Below it, an object to select behind.
-    let back = vectorcraft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 250.0, 250.0));
+    let back = craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 250.0, 250.0));
     let back_id = d.alloc_id();
     d.insert(Some(l), 0, Node::path(back_id, back, Appearance::default_art())).unwrap();
     let p = paint();
     let mut picked = Selection::default();
     picked.add(id);
     let memo = crate::select::PreviewMemo::default();
-    let c = ToolContext { preview_memo: Some(&memo), select_behind: true, ..cx(&d, &picked, &p) };
+    let c = ToolContext { preview_memo: Some(&memo), select_behind: true, behind_armed: true, ..cx(&d, &picked, &p) };
     let at = Point::new(150.0, 150.0);
     let before = MEASURED_PARTS.get();
     assert!(crate::select::selects_behind_at(&c, at), "inside the selected square, away from its anchors");
     assert!(crate::select::selects_behind_at(&c, at));
     assert_eq!(MEASURED_PARTS.get() - before, 1, "measured for the first ask only");
+}
+
+/// With two selected groups whose anchors sit on the same point, the highlighted anchor is the one
+/// a press takes: the front group's, whatever order the groups were selected in.
+#[test]
+fn the_highlighted_anchor_of_two_selected_groups_is_the_one_a_press_takes() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let (back_path, back, front_path, front) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let path = |id, x| {
+        std::sync::Arc::new(vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::rectangle(Rect::new(x, x, x + 100.0, x + 100.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ))
+    };
+    d.insert(Some(l), 0, vectorcraft_doc::Node::group(back, vec![path(back_path, 100.0)])).unwrap();
+    d.insert(Some(l), usize::MAX, vectorcraft_doc::Node::group(front, vec![path(front_path, 100.0)])).unwrap();
+    let p = paint();
+    let corner = Point::new(100.0, 100.0);
+    for order in [[back, front], [front, back]] {
+        let mut s = Selection::default();
+        s.set(order);
+        let c = cx(&d, &s, &p);
+        let pressed = hit_anchor(&c, corner, c.point_tol()).map(|(id, ..)| id);
+        assert_eq!(pressed, Some(front_path), "a press takes the front anchor (selected {order:?})");
+        assert_eq!(hovered_anchor(&c, corner), Some((front_path, corner)), "the front anchor is highlighted (selected {order:?})");
+    }
 }

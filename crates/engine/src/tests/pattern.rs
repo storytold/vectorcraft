@@ -1,10 +1,10 @@
 //! Pattern swatches, pattern editing mode and Repeat, driven through `Session::execute`.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{PATTERN_EDIT_LAYER, RepeatKind, TileType, pattern_paint};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::tests_menucmds::place_undecodable_png;
@@ -222,8 +222,9 @@ fn blue_rect(s: &mut Session) -> NodeId {
 }
 
 /// Replace Pattern Art gives the pattern copies of the selected art as its tile art in one undo
-/// step: the pattern keeps its name, swatch, place, tile and options, art painted with it keeps the
-/// paint, and the selected art stays on the canvas, selected. Undo and Redo swap the two tiles.
+/// step: the pattern keeps its name, swatch, place and options, the tile keeps its size and moves as
+/// far as the art's bounds moved, art painted with it keeps the paint, and the selected art stays on
+/// the canvas, selected. Undo and Redo swap the two tiles.
 #[test]
 fn replace_art_gives_a_pattern_new_tile_art() {
     let mut s = session();
@@ -243,7 +244,9 @@ fn replace_art_gives_a_pattern_new_tile_art() {
     assert_eq!(def.art[0].kind, node(&s, blue).kind, "the tile art is the blue rectangle");
     assert_eq!(def.art[0].appearance, node(&s, blue).appearance);
     assert_ne!(def.art[0].id, blue, "a copy with an id of its own");
-    assert_eq!((def.tile, def.tile_type, &def.name), (old.tile, old.tile_type, &old.name), "the tile and options stay");
+    // The red square's bounds start at (0, 0) and the blue rectangle's at (100, 100).
+    assert_eq!(def.tile, old.tile + craft_geom::Vec2::new(100.0, 100.0), "the tile moves with the art");
+    assert_eq!((def.tile_type, &def.name), (old.tile_type, &old.name), "the options stay");
     assert_eq!((d.patterns.len(), place(&s), d.swatches_iter().count()), (1, at, swatches), "no new pattern or swatch");
     assert!(is_pattern(&node(&s, filled).appearance.fill_paint(), "Dots"), "the filled art keeps the pattern");
     assert!(d.node(blue).is_some() && d.node(red).is_some(), "the art stays");
@@ -280,6 +283,164 @@ fn replace_art_that_matches_the_tile_art_records_nothing() {
     s.execute("object.pattern.replaceArt", &json!({"name": "Dots"})).unwrap();
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
     assert_eq!(doc(&s), &before);
+}
+
+/// The geometric bounds of object `id`.
+fn bounds_of(s: &Session, id: NodeId) -> Rect {
+    node(s, id).geometric_bounds().unwrap()
+}
+
+/// Place Pattern Art places a copy of the tile art in a group with an unpainted rectangle of the
+/// tile at its back, centered where it is asked for (by default the first artboard's center), in
+/// the current layer, selected, as one undo step; the pattern does not change.
+#[test]
+fn place_art_places_the_tile_art_with_its_tile() {
+    let mut s = session();
+    let red = make_dots(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let def = doc(&s).pattern("Dots").unwrap().clone();
+    assert_eq!(def.tile, Rect::new(-5.0, -5.0, 15.0, 15.0));
+    let steps = s.doc().unwrap().history.undo.len();
+    let id = id_of(&s.execute("pattern.placeArt", &json!({"name": "Dots", "x": 200, "y": 150})).unwrap());
+    let st = s.doc().unwrap();
+    assert_eq!((st.history.undo.len(), st.history.undo.last().map(|e| e.label.as_str())), (steps + 1, Some("Place Pattern Art")));
+    assert_eq!(st.selection.objects.to_vec(), vec![id], "the copy is selected");
+    assert_eq!(st.doc.parent_of(id), Some(st.doc.layers[0].id), "in the current layer");
+    assert_eq!(doc(&s).pattern("Dots").unwrap(), &def, "the pattern stays as it was");
+    let group = node(&s, id);
+    let NodeKind::Group { children, clip: false } = &group.kind else { panic!("a group: {:?}", group.kind) };
+    let [marker, art] = children.as_slice() else { panic!("the tile and the art: {children:?}") };
+    // The tile, centered on (200, 150), is unpainted; the art keeps its place in the tile.
+    assert_eq!(marker.geometric_bounds(), Some(Rect::new(190.0, 140.0, 210.0, 160.0)));
+    assert!(marker.appearance.fill_paint().is_none() && marker.appearance.stroke().is_none_or(|k| k.paint.is_none()));
+    assert_eq!(art.geometric_bounds(), Some(Rect::new(195.0, 145.0, 205.0, 155.0)));
+    assert_eq!(art.appearance, def.art[0].appearance);
+    assert!(art.id != red && art.id != def.art[0].id, "a copy with an id of its own");
+    // Without a position: the first artboard's center (the document is 400 × 400).
+    let centered = id_of(&s.execute("pattern.placeArt", &json!({"name": "Dots"})).unwrap());
+    assert_eq!(bounds_of(&s, centered).center(), Point::new(200.0, 200.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(doc(&s).node(id).is_none() && doc(&s).node(centered).is_none(), "Undo removes the copies");
+}
+
+/// The placed copy, edited and given back with Replace Pattern Art, becomes the tile art, and its
+/// rectangle becomes the tile: the art keeps its place in the tile, so the pattern draws the same
+/// arrangement with the new art. Given back unchanged, nothing is recorded.
+#[test]
+fn placed_art_given_back_keeps_its_place_in_the_tile() {
+    let mut s = session();
+    make_dots(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let id = id_of(&s.execute("pattern.placeArt", &json!({"name": "Dots", "x": 200, "y": 150})).unwrap());
+    let (before, steps) = (doc(&s).clone(), s.doc().unwrap().history.undo.len());
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots", "ids": [id.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    let def = doc(&s).pattern("Dots").unwrap().clone();
+    assert_eq!(def.tile, Rect::new(190.0, 140.0, 210.0, 160.0), "the rectangle is the tile");
+    assert_eq!(def.art.len(), 1, "the rectangle is not part of the art: {:?}", def.art);
+    assert_eq!(def.art[0].geometric_bounds(), Some(Rect::new(195.0, 145.0, 205.0, 155.0)));
+    let old = before.pattern("Dots").unwrap();
+    let place = |tile: Rect, art: &[Arc<Node>]| vectorcraft_doc::live::nodes_bounds(art).unwrap().origin() - tile.origin();
+    assert_eq!(place(def.tile, &def.art), place(old.tile, &old.art), "the art keeps its place in the tile");
+    // Given back again without a change: nothing to record.
+    let (again, steps) = (doc(&s).clone(), s.doc().unwrap().history.undo.len());
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots", "ids": [id.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    assert_eq!(doc(&s), &again);
+    // Edited (the art recolored and the rectangle widened, ungrouped): the new art and tile.
+    let NodeKind::Group { children, .. } = &node(&s, id).kind else { panic!("a group") };
+    let (marker, art) = (children[0].id, children[1].id);
+    s.execute("paint.setFill", &json!({"ids": [art.0], "color": "#0000ff"})).unwrap();
+    sel(&mut s, &[id]);
+    s.execute("object.ungroup", &json!({})).unwrap();
+    assert!(doc(&s).node(id).is_none() && doc(&s).node(marker).is_some() && doc(&s).node(art).is_some(), "ungrouped");
+    s.execute("object.transform", &json!({"ids": [marker.0], "matrix": [2, 0, 0, 1, -190, 0]})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots", "ids": [marker.0, art.0]})).unwrap();
+    let def = doc(&s).pattern("Dots").unwrap();
+    assert_eq!(def.tile, Rect::new(190.0, 140.0, 230.0, 160.0), "the widened rectangle is the tile");
+    assert_eq!(def.art.len(), 1);
+    assert_eq!(def.art[0].appearance, node(&s, art).appearance, "the recolored art");
+}
+
+/// Only an unpainted rectangle at the back of the art is the tile: a painted one, or an unpainted
+/// one in front of other art, is tile art like any other, and a rectangle alone leaves no art.
+#[test]
+fn only_an_unpainted_rectangle_at_the_back_is_the_tile() {
+    let mut s = session();
+    make_dots(&mut s);
+    let back = rect(&mut s, 100.0, 100.0, 40.0, 40.0);
+    let front = rect(&mut s, 110.0, 110.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [front.0], "color": "#00ff00"})).unwrap();
+    // Painted: art.
+    s.execute("paint.setFill", &json!({"ids": [back.0], "color": "#ffffff"})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots", "ids": [back.0, front.0]})).unwrap();
+    assert_eq!(doc(&s).pattern("Dots").unwrap().art.len(), 2);
+    // Unpainted, but in front of the other art: art.
+    s.execute("paint.setFill", &json!({"ids": [back.0], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [back.0], "none": true})).unwrap();
+    sel(&mut s, &[back]);
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots", "ids": [back.0, front.0]})).unwrap();
+    assert_eq!(doc(&s).pattern("Dots").unwrap().art.len(), 2);
+    // Unpainted and at the back: the tile.
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots", "ids": [back.0, front.0]})).unwrap();
+    let def = doc(&s).pattern("Dots").unwrap();
+    assert_eq!((def.art.len(), def.tile), (1, Rect::new(100.0, 100.0, 140.0, 140.0)));
+    // A rectangle alone is a tile with no art.
+    let err = s.execute("object.pattern.replaceArt", &json!({"name": "Dots", "ids": [back.0]})).unwrap_err();
+    assert!(err.to_string().contains("select the art for the pattern tile"), "{err}");
+    // An unpainted path through the four corners of its bounds in a crossing order is not a
+    // rectangle: art.
+    let corners = [(200, 200), (240, 240), (240, 200), (200, 240)];
+    let anchors: Vec<_> = corners.iter().map(|(x, y)| json!({"x": x, "y": y})).collect();
+    let bowtie = NodeId(s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"ids": [bowtie.0], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [bowtie.0], "none": true})).unwrap();
+    sel(&mut s, &[bowtie]);
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots", "ids": [bowtie.0, front.0]})).unwrap();
+    let def = doc(&s).pattern("Dots").unwrap();
+    assert_eq!(def.art.len(), 2, "the crossing path is art: {:?}", def.art);
+    assert_ne!(def.tile, Rect::new(200.0, 200.0, 240.0, 240.0), "the crossing path is not the tile");
+}
+
+/// Place Pattern Art is refused, changing nothing, for a missing or unknown name, a position that
+/// is not a number, a pattern with no art, while a pattern is edited and on a locked layer.
+#[test]
+fn place_art_is_refused_without_changing_anything() {
+    let mut s = session();
+    make_dots(&mut s);
+    doc_mut(&mut s).patterns.push(vectorcraft_doc::pattern::PatternDef::new("Empty", vec![]));
+    let (before, steps) = (doc(&s).clone(), s.doc().unwrap().history.undo.len());
+    let unchanged = |s: &Session, case: &str| {
+        assert_eq!(doc(s), &before, "{case}: the document stays");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{case}: no undo step");
+    };
+    for (case, p, why) in [
+        ("no name", json!({}), "missing name"),
+        ("no pattern", json!({"name": "Stripes"}), "no pattern `Stripes`"),
+        ("x not a number", json!({"name": "Dots", "x": "100"}), "`x` must be a number"),
+        ("y not a number", json!({"name": "Dots", "y": true}), "`y` must be a number"),
+        ("no art", json!({"name": "Empty"}), "no artwork"),
+    ] {
+        let err = s.execute("pattern.placeArt", &p).unwrap_err();
+        assert!(err.to_string().contains(why), "{case}: {err}");
+        unchanged(&s, case);
+    }
+    let layer = doc(&s).layers[0].id;
+    s.execute("layer.setProps", &json!({"ids": [layer.0], "locked": true})).unwrap();
+    let (before, steps) = (doc(&s).clone(), s.doc().unwrap().history.undo.len());
+    let err = s.execute("pattern.placeArt", &json!({"name": "Dots"})).unwrap_err();
+    assert_eq!(err.to_string(), "the target layer is locked or hidden");
+    assert_eq!((doc(&s), s.doc().unwrap().history.undo.len()), (&before, steps), "locked: unchanged");
+    s.execute("layer.setProps", &json!({"ids": [layer.0], "locked": false})).unwrap();
+    s.execute("object.pattern.edit", &json!({"name": "Dots"})).unwrap();
+    let (before, steps) = (doc(&s).clone(), s.doc().unwrap().history.undo.len());
+    let err = s.execute("pattern.placeArt", &json!({"name": "Dots"})).unwrap_err();
+    assert!(matches!(&err, EngineError::Disabled(_, w) if w == "finish editing the pattern first"), "while editing: {err}");
+    assert_eq!((doc(&s), s.doc().unwrap().history.undo.len()), (&before, steps), "while editing: unchanged");
 }
 
 /// Replace Pattern Art is refused, changing nothing, for a missing name or pattern, with no art,
@@ -684,15 +845,15 @@ fn move_tile_with_art_moves_the_tile_when_all_of_the_art_moves() {
     s.execute("pattern.options", &json!({"moveTileWithArt": true})).unwrap();
     assert_eq!(s.execute("pattern.list", &json!({})).unwrap()["patterns"][0]["moveTileWithArt"], true);
     s.execute("object.move", &json!({"dx": 3, "dy": 4})).unwrap();
-    assert_eq!(tile(&s), start + vectorcraft_geom::Vec2::new(3.0, 4.0));
+    assert_eq!(tile(&s), start + craft_geom::Vec2::new(3.0, 4.0));
     s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, -1, 2]})).unwrap();
-    assert_eq!(tile(&s), start + vectorcraft_geom::Vec2::new(2.0, 6.0));
+    assert_eq!(tile(&s), start + craft_geom::Vec2::new(2.0, 6.0));
     let k = s.prefs.keyboard_increment;
     s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
-    assert_eq!(tile(&s), start + vectorcraft_geom::Vec2::new(2.0 + k, 6.0));
+    assert_eq!(tile(&s), start + craft_geom::Vec2::new(2.0 + k, 6.0));
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(tile(&s), start + vectorcraft_geom::Vec2::new(3.0, 4.0), "undo puts the tile back");
+    assert_eq!(tile(&s), start + craft_geom::Vec2::new(3.0, 4.0), "undo puts the tile back");
     let moved = tile(&s);
 
     sel(&mut s, &art[..1]);
@@ -730,7 +891,7 @@ fn move_tile_with_art_counts_a_group_whose_members_all_moved() {
     assert_eq!(doc(&s).pattern("G").unwrap().tile, start, "one member of two");
     sel(&mut s, &members);
     s.execute("object.move", &json!({"dx": 0, "dy": 5})).unwrap();
-    assert_eq!(doc(&s).pattern("G").unwrap().tile, start + vectorcraft_geom::Vec2::new(0.0, 5.0), "every member");
+    assert_eq!(doc(&s).pattern("G").unwrap().tile, start + craft_geom::Vec2::new(0.0, 5.0), "every member");
 }
 
 /// Move Tile with Art moves the tile as far as the art moved: when the art is aligned to the pixel
@@ -842,7 +1003,7 @@ fn paint_outside_the_layers(s: &mut Session, name: &str) {
     let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Hi"})).unwrap());
     let p = pattern_paint(name);
     let d = doc_mut(s);
-    let shape = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+    let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
     let art = Node::path(d.alloc_id(), shape, vectorcraft_doc::Appearance::basic(p.clone(), Paint::None, 0.0));
     d.symbols.push(vectorcraft_doc::Symbol { name: "Sym".into(), art: Arc::new(art.clone()), dynamic: false });
     d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Other", vec![Arc::new(art.clone())]));
@@ -926,13 +1087,17 @@ fn delete_and_rename_reach_a_graphs_stored_paints() {
     let mut s = session();
     make_dots(&mut s);
     let g = graph_painted_with(&mut s, "Dots");
+    assert_eq!(stored_graph_paints(&s, g).len(), 4, "the series fill and stroke and the value labels' fill and stroke");
     s.execute("pattern.options", &json!({"name": "Dots", "newName": "Spots"})).unwrap();
-    assert!(stored_graph_paints(&s, g).iter().all(|p| is_pattern(p, "Spots")), "the rename reaches the graph");
+    let renamed = stored_graph_paints(&s, g);
+    assert!(renamed.len() == 4 && renamed.iter().all(|p| is_pattern(p, "Spots")), "the rename reaches the graph: {renamed:?}");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert!(stored_graph_paints(&s, g).iter().all(|p| is_pattern(p, "Dots")));
+    let back = stored_graph_paints(&s, g);
+    assert!(back.len() == 4 && back.iter().all(|p| is_pattern(p, "Dots")), "{back:?}");
     let v = s.execute("pattern.delete", &json!({"name": "Dots"})).unwrap();
     assert_eq!(v["unpainted"], 4, "the series fill and stroke and the value labels' fill and stroke");
-    assert!(stored_graph_paints(&s, g).iter().all(Paint::is_none));
+    let cleared = stored_graph_paints(&s, g);
+    assert!(cleared.len() == 4 && cleared.iter().all(Paint::is_none), "{cleared:?}");
     s.execute("graph.setData", &json!({"id": g.0, "rows": [[2], [4]]})).unwrap();
     assert_eq!(pattern_uses(doc(&s), "Dots"), 0, "the redrawn graph holds no paint of the deleted pattern");
 }
@@ -1290,7 +1455,7 @@ fn pdf_export_writes_patterns_nested_too_deep_as_tiles_with_a_warning() {
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, Document};
     let square = |paint: Paint| {
-        Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0))
+        Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0))
     };
     let mut d = Document::new(100.0, 100.0);
     d.patterns.push(PatternDef::new("P0", vec![Arc::new(square(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0))))]));
@@ -1688,8 +1853,8 @@ fn mirror_axis_drag_previews_once_and_undo_redo_preserve_source() {
     let h = crate::tests::history(&s);
     let mut d = mirror_press(&mut s, axis.center);
     for dx in [20.0, 30.0, 40.0] {
-        mirror_drag(&mut s, &mut d, axis.center + vectorcraft_geom::Vec2::new(dx, 0.0), Mods::default());
-        assert!(close(mirror_axis(&s).center, axis.center + vectorcraft_geom::Vec2::new(dx, 0.0)));
+        mirror_drag(&mut s, &mut d, axis.center + craft_geom::Vec2::new(dx, 0.0), Mods::default());
+        assert!(close(mirror_axis(&s).center, axis.center + craft_geom::Vec2::new(dx, 0.0)));
     }
     s.apply_actions(d.finish()).unwrap();
     assert_eq!(crate::tests::history(&s).0, h.0 + 1);
@@ -1712,7 +1877,7 @@ fn mirror_axis_rotation_snaps_and_escape_restores_document_and_history() {
     let h = crate::tests::history(&s);
     let axis = mirror_axis(&s);
     let end = axis.ends[1];
-    let destination = axis.center + vectorcraft_geom::Vec2::new(70.0, 60.0);
+    let destination = axis.center + craft_geom::Vec2::new(70.0, 60.0);
     let shift = Mods { shift: true, ..Default::default() };
     let mut d = mirror_press(&mut s, end);
     mirror_drag(&mut s, &mut d, destination, shift);

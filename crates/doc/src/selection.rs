@@ -78,7 +78,7 @@ pub struct Selection {
 }
 
 /// See [`Selection::symbol_part`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SymbolPart {
     /// The symbol instance.
     pub instance: NodeId,
@@ -131,7 +131,7 @@ impl Selection {
     }
     /// Where the key anchor ([`Self::key_anchor`]) is. `None` without one, or when the point is
     /// gone from its path.
-    pub fn key_anchor_point(&self, doc: &Document) -> Option<vectorcraft_geom::Point> {
+    pub fn key_anchor_point(&self, doc: &Document) -> Option<craft_geom::Point> {
         let (id, (si, ai)) = self.key_anchor?;
         Some(doc.node(id)?.path_data()?.subpaths.get(si)?.anchors.get(ai)?.p)
     }
@@ -186,6 +186,48 @@ impl Selection {
         if self.key_anchor.is_some_and(|(k, _)| ids.contains(&k)) {
             self.key_anchor = None;
         }
+    }
+    /// Select `id` itself in place of the selected object around it, keeping the rest of that
+    /// object selected. The outermost selected object that holds `id` (a group, or a compound path
+    /// selected whole) and every selected object between it and `id` leave the selection. In their
+    /// place go, at the outermost one's position, the objects inside them on the way down to `id`,
+    /// level by level: at each level the objects beside the one that holds `id`, and at the last
+    /// level `id` and the objects beside it, each level in stacking order. A Shaper Group's
+    /// original shapes, and objects that are hidden, locked or on a locked artboard
+    /// ([`Document::is_editable`]), are not taken in.
+    ///
+    /// When `id` is also selected itself, it keeps its place in the selection.
+    ///
+    /// Returns whether the selection changed. It does not change when `id` is not inside a selected
+    /// object, is inside one that is partly selected (anchors or segments), is one of a selected
+    /// Shaper Group's original shapes, or is hidden, locked or on a locked artboard itself.
+    pub fn expand_to(&mut self, doc: &Document, id: NodeId) -> bool {
+        let Some(chain) = doc.ancestry(id) else { return false };
+        let Some(top) = chain.iter().position(|a| self.contains(*a)) else { return false };
+        let holder = chain[top];
+        if self.anchors.contains_key(&holder) || self.segments.contains_key(&holder) {
+            return false;
+        }
+        let editable = doc.editable();
+        let mut members = Vec::new();
+        for pair in chain[top..].windows(2) {
+            let Some(n) = doc.node(pair[0]) else { return false };
+            let originals = usize::from(n.extras().shaper.is_some());
+            let children = n.children().map(Vec::as_slice).unwrap_or_default();
+            if children.iter().take(originals).any(|c| c.id == pair[1]) {
+                return false;
+            }
+            members.extend(children.iter().skip(originals).map(|c| c.id).filter(|c| editable(*c) && (*c == id || *c != pair[1])));
+        }
+        if !members.contains(&id) {
+            return false;
+        }
+        let around: HashSet<NodeId> = chain[top..chain.len() - 1].iter().copied().collect();
+        let at = self.objects.iter().take_while(|o| **o != holder).filter(|o| !around.contains(o)).count();
+        self.remove_all(around);
+        let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
+        self.objects.splice(at..at, members.into_iter().filter(|m| !selected.contains(m)));
+        true
     }
     /// [`Self::add`] for each of `ids` in order, going through the selected objects once.
     pub fn add_all(&mut self, ids: impl IntoIterator<Item = NodeId>) {
@@ -288,25 +330,25 @@ impl Selection {
     }
     /// With direct-selected anchors, what a transform of them measures from: the box around those
     /// anchors and the objects selected whole (`visual`: with their strokes). `None` without any.
-    pub fn anchor_bounds(&self, doc: &Document, visual: bool) -> Option<vectorcraft_geom::Rect> {
+    pub fn anchor_bounds(&self, doc: &Document, visual: bool) -> Option<craft_geom::Rect> {
         if self.anchors.is_empty() {
             return None;
         }
-        vectorcraft_geom::union_opt(doc.bounds_of(&self.whole(), visual), self.anchors_box(doc))
+        craft_geom::union_opt(doc.bounds_of(&self.whole(), visual), self.anchors_box(doc))
     }
     /// The box around the anchors selected with Direct Selection. `None` without any.
-    pub fn anchors_box(&self, doc: &Document) -> Option<vectorcraft_geom::Rect> {
+    pub fn anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
         let mut acc = None;
         for (id, set) in &self.anchors {
             let Some(NodeKind::Path { path, .. }) = doc.node(*id).map(|n| &n.kind) else { continue };
             for a in set.iter().filter_map(|&(si, ai)| path.subpaths.get(si)?.anchors.get(ai)) {
-                acc = vectorcraft_geom::union_opt(acc, Some(vectorcraft_geom::Rect::from_points(a.p, a.p)));
+                acc = craft_geom::union_opt(acc, Some(craft_geom::Rect::from_points(a.p, a.p)));
             }
         }
         acc
     }
     /// Which direction handles belong to selected segments; both for an anchor selection.
-    pub fn handle_sides(&self, id: NodeId, si: usize, ai: usize, sp: &vectorcraft_geom::SubPath) -> (bool, bool) {
+    pub fn handle_sides(&self, id: NodeId, si: usize, ai: usize, sp: &craft_geom::SubPath) -> (bool, bool) {
         let Some(segments) = self.segments.get(&id) else { return (true, true) };
         let previous = ai.checked_sub(1).or_else(|| sp.closed.then_some(sp.segment_count()).and_then(|n| n.checked_sub(1)));
         (previous.is_some_and(|i| segments.contains(&(si, i))), segments.contains(&(si, ai)))

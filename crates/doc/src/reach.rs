@@ -3,10 +3,10 @@
 //! up to the miter limit, projecting caps and arrowheads. Butt caps end at the path's end points,
 //! and a bevel ends at the corners of the two segments it joins.
 
-use vectorcraft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent, unit};
-use vectorcraft_geom::hit::fill_contains;
-use vectorcraft_geom::kurbo::{ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest};
-use vectorcraft_geom::{BezPath, FillRule, ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
+use craft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent, unit};
+use craft_geom::hit::fill_contains;
+use craft_geom::kurbo::{ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest};
+use craft_geom::{BezPath, FillRule, ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
 
 use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
@@ -15,7 +15,7 @@ const ARCLEN_ACCURACY: f64 = 1e-3;
 
 /// The segments of a subpath that have length (zero-length ones, all of whose points coincide,
 /// have no direction).
-fn drawn(els: &[vectorcraft_geom::PathEl]) -> Vec<PathSeg> {
+fn drawn(els: &[craft_geom::PathEl]) -> Vec<PathSeg> {
     segments(els).into_iter().filter(has_length).collect()
 }
 
@@ -23,6 +23,16 @@ fn drawn(els: &[vectorcraft_geom::PathEl]) -> Vec<PathSeg> {
 fn ends(segs: &[PathSeg]) -> Option<[(Point, Vec2); 2]> {
     let (first, last) = (segs.first()?, segs.last()?);
     Some([(first.start(), -tangent(first, 0.0)), (last.end(), tangent(last, 1.0))])
+}
+
+/// `out` grown to take in the corners of the projecting caps, reaching `side` past each end of the
+/// open subpath `segs`.
+fn square_corners(mut out: Rect, segs: &[PathSeg], side: f64) -> Rect {
+    for (at, dir) in ends(segs).into_iter().flatten() {
+        let n = Vec2::new(-dir.y, dir.x) * side;
+        out = out.union_pt(at + dir * side + n).union_pt(at + dir * side - n);
+    }
+    out
 }
 
 /// The joints between consecutive segments (and, `closed`, where the subpath closes): the point
@@ -249,7 +259,7 @@ impl StrokeLayer {
     /// caps, and every subpath when the joins are bevels or miters, by [`Self::body_along`] with its
     /// caps, every other subpath by the box of its segments grown by its reach, with `tips` and,
     /// when `measure_tips`, the miter spikes the limit keeps, the corners of projecting caps and the
-    /// reach of the arrowheads round their end points.
+    /// outlines of the arrowheads.
     fn reach_along(&self, bp: &BezPath, bounds: Rect, tips: Option<Rect>, measure_tips: bool) -> Rect {
         let els = bp.elements();
         let subs = subpaths(bp);
@@ -263,6 +273,9 @@ impl StrokeLayer {
         // box needed.
         let even_only = !subs.iter().any(|s| self.stops_at_corners(s.1));
         let mut even = even_only.then_some(bounds);
+        // Tip-aligned arrowheads shorten the line, and its caps sit on the shortened ends.
+        let pieces = crate::arrow::stroke_pieces(bp, self);
+        let shortened = matches!(pieces.line, std::borrow::Cow::Owned(_));
         for (r, closed) in subs {
             let side = self.side_reach(closed);
             let butt = self.cap == LineCap::Butt && !closed;
@@ -291,9 +304,12 @@ impl StrokeLayer {
                 // past them are measured.
                 match self.body_along(&segs, side, out) {
                     Some(body) => out = out.union(body),
-                    // A subpath with no length paints at most its caps' dot.
+                    // A subpath with no length paints at most its caps' dot. A closed subpath with
+                    // no segment, a lone anchor, has its dot at that anchor under a round or
+                    // projecting cap.
                     None if !butt => {
-                        let dot = segments(&els[r]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b));
+                        let lone = (self.cap != LineCap::Butt).then(|| els[r.start].end_point()).flatten().map(|p| Rect::from_points(p, p));
+                        let dot = segments(&els[r]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b)).or(lone);
                         out = dot.map_or(out, |d| out.union(d.inflate(side, side)));
                     }
                     None => {}
@@ -304,25 +320,52 @@ impl StrokeLayer {
                     }
                 }
             } else if !even_only {
-                even = vectorcraft_geom::union_opt(even, segs.iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b)));
+                even = craft_geom::union_opt(even, segs.iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b)));
             }
-            if square {
-                for (at, dir) in ends(&segs).into_iter().flatten() {
-                    let n = Vec2::new(-dir.y, dir.x) * side;
-                    out = out.union_pt(at + dir * side + n).union_pt(at + dir * side - n);
+            if square && !shortened {
+                out = square_corners(out, &segs, side);
+            }
+        }
+        if shortened && self.cap == LineCap::Square {
+            let line = pieces.line.elements();
+            // The renderer aligns the stroke along every subpath by whether the path ends closed.
+            let side = self.side_reach(matches!(bp.elements().last(), Some(craft_geom::PathEl::ClosePath)));
+            for (r, closed) in subpaths(&pieces.line) {
+                if side <= 0.0 {
+                    continue;
+                }
+                if closed {
+                    // A closed subpath with no length, a lone anchor included, paints the dot at the
+                    // whole path's reach when the stroke draws dots.
+                    if !self.draws_dots() || craft_geom::kurbo::segments(line[r.clone()].iter().copied()).any(|s| has_length(&s)) {
+                        continue;
+                    }
+                    let lone = line[r.start].end_point().map(|p| Rect::from_points(p, p));
+                    let dot = segments(&line[r]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b)).or(lone);
+                    out = dot.map_or(out, |d| out.union(d.inflate(side, side)));
+                    continue;
+                }
+                let segs = drawn(&line[r.clone()]);
+                if segs.is_empty() {
+                    // A trim that leaves no length still paints the caps' dot.
+                    let dot = segments(&line[r]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b));
+                    out = dot.map_or(out, |d| out.union(d.inflate(side, side)));
+                } else {
+                    out = square_corners(out, &segs, side);
                 }
             }
         }
-        for (at, _, end) in head_ends(self, bp) {
-            let r = self.head_reach(end);
-            out = out.union(Rect::from_center_size(at, (2.0 * r, 2.0 * r)));
+        for head in pieces.heads {
+            if !head.outline.elements().is_empty() {
+                out = out.union(head.outline.bounding_box());
+            }
         }
         even.map_or(out, |e| out.union(e.inflate(side_max, side_max)))
     }
 
     /// The box this stroke paints along `bp`, whose geometric bounds are `bounds`: the bounds grown
     /// by the body's reach, with the tips of the miter spikes the limit keeps, the corners of
-    /// projecting caps and the reach of the arrowheads round their end points. An open subpath
+    /// projecting caps and the outlines of the arrowheads. An open subpath
     /// with butt caps does not reach past its ends, and a bevel does not reach round its corner
     /// ([`Self::body_along`]).
     pub fn bounds_on(&self, bp: &BezPath, bounds: Rect) -> Rect {
@@ -353,13 +396,18 @@ impl StrokeLayer {
     /// wider side of a farther one can paint past the nearest.
     pub fn hits(&self, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> bool {
         let reach = self.reach() + tol;
-        if self.width.is_nan() || self.width <= 0.0 || !bp.bounding_box().inflate(reach, reach).contains(p) {
+        if self.width.is_nan() || self.width <= 0.0 {
             return false;
+        }
+        let els = bp.elements();
+        // The box of the segments leaves out a closed subpath of one anchor, which has none: away
+        // from the segments only the dot a cap draws for such a subpath can paint.
+        if !bp.bounding_box().inflate(reach, reach).contains(p) {
+            return self.draws_dots() && subpaths(bp).into_iter().any(|(r, closed)| self.dot_contains(bp, rule, (&els[r], closed), p, tol));
         }
         if head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_contains(at, out, end, p, tol)) {
             return true;
         }
-        let els = bp.elements();
         // Aligned strokes paint on one side of the path only.
         let on_side = |region: Option<bool>, d: f64| region.is_none_or(|inside| d <= tol || fill_contains(bp, rule, p) == inside);
         // Every dash gets the caps, as wide as the stroke where the dash ends: round ones reach as
@@ -371,7 +419,13 @@ impl StrokeLayer {
             LineCap::Square => Some(std::f64::consts::SQRT_2),
         };
         for (r, closed) in subpaths(bp) {
-            let segs = drawn(&els[r]);
+            let segs = drawn(&els[r.clone()]);
+            if segs.is_empty() {
+                if self.dot_contains(bp, rule, (&els[r], closed), p, tol) {
+                    return true;
+                }
+                continue;
+            }
             let (half, region) = self.body(closed);
             let full = half * self.profile_max() * dash_caps.unwrap_or(1.0);
             // Past a butt cap or a bevel the stroke stops at the segments' corners. A width profile
@@ -440,6 +494,32 @@ impl StrokeLayer {
             }
         }
         false
+    }
+
+    /// Does this stroke draw a dot for a subpath that never leaves its first point? A round or a
+    /// projecting cap draws one on a stroke without a dash pattern or a width profile.
+    fn draws_dots(&self) -> bool {
+        self.cap != LineCap::Butt && self.profile.is_none() && !self.dash.as_ref().is_some_and(Dash::is_dashed)
+    }
+
+    /// Is `p` within `tol` of the dot this stroke draws for the subpath `els` (`closed`: a closed
+    /// one) of `bp`, filled with `rule`, when every point of the subpath is its first point
+    /// ([`Self::draws_dots`])? A round cap draws a disc there and a projecting cap a square along
+    /// the x axis, as wide as the stroke's body ([`StrokeLayer::body`]). Inside and outside
+    /// strokes of a closed subpath paint on their own side of `bp` only.
+    fn dot_contains(&self, bp: &BezPath, rule: FillRule, (els, closed): (&[craft_geom::PathEl], bool), p: Point, tol: f64) -> bool {
+        if !self.draws_dots() || craft_geom::kurbo::segments(els.iter().copied()).any(|s| has_length(&s)) {
+            return false;
+        }
+        let Some(at) = els.first().and_then(craft_geom::PathEl::end_point) else { return false };
+        let (half, region) = self.body(closed);
+        let v = p - at;
+        let d = v.hypot();
+        let on_dot = match self.cap {
+            LineCap::Square => v.x.abs().max(v.y.abs()) <= half + tol,
+            _ => d <= half + tol,
+        };
+        on_dot && region.is_none_or(|inside| d <= tol || fill_contains(bp, rule, p) == inside)
     }
 
     /// Does this stroke, where it stops at the corners of its segments ([`Self::stops_at_corners`]),
@@ -530,7 +610,7 @@ impl Appearance {
     /// segment that starts or ends at a slant, not square to the axes, once placed by `a`? The
     /// visual box's margin at those corners, and at miter tips, depends on their direction, which a
     /// scale out of proportion changes.
-    pub fn has_slanted_stroke_corners(&self, bp: &BezPath, a: vectorcraft_geom::Affine) -> bool {
+    pub fn has_slanted_stroke_corners(&self, bp: &BezPath, a: craft_geom::Affine) -> bool {
         if !self.has_cornered_stroke() {
             return false;
         }
@@ -560,28 +640,41 @@ pub const SLANT_INSTANCES: usize = 4096;
 impl crate::Node {
     /// Does a visible stroke of this object, of an object in it or of an object in a symbol
     /// instance's art from `symbols`, placed by `a`, stop at the corners of a segment at a slant
-    /// ([`Appearance::has_slanted_stroke_corners`])? Past [`SLANT_INSTANCES`] instances it answers
-    /// yes.
-    pub fn has_slanted_stroke_corners(&self, symbols: &crate::SymbolBoxes, a: vectorcraft_geom::Affine) -> bool {
-        self.slanted_corners(symbols, a, &std::cell::Cell::new(SLANT_INSTANCES))
+    /// ([`Appearance::has_slanted_stroke_corners`])? The strokes of a group or layer without a
+    /// clipping path count along the paths and compound paths in it, which they paint along
+    /// ([`crate::Node::painted_by_container`]). Past [`SLANT_INSTANCES`] instances it answers yes.
+    pub fn has_slanted_stroke_corners(&self, symbols: &crate::SymbolBoxes, a: craft_geom::Affine) -> bool {
+        self.slanted_corners(symbols, a, &std::cell::Cell::new(SLANT_INSTANCES), &[])
     }
 
-    /// [`Self::has_slanted_stroke_corners`] with `left` instances still to look into.
-    fn slanted_corners(&self, symbols: &crate::SymbolBoxes, a: vectorcraft_geom::Affine, left: &std::cell::Cell<usize>) -> bool {
+    /// [`Self::has_slanted_stroke_corners`] with `left` instances still to look into, and the
+    /// appearances of the groups and layers around this object whose strokes paint along it in
+    /// `around`.
+    fn slanted_corners(&self, symbols: &crate::SymbolBoxes, a: craft_geom::Affine, left: &std::cell::Cell<usize>, around: &[&Appearance]) -> bool {
         if let crate::NodeKind::SymbolInstance { symbol, xf } = &self.kind {
             let Some(l) = left.get().checked_sub(1) else { return true };
             left.set(l);
-            return symbols.measure_art(symbol, |art| art.slanted_corners(symbols, a * *xf, left)).unwrap_or(false);
+            return symbols.measure_art(symbol, |art| art.slanted_corners(symbols, a * *xf, left, &[])).unwrap_or(false);
         }
-        (self.appearance.has_cornered_stroke() && self.stroke_path().is_some_and(|bp| self.appearance.has_slanted_stroke_corners(&bp, a)))
-            || self.children().is_some_and(|c| c.iter().any(|c| c.slanted_corners(symbols, a, left)))
+        let slanted = |ap: &Appearance| ap.has_cornered_stroke() && self.stroke_path().is_some_and(|bp| ap.has_slanted_stroke_corners(&bp, a));
+        let shaped = matches!(self.kind, crate::NodeKind::Path { .. } | crate::NodeKind::Compound { .. });
+        if slanted(&self.appearance) || shaped && around.iter().any(|ap| slanted(ap)) {
+            return true;
+        }
+        let plain =
+            matches!(self.kind, crate::NodeKind::Group { clip: false, .. } | crate::NodeKind::Layer { clip: false, .. }) && !self.is_compound_shape();
+        let mut inner: Vec<&Appearance> = if plain { around.to_vec() } else { vec![] };
+        if plain && self.appearance.has_cornered_stroke() {
+            inner.push(&self.appearance);
+        }
+        self.children().is_some_and(|c| c.iter().any(|c| c.slanted_corners(symbols, a, left, &inner)))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{PathData, shapes};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_geom::{PathData, shapes};
 
     use super::*;
     use crate::{Arrowhead, Document, Node, StrokeAlign, hit};
@@ -622,11 +715,84 @@ mod tests {
             })
         };
         let (small, big) = (at(100.0).bounds_on(&l, b), at(300.0).bounds_on(&l, b));
-        assert!(big.x1 > small.x1 + 15.0 && big.y1 > small.y1 + 7.0, "{small:?} → {big:?}");
-        // A 300% head on a 2 pt stroke is 24 pt long and wide: its tip, past the end, is inside.
-        assert!(big.x1 >= 100.0 + 24.0 && big.y1 >= 12.0 && big.x0 == 0.0, "{big:?}");
+        // The triangle straddles its path end in Extend mode and ends exactly on it in Tip mode.
+        assert_eq!(small, Rect::new(0.0, -4.0, 104.0, 4.0));
+        assert_eq!(big, Rect::new(0.0, -12.0, 112.0, 12.0));
+        let mut tip = at(300.0);
+        tip.arrow_align = ArrowAlign::Tip;
+        assert_eq!(tip.bounds_on(&l, b), Rect::new(0.0, -12.0, 100.0, 12.0));
         // The start has no head.
         assert_eq!(at(300.0).head_reach(false), 0.0);
+    }
+
+    /// An open arrow at the start of a line, its tip on the start point: the box ends where the
+    /// head's barbs end, with no room left in front of the tip (#10225).
+    #[test]
+    fn an_open_tip_aligned_arrowhead_adds_no_room_in_front_of_its_tip() {
+        let l = line();
+        let b = l.bounding_box();
+        let st = stroke(1.0, |s| {
+            s.start_arrow = Some(Arrowhead::ArrowOpen);
+            s.arrow_align = ArrowAlign::Tip;
+            s.arrow_scale = (300.0, 100.0);
+        });
+        let bounds = st.bounds_on(&l, b);
+        // The barbs reach back along the line from the tip, and at most the line's weight past it.
+        assert!(bounds.x0 <= 0.0 && bounds.x0 >= -st.width, "{bounds:?}");
+        assert!(bounds.y0 < -st.width && bounds.y1 > st.width, "the barbs spread wider than the line: {bounds:?}");
+        assert_eq!(bounds.x1, b.x1, "the end has no head and a butt cap");
+    }
+
+    /// A Tip-aligned arrowhead shortens the line, and the projecting cap sits on the shortened end:
+    /// the box takes in that cap's corners, and not the corners a cap on the path's own end would have.
+    #[test]
+    fn projecting_caps_under_tip_aligned_arrowheads_sit_on_the_shortened_ends() {
+        let l = line();
+        let b = l.bounding_box();
+        let st = stroke(10.0, |s| {
+            s.cap = LineCap::Square;
+            s.join = LineJoin::Bevel;
+            s.end_arrow = Some(Arrowhead::Triangle);
+            s.arrow_align = ArrowAlign::Tip;
+        });
+        let pieces = crate::arrow::stroke_pieces(&l, &st);
+        let segs = drawn(pieces.line.elements());
+        let [_, (at, dir)] = ends(&segs).unwrap_or_else(|| panic!("the arrowhead covers the whole line"));
+        assert!(at.x < 95.0 && (dir.x - 1.0).abs() < 1e-9, "{at:?} {dir:?}");
+        let bounds = st.bounds_on(&l, b);
+        let n = Vec2::new(-dir.y, dir.x) * 5.0;
+        for corner in [at + dir * 5.0 + n, at + dir * 5.0 - n] {
+            assert!(bounds.inflate(1e-9, 1e-9).contains(corner), "{corner:?} outside {bounds:?}");
+        }
+        // Nothing is painted right of the head's tip at x = 100; a cap on the path's own end would
+        // reach to x = 105.
+        let head = pieces.heads.iter().map(|h| h.outline.bounding_box()).reduce(|a, h| a.union(h));
+        assert_eq!(head.map(|h| h.x1), Some(100.0));
+        assert_eq!(bounds.x1, 100.0, "{bounds:?}");
+        // The start has no head, and its cap projects 5 in front of it.
+        assert_eq!(bounds.x0, -5.0, "{bounds:?}");
+    }
+
+    /// A closed lone anchor in a path that ends open is painted as a dot at the whole path's reach,
+    /// so the box takes it in when a Tip-aligned arrowhead moves the start cap off that anchor.
+    #[test]
+    fn closed_lone_anchors_keep_their_dot_under_tip_aligned_arrowheads() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((100.0, 0.0));
+        p.move_to((0.0, 0.0));
+        p.close_path();
+        p.move_to((110.0, 0.0));
+        p.line_to((120.0, 0.0));
+        let st = stroke(10.0, |s| {
+            s.cap = LineCap::Square;
+            s.join = LineJoin::Bevel;
+            s.align = StrokeAlign::Inside;
+            s.start_arrow = Some(Arrowhead::Triangle);
+            s.arrow_align = ArrowAlign::Tip;
+        });
+        let bounds = st.bounds_on(&p, p.bounding_box());
+        assert_eq!(bounds.x0, -5.0, "the lone anchor's square dot reaches 5 left of it: {bounds:?}");
     }
 
     #[test]
@@ -848,14 +1014,14 @@ mod tests {
     fn a_butt_stroke_is_slanted_where_a_segment_starts_or_ends_at_a_slant() {
         let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
         ap.stroke_mut().unwrap().cap = LineCap::Butt;
-        let id = vectorcraft_geom::Affine::IDENTITY;
+        let id = craft_geom::Affine::IDENTITY;
         assert!(!ap.has_slanted_stroke_corners(&polyline(&[(0.0, 0.0), (0.0, 50.0), (30.0, 50.0)]), id));
         // Square ends, slanted segments in the middle.
         let apex = polyline(&[(0.0, 50.0), (0.0, 40.0), (10.0, 0.0), (20.0, 40.0), (20.0, 50.0)]);
         assert!(ap.has_slanted_stroke_corners(&apex, id));
         // A rotation slants a vertical line.
         let v = polyline(&[(0.0, 0.0), (0.0, 50.0)]);
-        assert!(ap.has_slanted_stroke_corners(&v, vectorcraft_geom::Affine::rotate(0.3)));
+        assert!(ap.has_slanted_stroke_corners(&v, craft_geom::Affine::rotate(0.3)));
         // With round caps, the miter join still stops at the corners of the slanted segments, on a
         // closed path too; round caps and round joins never do.
         ap.stroke_mut().unwrap().cap = LineCap::Round;
@@ -882,20 +1048,20 @@ mod tests {
         d.symbols.push(crate::Symbol { dynamic: false, name: "S0".into(), art: std::sync::Arc::new(line) });
         for k in 1..=12 {
             let mut instance = |dx: f64| {
-                let xf = vectorcraft_geom::Affine::translate((dx, 0.0));
+                let xf = craft_geom::Affine::translate((dx, 0.0));
                 std::sync::Arc::new(Node::new(d.alloc_id(), crate::NodeKind::SymbolInstance { symbol: format!("S{}", k - 1), xf }))
             };
             let pair = vec![instance(0.0), instance(20.0)];
             let art = Node::group(d.alloc_id(), pair);
             d.symbols.push(crate::Symbol { dynamic: false, name: format!("S{k}"), art: std::sync::Arc::new(art) });
         }
-        let top = Node::new(d.alloc_id(), crate::NodeKind::SymbolInstance { symbol: "S12".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+        let top = Node::new(d.alloc_id(), crate::NodeKind::SymbolInstance { symbol: "S12".into(), xf: craft_geom::Affine::IDENTITY });
         let symbols = d.symbol_boxes();
-        assert!(top.has_slanted_stroke_corners(&symbols, vectorcraft_geom::Affine::IDENTITY));
+        assert!(top.has_slanted_stroke_corners(&symbols, craft_geom::Affine::IDENTITY));
         assert!(symbols.art_measured() <= SLANT_INSTANCES, "{}", symbols.art_measured());
         // One instance of S1 holds three instances, all looked into.
-        let one = Node::new(d.alloc_id(), crate::NodeKind::SymbolInstance { symbol: "S1".into(), xf: vectorcraft_geom::Affine::IDENTITY });
-        assert!(!one.has_slanted_stroke_corners(&d.symbol_boxes(), vectorcraft_geom::Affine::IDENTITY));
+        let one = Node::new(d.alloc_id(), crate::NodeKind::SymbolInstance { symbol: "S1".into(), xf: craft_geom::Affine::IDENTITY });
+        assert!(!one.has_slanted_stroke_corners(&d.symbol_boxes(), craft_geom::Affine::IDENTITY));
     }
 
     #[test]
@@ -997,5 +1163,41 @@ mod tests {
         assert_eq!((h.leaf, h.kind), (id, hit::HitKind::Stroke));
         assert!(hit::hit_test(&d, Point::new(108.0, 150.0), opt).is_none(), "an unfilled interior");
         assert_eq!(d.node(id).unwrap().visual_bounds(), Some(Rect::new(90.0, 90.0, 210.0, 210.0)));
+    }
+
+    /// A round cap draws a disc and a projecting cap a square on a subpath that never leaves its
+    /// first point, a closed lone anchor or a line to the same point: a click on it hits the path,
+    /// and one past it misses. A butt cap draws nothing there.
+    #[test]
+    fn clicks_hit_the_dot_of_a_lone_anchor() {
+        let at = Point::new(150.0, 120.0);
+        let mut lone = BezPath::new();
+        lone.move_to(at);
+        lone.close_path();
+        let mut zero = BezPath::new();
+        zero.move_to(at);
+        zero.line_to(at);
+        let (on_edge, corner, past) = (Point::new(154.5, 120.0), Point::new(154.0, 124.0), Point::new(156.0, 120.0));
+        for (name, bp) in [("closed lone anchor", &lone), ("zero-length line", &zero)] {
+            let round = stroke(10.0, |s| s.cap = LineCap::Round);
+            let square = stroke(10.0, |s| s.cap = LineCap::Square);
+            assert!(round.hits(bp, FillRule::NonZero, at, 0.1) && round.hits(bp, FillRule::NonZero, on_edge, 0.1), "{name}: round dot");
+            assert!(!round.hits(bp, FillRule::NonZero, corner, 0.1) && !round.hits(bp, FillRule::NonZero, past, 0.1), "{name}: past the disc");
+            assert!(square.hits(bp, FillRule::NonZero, corner, 0.1), "{name}: the square's corner");
+            assert!(!square.hits(bp, FillRule::NonZero, past, 0.1), "{name}: past the square");
+            assert!(!stroke(10.0, |_| {}).hits(bp, FillRule::NonZero, on_edge, 0.1), "{name}: a butt cap draws no dot");
+        }
+        // In a document: a click on the dot of a closed lone anchor hits the path's stroke, and a
+        // marquee over the anchor selects it.
+        let mut d = Document::new(300.0, 300.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+        ap.stroke_mut().unwrap().cap = LineCap::Round;
+        d.insert(Some(l), 0, Node::path(id, PathData::from_bezpath(&lone), ap)).unwrap();
+        let opt = hit::HitOptions { tol: 0.5, ..Default::default() };
+        let h = hit::hit_test(&d, Point::new(153.5, 121.0), opt).expect("a click on the dot");
+        assert_eq!((h.leaf, h.kind), (id, hit::HitKind::Stroke));
+        assert!(hit::hit_test(&d, Point::new(157.0, 120.0), opt).is_none(), "past the dot");
+        assert_eq!(hit::marquee(&d, Rect::new(140.0, 110.0, 160.0, 130.0), None, false), vec![id]);
     }
 }

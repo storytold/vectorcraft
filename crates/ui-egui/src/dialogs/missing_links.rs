@@ -109,6 +109,8 @@ impl<W: Copy> Asked<W> {
 pub(crate) struct LinkAsk {
     /// The document that owns the linked-file IDs.
     pub(crate) document: u64,
+    /// That document's revert count when it was asked: File > Revert keeps the uid and replaces the content.
+    pub(crate) reverts: u64,
     /// The missing files still asked about (`[{name, path, ids}]`), the next one first.
     pub(crate) missing: Vec<Value>,
     /// The ids of the images whose file was modified.
@@ -217,7 +219,7 @@ impl StackDialog for MissingLinksDialog {
         let shown = FormDialog::new(label(tl!("Linked File Not Found")), Bind::bound(&mut self.edit))
             .ok_label(label(tl!("Replace…")))
             .accept_stays_open(true)
-            .extra_buttons([FooterButton::new(label(tl!("Ignore")), DialogRole::Other)])
+            .extra_buttons([FooterButton::new(label(tl!("Ignore")), DialogRole::Other).stays_open(true)])
             .show(ui, |ui, _, edit| {
                 Text::new(label(name)).role(TypeRole::BodyStrong).show(ui);
                 Text::new(label(path)).shade(Shade::Muted).elide(Elide::Path).tooltip(path.to_string()).show(ui);
@@ -355,8 +357,8 @@ fn questions_for(app: &VectorcraftApp, r: &Value, web: bool) -> (Vec<String>, Ve
 /// Opens the dialog about the first of `missing`, keeping what the questions after it need
 /// ([`LinkAsk`]). A window that isn't up has nothing to show a question in.
 fn open(app: &mut VectorcraftApp, missing: Vec<Value>, modified: Vec<Value>, notes: &[String]) {
-    let Some(document) = app.session.active().map(|st| st.uid) else { return };
-    open_ask(app, LinkAsk { document, missing, modified, notes: notes.to_vec(), back: false });
+    let Some((document, reverts)) = app.session.active().map(|st| (st.uid, st.reverts)) else { return };
+    open_ask(app, LinkAsk { document, reverts, missing, modified, notes: notes.to_vec(), back: false });
 }
 
 fn open_ask(app: &mut VectorcraftApp, ask: LinkAsk) {
@@ -451,7 +453,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         }
         return;
     }
-    let LinkAsk { document, missing, modified, notes, .. } = ask;
+    // The ids asked about named objects of the content File > Revert threw away.
+    if app.session.active().is_some_and(|st| st.reverts != ask.reverts) {
+        app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+        return;
+    }
+    let LinkAsk { document, reverts, missing, modified, notes, .. } = ask;
     let done = match answer {
         MissingLinksAnswer::FindInFolder(folder) => {
             super::find_links::from_missing_links(app, missing.clone(), modified.clone(), notes.clone(), &folder).map(|()| None)
@@ -463,7 +470,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         Ok(None) => {}
         Err(e) => {
             app.status(e);
-            open_ask(app, LinkAsk { document, missing, modified, notes, back: false });
+            open_ask(app, LinkAsk { document, reverts, missing, modified, notes, back: false });
         }
     }
 }
@@ -569,20 +576,25 @@ mod tests {
     /// A document with two placed linked files, saved to a fresh folder; the files are then
     /// deleted → (app, folder, document path).
     fn opened_without_links(name: &str) -> (VectorcraftApp, std::path::PathBuf, String) {
+        opened_without_link_files(name, &["a.png", "b.png"])
+    }
+
+    /// Saves and reopens a document after deleting its placed linked files.
+    fn opened_without_link_files(name: &str, names: &[&str]) -> (VectorcraftApp, std::path::PathBuf, String) {
         let dir = std::env::temp_dir().join(format!("vectorcraft-missing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = drive::app();
         app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        for n in ["a.png", "b.png"] {
+        for n in names {
             let p = dir.join(n);
             std::fs::write(&p, png([200, 0, 0])).unwrap();
             app.run("file.place", json!({"path": p.to_string_lossy()})).unwrap();
         }
         let doc = dir.join("doc.vectorcraft").to_string_lossy().into_owned();
         app.run("document.save", json!({"path": doc})).unwrap();
-        for n in ["a.png", "b.png"] {
+        for n in names {
             std::fs::remove_file(dir.join(n)).unwrap();
         }
         // Reopened: an open file would only come to the front (#3455).
@@ -678,6 +690,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// After File > Revert, Replace leaves the restored document's links as they are: the ids it asked about named
+    /// objects of the content thrown away.
+    #[test]
+    fn a_missing_file_replacement_is_refused_after_file_revert() {
+        let (mut app, dir, _) = opened_without_links("revert-replace");
+        let replacement = dir.join("replacement.png");
+        std::fs::write(&replacement, png([0, 0, 200])).unwrap();
+        app.run("shape.rectangle", json!({"x": 200, "y": 120, "width": 20, "height": 20})).unwrap();
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+
+        drive::answer::<MissingLinksDialog>(&mut app, &[("path", json!(replacement.to_string_lossy()))], true);
+        assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 2, "the restored links stay as they are");
+        assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");
+        assert!(!drive::is_open::<MissingLinksDialog>(&app));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// After File > Revert, Find Linked Files opened from Find in Folder… relinks nothing in the restored document.
+    #[test]
+    fn find_linked_files_relinks_nothing_after_file_revert() {
+        use crate::dialogs::find_links::FindLinksDialog;
+
+        let (mut app, dir, _) = opened_without_links("revert-find");
+        drive::answer::<MissingLinksDialog>(&mut app, &[("searchFolder", json!(dir.to_string_lossy()))], true);
+        assert!(drive::is_open::<FindLinksDialog>(&app));
+        let replacement = dir.join("replacement.png");
+        std::fs::write(&replacement, png([0, 0, 200])).unwrap();
+        app.run("shape.rectangle", json!({"x": 200, "y": 120, "width": 20, "height": 20})).unwrap();
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+
+        let picks = json!([replacement.to_string_lossy(), replacement.to_string_lossy()]);
+        drive::answer::<FindLinksDialog>(&mut app, &[("picks", picks)], true);
+        assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 2, "the restored links stay as they are");
+        assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Replace relinks the first file and asks about the next; Ignore keeps its preview.
     #[test]
     fn opening_without_linked_files_asks_to_replace_or_ignore_each() {
@@ -695,6 +744,40 @@ mod tests {
         let c = app.run("links.check", json!({})).unwrap();
         let status: Vec<&str> = c["links"].as_array().unwrap().iter().map(|l| l["status"].as_str().unwrap()).collect();
         assert_eq!((status, c["missing"].as_u64()), (vec!["ok", "missing"], Some(1)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const CONTROL_IGNORE: [&str; 2] = [r#"ui.dialog.set {field: "choice", value: "ignore"}"#, "with `applyToAll` the rest too"];
+
+    /// The documented Ignore moves on to the next file; with `applyToAll` it ignores the files left, and every image
+    /// keeps its preview.
+    #[test]
+    fn the_documented_ignore_keeps_the_previews() {
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_IGNORE);
+        let (mut app, dir, _) = opened_without_link_files("documented-ignore", &["a.png", "b.png", "c.png"]);
+        assert_eq!(asked_name(&app), "a.png", "the dialog asks about the first file");
+        for (method, params) in [("ui.dialog.set", json!({"field": "choice", "value": "ignore"})), ("ui.dialog.confirm", json!({}))] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+        }
+        assert!(drive::is_open::<MissingLinksDialog>(&app), "Ignore asks about the next file");
+        assert_eq!(asked_name(&app), "b.png", "the dialog asks about the second file");
+        for (method, params) in [
+            ("ui.dialog.set", json!({"field": "choice", "value": "ignore"})),
+            ("ui.dialog.set", json!({"field": "applyToAll", "value": true})),
+            ("ui.dialog.confirm", json!({})),
+        ] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+        }
+        assert!(!drive::is_open::<MissingLinksDialog>(&app), "no file is asked about after Ignore with Apply to All");
+        let c = app.run("links.check", json!({})).unwrap();
+        assert_eq!(c["missing"].as_u64(), Some(3), "all three linked files remain missing: {c}");
+        let links = c["links"].as_array().unwrap();
+        assert_eq!(links.len(), 3, "all three links remain in the document: {c}");
+        for link in links {
+            assert_eq!(link["preview"], true, "the linked image keeps its preview: {link}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

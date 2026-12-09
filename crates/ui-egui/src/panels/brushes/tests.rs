@@ -258,8 +258,8 @@ fn drops_on_the_panel_run_their_commands() {
         let star = t.run("shape.star", json!({"cx": 50, "cy": 50, "radius1": 20, "radius2": 9, "points": 5}))["id"].as_u64().unwrap();
         // Nothing selected: what New Brush makes comes from the dropped art.
         t.run("select.none", json!({}));
-        let document = t.app().session.active().unwrap().uid;
-        t.drags(PanelDrag::Art { document, ids: vec![NodeId(star)] });
+        let (document, reverts) = t.app().session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        t.drags(PanelDrag::Art { document, reverts, ids: vec![NodeId(star)] });
         let (lib, before) = (t.run("brush.list", json!({})), brushes(&t.app()).0);
         let at = t.target(on).center();
         t.drop_at(at, modifiers);
@@ -275,8 +275,8 @@ fn drops_on_the_panel_run_their_commands() {
     for (name, part) in [("Dots", "art"), ("Arrow", "art"), ("Chain", "side")] {
         let mut t = Trial::new();
         let id = t.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 12}))["id"].as_u64().unwrap();
-        let document = t.app().session.active().unwrap().uid;
-        t.drags(PanelDrag::Art { document, ids: vec![NodeId(id)] });
+        let (document, reverts) = t.app().session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        t.drags(PanelDrag::Art { document, reverts, ids: vec![NodeId(id)] });
         let steps = undo_count(&t.app());
         let at = t.target(name).center();
         t.drop_at(at, Modifiers::ALT);
@@ -533,7 +533,8 @@ fn a_brush_dragged_onto_another_of_its_type_moves_before_it() {
     let mut t = Trial::new();
     let app = t.app();
     let st = app.session.active().unwrap();
-    let order: Vec<String> = rows(st.uid, &document_brushes(st), &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.label).collect();
+    let order: Vec<String> =
+        rows((st.uid, st.reverts), &document_brushes(st), &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.label).collect();
     drop(app);
     assert_eq!(order[..4], ["3 pt. Round", "6 pt. Flat", "10 pt. Oval", "Dots"]);
     let undo = |t: &Trial| undo_count(&t.app());
@@ -559,7 +560,7 @@ fn a_brush_dragged_onto_another_of_its_type_moves_before_it() {
 /// and those of them that are Pinstripes blue.
 fn pixels(doc: &Document, def: &Value) -> (usize, usize) {
     let preview = preview_doc(doc, def, 80.0, 40.0).expect("a preview");
-    let img = vectorcraft_render::Renderer::new().render_region(&preview, vectorcraft_geom::Rect::new(0.0, 0.0, 80.0, 40.0), 2.0, false);
+    let img = vectorcraft_render::Renderer::new().render_region(&preview, craft_geom::Rect::new(0.0, 0.0, 80.0, 40.0), 2.0, false);
     let painted: Vec<&[u8; 4]> = img.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).collect();
     let blue = painted.iter().filter(|p| p[2] > 170 && p[0] < 90 && (100..160).contains(&p[1])).count();
     (painted.len(), blue)
@@ -578,7 +579,7 @@ fn library_brush_previews_show_the_patterns_their_art_uses() {
     assert_eq!(blue, 0, "without the pattern: {painted} painted");
     // A square tile still shows a stroke.
     let square = preview_doc(&lib.doc, &def, 40.0, 40.0).unwrap();
-    let img = vectorcraft_render::Renderer::new().render_region(&square, vectorcraft_geom::Rect::new(0.0, 0.0, 40.0, 40.0), 2.0, false);
+    let img = vectorcraft_render::Renderer::new().render_region(&square, craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0), 2.0, false);
     assert!(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 200));
 }
 
@@ -621,8 +622,7 @@ fn previews_render_again_only_when_what_they_show_changes() {
         .session
         .edit("Pattern", |d, _| {
             let p = d.patterns.iter_mut().find(|p| p.name == "Pinstripes").unwrap();
-            let dot =
-                Node::path(NodeId(0), vectorcraft_geom::shapes::ellipse(vectorcraft_geom::Rect::new(0.0, 0.0, 3.0, 3.0)), Appearance::default_art());
+            let dot = Node::path(NodeId(0), craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 3.0, 3.0)), Appearance::default_art());
             p.art = vec![std::sync::Arc::new(dot)];
             Ok(())
         })
@@ -764,16 +764,13 @@ fn previews_follow_the_swatches_images_and_pattern_options_their_art_uses() {
     let wave = lib.brush("Wave").unwrap().clone();
     let striped = lib.brush("Striped Ribbon").unwrap().art()[0].clone();
     let ink = Paint::Solid { color: Color::BLACK, swatch: Some("Ink".into()), tint: 1.0 };
-    let inked = Node::path(
-        NodeId(0),
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)),
-        Appearance::basic(ink, Paint::None, 0.0),
-    );
+    let inked =
+        Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)), Appearance::basic(ink, Paint::None, 0.0));
     let im = ImageObject {
         key: "pic".into(),
         width: 4,
         height: 4,
-        xf: vectorcraft_geom::Affine::scale(5.0),
+        xf: craft_geom::Affine::scale(5.0),
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -788,7 +785,7 @@ fn previews_follow_the_swatches_images_and_pattern_options_their_art_uses() {
     faded_paint.swatch = Some("Fade".into());
     let faded = Node::path(
         NodeId(0),
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)),
         Appearance::basic(Paint::Gradient(Box::new(faded_paint)), Paint::None, 0.0),
     );
     app.session
@@ -886,8 +883,8 @@ fn rows_of_two_brushes_with_one_name_show_the_first() {
     let shown = by_name(&raw)["Twin"];
     assert_eq!(shown.ty, "art");
     assert_eq!(shown.def, got, "the first of two rows of one name is the one shown");
-    let keys: Vec<BrushKey> = rows(st.uid, &raw, &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.key).collect();
-    assert_eq!(keys, [BrushKey::brush(st.uid, "Twin")], "one row, under the first one's type");
+    let keys: Vec<BrushKey> = rows((st.uid, st.reverts), &raw, &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.key).collect();
+    assert_eq!(keys, [BrushKey::brush((st.uid, st.reverts), "Twin")], "one row, under the first one's type");
 }
 
 /// A brush's menu acts on it alone, or on the multi-selection when the brush is one of several

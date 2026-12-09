@@ -80,6 +80,31 @@ fn prefs_dir_with(
     platform_dir(os, legacy, &env)
 }
 
+/// The platform's settings folder of VectorCraft when [`prefs_dir`] selected it for this launch.
+/// `None` under a nightly profile, a `VECTORCRAFT_CONFIG_DIR` override or a portable copy, even when
+/// that folder is the platform's.
+// The desktop's window placement asks for it; `vectorcraft-cli` includes this file and never does.
+#[allow(dead_code)]
+pub(crate) fn selected_platform_prefs_dir() -> Option<PathBuf> {
+    selected_platform_dir_with(std::env::consts::OS, |key| std::env::var_os(key), portable_dir, data_root())
+}
+
+/// [`selected_platform_prefs_dir`] with [`prefs_dir_with`]'s inputs.
+fn selected_platform_dir_with(
+    os: &str,
+    env: impl Fn(&str) -> Option<OsString>,
+    portable: impl FnOnce() -> Option<PathBuf>,
+    root: Option<&Path>,
+) -> Option<PathBuf> {
+    if root.is_some() || env("VECTORCRAFT_CONFIG_DIR").is_some() {
+        return None;
+    }
+    if env("VECTORCRAFT_NO_PREFS").is_none() && portable().is_some() {
+        return None;
+    }
+    platform_dir(os, false, &env)
+}
+
 /// The platform's settings folder of VectorCraft, or of DrawCraft (`legacy`).
 fn platform_dir(os: &str, legacy: bool, env: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let (name, lower) = if legacy { ("DrawCraft", "drawcraft") } else { ("VectorCraft", "vectorcraft") };
@@ -271,6 +296,18 @@ mod tests {
     }
 
     #[test]
+    fn only_a_launch_that_selected_the_platform_folder_reports_it() {
+        let platform = "/user/Library/Application Support/VectorCraft";
+        assert_eq!(selected_platform_dir_with("macos", environment, installed, None), Some(platform.into()));
+        // An override that names the platform's own folder is still an override.
+        let env = |key: &str| if key == "VECTORCRAFT_CONFIG_DIR" { Some(platform.into()) } else { environment(key) };
+        assert_eq!(selected_platform_dir_with("macos", env, installed, None), None);
+        let portable = || Some(PathBuf::from("/usb/VectorCraft/VectorCraftData"));
+        assert_eq!(selected_platform_dir_with("macos", environment, portable, None), None);
+        assert_eq!(selected_platform_dir_with("macos", environment, installed, Some(Path::new(platform))), None);
+    }
+
+    #[test]
     fn empty_override_does_not_fall_back_to_user_files() {
         let env = |key: &str| if key == "VECTORCRAFT_CONFIG_DIR" { Some(OsString::new()) } else { environment(key) };
         assert_eq!(prefs_dir_with("macos", false, env, installed, None), None);
@@ -457,10 +494,35 @@ mod tests {
         }
     }
 
-    /// Installs the process-wide root: the one test that may, since a `OnceLock` is set once per
-    /// process (nextest gives every test its own).
+    /// Runs the test `name` of this module again in a child process of the test binary → whether
+    /// this is that child. For a test that installs the process-wide root, which every test running
+    /// beside it would then read as the settings folder.
+    fn in_own_process(name: &str) -> bool {
+        const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        // The test's path without the crate's name: the desktop app and `vectorcraft-cli` both build this file.
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+        let path = format!("{module}::{name}");
+        let output =
+            std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &path, "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{path} failed in its own process:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        false
+    }
+
+    /// Installs the process-wide root, which a `OnceLock` holds once per process, so the test runs in
+    /// a process of its own.
     #[test]
     fn the_installed_root_is_used_once_and_must_be_absolute() {
+        if !in_own_process("the_installed_root_is_used_once_and_must_be_absolute") {
+            return;
+        }
         let dir = temp("installed-root");
         assert!(install_data_root(PathBuf::from("relative/root")).is_err(), "a relative root is refused");
         install_data_root(dir.to_path_buf()).unwrap();

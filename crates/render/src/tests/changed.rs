@@ -1,9 +1,9 @@
 //! Drawing again only what an edit changed gives the pixels of drawing it all again.
 
 use crate::*;
+use craft_geom::{Anchor, PathData, Point, SubPath, Vec2, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::Appearance;
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath, Vec2, shapes};
 
 const W: u32 = 160;
 const H: u32 = 120;
@@ -172,6 +172,95 @@ fn moving_a_shadowed_object_changes_where_its_shadow_falls() {
 }
 
 #[test]
+fn moving_a_radial_repeat_redraws_the_effects_on_its_rotated_copies() {
+    for effected in [false, true] {
+        let mut old = Document::new(110.0, 80.0);
+        let source_id = old.alloc_id();
+        let mut source = Node::path(
+            source_id,
+            shapes::rectangle(Rect::new(47.0, 25.0, 49.0, 45.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        if effected {
+            source.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"scaleH": 400, "scaleV": 100, "reference": 4}),
+                visible: true,
+            });
+        }
+        let repeat = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(source)], 4, Some(12.0));
+        let id = old.alloc_id();
+        old.insert(Some(old.layers[0].id), 0, Node::new(id, vectorcraft_doc::NodeKind::Repeat(repeat))).unwrap();
+        let mut moved = old.clone();
+        moved.node_mut(id).unwrap().transform(Affine::translate((3.0, 4.0)), false);
+        // A partial redraw must reproduce the whole frame, both on the move and on Undo.
+        area(redraw(&old, &moved));
+        area(redraw(&moved, &old));
+    }
+}
+
+#[test]
+fn moving_a_slanted_mirror_repeat_redraws_the_effects_on_its_reflected_copy() {
+    for effected in [false, true] {
+        let mut old = Document::new(110.0, 80.0);
+        let source_id = old.alloc_id();
+        let mut source = Node::path(
+            source_id,
+            shapes::rectangle(Rect::new(47.0, 25.0, 49.0, 45.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        if effected {
+            source.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"scaleH": 400, "scaleV": 100, "reference": 4}),
+                visible: true,
+            });
+        }
+        let repeat = vectorcraft_doc::RepeatSpec::mirror(vec![Arc::new(source)], 45.0, 6.0);
+        let id = old.alloc_id();
+        old.insert(Some(old.layers[0].id), 0, Node::new(id, vectorcraft_doc::NodeKind::Repeat(repeat))).unwrap();
+        let mut moved = old.clone();
+        moved.node_mut(id).unwrap().transform(Affine::translate((3.0, 4.0)), false);
+        // A partial redraw must reproduce the whole frame, both on the move and on Undo.
+        area(redraw(&old, &moved));
+        area(redraw(&moved, &old));
+    }
+}
+
+#[test]
+fn moving_a_shadowed_radial_or_mirror_repeat_redraws_the_effects_on_its_copies() {
+    for radial in [true, false] {
+        let mut old = Document::new(110.0, 80.0);
+        let source_id = old.alloc_id();
+        let mut source = Node::path(
+            source_id,
+            shapes::rectangle(Rect::new(47.0, 25.0, 49.0, 45.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        source.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"scaleH": 400, "scaleV": 100, "reference": 4}),
+            visible: true,
+        });
+        let repeat = if radial {
+            vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(source)], 4, Some(12.0))
+        } else {
+            vectorcraft_doc::RepeatSpec::mirror(vec![Arc::new(source)], 45.0, 6.0)
+        };
+        let id = old.alloc_id();
+        let mut node = Node::new(id, vectorcraft_doc::NodeKind::Repeat(repeat));
+        // The repeat's own effect sends its bounds through the object-effects branch.
+        node.appearance.effects.push(shadow());
+        old.insert(Some(old.layers[0].id), 0, node).unwrap();
+        let mut moved = old.clone();
+        moved.node_mut(id).unwrap().transform(Affine::translate((3.0, 4.0)), false);
+        // A partial redraw must reproduce the whole frame, both on the move and on Undo.
+        area(redraw(&old, &moved));
+        area(redraw(&moved, &old));
+    }
+}
+
+#[test]
 fn adding_removing_and_restacking_change_those_objects() {
     let (old, [loose, _, _, _, other]) = document();
     let mut added = old.clone();
@@ -225,7 +314,7 @@ fn reshaping_the_path_of_type_on_a_path_changes_where_its_letters_were_and_are()
             vectorcraft_doc::text::CharStyle { size: 14.0, ..Default::default() },
         );
         let line = kurbo::Line::new((10.0, 60.0), (90.0, y)).to_path(0.1);
-        t.kind = vectorcraft_doc::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
         t.xf = Affine::IDENTITY;
         // The engine lays out type that changed ([`vectorcraft_doc::TextObject::cached_bounds`]).
         t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
@@ -513,7 +602,7 @@ fn a_3d_effect_changed_on_type_or_a_group_changes_where_its_solid_was() {
         let style = CharStyle { size: 14.0, fill: Paint::solid(blue), ..Default::default() };
         let mut t = TextObject::point(Point::ZERO, "Along", style);
         let line = kurbo::Line::new((30.0, 55.0), (80.0, 35.0)).to_path(0.1);
-        t.kind = vectorcraft_doc::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
         t.xf = Affine::IDENTITY;
         t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
         Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))

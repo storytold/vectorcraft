@@ -700,11 +700,17 @@ pub(crate) fn recode(
     Recoded { image, warning: rule.instead, note, unconverted }
 }
 
+/// Whether coverage `cover` (one byte a pixel) only covers or doesn't, as a 1-bit image mask's
+/// does: what the Monochrome settings resample, and kept so.
+pub(crate) fn bilevel_coverage(cover: &[u8]) -> bool {
+    cover.iter().all(|v| *v == 0 || *v == 255)
+}
+
 /// A colorized image's coverage (one sample a pixel, `w` × `h`, see
 /// [`ImageBlob::coverage`]) placed `size` points wide and high, resampled as the Compression
 /// settings `c` ask for monochrome images (when every sample is 0 or 255) or grayscale ones.
 pub(crate) fn coverage_sized(w: u32, h: u32, cover: Vec<u8>, size: (f64, f64), c: &CompressionSettings) -> Option<(u32, u32, Vec<u8>)> {
-    let mono = cover.iter().all(|v| *v == 0 || *v == 255);
+    let mono = bilevel_coverage(&cover);
     let rule = rule(c, if mono { Kind::Mono } else { Kind::Gray });
     let to = sized(&rule, (w, h), size);
     if to == (w, h) {
@@ -909,6 +915,7 @@ mod tests {
             let (inks, alpha) = resampled_inks(inks, Some(alpha.clone()), &rule(&c, Kind::Color), (4, 1)).unwrap();
             let alpha = alpha.unwrap();
             let m = |c: u8, a: u8| (u16::from(c) * u16::from(a) / 255) as u8;
+            assert_eq!((inks.as_chunks::<4>().0.len(), alpha.len()), (4, 4), "{method}");
             for (p, &a) in inks.as_chunks::<4>().0.iter().zip(&alpha) {
                 assert!(a > 0 && p.iter().zip([40, 80, 120, 160]).all(|(&c, want)| m(c, a).abs_diff(m(want, a)) <= 1), "{method}: {p:?} at {a}");
             }
