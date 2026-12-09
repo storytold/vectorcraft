@@ -111,6 +111,10 @@ impl Renderer {
             stacked: None,
             stacked_page: 0,
             bilevel: HashMap::new(),
+            stack_work: 0,
+            stack_budget: crate::stacked::STACK_WORK_BUDGET,
+            #[cfg(test)]
+            stack_member_keys: 0,
         }
     }
 
@@ -255,6 +259,7 @@ impl Renderer {
         self.symbol_nodes = 0;
         self.twice_drawn = 0;
         self.placed_frame = None;
+        self.stack_work = 0;
     }
 
     /// Drop stale bounds and paths, including old versions of edited nodes.
@@ -303,6 +308,9 @@ impl Renderer {
         }
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| g - e.3 <= 3);
+        }
+        if self.bilevel.len() > 1024 {
+            self.bilevel.retain(|_, e| g - e.1 <= 3);
         }
         // Filtered rasters are large: only those of the last frame stay.
         self.pixel_fx.retain(|_, e| e.stamp == g);

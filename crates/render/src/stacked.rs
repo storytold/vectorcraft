@@ -8,8 +8,14 @@ use std::sync::{Arc, Weak};
 
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
+use crate::images::ImageKey;
 use crate::placed_document::LayerMode;
 use crate::{Ink, RenderOptions, Renderer, kurbo};
+
+/// The most pixels a frame reads making stacks' pixels ([`crate::images::stacked`] reads each
+/// pixel of each image of a stack) and finding whether stacked images are black and white, once
+/// it has read some.
+pub(crate) const STACK_WORK_BUDGET: u64 = 1 << 28;
 
 /// An image of a stack: the images of its stack, bottom first, and where it is among them.
 #[derive(Clone)]
@@ -19,9 +25,46 @@ pub(crate) struct Stack {
 }
 
 impl Stack {
-    /// The images drawn over this one, bottom first.
-    pub(crate) fn above(&self) -> &[Arc<Node>] {
-        self.members.get(self.at + 1..).unwrap_or_default()
+    /// The address of the stack's images, the same for each of them.
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.members).cast::<()>() as usize
+    }
+}
+
+/// What a stack's images draw with, worked out once for the document's images
+/// ([`Renderer::stack_memo`]), so a frame looks up each image of the stack once, not once for
+/// every image under it.
+#[derive(Default)]
+pub(crate) struct StackMemo {
+    /// The generation of the table CMYK images' inks show through ([`crate::ink::display_lut`])
+    /// when one of the images is CMYK: their pixels' keys change with it.
+    lut: Option<u64>,
+    /// The keys of the images' pixels, bottom first, when all of them are known.
+    pub keys: Option<Arc<StackKeys>>,
+    /// Whether every image of the stack is black and white ([`crate::images::bilevel`]).
+    pub bilevel: Option<bool>,
+}
+
+/// The keys of a stack's pixels, bottom first: each image's decoded pixels and their size, and a
+/// hash of the keys of the images above it (never 0, see [`crate::images::ImageKey::stack`]).
+pub(crate) struct StackKeys {
+    pub own: Vec<(ImageKey, (u16, u16))>,
+    pub above: Vec<u64>,
+}
+
+impl StackKeys {
+    /// The keys of `own`, bottom first, with the hashes of the keys above each.
+    pub(crate) fn new(own: Vec<(ImageKey, (u16, u16))>) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut above = vec![0; own.len()];
+        let mut h = 0u64;
+        for ((key, _), slot) in own.iter().zip(above.iter_mut()).rev() {
+            *slot = h.max(1);
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (h, key).hash(&mut hasher);
+            h = hasher.finish();
+        }
+        Self { own, above }
     }
 }
 
@@ -38,6 +81,9 @@ pub(crate) struct Stacks {
     view: (bool, bool, HashSet<NodeId>, LayerMode),
     /// Each stacked image by its address.
     stacks: HashMap<usize, Stack>,
+    /// What each stack draws with, by its address ([`Stack::id`]), dropped with the stacks when the
+    /// document's images change.
+    memo: HashMap<usize, StackMemo>,
 }
 
 /// The pixel grid of an image: its size in pixels and the bits of its placement.
@@ -95,9 +141,52 @@ impl Renderer {
             let stacks = find(doc, f.opts, mode);
             let view = (templates, guides, f.opts.hidden.clone(), mode);
             let images = (images_state(doc), stamp);
-            self.stacks = Some(Stacks { layers: doc.layers.iter().map(Arc::downgrade).collect(), images, view, stacks });
+            self.stacks = Some(Stacks { layers: doc.layers.iter().map(Arc::downgrade).collect(), images, view, stacks, memo: HashMap::new() });
         }
         self.stacks.as_ref()?.stacks.get(&(std::ptr::from_ref(n) as usize)).cloned()
+    }
+
+    /// What `stack` draws with, kept with the stacks of the document last drawn
+    /// ([`Self::stack_of`]) and so for its images as they are: `None` for a stack not among them.
+    /// Forgotten when CMYK images' inks show through another table.
+    pub(crate) fn stack_memo(&mut self, stack: &Stack) -> Option<&mut StackMemo> {
+        let s = self.stacks.as_mut()?;
+        let member = stack.members.get(stack.at)?;
+        if !s.stacks.get(&(Arc::as_ptr(member) as usize)).is_some_and(|k| Arc::ptr_eq(&k.members, &stack.members)) {
+            return None;
+        }
+        let memo = s.memo.entry(stack.id()).or_default();
+        if let Some(lut) = memo.lut
+            && lut != crate::ink::display_lut().1
+        {
+            *memo = StackMemo::default();
+        }
+        Some(memo)
+    }
+
+    /// The keys of `stack`'s pixels ([`StackKeys`]), from its memo ([`Self::stack_memo`]) when
+    /// they were found for the document's images as they are; `None` while one of the images is
+    /// still to be decoded. Kept only when every image's pixels are the document's or the image's
+    /// own: the pixels of a recoloured image ([`Self::adjusted_image`]) are named by this renderer.
+    pub(crate) fn stack_keys(&mut self, doc: &Document, stack: &Stack) -> Option<Arc<StackKeys>> {
+        if let Some(keys) = self.stack_memo(stack).and_then(|m| m.keys.clone()) {
+            return Some(keys);
+        }
+        let mut own = Vec::with_capacity(stack.members.len());
+        let mut kept = true;
+        for n in stack.members.iter() {
+            let NodeKind::Image(im) = &n.kind else { return None };
+            let shown = doc.shown_image(n, im);
+            kept &= shown.pixels.is_some() || doc.images.contains_key(&shown.key);
+            own.push(self.stack_member_key(doc, &shown)?);
+        }
+        let cmyk = own.iter().any(|(k, _)| k.luts.0 != 0);
+        let keys = Arc::new(StackKeys::new(own));
+        if kept && let Some(memo) = self.stack_memo(stack) {
+            memo.lut = cmyk.then(|| crate::ink::display_lut().1);
+            memo.keys = Some(keys.clone());
+        }
+        Some(keys)
     }
 }
 

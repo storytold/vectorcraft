@@ -235,3 +235,57 @@ fn stacked_layers_share_their_pixels_on_every_ink_plane() {
     assert!((c - 127.5).abs() <= 4.0, "{what}: cyan covers half of each pixel");
     assert!((k - 63.75).abs() <= 4.0, "{what}: half black covers the other half");
 }
+
+/// A warm frame looks up the pixels of each image of a large stack at most once, shrunk (each
+/// image drawn from its stacked level) or enlarged (each drawn unsmoothed when every image of the
+/// stack is black and white): the keys and that answer are kept for the stack, not found again for
+/// every image under the others.
+#[test]
+fn a_warm_frame_looks_up_each_image_of_a_large_stack_once() {
+    const N: usize = 48;
+    let layers: Vec<(Color, u32)> =
+        (0..N).map(|i| (Color::rgb(0.2 + 0.6 * (i as f32 / N as f32), 0.35, 0.9 - 0.6 * (i as f32 / N as f32)), (i % 2) as u32)).collect();
+    let d = stacked(64, &layers);
+    for px in [1.0, 16.0] {
+        let mut r = Renderer::new();
+        let opts = RenderOptions::default();
+        let _ = mean_by(&mut r, &d, px, &opts);
+        let _ = mean_by(&mut r, &d, px, &opts);
+        r.stack_member_keys = 0;
+        let got = mean_by(&mut r, &d, px, &opts);
+        assert!(r.stack_member_keys <= N, "{px} px/pt: {} lookups for {N} images", r.stack_member_keys);
+        assert!(got[1] <= 0.35 * 255.0 + 4.0, "{px} px/pt: the gray band shows {got:?}");
+    }
+}
+
+/// Making stacks' pixels shares one budget a frame: past it a stack is drawn image by image and
+/// its images counted ([`FrameStats::stacks_deferred`]), and the next frame makes its pixels.
+#[test]
+fn stacks_past_the_frames_budget_are_made_in_the_next_frame() {
+    let red = Color::rgb(0.9, 0.1, 0.2);
+    let blue = Color::rgb(0.1, 0.2, 0.9);
+    let yellow = Color::rgb(1.0, 1.0, 0.0);
+    let cyan = Color::rgb(0.0, 1.0, 1.0);
+    // A stack of red and blue on a 64-pixel grid, and over it one of yellow and cyan on a 32-pixel one.
+    let mut d = stacked(64, &[(red, 0), (blue, 1)]);
+    let top = stacked(32, &[(yellow, 0), (cyan, 1)]);
+    let layer = Some(d.layers[0].id);
+    let NodeKind::Layer { children, .. } = &top.layers[0].kind else { panic!("a layer") };
+    for (i, image) in children[1..].iter().enumerate() {
+        let NodeKind::Image(im) = &image.kind else { panic!("an image") };
+        let key = format!("top{i}");
+        d.images.insert(key.clone(), top.images[&im.key].clone());
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(ImageObject { key, ..(**im).clone() })));
+        n.extras_mut().colorize = image.extras().colorize.clone();
+        d.insert(layer, 3 + i, n).unwrap();
+    }
+    let mut r = Renderer::new();
+    r.stack_budget = 1;
+    let opts = RenderOptions::default();
+    let first = mean_by(&mut r, &d, 1.0, &opts);
+    assert_eq!(r.stats.stacks_deferred, 2, "both images of the second stack are past the budget");
+    let next = mean_by(&mut r, &d, 1.0, &opts);
+    assert_eq!(r.stats.stacks_deferred, 0, "the next frame makes it");
+    assert!(close(next, [127.5, 255.0, 127.5], 4.0), "yellow and cyan share each pixel: {next:?}");
+    assert!(!close(first, next, 8.0), "drawn image by image, what is below shows: {first:?}");
+}

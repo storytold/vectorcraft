@@ -586,50 +586,65 @@ pub(crate) fn bilevel(pm: &Pixmap) -> bool {
     pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)))
 }
 
-/// Image pixels `own` colorized with `rgb` as an image drawn under the images `above` on the same
-/// pixel grid (colorized images drawn after it, bottom first, see [`crate::stacked`]), at mip
-/// `level` (halved that many times, sized as [`half`] sizes it). `None` when the pixels of `above`
-/// are not the size of `own`'s.
+/// The pixels of each image of a stack (colorized images on one pixel grid, bottom first, see
+/// [`crate::stacked`]), colorized with its color of `rgbs`, as it is drawn under the images above
+/// it, at mip `level` (halved that many times, sized as [`half`] sizes it). `None` when the images
+/// are not all one size or there is not one color for each.
 ///
 /// Averaging each image's coverage on its own and compositing the averages lets what is below show
 /// through wherever the images share a pixel: two images covering alternate pixels each cover half
 /// of a pixel of the level, and drawn one over the other they leave a quarter of it uncovered. So
-/// each pixel of the level is as opaque as `own` is where the images above leave it showing,
-/// sum(c × t) / sum(t) over its pixels, `c` the coverage of `own` and `t` the share of a pixel the
-/// images above leave uncovered: drawn in order, each over the art below it, the images then paint
-/// each pixel of the level as their pixels composited one by one and averaged would, and the art
-/// below shows only through what none of them covers. Where the images above cover all of a pixel
-/// of the level, what `own` paints there doesn't show: it takes its plain mean coverage, so that
-/// smoothing next to it mixes in no more transparency than before.
-pub(crate) fn stacked(own: &Pixmap, above: &[Arc<Pixmap>], [r, g, b]: [u8; 3], level: u8) -> Option<Pixmap> {
-    let (w, h) = (usize::from(own.width()), usize::from(own.height()));
-    if above.iter().any(|a| a.width() != own.width() || a.height() != own.height()) {
+/// each pixel of the level is as opaque as an image is where the images above leave it showing,
+/// sum(c × t) / sum(t) over its pixels, `c` the coverage of the image and `t` the share of a pixel
+/// the images above leave uncovered: drawn in order, each over the art below it, the images then
+/// paint each pixel of the level as their pixels composited one by one and averaged would, and the
+/// art below shows only through what none of them covers. Where the images above cover all of a
+/// pixel of the level, what the image paints there doesn't show: it takes its plain mean coverage,
+/// so that smoothing next to it mixes in no more transparency than before.
+///
+/// One pass over the stack from the top, a band of rows of the level at a time, with `t` carried
+/// down from image to image: the work grows with the pixels times the images, not their square.
+pub(crate) fn stacked(images: &[Arc<Pixmap>], rgbs: &[[u8; 3]], level: u8) -> Option<Vec<Pixmap>> {
+    let first = images.first()?;
+    if rgbs.len() != images.len() || images.iter().any(|a| a.width() != first.width() || a.height() != first.height()) {
         return None;
     }
+    let (w, h) = (usize::from(first.width()), usize::from(first.height()));
     let (mut ow, mut oh) = (w, h);
     for _ in 0..level {
         (ow, oh) = (ow.div_ceil(2).max(1), oh.div_ceil(2).max(1));
     }
-    // For each pixel of the level: the sums of c × t, of t, of c, and how many pixels.
-    let mut sums = vec![[0.0f64; 4]; ow * oh];
-    for (i, px) in own.data().iter().enumerate().take(w * h) {
-        let c = f64::from(coverage(*px)) / 255.0;
-        let t: f64 = above.iter().map(|a| a.data().get(i).map_or(1.0, |p| 1.0 - f64::from(coverage(*p)) / 255.0)).product();
-        let (x, y) = (i % w.max(1), i / w.max(1));
-        if let Some(s) = sums.get_mut((y >> level) * ow + (x >> level)) {
-            *s = [s[0] + c * t, s[1] + t, s[2] + c, s[3] + 1.0];
+    let side = 1usize << level.min(16);
+    let mut out: Vec<Vec<PremulRgba8>> = images.iter().map(|_| Vec::with_capacity(ow * oh)).collect();
+    // For the rows of a band: the share of each pixel the images above leave uncovered.
+    let mut open = vec![1.0f64; w * side.min(h)];
+    // For each pixel of the band's row of the level: the sums of c × t, of t, of c, and how many pixels.
+    let mut sums = vec![[0.0f64; 4]; ow];
+    for oy in 0..oh {
+        let rows = oy * side..((oy + 1) * side).min(h);
+        open.fill(1.0);
+        for ((im, &[r, g, b]), pixels) in images.iter().zip(rgbs).zip(out.iter_mut()).rev() {
+            sums.fill([0.0; 4]);
+            for (y, open_row) in rows.clone().zip(open.chunks_mut(w.max(1))) {
+                let row = im.data().get(y * w..(y + 1) * w).unwrap_or_default();
+                for (x, (px, t)) in row.iter().zip(open_row.iter_mut()).enumerate() {
+                    let c = f64::from(coverage(*px)) / 255.0;
+                    if let Some(s) = sums.get_mut(x >> level) {
+                        *s = [s[0] + c * *t, s[1] + *t, s[2] + c, s[3] + 1.0];
+                    }
+                    *t *= 1.0 - c;
+                }
+            }
+            pixels.extend(sums.iter().map(|&[shown, open, cover, n]| {
+                let a = if open > 1e-9 { shown / open } else { cover / n.max(1.0) };
+                let a = (a * 255.0).clamp(0.0, 255.0) as f32;
+                let mul = |v: u8| (f32::from(v) * a / 255.0).round() as u8;
+                PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 }
+            }));
         }
     }
-    let data = sums
-        .iter()
-        .map(|&[shown, open, cover, n]| {
-            let a = if open > 1e-9 { shown / open } else { cover / n.max(1.0) };
-            let a = (a * 255.0).clamp(0.0, 255.0) as f32;
-            let mul = |v: u8| (f32::from(v) * a / 255.0).round() as u8;
-            PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 }
-        })
-        .collect();
-    Some(Pixmap::from_parts(data, u16::try_from(ow).ok()?, u16::try_from(oh).ok()?))
+    let (ow, oh) = (u16::try_from(ow).ok()?, u16::try_from(oh).ok()?);
+    Some(out.into_iter().map(|data| Pixmap::from_parts(data, ow, oh)).collect())
 }
 
 /// How many times to halve an image drawn with `m` (image pixels → device pixels): while a pixel
@@ -892,7 +907,7 @@ mod tests {
         for level in 1..=3u8 {
             let side = 1usize << level;
             let (ow, oh) = (usize::from(w).div_ceil(side), usize::from(h).div_ceil(side));
-            let levels: Vec<Pixmap> = (0..3).map(|i| stacked(&images[i], &images[i + 1..], colors[i], level).unwrap()).collect();
+            let levels = stacked(&images, &colors, level).unwrap();
             for (oy, ox) in (0..oh).flat_map(|y| (0..ow).map(move |x| (y, x))) {
                 // The pixels composited one by one, then averaged.
                 let mut want = [0.0f64; 3];

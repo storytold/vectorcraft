@@ -281,8 +281,18 @@ pub struct Renderer {
     /// images are drawn as stacks only there ([`Self::stack_of`]).
     stacked_page: usize,
     /// Whether the decoded pixels of an image, by their key, are all black or white
-    /// ([`images::bilevel`]).
-    bilevel: HashMap<images::ImageKey, bool>,
+    /// ([`images::bilevel`]), with the stamp of the frame that last asked: swept between frames,
+    /// never while a stack is looked at.
+    bilevel: HashMap<images::ImageKey, (bool, u64)>,
+    /// The pixels read this frame making stacks' pixels and finding whether stacked images are
+    /// black and white, shared by all of the frame's stacks, and the most a frame reads once it
+    /// has read some ([`stacked::STACK_WORK_BUDGET`]): the stacks past it are drawn image by image
+    /// ([`FrameStats::stacks_deferred`]) and made in the frames after.
+    stack_work: u64,
+    stack_budget: u64,
+    /// How many times the key of a stacked image's pixels was looked up ([`Self::stack_member_key`]).
+    #[cfg(test)]
+    stack_member_keys: usize,
 }
 
 impl Default for Renderer {
