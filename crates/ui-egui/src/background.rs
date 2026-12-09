@@ -68,8 +68,55 @@ impl Lane {
             !std::mem::replace(&mut state.running, true)
         };
         if spawn {
-            let state = self.state.clone();
-            jobs.spawn(name, Box::new(move || drain(&state)));
+            let drainer = Drainer { state: Some(self.state.clone()) };
+            jobs.spawn(name, Box::new(move || drainer.run()));
+        }
+    }
+}
+
+/// The job that drains a [`Lane`]. When the host drops the job without running it (a thread that could not
+/// be started), the lane is drained where the job is dropped. When a task panics, the lane is marked idle, so
+/// the next push starts a new drain.
+struct Drainer {
+    /// The lane, until the job runs.
+    state: Option<Arc<Mutex<LaneState>>>,
+}
+
+impl Drainer {
+    fn run(mut self) {
+        if let Some(state) = self.state.take() {
+            drain_guarded(&state);
+        }
+    }
+}
+
+impl Drop for Drainer {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            drain_guarded(&state);
+        }
+    }
+}
+
+/// [`drain`], marking the lane idle when a task panics.
+fn drain_guarded(state: &Mutex<LaneState>) {
+    let mut idle = Idle { state, armed: true };
+    drain(state);
+    idle.armed = false;
+}
+
+/// Marks the lane idle when a task panics out of [`drain`].
+struct Idle<'a> {
+    state: &'a Mutex<LaneState>,
+    armed: bool,
+}
+
+impl Drop for Idle<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.running = false;
         }
     }
 }
@@ -437,3 +484,6 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
         hide: Some(hide),
     })
 }
+
+#[cfg(test)]
+mod tests;
