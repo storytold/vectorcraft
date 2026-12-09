@@ -582,9 +582,8 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut placed, mut left) = (vec![], vec![]);
     if restack {
         let d = &s.doc()?.doc;
-        // In a clip group or a clipping layer the bottom child is the clipping path: it stays there.
-        let is_clip =
-            |id: &NodeId| d.position(*id).is_some_and(|(_, idx, _)| idx == 0) && d.parent_of(*id).and_then(|p| d.node(p)).is_some_and(Node::clips);
+        // A clip group's or clipping layer's actual clipping path stays in place.
+        let is_clip = |id: &NodeId| d.parent_of(*id).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|c| c.id == *id);
         if targets.iter().any(is_clip) {
             return Err(bad(C, "a clipping path can't change its place in the stacking order"));
         }
