@@ -113,7 +113,11 @@ struct NativeFile {
 
 /// `lib` as a `.vcstyles` file.
 pub fn write(lib: &StyleLibrary) -> String {
-    let file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
+    let mut file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
+    // Non-path masks keep their mark only in memory; files find them by their first position.
+    for root in file.library.patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
+        Arc::make_mut(root).put_clipping_paths(crate::ClippingPathAt::First);
+    }
     serde_json::to_string_pretty(&file).unwrap_or_default()
 }
 
@@ -801,6 +805,36 @@ mod tests {
         let unnamed = write(&StyleLibrary { name: " ".into(), ..lib.clone() });
         assert_eq!(read(&unnamed, "Mine").unwrap().name, "Mine");
         assert!(read("{\"format\": \"vcswatches\", \"version\": 1, \"name\": \"x\"}", "x").is_err());
+    }
+
+    #[test]
+    fn vcstyles_round_trip_keeps_a_topmost_compound_pattern_mask() {
+        use crate::{Node, NodeId, NodeKind};
+        use craft_geom::{FillRule, Rect, shapes};
+
+        let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), Appearance::default_art());
+        let contour = Node::path(NodeId(2), shapes::rectangle(Rect::new(10.0, 20.0, 40.0, 60.0)), Appearance::default());
+        let mut mask = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(contour)], rule: FillRule::EvenOdd });
+        mask.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 2.0).into();
+        mask.set_clipping_path(true);
+        let mut clip = Node::group(NodeId(4), vec![Arc::new(art.clone()), Arc::new(mask.clone())]);
+        clip.set_clips(true);
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef::new("Clipped", vec![Arc::new(clip)]));
+        let paint = Paint::Pattern { pattern: "Clipped".into(), xf: Default::default() };
+        d.graphic_styles.push(GraphicStyle::new("Pattern", Appearance::basic(paint, Paint::None, 0.0)));
+        let before = d.clone();
+        let lib = StyleLibrary::from_document(&d, &[], "Mine".into()).unwrap();
+        let original = lib.clone();
+        let decoded = read(&write(&lib), "Fallback").unwrap();
+        let root = decoded.patterns.first().unwrap().art.first().unwrap();
+        let decoded_mask = root.clipping_path().unwrap();
+        assert_eq!(decoded_mask.kind, mask.kind, "the original compound geometry clips, rather than the artwork");
+        assert_eq!(decoded_mask.appearance, mask.appearance, "mask paint survives");
+        assert_eq!(root.children().unwrap().last().unwrap().as_ref(), &art, "clipped artwork survives");
+        assert_eq!(decoded.styles, lib.styles, "the style still paints the pattern");
+        assert_eq!(lib, original, "writing preserves the caller's topmost mask and mark");
+        assert_eq!(d, before, "extracting and writing a library preserves the document");
     }
 
     #[test]

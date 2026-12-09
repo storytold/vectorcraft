@@ -1660,8 +1660,9 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
                     return false;
                 }
             }
+            let clip = n.clipping_path_index();
             hit_order(n, children, p).any(|i| {
-                let _mask = (i == 0 && n.clips()).then(InMask::set);
+                let _mask = (Some(i) == clip).then(InMask::set);
                 children.get(i).is_some_and(|c| !shaper_hides(n, i, None) && art_hit(c, p, opt, symbols, accept))
             })
         }

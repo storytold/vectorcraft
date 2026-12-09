@@ -1352,15 +1352,24 @@ fn hairline_slivers_leave_effects_live_paint_and_clipping_layers_alone() {
     // A layer clipped by a thin compound path: neither Hairline Slivers nor Unpainted Objects
     // removes the clipping path.
     let layer = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
-    filled(&mut s, "M300 300 L400 300 L400 400 L300 400 Z");
+    let hairline = filled(&mut s, "M300 300 L340 330 L300.001 300.0015 Z");
+    let wide = filled(&mut s, "M300 300 L400 300 L400 400 L300 400 Z");
     let b = filled(&mut s, "M300 300 L340 330 L300.001 300.0015 Z");
     let c = filled(&mut s, "M300 350 L340 380 L300.001 350.0015 Z");
     s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
     let clip = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
-    assert!(s.doc().unwrap().doc.node(layer).unwrap().clips());
-    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 0);
-    s.execute("object.path.cleanUp", &only).unwrap();
+    // Give the marked compound mask a fill so its geometry would qualify if visited as art.
+    fill_only(&mut s, clip);
+    let n = s.doc().unwrap().doc.node(layer).unwrap();
+    assert_eq!(n.children().unwrap().first().unwrap().id, hairline, "the removable art is bottommost");
+    assert_eq!(n.clipping_path().unwrap().id, clip);
+    assert_eq!(n.children().unwrap().last().unwrap().id, clip, "the marked mask is topmost");
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 1);
+    assert_eq!(s.doc().unwrap().selection.objects, [hairline]);
+    assert_eq!(s.execute("object.path.cleanUp", &only).unwrap()["removed"], 1);
+    assert!(s.doc().unwrap().doc.node(hairline).is_none(), "the masked hairline stayed");
+    assert!(s.doc().unwrap().doc.node(wide).is_some(), "wide masked art went");
     assert!(s.doc().unwrap().doc.node(clip).is_some(), "the layer's clipping path went");
     // A clip group whose clipping path is a sliver.
     let art = filled(&mut s, "M300 500 L400 500 L400 600 L300 600 Z");
