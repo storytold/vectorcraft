@@ -288,13 +288,11 @@ pub(super) fn usize_req(p: &Value, key: &str, cmd: &str) -> Result<usize> {
     crate::cmd::u64_req(p, key, cmd).map(index)
 }
 
-/// The whole number of 0 or more that `key` holds, or `None` when `key` is absent or null. Any other
-/// value is [`usize_req`]'s error.
+/// The whole number of 0 or more that `key` holds, or `None` when `key` is absent, as
+/// [`index_opt`](crate::cmd::index_opt) reads it. Any other value, null included, is an error:
+/// "`{key}` must be a whole number".
 pub(in super::super) fn usize_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(_) => usize_req(p, key, cmd).map(Some),
-    }
+    crate::cmd::index_opt(p, key, cmd)
 }
 
 pub(super) fn path_mut(d: &mut Document, id: NodeId) -> Result<&mut PathData> {

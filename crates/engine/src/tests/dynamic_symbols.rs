@@ -877,8 +877,6 @@ fn commands_on_the_selection_leave_a_picked_objects_instance_alone() {
             json!({"name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(b"<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9'/></svg>"), "replace": true}),
         ),
         ("object.intertwine.arrange", json!({"at": [80, 30]})),
-        ("transparency.editOpacityMask", json!({"id": null})),
-        ("transparency.viewOpacityMask", json!({"on": true, "id": null})),
     ] {
         let (mut t, ..) = setup();
         let (doc, undo) = (t.doc().unwrap().doc.clone(), undo_steps(&t));
@@ -1175,6 +1173,10 @@ fn opacity_and_blend_on_a_picked_object_go_through_transparency_set() {
     let o = node(&s, inst).extras().symbol_overrides[0].clone();
     assert_eq!(o.opacity, Some(0.5));
     assert_eq!(o.blend, Some(vectorcraft_color::BlendMode::Multiply));
+    // A null opacity takes the override back and keeps the blend mode.
+    s.execute("transparency.set", &json!({"opacity": null})).unwrap();
+    let o = node(&s, inst).extras().symbol_overrides[0].clone();
+    assert_eq!((o.opacity, o.blend), (None, Some(vectorcraft_color::BlendMode::Multiply)));
     // A static symbol's instance refuses selectPart, so transparency.set acts on the instance whole.
     let mut t = session();
     let static_inst = pair(&mut t, "static");

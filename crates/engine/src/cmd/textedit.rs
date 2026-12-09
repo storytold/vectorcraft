@@ -1577,7 +1577,7 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, format!("`{k}` must be a number"))),
     };
     let (dx, dy) = (num("dx")?, num("dy")?);
-    let look = json!({"hScale": p.get("hScale"), "vScale": p.get("vScale"), "rotation": p.get("rotation")});
+    let look = super::passed_on(p, &["hScale", "vScale", "rotation"]);
     let mut change = CharChange::parse(&look, C, &s.doc()?.doc.setup)?;
     let t = text_ref(s, id)?;
     change.localize(&t, C)?;

@@ -394,10 +394,9 @@ mod tests {
             serde_json::json!({"text": {"platform": true}}),
             serde_json::json!({"text": {"removeLineReturns": "yes"}}),
             serde_json::json!({"text": {"removeParagraphReturns": 1}}),
+            serde_json::json!({"text": {"characterSet": null}}),
         ] {
             assert!(TextOptions::parse(&bad, "file.place").is_err(), "{bad}");
         }
-        let null = serde_json::json!({"text": {"characterSet": null, "platform": null, "removeLineReturns": null}});
-        assert_eq!(TextOptions::parse(&null, "file.place").unwrap(), TextOptions::default(), "null leaves the default");
     }
 }

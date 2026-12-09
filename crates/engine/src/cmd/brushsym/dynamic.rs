@@ -234,8 +234,11 @@ fn changed(s: &Session, p: &Value, old: SymbolOverride, cmd: &str) -> Result<Sym
     if let Some(stroke) = paint_change(s, p, "stroke", cmd)? {
         o.stroke = stroke;
     }
-    check_numbers(p, &["opacity"], cmd)?;
+    // A null `opacity` takes the override back.
     if let Some(v) = p.get("opacity") {
+        if !v.is_null() {
+            check_numbers(p, &["opacity"], cmd)?;
+        }
         o.opacity = v.as_f64().map(crate::cmd::opacitymask::percent);
     }
     if let Some(v) = p.get("blend") {

@@ -144,9 +144,9 @@ fn halftone_refuses_a_param_of_the_wrong_type() {
         assert_eq!(s.doc().unwrap().doc, before, "{bad} changed the document");
         assert!(s.doc().unwrap().doc.node(id).is_some());
     }
-    // Null stands for an omitted value.
+    // A null is refused; every value left out takes its default.
     let mut s = session();
     red_rect(&mut s);
-    let p = json!({"frequency": null, "angle": null, "shape": null, "mode": null, "color": null, "invert": null, "clip": null, "keepOriginal": null});
-    assert!(s.execute("object.vectorHalftone", &p).is_ok());
+    assert!(s.execute("object.vectorHalftone", &json!({"frequency": null})).is_err());
+    assert!(s.execute("object.vectorHalftone", &json!({})).is_ok());
 }

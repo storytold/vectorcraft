@@ -93,7 +93,7 @@ fn blob_tip_zero_and_invalid_values_are_safe() {
 }
 
 /// `path.blob` refuses an `angle`, `roundness` or `fidelity` outside its range and changes nothing;
-/// each end of a range paints, and a key left out or null takes its default (0°, 100% and no fitting).
+/// each end of a range paints, and a key left out takes its default (0°, 100% and no fitting).
 #[test]
 fn blob_brush_rejects_out_of_range_tip_and_fidelity_without_edit() {
     let mut s = session();
@@ -133,9 +133,7 @@ fn blob_brush_rejects_out_of_range_tip_and_fidelity_without_edit() {
         assert!(pd.control_bounds().is_some_and(|b| b.height().is_finite() && b.height() > 0.0), "{extra}: {pd:?}");
     }
     let defaults = painted(&mut s, json!({}));
-    let nulls = painted(&mut s, json!({"angle": null, "roundness": null, "fidelity": null}));
     let given = painted(&mut s, json!({"angle": 0, "roundness": 100}));
-    assert_eq!(nulls, defaults);
     assert_eq!(given, defaults);
 }
 
@@ -1941,8 +1939,8 @@ fn the_eraser_tip_takes_its_angle_and_roundness() {
 }
 
 /// The Eraser refuses an `angle` outside -180 to 180 degrees and a `roundness` outside 1 to 100%,
-/// naming the key and the range, and erases nothing. The ends of each range erase, and a key left
-/// out or null takes its default: 0 degrees and 100%.
+/// naming the key and the range, and erases nothing; so does a null. The ends of each range erase,
+/// and a key left out takes its default: 0 degrees and 100%.
 #[test]
 fn the_eraser_refuses_an_angle_or_roundness_outside_its_range() {
     let mut s = session();
@@ -1958,6 +1956,7 @@ fn the_eraser_refuses_an_angle_or_roundness_outside_its_range() {
     // A key out of its range is refused when the other key is in range.
     refuses_with(&mut s, "path.eraseRegion", &with(&stroke, json!({"angle": 90, "roundness": 400})), "`roundness` must be from 1 to 100%");
     refuses_with(&mut s, "path.eraseRegion", &with(&stroke, json!({"angle": 540, "roundness": 25})), "`angle` must be from -180 to 180 degrees");
+    refuses_with(&mut s, "path.eraseRegion", &with(&stroke, json!({"angle": null})), "`angle` must be a number, not null");
     // The pieces a stroke leaves, undone again.
     let mut erased = |tip: serde_json::Value| {
         let r = s.execute("path.eraseRegion", &with(&stroke, tip.clone())).unwrap();
@@ -1973,7 +1972,6 @@ fn the_eraser_refuses_an_angle_or_roundness_outside_its_range() {
     }
     let default = erased(json!({}));
     assert_eq!(erased(json!({"angle": 0, "roundness": 100})), default, "left out, the tip is round at 0 degrees");
-    assert_eq!(erased(json!({"angle": null, "roundness": null})), default, "null is read as a key left out");
     assert!(erased(json!({"angle": 0, "roundness": 25})) != default, "a quarter-round level tip erases a narrower band");
 }
 
@@ -2100,7 +2098,11 @@ fn smoothed_jagged_line(smoothness: serde_json::Value) -> (PathData, f64) {
     let mut s = session();
     let id = smooth_test_path(&mut s, &jagged_line_anchors(), false);
     let drag: Vec<_> = (0..=64).map(|i| json!([90.0 + f64::from(i) * 5.0, 200.0])).collect();
-    s.execute("path.smoothRegion", &json!({"points": drag, "radius": 12, "fidelity": 2.5, "smoothness": smoothness})).unwrap();
+    let mut p = json!({"points": drag, "radius": 12, "fidelity": 2.5});
+    if !smoothness.is_null() {
+        p["smoothness"] = smoothness;
+    }
+    s.execute("path.smoothRegion", &p).unwrap();
     let p = path(&s, id);
     let samples = smooth_test_samples(&p);
     let off = samples.iter().map(|q| (q.y - 200.0).abs()).sum::<f64>() / samples.len() as f64;
@@ -3488,7 +3490,7 @@ fn grid_divider_counts_accept_whole_floats() {
 }
 
 /// A divider count that is not a whole number of 0 or more (a fraction, a negative) is an error
-/// naming the key, and no grid is made; a left-out or null count is 5.
+/// naming the key, and no grid is made; so is a null. A left-out count is 5.
 #[test]
 fn grid_divider_counts_reject_fractions_and_negatives() {
     let mut s = session();
@@ -3506,9 +3508,10 @@ fn grid_divider_counts_reject_fractions_and_negatives() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {key}={value}: {r:?}");
         assert_eq!(undo(&s), before, "{cmd} {key}={value}");
     }
+    assert!(s.execute("shape.rectangularGrid", &with(&size, json!({"rows": null}))).is_err());
+    assert_eq!(undo(&s), before, "a null count makes no grid");
     let omitted = grid(&mut s, "shape.rectangularGrid", size.clone());
-    let null = grid(&mut s, "shape.rectangularGrid", with(&size, json!({"rows": null, "columns": null})));
-    assert_eq!((omitted.len(), null.len()), (11, 11));
+    assert_eq!(omitted.len(), 11);
 }
 
 /// The grid options are checked: a divider count or a skew is a number and a switch true or false,
@@ -3535,7 +3538,8 @@ fn grid_commands_reject_options_of_the_wrong_type() {
         let p = with(&size, json!({key: value}));
         assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
         assert_eq!(s.doc().unwrap().history.undo.len(), before, "{cmd} left an undo step");
-        assert!(s.execute(cmd, &with(&size, json!({key: null}))).is_ok(), "{cmd}: null is the default");
+        assert!(s.execute(cmd, &with(&size, json!({key: null}))).is_err(), "{cmd}: a null {key} is refused");
+        assert!(s.execute(cmd, &size).is_ok(), "{cmd}: left out, {key} takes its default");
     }
 }
 
@@ -3565,19 +3569,20 @@ fn draw2_commands_reject_bad_params() {
 }
 
 /// The Pencil refuses a `fidelity` or a redraw `within` given as text or as another value that is
-/// not a number, and draws or redraws nothing; null is read as the key left out.
+/// not a number, null included, and draws or redraws nothing.
 #[test]
 fn pencil_refuses_a_fidelity_or_within_given_as_text() {
     let mut s = session();
     let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);
     let stroke = json!({"points": [[100, 100], [150, 140], [200, 140], [250, 100]]});
     refuses_a_number_given_as_text(&mut s, "path.freehand", &stroke, "fidelity");
+    refuses_with(&mut s, "path.freehand", &with(&stroke, json!({"fidelity": null})), "`fidelity` must be a number, not null");
     for v in [json!("12"), json!([12]), json!(false)] {
         let p = with(&stroke, json!({"redraw": {"id": id.0, "within": v}}));
         refuses_with(&mut s, "path.freehand", &p, &format!("`within` must be a number, not {v}"));
     }
     let before = path(&s, id);
-    s.execute("path.freehand", &with(&stroke, json!({"fidelity": null, "redraw": {"id": id.0, "within": null}}))).unwrap();
+    s.execute("path.freehand", &with(&stroke, json!({"redraw": {"id": id.0}}))).unwrap();
     assert!(path(&s, id) != before, "the stroke redraws the line within 12 pt");
 }
 
@@ -3692,7 +3697,8 @@ fn pen_values_outside_their_ranges_are_refused() {
 
 /// `path.blob` and `path.eraseRegion` refuse a `size` outside 0.1 to 1000 pt and a `sizeVariation`
 /// outside 0 to 1000 pt, in every `sizeMode` each takes and with it left out, and a `sizeVariation`
-/// that is not a number with Fixed too; nothing changes. The ends of each range and null still draw.
+/// that is not a number with Fixed too; nothing changes. The ends of each range and a size left out
+/// still draw.
 #[test]
 fn blob_and_eraser_size_and_variation_outside_their_ranges_are_refused() {
     let mut s = session();
@@ -3725,7 +3731,7 @@ fn blob_and_eraser_size_and_variation_outside_their_ranges_are_refused() {
     for (row, (cmd, modes)) in [("path.blob", &blob_modes[..]), ("path.eraseRegion", &eraser_modes[..])].into_iter().enumerate() {
         let y = 300.0 + 100.0 * row as f64;
         let at = |p: serde_json::Value| with(&json!({"points": [[100, y, 0.2, 30, 0, 0], [200, y, 0.6, 0, 30, 90], [300, y, 1, -30, 0, 360]]}), p);
-        for extra in [json!({"size": 0.1}), json!({"size": 1000}), json!({"size": null, "sizeVariation": null, "sizeMode": null})] {
+        for extra in [json!({"size": 0.1}), json!({"size": 1000}), json!({})] {
             s.execute(cmd, &at(extra.clone())).unwrap_or_else(|e| panic!("{cmd} {extra}: {e}"));
         }
         for mode in modes {
@@ -3738,7 +3744,7 @@ fn blob_and_eraser_size_and_variation_outside_their_ranges_are_refused() {
 }
 
 /// `path.eraseSegments` refuses a `width` outside 0.001 to 1000 pt, and nothing changes. The ends of
-/// the range and null still erase.
+/// the range and a width left out still erase.
 #[test]
 fn path_eraser_width_outside_its_range_is_refused() {
     let mut s = session();
@@ -3753,7 +3759,9 @@ fn path_eraser_width_outside_its_range_is_refused() {
     for x in [json!(0.001), json!(1000), json!(null)] {
         let before = s.doc().unwrap().doc.clone();
         let undo = undo_steps(&s);
-        s.execute("path.eraseSegments", &with(&drag, json!({"width": x}))).unwrap_or_else(|e| panic!("width {x}: {e}"));
+        // `null` here stands for the width left out.
+        let p = if x.is_null() { drag.clone() } else { with(&drag, json!({"width": x})) };
+        s.execute("path.eraseSegments", &p).unwrap_or_else(|e| panic!("width {x}: {e}"));
         assert!(s.doc().unwrap().doc != before, "width {x} erased nothing");
         assert_eq!(undo_steps(&s), undo + 1, "width {x}");
         s.execute("edit.undo", &json!({})).unwrap();
@@ -3764,7 +3772,7 @@ fn path_eraser_width_outside_its_range_is_refused() {
 /// `path.smoothRegion` refuses a `radius` outside 0.001 to 1000 pt and a `fidelity` outside the
 /// Smooth tool's tolerance range, and `path.joinScrub` a `tolerance` outside 0.001 to 1000 pt: the
 /// document, the selection and the undo history do not change. The ends of each range are taken,
-/// and null is read as the key left out, which smooths or joins in one undo step.
+/// and a key left out takes its default, which smooths or joins in one undo step.
 #[test]
 fn smooth_and_join_refuse_a_reach_or_fidelity_outside_its_range() {
     let mut s = session();
@@ -3795,7 +3803,7 @@ fn smooth_and_join_refuse_a_reach_or_fidelity_outside_its_range() {
     }
     let before = path(&s, id);
     let undo = undo_steps(&s);
-    s.execute("path.smoothRegion", &with(&drag, json!({"radius": null, "fidelity": null}))).unwrap();
+    s.execute("path.smoothRegion", &drag).unwrap();
     assert!(path(&s, id) != before, "the default radius and fidelity smoothed nothing");
     assert_eq!(undo_steps(&s), undo + 1);
 
@@ -3816,14 +3824,14 @@ fn smooth_and_join_refuse_a_reach_or_fidelity_outside_its_range() {
         s.execute("edit.undo", &json!({})).unwrap();
     }
     s.execute("select.none", &json!({})).unwrap();
-    s.execute("path.joinScrub", &with(&scrub, json!({"tolerance": null}))).unwrap();
+    s.execute("path.joinScrub", &scrub).unwrap();
     assert_eq!(paths(&s).len(), 1, "the default tolerance joined nothing");
     assert_eq!(undo_steps(&s), undo + 1);
 }
 
 /// The Eraser, Path Eraser, Smooth, Join and Blob Brush commands refuse a size, angle, roundness,
 /// width, radius, fidelity, smoothness or tolerance given as text or as another value that is not a number, and change
-/// nothing; null is read as the key left out.
+/// nothing; so does a null. A key left out takes its default.
 #[test]
 fn drawing_commands_refuse_a_size_given_as_text() {
     let mut s = session();
@@ -3844,7 +3852,8 @@ fn drawing_commands_refuse_a_size_given_as_text() {
     ] {
         refuses_a_number_given_as_text(&mut s, cmd, &stroke, key);
     }
-    let erased = s.execute("path.eraseRegion", &with(&stroke, json!({"size": null}))).unwrap();
+    refuses_with(&mut s, "path.eraseRegion", &with(&stroke, json!({"size": null})), "`size` must be a number, not null");
+    let erased = s.execute("path.eraseRegion", &stroke).unwrap();
     assert_eq!(erased["ids"].as_array().map(Vec::len), Some(2), "the default 10 pt Eraser cuts the square in two: {erased}");
 }
 
@@ -3906,12 +3915,14 @@ fn refuses_with(s: &mut Session, cmd: &str, p: &serde_json::Value, want: &str) {
     assert_eq!(undo_steps(s), undo, "{cmd} {p} left an undo step");
 }
 
-/// Runs `cmd` with `p` on path `id` (made by [`two_subpaths`]) with `subpath: 1`, without `subpath`
-/// and with `subpath: null`, undoing each: the first changes subpath 1 alone, and the others change
-/// subpath 0 alone.
+/// Runs `cmd` with `p` on path `id` (made by [`two_subpaths`]) with `subpath: 1` and without
+/// `subpath`, undoing each: the first changes subpath 1 alone, and the other changes subpath 0
+/// alone. `subpath: null` is refused and changes nothing.
 fn edits_the_subpath_given(s: &mut Session, cmd: &str, p: &serde_json::Value, id: NodeId) {
     let before = path(s, id).subpaths;
-    for (si, p) in [(1, with(p, json!({"subpath": 1}))), (0, p.clone()), (0, with(p, json!({"subpath": null})))] {
+    assert!(s.execute(cmd, &with(p, json!({"subpath": null}))).is_err(), "{cmd}: a null subpath");
+    assert_eq!(path(s, id).subpaths, before, "{cmd}: a null subpath changes nothing");
+    for (si, p) in [(1, with(p, json!({"subpath": 1}))), (0, p.clone())] {
         s.execute(cmd, &p).unwrap();
         let after = path(s, id).subpaths;
         assert_eq!(after.len(), 2, "{cmd} {p}");
@@ -3970,7 +3981,7 @@ fn split_refuses_a_subpath_anchor_or_segment_that_is_not_a_whole_number() {
     refuses_an_index_that_is_not_whole(&mut s, "path.split", &at_segment, "anchor");
     refuses_an_index_that_is_not_whole(&mut s, "path.split", &at_anchor, "segment");
     let before = path(&s, id).subpaths;
-    for (si, p) in [(1, with(&at_anchor, json!({"subpath": 1}))), (0, at_anchor.clone()), (0, with(&at_anchor, json!({"subpath": null})))] {
+    for (si, p) in [(1, with(&at_anchor, json!({"subpath": 1}))), (0, at_anchor.clone())] {
         s.execute("path.split", &p).unwrap();
         let after = path(&s, id).subpaths;
         // The subpath split becomes two of two anchors each, in its place.
@@ -4145,8 +4156,8 @@ fn insert_anchor_refuses_a_subpath_that_is_not_a_whole_number() {
 }
 
 /// `path.reshapeSegment` refuses a `t`, `dx` or `dy` given as text or as another value that is not
-/// a number, instead of bending the segment by 0 or at its middle; `dy: 20` bends it, with a null
-/// `t` read as the middle.
+/// a number, null included, instead of bending the segment by 0 or at its middle; `dy: 20` bends
+/// it, with `t` left out read as the middle.
 #[test]
 fn reshape_segment_refuses_a_number_given_as_text() {
     let mut s = session();
@@ -4155,8 +4166,9 @@ fn reshape_segment_refuses_a_number_given_as_text() {
     for key in ["t", "dx", "dy"] {
         refuses_a_number_given_as_text(&mut s, "path.reshapeSegment", &p, key);
     }
+    refuses_with(&mut s, "path.reshapeSegment", &with(&p, json!({"t": null})), "`t` must be a number, not null");
     let before = path(&s, id);
-    s.execute("path.reshapeSegment", &with(&p, json!({"t": null}))).unwrap();
+    s.execute("path.reshapeSegment", &json!({"id": id.0, "segment": 0, "dx": 0, "dy": 20})).unwrap();
     assert!(path(&s, id) != before, "the segment bends");
 }
 
@@ -4171,8 +4183,12 @@ fn convert_anchor_refuses_a_handle_position_given_as_text_or_alone() {
     for key in ["x", "y"] {
         refuses_a_number_given_as_text(&mut s, "path.convertAnchor", &p, key);
     }
-    for lone in [json!({"y": null}), json!({"x": null}), json!({"y": null, "to": "corner"})] {
-        refuses_with(&mut s, "path.convertAnchor", &with(&p, lone), "x and y must be given together");
+    for lone in [
+        json!({"id": id.0, "anchor": 1, "to": "smooth", "x": 330}),
+        json!({"id": id.0, "anchor": 1, "to": "smooth", "y": 150}),
+        json!({"id": id.0, "anchor": 1, "to": "corner", "x": 330}),
+    ] {
+        refuses_with(&mut s, "path.convertAnchor", &lone, "x and y must be given together");
     }
     s.execute("path.convertAnchor", &p).unwrap();
     assert_eq!(path(&s, id).subpaths[0].anchors[1].h_out, Point::new(330.0, 150.0));
@@ -4195,12 +4211,12 @@ fn curvature_edit_and_insert_anchor_refuse_a_number_given_as_text() {
     refuses_a_number_given_as_text(&mut s, "path.insertAnchor", &json!({"id": id.0, "segment": 0, "t": 0.25}), "t");
     s.execute("path.curvatureEdit", &moved).unwrap();
     assert_eq!(path(&s, id).subpaths[0].anchors[1].p, Point::new(150.0, 160.0));
-    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0, "t": null})).unwrap();
-    assert_eq!(path(&s, id).subpaths[0].anchors.len(), 4, "a null t inserts at the middle");
+    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0})).unwrap();
+    assert_eq!(path(&s, id).subpaths[0].anchors.len(), 4, "`t` left out inserts at the middle");
 }
 
 /// Move Anchors, the Reshape tool's command and Close Path refuse a number or handle given as text
-/// or as another value that is not a number, and change nothing; null is read as the key left out.
+/// or as another value that is not a number, and change nothing; a key left out takes its default.
 #[test]
 fn move_anchors_reshape_and_close_refuse_a_number_given_as_text() {
     let mut s = session();
@@ -4218,8 +4234,11 @@ fn move_anchors_reshape_and_close_refuse_a_number_given_as_text() {
         refuses_with(&mut s, "path.close", &json!({"id": id.0, "in": h}), "`in` must be [x, y]");
     }
     let before = path(&s, id);
-    s.execute("path.moveAnchors", &json!({"dx": 10, "dy": null})).unwrap();
-    s.execute("path.reshape", &with(&reshape, json!({"radius": null}))).unwrap();
+    refuses_with(&mut s, "path.moveAnchors", &json!({"dx": 10, "dy": null}), "`dy` must be a number, not null");
+    s.execute("path.moveAnchors", &json!({"dx": 10})).unwrap();
+    let mut grab = reshape.clone();
+    grab.as_object_mut().unwrap().remove("radius");
+    s.execute("path.reshape", &grab).unwrap();
     s.execute("path.close", &json!({"id": id.0, "in": null})).unwrap();
     // The Reshape tool's grab adds an anchor between the two, so the moved anchor is the last.
     let after = path(&s, id);
@@ -4236,7 +4255,7 @@ fn move_anchors_by_zero_records_no_undo_step() {
     for select in [json!({"id": id.0, "anchors": [[0, 1]]}), json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})] {
         s.execute("select.anchors", &select).unwrap();
         let (before, undo) = (path(&s, id), s.doc().unwrap().history.undo.len());
-        for p in [json!({}), json!({"dx": 0, "dy": 0}), json!({"dx": null, "dy": -0.0})] {
+        for p in [json!({}), json!({"dx": 0, "dy": 0}), json!({"dy": -0.0})] {
             s.execute("path.moveAnchors", &p).unwrap();
             assert_eq!((path(&s, id), s.doc().unwrap().history.undo.len()), (before.clone(), undo), "{select} {p}");
         }
@@ -4247,7 +4266,7 @@ fn move_anchors_by_zero_records_no_undo_step() {
 
 /// Close Path, Set Handle, Move Anchors and the Pencil, Curvature, Reshape Segment and Blob Brush
 /// commands refuse an on/off option given as text or as another value that is not true or false,
-/// naming the key, and change nothing; true, false and null still work.
+/// naming the key, and change nothing; so does a null. True and false still work.
 #[test]
 fn path_commands_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -4268,14 +4287,15 @@ fn path_commands_refuse_a_boolean_given_as_text() {
         ("path.blob", json!({"points": stroke, "keepSelected": "true"}), "keepSelected"),
         ("path.blob", json!({"points": stroke, "mergeOnlySelection": 1}), "mergeOnlySelection"),
         ("path.blob", json!({"points": stroke, "merge": "false"}), "merge"),
+        ("path.close", json!({"id": id.0, "independent": null}), "independent"),
     ]
     .map(|(cmd, p, key)| crate::tests::not_a_switch(cmd, p, key));
     let wrong = crate::tests::not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": 0, "x": 160, "y": 90, "independent": true})).unwrap();
-    s.execute("path.close", &json!({"id": id.0, "independent": null})).unwrap();
-    s.execute("path.freehand", &json!({"points": stroke, "closed": false, "keepSelected": null, "fill": true})).unwrap();
-    s.execute("path.blob", &json!({"points": stroke, "merge": false, "keepSelected": null, "mergeOnlySelection": false})).unwrap();
+    s.execute("path.close", &json!({"id": id.0})).unwrap();
+    s.execute("path.freehand", &json!({"points": stroke, "closed": false, "fill": true})).unwrap();
+    s.execute("path.blob", &json!({"points": stroke, "merge": false, "mergeOnlySelection": false})).unwrap();
     assert!(path(&s, id).subpaths[0].closed);
 }
 

@@ -413,9 +413,11 @@ fn select_same_appearance_attribute() {
     run(&mut s, "select.set", json!({"ids": [a.0]}));
     run(&mut s, "select.same.appearanceAttribute", json!({"item": (1u64 << 32) + 1}));
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, b]);
-    // Null is the default: the shared effect.
+    // Left out, `item` is the default: the shared effect. A null is refused.
     run(&mut s, "select.set", json!({"ids": [a.0]}));
-    run(&mut s, "select.same.appearanceAttribute", json!({"item": null}));
+    assert!(s.execute("select.same.appearanceAttribute", &json!({"item": null})).is_err());
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, b]);
 }
 

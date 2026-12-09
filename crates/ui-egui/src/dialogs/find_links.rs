@@ -346,7 +346,8 @@ fn selected_linked(app: &VectorcraftApp) -> Vec<Value> {
 /// the rows the dialog looks for. Nothing to look for is an error.
 fn linked_files(app: &mut VectorcraftApp, ids: Option<&[Value]>) -> Result<Vec<Value>, String> {
     let all = ids.is_some();
-    let r = app.session.execute("links.check", &json!({ "ids": ids })).map_err(|e| e.to_string())?;
+    let query = ids.map_or_else(|| json!({}), |ids| json!({ "ids": ids }));
+    let r = app.session.execute("links.check", &query).map_err(|e| e.to_string())?;
     let missing: Vec<Value> = r["links"]
         .as_array()
         .into_iter()

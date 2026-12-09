@@ -344,15 +344,17 @@ fn remove_breaks_in_the_characters_a_type_tool_selected() {
     assert_eq!(obj(&s, id).plain_text(), "a b\nc");
 }
 
-/// `ids: null` is `ids` left out: the characters the Type tool selected lose their breaks, and
-/// the rest of the text keeps them.
+/// With `ids` left out, the characters the Type tool selected lose their breaks, and the rest of
+/// the text keeps them. `ids: null` is refused and changes nothing.
 #[test]
-fn remove_breaks_with_ids_null_in_the_characters_a_type_tool_selected() {
+fn remove_breaks_with_ids_left_out_in_the_characters_a_type_tool_selected() {
     let mut s = session();
     let id = text(&mut s, json!({"x": 40, "y": 60, "text": "a\nb\nc", "size": 12}));
     select(&mut s, &[id]);
     edit_text(&mut s, id, 0, 2);
-    s.execute("addon.cleanup.removeBreaks", &json!({"kind": "paragraph", "ids": null})).unwrap();
+    assert!(s.execute("addon.cleanup.removeBreaks", &json!({"kind": "paragraph", "ids": null})).is_err());
+    assert_eq!(obj(&s, id).plain_text(), "a\nb\nc");
+    s.execute("addon.cleanup.removeBreaks", &json!({"kind": "paragraph"})).unwrap();
     assert_eq!(obj(&s, id).plain_text(), "a b\nc");
 }
 

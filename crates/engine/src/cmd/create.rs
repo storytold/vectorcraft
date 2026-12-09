@@ -866,24 +866,21 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
     Ok(json!({ "id": id.0 }))
 }
 
-/// A grid's divider count `count` (5 when absent or null; a whole number of 0 or more, so 4.0 gives
-/// 4, and anything else, such as 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
-/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]).
+/// A grid's divider count `count` (5 when absent; a whole number of 0 or more, so 4.0 gives 4, and
+/// anything else, such as null, 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
+/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]; null is an error).
 fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> {
     let n = count_or(p, count, 5, cmd)?.min(999) as u32;
-    let skew = match p.get(key) {
-        None | Some(Value::Null) => 0.0,
+    let skew = match super::given(p, key) {
+        None => 0.0,
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?,
     };
     Ok((n, skew.clamp(-shapes::GRID_SKEW_MAX, shapes::GRID_SKEW_MAX)))
 }
 
-/// A grid's on/off option `key` (`default` when absent).
+/// A grid's on/off option `key` (`default` when absent), read by [`switch_or`](super::switch_or).
 fn switch(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
-    }
+    super::switch_or(p, key, default, cmd)
 }
 
 fn rect_grid(s: &mut Session, p: &Value) -> Result<Value> {

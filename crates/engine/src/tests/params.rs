@@ -576,7 +576,8 @@ fn a_malformed_required_number_is_not_reported_as_missing() {
 
 /// A required whole number given as something other than a whole number of 0 or more (`"3"`, `2.5`,
 /// `-1`, `true`, `[]`, `{}`) is refused as the wrong type, naming its key, not as a missing integer; one
-/// left out or given as null is still missing. An optional one left out or null keeps its default.
+/// left out or given as null is still missing. An optional one left out keeps its default, and one
+/// given as null is refused as the wrong type.
 /// Neither changes the document or records an undo step.
 #[test]
 fn a_malformed_required_integer_is_not_reported_as_missing() {
@@ -613,19 +614,21 @@ fn a_malformed_required_integer_is_not_reported_as_missing() {
         for v in &malformed {
             refused(&mut s, cmd, &with(base, key, Some(v.clone())), &format!("`{key}` must be a whole number"));
         }
-        for p in [with(base, key, None), with(base, key, Some(json!(null)))] {
-            refused(&mut s, cmd, &p, missing);
-        }
+        refused(&mut s, cmd, &with(base, key, None), missing);
+        // `path.split` also takes `segment` + `t`, and `addon.pen.removePoint` reads `anchor` as an
+        // optional index before it reports it missing, so a null is the wrong type there; a
+        // required one given as null is missing.
+        let optional = ["path.split", "addon.pen.removePoint"].contains(cmd);
+        let null = if optional { format!("`{key}` must be a whole number") } else { missing.to_string() };
+        refused(&mut s, cmd, &with(base, key, Some(json!(null))), &null);
     }
-    // An optional `subpath` given as anything else is refused the same way; left out or null, it is
-    // subpath 0 and the command goes on to read `anchor`.
+    // An optional `subpath` given as anything else, null included, is refused the same way; left
+    // out, it is subpath 0 and the command goes on to read `anchor`.
     let base = json!({"id": 1, "anchor": "3"});
-    for v in &malformed {
+    for v in malformed.iter().chain([&json!(null)]) {
         refused(&mut s, "path.removeAnchor", &with(&base, "subpath", Some(v.clone())), "`subpath` must be a whole number");
     }
-    for p in [with(&base, "subpath", None), with(&base, "subpath", Some(json!(null)))] {
-        refused(&mut s, "path.removeAnchor", &p, "`anchor` must be a whole number");
-    }
+    refused(&mut s, "path.removeAnchor", &with(&base, "subpath", None), "`anchor` must be a whole number");
     assert_eq!(s.doc().unwrap().doc, doc);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
     // A whole JSON number is a whole number.
@@ -855,11 +858,11 @@ fn journal_entries_pass_the_check() {
 }
 
 /// An index of a path, type, panel, library, style or ruler command given as something other than a
-/// whole number of 0 or more (`"3"`, `2.5`, `-1`, `true`, `[]`, `{}`) is refused as the wrong type,
-/// naming its key. A required one is not reported as missing, and an optional one (`subpath` of
-/// `path.appendAnchor`, `path.close` and `path.reverse`, `artboard` of the ruler origin commands) is
-/// not read as its default. A required one left out or null is still missing, and an optional one left
-/// out or null keeps its default. Neither changes the document or records an undo step.
+/// whole number of 0 or more (`"3"`, `2.5`, `-1`, `true`, `[]`, `{}`, `null`) is refused as the
+/// wrong type, naming its key. A required one is not reported as missing, and an optional one
+/// (`subpath` of `path.appendAnchor`, `path.close` and `path.reverse`, `artboard` of the ruler origin
+/// commands) is not read as its default. A required one left out is still missing, and an optional
+/// one left out keeps its default. Neither changes the document or records an undo step.
 #[test]
 fn a_malformed_index_is_not_missing_or_its_default() {
     let mut s = Session::new();
@@ -882,7 +885,7 @@ fn a_malformed_index_is_not_missing_or_its_default() {
         Err(EngineError::BadParams { cmd: c, msg }) => assert_eq!((c.as_str(), msg.as_str()), (cmd, want), "{p}"),
         other => panic!("{cmd} {p}: {other:?}"),
     };
-    let malformed = [json!("3"), json!(2.5), json!(-1), json!(true), json!([]), json!({})];
+    let malformed = [json!("3"), json!(2.5), json!(-1), json!(true), json!([]), json!({}), json!(null)];
     let handle = json!({"id": id, "x": 5, "y": 5});
     let required = [
         ("path.setHandle", handle.clone(), "anchor", "missing anchor"),
@@ -897,9 +900,7 @@ fn a_malformed_index_is_not_missing_or_its_default() {
         for v in &malformed {
             refused(&mut s, cmd, &with(base, key, Some(v.clone())), &format!("`{key}` must be a whole number"));
         }
-        for p in [with(base, key, None), with(base, key, Some(json!(null)))] {
-            refused(&mut s, cmd, &p, missing);
-        }
+        refused(&mut s, cmd, &with(base, key, None), missing);
     }
     let optional = [
         ("path.appendAnchor", handle.clone(), "subpath"),
@@ -918,10 +919,59 @@ fn a_malformed_index_is_not_missing_or_its_default() {
     refused(&mut s, "document.resetRulerOrigin", &json!({"artboard": 1}), "index out of range");
     assert_eq!(s.doc().unwrap().doc, doc);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
-    // Left out or null, an optional one keeps its default.
+    // Left out, an optional one keeps its default.
     for (cmd, base, key) in &optional {
-        for p in [with(base, key, None), with(base, key, Some(json!(null)))] {
-            s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
-        }
+        let p = with(base, key, None);
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
     }
+}
+
+/// A square path from (0, 0) to (100, 100), selected → the session and its id.
+fn square() -> (Session, u64) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let id = s.execute("path.create", &json!({"d": "M0 0 L100 0 L100 100 L0 100 Z"})).unwrap()["id"].as_u64().unwrap();
+    (s, id)
+}
+
+/// The anchors of path `id`.
+fn anchors(s: &Session, id: u64) -> Vec<(f64, f64)> {
+    let path = s.doc().unwrap().doc.node(crate::NodeId(id)).and_then(|n| n.path_data().cloned()).unwrap();
+    path.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| (a.p.x, a.p.y))).collect()
+}
+
+/// An explicit null for an optional switch, number, string or list of objects is refused with an
+/// error naming the key, and changes nothing; only a key left out takes the default.
+#[test]
+fn an_explicit_null_is_refused_and_only_an_omitted_key_takes_the_default() {
+    let (mut s, id) = square();
+    let undo = s.doc().unwrap().history.undo.len();
+    let refused = |s: &mut Session, cmd: &str, p: serde_json::Value, want: &str| match s.execute(cmd, &p) {
+        Err(e) => assert!(e.to_string().contains(want), "{cmd} {p}: {e}"),
+        Ok(r) => panic!("{cmd} {p} ran: {r}"),
+    };
+    refused(&mut s, "path.insertAnchor", json!({"id": id, "segment": 0, "selectAnchor": null}), "`selectAnchor` must be true or false");
+    refused(&mut s, "path.insertAnchor", json!({"id": id, "segment": 0, "t": null}), "`t` must be a number, not null");
+    refused(&mut s, "select.similar", json!({"by": null}), "`by` must be a string");
+    refused(&mut s, "object.setPixelAligned", json!({"ids": null}), "ids must be an array");
+    assert_eq!(anchors(&s, id).len(), 4, "a refused call changes nothing");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "nor records an undo step");
+    // Left out, `t` is 0.5: the new anchor is halfway along the first side.
+    s.execute("path.insertAnchor", &json!({"id": id, "segment": 0})).unwrap();
+    assert_eq!(anchors(&s, id)[1], (50.0, 0.0));
+}
+
+/// A saved step recorded with an explicit null, as older versions accepted it, still plays: the
+/// null reads as the key left out, alone and as a step of a batch.
+#[test]
+fn a_saved_step_with_a_null_still_plays() {
+    let (mut s, id) = square();
+    s.replay("path.insertAnchor", &json!({"id": id, "segment": 0, "t": null, "selectAnchor": null})).unwrap();
+    assert_eq!(anchors(&s, id)[1], (50.0, 0.0));
+    let step = json!({"command": "path.insertAnchor", "params": {"id": id, "segment": 2, "t": null}});
+    s.replay("command.batch", &json!({"commands": [step]})).unwrap();
+    assert_eq!(anchors(&s, id).len(), 6);
+    // The same steps run live are refused.
+    assert!(s.execute("command.batch", &json!({"commands": [step]})).is_err());
+    assert_eq!(anchors(&s, id).len(), 6);
 }

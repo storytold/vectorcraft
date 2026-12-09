@@ -85,7 +85,8 @@ fn invalid_view_opacity_mask_parameters_leave_the_view_unchanged() {
         assert!(st.doc.mask_edit.is_none() && st.shown_mask().is_none(), "showed the mask for {params}");
         assert_eq!(st.history.undo.len(), undo, "recorded undo for {params}");
     }
-    // Left out, or null as for every command, it toggles.
+    // Left out, it toggles; a null `on` is refused.
     assert_eq!(s.execute("transparency.viewOpacityMask", &json!(null)).unwrap(), json!({"on": true, "id": obj.0}));
-    assert_eq!(s.execute("transparency.viewOpacityMask", &json!({"on": null})).unwrap(), json!({"on": false, "id": obj.0}));
+    assert!(s.execute("transparency.viewOpacityMask", &json!({"on": null})).is_err());
+    assert_eq!(s.execute("transparency.viewOpacityMask", &json!({})).unwrap(), json!({"on": false, "id": obj.0}));
 }

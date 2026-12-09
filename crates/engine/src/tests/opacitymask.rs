@@ -153,8 +153,7 @@ fn mask_options_already_set_record_no_undo_step() {
 
 /// Make Opacity Mask, Opacity Mask Options and the New Opacity Masks and page toggles refuse a
 /// param of the wrong type with an error naming it, and leave the document, the selection, the
-/// undo history and the defaults for new masks as they were. Null counts as a param left out,
-/// which keeps its default.
+/// undo history and the defaults for new masks as they were. A param left out keeps its default.
 #[test]
 fn mask_commands_refuse_a_param_of_the_wrong_type() {
     let mut s = session();
@@ -187,20 +186,23 @@ fn mask_commands_refuse_a_param_of_the_wrong_type() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {p}: {r:?}");
         assert!(state(&s) == before, "{cmd} {p}: nothing changes");
     }
-    // Null params take their defaults: a new mask clips and is not inverted, a null flag stays as
-    // it is, and a null value toggles.
-    let id = s.execute("transparency.makeOpacityMask", &json!({"clip": null, "invert": null})).unwrap()["id"].as_u64().unwrap();
+    // A null is refused; params left out take their defaults: a new mask clips and is not
+    // inverted, a flag left out stays as it is, and a value left out toggles.
+    let r = s.execute("transparency.makeOpacityMask", &json!({"clip": null}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == switch("clip")), "{r:?}");
+    assert!(state(&s) == before, "a null changes nothing");
+    let id = s.execute("transparency.makeOpacityMask", &json!({})).unwrap()["id"].as_u64().unwrap();
     let made = mask(&s, NodeId(id)).unwrap();
     assert!(made.clip && !made.invert);
-    s.execute("transparency.setOpacityMask", &json!({"id": a.0, "clip": null, "invert": true, "disabled": null, "linked": null})).unwrap();
+    s.execute("transparency.setOpacityMask", &json!({"id": a.0, "invert": true})).unwrap();
     let set = mask(&s, a).unwrap();
     assert!(set.clip && set.invert && !set.disabled && set.linked);
-    assert!(s.execute("transparency.setOpacityMask", &json!({"id": a.0, "clip": null})).is_err(), "no flag given");
-    assert_eq!(s.execute("transparency.toggleNewMasksClipping", &json!({"value": null})).unwrap(), json!({"value": false}));
-    assert_eq!(s.execute("transparency.toggleNewMasksInverted", &json!({"value": null})).unwrap(), json!({"value": true}));
+    assert!(s.execute("transparency.setOpacityMask", &json!({"id": a.0})).is_err(), "no flag given");
+    assert_eq!(s.execute("transparency.toggleNewMasksClipping", &json!({})).unwrap(), json!({"value": false}));
+    assert_eq!(s.execute("transparency.toggleNewMasksInverted", &json!({})).unwrap(), json!({"value": true}));
     assert_eq!(s.new_mask_defaults(), (false, true));
-    assert_eq!(s.execute("transparency.togglePageKnockoutGroup", &json!({"value": null})).unwrap(), json!({"value": true}));
-    assert_eq!(s.execute("transparency.togglePageIsolatedBlending", &json!({"value": null})).unwrap(), json!({"value": true}));
+    assert_eq!(s.execute("transparency.togglePageKnockoutGroup", &json!({})).unwrap(), json!({"value": true}));
+    assert_eq!(s.execute("transparency.togglePageIsolatedBlending", &json!({})).unwrap(), json!({"value": true}));
     assert!(doc(&s).page_knockout && doc(&s).page_isolate);
 }
 

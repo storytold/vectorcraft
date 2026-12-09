@@ -153,14 +153,16 @@ fn out_of_range_and_unreadable_numbers_are_refused() {
         (json!({"tintReduction": false}), "`tintReduction` must be a number, not false"),
         (json!({"trapsWithProcessColor": "yes"}), "`trapsWithProcessColor` must be true or false"),
         (json!({"reverseTraps": 1}), "`reverseTraps` must be true or false"),
+        (json!({"thickness": null}), "`thickness` must be a number, not null"),
+        (json!({"reverseTraps": null}), "`reverseTraps` must be true or false"),
     ] {
         let r = s.execute("object.pathfinder.trap", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{p}: {r:?}");
     }
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
-    // Null keeps the default thickness, 0.25 pt; a thickness with a unit is read as a distance.
-    let r = s.execute("object.pathfinder.trap", &json!({"thickness": null, "reverseTraps": null, "tintReduction": 100})).unwrap();
+    // Left out, the thickness is the default, 0.25 pt; a thickness with a unit is read as a distance.
+    let r = s.execute("object.pathfinder.trap", &json!({"tintReduction": 100})).unwrap();
     let bb = traps(&s, &r)[0].geometric_bounds().unwrap();
     assert!(near(bb.x1, 50.25), "{bb:?}");
     s.execute("edit.undo", &json!({})).unwrap();

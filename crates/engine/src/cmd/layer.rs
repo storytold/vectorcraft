@@ -1136,14 +1136,11 @@ fn artboard_guide_label(p: &Value, cmd: &str) -> Result<Option<Option<LayerColor
     }
 }
 
-/// An artboard command's text param `key`: None when absent or null, else the string. Any other
-/// value, such as 5, is an error: "`{key}` must be a string".
+/// An artboard command's text param `key`, read by [`text_param`](super::text_param): None when
+/// absent, else the string. Any other value, such as null or 5, is an error: "`{key}` must be a
+/// string".
 fn artboard_str<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(v)) => Ok(Some(v)),
-        Some(_) => Err(bad(cmd, format!("`{key}` must be a string"))),
-    }
+    super::text_param(p, key, cmd)
 }
 
 /// An artboard command's `side` param: None when absent or null, else the side it names. Any other

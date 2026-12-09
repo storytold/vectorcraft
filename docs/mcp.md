@@ -737,7 +737,7 @@ or a new object (`css.export`, `object.isolate`, `layer.locate`, `layer.releaseT
 counterparts, `image.info`, `links.info`, `links.goTo`, `links.unembed`, `shaper.release`, `shaper.expand`,
 `transparency.editOpacityMask`, `transparency.viewOpacityMask`, `symbol.edit`, the `object.blend.spine.*` commands
 and `path.curvature`) refuse an `id` that is not a non-negative integer (`"abc"`, `"5"`, `true`) with an error and
-change nothing; an omitted or null `id` keeps the default. Commands that need an object id (`document.node`, the
+change nothing. They refuse a null `id` too, and an omitted `id` keeps the default. Commands that need an object id (`document.node`, the
 `path.*` anchor and handle commands, `text.reshapePath`, `text.editRange`, the `object.mesh.*` point commands,
 `layer.target`, `node.move`, `select.magicWand` and the others like them, and the `source`, `target`, `group` and
 `path` keys of `appearance.transfer`, `appearance.copyFrom`, `layer.move`, the `livePaint.*` commands and
@@ -753,7 +753,7 @@ of `appearance.setItem`, `anchor` of `path.removeAnchor` and `addon.pen.removePo
 `edit.dropSelection`, `index` of `document.activate`, `to` of `document.move`, and the others like them) refuses a
 value such as `"3"`, `2.5`, `-1` or `true` with `` `index` must be a whole number ``, naming the key, and reports a key
 left out or null as missing (such as `` missing integer `index` ``). An optional one, such as `subpath`, keeps its default when
-left out or null; `appearance.setActiveItem` reads a null `index` as clearing the active item.
+left out and refuses a null the same way; `appearance.setActiveItem` reads a null `index` as clearing the active item.
 `file.new` refuses a number given for `artboards`, `artboardLayout.columns` or `artboardLayout.rows` that is not a
 whole number from 1 to 1000, such as `2.4`, `0` or `1001`, and opens no document. A null `artboards` keeps the
 default or the preset's count; a null `columns` or `rows` is an error. A `file.new` step replayed from a journal or
@@ -2348,6 +2348,14 @@ refused before the command runs:
 {"id": "file.new", "params": {"widht": 300}}
 → invalid parameters for `file.new`: unknown parameter `widht`; did you mean `width`?
 ```
+
+Only a key left out takes its default. An explicit `null` for an optional switch, number, string, index, color, object
+id or `ids` list is a value of the wrong type: the command refuses it with an error that names the key, such as
+`` `selectAnchor` must be true or false `` or `` `t` must be a number, not null ``, and changes nothing. A command whose params
+text gives `null` a meaning of its own (a solid `dash`, `appearance.setActiveItem`'s `index`, a date of `null`) keeps
+that meaning, and so does a parameter whose schema allows null (see [Parameter schemas](#parameter-schemas)). Saved
+steps played from a journal, the Actions panel or a batch read an explicit `null` as the key left out, so actions
+recorded by earlier versions still play.
 
 Only the top level is checked, except for the export and save commands below: the keys of an object inside a value
 (`artboardLayout: {…}`) are the command's to read. Another exception is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`

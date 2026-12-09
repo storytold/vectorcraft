@@ -474,11 +474,13 @@ pub(crate) fn requested_effect(p: &Value) -> Option<&str> {
 pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.apply";
     let id = requested_effect(p).ok_or_else(|| bad(C, "missing `effect` id"))?;
-    // An effect given as `id` names no objects: the targets are read with that `id` as null.
+    // An effect given as `id` names no objects: the targets are read with that `id` left out.
     let effect_as_id;
     let p = if str_param(p, "effect").is_none() {
         let mut q = p.clone();
-        q["id"] = Value::Null;
+        if let Some(o) = q.as_object_mut() {
+            o.remove("id");
+        }
         effect_as_id = q;
         &effect_as_id
     } else {

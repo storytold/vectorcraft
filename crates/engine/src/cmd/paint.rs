@@ -2175,7 +2175,10 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
         if p.get("opacity").is_none() && p.get("blend").is_none() {
             return Err(bad(C, "give opacity or blend"));
         }
-        check_numbers(p, &["opacity"], C)?;
+        // A null `opacity` takes the object's override back, as a null `blend` does.
+        if p.get("opacity").is_some_and(|v| !v.is_null()) {
+            check_numbers(p, &["opacity"], C)?;
+        }
         let opacity = match p.get("opacity") {
             None => None,
             Some(Value::Null) => Some(None),
@@ -2265,7 +2268,13 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if opacity.is_some() || blend.is_some() {
         let ids: Vec<u64> = item_ids.iter().map(|id| id.0).collect();
-        s.execute("appearance.setItem", &json!({ "index": index, "ids": ids, "opacity": opacity, "blend": blend, "aligned": aligned }))?;
+        let mut row = json!({ "index": index, "ids": ids, "aligned": aligned });
+        for (key, v) in [("opacity", opacity), ("blend", blend)] {
+            if let Some(v) = v {
+                row[key] = v;
+            }
+        }
+        s.execute("appearance.setItem", &row)?;
     }
     if q.keys().all(|k| k == "ids") {
         return ok();

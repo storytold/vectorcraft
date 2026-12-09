@@ -248,27 +248,24 @@ fn add_with_apply_styles_the_selection_in_the_same_undo_step() {
 }
 
 #[test]
-fn add_with_null_ids_and_no_selection_only_adds_style() {
-    let mut omitted = session();
-    let mut null_ids = session();
-    let params = json!({"library": "shadows-glows", "name": "Halo", "apply": true});
-    let expected = run(&mut omitted, "graphicStyle.addFromLibrary", params.clone());
-    let mut with_null = params;
-    with_null["ids"] = Value::Null;
-    let actual = run(&mut null_ids, "graphicStyle.addFromLibrary", with_null);
-    assert_eq!(actual, expected);
-    assert_eq!(names(&actual["added"]), ["Halo"]);
-    assert!(actual.get("applied").is_none());
-    assert!(doc(&null_ids).graphic_style("Halo").is_some());
-    assert_eq!(undo_len(&null_ids), undo_len(&omitted));
+fn add_with_null_ids_is_refused_and_adds_nothing() {
+    let mut s = session();
+    let before = undo_len(&s);
+    let params = json!({"library": "shadows-glows", "name": "Halo", "apply": true, "ids": null});
+    assert!(s.execute("graphicStyle.addFromLibrary", &params).is_err());
+    assert!(doc(&s).graphic_style("Halo").is_none());
+    assert_eq!(undo_len(&s), before);
+    let added = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
+    assert_eq!(names(&added["added"]), ["Halo"]);
+    assert!(added.get("applied").is_none());
 }
 
 #[test]
-fn add_with_null_ids_applies_to_selection() {
+fn add_with_ids_left_out_applies_to_selection() {
     let mut s = session();
     let id = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
     let before = undo_len(&s);
-    let result = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true, "ids": null}));
+    let result = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
     assert_eq!(result["applied"], "Halo");
     assert_eq!(undo_len(&s), before + 1);
     let (style, linked) = s.selection_graphic_style().unwrap();

@@ -1264,14 +1264,17 @@ fn color_settings_refuse_a_param_of_the_wrong_type() {
     refused(&mut s, c, json!({"rgb": 5}), "`rgb` must be a string");
     refused(&mut s, c, json!({"cmyk": true}), "`cmyk` must be a string");
     refused(&mut s, c, json!({"intent": 2}), "`intent` must be a string");
+    refused(&mut s, c, json!({"bpc": null}), "`bpc` must be true or false");
+    refused(&mut s, c, json!({"rgb": null}), "`rgb` must be a string");
     assert_eq!(cms::active_settings(), before, "the settings are unchanged");
     assert_eq!(s.doc().unwrap().revision, rev, "nothing redraws");
-    // Omitted and null params keep the settings.
-    s.execute(c, &json!({"bpc": null, "rgb": null})).unwrap();
+    // Omitted params keep the settings.
+    s.execute(c, &json!({})).unwrap();
     assert_eq!(cms::active_settings(), before);
     refused(&mut s, "color.convert", json!({"color": "#808080", "to": 1}), "`to` must be a string");
     refused(&mut s, "color.convert", json!({"color": "#808080", "intent": ["relative"]}), "`intent` must be a string");
-    assert_eq!(s.execute("color.convert", &json!({"color": "#808080", "to": null})).unwrap()["model"], "rgb");
+    refused(&mut s, "color.convert", json!({"color": "#808080", "to": null}), "`to` must be a string");
+    assert_eq!(s.execute("color.convert", &json!({"color": "#808080"})).unwrap()["model"], "rgb");
     let profiles = || cms::profiles().into_iter().map(|i| i.name).collect::<Vec<_>>();
     let listed = profiles();
     refused(&mut s, "color.loadProfile", json!({"path": 7}), "`path` must be a string");
@@ -1332,10 +1335,11 @@ fn set_spot_refuses_a_param_of_the_wrong_type() {
     let undo = s.doc().unwrap().history.undo.len();
     refused(&mut s, "swatch.setSpot", json!({"name": "Ink", "spot": "true"}), "`spot` must be true or false");
     refused(&mut s, "swatch.setSpot", json!({"name": 1}), "`name` must be a string");
+    refused(&mut s, "swatch.setSpot", json!({"name": "Ink", "spot": null}), "`spot` must be true or false");
     assert!(!s.doc().unwrap().doc.swatch("Ink").unwrap().spot, "the swatch stays a process color");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    s.execute("swatch.setSpot", &json!({"name": "Ink", "spot": null})).unwrap();
-    assert!(s.doc().unwrap().doc.swatch("Ink").unwrap().spot, "a null `spot` is the default, true");
+    s.execute("swatch.setSpot", &json!({"name": "Ink"})).unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Ink").unwrap().spot, "`spot` left out is the default, true");
 }
 
 #[test]

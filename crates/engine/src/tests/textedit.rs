@@ -510,8 +510,8 @@ fn set_range_style_defaults_to_all_text_and_get_range() {
 }
 
 /// The type commands refuse a number or an on/off option given as text or as another value of the
-/// wrong kind, naming the key, and leave the document and its undo history as they were; true,
-/// false, numbers and null still work.
+/// wrong kind, naming the key, and leave the document and its undo history as they were. A null is
+/// refused too; true, false and numbers still work.
 #[test]
 fn type_commands_refuse_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -583,12 +583,20 @@ fn type_commands_refuse_a_number_or_boolean_given_as_text() {
     );
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    let style = json!({"id": id.0, "size": 30, "underline": true, "tracking": null, "start": null, "noBreak": true});
+    for (cmd, p) in [
+        ("text.setRangeStyle", json!({"id": id.0, "size": 30, "tracking": null})),
+        ("text.setFormat", json!({"ids": [id.0], "strikethrough": true, "hyphenate": null})),
+        ("type.size.increase", json!({"by": null})),
+        ("type.ruby", json!({"text": "a", "size": null, "overhang": false})),
+    ] {
+        assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}: a null is refused");
+    }
+    let style = json!({"id": id.0, "size": 30, "underline": true, "noBreak": true});
     s.execute("text.setRangeStyle", &style).unwrap();
-    s.execute("text.setFormat", &json!({"ids": [id.0], "strikethrough": true, "hyphenate": null})).unwrap();
-    s.execute("type.size.increase", &json!({"by": null})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id.0], "strikethrough": true})).unwrap();
+    s.execute("type.size.increase", &json!({})).unwrap();
     s.execute("type.opticalMarginAlignment", &json!({"on": true})).unwrap();
-    s.execute("type.ruby", &json!({"text": "a", "size": null, "overhang": false})).unwrap();
+    s.execute("type.ruby", &json!({"text": "a", "overhang": false})).unwrap();
     let t = obj(&s, id);
     let st = &t.runs[0].style;
     assert!(st.underline && st.strikethrough && st.no_break && t.optical_margin && st.size > 30.0, "{st:?}");
@@ -597,8 +605,8 @@ fn type_commands_refuse_a_number_or_boolean_given_as_text() {
 
 /// The Character commands, Ruby and Move Type Path Handle refuse a param of the wrong type with an
 /// error naming the param, also when another param would change something, and leave the
-/// document, its revision, the selection and the undo history as they were. Null counts as a param
-/// left out, which keeps its default, and `size` and `leading` take a length with a unit.
+/// document, its revision, the selection and the undo history as they were. A param left out keeps
+/// its default, and `size` and `leading` take a length with a unit.
 #[test]
 fn character_ruby_and_path_handle_refuse_a_param_of_the_wrong_type() {
     use crate::tests::{history, not_a_number, select_with_a_step_to_redo};
@@ -660,24 +668,25 @@ fn character_ruby_and_path_handle_refuse_a_param_of_the_wrong_type() {
         })
         .collect();
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    // Null keeps each default; a size and a leading with a unit are lengths.
-    let r = json!({"font": null, "style": null, "justify": null, "tracking": null, "features": null, "leading": null, "size": "5 mm"});
-    s.execute("text.setStyle", &r).unwrap();
+    // A null is refused; a key left out keeps its default, and a size and a leading with a unit are
+    // lengths.
+    assert!(s.execute("text.setStyle", &json!({"font": null, "size": "5 mm"})).is_err());
+    assert!(state(&s) == before, "a refused null changes nothing");
+    s.execute("text.setStyle", &json!({"size": "5 mm"})).unwrap();
     let st = obj(&s, id).runs[0].style.clone();
     assert!((st.size - 5.0 * 72.0 / 25.4).abs() < 1e-6 && st.tracking == 0.0 && st.leading.is_none(), "{st:?}");
     s.execute("text.setStyle", &json!({"size": "12 pt", "leading": "18 pt", "tracking": 50})).unwrap();
     let st = obj(&s, id).runs[0].style.clone();
     assert_eq!((st.size, st.leading, st.tracking), (12.0, Some(18.0), 50.0));
-    s.execute("type.ruby", &json!({"text": "a", "position": null, "align": null})).unwrap();
+    s.execute("type.ruby", &json!({"text": "a"})).unwrap();
     let ruby = obj(&s, id).ruby;
     assert!(ruby.iter().all(|r| r.position == vectorcraft_doc::RubyPosition::Above && r.align == vectorcraft_doc::RubyAlign::Center), "{ruby:?}");
-    s.execute("text.setPathHandle", &handle(Value::Null)).unwrap();
 }
 
 /// Range edits, Set Text, area and on-path type and the glyph commands refuse a param of the wrong
 /// type with an error naming the param, and leave the document and the undo history as they were:
 /// text that is not a string, a byte offset that is fractional or negative, and a point that is not
-/// two numbers. Null counts as a param left out, which keeps its default.
+/// two numbers, or a null. A param left out keeps its default.
 #[test]
 fn text_edits_refuse_a_param_of_the_wrong_type() {
     use crate::tests::not_refused;
@@ -707,10 +716,12 @@ fn text_edits_refuse_a_param_of_the_wrong_type() {
     .collect();
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    // Null keeps each default: nothing inserted, area type with no text, no start point.
-    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 1, "insert": null})).unwrap();
+    // A null is refused; left out, each takes its default: nothing inserted, area type with no text,
+    // no start point.
+    assert!(s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 1, "insert": null})).is_err());
+    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 1})).unwrap();
     assert_eq!(obj(&s, id).plain_text(), "bc");
-    let r = s.execute("text.createInPath", &json!({"path": frame, "mode": null, "text": null, "at": null})).unwrap();
+    let r = s.execute("text.createInPath", &json!({"path": frame})).unwrap();
     let t = obj(&s, NodeId(r["id"].as_u64().unwrap()));
     assert!(matches!(t.kind, TextKind::Area { .. }) && t.plain_text().is_empty(), "{:?}", t.kind);
     s.execute("text.createInPath", &json!({"path": line, "mode": "onPath", "text": "a", "at": [100, 400]})).unwrap();

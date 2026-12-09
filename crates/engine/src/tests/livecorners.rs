@@ -642,7 +642,7 @@ fn constrain_pie_keeps_each_ellipses_span() {
 
 /// Invert Pie and Make Sides Equal given as text or as another value that is not true or false are
 /// an error naming the key: the ellipse's pie, the polygon and the undo history stay as they were.
-/// True makes the change, and false and null leave the shape as it is.
+/// So is a null. True makes the change, and false leaves the shape as it is.
 #[test]
 fn invert_pie_and_make_sides_equal_refuse_a_boolean_given_as_text() {
     let mut s = Session::new();
@@ -666,13 +666,14 @@ fn invert_pie_and_make_sides_equal_refuse_a_boolean_given_as_text() {
         ("invertPie", json!({"id": ellipse.0, "pieEnd": 180, "invertPie": 1})),
         ("makeSidesEqual", json!({"id": polygon.0, "makeSidesEqual": "true"})),
         ("makeSidesEqual", json!({"id": polygon.0, "sides": 5, "makeSidesEqual": [true]})),
+        ("makeSidesEqual", json!({"id": polygon.0, "makeSidesEqual": null})),
     ] {
         let r = s.execute("object.setLiveShape", &p);
         let want = format!("`{key}` must be true or false");
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{p}: {r:?}");
         assert_eq!((undo(&s), shapes(&s)), before, "{p}");
     }
-    for p in [json!({"id": ellipse.0, "invertPie": false}), json!({"id": polygon.0, "makeSidesEqual": null})] {
+    for p in [json!({"id": ellipse.0, "invertPie": false}), json!({"id": polygon.0, "makeSidesEqual": false})] {
         run(&mut s, p);
     }
     assert_eq!((undo(&s), shapes(&s)), before);

@@ -166,7 +166,7 @@ fn set_bounds_rounds_only_the_sides_given() {
     let mut s = new_doc();
     let id = path(&mut s, "M10.5 20.5 L30.5 20.5 L30.5 23.5 L10.5 23.5 Z", 1.0);
     s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
-    s.execute("object.setBounds", &json!({"width": null, "height": 5.669_291, "proportional": true})).unwrap();
+    s.execute("object.setBounds", &json!({"height": 5.669_291, "proportional": true})).unwrap();
     let r = s.transform_box(&[NodeId(id)]).unwrap().rect;
     assert!((r.height() - 6.0).abs() < 1e-9 && (r.width() - 40.0).abs() < 1e-9, "{r:?}");
     // A height not given does not count toward how near a size is: 5.49 pt snaps to 6 × 2 pt, and the

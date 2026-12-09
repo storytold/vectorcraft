@@ -198,12 +198,12 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
-/// The whole number `p` gives for `key`, written `4` or `4.0`, or `default` when `p` gives none or null. A value that
-/// is not a number gives the [`check_numbers`] error, and a fraction or a negative number gives
+/// The whole number `p` gives for `key`, written `4` or `4.0`, or `default` when `p` gives none. A value that
+/// is not a number, null included, gives the [`check_numbers`] error, and a fraction or a negative number gives
 /// "`{key}` must be a whole number".
 pub(crate) fn whole_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
     check_numbers(p, &[key], cmd)?;
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(default) };
+    let Some(v) = super::given(p, key) else { return Ok(default) };
     match (v.as_u64(), v.as_f64()) {
         (Some(n), _) => Ok(n),
         // A whole number past `u64::MAX` saturates to it.

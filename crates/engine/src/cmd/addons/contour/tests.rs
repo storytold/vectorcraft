@@ -159,8 +159,8 @@ fn contour_refuses_what_it_cannot_offset() {
 }
 
 /// A param of the wrong type is an error naming the param, and leaves the document, the selection
-/// and the undo history as they were. Null keeps a param's default, and `offset` still takes a
-/// string with a unit.
+/// and the undo history as they were, null included. A param left out keeps its default, and
+/// `offset` still takes a string with a unit.
 #[test]
 fn contour_refuses_a_param_of_the_wrong_type() {
     let mut s = session();
@@ -177,16 +177,20 @@ fn contour_refuses_a_param_of_the_wrong_type() {
         (json!({"offset": 5, "corners": 3}), "`corners` must be a string"),
         (json!({"offset": 5, "miterLimit": "high"}), "`miterLimit` must be a number, not \"high\""),
         (json!({"offset": 5, "miterLimit": false}), "`miterLimit` must be a number, not false"),
+        (json!({"offset": 5, "corners": null}), "`corners` must be a string"),
+        (json!({"offset": 5, "miterLimit": null}), "`miterLimit` must be a number, not null"),
     ] {
         let r = s.execute("addon.contour.set", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{p}: {r:?}");
         assert!(state(&s) == before, "{p} changed the document, the selection or the undo history");
     }
-    // A null `offset` is a missing one.
+    // A null `offset` is refused as the wrong type; one left out is missing.
     let err = s.execute("addon.contour.set", &json!({"offset": null})).unwrap_err().to_string();
+    assert!(err.contains("`offset` must be a number, not null"), "{err}");
+    let err = s.execute("addon.contour.set", &json!({})).unwrap_err().to_string();
     assert!(err.contains("missing `offset`"), "{err}");
-    // Null corners and miter limit keep sharp corners at 4; the offset takes a unit.
-    let r = s.execute("addon.contour.set", &json!({"offset": "1 in", "corners": null, "miterLimit": null})).unwrap();
+    // Corners and miter limit left out keep sharp corners at 4; the offset takes a unit.
+    let r = s.execute("addon.contour.set", &json!({"offset": "1 in"})).unwrap();
     let fx = effects_of(&s, ids_of(&r, "created")[0]);
     assert_eq!((fx[0].1["offset"].clone(), fx[0].1["joins"].clone(), fx[0].1["miterLimit"].clone()), (json!(72.0), json!("miter"), json!(4.0)));
 }
