@@ -509,10 +509,9 @@ fn art_with_artboard_takes_artwork_larger_than_artboard_or_with_bleed() {
     assert!(copy_art1.contains(&neighbor_art), "art owned by Artboard 1 is copied with Artboard 1");
 }
 
-/// A moved artboard takes the art partly on it by the rule a copy uses (#1295): an overhanging
-/// background, a group crossing its edge and a clip group whose clipping path crosses it go along;
-/// art over two artboards goes with the one that owns it only; art also on another locked
-/// artboard, and locked or hidden art, stay unless `locked_and_hidden`.
+/// A moved artboard takes an overhanging background, a group crossing its edge, and a clip group
+/// whose clipping path crosses the edge. A partially overlapping object goes with its owner.
+/// Art also on another locked artboard and locked or hidden art stay unless `locked_and_hidden`.
 #[test]
 fn art_moving_with_takes_art_partly_on_the_artboard() {
     let mut d = Document::new(200.0, 200.0);
@@ -621,7 +620,17 @@ fn artboard_for_bounds_edge_cases_and_tie_breaks() {
     // Across the gap between the boards, 20 pt on board 0 and 60 on board 1.
     assert_eq!(d.artboard_for_bounds(Rect::new(80.0, 50.0, 260.0, 50.0)), Some(1), "center (170, 50) in the gap: board 1 holds more of it");
     // Only touching a board's corner from outside: no overlap.
-    assert_eq!(d.artboard_for_bounds(Rect::new(-100.0, 0.0, 0.0, 0.0)), None);
+    let touching = Rect::new(-100.0, 0.0, 0.0, 0.0);
+    assert_eq!(d.artboard_for_bounds(touching), None);
+    assert_eq!(d.artboard_owning(touching), None);
+
+    // Both bleeds hold these unowned bounds. The first match uses the edge tolerance.
+    d.setup.bleed = [60.0; 4];
+    let in_both_bleeds = Rect::new(150.0, 20.0, 160.0 + 0.5e-6, 40.0);
+    assert_eq!(d.artboard_for_bounds(in_both_bleeds), None);
+    assert!(d.artboard_takes(0, in_both_bleeds));
+    assert!(d.artboard_takes(1, in_both_bleeds));
+    assert_eq!(d.artboard_owning(in_both_bleeds), Some(0));
 }
 
 /// The art on a locked artboard (each object of a layer whose bounds overlap it, a group as one

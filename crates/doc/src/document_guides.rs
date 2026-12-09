@@ -128,30 +128,39 @@ impl Document {
     /// by its clipping path. False for an index with no artboard.
     pub fn artboard_takes(&self, index: usize, b: Rect) -> bool {
         let Some(rect) = self.artboards.get(index).map(|a| a.rect) else { return false };
-        let r = rect.inflate(1e-6, 1e-6);
         // 1. Wholly inside the artboard.
-        if b.x0 >= r.x0 && b.y0 >= r.y0 && b.x1 <= r.x1 && b.y1 <= r.y1 {
+        if Self::artboard_contains_bounds(rect, b) {
             return true;
         }
         // 2. Within the artboard's bleed rectangle, when the document has a bleed.
-        if self.setup.has_bleed() {
-            let br = self.setup.bleed_rect(rect).inflate(1e-6, 1e-6);
-            if b.x0 >= br.x0 && b.y0 >= br.y0 && b.x1 <= br.x1 && b.y1 <= br.y1 {
-                return self.artboard_for_bounds(b).is_none_or(|owner| owner == index);
-            }
+        if self.artboard_bleed_contains_bounds(rect, b) {
+            return self.artboard_for_bounds(b).is_none_or(|owner| owner == index);
         }
         // 3. Overlapping the artboard, which owns it.
+        let r = rect.inflate(1e-6, 1e-6);
         if b.x1.min(r.x1) < b.x0.max(r.x0) || b.y1.min(r.y1) < b.y0.max(r.y0) {
             return false;
         }
         self.artboard_for_bounds(b) == Some(index)
     }
 
+    fn artboard_contains_bounds(rect: Rect, b: Rect) -> bool {
+        let r = rect.inflate(1e-6, 1e-6);
+        b.x0 >= r.x0 && b.y0 >= r.y0 && b.x1 <= r.x1 && b.y1 <= r.y1
+    }
+
+    fn artboard_bleed_contains_bounds(&self, rect: Rect, b: Rect) -> bool {
+        self.setup.has_bleed() && Self::artboard_contains_bounds(self.setup.bleed_rect(rect), b)
+    }
+
     /// The one artboard that takes an object with bounds `b` along when artboards move together
-    /// (Rearrange): [`Document::artboard_for_bounds`], else the first artboard whose bleed holds
-    /// it, as [`Document::artboard_takes`] counts it. None when no artboard takes it.
+    /// (Rearrange). First use [`Document::artboard_for_bounds`]. If it finds no owner, use the
+    /// first artboard that contains the bounds within its rectangle or bleed, with the same edge
+    /// tolerance as [`Document::artboard_takes`]. Return `None` when neither search finds a match.
     pub fn artboard_owning(&self, b: Rect) -> Option<usize> {
-        self.artboard_for_bounds(b).or_else(|| (0..self.artboards.len()).find(|i| self.artboard_takes(*i, b)))
+        self.artboard_for_bounds(b).or_else(|| {
+            self.artboards.iter().position(|a| Self::artboard_contains_bounds(a.rect, b) || self.artboard_bleed_contains_bounds(a.rect, b))
+        })
     }
 
     /// The art that goes with artboard `index` when it is duplicated or copied: the top-level
