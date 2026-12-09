@@ -266,7 +266,12 @@ fn spawn_merge(map: Arc<BuilderMap>, touched: Touched, gap: f64, inputs: Vec<Mer
     let (tx, done) = std::sync::mpsc::channel();
     #[cfg(feature = "testing")]
     let gate = testing::take();
+    #[cfg(test)]
+    let tell = background_finished().tell();
     let spawned = std::thread::Builder::new().name("vectorcraft-shape-builder-merge".into()).spawn(move || {
+        // The sender goes first, so the count comes after the result or the merge's failure.
+        #[cfg(test)]
+        let (_tell, tx) = (tell, tx);
         #[cfg(feature = "testing")]
         if let Some(gate) = gate {
             gate.wait();
@@ -281,6 +286,58 @@ fn spawn_merge(map: Arc<BuilderMap>, touched: Touched, gap: f64, inputs: Vec<Mer
 #[cfg(target_arch = "wasm32")]
 fn spawn_merge(_map: Arc<BuilderMap>, _touched: Touched, _gap: f64, _inputs: Vec<MergeInput>) -> Option<Receiver<MergeGeometry>> {
     None
+}
+
+/// How many of the map builds and merges a thread started on other threads have finished: sent
+/// their result, or failed without one.
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct Finished(std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+#[cfg(test)]
+impl Finished {
+    /// Counts one more finished when the returned value is dropped, by the thread doing the work.
+    fn tell(self) -> Tell {
+        Tell(self)
+    }
+
+    /// How many have finished so far.
+    fn seen(&self) -> usize {
+        *self.0.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether more than `seen` have finished, waiting up to `wait` for the next one.
+    fn more_than(&self, seen: usize, wait: std::time::Duration) -> bool {
+        let (n, changed) = &*self.0;
+        let n = n.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (n, _) = changed.wait_timeout_while(n, wait, |n| *n <= seen).unwrap_or_else(std::sync::PoisonError::into_inner);
+        *n > seen
+    }
+}
+
+/// Counts one more [`Finished`] when dropped.
+#[cfg(test)]
+struct Tell(Finished);
+
+#[cfg(test)]
+impl Drop for Tell {
+    fn drop(&mut self) {
+        let (n, changed) = &*self.0.0;
+        *n.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The map builds and merges this thread started on other threads that have finished.
+    static FINISHED: Finished = Finished::default();
+}
+
+/// The count of map builds and merges started on this thread that have finished.
+#[cfg(test)]
+fn background_finished() -> Finished {
+    FINISHED.with(Finished::clone)
 }
 
 /// How close (screen px) the pointer must come to a line piece or an edge to delete it.
