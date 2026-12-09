@@ -62,6 +62,7 @@ pub(super) mod synthetic;
 pub(super) mod sysclip;
 mod sysclip_emf;
 mod sysclip_guides;
+mod tab_focus_keys;
 mod tab_reorder;
 pub(crate) mod taskbar;
 mod toolescape;
