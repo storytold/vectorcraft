@@ -1280,8 +1280,7 @@ fn sub_folders_and_single_file_pdfs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Save Preset… on an applied preset saves the dialog's rows, settings, prefix and sub-folders and
-/// keeps the preset's keys the dialog does not show (a file name pattern, other export settings).
+/// Save Preset… updates the visible naming pattern and keeps the preset's script-only settings.
 #[test]
 fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     let (mut app, _) = app(2, false);
@@ -1295,6 +1294,8 @@ fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     .unwrap();
     open(&mut app);
     set(&mut app, "exportPreset", json!("Repeat"));
+    assert_eq!(field(&app, "name"), "<name>-###");
+    set(&mut app, "name", json!("<name>-####"));
     set(&mut app, "prefix", json!("b-"));
     set(&mut app, "subfolders", json!(true));
     set(&mut app, "subfolderBy", json!("format"));
@@ -1302,7 +1303,7 @@ fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     screen_formats::preset_pick(&mut app, &mut f, PresetPick::Save("Repeat".into()));
     let saved = app.session.prefs.screen_export_presets.iter().find(|p| p.name == "Repeat").unwrap_or_else(|| panic!("{}", app.ui.status));
     let s = &saved.settings;
-    assert_eq!((s.get("counterPer"), s.get("antiAlias"), s.get("name")), (Some(&json!("file")), Some(&json!("none")), Some(&json!("<name>-###"))));
+    assert_eq!((s.get("counterPer"), s.get("antiAlias"), s.get("name")), (Some(&json!("file")), Some(&json!("none")), Some(&json!("<name>-####"))));
     assert_eq!((s.get("prefix"), s.get("folders")), (Some(&json!("b-")), Some(&json!("format"))));
     assert_eq!(f["exportPreset"], "Repeat");
 }

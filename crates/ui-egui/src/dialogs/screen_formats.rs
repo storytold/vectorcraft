@@ -288,9 +288,8 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
             settings.insert("prefix".into(), json!(text(fields, "prefix")));
             if fields.contains_key("name") {
                 for key in NAMING_KEYS {
-                    match fields.get(key) {
-                        Some(value) => _ = settings.insert(key.into(), value.clone()),
-                        None => _ = settings.remove(key),
+                    if let Some(value) = fields.get(key) {
+                        settings.insert(key.into(), value.clone());
                     }
                 }
             }
