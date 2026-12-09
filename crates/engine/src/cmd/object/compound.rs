@@ -235,7 +235,9 @@ pub(in super::super) fn as_clipping_path(c: &mut Node) -> Result<()> {
 /// Stop clip group or clipped layer `id` clipping; its clipping path stays, with its paint, and its
 /// members lose the clipping path mark ([`Node::is_clipping_path`]), which only a clip holds.
 pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
-    let Some(n) = d.node_mut(id).filter(|n| n.clips()) else { return };
+    let Some(n) = d.node_mut(id).filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })) else {
+        return;
+    };
     n.set_clips(false);
     let marked: Vec<NodeId> = n.children().into_iter().flatten().filter(|c| c.is_clipping_path()).map(|c| c.id).collect();
     for c in marked {

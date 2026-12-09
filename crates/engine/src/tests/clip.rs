@@ -546,6 +546,32 @@ fn deleting_the_clipping_path_or_moving_it_out_releases_the_clip() {
     assert!(whole(&s));
 }
 
+#[test]
+fn moving_the_only_mask_out_of_a_layer_with_a_ruler_guide_releases_it() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let mask = ellipse(&mut s, 25.0, 50.0);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 50})).unwrap();
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    assert_eq!(clips_by(&s, layer), Some(mask));
+    let other = id_of(&s.execute("layer.new", &json!({})).unwrap());
+    s.execute("node.move", &json!({"id": mask.0, "parent": other.0})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(layer).unwrap();
+    assert!(matches!(n.kind, NodeKind::Layer { clip: false, .. }), "the stored flag is released");
+    let guide = n.children().unwrap()[0].id;
+    assert!(d.node(guide).unwrap().is_ruler_guide());
+    assert!(!d.node(mask).unwrap().is_clipping_path());
+    s.execute("layer.setCurrent", &json!({"id": layer.0})).unwrap();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let d = &s.doc().unwrap().doc;
+    assert!(!d.node(layer).unwrap().clips());
+    assert_eq!(d.parent_of(art), Some(layer));
+    assert!(d.node(guide).unwrap().is_ruler_guide());
+    assert!(!d.node(guide).unwrap().is_clipping_path() && !d.node(art).unwrap().is_clipping_path());
+    assert!(opaque(&render(&s), 3, 3) && opaque(&render(&s), 50, 50), "new art shows whole");
+}
+
 /// The clipping path wrapped alone inside its clip, in a group or a compound path, gives the
 /// wrapper its place: the clip clips by the same shape, on the canvas, in the SVG and PDF output
 /// and in its file opened again, and undo gives the path back. Wrapped together with art, it

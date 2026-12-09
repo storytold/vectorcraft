@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use vectorcraft_doc::{Document, Node, NodeId};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::compound::release_clip;
 
@@ -91,7 +91,8 @@ fn walk<'a>(old: &'a Document, doc: &Document, before: &'a [Arc<Node>], after: &
 /// before the edit, if it was in the document).
 fn decide(was: Option<&Node>, now: &Node, doc: &Document, out: &mut Changes) {
     let Some(children) = now.children() else { return };
-    if !now.clips() {
+    // A guide-only layer still has a stored flag to release when its mask left.
+    if !matches!(now.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }) {
         let came = |c: &&Arc<Node>| was.and_then(Node::children).is_none_or(|w| w.iter().all(|o| o.id != c.id));
         out.unmark.extend(children.iter().filter(|c| c.is_clipping_path()).filter(came).map(|c| c.id));
         return;

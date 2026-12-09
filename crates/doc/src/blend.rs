@@ -1360,17 +1360,27 @@ impl Lerp {
             {
                 // Two clips pair their clipping paths, wherever each is among its members, and their
                 // other members in order; a step has its clipping path on top ([`Self::at_eased`]).
-                let clipped_first = |c: &[Arc<Node>]| -> Vec<Arc<Node>> {
-                    match crate::split_clipping_path(c).filter(|_| *k1) {
-                        Some((path, rest)) => rest.cloned().chain(std::iter::once(path.clone())).collect(),
-                        None => c.to_vec(),
-                    }
+                let normalized = |c: &[Arc<Node>], start| {
+                    // Starts name anchors in the original paint order, including contours inside
+                    // each child. Only the child's index changes when the mask goes on top.
+                    let start = child_start(c, start);
+                    let Some(k) = crate::clipping_path_in(c).filter(|_| *k1) else { return (c.to_vec(), start) };
+                    let start = start.map(|(i, s)| {
+                        let child = if i == k {
+                            c.len() - 1
+                        } else if i > k {
+                            i - 1
+                        } else {
+                            i
+                        };
+                        (child, s)
+                    });
+                    let children = c.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, c)| c.clone()).chain(c.get(k).cloned()).collect::<Vec<_>>();
+                    (children, start)
                 };
-                let (ca, cb) = (&clipped_first(ca), &clipped_first(cb));
+                let ((ca, sa), (cb, sb)) = (normalized(ca, starts.0), normalized(cb, starts.1));
                 let (oa, ob) = (center_of(a), center_of(b));
                 let n = ca.len().max(cb.len());
-                // A start goes to the child holding it, counted in that child.
-                let (sa, sb) = (child_start(ca, starts.0), child_start(cb, starts.1));
                 let at = |s: Option<(usize, usize)>, i: usize| s.filter(|s| s.0 == i).map(|s| s.1);
                 let children = (0..n)
                     .filter_map(|i| match (ca.get(i), cb.get(i)) {
@@ -2850,6 +2860,50 @@ mod tests {
             assert_eq!(start_point(&b, 6), Some(Point::new(120.0, 0.0)));
             assert!(second_height(&Lerp::new(&a, &b, (Some(4), Some(4))).at(0.5)) < 1e-6);
             assert!((second_height(&Lerp::new(&a, &b, (Some(4), Some(6))).at(0.5)) - 10.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn reordered_clips_keep_clicked_anchors_inside_their_original_contours() {
+        let key = |x: f64, mask_index: usize, turned: bool| {
+            let path = |y: f64| {
+                let mut p = shapes::rectangle(Rect::new(x, y, x + 10.0, y + 10.0));
+                p.subpaths.extend(shapes::rectangle(Rect::new(x, y + 20.0, x + 10.0, y + 30.0)).subpaths);
+                if turned {
+                    for sp in &mut p.subpaths {
+                        sp.anchors.rotate_left(2);
+                    }
+                }
+                Node::path(NodeId(0), p, Appearance::default_art())
+            };
+            let mut mask = path(100.0);
+            mask.set_clipping_path(true);
+            let mut children = vec![Arc::new(path(0.0)), Arc::new(path(50.0))];
+            children.insert(mask_index, Arc::new(mask));
+            Node::new(NodeId(0), NodeKind::Group { children, clip: true })
+        };
+        for mask_index in 0..3 {
+            let (a, b) = (key(0.0, mask_index, false), key(100.0, (mask_index + 1) % 3, true));
+            // Select each art child and the mask, including a later contour and a nonzero
+            // anchor within it. The two keys have different paint orders.
+            for selected in 0..3 {
+                let start = |n: &Node, anchor| {
+                    let k = n.clipping_path_index().unwrap();
+                    let i = if selected == 2 {
+                        k
+                    } else if selected >= k {
+                        selected + 1
+                    } else {
+                        selected
+                    };
+                    n.children().unwrap()[..i].iter().map(|c| start_anchor_count(c)).sum::<usize>() + 4 + anchor
+                };
+                let (sa, sb) = (start(&a, 1), start(&b, 3));
+                let clicked = start_point(&a, sa).unwrap().lerp(start_point(&b, sb).unwrap(), 0.5);
+                let step = Lerp::new(&a, &b, (Some(sa), Some(sb))).at(0.5);
+                let p = step.children().unwrap()[selected].path_data().unwrap();
+                assert!(p.subpaths[1].anchors[0].p.distance(clicked) < 1e-6, "mask {mask_index}, child {selected}: the clicked corners pair");
+            }
         }
     }
 
