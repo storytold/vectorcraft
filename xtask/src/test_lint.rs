@@ -55,10 +55,11 @@
 //!   (`Instant::now()`, `SystemTime::now()`, `.elapsed()`), or that expects a wait to time out.
 //!   The rule skips Tokio's controllable clock and skips `.elapsed()` in files that use Tokio's
 //!   `Instant`. It checks `timed_out()` on condition variable waits and error checks such as
-//!   `is_err()` or a `Timeout` variant on channel and future waits. An assertion may read the
-//!   value directly or through a local in scope. A reading passed as an argument to a call other
-//!   than a time conversion or an `unwrap` is input to the code under test and is left out, as are
-//!   failure messages and `duration_since` between two times that read no clock;
+//!   `is_err()` or a `Timeout` variant on channel and future waits. It skips Tokio timeouts in
+//!   `#[tokio::test(start_paused = true)]` tests. An assertion may read the value directly or
+//!   through a local in scope. A reading passed as an argument to a call other than a time
+//!   conversion or an `unwrap` is input to the code under test and is left out, as are failure
+//!   messages and `duration_since` between two times that read no clock;
 //! * `reads-source`: test code that reads Rust source (`include_str!` of a `.rs` file,
 //!   `read_to_string` of a path with a `.rs` literal, or a `.ends_with(".rs")` check that selects
 //!   files from a listing, is in a function that reads a file or stream, or is in a function that
@@ -7123,17 +7124,19 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
             let &(last_from, last_to) = checked.last()?;
             let body = bodies.iter().filter(|&&(open, close)| open < a.at && a.at < close).max_by_key(|&&(open, _)| open);
             let bindings = body.map_or_else(Vec::new, |&(open, close)| value_bindings(m, open, close, a.at));
-            let names = |name: &str, f, t| names_local(m, name.as_bytes(), f, t);
+            let visible =
+                |name: &str, decl, at| body.is_some_and(|&(open, close)| shadow_binding(&m[open..=close], name, at - open) == Some(decl - open));
             let reads = |f, t| reads_clock(m, f, t, tokio_instant, elapsed);
-            let clock_lets: Vec<_> = bound_locals(&bindings, &reads, &names)
+            let clock_lets: Vec<_> = bound_locals(m, &bindings, &reads, &visible)
                 .into_iter()
-                .filter(|(name, _)| checked.iter().any(|&(f, t)| names(name, f, t)))
-                .flat_map(|(_, spans)| spans)
+                .filter(|(name, decl, _)| checked.iter().any(|&(f, t)| names_local(m, name.as_bytes(), f, t)) && visible(name, *decl, a.at))
+                .flat_map(|(_, _, spans)| spans)
                 .collect();
             let (note, lets) = if !clock_lets.is_empty() || checked.iter().any(|&(f, t)| reads(f, t)) {
                 (format!("{}! compares a clock reading", a.name), clock_lets)
             } else {
-                (format!("{}! passes when a wait times out", a.name), timeout_sources(m, &a.name, checked, &bindings)?)
+                let paused = body.is_some_and(|&(open, _)| file.tests.iter().any(|t| t.open == open && starts_paused(m, t)));
+                (format!("{}! passes when a wait times out", a.name), timeout_sources(m, &a, checked, &bindings, &visible, paused)?)
             };
             let mut hit = file.hit(a.at, Rule::WallClock, file.test_at(a.at), note);
             let end = last_from + m[last_from..last_to].trim_ascii_end().len();
@@ -7147,6 +7150,25 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
             Some(hit)
         })
         .collect()
+}
+
+/// Whether the test's attributes include `#[tokio::test(…, start_paused = true, …)]`, which runs it
+/// on tokio's paused clock.
+fn starts_paused(m: &[u8], test: &TestFn) -> bool {
+    let mut at = test.attr;
+    while at < test.fn_at && m[at..].starts_with(b"#[") {
+        let Some(end) = matching(m, at + 1).filter(|&end| end < test.fn_at) else { return false };
+        let attr = &m[at + 2..end];
+        if let Some(open) = attr.iter().position(|&c| c == b'(')
+            && matches!(norm(&attr[..open]).as_str(), "tokio::test" | "::tokio::test")
+            && let Some(close) = matching(attr, open)
+            && split_args(attr, open + 1, close).into_iter().any(|(f, t)| norm(&attr[f..t]) == "start_paused=true")
+        {
+            return true;
+        }
+        at = skip_ws(m, end + 1);
+    }
+    false
 }
 
 /// Whether `m[from..to]` compares a clock reading ([`clock_reads`], [`compared`]).
@@ -7267,36 +7289,46 @@ fn names_local(m: &[u8], name: &[u8], from: usize, to: usize) -> bool {
     })
 }
 
-/// A local bound by a `let`: its name and the spans of the `let` statements its value comes from.
-type Bound = (String, Vec<(usize, usize)>);
+/// A local's name, declaration offset and value source spans.
+type Bound = (String, usize, Vec<(usize, usize)>);
 
 /// The names in a pattern, with tuple positions for destructured names.
 type BindingNames = Vec<(String, Option<usize>)>;
 
 /// A statement's start, the names it binds, the offset of its value and its end.
-type ValueBinding = (usize, BindingNames, usize, usize);
+type ValueStatement = (usize, BindingNames, usize, usize);
 
-/// Locals whose values `reads` accepts directly or whose values `follows` traces through an
-/// earlier local. Each binding replaces the previous value for its names.
-fn bound_locals(bindings: &[ValueBinding], reads: &dyn Fn(usize, usize) -> bool, follows: &dyn Fn(&str, usize, usize) -> bool) -> Vec<Bound> {
+/// A value statement and the offset of the declaration it binds.
+type ValueBinding = (ValueStatement, usize);
+
+/// Locals whose values `reads` accepts directly or that trace to a visible local with such a value.
+fn bound_locals(
+    m: &[u8],
+    bindings: &[ValueBinding],
+    reads: &dyn Fn(usize, usize) -> bool,
+    visible: &dyn Fn(&str, usize, usize) -> bool,
+) -> Vec<Bound> {
     let mut out: Vec<Bound> = vec![];
-    for (at, names, value, end) in bindings {
-        let mut spans: Vec<(usize, usize)> =
-            out.iter().filter(|(local, _)| follows(local, *value, *end)).flat_map(|(_, spans)| spans.iter().copied()).collect();
+    for ((at, names, value, end), decl) in bindings {
+        let mut spans: Vec<_> = out
+            .iter()
+            .filter(|(local, source, _)| names_local(m, local.as_bytes(), *value, *end) && visible(local, *source, *at))
+            .flat_map(|(_, _, spans)| spans.iter().copied())
+            .collect();
         let bound = value < end && (reads(*value, *end) || !spans.is_empty());
-        out.retain(|(local, _)| !names.iter().any(|(name, _)| name == local));
+        out.retain(|(local, source, _)| source != decl || !names.iter().any(|(name, _)| name == local));
         if bound {
             spans.push((*at, *end));
             spans.sort_unstable();
             spans.dedup();
-            out.extend(names.iter().map(|(name, _)| (name.clone(), spans.clone())));
+            out.extend(names.iter().map(|(name, _)| (name.clone(), *decl, spans.clone())));
         }
     }
     out
 }
 
-/// Declarations and assignments in `m[open..to]` that bind a name still in scope at `to`, in
-/// statement order. A declaration without an initializer has an empty value span.
+/// Declarations and assignments before `to`, in statement order. A declaration without an
+/// initializer has an empty value span.
 fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBinding> {
     let body = &m[open..=close];
     let declarations = value_declarations(m, open, to);
@@ -7305,7 +7337,7 @@ fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBi
         let lhs = m[..eq].trim_ascii_end();
         let n = lhs.iter().rev().take_while(|&&c| is_ident(c)).count();
         let at = lhs.len() - n;
-        if n == 0 || lhs[at].is_ascii_digit() || !at_statement_start(m, at) || !assignment_reaches(m, at, to) {
+        if n == 0 || lhs[at].is_ascii_digit() || !at_statement_start(m, at) {
             continue;
         }
         let end = statement_end(m, eq);
@@ -7315,26 +7347,17 @@ fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBi
         let name = String::from_utf8_lossy(&lhs[at..]);
         let target = declarations.iter().rev().find(|((_, names, _, end), close)| *end < at && at < *close && names.iter().any(|(n, _)| n == &*name));
         if let Some(((decl, ..), close)) = target
-            && to < *close
+            && assignment_reaches(m, at, to.min(*close))
             && shadow_binding(body, &name, at - open).is_none_or(|inner| inner + open <= *decl)
         {
-            out.push((at, vec![(name.into_owned(), None)], eq + 1, end));
+            out.push(((at, vec![(name.into_owned(), None)], eq + 1, end), *decl));
         }
     }
-    for (binding, close) in declarations {
-        if close < to {
-            continue;
-        }
-        for (name, _) in &binding.1 {
-            if let Some(at) = shadow_binding(body, name, to - open).map(|inner| inner + open)
-                && binding.0 < at
-            {
-                out.push((at, vec![(name.clone(), None)], at, at));
-            }
-        }
-        out.push(binding);
-    }
-    out.sort_by_key(|&(at, ..)| at);
+    out.extend(declarations.into_iter().map(|(binding, _)| {
+        let decl = binding.0;
+        (binding, decl)
+    }));
+    out.sort_by_key(|&((at, ..), _)| at);
     out
 }
 
@@ -7344,7 +7367,7 @@ fn at_statement_start(m: &[u8], at: usize) -> bool {
 }
 
 /// Declarations and the ends of the blocks that contain them.
-fn value_declarations(m: &[u8], open: usize, to: usize) -> Vec<(ValueBinding, usize)> {
+fn value_declarations(m: &[u8], open: usize, to: usize) -> Vec<(ValueStatement, usize)> {
     let mut declarations = vec![];
     for at in words(m, b"let", open, to) {
         let end = statement_end(m, at);
@@ -7386,10 +7409,10 @@ fn shadow_binding(body: &[u8], name: &str, at: usize) -> Option<usize> {
     let_binding(body, name.as_bytes(), at).max(inner_binding(body, name, at))
 }
 
-/// Whether the assignment shares the assertion's block path or only leaves plain blocks.
+/// Whether the assignment reaches `to` in the same block or through plain blocks.
 fn assignment_reaches(m: &[u8], mut at: usize, to: usize) -> bool {
     while let Some(open) = enclosing_open(m, at) {
-        if matching(m, open).is_some_and(|close| to < close) {
+        if matching(m, open).is_some_and(|close| to <= close) {
             return true;
         }
         if m[open] != b'{' || !m[..open].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';')) {
@@ -7411,16 +7434,23 @@ enum WaitValue {
     Predicate(bool),
 }
 
-/// A wait-derived local and the statements that supply its value.
-type WaitLocal = (String, WaitValue, Vec<(usize, usize)>);
+/// A wait-derived local's name, declaration offset, value and source spans.
+type WaitLocal = (String, usize, WaitValue, Vec<(usize, usize)>);
 
 /// The statements supplying a timeout check that the assertion expects to pass.
-fn timeout_sources(m: &[u8], name: &str, checked: &[(usize, usize)], bindings: &[ValueBinding]) -> Option<Vec<(usize, usize)>> {
+fn timeout_sources(
+    m: &[u8],
+    assertion: &MacroCall,
+    checked: &[(usize, usize)],
+    bindings: &[ValueBinding],
+    visible: &dyn Fn(&str, usize, usize) -> bool,
+    paused: bool,
+) -> Option<Vec<(usize, usize)>> {
     let mut locals = Vec::new();
-    for (at, names, from, to) in bindings {
+    for ((at, names, from, to), decl) in bindings {
         let mut spans = vec![];
-        let value = wait_value(&m[*from..*to], &mut |name| lookup_wait(&locals, name, &mut spans), 0);
-        locals.retain(|(local, _, _)| !names.iter().any(|(name, _)| name == local));
+        let value = wait_value(&m[*from..*to], &mut |name| lookup_wait(&locals, name, &mut spans, |n, d| visible(n, d, *at)), 0, paused);
+        locals.retain(|(local, source, _, _)| source != decl || !names.iter().any(|(name, _)| name == local));
         spans.push((*at, *to));
         for (name, pos) in names {
             let part = match (value, pos) {
@@ -7429,29 +7459,30 @@ fn timeout_sources(m: &[u8], name: &str, checked: &[(usize, usize)], bindings: &
                 _ => None,
             };
             if let Some(part) = part {
-                locals.push((name.clone(), part, spans.clone()));
+                locals.push((name.clone(), *decl, part, spans.clone()));
             }
         }
     }
     let mut spans = vec![];
-    let local = &mut |name: &[u8]| lookup_wait(&locals, name, &mut spans);
+    let local = &mut |name: &[u8]| lookup_wait(&locals, name, &mut spans, |n, d| visible(n, d, assertion.at));
+    let name = &assertion.name;
     let passes = match checked {
-        [(f, t)] if guard_arg_count(name) == 1 => asserts_timeout(&m[*f..*t], local),
-        [(f, t), (g, u)] => wait_comparison(&m[*f..*t], &m[*g..*u], name.ends_with("_eq"), local, 0) == Some(true),
+        [(f, t)] if guard_arg_count(name) == 1 => asserts_timeout(&m[*f..*t], local, paused),
+        [(f, t), (g, u)] => wait_comparison(&m[*f..*t], &m[*g..*u], name.ends_with("_eq"), local, 0, paused) == Some(true),
         _ => false,
     };
     passes.then_some(spans)
 }
 
 /// The tracked value of a bare local, recording the statements that supply it.
-fn lookup_wait(locals: &[WaitLocal], name: &[u8], spans: &mut Vec<(usize, usize)>) -> Option<WaitValue> {
-    let (_, value, sources) = locals.iter().find(|(local, _, _)| local.as_bytes() == name)?;
+fn lookup_wait(locals: &[WaitLocal], name: &[u8], spans: &mut Vec<(usize, usize)>, visible: impl Fn(&str, usize) -> bool) -> Option<WaitValue> {
+    let (_, _, value, sources) = locals.iter().find(|(local, decl, _, _)| local.as_bytes() == name && visible(local, *decl))?;
     spans.extend_from_slice(sources);
     Some(*value)
 }
 
 /// Whether the assertion, outside any `||`, has a conjunct that holds only when a wait times out.
-fn asserts_timeout(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>) -> bool {
+fn asserts_timeout(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, paused: bool) -> bool {
     let mut pending = vec![expr];
     let mut found = false;
     while let Some(part) = pending.pop() {
@@ -7474,7 +7505,7 @@ fn asserts_timeout(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue
         }
         // A conjunct that holds only after a timeout makes the whole assertion depend on one, even
         // when another conjunct needs a different wait to succeed.
-        if matches!(wait_value(part, local, 0), Some(WaitValue::Predicate(true))) {
+        if matches!(wait_value(part, local, 0, paused), Some(WaitValue::Predicate(true))) {
             found = true;
         }
     }
@@ -7482,15 +7513,22 @@ fn asserts_timeout(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue
 }
 
 /// The value of a timeout check using equality or inequality.
-fn wait_comparison(left: &[u8], right: &[u8], equal: bool, local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, depth: usize) -> Option<bool> {
+fn wait_comparison(
+    left: &[u8],
+    right: &[u8],
+    equal: bool,
+    local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>,
+    depth: usize,
+    paused: bool,
+) -> Option<bool> {
     for (value, expected) in [(left, right), (right, left)] {
         let expected = ungrouped(expected);
         if matches!(expected, b"true" | b"false")
-            && let Some(WaitValue::Predicate(on_timeout)) = wait_value(value, local, depth + 1)
+            && let Some(WaitValue::Predicate(on_timeout)) = wait_value(value, local, depth + 1, paused)
         {
             return Some((on_timeout == (expected == b"true")) == equal);
         }
-        if timeout_variant(expected) && matches!(wait_value(value, local, depth + 1), Some(WaitValue::Result)) {
+        if timeout_variant(expected) && matches!(wait_value(value, local, depth + 1, paused), Some(WaitValue::Result)) {
             return Some(equal);
         }
     }
@@ -7506,7 +7544,7 @@ fn timeout_variant(expr: &[u8]) -> bool {
 }
 
 /// A wait-derived expression with a receiver or local that can be traced to its wait.
-fn wait_value(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, depth: usize) -> Option<WaitValue> {
+fn wait_value(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, depth: usize, paused: bool) -> Option<WaitValue> {
     if depth > 64 {
         return None;
     }
@@ -7517,36 +7555,36 @@ fn wait_value(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, de
     }
     for (op, equal) in [("==", true), ("!=", false)] {
         if let Some(at) = top_level_at(text, op).first().copied() {
-            return wait_comparison(&expr[..at], &expr[at + 2..], equal, local, depth).map(WaitValue::Predicate);
+            return wait_comparison(&expr[..at], &expr[at + 2..], equal, local, depth, paused).map(WaitValue::Predicate);
         }
     }
     if let Some(inner) = expr.strip_prefix(b"!") {
-        return match wait_value(inner, local, depth + 1)? {
+        return match wait_value(inner, local, depth + 1, paused)? {
             WaitValue::Predicate(value) => Some(WaitValue::Predicate(!value)),
             _ => None,
         };
     }
     if let Some(pattern) = expr.strip_prefix(b"matches!") {
-        return wait_matches(pattern.trim_ascii_start(), local, depth);
+        return wait_matches(pattern.trim_ascii_start(), local, depth, paused);
     }
-    wait_receiver(expr, local, depth)
+    wait_receiver(expr, local, depth, paused)
 }
 
 /// A pattern check on a wait result that matches its timeout error.
-fn wait_matches(args: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, depth: usize) -> Option<WaitValue> {
+fn wait_matches(args: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, depth: usize, paused: bool) -> Option<WaitValue> {
     let end = args.len().checked_sub(1)?;
     if args.first() != Some(&b'(') || matching(args, 0) != Some(end) {
         return None;
     }
     let parts = split_args(args, 1, end);
     let [(f, t), (g, u)] = parts.as_slice() else { return None };
-    (timeout_variant(ungrouped(&args[*g..*u])) && matches!(wait_value(&args[*f..*t], local, depth + 1), Some(WaitValue::Result)))
+    (timeout_variant(ungrouped(&args[*g..*u])) && matches!(wait_value(&args[*f..*t], local, depth + 1, paused), Some(WaitValue::Result)))
         .then_some(WaitValue::Predicate(true))
 }
 
 /// A wait call, local, or a supported operation on its receiver chain.
-fn wait_receiver(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, depth: usize) -> Option<WaitValue> {
-    let mut receiver = |expr: &[u8]| wait_value(expr, local, depth + 1);
+fn wait_receiver(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, depth: usize, paused: bool) -> Option<WaitValue> {
+    let mut receiver = |expr: &[u8]| wait_value(expr, local, depth + 1, paused);
     for (suffix, op) in [(&b"await"[..], &b"."[..]), (b"1", b"."), (b"?", b"")] {
         if let Some(base) = expr.strip_suffix(suffix).and_then(|head| head.trim_ascii_end().strip_suffix(op)) {
             return match (suffix, receiver(base)?) {
@@ -7566,7 +7604,7 @@ fn wait_receiver(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>,
     let n = head.iter().rev().take_while(|&&c| is_ident(c)).count();
     let (lead, name) = head.split_at(head.len() - n);
     let base = lead.trim_ascii_end().strip_suffix(b".");
-    if let Some(wait) = wait_call(lead, name, base.is_some()) {
+    if let Some(wait) = wait_call(lead, name, base.is_some(), paused) {
         return Some(wait);
     }
     match (name, receiver(base?)?) {
@@ -7579,7 +7617,7 @@ fn wait_receiver(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>,
 }
 
 /// The kind of wait a call performs.
-fn wait_call(lead: &[u8], name: &[u8], method: bool) -> Option<WaitValue> {
+fn wait_call(lead: &[u8], name: &[u8], method: bool, paused: bool) -> Option<WaitValue> {
     if !TIMEOUT_CALLS.iter().any(|call| call.as_bytes() == name) {
         return None;
     }
@@ -7592,7 +7630,7 @@ fn wait_call(lead: &[u8], name: &[u8], method: bool) -> Option<WaitValue> {
     }
     let path = norm(lead);
     let path = path.strip_prefix("::").unwrap_or(&path);
-    (name == b"timeout" && matches!(path, "" | "time::" | "tokio::time::")).then_some(WaitValue::Future)
+    (!paused && name == b"timeout" && matches!(path, "" | "time::" | "tokio::time::")).then_some(WaitValue::Future)
 }
 
 /// Whether a method head contains a receiver chain with no operators outside delimiters.
@@ -11682,6 +11720,11 @@ mod tests {
             "#[test]\nfn t() -> Result<(), Error> {\n    let result = rx.recv_timeout(WAIT)?;\n    assert!(result.is_err());\n    Ok(())\n}\n",
             "#[test]\nfn t() {\n    assert!(rx.recv_timeout(WAIT) != Err(RecvTimeoutError::Timeout));\n}\n",
             "#[test]\nfn t() {\n    let result = rx.recv_timeout(WAIT);\n    assert!(Err(RecvTimeoutError::Timeout) != result);\n}\n",
+            "#[test]\nfn t() {\n    let start = Instant::now(); let took;\n    { let start = Duration::ZERO; took = start; }\
+             \n    assert_eq!(took, Duration::ZERO);\n}\n",
+            "#[tokio::test(start_paused = true)]\nasync fn t() {\n    assert!(tokio::time::timeout(D, f()).await.is_err());\n}\n\
+             #[tokio::test(flavor = \"current_thread\", start_paused = true)]\nasync fn u() {\
+             \n    assert!(tokio::time::timeout(D, f()).await.is_err());\n}\n",
         ];
         for src in cases {
             assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), Vec::<usize>::new(), "{src}");
