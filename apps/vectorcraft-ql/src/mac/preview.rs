@@ -42,7 +42,8 @@ define_class!(
     }
 );
 
-/// The reply for `request`: the preview PNG, shown at one point per pixel. It is made
+/// The reply for `request`: the preview PNG, at the size [`vectorcraft_quicklook::Preview::points`]
+/// gives (two pixels a point for a preview saved for Retina screens). It is made
 /// before replying, so a file without anything to show is an error Quick Look can act on.
 fn reply(request: &QLFilePreviewRequest) -> Result<Retained<QLPreviewReply>> {
     // SAFETY: a plain property read.
@@ -54,7 +55,8 @@ fn reply(request: &QLFilePreviewRequest) -> Result<Retained<QLPreviewReply>> {
         // Returned autoreleased, as a block's object result is.
         Retained::autorelease_return(data.clone())
     });
-    let size = CGSize::new(preview.width.into(), preview.height.into());
+    let (width, height) = preview.points();
+    let size = CGSize::new(width, height);
     // SAFETY: UTTypePNG is a constant UTType the framework exports; the block returns valid data.
     Ok(unsafe { QLPreviewReply::initWithDataOfContentType_contentSize_dataCreationBlock(QLPreviewReply::alloc(), UTTypePNG, size, &make) })
 }

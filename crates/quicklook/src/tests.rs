@@ -132,3 +132,28 @@ fn space_bar_returns_the_saved_png() {
     assert!(matches!(preview(&saved(None, true)), Err(QuickLookError::NoPreview)));
     assert!(matches!(preview(&saved(Some(b"bad PNG".to_vec()), false)), Err(QuickLookError::BadPreview(_))));
 }
+
+#[test]
+fn space_bar_shows_retina_previews_at_two_pixels_a_point() {
+    let side = vectorcraft_format::PREVIEW_SIDE;
+    let retina = preview(&saved(Some(png(side, side / 2)), true)).unwrap();
+    assert_eq!(retina.points(), (f64::from(side / 2), f64::from(side / 4)));
+    let older = preview(&saved(Some(png(256, 128)), false)).unwrap();
+    assert_eq!(older.points(), (256.0, 128.0), "a preview from before keeps one pixel a point");
+    let just_over = Preview { png: Vec::new(), width: 100, height: vectorcraft_format::PREVIEW_MAX + 1 };
+    assert_eq!(just_over.points(), (50.0, f64::from(vectorcraft_format::PREVIEW_MAX + 1) / 2.0));
+}
+
+#[test]
+fn retina_thumbnails_scale_the_large_preview_down() {
+    let side = vectorcraft_format::PREVIEW_SIDE;
+    let bytes = saved(Some(png(side, side / 2)), true);
+    // Finder's 256-point icon on a Retina screen asks for 512 pixels, on another screen for 256.
+    for request in [512.0, 256.0, 32.0] {
+        let t = thumbnail(&bytes, request, request).unwrap();
+        assert_eq!((f64::from(t.width), f64::from(t.height)), (request, request / 2.0), "{request} px");
+        assert_eq!(t.rgba[..4], [200, 30, 60, 255]);
+    }
+    let whole = thumbnail(&bytes, f64::from(side), f64::from(side)).unwrap();
+    assert_eq!((whole.width, whole.height), (side, side / 2), "the largest preview VectorCraft saves decodes whole");
+}

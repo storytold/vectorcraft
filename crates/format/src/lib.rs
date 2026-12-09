@@ -13,7 +13,7 @@
 //! It is lossless for everything in the document model; foreign data lives in `document.unknown`
 //! and document keys a newer version added are kept (`Document::extra`). Only the images the
 //! document uses are written. `preview` (optional) is a PNG of the first artboard, at most
-//! [`PREVIEW_MAX`] pixels on its longer side, for file browsers. `profiles` (optional, Embed ICC
+//! [`PREVIEW_SIDE`] pixels on its longer side, for file browsers. `profiles` (optional, Embed ICC
 //! Profiles) holds the ICC files of colour profiles the document is tagged with, for machines that
 //! don't have them ([`load_file`] returns them). `pdf` (optional, Create PDF-Compatible File) is a
 //! PDF of every artboard for apps that read PDF ([`pdf_content`]). An image only linked images
@@ -73,6 +73,11 @@ use stream::Out;
 /// Twist angles as they are. A save for an older version writes placed documents as the art they
 /// show, the radius in points and Twist angles negated back, as apps of those versions read them.
 pub const PLACED_SINCE: u32 = 4;
+
+/// The most pixels on the longer side of the preview VectorCraft embeds ([`SaveOptions::preview`]):
+/// enough for Finder's largest icons and Quick Look on Retina screens. Files saved before kept at
+/// most [`PREVIEW_MAX`] pixels, and readers take a preview of any size.
+pub const PREVIEW_SIDE: u32 = 1024;
 
 /// Most bytes the JSON of a compressed file may unpack to (a guard against decompression bombs,
 /// as are [`MAX_BLOB`] and [`MAX_BLOBS`]). A compressed save refuses a document past any of them,
@@ -178,7 +183,7 @@ pub struct SaveOptions {
     pub compress: bool,
     /// The version to write ([`MIN_VERSION`]`..=`[`VERSION`]): older ones for older apps.
     pub version: u32,
-    /// A PNG preview to embed (at most [`PREVIEW_MAX`] pixels on its longer side).
+    /// A PNG preview to embed (at most [`PREVIEW_SIDE`] pixels on its longer side).
     pub preview: Option<Vec<u8>>,
     /// Include Linked Files: linked images keep the file's own bytes, not just their preview.
     pub include_linked: bool,
@@ -1079,6 +1084,34 @@ mod tests {
         // Caps past the defaults are the defaults.
         let huge = ReadCaps { json: u64::MAX, blobs: u64::MAX };
         assert_eq!(huge.within_defaults(), ReadCaps::default());
+    }
+
+    /// A preview as large as [`PREVIEW_SIDE`] gives stays in the JSON, so reading it unpacks none of
+    /// the images, profiles or PDF saved after the JSON.
+    #[test]
+    fn large_previews_stay_in_the_json() {
+        let mut d = Document::new(10.0, 10.0);
+        let l = d.layers[0].id;
+        let image: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 241) as u8).collect();
+        d.images.insert("photo".into(), ImageBlob::new("image/png", image.clone()));
+        let id = d.alloc_id();
+        let im =
+            ImageObject { key: "photo".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        // About the size of a 1024-pixel preview of detailed art.
+        let png: Vec<u8> = (0..(400u32 << 10)).map(|i| (i % 251) as u8).collect();
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        pdf.resize(INLINE_MAX + 1, b' ');
+        for compress in [false, true] {
+            let o = SaveOptions { compress, preview: Some(png.clone()), pdf: Some(pdf.clone()), ..SaveOptions::default() };
+            let bytes = save_with(&d, &o).unwrap();
+            let head: serde_json::Value = serde_json::from_slice(unpack::Unpacked::new(&bytes).unwrap().json()).unwrap();
+            assert!(head["preview"]["blob"].is_null() && head["preview"]["data"].is_string(), "compress {compress}: in the JSON");
+            let nothing_after_the_json = ReadCaps { blobs: 0, ..ReadCaps::default() };
+            assert_eq!(preview_checked_within(&bytes, nothing_after_the_json).unwrap(), Some(png.clone()), "compress {compress}");
+            let file = load_file(&bytes).unwrap();
+            assert_eq!(file.doc.images["photo"].bytes.as_slice(), image.as_slice(), "the image after the JSON still reads");
+        }
     }
 
     #[test]

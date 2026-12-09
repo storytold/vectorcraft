@@ -13,12 +13,13 @@ pub const MAX_FILE: u64 = 512 << 20;
 /// Largest side of a thumbnail in pixels, whatever Finder asks for.
 pub const MAX_THUMBNAIL_SIDE: u32 = 2048;
 /// Largest side of an embedded preview the extensions decode (VectorCraft writes at most
-/// [`vectorcraft_format::PREVIEW_MAX`]; other writers may differ).
+/// [`vectorcraft_format::PREVIEW_SIDE`]; other writers may differ).
 pub const MAX_EMBEDDED_SIDE: u32 = 4096;
 /// Allocation limit for PNG decoding and for converting decoded pixels to RGBA8.
 const MAX_DECODE_ALLOC: u64 = 64 << 20;
-/// What reading a compressed file for its embedded preview may unpack: the JSON, where VectorCraft
-/// keeps the preview, and the data after it when another writer keeps the preview there. Finder
+/// What reading a compressed file for its embedded preview may unpack: the JSON, and the data after
+/// it when the preview is kept there (VectorCraft keeps a preview of
+/// [`vectorcraft_format::INLINE_MAX`] bytes or more first after the JSON). Finder
 /// asks for thumbnails of every file it shows, unasked, so these are a quarter of what opening
 /// the document may unpack (`vectorcraft_format::MAX_JSON`, 1 GiB); a file past them keeps its
 /// icon.
@@ -164,6 +165,17 @@ pub struct Preview {
     pub png: Vec<u8>,
     pub width: u32,
     pub height: u32,
+}
+
+impl Preview {
+    /// The size Quick Look shows the preview at, in points: a preview larger than
+    /// [`vectorcraft_format::PREVIEW_MAX`] pixels on its longer side (saved for Retina screens, up
+    /// to [`vectorcraft_format::PREVIEW_SIDE`]) at two pixels a point, a smaller one at one pixel a
+    /// point.
+    pub fn points(&self) -> (f64, f64) {
+        let per_point = if self.width.max(self.height) > vectorcraft_format::PREVIEW_MAX { 2.0 } else { 1.0 };
+        (f64::from(self.width) / per_point, f64::from(self.height) / per_point)
+    }
 }
 
 /// The Space-bar preview of a native file.

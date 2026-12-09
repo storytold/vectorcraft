@@ -122,28 +122,12 @@ fn an_older_version_is_pretty_only_when_its_own_json_fits() {
 }
 
 #[test]
-fn preview_is_at_most_256_pixels() {
+fn preview_is_at_most_1024_pixels() {
     let mut s = session();
     let bytes = saved(&mut s, json!({"preview": true, "compress": true}));
     let png = vectorcraft_format::preview(&bytes).expect("a preview");
-    let img = craft_image_codecs::decode(&png)
-        .map(|__cimg| {
-            let (__w, __h) = __cimg.dimensions();
-            match (__cimg.layout(), __cimg.sample_type()) {
-                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
-                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
-                }
-                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
-                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
-                }
-                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
-                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
-                }
-                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
-            }
-        })
-        .unwrap();
-    assert_eq!((img.width(), img.height()), (256, 128), "the 400×200 artboard fitted into 256 px");
+    let img = craft_image_codecs::decode(&png).unwrap();
+    assert_eq!(img.dimensions(), (1024, 512), "the 400×200 artboard fitted into 1024 px, for Retina screens");
     assert!(vectorcraft_format::preview(&saved(&mut s, json!({}))).is_none(), "off by default");
 }
 
