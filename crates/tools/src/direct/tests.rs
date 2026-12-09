@@ -2848,6 +2848,63 @@ fn an_anchor_painted_over_a_handle_end_takes_the_press_on_it() {
     assert_eq!(hit_handle(&c, Point::new(150.0, 150.0), c.point_tol()), Some((id, 0, 0, true)));
 }
 
+/// Path `id`: a curve from (100, 150) whose out-handle ends at (150, 150), to (200, 200).
+fn curve_with_handle_at_150(id: NodeId) -> vectorcraft_doc::Node {
+    use craft_geom::{Anchor, SubPath};
+    let mut a0 = Anchor::corner(Point::new(100.0, 150.0));
+    a0.h_out = Point::new(150.0, 150.0);
+    let curve = PathData::single(SubPath::new(vec![a0, Anchor::corner(Point::new(200.0, 200.0))], false));
+    vectorcraft_doc::Node::path(id, curve, vectorcraft_doc::Appearance::default_art())
+}
+
+/// A selected area type frame's corner over a selected curve's handle end takes the press from
+/// Direct Selection, which reshapes the frame.
+#[test]
+fn an_area_frame_corner_over_a_handle_end_takes_the_press_on_it() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, curve_with_handle_at_150(id)).unwrap();
+    let text = d.alloc_id();
+    let mut area = TextObject::point(Point::new(0.0, 0.0), "Area", Default::default());
+    area.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(151.0, 150.0, 250.0, 250.0)) };
+    d.insert(Some(l), 1, vectorcraft_doc::Node::new(text, NodeKind::Text(Box::new(area)))).unwrap();
+    let mut s = Selection::default();
+    s.set([id, text]);
+    s.anchors.insert(id, [(0, 0)].into());
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let press = Point::new(150.6, 150.0);
+    assert_eq!(hit_anchor(&c, press, c.point_tol()).map(|(id, ..)| id), Some(text), "the frame corner is within reach");
+    assert_eq!(hit_handle(&c, press, c.point_tol()), None, "Direct Selection leaves the handle end to the frame corner");
+}
+
+/// A hidden path inside a selected group is not edited, so its anchor over a shown handle's end
+/// does not take the press from the handle.
+#[test]
+fn a_hidden_anchor_over_a_handle_end_leaves_the_handle_its_press() {
+    use craft_geom::{Anchor, SubPath};
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let hidden = d.alloc_id();
+    let line = PathData::single(SubPath::new(vec![Anchor::corner(Point::new(151.0, 150.0)), Anchor::corner(Point::new(300.0, 300.0))], false));
+    let mut under = vectorcraft_doc::Node::path(hidden, line, vectorcraft_doc::Appearance::default_art());
+    under.visible = false;
+    let g = d.alloc_id();
+    d.insert(Some(l), 0, vectorcraft_doc::Node::group(g, vec![std::sync::Arc::new(curve_with_handle_at_150(id)), std::sync::Arc::new(under)]))
+        .unwrap();
+    let mut s = Selection::default();
+    s.set([g, id]);
+    s.anchors.insert(id, [(0, 0)].into());
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let press = Point::new(150.6, 150.0);
+    assert_eq!(hit_anchor(&c, press, c.point_tol()), None, "the hidden path's anchor does not take the press");
+    assert_eq!(hit_handle(&c, press, c.point_tol()), Some((id, 0, 0, true)));
+}
+
 /// On an instance of a dynamic symbol, a Direct Selection click picks the object of the symbol's
 /// art under the pointer, which is then outlined; Alt and Shift, a static symbol and Group
 /// Selection pick the instance whole, as before.
