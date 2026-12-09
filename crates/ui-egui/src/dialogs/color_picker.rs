@@ -76,13 +76,12 @@ impl Target {
             // A script's picker answers the run whichever document is active.
             Self::Answer { .. } | Self::Script { .. } => return None,
         };
-        let problem = match (app.session.active(), document) {
+        match (app.session.active(), document) {
             (None, None) => None,
             (Some(st), Some(document)) if st.uid == document && st.reverts == reverts => None,
             (Some(st), Some(document)) if st.uid == document => Some(tl!("The document was reverted. Reopen this dialog to continue.")),
             _ => Some(tl!("The active document changed while the Color Picker was open")),
-        };
-        problem.or_else(|| self.paint_row_problem(app))
+        }
     }
 
     /// A gradient picker edits one appearance row by index: when the proxy no longer shows the node
@@ -580,6 +579,15 @@ fn finish(
         return;
     }
     let preview = std::mem::take(&mut open.preview);
+    // A gradient picker whose proxy row changed writes nothing, but its live preview is still rolled
+    // back, as Cancel always does (and as OK does here, since it cannot apply).
+    if let Some(reason) = open.target.paint_row_problem(app) {
+        if matches!(result, Some(DialogResult::Ok(_))) {
+            app.status(reason);
+        }
+        preview.cancel(app);
+        return;
+    }
     match (result, &open.target) {
         (Some(DialogResult::Ok(r)), Target::Answer { parent, key }) => {
             // A row that the dialog's rows changed under (`ui.dialog.set`) takes no answer.
@@ -686,7 +694,10 @@ fn in_model(cmyk: bool, c: Color) -> Color {
 fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
     // A picker over a command dialog only fills a row; the dialog previews it. A script's picker
     // only answers the script.
-    if matches!(open.target, Target::Answer { .. } | Target::Script { .. }) || !open.target.in_active_document(app) {
+    if matches!(open.target, Target::Answer { .. } | Target::Script { .. })
+        || !open.target.in_active_document(app)
+        || open.target.paint_row_problem(app).is_some()
+    {
         return;
     }
     let (cmd, params) = paint_command(app, &open.target, in_document_model(app, color_of(picked)));
