@@ -3918,3 +3918,71 @@ fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
         }
     }
 }
+
+/// The closed width profile picker paints the full silhouette of the selected stroke profile inside its clip bounds.
+/// The Uniform silhouette's center thickness is within 10% of the thickness at each end.
+/// The custom silhouette is less than half as thick at the center as it is at either end.
+#[test]
+fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    let extents = |bar: &mut Shown, state: &str| {
+        let rect = bar.find("Profile").expect("the closed Profile picker is visible").rect;
+        let mut meshes = Vec::new();
+        let mut bounds = egui::Rect::NOTHING;
+        for (clip, shape) in bar.fixture.frame_clipped_shapes() {
+            let egui::Shape::Mesh(mesh) = shape else { continue };
+            if mesh.texture_id != egui::TextureId::default() || mesh.indices.is_empty() {
+                continue;
+            }
+            let mesh_bounds = mesh.calc_bounds();
+            if !rect.contains_rect(mesh_bounds) {
+                continue;
+            }
+            assert!(clip.contains_rect(mesh_bounds), "the closed Profile picker clips the silhouette for {state}");
+            bounds = bounds.union(mesh_bounds);
+            meshes.push(mesh);
+        }
+        assert!(!meshes.is_empty(), "the closed Profile picker paints a silhouette for {state}");
+        [bounds.left(), bounds.center().x, bounds.right()].map(|x| {
+            let mut top = f32::INFINITY;
+            let mut bottom = f32::NEG_INFINITY;
+            for mesh in &meshes {
+                for &triangle in mesh.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = triangle.map(|index| mesh.vertices[index as usize].pos);
+                    for (start, end) in [(a, b), (b, c), (c, a)] {
+                        if x < start.x.min(end.x) || x > start.x.max(end.x) {
+                            continue;
+                        }
+                        if start.x == end.x {
+                            top = top.min(start.y).min(end.y);
+                            bottom = bottom.max(start.y).max(end.y);
+                        } else {
+                            let t = (x - start.x) / (end.x - start.x);
+                            let y = start.y + t * (end.y - start.y);
+                            top = top.min(y);
+                            bottom = bottom.max(y);
+                        }
+                    }
+                }
+            }
+            assert!(bottom > top, "the silhouette for {state} has no thickness at x={x}");
+            bottom - top
+        })
+    };
+    let [left, middle, right] = extents(&mut bar, "Uniform");
+    for (side, end) in [("left", left), ("right", right)] {
+        assert!((middle - end).abs() <= 0.1 * end, "the Uniform center thickness {middle} is outside 10% of the {side} end {end}");
+    }
+    bar.app().run("stroke.widthProfile.set", json!({"ids": [id], "points": [[0, 1, 1], [0.5, 0.2, 0.2], [1, 1, 1]]})).unwrap();
+    bar.settle();
+    let [left, middle, right] = extents(&mut bar, "the custom profile");
+    for (side, end) in [("left", left), ("right", right)] {
+        assert!(middle < 0.5 * end, "the custom center thickness {middle} is at least half the {side} end thickness {end}");
+    }
+}
