@@ -450,6 +450,40 @@ impl Session {
             .collect()
     }
 
+    /// Journals command `id` with `params` for a file the frontend wrote itself rather than through
+    /// [`Session::execute`] (a save or an export through a save panel, an options dialog or a
+    /// background write), so an action that records around it writes the file again when it plays.
+    /// The entry goes in the open undo groups as [`Session::execute`] puts it there, and the undo
+    /// history is left as it is. Only a command that [`Session::execute`] journals is journaled, and
+    /// not while a command runs → whether it was journaled.
+    pub fn journal_written(&mut self, id: &str, params: &Value) -> bool {
+        if self.depth != 0 || !find_command(id).is_some_and(|c| c.journal) {
+            return false;
+        }
+        let (doc, from, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
+        self.journal.push((id.to_string(), params.clone()));
+        self.journal_in_undo_groups(doc, &grouped, from);
+        true
+    }
+
+    /// Takes back the last journal entry when it is number `at` or later and command `id` journaled
+    /// it: a frontend that ran `id` for its bytes, before it knows the file they go to, journals it
+    /// with that file once written ([`Session::journal_written`]). Entries the command journaled
+    /// before its own (a pending tool edit it committed first) stay. The open undo groups forget the
+    /// entry too → the params it was journaled with, None when it was not taken back.
+    pub fn take_back_journaled(&mut self, at: usize, id: &str) -> Option<Value> {
+        let last = self.journal.len().checked_sub(1).filter(|&last| last >= at)?;
+        self.journal.get(last).filter(|(entry, _)| entry == id)?;
+        let (_, params) = self.journal.pop_provisional()?;
+        for st in &mut self.docs {
+            if let Some(g) = &mut st.undo_group {
+                g.journal.retain(|&(n, _)| n < last);
+                g.steps.retain(|&(n, _)| n < last);
+            }
+        }
+        Some(params)
+    }
+
     /// `params` with the noted values added (see [`Session::note_journal`]).
     pub(super) fn noted(&mut self, params: &Value) -> Value {
         let mut note = std::mem::take(&mut self.journal_note);
@@ -555,5 +589,20 @@ mod tests {
         assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "previewWarning": "a"}));
         assert_eq!(with_settled_warnings(json!([1]), &settled), json!([1]));
         assert_eq!(with_settled_warnings(json!({"ran": 1}), &[]), json!({"ran": 1}));
+    }
+
+    /// The last journal entry is taken back when its command made it, also after entries the
+    /// command journaled before it (a pending tool edit it committed first), which stay; an entry
+    /// before `at` or of another command is not.
+    #[test]
+    fn take_back_journaled_takes_the_last_entry_after_earlier_ones() {
+        let mut s = super::Session::new();
+        let at = s.journal.len();
+        s.journal.push(("object.group".into(), json!({})));
+        s.journal.push(("document.exportPdf".into(), json!({"preset": "a"})));
+        assert_eq!(s.take_back_journaled(at, "document.export"), None);
+        assert_eq!(s.take_back_journaled(at, "document.exportPdf"), Some(json!({"preset": "a"})));
+        assert_eq!(s.journal.since(at), [("object.group".to_string(), json!({}))]);
+        assert_eq!(s.take_back_journaled(at + 1, "object.group"), None, "an entry before at stays");
     }
 }

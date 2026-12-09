@@ -180,8 +180,9 @@ pub(crate) fn merge(mut a: Value, b: Value) -> Value {
 
 /// Appearance of Black › Printing / Exporting (#394): Output All Blacks as Rich Black makes RGB
 /// raster exports draw pure CMYK black as RGB black (`richBlack` on the encoder params).
-pub(crate) fn with_black_output(s: &Session, p: &Value) -> Value {
-    if s.prefs.black_output == "rich" { merge(p.clone(), json!({ "richBlack": true })) } else { p.clone() }
+pub fn with_black_output(s: &Session, cmd: &str, p: &Value) -> Result<Value> {
+    let rich = crate::cmd::switch_or(p, "richBlack", s.prefs.black_output == "rich", cmd)?;
+    Ok(merge(p.clone(), json!({ "richBlack": rich })))
 }
 
 /// A file name for bytes handed back without a path: the document's title with `ext`.

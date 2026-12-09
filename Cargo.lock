@@ -8760,6 +8760,7 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
+ "vectorcraft-pathops",
  "vectorcraft-plugins",
  "vectorcraft-testkit",
  "vectorcraft-text",
