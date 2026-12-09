@@ -49,7 +49,7 @@
 //!
 //! A style is *plain* when every filter in it is one read here: fills and strokes (in a colour; fills
 //! with a pattern or gradient too; strokes with a Calligraphic or Art brush or aligned inside or outside too), each with its own
-//! transparency and effects, and the effects of
+//! transparency, effects and overprint (its filter's `O` or `R`), and the effects of
 //! [`effect`]. Such objects are read as themselves with an appearance of those fills, strokes and
 //! effects (a path's stack of several fills and strokes when its drawn look places each of its
 //! gradients); others keep their drawn look. Effect › Pathfinder effects (`(Adobe Pathfinder)` in the
@@ -303,11 +303,14 @@ pub(super) struct ItemLook {
     pub opacity: f32,
     pub blend: BlendMode,
     pub effects: Vec<Effect>,
+    /// Whether it overprints: its filter's fill overprint (`O`) for a fill, its stroke overprint
+    /// (`R`) for a stroke ([`overprints`]).
+    pub overprint: bool,
 }
 
 impl Default for ItemLook {
     fn default() -> Self {
-        Self { visible: true, opacity: 1.0, blend: BlendMode::Normal, effects: vec![] }
+        Self { visible: true, opacity: 1.0, blend: BlendMode::Normal, effects: vec![], overprint: false }
     }
 }
 
@@ -345,6 +348,8 @@ struct Filter {
     dash: Option<Dash>,
     /// `stroke fill Xd`.
     paints: (bool, bool),
+    /// Whether its stroke (`1 R`) and its fill (`1 O`) overprint.
+    overprint: (bool, bool),
     gradient: bool,
     /// The gradient's swatch and angle (`Bg`).
     gradient_of: Option<(Option<String>, f64)>,
@@ -385,6 +390,7 @@ impl Default for Filter {
             miter: 10.0,
             dash: None,
             paints: (false, false),
+            overprint: (false, false),
             gradient: false,
             gradient_of: None,
             pattern: None,
@@ -771,6 +777,9 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) {
                 f.paints = (*stroke != 0.0, *fill != 0.0);
             }
         }
+        // As an object's own `O` and `R` read them.
+        "O" => f.overprint.1 = last == Some(1.0),
+        "R" => f.overprint.0 = last == Some(1.0),
         "Xy" => {
             let n: Vec<f64> = vals.iter().filter_map(V::num).collect();
             if let [mode, opacity, rest @ ..] = n.as_slice()
@@ -1512,6 +1521,12 @@ fn pathfinder_effect(f: &Filter) -> Option<Effect> {
     Some(Effect { id: id.into(), params, visible: f.visible })
 }
 
+/// Whether what fill or stroke basic filter `f` paints overprints: a fill filter's fill overprint
+/// (`O`), any other's stroke overprint (`R`).
+fn overprints(f: &Filter) -> bool {
+    if f.name == FILL { f.overprint.1 } else { f.overprint.0 }
+}
+
 /// The fill or stroke basic filter `f` paints, `Ok(None)` when it paints nothing, `Err` when it
 /// paints in a way this doesn't read.
 fn paint_item(f: &Filter) -> Result<Option<StyleItem>, ()> {
@@ -1783,7 +1798,7 @@ impl Builder<'_> {
         let f = &filters[id];
         if !f.compound {
             return match paint_item(f) {
-                Ok(item) => item.map(|i| (i, ItemLook { visible: f.visible, ..ItemLook::default() })),
+                Ok(item) => item.map(|i| (i, ItemLook { visible: f.visible, overprint: overprints(f), ..ItemLook::default() })),
                 Err(()) => {
                     self.plain = false;
                     None
@@ -1822,6 +1837,7 @@ impl Builder<'_> {
                 FILL | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH => {
                     paints += 1;
                     look.visible &= c.visible;
+                    look.overprint = overprints(c);
                     match paint_item(c) {
                         Ok(item) => painted = item,
                         Err(()) => self.plain = false,

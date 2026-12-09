@@ -1878,8 +1878,12 @@ fn stroke_layer(item: &crate::import::ai::style::StyleItem, arrowheads: &HashMap
 /// Give `layer` a fill's or stroke's own visibility, transparency and effects.
 fn with_look(layer: &mut AppearanceItem, look: &crate::import::ai::style::ItemLook) {
     match layer {
-        AppearanceItem::Fill(f) => (f.visible, f.opacity, f.blend, f.effects) = (look.visible, look.opacity, look.blend, look.effects.clone()),
-        AppearanceItem::Stroke(s) => (s.visible, s.opacity, s.blend, s.effects) = (look.visible, look.opacity, look.blend, look.effects.clone()),
+        AppearanceItem::Fill(f) => {
+            (f.visible, f.opacity, f.blend, f.effects, f.overprint) = (look.visible, look.opacity, look.blend, look.effects.clone(), look.overprint)
+        }
+        AppearanceItem::Stroke(s) => {
+            (s.visible, s.opacity, s.blend, s.effects, s.overprint) = (look.visible, look.opacity, look.blend, look.effects.clone(), look.overprint)
+        }
     }
 }
 
