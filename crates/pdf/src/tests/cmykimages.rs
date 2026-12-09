@@ -249,6 +249,37 @@ fn cmyk_images_with_odd_samples_open_in_rgb_with_a_warning() {
     assert!(r.warnings.iter().any(|w| w == crate::import_image::UNREAD), "{:?}", r.warnings);
 }
 
+/// An Indexed image whose palette is CMYK keeps its palette's ink amounts, as a CMYK image does:
+/// at 8 bits a sample and packed in fewer, with the palette in a string or in a stream, its base
+/// DeviceCMYK or ICC-based with four components, and with a Decode array that runs the index
+/// backwards. An Indexed image with an RGB palette still opens in RGB.
+#[test]
+fn indexed_images_with_a_cmyk_palette_keep_their_ink_amounts() {
+    let palette: Vec<u8> = [[255, 0, 0, 0], [0, 255, 255, 0], [0, 0, 0, 128], [51, 102, 0, 26]].concat();
+    let hex: String = palette.iter().map(|v| format!("{v:02X}")).collect();
+    let indexed = |space: &str, bpc: u8, more: &str| format!("/Width 2 /Height 2 /ColorSpace {space} /BitsPerComponent {bpc} {more}");
+    // Each image's pixels are the palette's four entries in order.
+    let images = [
+        (indexed(&format!("[/Indexed /DeviceCMYK 3 <{hex}>]"), 8, ""), vec![0, 1, 2, 3]),
+        // 2 bits a sample, a row of two pixels in one byte; the palette in a stream (object 8: after
+        // the page's 4 objects and 3 images).
+        (indexed("[/Indexed /DeviceCMYK 3 8 0 R]", 2, ""), vec![0b0001_0000, 0b1011_0000]),
+        // ICC-based with four components (object 9), the Decode array reversing the samples' range.
+        (indexed(&format!("[/Indexed [/ICCBased 9 0 R] 3 <{hex}>]"), 8, "/Decode [255 0]"), vec![255, 254, 253, 252]),
+    ];
+    let source = pdf_with_images(&images, &[stream("", &palette), stream("/N 4", b"")]);
+    let r = import_with_report(&source, &ImportOptions::default()).unwrap();
+    let b = blobs(&r.document);
+    assert_eq!(b.len(), 3, "{:?}", r.warnings);
+    for (i, blob) in b.iter().enumerate() {
+        assert_eq!(blob.mime, "image/tiff", "image {i}: {:?}", r.warnings);
+        assert_eq!(blob.cmyk().unwrap().data, palette, "image {i}");
+    }
+    let rgb = (indexed("[/Indexed /DeviceRGB 1 <FF00000000FF>]", 8, ""), vec![0, 1, 1, 0]);
+    let r = import_with_report(&pdf_with_images(&[rgb], &[]), &ImportOptions::default()).unwrap();
+    assert_eq!(blobs(&r.document)[0].mime, "image/png");
+}
+
 /// An opacity mask's image: its blob and pixel size.
 type MaskImage<'d> = (&'d ImageBlob, u32, u32);
 

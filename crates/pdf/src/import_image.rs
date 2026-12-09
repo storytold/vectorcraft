@@ -9,12 +9,14 @@
 //! the same way ([`output_intent_cmyk`]), since the intent describes DeviceCMYK there.
 //! A mask (`/SMask`, `/Mask`) doesn't change that: the importer
 //! carries it as the image's opacity mask ([`has_mask`]). A DeviceN image of process plates only
-//! keeps them the same way, as a CMYK image ([`process_devicen`]). An image of one ink (a
-//! Separation, or a DeviceN of one colorant) keeps it: its tints are read as a grayscale image
-//! ([`tint_gray`]) that the ink colorizes. Every other image is read as RGB by the interpreter.
+//! keeps them the same way, as a CMYK image ([`process_devicen`]), and so does an Indexed image
+//! whose palette is CMYK, each pixel taking its palette entry's inks ([`indexed_cmyk`]). An image
+//! of one ink (a Separation, or a DeviceN of one colorant) keeps it: its tints are read as a
+//! grayscale image ([`tint_gray`]) that the ink colorizes. Every other image is read as RGB by the
+//! interpreter.
 
 use craft::pdf::syntax::object::stream::{ImageColorSpace, ImageDecodeParams};
-use craft::pdf::syntax::object::{Array, Dict, Name, Stream};
+use craft::pdf::syntax::object::{Array, Dict, Name, Object, Stream};
 use craft::pdf::syntax::{Filter, Pdf};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::{Inks, MAX_CMYK_PIXELS, jpeg_components, jpeg_with_icc};
@@ -106,6 +108,9 @@ fn decode_ranges(d: &Dict<'_>) -> [(f32, f32); 4] {
 pub(crate) fn cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8]>) -> Result<Option<ImageBlob>, &'static str> {
     let d = st.dict();
     if !cmyk_space(d) {
+        if let Some(blob) = indexed_cmyk(st, width, height, intent)? {
+            return Ok(Some(blob));
+        }
         return process_devicen(st, width, height);
     }
     let ranges = decode_ranges(d);
@@ -151,6 +156,101 @@ pub(crate) fn cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8
         .chunks_exact(size * 4)
         .flat_map(|px| px.chunks_exact(size).zip(ranges).map(|(s, (lo, hi))| ((lo + value(s) * (hi - lo)).clamp(0.0, 1.0) * 255.0).round() as u8))
         .collect();
+    Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff_with_icc(&i, icc.as_deref())).map(Some).ok_or(UNREAD)
+}
+
+/// The palette of an Indexed image whose base is CMYK.
+struct CmykPalette {
+    /// Four ink bytes for each entry, as many entries as the color space's `hival` + 1.
+    inks: Vec<u8>,
+    /// The CMYK profile of a four-component `ICCBased` base ([`cmyk_profile`]).
+    icc: Option<Vec<u8>>,
+    /// Whether the base is DeviceCMYK, which a PDF/X output intent describes.
+    device: bool,
+}
+
+/// The palette of the image's `[/Indexed base hival lookup]` color space (`/I` inline) when its
+/// base is CMYK: DeviceCMYK, CalCMYK or ICC-based with four components. The lookup table is a
+/// string or a stream of four bytes an entry (ISO 32000-1 §8.6.6.3). `None` for any other color
+/// space and for a palette shorter than `hival` + 1 entries.
+fn cmyk_palette(d: &Dict<'_>) -> Option<CmykPalette> {
+    let a = d.get::<Array<'_>>(key(d, b"ColorSpace", b"CS"))?;
+    let mut it = a.flex_iter();
+    if !matches!(it.next::<Name<'_>>()?.as_ref(), b"Indexed" | b"I") {
+        return None;
+    }
+    let (icc, device) = match it.next::<Object<'_>>()? {
+        Object::Name(n) if matches!(n.as_ref(), b"DeviceCMYK" | b"CMYK") => (None, true),
+        Object::Array(base) => {
+            let mut b = base.flex_iter();
+            match b.next::<Name<'_>>()?.as_ref() {
+                b"CalCMYK" => (None, false),
+                b"ICCBased" => {
+                    let profile = b.next::<Stream<'_>>()?;
+                    if profile.dict().get::<u8>(b"N") != Some(4) {
+                        return None;
+                    }
+                    (cmyk_profile(&profile), false)
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let entries = usize::from(it.next::<u8>()?) + 1;
+    let table = match it.next::<Object<'_>>()? {
+        Object::String(s) => s.as_bytes().to_vec(),
+        Object::Stream(s) => s.decoded().ok()?.into_owned(),
+        _ => return None,
+    };
+    let inks = table.get(..entries * 4)?.to_vec();
+    Some(CmykPalette { inks, icc, device })
+}
+
+/// An Indexed image whose palette is CMYK ([`cmyk_palette`]) in CMYK: each pixel its palette
+/// entry's inks, the Decode array applied to the index, as a CMYK TIFF with the base's profile (a
+/// DeviceCMYK base takes `intent`, as a DeviceCMYK image does). `Ok(None)` for any other image and
+/// for one an image codec decodes (it opens in RGB, as before), `Err` (a warning) when its samples
+/// can't be read.
+fn indexed_cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8]>) -> Result<Option<ImageBlob>, &'static str> {
+    let d = st.dict();
+    let Some(palette) = cmyk_palette(d) else { return Ok(None) };
+    let bpc = d.get::<u8>(key(d, b"BitsPerComponent", b"BPC")).unwrap_or(8);
+    if !matches!(bpc, 1 | 2 | 4 | 8) {
+        return Err(UNREAD);
+    }
+    let n = u64::from(width) * u64::from(height);
+    if n == 0 || n > MAX_CMYK_PIXELS {
+        return Err(UNREAD);
+    }
+    let max = (1u32 << bpc) - 1;
+    // The Decode array maps a sample to its index (`[0 2^bpc - 1]` by default).
+    let (lo, hi) = match d.get::<Array<'_>>(key(d, b"Decode", b"D")).map(|a| a.iter::<f32>().collect::<Vec<_>>()).as_deref() {
+        Some(&[lo, hi]) if lo.is_finite() && hi.is_finite() => (lo, hi),
+        _ => (0.0, max as f32),
+    };
+    let params = ImageDecodeParams { is_indexed: true, bpc: Some(bpc), num_components: Some(1), target_dimension: None, width, height };
+    let decoded = st.decoded_image(&params).map_err(|_| UNREAD)?;
+    if decoded.image_data.is_some() {
+        return Ok(None);
+    }
+    let bits = usize::from(bpc);
+    let row = (width as usize * bits).div_ceil(8);
+    let data = decoded.data.get(..row * height as usize).ok_or(UNREAD)?;
+    let last = palette.inks.len() / 4 - 1;
+    let mut inks = Vec::with_capacity(n as usize * 4);
+    for line in data.chunks_exact(row) {
+        for x in 0..width as usize {
+            let v = match bits {
+                8 => line.get(x).map_or(0, |b| u32::from(*b)),
+                // 1, 2 or 4 bits a sample, packed from the high bits of each byte.
+                _ => line.get(x * bits / 8).map_or(0, |b| (u32::from(*b) >> (8 - bits - (x * bits) % 8)) & max),
+            };
+            let index = (lo + v as f32 / max as f32 * (hi - lo)).round().clamp(0.0, last as f32) as usize;
+            inks.extend_from_slice(palette.inks.get(index * 4..index * 4 + 4).unwrap_or(&[0; 4]));
+        }
+    }
+    let icc = palette.icc.or_else(|| intent.filter(|_| palette.device).map(<[u8]>::to_vec));
     Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff_with_icc(&i, icc.as_deref())).map(Some).ok_or(UNREAD)
 }
 
