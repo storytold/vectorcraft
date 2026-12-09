@@ -96,6 +96,39 @@ impl Harness {
         self.frame(vec![]);
     }
 
+    /// Click `at` the way [`Self::click`] does, and discard the first pass of the release frame.
+    /// That is the pass the Stroke link click is handled in, and the release is not replayed.
+    /// The harness keeps the rerun pass's output, so a check right after reads that frame.
+    fn click_in_discarded_pass(&mut self, at: Pos2) -> usize {
+        let flag = egui::Id::unique("panel_docking_discard_next_pass");
+        let hook = egui::Id::unique("panel_docking_discard_hook");
+        if !self.ctx.data(|d| d.get_temp::<bool>(hook).unwrap_or(false)) {
+            self.ctx.data_mut(|d| d.insert_temp(hook, true));
+            self.ctx.on_begin_pass(
+                "panel docking test discard",
+                std::sync::Arc::new(move |ui: &mut egui::Ui| {
+                    let ctx = ui.ctx();
+                    let armed = ctx.data(|d| d.get_temp::<bool>(flag).unwrap_or(false));
+                    if armed && ctx.current_pass_index() == 0 {
+                        ctx.request_discard("stroke link click");
+                        ctx.data_mut(|d| d.insert_temp(flag, false));
+                    }
+                }),
+            );
+        }
+        self.frame(vec![Event::PointerMoved(at), button(at, true)]);
+        self.ctx.data_mut(|d| d.insert_temp(flag, true));
+        self.time += 0.05;
+        let input = egui::RawInput { time: Some(self.time), events: vec![button(at, false)], screen_rect: Some(SCREEN), ..Default::default() };
+        let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
+        let passes = out.platform_output.num_completed_passes;
+        let update = out.platform_output.accesskit_update;
+        self.focus = update.as_ref().map(|update| update.focus);
+        self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
+        self.shapes = out.shapes;
+        passes
+    }
+
     fn press(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
         self.frame(vec![Event::ModifiersChanged(modifiers), Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
         self.frame(vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
@@ -1450,4 +1483,33 @@ fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     h.frames(2);
     assert!(!popover_open(&h), "a press away closes the popover");
     assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
+}
+
+/// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not
+/// replayed, so the rerun reads the open state saved on the discarded pass; the save runs on
+/// every pass. A closed popover's body still runs through its exit fade, so the last check is
+/// made a second later, after any fade has ended.
+#[test]
+fn a_discarded_stroke_link_click_opens_stroke_options() {
+    for (control_bar, label) in [(true, "Stroke:"), (false, "Stroke")] {
+        let mut h = Harness::new();
+        h.app.ui.control_bar = control_bar;
+        h.app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap();
+        h.app.select_tool("selection");
+        h.frames(3);
+        let link = h
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Link && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("{label} link is shown"));
+        let pos = pos2(((link.x0 + link.x1) / 2.0) as f32, ((link.y0 + link.y1) / 2.0) as f32);
+        let has_stroke_options = |h: &Harness| h.nodes.iter().any(|(_, n)| n.label() == Some("Stroke Options"));
+        let passes = h.click_in_discarded_pass(pos);
+        assert!(passes > 1, "{label}: the click's pass was discarded and run again");
+        assert!(has_stroke_options(&h), "{label}: Stroke Options opens after the discarded click");
+        h.time += 1.0;
+        h.frames(2);
+        assert!(has_stroke_options(&h), "{label}: Stroke Options is still open once any exit fade has ended");
+    }
 }

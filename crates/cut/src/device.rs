@@ -65,9 +65,10 @@ const DISCARD_BYTES: usize = 64 * 1024;
 /// Where a cut job is sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Connection {
-    /// A USB cutter: the one at `location` (`bus-address`, as [`usb_cutters`] lists it), or the
-    /// first one found.
-    Usb { location: Option<String> },
+    /// A USB cutter: the one at `location` (`bus-address`, as [`usb_cutters`] lists it), or, with no
+    /// location, the one connected cutter that [`default_usb_cutter`] picks for `machine` (a
+    /// [`crate::MACHINES`] id).
+    Usb { location: Option<String>, machine: Option<String> },
     /// A serial port at `baud` bits per second.
     Serial { path: String, baud: u32 },
     /// A raw socket at `host` or `host:port`.
@@ -88,7 +89,7 @@ impl Connection {
     pub fn open(&self) -> io::Result<Box<dyn Port + Send>> {
         match self {
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
-            Self::Usb { location } => Ok(Box::new(UsbPort::open(location.as_deref())?)),
+            Self::Usb { location, machine } => Ok(Box::new(UsbPort::open(location.as_deref(), machine.as_deref())?)),
             #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd")))]
             Self::Usb { .. } => Err(no_usb()),
             Self::Serial { path, baud } => {
@@ -343,6 +344,43 @@ pub fn is_usb_cutter(vendor: u16, product: u16) -> bool {
     vendor == USB_VENDOR || crate::MACHINES.iter().any(|m| m.usb == Some((vendor, product)))
 }
 
+/// How an error asks for the cutter to be chosen by its location.
+const CHOOSE_THE_CUTTER: &str = "choose the cutter to send to (reopen Cut to list a cutter connected since it opened)";
+
+/// The cutter a USB send with no location goes to, of `cutters` (the vendor id, product id and
+/// device of each connected cutter): for `machine` (a [`crate::MACHINES`] id) the cutter with the
+/// machine's USB ids, and with no machine any cutter. An error when `machine` is not in the table,
+/// when the table gives it no USB ids (a Graphtec CE or FC, a GCC or a generic cutter), or when no
+/// cutter, or more than one, matches, so that the cutter is chosen by its location instead.
+pub fn default_usb_cutter<T>(machine: Option<&str>, cutters: impl IntoIterator<Item = (u16, u16, T)>) -> io::Result<T> {
+    let machine = match machine {
+        Some(id) => Some(crate::machine(id).ok_or_else(|| invalid(&format!("unknown machine {id:?}")))?),
+        None => None,
+    };
+    let mut connected = false;
+    let mut matching = Vec::new();
+    for (vendor, product, device) in cutters {
+        connected = true;
+        if machine.is_none_or(|m| m.usb == Some((vendor, product))) {
+            matching.push(device);
+        }
+    }
+    if !connected {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"));
+    }
+    if let Some(m) = machine.filter(|m| m.usb.is_none()) {
+        return Err(invalid(&format!("the machine list gives no USB ids for the {}: {CHOOSE_THE_CUTTER}", m.name)));
+    }
+    let name = machine.map_or_else(|| "the job".to_string(), |m| format!("the {}", m.name));
+    let count = matching.len();
+    let mut matching = matching.into_iter();
+    match (matching.next(), count) {
+        (Some(one), 1) => Ok(one),
+        (None, _) => Err(io::Error::new(io::ErrorKind::NotFound, format!("no cutter connected by USB matches {name}: {CHOOSE_THE_CUTTER}"))),
+        _ => Err(invalid(&format!("{count} cutters connected by USB match {name}: {CHOOSE_THE_CUTTER}"))),
+    }
+}
+
 /// The error for a USB connection on a system this build has no USB support for.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd")))]
 fn no_usb() -> io::Error {
@@ -398,7 +436,7 @@ pub fn usb_cutters() -> io::Result<Vec<Found>> {
         .map(|d| {
             let location = location(&d);
             let product = usb_name(d.vendor_id(), d.product_id(), d.product_string());
-            Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location) } }
+            Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location), machine: None } }
         })
         .collect())
 }
@@ -434,13 +472,15 @@ struct UsbPort {
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 impl UsbPort {
-    fn open(at: Option<&str>) -> io::Result<Self> {
-        let info = nusb::list_devices()
-            .wait()
-            .map_err(io::Error::from)?
-            .filter(|d| is_usb_cutter(d.vendor_id(), d.product_id()))
-            .find(|d| at.is_none_or(|l| location(d) == l))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?;
+    fn open(at: Option<&str>, machine: Option<&str>) -> io::Result<Self> {
+        let mut cutters = nusb::list_devices().wait().map_err(io::Error::from)?.filter(|d| is_usb_cutter(d.vendor_id(), d.product_id()));
+        let info = match at {
+            Some(at) => {
+                cutters.find(|d| location(d) == at).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?
+            }
+            // The device that matched is the one opened: two devices can share a location string.
+            None => default_usb_cutter(machine, cutters.map(|d| (d.vendor_id(), d.product_id(), d)))?,
+        };
         let device = info.open().wait().map_err(io::Error::from)?;
         // The system may have bound a printer driver to the interface.
         let interface = device.detach_and_claim_interface(0).wait().map_err(io::Error::from)?;
