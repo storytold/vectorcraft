@@ -398,6 +398,14 @@ impl Tool for WidthTool {
                         return vec![Action::Status(KEEPS_SIZE.into())];
                     }
                 };
+                if ev.mods.alt && ev.mods.shift {
+                    if let Some((w, _)) = Self::hit(cx, &spot, p)
+                        && !self.is_selected(spot.owner, w.t)
+                    {
+                        self.selected = Some((spot.owner, vec![w.t]));
+                    }
+                    return vec![];
+                }
                 let Some((w, _)) = Self::hit(cx, &spot, p) else {
                     self.selected = Some((spot.owner, vec![spot.t]));
                     return vec![Action::Dialog("widthPoint".into(), json!({"id": spot.owner.0, "t": spot.t}))];
@@ -470,7 +478,9 @@ impl Tool for WidthTool {
                     }
                     None => {
                         let side = (p - spot.p).dot(spot.n) >= 0.0;
-                        let at_existing = Self::points_of(cx, spot.owner, spot.id, spot.sub).iter().any(|w| (w.t - spot.t).abs() <= SAME_T);
+                        let at_existing = stroke_of(cx.doc, spot.owner)
+                            .and_then(|st| st.profile.as_ref())
+                            .is_some_and(|pr| pr.points.iter().any(|&(t, _, _)| (t - spot.t).abs() <= SAME_T));
                         self.selected = Some((spot.owner, vec![spot.t]));
                         let mode = Mode::Width(ev.mods.alt.then_some(side));
                         Drag {
@@ -1285,6 +1295,15 @@ mod tests {
         let [Action::Preview(_, v), Action::Commit] = up.as_slice() else { panic!("expected preview + commit: {up:?}") };
         assert!((v["t"].as_f64().unwrap() - 0.5).abs() < 1e-3);
         assert!((v["left"].as_f64().unwrap() - 10.0).abs() < 1e-6 && (v["right"].as_f64().unwrap() - 7.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn alt_shift_click_skips_existing_points_dropped_presses_and_double_click_dialogs() {
+        let (d, _) = doc_line();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let alt_shift = Mods { alt: true, shift: true, ..Default::default() };
+        let none = Mods::default();
 
         // On an existing (or discontinuous) width point's t, Alt+Shift+Click does not overwrite or collapse it.
         let (mut d_disc, did) = doc_line();
@@ -1307,6 +1326,14 @@ mod tests {
         t.pointer(&c3, &ev(PointerKind::Down, 175.0, 200.0, alt_shift));
         assert!(t.drop_press(&c3).is_empty());
         assert!(t.pointer(&c3, &ev(PointerKind::Up, 175.0, 200.0, alt_shift)).is_empty());
+        assert_eq!(t.selected_indices(&c3, id3), vec![1]);
+
+        // A fast second Alt+Shift click (DoubleClick) keeps the newly added point selected and opens no dialog.
+        assert!(t.pointer(&c, &ev(PointerKind::DoubleClick, 150.0, 200.5, alt_shift)).is_empty());
+        let mut t = WidthTool { selected: Some((id3, vec![0.25])), ..Default::default() };
+        assert!(t.pointer(&c3, &ev(PointerKind::Down, 150.0, 200.0, alt_shift)).is_empty());
+        assert!(t.pointer(&c3, &ev(PointerKind::Up, 150.0, 200.0, alt_shift)).is_empty());
+        assert!(t.pointer(&c3, &ev(PointerKind::DoubleClick, 150.0, 200.0, alt_shift)).is_empty());
         assert_eq!(t.selected_indices(&c3, id3), vec![1]);
     }
 }
