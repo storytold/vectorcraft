@@ -13653,6 +13653,26 @@ fn type_in_an_envelope_keeps_its_text_variable() {
     }
 }
 
+#[test]
+fn type_grouped_inside_an_envelope_warns_that_its_binding_is_omitted() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        let text = content.pop().expect("the envelope contains a text object");
+        let text_id = text.id;
+        content.push(Arc::new(Node::group(doc.alloc_id(), vec![text])));
+        let mut doc = alone(envelope);
+        doc.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+        doc.variables.bind(text_id, "name");
+
+        let (_, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(!warnings.iter().any(|warning| warning == writer::ENVELOPES), "editing {editing}: {warnings:?}");
+        assert!(warnings.iter().any(|warning| warning == writer::BINDINGS), "editing {editing}: {warnings:?}");
+    }
+}
+
 /// A top object over (30, 10)-(170, 90) whose top side is `top` straight segments, falling and
 /// rising by 10 pt between its anchors, and whose other sides are one straight segment each.
 fn uneven_top_object(top: usize) -> kurbo::BezPath {
