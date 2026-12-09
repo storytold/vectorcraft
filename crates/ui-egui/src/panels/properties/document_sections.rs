@@ -24,35 +24,27 @@ use crate::panels::transform;
 /// Appearance fill and stroke, the view's rulers, grids, guides and snapping, the keyboard
 /// increment and Scale Strokes & Effects, and Quick Actions.
 ///
-/// The body of every section but Appearance shows in a `MemoView` keyed on what it reads, so a
-/// frame that changes none of it replays the body. What a body picks comes back through an `Outbox`
-/// and runs after its section.
+/// Every section but Appearance shows in a `MemoView` keyed on what it reads, header and body together,
+/// so a frame that changes none of it replays the whole section. What a section picks comes back
+/// through an `Outbox` and runs after it.
 pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     let lang = crate::i18n::current();
     let units = app.session.general_unit();
     let unit = Unit::ALL.iter().position(|u| *u == units).unwrap_or(usize::MAX);
     let artboards = app.session.active().map_or(0, |d| d.doc.artboards.len());
     let mut picked_units = Vec::new();
-    super::section(tl!("Document")).show(ui, |ui, _| {
-        let document = DocumentProps { unit, units, artboards, lang, picked: Outbox::new(&mut picked_units) };
-        let _ = MemoView::new("properties-document", document, document_body).show(ui);
-    });
+    let document = DocumentProps { unit, units, artboards, lang, picked: Outbox::new(&mut picked_units) };
+    memoized("properties-document", document, document_section, ui);
     if let Some(u) = picked_units.pop() {
         app.run("document.setUnits", json!({ "units": u.label() })).ok();
     }
     super::section(tl!("Appearance")).show(ui, |ui, _| super::appearance_section::fill_stroke_rows(app, ui));
-    super::section(tl!("Rulers & Grids")).show(ui, |ui, _| {
-        let _ = MemoView::new("properties-rulers", Language { lang }, rulers_body).show(ui);
-    });
-    super::section(tl!("Guides")).show(ui, |ui, _| {
-        let _ = MemoView::new("properties-guides", Language { lang }, guides_body).show(ui);
-    });
+    memoized("properties-rulers", Language { lang }, rulers_section, ui);
+    memoized("properties-guides", Language { lang }, guides_section, ui);
     let mut snaps = Vec::new();
     let (point, grid) = (app.ui.view.snap_to_point, app.ui.view.snap_to_grid);
-    super::section(tl!("Snap Options")).show(ui, |ui, _| {
-        let snap = SnapProps { point, grid, lang, picked: Outbox::new(&mut snaps) };
-        let _ = MemoView::new("properties-snap", snap, snap_body).show(ui);
-    });
+    let snap = SnapProps { point, grid, lang, picked: Outbox::new(&mut snaps) };
+    memoized("properties-snap", snap, snap_section, ui);
     for command in snaps {
         app.run(command, json!({})).ok();
     }
@@ -62,11 +54,9 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     let unit = Unit::ALL.iter().position(|u| *u == general).unwrap_or(usize::MAX);
     let (increment, scale) = (app.session.prefs.keyboard_increment, app.session.prefs.scale_strokes);
     let (bare_points, lengths) = (app.session.prefs.numbers_without_units_are_points, crate::canvas::rulers::general_lengths(app));
-    super::section(tl!("Preferences")).show(ui, |ui, _| {
-        let picked = Outbox::new(&mut prefs);
-        let preferences = PreferencesProps { increment, unit, bare_points, lengths, scale, lang, picked };
-        let _ = MemoView::new("properties-preferences", preferences, preferences_body).show(ui);
-    });
+    let picked = Outbox::new(&mut prefs);
+    let preferences = PreferencesProps { increment, unit, bare_points, lengths, scale, lang, picked };
+    memoized("properties-preferences", preferences, preferences_section, ui);
     for pick in prefs {
         match pick {
             PreferencePick::Increment(event) => {
@@ -79,9 +69,50 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
             PreferencePick::ScaleStrokes(on) => transform::set_pref(app, "scaleStrokes", on),
         }
     }
-    super::section(tl!("Quick Actions")).show(ui, |ui, _| {
-        let _ = MemoView::new("properties-quick-actions", Language { lang }, quick_actions_body).show(ui);
-    });
+    memoized("properties-quick-actions", Language { lang }, quick_actions_section, ui);
+}
+
+/// Shows `section` in a `MemoView` with `id`, keyed on `props`. A section scrolled out of view still runs or replays, so
+/// its controls keep their focus stops and accessibility nodes. Tests can show it directly instead, to compare where
+/// the memoized sections land with where direct ones do.
+fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
+    #[cfg(test)]
+    if tests::shown_directly() {
+        let mut props = props;
+        section(&mut props, ui);
+        return;
+    }
+    let _ = MemoView::new(id, props, section).shown_out_of_view().show(ui);
+}
+
+/// The Document section: its header and [`document_body`].
+fn document_section(p: &mut DocumentProps<'_>, ui: &mut Ui) {
+    super::section(tl!("Document")).show(ui, |ui, _| document_body(p, ui));
+}
+
+/// The Rulers & Grids section: its header and [`rulers_body`].
+fn rulers_section(p: &mut Language, ui: &mut Ui) {
+    super::section(tl!("Rulers & Grids")).show(ui, |ui, _| rulers_body(p, ui));
+}
+
+/// The Guides section: its header and [`guides_body`].
+fn guides_section(p: &mut Language, ui: &mut Ui) {
+    super::section(tl!("Guides")).show(ui, |ui, _| guides_body(p, ui));
+}
+
+/// The Snap Options section: its header and [`snap_body`].
+fn snap_section(p: &mut SnapProps<'_>, ui: &mut Ui) {
+    super::section(tl!("Snap Options")).show(ui, |ui, _| snap_body(p, ui));
+}
+
+/// The Preferences section: its header and [`preferences_body`].
+fn preferences_section(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
+    super::section(tl!("Preferences")).show(ui, |ui, _| preferences_body(p, ui));
+}
+
+/// The Quick Actions section: its header and [`quick_actions_body`].
+fn quick_actions_section(p: &mut Language, ui: &mut Ui) {
+    super::section(tl!("Quick Actions")).show(ui, |ui, _| quick_actions_body(p, ui));
 }
 
 /// What a section that reads only command states reads besides them: the interface language of its labels.
@@ -246,6 +277,63 @@ mod tests {
 
     fn runs() -> u64 {
         SECTION_RUNS.with(std::cell::Cell::get)
+    }
+
+    thread_local! {
+        /// This thread shows the memoized sections directly, outside their `MemoView`s.
+        static DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn shown_directly() -> bool {
+        DIRECT.with(std::cell::Cell::get)
+    }
+
+    /// The runs of text the whole Properties panel paints with nothing selected, after idle frames that replay the
+    /// memoized sections, with the sections shown in their `MemoView`s or, with `direct`, directly.
+    fn panel_texts(direct: bool) -> Vec<(String, egui::Rect)> {
+        DIRECT.with(|d| d.set(direct));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, super::super::show);
+        panel.frame();
+        let before = runs();
+        panel.frame();
+        panel.frame();
+        if !direct {
+            assert_eq!(runs(), before, "the last frames replay the memoized sections");
+        }
+        let texts = panel.texts();
+        DIRECT.with(|d| d.set(false));
+        texts
+    }
+
+    /// Whole sections shown in `MemoView`s, header and body, land where the same sections shown directly do under the
+    /// app's `SectionRhythm::Spaced` and `QuietHeader::Heads`: the Document section under the panel's heading draws no
+    /// rule above it, and each later section keeps the stack's gap.
+    #[test]
+    fn memoized_sections_land_where_direct_ones_do() {
+        let direct = panel_texts(true);
+        for heading in ["Document", "Rulers & Grids", "Guides", "Snap Options", "Preferences", "Quick Actions", "Snap to Point"] {
+            assert!(direct.iter().any(|(text, _)| text == heading), "the panel shows {heading:?}: {direct:?}");
+        }
+        let memoized = panel_texts(false);
+        assert_eq!(memoized, direct, "memoized sections land where direct ones do");
+    }
+
+    /// In a panel too short for every section, the sections below the fold still register their controls, so Tab
+    /// and a screen reader reach them before the panel scrolls.
+    #[test]
+    fn sections_below_the_fold_keep_their_controls() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, super::super::show);
+        panel.room(egui::vec2(300.0, 200.0));
+        panel.frame();
+        panel.frame();
+        for name in ["Keyboard Increment", "Scale Strokes & Effects", "Snap to Grid"] {
+            assert!(panel.shows(name), "the panel registers {name:?} below the fold");
+            assert!(panel.rect(name).top() > 200.0, "{name:?} is below the fold of a 200 pt panel");
+        }
     }
 
     #[test]

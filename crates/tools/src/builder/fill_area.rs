@@ -2,9 +2,9 @@
 //! closed path of that area with the current fill and stroke (`shapeBuilder.copyRegion`). The
 //! paths around the area stay as they are, and nothing needs to be selected.
 
-use vectorcraft_geom::kurbo::ParamCurveDeriv;
-use vectorcraft_geom::path::segment_bounds;
-use vectorcraft_geom::{ParamCurve, PathSeg};
+use craft_geom::kurbo::ParamCurveDeriv;
+use craft_geom::path::segment_bounds;
+use craft_geom::{ParamCurve, PathSeg};
 
 use super::lookup::path_contains;
 use super::*;
@@ -76,7 +76,7 @@ fn meet(a: &Rect, b: &Rect) -> bool {
 /// (`bez`), and the box (`zone`) its outline reaches with the gap.
 struct Reach<'a> {
     face: &'a PathData,
-    bez: &'a vectorcraft_geom::kurbo::BezPath,
+    bez: &'a craft_geom::kurbo::BezPath,
     zone: Rect,
     /// How close (pt) to the outline a path may come and still change the area: the gap and
     /// [`CONTACT`].
@@ -91,7 +91,7 @@ struct Reach<'a> {
 fn cuts(path: &PathData, area: &Reach, budget: &mut usize) -> bool {
     let bez = path.to_bezpath();
     let cost = area.face.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>().max(1);
-    vectorcraft_geom::kurbo::segments(bez.elements().iter().copied()).any(|seg| segment_cuts(seg, area, cost, budget, 0))
+    craft_geom::kurbo::segments(bez.elements().iter().copied()).any(|seg| segment_cuts(seg, area, cost, budget, 0))
 }
 
 /// How many times [`segment_cuts`] halves a segment: a piece of 1/2^24 of a segment near the area
@@ -205,7 +205,7 @@ const MASK_SIDE: f64 = 1e-4;
 /// holds `p`. A piece on the outline ([`ON_MASK`]) shows when the filled area lies on one side of
 /// it ([`MASK_SIDE`]), so every side of a square clipped by the same square shows, and an outline
 /// of the mask that bounds no filled area (two copies of one outline under even-odd) hides it.
-fn shows_through(mask: &PathData, rule: FillRule, p: Point, dir: vectorcraft_geom::Vec2) -> bool {
+fn shows_through(mask: &PathData, rule: FillRule, p: Point, dir: craft_geom::Vec2) -> bool {
     if !mask.nearest(p).is_some_and(|(.., d)| d <= ON_MASK) {
         return path_contains(mask, rule, p);
     }

@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
+use craft_geom::{Anchor, AnchorKind, FillRule, PathData, SubPath};
 use kurbo::{ParamCurve, Point, Rect, Shape as _};
-use vectorcraft_geom::{Anchor, AnchorKind, FillRule, PathData, SubPath};
 use vectorcraft_pathops::*;
 
 const NZ: FillRule = FillRule::NonZero;
@@ -370,7 +370,7 @@ fn offset_of_an_open_path_whose_ends_meet_is_the_closed_shape_offset() {
     // A curved outline: the last anchor's in-handle shapes the closing curve.
     let mut sp = circle(0.0, 0.0, 10.0).subpaths.remove(0);
     let first = sp.anchors[0];
-    sp.anchors.push(vectorcraft_geom::Anchor::with_handles(first.p, first.h_in, first.p));
+    sp.anchors.push(craft_geom::Anchor::with_handles(first.p, first.h_in, first.p));
     sp.anchors[0].h_in = first.p;
     sp.closed = false;
     let o = offset_path(&PathData::single(sp), 3.0, Join::Round, 4.0);
@@ -738,6 +738,8 @@ fn simplify_levels_and_auto_simplify() {
 #[test]
 fn smooth_rounds_corners() {
     let s = smooth(&rect(0.0, 0.0, 10.0, 10.0), 1.0);
+    // The four corners stay, each made smooth.
+    assert_eq!(s.anchor_count(), 4, "{s:?}");
     assert!(s.anchors().all(|(_, _, a)| a.has_in() && a.has_out()));
     let same = smooth(&rect(0.0, 0.0, 10.0, 10.0), 0.0);
     assert_eq!(same, rect(0.0, 0.0, 10.0, 10.0));
@@ -793,7 +795,7 @@ fn smooth_level_0_keeps_a_closed_paths_start_corner_within_tolerance() {
         .map(|i| {
             let (p, d_out) = at(f64::from(i) * step);
             let d_in = if i == 0 { at(1.5 * PI).1 } else { d_out };
-            vectorcraft_geom::Anchor::with_handles(p, p - d_in * (step / 3.0), p + d_out * (step / 3.0))
+            craft_geom::Anchor::with_handles(p, p - d_in * (step / 3.0), p + d_out * (step / 3.0))
         })
         .collect();
     let p = PathData::single(SubPath::new(anchors, true));
@@ -959,7 +961,7 @@ fn grid_split() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "benchmark: prints how long Unite takes on 1000 circles; run by hand with --ignored"]
 fn timing_unite_1000_circles() {
     let mut seed = 0x1234_5678_u64;
     let mut rnd = || {
@@ -971,13 +973,13 @@ fn timing_unite_1000_circles() {
     let circles: Vec<Shape> = (0..1000).map(|i| shape(circle(rnd() * 1000.0, rnd() * 1000.0, 5.0 + rnd() * 30.0), i)).collect();
     let t = std::time::Instant::now();
     let r = pathfinder(PathfinderOp::Unite, &circles);
+    assert_eq!(r.len(), 1, "Unite gives one compound shape");
     println!("unite 1000 circles: {} ms, {} anchors", t.elapsed().as_millis(), r[0].path.anchor_count());
-    assert!(!r.is_empty());
 }
 
 #[test]
 fn remove_anchor_refits_the_curve_round_it() {
-    use vectorcraft_geom::Anchor;
+    use craft_geom::Anchor;
     let (p0, p3) = (Point::new(0.0, 0.0), Point::new(100.0, 0.0));
     let original =
         SubPath::new(vec![Anchor::with_handles(p0, p0, Point::new(30.0, 80.0)), Anchor::with_handles(p3, Point::new(70.0, 80.0), p3)], false);

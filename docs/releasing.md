@@ -61,7 +61,7 @@ the host Flatpak interface, and read-only access to the shared version choices.
 | Linux riscv64 | `vectorcraft-<v>-linux-riscv64.tar.gz` (cross-compiled, glibc >= 2.39; CLI smoke-tested under QEMU) | `ubuntu-24.04` |
 | Linux AppImage updates | `vectorcraft-<v>-linux-{x86_64,aarch64}.AppImage.zsync` | with the AppImages |
 | Flatpak x86_64, aarch64 | `vectorcraft-<v>-linux-{x86_64,aarch64}.flatpak` | `ubuntu-24.04`, `ubuntu-24.04-arm` (repackages the Linux tarball) |
-| FreeBSD 14 x86_64 | `vectorcraft-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 14.3 VM on `ubuntu-latest` |
+| FreeBSD 15.1+ x86_64 | `vectorcraft-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 15.1 VM on `ubuntu-latest` |
 | Web | `vectorcraft-web-<v>.zip`, a static site (see [`packaging/web/README.md`](../packaging/web/README.md)) | `ubuntu-latest` |
 
 `vectorcraft --version` and `vectorcraft-cli --version` print the version from `Cargo.toml`.
@@ -170,10 +170,14 @@ to the target triple, so host build scripts aren't affected.
 AppStream metainfo, the MIME type for VectorCraft documents, the icons and the licence files.
 
 **Document types.** The desktop entry's `MimeType` lists every format File › Open reads but PSD,
-PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF and HP-GL, so file managers list VectorCraft under Open With for them.
+PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, CDR, CMX, PICT and
+`.pcraft`, so file managers list VectorCraft under Open With for them. DWG drawings and HP-GL plot
+files are listed too.
 `ai.storyteller.vectorcraft.mime.xml` declares the types that shared-mime-info lacks: VectorCraft
-documents and templates, `.ait` templates and Affinity files (`application/x-affinity`). An `.af`
-file gets the Affinity type by its content, and `.afdesign` and `.afpub` files by their extension.
+documents and templates, `.ait` templates, Affinity files (`application/x-affinity`), `.dws` and
+`.dwt` DWG files (subtypes of `image/vnd.dwg`), and `.plt`, `.hgl` and `.hpg` HP-GL plot files
+(`application/x-hpgl-plot`, a subtype of `application/vnd.hp-hpgl`). An `.af` file gets the
+Affinity type by its content, and `.afdesign` and `.afpub` files by their extension.
 A test keeps both files in step with the engine's `OPEN_EXTS`.
 
 The jobs run on `ubuntu-22.04`, the oldest GitHub-hosted image, so the binaries only need
@@ -221,8 +225,8 @@ keeps the runtime and sandbox permissions of the two manifests identical.
 
 ### FreeBSD
 
-GitHub has no FreeBSD runners, so the job builds in a FreeBSD 14.3 VM on `ubuntu-latest` (the same
-image as `.github/workflows/freebsd.yml`). `packaging/freebsd/package.sh` writes a
+The shared release workflow builds in a FreeBSD 15.1 VM on `ubuntu-latest`.
+Prebuilt archives target FreeBSD 15.1 or newer, not FreeBSD 14.x. `packaging/freebsd/package.sh` writes a
 `/usr/local`-style tree; users install it with
 `tar -xzf vectorcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`.
 

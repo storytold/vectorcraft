@@ -1,0 +1,267 @@
+//! A drawing's bitmaps as embedded images: RGB and gray pixels as PNG, opaque CMYK pixels of at
+//! most [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] as a CMYK TIFF that keeps their inks and other
+//! CMYK pixels as sRGB, Lab pixels as sRGB, and 1-bit pixels as a two-color PNG in the colors the
+//! object gives them, with clear pixels where it gives none.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use craft_cdr::model::{self as cd, Pixels, Raster};
+use kurbo::{Affine, Point};
+use vectorcraft_color::Color;
+use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
+
+use super::shapes::{Builder, affine, blend};
+use crate::Result;
+use crate::cmd::fileio::load::{RasterImage, as_png, err, stored};
+
+/// The colors of a 1-bit bitmap's foreground and background pixels as 8-bit sRGB, `None` for
+/// clear pixels; both `None` for a bitmap of another color model.
+type MonoColors = [Option<[u8; 3]>; 2];
+
+/// Bitmaps already stored, by the address of their pixels and the colors of their 1-bit pixels:
+/// the pixels kept alive, and the image's key and size, or `None` when it could not be stored.
+pub(super) type Stored = HashMap<(usize, MonoColors), (Arc<Raster>, Option<(String, u32, u32)>)>;
+
+impl Builder {
+    /// Bitmap `img` placed by `to_doc`, as an image of the document; `None` when it shows no
+    /// pixels, lies past the document's range or can't be stored, the last two counted for the
+    /// warning that names left-out bitmaps.
+    /// Objects that show the same pixels in the same colors share one stored image.
+    pub(super) fn image(&mut self, img: &cd::Image, to_doc: Affine) -> Option<Arc<Node>> {
+        let r = &img.raster;
+        let xf = to_doc * affine(&img.matrix);
+        let (w, h) = (f64::from(r.width), f64::from(r.height));
+        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| xf * Point::new(x, y));
+        if !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD) {
+            self.bitmaps_left_out += 1;
+            return None;
+        }
+        let colors: MonoColors = match (&r.pixels, &img.mono) {
+            (Pixels::Mono(_), Some(m)) => [m.foreground.as_ref().map(rgb8), m.background.as_ref().map(rgb8)],
+            // A 1-bit bitmap without colors shows black on white, as one with no fill or outline does.
+            (Pixels::Mono(_), None) => [Some([0; 3]), Some([255; 3])],
+            _ => [None, None],
+        };
+        if matches!(r.pixels, Pixels::Mono(_)) && colors == [None, None] {
+            return None;
+        }
+        let key = (Arc::as_ptr(r) as usize, colors);
+        let found = match self.bitmaps.get(&key) {
+            Some((_, found)) => found.clone(),
+            None => {
+                let found = match raster(r, colors) {
+                    Ok(RasterImage { key, blob, width, height, .. }) => {
+                        self.doc.images.insert(key.clone(), blob);
+                        Some((key, width, height))
+                    }
+                    Err(_) => None,
+                };
+                self.bitmaps.insert(key, (Arc::clone(r), found.clone()));
+                found
+            }
+        };
+        let Some((key, width, height)) = found else {
+            self.bitmaps_left_out += 1;
+            return None;
+        };
+        let image = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        n.opacity = if img.opacity.is_finite() { img.opacity.clamp(0.0, 1.0) } else { 1.0 };
+        n.blend = blend(img.blend);
+        Some(Arc::new(n))
+    }
+}
+
+/// Color `c` of a 1-bit bitmap's pixels as 8-bit sRGB, converted as a fill of that color is shown.
+fn rgb8(c: &cd::Color) -> [u8; 3] {
+    let color = match c {
+        cd::Color::Rgb([r, g, b]) => Color::rgb(*r, *g, *b),
+        cd::Color::Cmyk([c, m, y, k]) => Color::cmyk(*c, *m, *y, *k),
+        cd::Color::Gray(k) => Color::Gray { k: *k },
+        cd::Color::Registration => Color::cmyk(1.0, 1.0, 1.0, 1.0),
+        cd::Color::Spot { tint, look, .. } => look.map_or(Color::BLACK, |[r, g, b]| Color::rgb(r, g, b)).tinted(tint.clamp(0.0, 1.0)),
+    };
+    let [r, g, b, _] = color.to_rgba8(1.0);
+    [r, g, b]
+}
+
+/// Pixels `r` stored for embedding, 1-bit pixels in `colors`. Fails when the pixels as RGBA would
+/// pass [`vectorcraft_doc::MAX_RASTER_ALLOC`], the limit images are drawn within, or when
+/// their buffers don't match their size.
+fn raster(r: &Raster, colors: MonoColors) -> Result<RasterImage> {
+    let (w, h) = (r.width, r.height);
+    let count = u64::from(w) * u64::from(h);
+    if count == 0 || count.saturating_mul(4) > vectorcraft_doc::MAX_RASTER_ALLOC {
+        return Err(err(format!("a bitmap of {w} × {h} pixels is too large to draw")));
+    }
+    let n = count as usize;
+    let alpha = match &r.alpha {
+        Some(a) if a.len() != n => return Err(err("the bitmap's transparency doesn't match its size")),
+        a => a.as_deref(),
+    };
+    let samples = |per: usize, len: usize| if len == n * per { Ok(()) } else { Err(err("the bitmap's pixels don't match its size")) };
+    let bad = || err("the bitmap's pixels don't match its size");
+    match &r.pixels {
+        Pixels::Rgb(px) => {
+            samples(3, px.len())?;
+            match alpha {
+                None => as_png(image::RgbImage::from_raw(w, h, px.clone()).ok_or_else(bad)?, None, None),
+                Some(a) => as_png(image::RgbaImage::from_raw(w, h, with_alpha(px.as_chunks::<3>().0, a)).ok_or_else(bad)?, None, None),
+            }
+        }
+        Pixels::Gray(px) => {
+            samples(1, px.len())?;
+            match alpha {
+                None => as_png(image::GrayImage::from_raw(w, h, px.clone()).ok_or_else(bad)?, None, None),
+                Some(a) => {
+                    let pairs = px.iter().zip(a).flat_map(|(&g, &a)| [g, a]).collect();
+                    as_png(image::GrayAlphaImage::from_raw(w, h, pairs).ok_or_else(bad)?, None, None)
+                }
+            }
+        }
+        Pixels::Lab(px) => {
+            samples(3, px.len())?;
+            let rgb: Vec<[u8; 3]> = px.as_chunks::<3>().0.iter().map(lab_rgb8).collect();
+            rgb_png(w, h, &rgb, alpha)
+        }
+        Pixels::Cmyk(px) => {
+            samples(4, px.len())?;
+            // Opaque inks are kept as they are; with transparency, or past the size kept as
+            // inks, the pixels become sRGB in the active color settings.
+            if alpha.is_none() && count <= vectorcraft_doc::cmyk::MAX_CMYK_PIXELS {
+                let inks = vectorcraft_doc::cmyk::Inks::new(w, h, px.clone()).ok_or_else(bad)?;
+                let tiff = ImageBlob::cmyk_tiff(&inks).ok_or_else(|| err("the bitmap's inks couldn't be stored"))?;
+                return stored(Arc::unwrap_or_clone(tiff.bytes), "image/tiff", (w, h), None);
+            }
+            let cms = vectorcraft_color::cms::active();
+            let rgb: Vec<[u8; 3]> = px
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| cms.cmyk_to_srgb(c.map(|v| f32::from(v) / 255.0), false).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+                .collect();
+            rgb_png(w, h, &rgb, alpha)
+        }
+        Pixels::Mono(bits) => {
+            let row = (w as usize).div_ceil(8);
+            if bits.len() != row * h as usize {
+                return Err(bad());
+            }
+            // 0 a foreground pixel, 1 a background pixel, as the PNG's palette index.
+            let index = |x: usize, y: usize| bits.get(y * row + x / 8).map_or(0, |b| (b >> (7 - x % 8)) & 1);
+            match alpha {
+                None => {
+                    let [fg, bg] = colors;
+                    let transparent = if fg.is_none() {
+                        Some(0)
+                    } else if bg.is_none() {
+                        Some(1)
+                    } else {
+                        None
+                    };
+                    let palette = vec![fg.unwrap_or_default(), bg.unwrap_or_default()];
+                    let indices = (0..h as usize).flat_map(|y| (0..w as usize).map(move |x| (x, y))).map(|(x, y)| index(x, y)).collect();
+                    let img = vectorcraft_render::encode::quantize::Indexed { width: w, height: h, palette, transparent, indices };
+                    let png = vectorcraft_render::encode::png::encode_indexed(&img, &Default::default()).map_err(err)?;
+                    stored(png, "image/png", (w, h), None)
+                }
+                Some(a) => {
+                    let rgba: Vec<u8> = (0..h as usize)
+                        .flat_map(|y| (0..w as usize).map(move |x| (x, y)))
+                        .zip(a)
+                        .flat_map(|((x, y), &a)| match colors.get(usize::from(index(x, y))).copied().flatten() {
+                            Some([r, g, b]) => [r, g, b, a],
+                            None => [0; 4],
+                        })
+                        .collect();
+                    as_png(image::RgbaImage::from_raw(w, h, rgba).ok_or_else(bad)?, None, None)
+                }
+            }
+        }
+    }
+}
+
+/// A Lab pixel (L\* from 0 to 100 as 0 to 255, then a\* and b\* plus 128) as 8-bit sRGB.
+fn lab_rgb8(&[l, a, b]: &[u8; 3]) -> [u8; 3] {
+    let lab = vectorcraft_color::cms::Lab::new(f32::from(l) * 100.0 / 255.0, f32::from(a) - 128.0, f32::from(b) - 128.0);
+    vectorcraft_color::cms::lab::lab_to_srgb(lab).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// `rgb` with alpha `a`, 4 bytes a pixel.
+fn with_alpha(rgb: &[[u8; 3]], a: &[u8]) -> Vec<u8> {
+    rgb.iter().zip(a).flat_map(|(&[r, g, b], &a)| [r, g, b, a]).collect()
+}
+
+/// sRGB pixels `rgb`, with alpha `alpha` when given, as a PNG.
+fn rgb_png(w: u32, h: u32, rgb: &[[u8; 3]], alpha: Option<&[u8]>) -> Result<RasterImage> {
+    let bad = || err("the bitmap's pixels don't match its size");
+    match alpha {
+        None => as_png(image::RgbImage::from_raw(w, h, rgb.as_flattened().to_vec()).ok_or_else(bad)?, None, None),
+        Some(a) => as_png(image::RgbaImage::from_raw(w, h, with_alpha(rgb, a)).ok_or_else(bad)?, None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoded(img: &RasterImage) -> image::RgbaImage {
+        image::load_from_memory(&img.blob.bytes).unwrap().to_rgba8()
+    }
+
+    fn raster_of(pixels: Pixels, alpha: Option<Vec<u8>>) -> Raster {
+        Raster { width: 2, height: 1, pixels, alpha }
+    }
+
+    /// Lab pixels become their sRGB colors: L* 100 with neutral a* and b* is white, L* 0 black.
+    #[test]
+    fn lab_pixels_become_srgb() {
+        let img = raster(&raster_of(Pixels::Lab(vec![255, 128, 128, 0, 128, 128]), None), [None, None]).unwrap();
+        let px: Vec<[u8; 4]> = decoded(&img).pixels().map(|p| p.0).collect();
+        assert_eq!(px, [[255, 255, 255, 255], [0, 0, 0, 255]]);
+    }
+
+    /// Opaque CMYK pixels are stored compressed as a CMYK TIFF that keeps their inks.
+    #[test]
+    fn opaque_cmyk_pixels_keep_their_inks_compressed() {
+        let r = Raster { width: 64, height: 64, pixels: Pixels::Cmyk([10, 20, 30, 40].repeat(64 * 64)), alpha: None };
+        let img = raster(&r, [None, None]).unwrap();
+        assert_eq!(img.blob.mime, "image/tiff");
+        assert!(img.blob.bytes.len() < 64 * 64 * 4, "{} bytes", img.blob.bytes.len());
+        let inks = img.blob.cmyk().unwrap();
+        assert_eq!((inks.width, inks.height), (64, 64));
+        assert!(inks.data.as_chunks::<4>().0.iter().all(|c| *c == [10, 20, 30, 40]));
+    }
+
+    /// With transparency, CMYK pixels become sRGB that keeps their alpha; no ink is white.
+    #[test]
+    fn transparent_cmyk_pixels_become_srgb_with_their_alpha() {
+        let img = raster(&raster_of(Pixels::Cmyk(vec![0; 8]), Some(vec![255, 0])), [None, None]).unwrap();
+        assert_eq!(img.blob.mime, "image/png");
+        let px: Vec<[u8; 4]> = decoded(&img).pixels().map(|p| p.0).collect();
+        assert_eq!(px[0], [255, 255, 255, 255]);
+        assert_eq!(px[1][3], 0);
+    }
+
+    /// A transparent 1-bit bitmap shows each pixel in its color at the pixel's alpha, and pixels of
+    /// a color the object gives none of stay clear.
+    #[test]
+    fn transparent_1_bit_pixels_combine_their_color_and_alpha() {
+        let r = raster_of(Pixels::Mono(vec![0b0100_0000]), Some(vec![128, 255]));
+        let img = raster(&r, [Some([10, 20, 30]), None]).unwrap();
+        let px: Vec<[u8; 4]> = decoded(&img).pixels().map(|p| p.0).collect();
+        assert_eq!(px, [[10, 20, 30, 128], [0, 0, 0, 0]]);
+    }
+
+    /// Pixels or transparency that don't match the bitmap's size are refused, and so is a bitmap
+    /// too large to draw.
+    #[test]
+    fn mismatched_and_oversized_bitmaps_are_refused() {
+        assert!(raster(&raster_of(Pixels::Rgb(vec![0; 5]), None), [None, None]).is_err());
+        assert!(raster(&raster_of(Pixels::Gray(vec![0; 2]), Some(vec![0; 3])), [None, None]).is_err());
+        assert!(raster(&raster_of(Pixels::Mono(vec![0; 2]), None), [Some([0; 3]), None]).is_err());
+        let huge = Raster { width: u32::MAX, height: u32::MAX, pixels: Pixels::Gray(Vec::new()), alpha: None };
+        assert!(raster(&huge, [None, None]).is_err());
+    }
+}

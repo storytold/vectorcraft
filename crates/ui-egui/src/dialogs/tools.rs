@@ -1,8 +1,8 @@
 //! Dialogs a tool click opens: shape sizes, transform values, graph size and data, flare options,
 //! artboard options and the gradient stop popover.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_geom::Point;
 
 use super::shapes::Click;
 use super::{artboard_options, command, flare_options, gradient_stop, shapes, transform};
