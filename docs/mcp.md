@@ -12082,7 +12082,7 @@ Documents) shows one document under its tab again and returns `{tiled: false}`. 
 `window.arrange.floatInWindow` (Window › Arrange › Float in Window) moves the current document
 out of the tab strip into a floating window of its own, `window.arrange.floatAllInWindows` (Float All in Windows) does
 so for every tabbed document, and `window.arrange.cascade` (Cascade) floats every document and stacks the windows 30 pt
-apart from the upper left of the document area; each returns `{floating}`, the floating documents' indices. On the
+apart from the upper left of the document area (the upper right in a right-to-left interface); each returns `{floating}`, the floating documents' indices. On the
 desktop each window is an OS window; on the web, on Wayland and while the control channel is attached (`--control`),
 it is a window inside the app's window, so `ui.click`, `ui.drag` and `ui.screenshot` reach it. The current
 document's window holds the canvas, and a press in another document's window makes its document the current one.
