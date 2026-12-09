@@ -827,3 +827,29 @@ fn a_safe_close_writes_only_through_a_temporary_file() {
     assert_eq!(names, ["s.xmp"], "no other file is made");
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// With `CLOSE_UPDATE_SAFELY`, a sidecar in the script's data folder, where the temporary file may
+/// be made, takes the packet through the temporary file, and no temporary file is left behind.
+/// On Windows the folder's real path carries the `\\?\` prefix.
+#[test]
+fn a_safe_close_in_the_data_folder_writes_the_packet() {
+    let base = folder("safedata");
+    let mut s = with_data(&base);
+    let log = logged(
+        &mut s,
+        &base,
+        &format!(
+            "var p = Folder.userData.fsName + '/d.xmp'; var f = new File(p); f.open('w'); f.write({PACKET:?}); f.close();\n\
+             var x = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_UPDATE);\n\
+             var m = x.getXMP(); m.setProperty(XMPConst.NS_DC, 'format', 'changed'); x.putXMP(m);\n\
+             try {{ x.closeFile(XMPConst.CLOSE_UPDATE_SAFELY); vc.log('closed'); }} catch (e) {{ vc.log(e.message); }} vc.log(p);"
+        ),
+    );
+    assert_eq!(log[0], json!("closed"));
+    let path = PathBuf::from(log[1].as_str().unwrap());
+    assert!(std::fs::read_to_string(&path).unwrap().contains("<dc:format>changed</dc:format>"));
+    let names: Vec<String> =
+        std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["d.xmp"], "no temporary file is left behind");
+    let _ = std::fs::remove_dir_all(base);
+}
