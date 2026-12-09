@@ -87,6 +87,7 @@ pub(crate) use raster::RASTERIZED;
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 pub(crate) use raster::{PIXEL_BUDGET, PixelEntry, linear_key};
+pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::silhouettes;
 

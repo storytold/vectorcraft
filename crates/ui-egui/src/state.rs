@@ -756,6 +756,11 @@ pub struct UiState {
     /// The Replace Font request behind the status bar's warning ([`ReplaceFontWarning`]). Not saved.
     #[serde(skip)]
     pub replace_font_warning: Option<ReplaceFontWarning>,
+    /// The last Use Profile Defaults warning or error and its [`Self::status_sets`] value. A successful retry clears
+    /// the message if the status bar still shows it.
+    /// Not saved.
+    #[serde(skip)]
+    pub profile_defaults_warning: Option<(String, u64)>,
     /// The warning a live control's last preview put in the status bar ([`crate::panels::live_run`]):
     /// the command previewed, [`Self::status_sets`] after the warning was shown, and its text. A later
     /// preview of the same command without a warning clears it while the status line still holds it.
@@ -1584,6 +1589,7 @@ impl Default for UiState {
             script_print_failure_notes: Vec::new(),
             script_print_receipt: None,
             replace_font_warning: None,
+            profile_defaults_warning: None,
             live_warning: None,
             last_find: None,
             find_action: None,

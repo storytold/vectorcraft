@@ -3125,3 +3125,27 @@ fn tool_icons_default_to_classic_and_current_survives_a_restart() {
     restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
     assert_eq!(restarted.prefs.ui_tool_icons, "classic");
 }
+
+/// User Interface › Direction is Language by default and in preferences saved before it existed. Right to Left, once
+/// set, is saved and read back by a new session; a value that is not one of the three is refused and changes nothing.
+#[test]
+fn direction_defaults_to_language_and_right_to_left_survives_a_restart() {
+    assert_eq!(Prefs::default().ui_direction, "language");
+    let older: Prefs = serde_json::from_value(json!({"interfaceLanguage": "ar"})).unwrap();
+    assert_eq!(older.ui_direction, "language");
+
+    let mut first = Session::new();
+    for bad in [json!("auto"), json!(""), json!("right"), json!(true), json!(1)] {
+        assert!(first.execute("prefs.set", &json!({"key": "uiDirection", "value": bad})).is_err(), "{bad}");
+        assert_eq!(first.prefs.ui_direction, "language", "{bad} left the preference as it was");
+    }
+    first.execute("prefs.set", &json!({"key": "uiDirection", "value": "rtl"})).unwrap();
+    let saved = first.prefs.to_json();
+    assert_eq!(saved["uiDirection"], "rtl");
+
+    let mut restarted = Session::new();
+    restarted.apply_prefs(serde_json::from_value(saved).unwrap());
+    assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiDirection"})).unwrap(), json!("rtl"));
+    restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+    assert_eq!(restarted.prefs.ui_direction, "language");
+}
