@@ -194,7 +194,7 @@ pub(crate) fn find(app: &VectorcraftApp, tool: &'static str, shown_first: bool) 
     if crate::panel_docking::tab_hidden(app) {
         return Err("Tab has hidden the toolbars: press Tab to show them");
     }
-    let home_hides_tools = crate::panel_docking::home_hides_tools_reveal(app);
+    let tools_unavailable = crate::panel_docking::tools_reveal_unavailable(app);
     let tools_shown = crate::toolbar::shown(&app.ui);
     let main = crate::toolbar::slots(app)
         .into_iter()
@@ -209,7 +209,7 @@ pub(crate) fn find(app: &VectorcraftApp, tool: &'static str, shown_first: bool) 
                 Found { target: Target::Tools, location: if shown == tool { "toolbar" } else { "flyout" }, shown: Some(shown), panel: None }
             }
         })
-        .filter(|found| !home_hides_tools || found.panel.is_some());
+        .filter(|found| tools_unavailable.is_none() || found.panel.is_some());
     if let Some(main) = main.clone().filter(|_| !shown_first || tools_shown) {
         return Ok(main);
     }
@@ -230,8 +230,8 @@ pub(crate) fn find(app: &VectorcraftApp, tool: &'static str, shown_first: bool) 
         });
     if let Some(found) = custom.or(main) {
         Ok(found)
-    } else if home_hides_tools {
-        Err("Home hides the floating Tools panel: open a document to make it visible")
+    } else if let Some(reason) = tools_unavailable {
+        Err(reason)
     } else {
         Ok(Found { target: Target::AllTools, location: "allTools", shown: None, panel: None })
     }
