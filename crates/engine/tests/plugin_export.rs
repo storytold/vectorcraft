@@ -311,7 +311,7 @@ fn a_heavy_exporter_installs_once_the_user_agrees() {
     let info = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": true})).unwrap();
     assert_eq!((info["budget"].as_str(), info["format"].as_str()), (Some("heavy"), Some("plugin.test.heavy.exporter")));
     let p = vectorcraft_plugins::registry::get(id).unwrap();
-    assert!(vectorcraft_plugins::export::limits(&p).fuel_base > vectorcraft_plugins::Limits::default().export_fuel);
+    assert_eq!(vectorcraft_plugins::export::limits(&p).fuel_base, vectorcraft_plugins::Limits::default().heavy_export_fuel);
     s.execute("plugin.remove", &json!({"id": id})).unwrap();
 }
 

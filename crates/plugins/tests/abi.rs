@@ -387,6 +387,7 @@ fn a_heavy_filter_finishes_what_a_light_one_cannot() {
     let p = Plugin::load(&heavy, Limits::default()).unwrap();
     assert_eq!((p.limits().fuel_base, p.limits().wall_time_ms), (HEAVY_FUEL, HEAVY_WALL_TIME_MS));
     assert_eq!(heavy_terms(Kind::Filter), (5, 20));
+    assert_eq!(heavy_terms(Kind::Exporter), (5, 10));
     assert_eq!(p.run(INPUT.as_bytes(), b"{}").unwrap(), INPUT.as_bytes());
 }
 
