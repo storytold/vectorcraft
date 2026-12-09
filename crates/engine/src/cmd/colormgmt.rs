@@ -973,35 +973,40 @@ pub(crate) fn apply_open_policies_choosing(
     };
     let (rgb, cmyk) = doc_profiles(d);
     let mut notes = Vec::new();
+    let dest = cms::working();
     // What each model's policy does with its profile: `None` keeps it; `Some` takes it off, after
     // converting the colors from the profile it holds. `by_choice`: the prompt's answer decided.
     let mut decide =
-        |label: &str, tag: Option<String>, working: &str, policy: Policy, by_choice: bool, kind: cms::ProfileKind| -> Option<Option<String>> {
+        |label: &str, tag: Option<String>, working: &str, policy: Policy, by_choice: bool, kind: cms::ProfileKind| -> Option<Option<cms::Cms>> {
             let tag = tag.filter(|t| t != working)?;
-            let available = cms::profile(&tag).is_some_and(|p| p.kind == kind);
+            let shown = cms::document_profile_name(&tag).unwrap_or(&tag);
             match policy {
                 Policy::PreserveEmbedded => None,
                 Policy::Off | Policy::PreserveNumbers if by_choice => {
-                    notes.push(format!("the {label} profile “{tag}” the file is tagged with was discarded, as chosen when it was opened"));
+                    notes.push(format!("the {label} profile “{shown}” the file is tagged with was discarded, as chosen when it was opened"));
                     Some(None)
                 }
                 Policy::Off | Policy::PreserveNumbers => {
                     notes.push(format!(
-                        "the {label} profile “{tag}” the file is tagged with was not used: Color Settings' {label} policy is {}",
+                        "the {label} profile “{shown}” the file is tagged with was not used: Color Settings' {label} policy is {}",
                         policy.label()
                     ));
                     Some(None)
                 }
-                Policy::Convert if available => {
-                    notes.push(format!(
-                        "the {label} colors were converted from the profile “{tag}” the file is tagged with into the working space “{working}”"
-                    ));
-                    Some(Some(tag))
-                }
-                Policy::Convert => {
-                    notes.push(format!("the {label} profile “{tag}” the file is tagged with is not available, so its colors were not converted"));
-                    None
-                }
+                Policy::Convert => match dest.with_source_profile(&tag, kind) {
+                    Ok(source) => {
+                        notes.push(format!(
+                            "the {label} colors were converted from the profile “{shown}” the file is tagged with into the working space “{working}”"
+                        ));
+                        Some(Some(source))
+                    }
+                    Err(_) => {
+                        notes.push(format!(
+                            "the {label} profile “{shown}” the file is tagged with is not available, so its colors were not converted"
+                        ));
+                        None
+                    }
+                },
             }
         };
     let rgb_do = decide("RGB", rgb, &working.rgb, rgb_policy, rgb_chosen, cms::ProfileKind::Rgb);
@@ -1019,15 +1024,12 @@ pub(crate) fn apply_open_policies_choosing(
     if rgb_do.is_none() && cmyk_do.is_none() {
         return Ok((notes, changed));
     }
-    let (from_rgb, from_cmyk) = (rgb_do.clone().flatten(), cmyk_do.clone().flatten());
+    let (from_rgb, from_cmyk) = (rgb_do.as_ref().and_then(|s| s.as_ref()), cmyk_do.as_ref().and_then(|s| s.as_ref()));
     if from_rgb.is_some() || from_cmyk.is_some() {
-        let source = cms::for_document(from_rgb.as_deref(), from_cmyk.as_deref());
-        let dest = cms::working();
         let intent = working.intent;
-        let (rgb_on, cmyk_on) = (from_rgb.is_some(), from_cmyk.is_some());
         let conv = |c: &Color| match c {
-            Color::Rgb { .. } if rgb_on => source.convert_into(&dest, c, intent),
-            Color::Cmyk { .. } if cmyk_on => source.convert_into(&dest, c, intent),
+            Color::Rgb { .. } => from_rgb.map_or(*c, |source| source.convert_into(&dest, c, intent)),
+            Color::Cmyk { .. } => from_cmyk.map_or(*c, |source| source.convert_into(&dest, c, intent)),
             _ => *c,
         };
         convert_colors(d, &conv);
@@ -1532,6 +1534,12 @@ fn setup_params(p: &Value, setup: &mut cms::ProofSetup, cmd: &str) -> Result<()>
         {
             return Err(bad(cmd, format!("unknown RGB profile `{name}`")));
         }
+        match &t {
+            ProofTarget::Cmyk(name) => cms::validate_profile(name, cms::ProfileKind::Cmyk),
+            ProofTarget::Rgb(name) => cms::validate_profile(name, cms::ProfileKind::Rgb),
+            _ => Ok(()),
+        }
+        .map_err(|e| bad(cmd, e.to_string()))?;
         setup.target = t;
     }
     if let Some(i) = intent_param(p, cmd)? {
@@ -1540,12 +1548,6 @@ fn setup_params(p: &Value, setup: &mut cms::ProofSetup, cmd: &str) -> Result<()>
     setup.simulate_paper = switch_or(p, "simulatePaper", setup.simulate_paper, cmd)?;
     setup.preserve_numbers = switch_or(p, "preserveNumbers", setup.preserve_numbers, cmd)?;
     setup.simulate_black = switch_or(p, "simulateBlack", setup.simulate_black, cmd)?;
-    match &setup.target {
-        ProofTarget::Cmyk(name) => cms::validate_profile(name, cms::ProfileKind::Cmyk),
-        ProofTarget::Rgb(name) => cms::validate_profile(name, cms::ProfileKind::Rgb),
-        _ => Ok(()),
-    }
-    .map_err(|e| bad(cmd, e.to_string()))?;
     Ok(())
 }
 

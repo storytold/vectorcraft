@@ -354,7 +354,9 @@ pub(super) fn pixel_region(view: &CanvasView, max_side: usize) -> Option<[i64; 4
 /// way; `Pane` hands over to the pane's own picture.
 pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, win: Win, kind: BodyKind) {
     if kind == BodyKind::Pane {
-        return super::panes::pane_picture(app, ui, space, win);
+        super::panes::pane_picture(app, ui, space, win);
+        schedule_profile_retry(ui.ctx());
+        return;
     }
     let view = space.view;
     let rect = view.rect;
@@ -376,9 +378,6 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     let plugins = (plugin_key(&mut app.canvas.plugin_keys, &app.session, st), font_key(&mut app.canvas.font_keys, &app.session, st));
     let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
     let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));
-    if let Some(delay) = vectorcraft_color::cms::installed::retry_after() {
-        ui.ctx().request_repaint_after(delay);
-    }
     // Placed documents' bitmaps are being made: draw again when they are ready.
     if vectorcraft_render::placed_document::busy() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
@@ -437,6 +436,15 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
         reproject_frame(app, &cx.painter, &at, at.rect, (key.doc, at.rotation));
     });
     RasterDisplay::painted(tl!("Artwork"), size, paint).picture().show_at(ui, rect);
+    schedule_profile_retry(ui.ctx());
+}
+
+// Drawing can discover the first failed proof device. Check after both synchronous rendering
+// and offscreen panes; render workers request a repaint when their result is ready.
+fn schedule_profile_retry(ctx: &egui::Context) {
+    if let Some(delay) = vectorcraft_color::cms::installed::retry_after() {
+        ctx.request_repaint_after(delay);
+    }
 }
 
 /// What the cached frame depends on.

@@ -384,7 +384,11 @@ fn parse_installed(path: &Path, bytes: &[u8]) -> Option<(Installed, IccProfile)>
 
 /// Whether a built-in profile has the name `name`, now or in an earlier version.
 fn builtin_name(name: &str) -> bool {
-    canonical_name(name) != name || BUILTIN_RGB.contains(&name) || BUILTIN_CMYK.contains(&name) || name == GRAY
+    canonical_name(name) != name
+        || BUILTIN_RGB.contains(&name)
+        || BUILTIN_CMYK.contains(&name)
+        || name == GRAY
+        || super::document_profile_name(name).is_some()
 }
 
 /// The installed profile `name`, read from its file the first time and then kept until

@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub use generic::GenericCmyk;
 pub use icc::IccProfile;
@@ -276,6 +277,8 @@ pub fn characterization(name: &str) -> Option<(&'static str, &'static str)> {
 }
 
 static USER: RwLock<Vec<Arc<IccProfile>>> = RwLock::new(Vec::new());
+// Collision identities resolve by name for document actions, but aren't global picker choices.
+static DOCUMENT_ALIASES: RwLock<Vec<Arc<IccProfile>>> = RwLock::new(Vec::new());
 /// Counts the profiles [`register_icc`] has registered ([`profiles_generation`]).
 static PROFILES_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -293,14 +296,26 @@ fn builtin_rgb_cache(name: &str) -> Option<Arc<IccProfile>> {
 /// A profile the user loaded, else one installed in the operating system, by name.
 fn user_profile(name: &str) -> Option<Arc<IccProfile>> {
     let loaded = USER.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).cloned();
-    loaded.or_else(|| installed::load(name).and_then(Result::ok))
+    loaded
+        .or_else(|| DOCUMENT_ALIASES.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).cloned())
+        .or_else(|| installed::load(name).and_then(Result::ok))
 }
 
 /// Whether a carried profile should defer to a builtin or a profile explicitly registered by
-/// the user. OS profiles do not take precedence over embedded bytes.
-pub fn registered_or_builtin(name: &str) -> bool {
+/// the user. Embedded bytes that differ from an OS profile need their own identity.
+fn registered_or_builtin(name: &str) -> bool {
     let name = canonical_name(name);
     BUILTIN_RGB.contains(&name) || BUILTIN_CMYK.contains(&name) || USER.read().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.name == name)
+}
+
+fn document_profile_identity(key: &str) -> Option<(&str, &str)> {
+    let (name, digest) = key.strip_suffix(')')?.rsplit_once(" (document ICC ")?;
+    (!name.is_empty() && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).then_some((name, digest))
+}
+
+/// The original description for a document-specific profile key.
+pub fn document_profile_name(key: &str) -> Option<&str> {
+    document_profile_identity(key).map(|(name, _)| name)
 }
 
 /// Resolve a profile now, including its file and usable transforms, before committing a setting.
@@ -355,7 +370,14 @@ pub fn canonical_name(name: &str) -> &str {
 /// An available profile by its current or legacy name.
 pub fn profile(name: &str) -> Option<ProfileInfo> {
     let name = canonical_name(name);
-    profiles().into_iter().find(|p| p.name == name)
+    profiles().into_iter().find(|p| p.name == name).or_else(|| {
+        DOCUMENT_ALIASES.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).map(|p| ProfileInfo {
+            name: p.name.clone(),
+            kind: p.kind,
+            builtin: false,
+            system: false,
+        })
+    })
 }
 
 /// Every profile available: built-in first, then user-loaded, then installed in the operating
@@ -392,9 +414,54 @@ pub fn register_icc(bytes: &[u8], name: Option<String>) -> Result<ProfileInfo, C
     if !p.usable() {
         return Err(CmsError::Unsupported(format!("{}: no usable transform to/from sRGB", p.name)));
     }
+    if document_profile_name(&p.name).is_some() {
+        return Err(CmsError::Unsupported("the profile name is reserved for document color profiles".into()));
+    }
     let info = ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: false };
     let mut u = USER.write().unwrap_or_else(|e| e.into_inner());
     u.retain(|x| x.name != info.name);
+    u.push(Arc::new(p));
+    drop(u);
+    clear_proof_cache();
+    PROFILES_GENERATION.fetch_add(1, Ordering::Relaxed);
+    Ok(info)
+}
+
+/// Register a native document's carried bytes without shadowing an installed profile.
+/// Built-ins and explicitly registered names retain precedence. On an OS-name collision only
+/// the document's tag changes, to a deterministic identity that native saves embed again.
+pub fn register_document_icc(bytes: &[u8], name: &str) -> Result<ProfileInfo, CmsError> {
+    if registered_or_builtin(name) {
+        return profile(name).ok_or_else(|| CmsError::UnknownProfile(name.into()));
+    }
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    let saved = document_profile_identity(name);
+    if let Some((label, recorded)) = saved
+        && recorded != digest
+    {
+        return Err(CmsError::BadProfile(format!("{label}: the embedded bytes differ from the document profile's identity")));
+    }
+    let saved_alias = saved.is_some();
+    if !saved_alias && profile(name).is_none() {
+        return register_icc(bytes, Some(name.into()));
+    }
+    if icc_bytes(name).is_ok_and(|installed| installed.as_ref() == bytes) {
+        return profile(name).ok_or_else(|| CmsError::UnknownProfile(name.into()));
+    }
+    let alias = if saved_alias { name.into() } else { format!("{name} (document ICC {digest})") };
+    // The key is reserved for carried bytes. Check the transform before recording the profile.
+    let p = IccProfile::from_bytes(Some(alias.clone()), bytes)?;
+    if p.kind == ProfileKind::Gray || !p.usable() {
+        return Err(CmsError::Unsupported(format!("{name}: no usable RGB or CMYK transform to/from sRGB")));
+    }
+    let info = ProfileInfo { name: alias.clone(), kind: p.kind, builtin: false, system: false };
+    let mut u = DOCUMENT_ALIASES.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = u.iter().find(|p| p.name == alias) {
+        if existing.bytes()? != bytes {
+            return Err(CmsError::BadProfile("the embedded profile key already names different bytes".into()));
+        }
+        return Ok(info);
+    }
     u.push(Arc::new(p));
     drop(u);
     clear_proof_cache();
@@ -409,8 +476,13 @@ pub fn unregister_icc(name: &str) -> bool {
     let mut u = USER.write().unwrap_or_else(|e| e.into_inner());
     let before = u.len();
     u.retain(|x| x.name != name);
-    let removed = u.len() != before;
+    let mut removed = u.len() != before;
     drop(u);
+    let mut aliases = DOCUMENT_ALIASES.write().unwrap_or_else(|e| e.into_inner());
+    let before = aliases.len();
+    aliases.retain(|p| p.name != name);
+    removed |= aliases.len() != before;
+    drop(aliases);
     if removed {
         clear_proof_cache();
         PROFILES_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -514,6 +586,27 @@ impl Default for Cms {
 }
 
 impl Cms {
+    /// A strict, pinned source for one color model, retaining this context's other space and
+    /// settings. Unlike `for_document`, failure never substitutes a working source profile.
+    pub fn with_source_profile(&self, name: &str, kind: ProfileKind) -> Result<Self, CmsError> {
+        let mut source = self.clone();
+        let name = canonical_name(name);
+        match kind {
+            ProfileKind::Rgb => {
+                source.rgb = rgb_space(name)?;
+                source.settings.rgb = name.into();
+            }
+            ProfileKind::Cmyk => {
+                source.cmyk = cmyk_space(name)?;
+                source.settings.cmyk = name.into();
+            }
+            ProfileKind::Gray => return Err(CmsError::Unsupported("grayscale source profiles aren't supported".into())),
+        }
+        source.identity = context_identity();
+        source.proof_space = None;
+        Ok(source)
+    }
+
     /// Profiles named by a legacy name are stored under their current name.
     pub fn new(settings: &ColorSettings) -> Result<Self, CmsError> {
         let settings = ColorSettings { rgb: canonical_name(&settings.rgb).into(), cmyk: canonical_name(&settings.cmyk).into(), ..settings.clone() };

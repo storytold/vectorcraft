@@ -70,14 +70,14 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     fields["gridColors"] = json!(st.doc.setup.grid_colors.map(|c| grid_color_entry(&c)));
     let (rgb, cmyk) = doc_profiles(&st.doc);
     fields["colorMode"] = json!(mode_id(st.doc.color_mode));
-    fields["rgbProfile"] = json!(rgb.unwrap_or_else(|| WORKING_RGB.into()));
-    fields["cmykProfile"] = json!(cmyk.unwrap_or_else(|| WORKING_CMYK.into()));
+    fields["rgbProfile"] = json!(rgb.as_deref().unwrap_or(WORKING_RGB));
+    fields["cmykProfile"] = json!(cmyk.as_deref().unwrap_or(WORKING_CMYK));
     fields["convertColors"] = json!(true);
     let (source, mode, setup) = ((st.uid, st.reverts), st.doc.color_mode, st.doc.setup.clone());
     let Value::Object(map) = fields else { return Err("document.setup reported no settings".into()) };
     let presets: Vec<String> = app.session.flattener_presets().into_iter().map(|p| p.name).collect();
     let display = app.display_profile.transform(app.session.prefs.monitor_profile_display);
-    let tabs = tabs(mode, setup, presets, display);
+    let tabs = tabs(mode, setup, presets, display, (rgb.as_deref(), cmyk.as_deref()));
     let dialog = HostedPropertiesDialog::new(KIND, dialog_fields(flatten(map)), move |values| {
         PropertiesDialog::new(KIND, tl!("Document Setup"), tabs.clone(), values)
     });
@@ -252,12 +252,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 
 /// The four tabs. `setup` is the document's setting, which a grid field that holds no valid value
 /// falls back to; `mode` is the document's color mode.
-fn tabs(mode: ColorMode, setup: DocSetup, presets: Vec<String>, display: Display) -> Vec<PropertiesTab> {
+fn tabs(mode: ColorMode, setup: DocSetup, presets: Vec<String>, display: Display, names: (Option<&str>, Option<&str>)) -> Vec<PropertiesTab> {
     vec![
         PropertiesTab::new(tl!("General"), general()).key(TABS[0]),
         PropertiesTab::new(tl!("Transparency"), transparency(setup, presets, display)).key(TABS[1]),
         PropertiesTab::new(tl!("Type"), typography()).key(TABS[2]),
-        PropertiesTab::new(tl!("Color"), color(mode)).key(TABS[3]),
+        PropertiesTab::new(tl!("Color"), color(mode, names)).key(TABS[3]),
     ]
 }
 
@@ -561,7 +561,7 @@ fn language_row(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut CustomCont
 
 /// The Color tab: the document color mode, whether a mode change converts the colors (unchecked:
 /// they keep their numbers), and the RGB and CMYK profiles assigned to the document.
-fn color(mode: ColorMode) -> Vec<PropertyRow> {
+fn color(mode: ColorMode, names: (Option<&str>, Option<&str>)) -> Vec<PropertyRow> {
     let others: Vec<String> = ["rgb", "cmyk"].into_iter().filter(|m| *m != mode_id(mode)).map(String::from).collect();
     let convert = if mode == ColorMode::Rgb { tl!("Convert to CMYK") } else { tl!("Convert to RGB") };
     let mut rows = vec![
@@ -570,10 +570,14 @@ fn color(mode: ColorMode) -> Vec<PropertyRow> {
         PropertyRow::field(Param::new("convertColors", convert, ParamKind::bool(true)).enabled_when_in("colorMode", others)),
         section(tl!("Assign Profile")),
     ];
-    for (key, label, kind, working) in
-        [("rgbProfile", tl!("RGB:"), ProfileKind::Rgb, WORKING_RGB), ("cmykProfile", tl!("CMYK:"), ProfileKind::Cmyk, WORKING_CMYK)]
+    for (key, label, kind, working, assigned) in
+        [("rgbProfile", tl!("RGB:"), ProfileKind::Rgb, WORKING_RGB, names.0), ("cmykProfile", tl!("CMYK:"), ProfileKind::Cmyk, WORKING_CMYK, names.1)]
     {
-        rows.push(choice(key, label, crate::panels::separations::profile_entries(kind, Some(working))));
+        let mut entries = crate::panels::separations::profile_entries(kind, Some(working));
+        if let Some(name) = assigned.filter(|n| vectorcraft_color::cms::document_profile_name(n).is_some()) {
+            entries.push((name.into(), crate::panels::separations::profile_label(name)));
+        }
+        rows.push(choice(key, label, entries));
     }
     rows
 }

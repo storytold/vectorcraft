@@ -364,7 +364,10 @@ impl AssignRow {
             vectorcraft_doc::ColorMode::Cmyk => ("cmyk", ProfileKind::Cmyk, cmyk, st.cmyk),
         };
         let working = cms::canonical_name(&working).to_string();
-        let others = cms::profiles().into_iter().filter(|p| p.kind == kind && p.name != working).map(|p| p.name).collect();
+        let mut others: Vec<_> = cms::profiles().into_iter().filter(|p| p.kind == kind && p.name != working).map(|p| p.name).collect();
+        if let Some(name) = assigned.as_ref().filter(|n| cms::document_profile_name(n).is_some()) {
+            others.push(name.clone());
+        }
         AssignRow { key, mode: doc.color_mode, assigned, working, others }
     }
 
@@ -406,7 +409,7 @@ fn assign_rows(app: &mut VectorcraftApp, ui: &mut Ui, row: &AssignRow) {
         Radio::new(AssignChoice::Working).label(working.clone()).show(ui);
         Row::new().show(ui, |ui, _| {
             Radio::new(AssignChoice::Profile).label(tl!("Profile:")).enabled(!row.others.is_empty()).show(ui);
-            let items = row.others.iter().map(|n| (n.clone(), n.clone())).collect();
+            let items = row.others.iter().map(|n| (n.clone(), profile_label(n))).collect();
             listed = pick(ui, tl!("Profile:"), false, !row.others.is_empty(), shown.unwrap_or_default().to_string(), items);
         });
     });
@@ -414,6 +417,11 @@ fn assign_rows(app: &mut VectorcraftApp, ui: &mut Ui, row: &AssignRow) {
     if let Some(p) = listed.and_then(|n| row.params(AssignChoice::Profile, Some(&n))).or(radio) {
         act(app, "edit.assignProfile", p);
     }
+}
+
+/// Show the carried profile's description and origin without exposing its internal key.
+pub(crate) fn profile_label(name: &str) -> String {
+    cms::document_profile_name(name).map_or_else(|| name.to_string(), |name| crate::i18n::fmt(tl!("{name} (document profile)"), &[("name", name)]))
 }
 
 /// The name of color management policy `p` in the UI language.
@@ -686,6 +694,23 @@ mod tests {
         let ((rgb, _), undo) = state(&panel);
         assert_eq!(rgb.as_deref(), Some(row.others[1].as_str()), "Enter assigns the chosen profile");
         assert_eq!(undo, before.1 + 1, "the choice is one undo step");
+    }
+
+    #[test]
+    fn assigned_document_profile_shows_its_description_only_in_its_document() {
+        let identity = format!("Studio RGB (document ICC {})", "a".repeat(64));
+        let mut session = Session::new();
+        session.execute("file.new", &json!({})).unwrap();
+        let other = &session.active().unwrap().doc;
+        let mut document = (**other).clone();
+        document.color_mode = vectorcraft_doc::ColorMode::Rgb;
+        document.color_profiles.rgb = Some(identity.clone());
+        let own = super::AssignRow::of(&document);
+        let other = super::AssignRow::of(other);
+        assert_eq!(own.assigned.as_deref(), Some(identity.as_str()));
+        assert!(own.others.contains(&identity));
+        assert!(!other.others.contains(&identity));
+        assert_eq!(super::profile_label(&identity), "Studio RGB (document profile)");
     }
 
     /// The Assign rows follow the document's color mode: an RGB document lists the RGB working space

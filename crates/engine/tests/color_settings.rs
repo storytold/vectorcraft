@@ -814,6 +814,15 @@ fn loading_or_removing_the_proof_profile_redraws() {
     assert_eq!(s.doc().unwrap().revision, reloaded, "another profile removed");
     exec(&mut s, "color.removeProfile", json!({"name": proofed}));
     assert!(s.doc().unwrap().revision > reloaded, "the proof profile removed");
+    let retained = vectorcraft_render::proof::view();
+    let queried = exec(&mut s, "view.proofSetup", json!({}));
+    assert_eq!(queried["target"], format!("cmyk:{proofed}"));
+    assert_eq!(vectorcraft_render::proof::view(), retained);
+    exec(&mut s, "view.proofSetup", json!({"proof": false}));
+    assert!(!vectorcraft_render::proof::view().proof_colors);
+    assert_eq!(vectorcraft_render::proof::view().setup, retained.setup);
+    assert!(s.execute("view.proofSetup", &json!({"target": format!("cmyk:{proofed}")})).is_err());
+    assert!(s.execute("view.proofSetup.save", &json!({"path": dir.join("missing.vcproof")})).is_err());
 }
 
 /// Sets the default proof view and unregisters the profiles when dropped, also after a failed
@@ -2129,14 +2138,50 @@ fn removing_a_user_shadow_refreshes_current_contexts_and_keeps_snapshots() {
 }
 
 #[test]
-fn native_carried_profiles_precede_os_profiles_and_report_unusable_bytes() {
+fn native_carried_profiles_isolate_os_collisions_and_round_trip() {
     let _r = restored_settings();
     let folder = installed_folder("installed-carried");
-    let _proof_reset = ProofReset([INSTALLED_RGB, "Unused carried reset"]);
+    let reference = "Carried reference RGB #11316";
+    let _proof_reset = ProofReset([INSTALLED_RGB, "Carried reference RGB #11316"]);
     let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgb": INSTALLED_RGB, "rgbPolicy": "preserveEmbedded"}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": INSTALLED_RGB}));
+    let art = rect(&mut s, 10.0, 10.0, 80.0, 80.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [art.0], "color": "#994d33"}));
+    let other = s.doc().unwrap().doc.clone();
+    let installed = cms::icc_bytes(INSTALLED_RGB).unwrap();
+    let sample = [0.6, 0.3, 0.2];
+    let original_color = cms::working().rgb_to_srgb(sample);
     let mut doc = (*s.doc().unwrap().doc).clone();
     doc.color_profiles.rgb = Some(INSTALLED_RGB.into());
     let carried = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    cms::register_icc(&carried, Some(reference.into())).unwrap();
+    let picture = |doc: &vectorcraft_doc::Document| {
+        cms::with_active(vectorcraft_engine::cmd::colormgmt::doc_cms(doc), || {
+            Renderer::new().render(doc, 100, 100, Affine::IDENTITY, &RenderOptions::default()).pixels
+        })
+    };
+    let original_picture = picture(&other);
+    // Inspect actual PDF output through the importer and renderer, independent of the front
+    // document's CMS. This covers the shared export/print source-profile lookup as well.
+    let output_picture = |doc: &vectorcraft_doc::Document, print: bool| {
+        cms::with_active(std::sync::Arc::new(cms::Cms::default()), || {
+            let bytes = if print {
+                let mut options = vectorcraft_pdf::PrintOptions::default();
+                options.settings.color.profile = cms::SRGB.into();
+                options.settings.color.preserve_numbers = false;
+                vectorcraft_pdf::print(doc, &options).unwrap().bytes
+            } else {
+                let settings = serde_json::from_value(json!({"output": {"conversion": "destination", "destination": cms::SRGB}})).unwrap();
+                vectorcraft_pdf::export(doc, &vectorcraft_pdf::PdfOptions { settings, ..Default::default() }).unwrap()
+            };
+            let imported = vectorcraft_pdf::import(&bytes).unwrap();
+            let board = imported.artboards[0].rect;
+            let view = Affine::scale_non_uniform(100.0 / board.width(), 100.0 / board.height()) * Affine::translate((-board.x0, -board.y0));
+            Renderer::new().render(&imported, 100, 100, view, &RenderOptions::default()).pixels
+        })
+    };
+    let original_output = [output_picture(&other, false), output_picture(&other, true)];
     let path = folder.root.join("carried.vectorcraft");
     let write = |bytes: Vec<u8>| {
         let options = vectorcraft_format::SaveOptions { profiles: [(INSTALLED_RGB.into(), bytes)].into(), ..Default::default() };
@@ -2144,15 +2189,105 @@ fn native_carried_profiles_precede_os_profiles_and_report_unusable_bytes() {
     };
     write(carried.to_vec());
     exec(&mut s, "document.open", json!({"path": path}));
-    assert_eq!(cms::icc_bytes(INSTALLED_RGB).unwrap().as_ref(), carried.as_ref());
-    assert!(!cms::profile(INSTALLED_RGB).unwrap().system);
+    let alias = s.doc().unwrap().doc.color_profiles.rgb.clone().unwrap();
+    assert_ne!(alias, INSTALLED_RGB);
+    assert_eq!(cms::document_profile_name(&alias), Some(INSTALLED_RGB));
+    assert!(!cms::profiles().iter().any(|p| p.name == alias), "document identities don't enter the global pickers");
+    assert_eq!(cms::icc_bytes(&alias).unwrap().as_ref(), carried.as_ref());
+    assert_eq!(cms::icc_bytes(INSTALLED_RGB).unwrap().as_ref(), installed.as_ref());
+    assert!(cms::profile(INSTALLED_RGB).unwrap().system);
+    assert_eq!(cms::working().rgb_to_srgb(sample), original_color);
+    assert_eq!(vectorcraft_engine::cmd::colormgmt::doc_cms(&other).rgb_to_srgb(sample), original_color);
+    let embedded_color = vectorcraft_engine::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc).rgb_to_srgb(sample);
+    assert_ne!(embedded_color, original_color);
+    let expected = cms::Cms::new(&cms::ColorSettings { rgb: reference.into(), ..cms::working_settings() }).unwrap();
+    assert_eq!(embedded_color, expected.rgb_to_srgb(sample));
+    let embedded_doc = s.doc().unwrap().doc.clone();
+    let mut reference_doc = (*embedded_doc).clone();
+    reference_doc.color_profiles.rgb = Some(reference.into());
+    assert_eq!(picture(&embedded_doc), picture(&reference_doc));
+    assert_ne!(picture(&embedded_doc), original_picture);
+    for print in [false, true] {
+        let expected = output_picture(&reference_doc, print);
+        assert!(expected != original_output[usize::from(print)], "the fixture distinguishes the output spaces with print {print}");
+        assert!(output_picture(&embedded_doc, print) == expected, "the embedded output matches its reference with print {print}");
+        assert!(output_picture(&other, print) == original_output[usize::from(print)], "the other document is unchanged with print {print}");
+    }
 
-    // A previously registered profile still takes precedence over a later document's bytes.
+    // Both native and editable AI saves carry the isolated name and bytes back into the loader.
+    for ext in ["vectorcraft", "ai"] {
+        let saved = folder.root.join(format!("isolated.{ext}"));
+        exec(&mut s, "file.saveAs", json!({"path": saved}));
+        exec(&mut s, "file.close", json!({}));
+        assert!(cms::unregister_icc(&alias), "reopen must read the carried bytes without a cached alias");
+        exec(&mut s, "document.open", json!({"path": saved}));
+        assert_eq!(s.doc().unwrap().doc.color_profiles.rgb.as_deref(), Some(alias.as_str()));
+        assert_eq!(cms::icc_bytes(&alias).unwrap().as_ref(), carried.as_ref());
+        assert!(!cms::profiles().iter().any(|p| p.name == alias));
+        assert_eq!(vectorcraft_engine::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc).rgb_to_srgb(sample), embedded_color);
+    }
+
+    // A second document with different carried bytes gets its own identity.
     write(cms::icc_bytes(cms::SRGB).unwrap().to_vec());
     exec(&mut s, "document.open", json!({"path": path}));
-    assert_eq!(cms::icc_bytes(INSTALLED_RGB).unwrap().as_ref(), carried.as_ref());
-    cms::unregister_icc(INSTALLED_RGB);
+    let second = s.doc().unwrap().doc.color_profiles.rgb.clone().unwrap();
+    assert_ne!(second, alias);
+    assert_eq!(cms::icc_bytes(&second).unwrap(), cms::icc_bytes(cms::SRGB).unwrap());
+    assert_eq!(cms::icc_bytes(&alias).unwrap().as_ref(), carried.as_ref());
+    assert_eq!(cms::icc_bytes(INSTALLED_RGB).unwrap().as_ref(), installed.as_ref());
+    assert_eq!(picture(&embedded_doc), picture(&reference_doc));
+    assert_eq!(picture(&other), original_picture);
+    write(installed.to_vec());
+    exec(&mut s, "document.open", json!({"path": path}));
+    assert_eq!(s.doc().unwrap().doc.color_profiles.rgb.as_deref(), Some(INSTALLED_RGB), "identical installed bytes retain their identity");
     write(b"not an ICC profile".to_vec());
     let reply = exec(&mut s, "document.open", json!({"path": path}));
     assert!(reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("can't be used"))));
+    assert_eq!(s.doc().unwrap().doc.color_profiles.rgb.as_deref(), Some(INSTALLED_RGB));
+    assert!(cms::register_icc(&cms::icc_bytes(cms::SRGB).unwrap(), Some(alias.clone())).is_err(), "an alias cannot be replaced with different bytes");
+    assert_eq!(cms::icc_bytes(&alias).unwrap().as_ref(), carried.as_ref());
+
+    // An explicitly loaded name still takes precedence over a document's carried bytes.
+    let explicit = cms::icc_bytes(cms::SRGB).unwrap();
+    cms::register_icc(&explicit, Some(INSTALLED_RGB.into())).unwrap();
+    write(carried.to_vec());
+    exec(&mut s, "document.open", json!({"path": path}));
+    assert_eq!(s.doc().unwrap().doc.color_profiles.rgb.as_deref(), Some(INSTALLED_RGB));
+    assert_eq!(cms::icc_bytes(INSTALLED_RGB).unwrap().as_ref(), explicit.as_ref());
+    cms::unregister_icc(&alias);
+    cms::unregister_icc(&second);
+}
+
+#[test]
+fn open_convert_keeps_an_unreadable_source_tag_and_converts_the_other_model() {
+    let _r = restored_settings();
+    let folder = installed_folder("installed-open-convert-stale");
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB, "cmyk": cms::GENERIC_CMYK, "rgbPolicy": "convert", "cmykPolicy": "convert"}));
+    let blue = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let ink = rect(&mut s, 20.0, 0.0, 10.0, 10.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [blue.0], "color": "#3366cc"}));
+    exec(&mut s, "paint.setFill", json!({"ids": [ink.0], "color": {"c": 20, "m": 40, "y": 60, "k": 10}}));
+    let fill = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().appearance.fill().unwrap().paint.color().unwrap();
+    let (blue_before, ink_before) = (fill(&s, blue), fill(&s, ink));
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    doc.color_profiles.rgb = Some(INSTALLED_RGB.into());
+    doc.color_profiles.cmyk = Some(cms::DEVICE_CMYK.into());
+    let path = folder.root.join("unembedded.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save(&doc, false)).unwrap();
+    exec(&mut s, "color.installedProfiles", json!({}));
+    assert!(cms::profile(INSTALLED_RGB).is_some(), "listed but not yet pinned");
+    std::fs::remove_file(folder.dir.join("vendor/screen.icm")).unwrap();
+    for rescan in [false, true] {
+        if rescan {
+            exec(&mut s, "color.installedProfiles", json!({"rescan": true}));
+        }
+        let reply = exec(&mut s, "document.open", json!({"path": path}));
+        assert_eq!(doc_profiles(&s.doc().unwrap().doc), (Some(INSTALLED_RGB.into()), None));
+        assert_eq!(fill(&s, blue), blue_before);
+        assert_ne!(fill(&s, ink), ink_before);
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("RGB") && w.as_str().unwrap().contains("not converted")));
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("CMYK colors were converted")));
+    }
 }
