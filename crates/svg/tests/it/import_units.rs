@@ -1,9 +1,9 @@
 //! SVG import units: physical lengths keep their printed size, pixels and user units map 1:1 to
 //! points, and the document's units follow the file's.
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
-use vectorcraft_geom::Rect;
-use vectorcraft_svg::{ExportOptions, export, import};
+use vectorcraft_svg::{ExportOptions, SizeUnit, export, import};
 
 fn art(d: &Document) -> Vec<&Node> {
     let mut v = Vec::new();
@@ -191,6 +191,28 @@ fn export_physical_units_writes_unit_suffixes() {
     // Re-importing preserved physical units
     let back = import(&s).unwrap();
     assert_eq!(back.units, Unit::Millimeters);
+
+    // A small positive size in pixels keeps a nonzero width and height, with the document unit
+    // and with Pixels chosen in the SVG options
+    for (w, h) in [(0.0004, 0.0002), (1e-17, 2e-17), (5.1e-17, 1e-17), (5.1e-15, 4.9e-15)] {
+        let mut d = Document::new(w, h);
+        d.units = Unit::Pixels;
+        for opts in [ExportOptions::default(), ExportOptions { units: Some(SizeUnit::Px), ..Default::default() }] {
+            let s = export(&d, &opts);
+            let num = |name: &str| -> f64 { root_attr(&s, name).and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{name}: {s}")) };
+            let view: Vec<f64> = root_attr(&s, "viewBox").unwrap_or_default().split(' ').filter_map(|v| v.parse().ok()).collect();
+            for (got, want) in [(num("width"), w), (num("height"), h), (view[2], w), (view[3], h)] {
+                assert!((got - want).abs() <= want * 1e-3, "{got} for {want}: {s}");
+            }
+        }
+    }
+}
+
+/// The value of attribute `name` on `svg`'s root element.
+fn root_attr<'a>(svg: &'a str, name: &str) -> Option<&'a str> {
+    let start = svg.find("<svg")?;
+    let tag = svg[start..].split('>').next()?;
+    tag.split(&format!(" {name}=\"")).nth(1)?.split('"').next()
 }
 
 /// The `width` of `svg`'s root as a length in points, read by the SVG and CSS absolute units

@@ -1,5 +1,5 @@
 use super::*;
-use vectorcraft_geom::SubPath;
+use craft_geom::SubPath;
 
 fn square(x: f64) -> PathData {
     PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 10.0, 0.0), Point::new(x + 10.0, 10.0), Point::new(x, 10.0)], true))
@@ -202,7 +202,7 @@ fn an_unchanged_path_stays_a_live_shape() {
         radii: [0.0; 4],
         radii_relative: false,
         kinds: Default::default(),
-        xf: vectorcraft_geom::Affine::IDENTITY,
+        xf: craft_geom::Affine::IDENTITY,
     };
     if let Some(NodeKind::Path { live: l, .. }) = d.node_mut(a).map(|n| &mut n.kind) {
         *l = Some(Box::new(live));

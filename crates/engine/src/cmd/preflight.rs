@@ -39,7 +39,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         super::print::preflight_context(s, &indices)?
     } else {
         let doc = &s.doc()?.doc;
-        let pages = indices.iter().filter_map(|i| doc.artboards.get(*i).map(|a| (a.rect, vectorcraft_geom::Affine::IDENTITY))).collect();
+        let pages = indices.iter().filter_map(|i| doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
         super::print::PreflightContext { layers: vectorcraft_pdf::PrintLayers::Visible, pages, warnings: vec![] }
     };
     let areas = context.pages.iter().map(|(r, _)| *r).collect::<Vec<_>>();
