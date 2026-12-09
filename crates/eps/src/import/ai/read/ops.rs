@@ -2,9 +2,35 @@ use super::containers::close;
 use super::document::slot_of;
 use super::types::{BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, URL_TAG, line_width};
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, Dash, FillLayer, FillRule, Global, Gradient, GradientDef, HashMap, HashSet,
-    Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V, obj, paint,
+    Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
+    HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
+    obj, paint,
 };
+use craft_geom::PathData;
+use vectorcraft_doc::{ArrowAlign, Arrowhead};
+
+#[cfg(test)]
+thread_local! {
+    /// The operand stack slots that `[` and `]` have looked at on this thread, to find the open
+    /// `[` or to take an array's items: their work.
+    static ARRAY_SLOTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The point-to-segment distances [`draws_look_outline`] has worked out on this thread.
+    static OUTLINE_PAIRS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`ARRAY_SLOTS`] of this thread.
+#[cfg(test)]
+pub(crate) fn array_slots() -> u64 {
+    ARRAY_SLOTS.get()
+}
+
+/// Count `slots` that `[` or `]` looked at in [`ARRAY_SLOTS`]; nothing outside tests.
+fn array_slots_looked_at(slots: usize) {
+    #[cfg(test)]
+    ARRAY_SLOTS.set(ARRAY_SLOTS.get().saturating_add(u64::try_from(slots).unwrap_or(u64::MAX)));
+    #[cfg(not(test))]
+    let _ = slots;
+}
 
 impl<'a> Reader<'a> {
     // ---- operators -------------------------------------------------------------------------
@@ -13,11 +39,13 @@ impl<'a> Reader<'a> {
         // The innermost `[` still on the stack (the stack is cut back by operators).
         let mut at = self.stack.len();
         while let Some(m) = self.marks.pop() {
+            array_slots_looked_at(1);
             if matches!(self.stack.get(m), Some(V::Mark)) {
                 at = m;
                 break;
             }
         }
+        array_slots_looked_at(self.stack.len() - at);
         let items: Vec<V> = self.stack.split_off(at).into_iter().skip(1).collect();
         self.push(V::Arr(items))
     }
@@ -169,6 +197,7 @@ impl<'a> Reader<'a> {
             "[" => {
                 // Drop marks that operators have taken off, so `marks` is the open nesting.
                 while self.marks.last().is_some_and(|&m| !matches!(self.stack.get(m), Some(V::Mark))) {
+                    array_slots_looked_at(1);
                     self.marks.pop();
                 }
                 // Arrays nest as deep as their `[`s; dropping a deeper one would overflow the stack.
@@ -349,7 +378,7 @@ impl<'a> Reader<'a> {
                 }
             }
             "Xw" => self.gs.hidden = Self::nums(&vals).last() == Some(&1.0),
-            "A" => self.gs.locked = Self::nums(&vals).last() == Some(&1.0),
+            "A" => self.gs.locked = Self::nums(&vals).last().is_some_and(|&v| v != 0.0),
             "XW" => self.state_marker(&vals, hidden),
             // Gradients.
             "Bd" => self.gradient_def = GradientDef::begin(&vals, &mut self.names),
@@ -707,6 +736,30 @@ impl<'a> Reader<'a> {
         self.note_state();
     }
 
+    /// Read the heads of the arrowhead symbols the art styles' strokes name into
+    /// [`Reader::arrowheads`] ([`crate::import::ai::arrowhead::head`]), each symbol once. Called
+    /// when the styles are read and again when the symbols have all been read ([`Self::check_symbols`]),
+    /// for a file that defines its symbols after its styles: a name with no symbol read yet is
+    /// left for then.
+    pub(super) fn read_arrowheads(&mut self) {
+        use crate::import::ai::style::StyleItem;
+        for st in self.styles.values() {
+            for item in &st.items {
+                let StyleItem::Stroke { arrows: Some(arrows), .. } = item else { continue };
+                for name in arrows.symbols() {
+                    if self.arrowheads.contains_key(name) {
+                        continue;
+                    }
+                    let symbol = self.symbol_names.get(name).and_then(|named| self.doc.symbols.iter().find(|s| &s.name == named));
+                    if let Some(s) = symbol {
+                        let head = crate::import::ai::arrowhead::head(name, &s.art).map(Arc::new);
+                        self.arrowheads.insert(name.to_string(), head);
+                    }
+                }
+            }
+        }
+    }
+
     /// Brings [`Reader::brushes_kept`] up to date with the brushes and brush art read so far.
     fn note_brushes_kept(&mut self) {
         use super::super::brush;
@@ -760,7 +813,7 @@ impl<'a> Reader<'a> {
         }
         let space = self.space();
         self.note_brushes_kept();
-        let page = self.page_in_doc();
+        let pages = self.pages_in_doc();
         let Some(f) = self.frames.last_mut() else { return };
         let n = f.children.len();
         let (Some(object), Some(look)) = (n.checked_sub(1).and_then(|i| f.children.get(i)), n.checked_sub(2).and_then(|i| f.children.get(i))) else {
@@ -769,7 +822,7 @@ impl<'a> Reader<'a> {
         // The look is a group of paths, or one image where an effect (a blur, a shadow) rasterizes it.
         if !self.hidden_ids.contains(&object.id)
             || self.hidden_ids.contains(&look.id) != hidden
-            || self.text_looks.contains(&look.id)
+            || self.text_looks.contains_key(&look.id)
             || !matches!(look.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
         {
             return;
@@ -818,6 +871,7 @@ impl<'a> Reader<'a> {
                     brushes: &self.brush_drafts,
                     kept: &self.brushes_kept.kept,
                     bending: &self.brushes_kept.bending,
+                    arrowheads: &self.arrowheads,
                     space,
                 },
             )
@@ -845,7 +899,8 @@ impl<'a> Reader<'a> {
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                     let shown = !hidden && object.visible && look.visible;
-                    look_alike(object, &ap, look, &self.hidden_ids, hidden, layer, &shared, page.filter(|_| shown), &mut self.envelope_spent)
+                    let on: &[Rect] = if shown { &pages } else { &[] };
+                    look_alike(object, &ap, look, &self.hidden_ids, hidden, layer, &shared, on, &mut self.envelope_spent)
                 };
                 alike.then_some(ap)
             }
@@ -857,7 +912,7 @@ impl<'a> Reader<'a> {
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                     let mut spent = crate::import::ai::envelope::Spent::default();
-                    look_alike(object, &ap, look, &self.hidden_ids, hidden, layer, &shared, None, &mut spent)
+                    look_alike(object, &ap, look, &self.hidden_ids, hidden, layer, &shared, &[], &mut spent)
                 };
                 alike.then_some(ap)
             }
@@ -923,10 +978,15 @@ impl<'a> Reader<'a> {
             let Some(mut look) = f.children.pop() else { return };
             let state = (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
             (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape) = (1.0, BlendMode::Normal, false, Knockout::Neutral, false);
+            let (visible, locked, slot) = (object.visible, object.locked, object.id);
             (object.opacity, object.blend, object.isolate, object.knockout_shape) = (1.0, BlendMode::Normal, false, false);
+            object.visible = true;
+            object.locked = false;
             let mut group = Node::group(self.doc.alloc_id(), vec![Arc::new(look), Arc::new(object)]);
             (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) = state;
-            self.text_looks.insert(group.id);
+            group.visible = visible;
+            group.locked = locked;
+            self.text_looks.insert(group.id, slot);
             if let Some(f) = self.frames.last_mut() {
                 f.children.push(group);
             }
@@ -986,6 +1046,17 @@ pub(super) fn paints_apart(look: &Node) -> bool {
     }
     let mut paths = vec![];
     leaves(look, &mut paths);
+    // A gradient or pattern instance (`Bb … BB`) wraps only the last path of a compound path, the paths before it
+    // keep the default paint: many paths alike, then one that paints with a gradient, are one compound path's
+    // subpaths and its paint (see `compound`), not several paints.
+    if let [rest @ .., last] = paths.as_slice()
+        && rest.len() >= 2
+        && rest.windows(2).all(|w| matches!(w, [a, b] if a.appearance == b.appearance))
+        && last.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_) | Paint::Pattern { .. }))
+        && rest.iter().all(|p| p.appearance.items.iter().all(|i| !matches!(i.paint(), Paint::Gradient(_) | Paint::Pattern { .. })))
+    {
+        return false;
+    }
     paths.windows(2).any(|w| matches!(w, [a, b] if a.appearance != b.appearance))
 }
 
@@ -1061,6 +1132,8 @@ struct StylePaints<'a> {
     kept: &'a [bool],
     /// The art an Art brush draws as the file does, with its length ([`super::super::brush::bending_art`]).
     bending: &'a HashMap<String, f64>,
+    /// The heads of the arrowhead symbols strokes name ([`Reader::arrowheads`]).
+    arrowheads: &'a HashMap<String, Option<Arc<CustomArrowhead>>>,
     space: Affine,
 }
 
@@ -1165,12 +1238,12 @@ fn guides_reach_past(n: &Node) -> bool {
         depth <= MAX_DEPTH
             && n.children().into_iter().flatten().all(|c| match c.children() {
                 _ if c.is_guide() => {
-                    *guides = vectorcraft_geom::union_opt(*guides, c.geometric_bounds());
+                    *guides = craft_geom::union_opt(*guides, c.geometric_bounds());
                     true
                 }
                 Some(_) => split(c, depth + 1, guides, art),
                 None => {
-                    *art = vectorcraft_geom::union_opt(*art, c.geometric_bounds());
+                    *art = craft_geom::union_opt(*art, c.geometric_bounds());
                     true
                 }
             })
@@ -1273,7 +1346,7 @@ fn look_alike(
     hidden: bool,
     layer: NodeId,
     shared: &crate::import::ai::envelope::Shared<'_>,
-    page: Option<Rect>,
+    pages: &[Rect],
     spent: &mut crate::import::ai::envelope::Spent,
 ) -> bool {
     let mut live = object.clone();
@@ -1288,7 +1361,7 @@ fn look_alike(
     for n in [&mut live, &mut plain] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
-    crate::import::ai::envelope::warped_alike(&live, &plain, layer, shared, page, spent)
+    crate::import::ai::envelope::warped_alike(&live, &plain, layer, shared, pages, spent)
 }
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
@@ -1411,7 +1484,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                         return None;
                     }
                 }
-                stroke_layer(item)?
+                stroke_layer(item, paints.arrowheads)?
             }
         };
         if let Some(look) = st.looks.get(n) {
@@ -1429,6 +1502,88 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     // only where they draw the outline the drawn look has.
     if !slot && st.effects.iter().any(|e| e.id == "distort.zigZag") && !draws_look_outline(object, &appearance, look) {
         return None;
+    }
+    heads_placed(object, look, appearance, paints.space)
+}
+
+/// What `appearance` paints on path or compound path `object`: its fills' outline and its strokes'
+/// areas, heads included, measured exactly (a node's visual bounds allow a head its whole reach on
+/// every side). `None` for another object or an appearance that paints nothing.
+fn painted_bounds(object: &Node, appearance: &Appearance) -> Option<Rect> {
+    let (path, rule) = match &object.kind {
+        NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
+        NodeKind::Compound { children, rule } => {
+            (PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule)
+        }
+        _ => return None,
+    };
+    let mut out = None;
+    for item in &appearance.items {
+        let painted = match item {
+            AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => path.drawn_bounds(false),
+            AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => vectorcraft_effects::stroke::outline_region(&path, rule, s).bounds(),
+            _ => None,
+        };
+        out = craft_geom::union_opt(out, painted);
+    }
+    out
+}
+
+/// `appearance` (on `object`, whose drawn look is `look`, in a space `space` takes to the
+/// document) with its strokes' arrowheads placed as the look draws them: the tips on the ends of
+/// the path, or past them by the line's length under each head (Extend), whichever gives the
+/// object the look's bounds within a quarter of the least distance a head moves between the two
+/// (at least 0.05 pt, at most 0.5 pt). `None`
+/// when neither does (the file draws the heads elsewhere: on other subpaths, say), or when both do
+/// and any head moves 0.2 pt or more between them (the bounds can't tell which the file draws).
+fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: Affine) -> Option<Appearance> {
+    let k = space.determinant().abs().sqrt();
+    let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
+    // How far each head moves between the placements (its line's length under it): the least and
+    // the most.
+    let (mut shift, mut most) = (f64::INFINITY, 0.0f64);
+    for item in &appearance.items {
+        let AppearanceItem::Stroke(s) = item else { continue };
+        for (head, end) in [(&s.start_arrow, false), (&s.end_arrow, true)] {
+            if let Some(Arrowhead::Custom(c)) = head {
+                let moves = c.stop() * s.arrow_weight(end) * k;
+                (shift, most) = (shift.min(moves), most.max(moves));
+            }
+        }
+    }
+    if shift.is_infinite() {
+        return Some(appearance);
+    }
+    let want = look.visual_bounds()?;
+    // Well under the distance between the placements, and under half a point: a look without
+    // those heads, or with them elsewhere, is off by more.
+    let tolerance = (shift / 4.0).clamp(0.05, 0.5);
+    let mut fits = vec![];
+    for align in [ArrowAlign::Tip, ArrowAlign::Extend] {
+        for item in &mut appearance.items {
+            if let AppearanceItem::Stroke(s) = item {
+                s.arrow_align = align;
+            }
+        }
+        let mut scaled = appearance.clone();
+        scaled.scale_strokes(k);
+        let got = painted_bounds(object, &scaled)?;
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().fold(0.0f64, |m, d| m.max(d.abs()));
+        if off <= tolerance {
+            fits.push(align);
+        }
+    }
+    // Both fit when the bounds can't tell the placements apart (the end inside the bounds of the
+    // line's other segments), unless every head moves so little that either draws alike.
+    let align = match fits.as_slice() {
+        [one] => *one,
+        [first, _] if most < 0.2 => *first,
+        _ => return None,
+    };
+    for item in &mut appearance.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.arrow_align = align;
+        }
     }
     Some(appearance)
 }
@@ -1455,16 +1610,14 @@ const MAX_OUTLINE_PAIRS: usize = 4_000_000;
 /// `look`, as `look` draws its own (each within [`OUTLINE_TOLERANCE`] of the other)? `false` for
 /// anything else: a look holding other than paths, outlines too detailed to compare.
 fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bool {
-    fn leaves(n: &Node, out: &mut Vec<vectorcraft_geom::PathData>, depth: usize) -> bool {
+    fn leaves(n: &Node, out: &mut Vec<craft_geom::PathData>, depth: usize) -> bool {
         match &n.kind {
             NodeKind::Path { path, .. } => {
                 out.push(path.clone());
                 true
             }
             NodeKind::Compound { children, .. } => {
-                out.push(vectorcraft_geom::PathData::new(
-                    children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect(),
-                ));
+                out.push(craft_geom::PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()));
                 true
             }
             NodeKind::Group { clip: false, .. } if depth < MAX_DEPTH => n.children().into_iter().flatten().all(|c| leaves(c, out, depth + 1)),
@@ -1472,12 +1625,12 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
         }
     }
     /// The segments of `paths` flattened, at most `max` of them.
-    fn segments(paths: &[vectorcraft_geom::PathData], max: usize) -> Option<Vec<kurbo::Line>> {
+    fn segments(paths: &[craft_geom::PathData], max: usize) -> Option<Vec<kurbo::Line>> {
         let mut out = vec![];
         let (mut start, mut last) = (None, None);
         let mut over = false;
         for p in paths {
-            vectorcraft_geom::flatten(p.to_bezpath(), OUTLINE_FLATNESS, |el| {
+            craft_geom::flatten(p.to_bezpath(), OUTLINE_FLATNESS, |el| {
                 let mut add = |a: kurbo::Point, b: kurbo::Point| {
                     if out.len() < max {
                         out.push(kurbo::Line::new(a, b));
@@ -1512,7 +1665,13 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
     /// projection onto it) is taken from `budget`: `false` once that runs out.
     fn near(a: &[kurbo::Line], b: &[kurbo::Line], budget: &mut usize) -> bool {
         use kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
-        let close = |p: kurbo::Point| b.iter().any(|t| t.nearest(p, 1e-6).distance_sq <= OUTLINE_POINT_LIMIT * OUTLINE_POINT_LIMIT);
+        let close = |p: kurbo::Point| {
+            b.iter().any(|t| {
+                #[cfg(test)]
+                OUTLINE_PAIRS.set(OUTLINE_PAIRS.get() + 1);
+                t.nearest(p, 1e-6).distance_sq <= OUTLINE_POINT_LIMIT * OUTLINE_POINT_LIMIT
+            })
+        };
         for s in a {
             let steps = (s.arclen(1e-6) / OUTLINE_SPACING).ceil();
             let steps = if steps.is_finite() && steps >= 1.0 { steps as usize } else { 1 };
@@ -1535,7 +1694,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
     }
     // The object's outline reshaped as it is drawn: its effects from its own bounds.
     for path in &mut ours {
-        let bounds = kurbo::Shape::bounding_box(&path.to_bezpath());
+        let bounds = path.bounds().unwrap_or_default();
         *path = vectorcraft_effects::apply_geometry(&appearance.effects, path, bounds);
     }
     let max = MAX_OUTLINE_PAIRS.isqrt();
@@ -1559,7 +1718,11 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
 /// A style that is one paint is its fill and stroke ([`crate::import::ai::style::ArtStyle::one_paint`]).
 /// A style keeps only its gradients' names and angles, so each one's gradient, by VectorCraft's own
 /// rule, is fitted to the bounds of whatever object the style is applied to, at its angle.
-pub(super) fn appearance_from_art_style(st: &crate::import::ai::style::ArtStyle, gradients: &HashMap<String, Gradient>) -> Option<Appearance> {
+pub(super) fn appearance_from_art_style(
+    st: &crate::import::ai::style::ArtStyle,
+    gradients: &HashMap<String, Gradient>,
+    arrowheads: &HashMap<String, Option<Arc<CustomArrowhead>>>,
+) -> Option<Appearance> {
     use crate::import::ai::style::StyleItem;
     if !st.plain {
         return None;
@@ -1574,7 +1737,7 @@ pub(super) fn appearance_from_art_style(st: &crate::import::ai::style::ArtStyle,
             StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
             // A graphic style's brush isn't checked against the file's brushes: it is left out.
             StyleItem::Stroke { brush: Some(_), .. } => return None,
-            StyleItem::Stroke { .. } => stroke_layer(item)?,
+            StyleItem::Stroke { .. } => stroke_layer(item, arrowheads)?,
             StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(named_gradient(name.as_deref()?, *angle, gradients)?)),
             StyleItem::Pattern { .. } => return None,
         };
@@ -1636,6 +1799,14 @@ pub(crate) fn parse_art_style(section: &[u8], name: &str) -> Option<ParsedStyle>
     crate::import::ai::style::art_styles(section).remove(name).map(|style| ParsedStyle { style })
 }
 
+/// The color type takes from art style `parsed` when a character's fill or stroke names it (key 5
+/// of its paint, `ate`): a style of one paint whose paint is a color with a swatch, at its tint and
+/// linked to that swatch ([`crate::import::ai::style::ArtStyle::simple_color`]). `None` for any
+/// other style.
+pub(crate) fn parsed_type_color(parsed: &ParsedStyle) -> Option<&Paint> {
+    parsed.style.simple_color.as_ref().map(|(paint, _)| paint)
+}
+
 /// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with a
 /// style's one gradient fill as `own_gradient`, the object's own gradient, as [`styled`] reads it on
 /// objects other than type. A stroke that names a brush is read with that brush's name, as [`styled`]
@@ -1665,7 +1836,7 @@ pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Pain
         .collect();
     // No gradient is taken by name: on an object, one that isn't its own is placed where its drawn
     // look has it.
-    let mut appearance = appearance_from_art_style(&st, &HashMap::new())?;
+    let mut appearance = appearance_from_art_style(&st, &HashMap::new(), &HashMap::new())?;
     for (item, brush) in appearance.items.iter_mut().zip(brushes) {
         if let (AppearanceItem::Stroke(s), Some(brush)) = (item, brush) {
             s.brush = Some(brush);
@@ -1680,12 +1851,27 @@ pub(crate) fn parsed_moves_with(parsed: &ParsedStyle, object: &Node) -> bool {
     !parsed.style.moves_outline() || moves_with(object, &parsed.style)
 }
 
-/// A style's stroke as an appearance item (`None` for a fill).
-fn stroke_layer(item: &crate::import::ai::style::StyleItem) -> Option<AppearanceItem> {
-    let crate::import::ai::style::StyleItem::Stroke { paint, width, cap, join, miter, dash, profile, align, brush } = item else { return None };
+/// A style's stroke as an appearance item, its arrowheads the heads of `arrowheads` by symbol
+/// name, each tip on its end of the path (where [`heads_placed`] finds the file draws them on an
+/// object; a graphic style keeps that). `None` for a fill, or for a stroke
+/// whose arrowhead symbol has no head there or whose head's weight would be under the least one
+/// draws at ([`StrokeLayer::arrow_weight`]), so the head would draw larger than in the file.
+fn stroke_layer(item: &crate::import::ai::style::StyleItem, arrowheads: &HashMap<String, Option<Arc<CustomArrowhead>>>) -> Option<AppearanceItem> {
+    let crate::import::ai::style::StyleItem::Stroke { paint, width, cap, join, miter, dash, profile, align, brush, arrows } = item else {
+        return None;
+    };
     let mut layer = StrokeLayer::new(paint.clone(), line_width(*width));
     (layer.cap, layer.join, layer.miter_limit, layer.dash, layer.profile, layer.align) = (*cap, *join, *miter, dash.clone(), profile.clone(), *align);
     layer.brush = brush.as_ref().map(|(name, _)| name.clone());
+    if let Some(arrows) = arrows {
+        let head = |end: &Option<(String, f64)>| -> Option<(Option<Arrowhead>, f64)> {
+            let Some((name, pct)) = end else { return Some((None, 100.0)) };
+            let head = arrowheads.get(name)?.clone()?;
+            (layer.width * pct / 100.0 >= StrokeLayer::LEAST_ARROW_WEIGHT).then_some((Some(Arrowhead::Custom(head)), *pct))
+        };
+        let ((start, start_pct), (end, end_pct)) = (head(&arrows.start)?, head(&arrows.end)?);
+        (layer.start_arrow, layer.end_arrow, layer.arrow_scale, layer.arrow_align) = (start, end, (start_pct, end_pct), ArrowAlign::Tip);
+    }
     Some(AppearanceItem::Stroke(layer))
 }
 
@@ -1835,16 +2021,42 @@ impl<'s> Dictionaries<'s> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::shapes;
     use vectorcraft_doc::ImageObject;
-    use vectorcraft_geom::shapes;
 
     fn square(id: u64, fill: Paint) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
     }
 
+    /// A lone anchor, which a fill does not paint, does not move what the fill paints when the
+    /// arrowheads are placed against the drawn look: a filled line with a head and a stray anchor
+    /// well outside it still fits a look of the line and its head alone.
+    #[test]
+    fn a_lone_anchor_does_not_move_the_painted_box_heads_are_placed_by() {
+        use craft_geom::{Point, SubPath};
+        use vectorcraft_doc::{ArrowAlign, Arrowhead, CustomArrowhead, FillLayer, StrokeLayer};
+        let wedge = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
+        let mut stroke = StrokeLayer::new(Paint::solid(vectorcraft_doc::color::Color::BLACK), 2.0);
+        stroke.end_arrow = Some(Arrowhead::Custom(Arc::new(CustomArrowhead::new("Wedge".into(), wedge))));
+        stroke.arrow_align = ArrowAlign::Tip;
+        let mut appearance = Appearance::default();
+        appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(vectorcraft_doc::color::Color::BLACK))));
+        appearance.items.push(AppearanceItem::Stroke(stroke));
+        let line = SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(100.0, 50.0)], false);
+        let plain = Node::path(NodeId(1), PathData::single(line.clone()), appearance.clone());
+        let want = painted_bounds(&plain, &appearance).unwrap();
+        let look =
+            Node::path(NodeId(2), shapes::rectangle(want), Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0));
+        let stray = SubPath::new(vec![craft_geom::Anchor::corner(Point::new(50.0, 200.0))], false);
+        let object = Node::path(NodeId(3), PathData::new(vec![line, stray]), appearance.clone());
+        let placed = heads_placed(&object, &look, appearance, Affine::IDENTITY).expect("the heads fit the look");
+        assert!(placed.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.arrow_align == ArrowAlign::Tip)));
+    }
+
     /// The outline check works from one budget for the object: a look of the outline drawn twice
     /// (a fill and a stroke) matches, one drawn thousands of times gives up and keeps the drawn
-    /// look instead of comparing every copy.
+    /// look instead of comparing every copy, having worked out no more distances than the budget
+    /// holds.
     #[test]
     fn the_outline_check_has_one_budget_for_the_object() {
         let zig = vectorcraft_doc::Effect {
@@ -1860,10 +2072,40 @@ mod tests {
             let drawn = (0..copies).map(|i| Arc::new(Node::path(NodeId(10 + i), outline.clone(), Appearance::default()))).collect();
             Node::group(NodeId(2), drawn)
         };
-        assert!(draws_look_outline(&object, &appearance, &look(2)));
-        let started = std::time::Instant::now();
-        assert!(!draws_look_outline(&object, &appearance, &look(5_000)));
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        // Whether the object draws `look`, and how many distances the check worked out.
+        let check = |look: &Node| {
+            let before = OUTLINE_PAIRS.get();
+            let drawn = draws_look_outline(&object, &appearance, look);
+            (drawn, OUTLINE_PAIRS.get() - before)
+        };
+        let (drawn, two) = check(&look(2));
+        assert!(drawn);
+        let (drawn, many) = check(&look(5_000));
+        assert!(many <= u64::try_from(MAX_OUTLINE_PAIRS).unwrap(), "5,000 copies: {many} distances; 2 copies: {two}");
+        assert!(!drawn);
+    }
+
+    /// The outline check reshapes the object as it is drawn, its effects working from its bounds
+    /// with its lone anchors: a 10 pt line with a lone anchor at (100, 50), scaled 200% about
+    /// (50, 25), matches a look of that line drawn from (-50, -25), and not one of the line scaled
+    /// about its own center.
+    #[test]
+    fn the_outline_check_reshapes_from_bounds_with_lone_anchors() {
+        use craft_geom::{Point, SubPath};
+        let scale =
+            vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200, "scaleV": 200}), visible: true };
+        let path = PathData::new(vec![
+            SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false),
+            SubPath::polyline(&[Point::new(100.0, 50.0)], false),
+        ]);
+        let appearance = Appearance { effects: vec![scale], ..Appearance::basic(Paint::None, Paint::None, 0.0) };
+        let object = Node::path(NodeId(1), path, appearance.clone());
+        let look = |from: Point, to: Point| {
+            let drawn = PathData::single(SubPath::polyline(&[from, to], false));
+            Node::group(NodeId(2), vec![Arc::new(Node::path(NodeId(3), drawn, Appearance::default()))])
+        };
+        assert!(draws_look_outline(&object, &appearance, &look(Point::new(-50.0, -25.0), Point::new(-30.0, -25.0))));
+        assert!(!draws_look_outline(&object, &appearance, &look(Point::new(-5.0, 0.0), Point::new(15.0, 0.0))));
     }
 
     /// The outline check holds for every point of the outlines, not only the points it checks: a
@@ -1872,8 +2114,8 @@ mod tests {
     /// away matches.
     #[test]
     fn the_outline_check_holds_between_the_points_it_checks() {
+        use craft_geom::{PathData, SubPath};
         use kurbo::Point;
-        use vectorcraft_geom::{PathData, SubPath};
         let appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
         let line = PathData::new(vec![SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(0.25, 0.0)], false)]);
         let object = Node::path(NodeId(1), line, appearance.clone());
@@ -1914,6 +2156,7 @@ mod tests {
             brushes: &brushes,
             kept: &[true],
             bending: &bending,
+            arrowheads: &HashMap::new(),
             space: Affine::IDENTITY,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
@@ -1960,6 +2203,7 @@ mod tests {
             brushes: &[],
             kept: &[],
             bending: &bending,
+            arrowheads: &HashMap::new(),
             space: Affine::IDENTITY,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
@@ -1971,7 +2215,8 @@ mod tests {
         let ap = styled(&image, &look, &st, &paints).expect("an image takes one Warp");
         let ids: Vec<&str> = ap.effects.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["warp.arc"]);
-        assert!(ap.items.iter().all(|i| i.paint().is_none()), "{ap:?}");
+        // The image's own look: none of the look's fills and strokes.
+        assert!(ap.items.is_empty(), "{ap:?}");
         // Not on a path, nor on an image with an opacity mask.
         assert!(styled(&square(3, Paint::None), &look, &st, &paints).is_none());
         let mut masked = image.clone();

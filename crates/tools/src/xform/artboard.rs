@@ -9,7 +9,8 @@
 //! all of them (#1139). Shift-drag inside an artboard draws a new artboard there, and Shift-drag on
 //! the pasteboard is a marquee: the artboards it touches leave the selection or join it. Drag inside
 //! moves it (with its artwork when the `moveArt` option is on; Alt moves a copy and
-//! leaves the artboard where it was), drag a handle resizes it
+//! leaves the artboard where it was; Shift held once the drag is under way keeps the move or copy
+//! to the level, upright or 45° line, counted from General › Constrain Angle), drag a handle resizes it
 //! (Shift proportional, Alt from centre; with the `scaleArt` option on, Scale Artwork with Artboard,
 //! always proportional, and the art fully inside scales with it), drag on the pasteboard draws a new artboard, Delete removes
 //! the active one (Copy, Cut and Paste take it with its art: `artboard.copy`), the arrow keys move the
@@ -31,13 +32,13 @@
 //! artboard becomes the active one. Resting the pointer on a button shows a tooltip that says what a
 //! click does there and, on an unlocked artboard, what an Alt-click does.
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::ArtboardSide;
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
+use vectorcraft_doc::{ArtboardSide, OrientedBox};
 
 use super::{BLUE, polygon, rect_corners};
-use crate::bbox::{Handle, hit_handle, scale_for_drag};
-use crate::guides::{DrawSnap, Leave, Targets};
+use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag, slide_along};
+use crate::guides::{DrawSnap, Leave, PointSnap, Targets};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug)]
@@ -215,7 +216,7 @@ impl ArtboardTool {
             return Point::new(p.x.round(), p.y.round());
         }
         if cx.snap_to_grid {
-            return vectorcraft_geom::snap::snap_point_to_grid(p, cx.grid_step());
+            return craft_geom::snap::snap_point_to_grid(p, cx.grid_step());
         }
         let Some(t) = &self.targets else { return p };
         let offsets: &[Vec2] = if bleed == Vec2::ZERO { &[] } else { &[bleed] };
@@ -234,7 +235,7 @@ impl ArtboardTool {
             return Vec2::new((tl.x + d.x).round() - tl.x, (tl.y + d.y).round() - tl.y);
         }
         if cx.snap_to_grid {
-            return vectorcraft_geom::snap::snap_point_to_grid(tl + d, cx.grid_step()) - tl;
+            return craft_geom::snap::snap_point_to_grid(tl + d, cx.grid_step()) - tl;
         }
         let Some(t) = (if copy { &self.copy_targets } else { &self.targets }) else { return d };
         let moved = rect + d;
@@ -242,6 +243,36 @@ impl ArtboardTool {
             t.snap_rects(&[moved, cx.doc.setup.bleed_rect(moved)], cx.snap_tol())
         } else {
             t.snap_rect(moved, cx.snap_tol())
+        };
+        self.guides = ov;
+        d + adj
+    }
+
+    /// [`Self::snap_move`] for a move Shift keeps to its line (through the press, along `d`):
+    /// every snap slides the move along that line. Whole pixels and the grid slide it by the
+    /// shorter of the ways that put its top-left on a whole pixel or a gridline on either axis
+    /// ([`slide_along`]); Smart Guides slide it until an edge or the centre lines up
+    /// ([`Targets::snap_rects_along`]). A move of zero length does not snap.
+    fn snap_move_along(&mut self, cx: &ToolContext, rect: Rect, d: Vec2, copy: bool) -> Vec2 {
+        self.guides.clear();
+        let len = d.hypot();
+        if !len.is_finite() || len <= 1e-9 {
+            return d;
+        }
+        let u = d / len;
+        let tl = Point::new(rect.x0, rect.y0) + d;
+        if cx.snaps_to_pixel(PixelOp::Moving) {
+            return d + u * slide_along(Vec2::new(tl.x.round() - tl.x, tl.y.round() - tl.y), u);
+        }
+        if cx.snap_to_grid {
+            return d + u * slide_along(craft_geom::snap::snap_point_to_grid(tl, cx.grid_step()) - tl, u);
+        }
+        let Some(t) = (if copy { &self.copy_targets } else { &self.targets }) else { return d };
+        let moved = rect + d;
+        let (adj, ov) = if cx.doc.setup.has_bleed() {
+            t.snap_rects_along(&[moved, cx.doc.setup.bleed_rect(moved)], u, cx.snap_tol())
+        } else {
+            t.snap_rects_along(&[moved], u, cx.snap_tol())
         };
         self.guides = ov;
         d + adj
@@ -433,7 +464,11 @@ impl Tool for ArtboardTool {
                     out.push(Action::Begin(label(m.alt).into()));
                 }
                 self.drag = Some(Drag::Move { index, many, start, rect, began: true, copy: m.alt });
-                let d = self.snap_move(cx, rect, p - start, m.alt);
+                // Shift held once the drag is under way keeps the move (or copy) to the level,
+                // upright or 45° line, as a Selection tool move does (#8580); a Shift-press draws
+                // or selects instead.
+                let d = move_delta(start, p, m.shift, cx.constrain_angle);
+                let d = if m.shift { self.snap_move_along(cx, rect, d, m.alt) } else { self.snap_move(cx, rect, d, m.alt) };
                 self.preview = Some(rect + d);
                 let mut v = json!({ "index": index, "dx": d.x, "dy": d.y, "moveArt": self.move_art, "copy": m.alt });
                 if many {
@@ -449,9 +484,34 @@ impl Tool for ArtboardTool {
                     self.begin_snapping(cx, index, self.scale_art);
                 }
                 self.drag = Some(Drag::Resize { index, handle, rect, grab, began: true });
-                let h = self.snap_handle(cx, p + grab, bleed_offset(cx, rect, handle));
                 let proportional = m.shift || self.scale_art;
-                let mut nr = scale_for_drag(rect, handle, h, proportional, m.alt).transform_rect_bbox(rect);
+                let scale = if proportional && handle.is_corner() {
+                    let scale = scale_for_drag(rect, handle, p + grab, proportional, m.alt);
+                    let bounds = OrientedBox { rect, angle: 0.0 };
+                    self.guides.clear();
+                    if cx.snaps_to_pixel(PixelOp::Scaling) || cx.snap_to_grid {
+                        let (scale, guides) = PointSnap::scaling(cx, Targets::default).snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
+                        self.guides = guides;
+                        scale
+                    } else if let Some(t) = &self.targets {
+                        let tol = cx.snap_tol();
+                        let (snapped, guides) = t.snap_scale(&bounds, handle, scale, proportional, m.alt, tol);
+                        let (snapped, guides) = if guides.is_empty() && snapped == scale && cx.doc.setup.has_bleed() {
+                            let bleed = Some((cx.doc.setup.bleed_rect(rect), true));
+                            t.snap_scale_edges(&bounds, bleed, handle, scale, proportional, m.alt, tol)
+                        } else {
+                            (snapped, guides)
+                        };
+                        self.guides = guides;
+                        snapped
+                    } else {
+                        scale
+                    }
+                } else {
+                    let h = self.snap_handle(cx, p + grab, bleed_offset(cx, rect, handle));
+                    scale_for_drag(rect, handle, h, proportional, m.alt)
+                };
+                let mut nr = scale.transform_rect_bbox(rect);
                 if proportional {
                     nr = keep_min_side(nr, if m.alt { rect.center() } else { handle.opposite().pos(rect) });
                 }
@@ -679,6 +739,11 @@ impl Tool for ArtboardTool {
     }
 
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
+        // A move under way keeps the move cursor wherever the pointer is: Shift may keep the
+        // artboard to a line the pointer leaves, and the document shows the moved artboard.
+        if matches!(self.drag, Some(Drag::Move { began: true, .. })) {
+            return Cursor::Move;
+        }
         if self.edge_button_at(cx, p).is_some() {
             return Cursor::Arrow;
         }

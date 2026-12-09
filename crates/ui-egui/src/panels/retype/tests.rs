@@ -3,8 +3,9 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
 
-use super::{ID, Size, menu, show};
+use super::{ID, Size, show};
 use crate::VectorcraftApp;
+use crate::tests::panel_harness::Panel;
 
 const SCREEN: egui::Rect = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(600.0, 900.0));
 
@@ -48,9 +49,8 @@ fn click(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str) {
 }
 
 fn context() -> egui::Context {
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();
-    crate::theme::install_fonts(&ctx);
     ctx
 }
 
@@ -83,7 +83,8 @@ fn more_adds_fonts_until_none_is_left() {
     let mut app = app();
     let g = outlined(&mut app, json!({"x": 40, "y": 100, "text": "More", "size": 30}));
     select(&mut app, &[g]);
-    let first = app.run("retype.find", json!({})).unwrap();
+    // The installed fonts are left out, so the searches compare the same fonts.
+    let first = app.run("retype.find", json!({"installed": false})).unwrap();
     // How many fonts match depends on the fonts loaded: ask until none is left.
     let mut last = first.clone();
     for _ in 0..20 {
@@ -97,9 +98,19 @@ fn more_adds_fonts_until_none_is_left() {
     }
     assert_eq!(last["more"], json!(false), "{last}");
     assert_eq!(app.run("retype.find", json!({"more": true})).unwrap(), last, "nothing is left to add");
+    // A null more is omitted: a new search lists the first ten again. A font added to the list
+    // tells the new search apart from adding more when ten or fewer fonts match.
+    app.ui.retype.fonts.push(super::Found { family: "Not Found".into(), style: "Regular".into(), matched: 0 });
+    assert_eq!(app.run("retype.find", json!({"more": null, "installed": false})).unwrap(), first);
     // Before any search, more is a first search.
     app.run("retype.reset", json!({})).unwrap();
-    assert_eq!(app.run("retype.find", json!({"more": true})).unwrap(), first);
+    assert_eq!(app.run("retype.find", json!({"more": true, "installed": false})).unwrap(), first);
+    // A bad installed is the command's error, and leaves the list as it was.
+    for p in [json!({"installed": 1}), json!({"more": true, "installed": "yes"})] {
+        let e = app.run("retype.find", p.clone()).unwrap_err();
+        assert!(e.contains("`installed` must be true, false or null"), "{p}: {e}");
+        assert_eq!(app.run("retype.list", json!({})).unwrap(), first, "{p}");
+    }
     assert!(app.run("retype.find", json!({"more": "yes"})).is_err());
 }
 
@@ -136,6 +147,23 @@ fn a_failed_search_leaves_the_list_as_it_was() {
 }
 
 #[test]
+fn typing_updates_the_preview_without_enter_and_escape_keeps_it() {
+    let mut panel = Panel::new(app(), show);
+    let label = "Type your text to preview";
+    panel.click(label);
+    assert!(panel.focused(label));
+    panel.type_text("Preview");
+    assert_eq!(panel.app().run("retype.list", json!({})).unwrap()["text"], "Preview");
+    panel.type_text(" sample");
+    assert_eq!(panel.app().run("retype.list", json!({})).unwrap()["text"], "Preview sample");
+
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!panel.focused(label));
+    assert_eq!(panel.value(label).as_deref(), Some("Preview sample"));
+    assert_eq!(panel.app().run("retype.list", json!({})).unwrap()["text"], "Preview sample");
+}
+
+#[test]
 fn preview_sets_the_size_and_text_and_reset_keeps_them() {
     let mut app = app();
     let r = app.run("retype.preview", json!({"size": "large", "text": "Hamburg"})).unwrap();
@@ -166,10 +194,7 @@ fn a_search_that_left_out_shapes_says_so() {
     select(&mut app, &[top, deep]);
     let r = app.run("retype.find", json!({})).unwrap();
     assert_eq!((r["shapes"].clone(), r["truncated"].clone()), (json!(1), json!(true)), "{r}");
-    let note = "Shapes past the first 2,048, or more than 16 groups deep, were not compared.";
-    let ctx = context();
-    frame(&mut app, &ctx, vec![], show);
-    assert!(frame(&mut app, &ctx, vec![], show).iter().any(|n| n.label() == Some(note) || n.value() == Some(note)), "the panel says so");
+    assert_eq!(app.run("retype.list", json!({})).unwrap()["truncated"], json!(true), "the list says so");
     // A search that left nothing out, and a reset, clear it.
     select(&mut app, &[top]);
     assert_eq!(app.run("retype.find", json!({})).unwrap()["truncated"], json!(false));
@@ -208,20 +233,124 @@ fn choosing_a_listed_font_sets_it_on_the_selected_live_text() {
     assert!(app.session.active().unwrap().doc == before);
 }
 
-#[test]
-fn panel_and_menu_draw_headless() {
+/// Live text in Source Sans 3, selected, and a list of two fonts → the app and the text's id.
+fn listed_with_live_text() -> (VectorcraftApp, u64) {
     let mut app = app();
-    let ctx = context();
-    frame(&mut app, &ctx, vec![], show);
-    frame(&mut app, &ctx, vec![], menu);
-    let g = outlined(&mut app, json!({"x": 40, "y": 100, "text": "Draw", "size": 30}));
-    select(&mut app, &[g]);
-    click(&mut app, &ctx, "Find Matching Fonts");
-    assert!(app.ui.retype.searched, "the button searches");
-    assert!(!app.ui.retype.fonts.is_empty());
-    for size in ["small", "medium", "large"] {
-        app.run("retype.preview", json!({ "size": size, "text": "Abc" })).unwrap();
-        frame(&mut app, &ctx, vec![], show);
-    }
-    frame(&mut app, &ctx, vec![], menu);
+    let font = |family: &str, style: &str| super::Found { family: family.into(), style: style.into(), matched: 1 };
+    app.ui.retype.searched = true;
+    app.ui.retype.fonts = vec![font("Source Sans 3", "Bold"), font("Source Serif 4", "Regular")];
+    let t = app.session.execute("text.create", &json!({"x": 10, "y": 300, "text": "live", "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap();
+    select(&mut app, &[t]);
+    (app, t)
+}
+
+fn family_of(app: &VectorcraftApp, id: u64) -> String {
+    let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text") };
+    text.first_style().font_family.clone()
+}
+
+fn undo_len(app: &VectorcraftApp) -> usize {
+    app.session.doc().unwrap().history.undo.len()
+}
+
+const SERIF: &str = "Source Serif 4 Regular";
+const SANS: &str = "Source Sans 3 Bold";
+
+#[test]
+fn a_fonts_menu_selects_its_row_without_setting_the_font() {
+    use craft::ui::contract::Role;
+
+    let (app, t) = listed_with_live_text();
+    let mut panel = Panel::new(app, show);
+    let undo = undo_len(&panel.app());
+    panel.secondary_click(SERIF);
+    assert!(panel.menu_item_enabled("Apply Font"), "live text is selected");
+    assert_eq!(family_of(&panel.app(), t), "Source Sans 3", "the secondary click sets no font");
+    assert_eq!(undo_len(&panel.app()), undo);
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.shows_role("Apply Font", Role::MENU_ITEM));
+    assert!(panel.selected(SERIF), "the row the menu opened on is selected");
+    assert!(!panel.selected(SANS));
+    assert_eq!(family_of(&panel.app(), t), "Source Sans 3");
+}
+
+#[test]
+fn apply_font_sets_the_rows_font_on_the_live_text_in_one_undo_step() {
+    let (app, t) = listed_with_live_text();
+    let mut panel = Panel::new(app, show);
+    let undo = undo_len(&panel.app());
+    // A menu opened on another row first, then closed: the menu acts on the row it opened on last.
+    panel.secondary_click(SANS);
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.secondary_click(SERIF);
+    panel.click_menu_item("Apply Font");
+    assert_eq!(family_of(&panel.app(), t), "Source Serif 4", "the font of the row the menu opened on");
+    assert_eq!(undo_len(&panel.app()), undo + 1);
+}
+
+#[test]
+fn apply_font_is_off_without_live_text() {
+    let (mut app, t) = listed_with_live_text();
+    select(&mut app, &[]);
+    let mut panel = Panel::new(app, show);
+    panel.secondary_click(SERIF);
+    assert!(!panel.menu_item_enabled("Apply Font"));
+    assert!(panel.menu_item_enabled("Reset Retype Panel"), "the panel's own items stay on");
+    assert_eq!(family_of(&panel.app(), t), "Source Sans 3", "text that is not selected keeps its font");
+}
+
+#[test]
+fn the_fonts_menu_sets_the_sample_size_and_resets_the_panel() {
+    use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
+
+    let (app, _) = listed_with_live_text();
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().ui.retype.size;
+    let (other, label) = if before == Size::Large { (Size::Small, "Small") } else { (Size::Large, "Large") };
+    panel.secondary_click(SERIF);
+    panel.click_role(label, Role::MENU_ITEM_CHECK_BOX);
+    assert_eq!(panel.app().ui.retype.size, other, "the size changed to the one chosen");
+    panel.secondary_click(SERIF);
+    assert_eq!(panel.toggled(label), Some(Mixed::Same(true)), "the size chosen is checked");
+    panel.click_menu_item("Reset Retype Panel");
+    assert!(!panel.app().ui.retype.searched, "the list is cleared");
+    assert_eq!(panel.app().ui.retype.size, other, "the size stays");
+}
+
+#[test]
+fn keyboard_opens_the_fonts_menu_and_escape_returns_focus() {
+    use craft::ui::contract::Role;
+
+    let (app, t) = listed_with_live_text();
+    let mut panel = Panel::new(app, show);
+    panel.focus(SERIF);
+    panel.key(egui::Key::F10, egui::Modifiers::SHIFT);
+    panel.frame();
+    assert!(panel.menu_item_enabled("Apply Font"));
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.shows_role("Apply Font", Role::MENU_ITEM));
+    assert!(panel.focused(SERIF));
+    assert_eq!(family_of(&panel.app(), t), "Source Sans 3", "opening and closing the menu sets no font");
+}
+
+#[test]
+fn the_fonts_menu_closes_when_the_list_or_the_document_changes() {
+    use craft::ui::contract::Role;
+
+    let (app, _) = listed_with_live_text();
+    let mut panel = Panel::new(app, show);
+    panel.secondary_click(SERIF);
+    assert!(panel.shows_role("Apply Font", Role::MENU_ITEM));
+    // Another search puts another font in the row's place.
+    panel.app().ui.retype.fonts.reverse();
+    panel.frame();
+    assert!(!panel.shows_role("Apply Font", Role::MENU_ITEM));
+    panel.secondary_click(SERIF);
+    assert!(panel.shows_role("Apply Font", Role::MENU_ITEM));
+    panel.app().run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    panel.frame();
+    assert!(!panel.shows_role("Apply Font", Role::MENU_ITEM));
 }

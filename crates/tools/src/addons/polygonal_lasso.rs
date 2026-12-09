@@ -4,7 +4,7 @@
 //! the last vertex and Escape drops the loop. Shift keeps the next segment to 45° steps (from the Constrain
 //! Angle). Shift held at the first click adds to the selection and Alt subtracts from it.
 
-use vectorcraft_geom::{Point, constrain_angle_from};
+use craft_geom::{Point, constrain_angle_from};
 
 use crate::meshedit::MeshEdit;
 use crate::xform::lasso_select;
@@ -167,7 +167,7 @@ impl Tool for PolygonalLassoTool {
         self.mesh.options()
     }
 
-    /// Pick the gradient mesh points the Eyedropper held (`meshPoints`).
+    /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {
         if key == "meshPoints" {
             self.mesh.set_options(value);

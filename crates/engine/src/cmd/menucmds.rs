@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RasterEffectsSettings, Scaling};
-use vectorcraft_geom::{Affine, Anchor, PathData, Point, Rect, Vec2};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
@@ -124,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rasterize…",
             ["Object"],
             None,
-            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; a frame of threaded text that is rasterized leaves its thread with the text it shows → {id (the image, or its clip group), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\" (as raster exports say)}",
+            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; a frame of threaded text that is rasterized leaves its thread with the text it shows → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\" (as raster exports say)}",
             has_selection,
             rasterize
         ),
@@ -133,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Object Mosaic…",
             ["Object"],
             None,
-            "{columns=10, rows=10 (whole numbers, kept within 1..1000), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors → {id, tiles, columns, rows}",
+            "{columns=10, rows=10 (whole numbers, kept within 1..1000), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows}",
             has_image,
             object_mosaic
         ),
@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rearrange All Artboards…",
             ["Object", "Artboards"],
             None,
-            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft (leftToRight: right-to-left mirrors the order along the rows), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn)} lay the artboards out in their order, the grid's top-left at the first artboard's; a locked artboard stays where it is → {artboards, rows, columns}",
+            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft (leftToRight: right-to-left mirrors the order along the rows), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out; a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
             has_doc,
             rearrange_artboards
         ),
@@ -278,7 +278,7 @@ fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let start = if absolute { 0.0 } else { d.bbox_angle(&owners) };
     // An angle within the tolerance of 0 is stored as 0, as `Node::turn_boxes` stores it.
-    let target = match vectorcraft_geom::normalize_deg(start + angle) {
+    let target = match craft_geom::normalize_deg(start + angle) {
         a if a.abs() <= BOX_EPS_DEG => 0.0,
         a => a,
     };
@@ -287,7 +287,7 @@ fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter_map(|id| {
             let n = d.node(*id)?;
-            let by = vectorcraft_geom::normalize_deg(target - n.bbox_angle);
+            let by = craft_geom::normalize_deg(target - n.bbox_angle);
             (by.abs() > BOX_EPS_DEG).then(|| {
                 let mut c = n.clone();
                 c.turn_boxes(by);
@@ -675,6 +675,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 // Five draws whatever the scales are, so a seed gives the moves and the rotation
                 // the same values whether a side is scaled or not.
                 let [r_sh, r_sv, r_mh, r_mv, r_rot] = [rng.next(), rng.next(), rng.next(), rng.next(), rng.next()];
+                // The same horizontal and vertical scale take one share, so the object scales
+                // evenly (#9320).
+                let r_sv = if sh == sv { r_sh } else { r_sv };
                 k_sh = k_sh.map(|v| 1.0 + (v - 1.0) * r_sh);
                 k_sv = k_sv.map(|v| 1.0 + (v - 1.0) * r_sv);
                 k_mh = mh * (r_mh * 2.0 - 1.0);
@@ -819,7 +822,7 @@ pub(crate) struct Rasterized {
     /// Image pixels → document.
     xf: Affine,
     /// The art's outline, with Create Clipping Mask.
-    clip: Option<(PathData, vectorcraft_geom::FillRule)>,
+    clip: Option<(PathData, craft_geom::FillRule)>,
     /// The note that an image in the art couldn't be decoded ([`render_png`]).
     warning: Option<&'static str>,
 }
@@ -893,11 +896,39 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
         })
         .collect();
     // What the art draws, its geometry effects applied.
-    let b = nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, vectorcraft_render::drawn_bounds(doc, n)));
-    let b = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?.inflate(pad, pad);
+    let each: Vec<Rect> = nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect();
+    let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
+    let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
+    let mut b = drawn.inflate(pad, pad);
+    let mut clip_bounds = None;
+    if let Some(v) = p.get("clipBounds").filter(|v| !v.is_null()) {
+        let [x0, y0, x1, y1] = super::finite_numbers::<4>(v).ok_or_else(|| bad(cmd, "clipBounds must be four finite numbers [x0, y0, x1, y1]"))?;
+        if x1 <= x0 || y1 <= y0 {
+            return Err(bad(cmd, "clipBounds must have x1 greater than x0 and y1 greater than y0"));
+        }
+        let clip_rect = Rect::new(x0, y0, x1, y1);
+        // The rectangle must reach the art itself, not only the padding around it or the gap
+        // between two of the selected objects.
+        let reaches = |r: &Rect| {
+            let on = r.intersect(clip_rect);
+            on.width() > 0.0 && on.height() > 0.0
+        };
+        if !each.iter().any(reaches) {
+            return Err(bad(cmd, "clipBounds does not overlap the art"));
+        }
+        clip_bounds = Some(clip_rect);
+        b = b.intersect(clip_rect);
+    }
     let scale = ppi / 72.0;
-    // Snap to whole pixels.
-    let region = Rect::new(b.x0, b.y0, b.x0 + (b.width() * scale).ceil().max(1.0) / scale, b.y0 + (b.height() * scale).ceil().max(1.0) / scale);
+    // The image covers the bounds in whole pixels.
+    let px = |lo: f64, hi: f64| {
+        let pixels = (hi - lo) * scale;
+        let nearest = pixels.round();
+        let error = 8.0 * f64::EPSILON * (lo.abs() + hi.abs()) * scale;
+        let pixels = if (pixels - nearest).abs() <= error { nearest } else { pixels };
+        pixels.ceil().max(1.0)
+    };
+    let region = Rect::new(b.x0, b.y0, b.x0 + px(b.x0, b.x1) / scale, b.y0 + px(b.y0, b.y1) / scale);
     // Create Clipping Mask: the image is clipped to the art's outline with its geometry effects
     // applied, as on the canvas.
     let clip = look
@@ -915,7 +946,15 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
         })
         .flatten()
         .map(|(bp, rule)| (PathData::from_bezpath(&bp), rule));
-    let tmp = isolated_doc(doc, nodes);
+    let mut tmp = isolated_doc(doc, nodes);
+    if let Some(rect) = clip_bounds {
+        let children = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()).map(std::mem::take).unwrap_or_default();
+        let art = Node::group(tmp.alloc_id(), children);
+        let art = super::rasterfx::clip_group(&mut tmp, craft_geom::shapes::rectangle(rect), craft_geom::FillRule::NonZero, art);
+        if let Some(children) = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()) {
+            children.push(Arc::new(art));
+        }
+    }
     let opts = raster.render_options(RasterFormat::Png);
     let (img, warning) = render_pixels(&tmp, region, scale, &opts, look.color_model)?;
     let png =
@@ -934,9 +973,88 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
     Ok(Rasterized { blob, alpha, width: img.width, height: img.height, xf, clip, warning })
 }
 
+/// The objects `ids` names for Rasterize, in paint order: each an object of the active document,
+/// listed once, with no locks on it, its descendants, or a layer or group it is in. An object
+/// inside another listed one is left out, as `edit::roots_of` leaves it out of a selection.
+fn rasterize_sources(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+    let ids = super::checked_ids_param(s, p, "ids", cmd)?;
+    let d = &s.doc()?.doc;
+    let mut listed = HashSet::with_capacity(ids.len());
+    for id in &ids {
+        if !listed.insert(*id) {
+            return Err(bad(cmd, format!("id {} is listed twice", id.0)));
+        }
+    }
+    let mut roots = Vec::with_capacity(ids.len());
+    let locks = d.locked_artboards();
+    for id in &ids {
+        // The layers and groups from the top down to the object itself.
+        let Some(up) = d.ancestry(*id) else { return Err(bad(cmd, format!("no such object id {}", id.0))) };
+        if d.node(*id).is_some_and(|n| n.is_layer()) {
+            return Err(bad(cmd, format!("id {} is a layer, not an object", id.0)));
+        }
+        if up.iter().any(|a| a != id && listed.contains(a)) {
+            continue;
+        }
+        let parent = up.len().checked_sub(2).and_then(|i| d.node(up[i]));
+        if !parent.is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })) {
+            return Err(bad(cmd, format!("id {} is part of a compound path or another object; give that object's id", id.0)));
+        }
+        // A clipping path's image would clip its siblings to a rectangle.
+        if parent.is_some_and(Node::clips) && d.position(*id).is_some_and(|(_, i, _)| i == 0) {
+            let message = if parent.is_some_and(Node::is_layer) {
+                "is a layer's clipping path and cannot be rasterized on its own"
+            } else {
+                "is a clipping path; give its clip group's id"
+            };
+            return Err(bad(cmd, format!("id {} {message}", id.0)));
+        }
+        let mut locked = false;
+        if let Some(node) = d.node(*id) {
+            node.walk(&mut |n| locked |= n.locked);
+        }
+        if locked || up.iter().any(|a| d.node(*a).is_some_and(|n| n.locked)) {
+            return Err(bad(cmd, format!("id {} is locked, in a locked layer or group, or contains locked art", id.0)));
+        }
+        if locks.holds_id(*id) {
+            return Err(bad(cmd, format!("id {} is on a locked artboard", id.0)));
+        }
+        if up.iter().any(|a| d.node(*a).is_some_and(|n| !n.visible)) {
+            return Err(bad(cmd, format!("id {} is hidden or in a hidden layer or group", id.0)));
+        }
+        roots.push(*id);
+    }
+    // The image goes where the last object is, so every object must share its clipping context:
+    // the nearest clip group or clipped layer around it, or none.
+    let clipper = |id: NodeId| d.ancestry(id).and_then(|up| up.iter().rev().skip(1).copied().find(|a| d.node(*a).is_some_and(Node::clips)));
+    if let Some(first) = roots.first() {
+        let context = clipper(*first);
+        if let Some(other) = roots.iter().find(|id| clipper(**id) != context) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "id {} is clipped differently from id {}: the nearest clip group or clipped layer around each object must be the same one, or none for all",
+                    other.0, first.0
+                ),
+            ));
+        }
+    }
+    Ok(vectorcraft_doc::Selection { objects: roots, ..Default::default() }.in_paint_order(d))
+}
+
+/// The id of the image in `node`, the node Rasterize makes: the image itself, or the image in its
+/// clip group.
+fn image_in(node: &Node) -> NodeId {
+    match &node.kind {
+        NodeKind::Group { children, .. } => children.iter().find(|c| matches!(c.kind, NodeKind::Image(_))).map_or(node.id, |c| c.id),
+        _ => node.id,
+    }
+}
+
 fn rasterize(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.rasterize";
-    let roots = selected_roots(s)?;
+    let given = p.get("ids").is_some_and(|v| !v.is_null());
+    let roots = if given { rasterize_sources(s, p, C)? } else { selected_roots(s)? };
     let st = s.doc()?;
     let nodes: Vec<Node> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).collect();
     let image = rasterize_art(&st.doc, nodes, p, C, true)?;
@@ -944,16 +1062,21 @@ fn rasterize(s: &mut Session, p: &Value) -> Result<Value> {
     if roots.is_empty() {
         return Err(bad(C, "nothing selected"));
     }
-    let id = s.edit("Rasterize", |d, sel| {
+    let (id, image_id) = s.edit("Rasterize", |d, sel| {
         let threaded = super::threads::frames(d);
         let node = image.into_node(d);
+        let image_id = image_in(&node);
         let id = d.wrap(&roots, |_| node)?;
         // Rasterized frames of threaded text leave their threads with the text they show.
         super::threads::leave_threads(d, &threaded);
-        sel.set([id]);
-        Ok(id)
+        if given {
+            sel.prune(d);
+        } else {
+            sel.set([id]);
+        }
+        Ok((id, image_id))
     })?;
-    let mut out = json!({ "id": id.0, "width": w, "height": h });
+    let mut out = json!({ "id": id.0, "imageId": image_id.0, "width": w, "height": h });
     if let Some(w) = warning {
         out["warning"] = json!(w);
     }
@@ -978,6 +1101,9 @@ struct MosaicPlan {
     cols: u32,
     rows: u32,
     xf: Affine,
+    /// For a distorted image, the map from its pixels to the page that places the tiles instead of
+    /// `xf`.
+    warp: Option<Homography>,
     tile: (f64, f64),
     gap: (f64, f64),
     gray: bool,
@@ -1056,11 +1182,21 @@ fn mosaic_plan(s: &Session, p: &Value) -> Result<MosaicPlan> {
     };
     let resize = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(nw / bw, nh / bh) * Affine::translate(-b.origin().to_vec2());
     let xf = resize * im.xf;
-    // Points per image pixel along each of the image's axes (the image may be turned).
-    let ppx = (xf * Point::new(1.0, 0.0) - xf * Point::ZERO).hypot().max(1e-9);
-    let ppy = (xf * Point::new(0.0, 1.0) - xf * Point::ZERO).hypot().max(1e-9);
-    let (sx, sy) = (f64_or(p, "spacingX", 0.0).max(0.0), f64_or(p, "spacingY", 0.0).max(0.0));
     let (iw, ih) = (im.width as f64, im.height as f64);
+    // A distorted image's tiles are its cells mapped between its corners, resized the same way.
+    let warp = node.image_map().filter(|_| node.is_distorted_image()).map(|h| Homography::from_affine(resize).then_after(&h));
+    // Points per image pixel along each of the image's axes (the image may be turned). A distorted
+    // image's sides change length along the way: each axis takes the mean of its two sides.
+    let (ppx, ppy) = match &warp {
+        Some(h) => {
+            let corner = |x: f64, y: f64| h.apply(Point::new(x, y)).ok_or_else(|| super::xform::distorted_image_error(C, id));
+            let [a, b, c, d] = [corner(0.0, 0.0)?, corner(iw, 0.0)?, corner(iw, ih)?, corner(0.0, ih)?];
+            ((a.distance(b) + d.distance(c)) / (2.0 * iw.max(1.0)), (a.distance(d) + b.distance(c)) / (2.0 * ih.max(1.0)))
+        }
+        None => ((xf * Point::new(1.0, 0.0) - xf * Point::ZERO).hypot(), (xf * Point::new(0.0, 1.0) - xf * Point::ZERO).hypot()),
+    };
+    let (ppx, ppy) = (ppx.max(1e-9), ppy.max(1e-9));
+    let (sx, sy) = (f64_or(p, "spacingX", 0.0).max(0.0), f64_or(p, "spacingY", 0.0).max(0.0));
     // Use Ratio: square tiles as drawn, spacing taken off, from the count on the kept side,
     // measured along the image's axes.
     match use_ratio {
@@ -1072,7 +1208,7 @@ fn mosaic_plan(s: &Session, p: &Value) -> Result<MosaicPlan> {
     // Spacing is in points; convert to image pixels along each axis.
     let gap = ((sx / ppx).min(tw * 0.9), (sy / ppy).min(th * 0.9));
     let delete = switch_or(p, "deleteRaster", false, C)?;
-    Ok(MosaicPlan { id, im: im.as_ref().clone(), cols, rows, xf, tile: (tw, th), gap, gray, delete })
+    Ok(MosaicPlan { id, im: im.as_ref().clone(), cols, rows, xf, warp, tile: (tw, th), gap, gray, delete })
 }
 
 /// The tile counts (columns, rows) `object.createObjectMosaic` would use with `p`, Use Ratio
@@ -1083,10 +1219,26 @@ pub fn mosaic_counts(s: &Session, p: &Value) -> Result<(u32, u32)> {
 
 fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.createObjectMosaic";
-    let MosaicPlan { id, im, cols, rows, xf, tile: (tw, th), gap: (gx, gy), gray, delete } = mosaic_plan(s, p)?;
+    let MosaicPlan { id, im, cols, rows, xf, warp, tile: (tw, th), gap: (gx, gy), gray, delete } = mosaic_plan(s, p)?;
     let blob = s.doc()?.doc.images.get(&im.key).ok_or_else(|| bad(C, "the image has no embedded pixels"))?;
     let raster = vectorcraft_trace::Raster::decode(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
     let colors = vectorcraft_trace::mosaic(&raster, cols, rows);
+    // Each tile's corners on the page, its cell less the spacing, through `warp` or `xf`.
+    let mut quads = Vec::with_capacity(colors.len());
+    for r in 0..rows {
+        for c in 0..cols {
+            let x0 = c as f64 * tw + gx / 2.0;
+            let y0 = r as f64 * th + gy / 2.0;
+            let cell = [Point::new(x0, y0), Point::new(x0 + tw - gx, y0), Point::new(x0 + tw - gx, y0 + th - gy), Point::new(x0, y0 + th - gy)];
+            let mut quad = cell.map(|q| xf * q);
+            if let Some(h) = &warp {
+                for (to, q) in quad.iter_mut().zip(cell) {
+                    *to = h.apply(q).ok_or_else(|| super::xform::distorted_image_error(C, id))?;
+                }
+            }
+            quads.push(quad);
+        }
+    }
     let (gid, n) = s.edit("Create Object Mosaic", |d, sel| {
         let mut tiles = vec![];
         for r in 0..rows {
@@ -1095,10 +1247,7 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
                 if ca == 0 {
                     continue;
                 }
-                let x0 = c as f64 * tw + gx / 2.0;
-                let y0 = r as f64 * th + gy / 2.0;
-                let quad = [Point::new(x0, y0), Point::new(x0 + tw - gx, y0), Point::new(x0 + tw - gx, y0 + th - gy), Point::new(x0, y0 + th - gy)]
-                    .map(|q| xf * q);
+                let quad = quads[(r * cols + c) as usize];
                 let color = if gray {
                     let l = (0.299 * cr as f32 + 0.587 * cg as f32 + 0.114 * cb as f32) / 255.0;
                     Color::rgb(l, l, l)
@@ -1153,7 +1302,7 @@ pub(crate) fn mosaic_square_count(kept: u32, kept_len: f64, other_len: f64, kept
 }
 
 fn polygon_path(pts: &[Point]) -> PathData {
-    PathData::single(vectorcraft_geom::SubPath::new(pts.iter().map(|p| Anchor::corner(*p)).collect(), true))
+    PathData::single(craft_geom::SubPath::new(pts.iter().map(|p| Anchor::corner(*p)).collect(), true))
 }
 
 /// The part of an image under `r` (in document space) copied out of its pixels, with its placement. `None` when
@@ -1285,6 +1434,9 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(C, "select an image"))?;
     let node = st.doc.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let NodeKind::Image(im) = &node.kind else { return Err(bad(C, "select an image")) };
+    if node.is_distorted_image() {
+        return Err(super::xform::distorted_image_error(C, id));
+    }
     if switch_or(p, "trim", false, C)? {
         if p.get("ppi").is_some_and(|v| !v.is_null()) {
             return Err(bad(C, "trim keeps the image's pixels as they are: leave out ppi"));
@@ -1495,11 +1647,16 @@ fn mask_image(s: &mut Session, _: &Value) -> Result<Value> {
         .selection
         .objects
         .iter()
-        .find_map(|id| match st.doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::Image(im)) => {
-                Some((*id, vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, im.width as f64, im.height as f64)).transformed(im.xf)))
+        .find_map(|id| {
+            let n = st.doc.node(*id)?;
+            match &n.kind {
+                // A distorted image's outline joins its corners.
+                NodeKind::Image(_) if n.is_distorted_image() => Some((*id, PathData::from_bezpath(&n.image_frame()?))),
+                NodeKind::Image(im) => {
+                    Some((*id, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, im.width as f64, im.height as f64)).transformed(im.xf)))
+                }
+                _ => None,
             }
-            _ => None,
         })
         .ok_or_else(|| bad("object.maskImage", "select an image"))?;
     let (gid, pid) = s.edit("Mask", |d, sel| {
@@ -1707,32 +1864,48 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(CMD, "order must be leftToRight or rightToLeft")),
     };
     let count = s.doc()?.doc.artboards.len();
-    let n_ab = count.max(1);
-    // Columns of a grid by row, rows of a grid by column.
-    let lines = whole_or(p, "columns", 2, CMD)?.clamp(1, n_ab as u64) as usize;
-    let (rows, cols) = match layout {
-        L::GridByRow => (n_ab.div_ceil(lines), lines),
-        L::GridByColumn => (lines, n_ab.div_ceil(lines)),
-        L::Row => (1, n_ab),
-        L::Column => (n_ab, 1),
+    // `indices` lays out only those artboards, in document order; left out, every artboard.
+    let picked: Option<Vec<usize>> = match p.get("indices") {
+        Some(v) => Some(super::panelcmds::listed_artboards(&s.doc()?.doc, v, "indices", CMD)?),
+        None => None,
     };
+    let at = match p.get("at") {
+        Some(v) => Some(super::finite_numbers::<2>(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(CMD, "`at` must be [x, y]"))?),
+        None => None,
+    };
+    // Columns of a grid by row, rows of a grid by column.
+    let lines = whole_or(p, "columns", 2, CMD)?;
     check_numbers(p, &["spacing"], CMD)?;
     let spacing = f64_or(p, "spacing", 20.0).clamp(-1.0e5, 1.0e5);
     let move_art = switch_or(p, "moveArtwork", true, CMD)?;
     check_switches(p, &["patterns"], CMD)?;
     let locked_and_hidden = super::panelcmds::locked_and_hidden(s, p, move_art, CMD)?;
     let d = &s.doc()?.doc;
-    let rects: Vec<Rect> = d.artboards.iter().map(|a| a.rect).collect();
+    let laid: Vec<usize> = picked.clone().unwrap_or_else(|| (0..count).collect());
+    let rects: Vec<Rect> = laid.iter().filter_map(|i| d.artboards.get(*i)).map(|a| a.rect).collect();
     let sizes: Vec<(f64, f64)> = rects.iter().map(|r| (r.width(), r.height())).collect();
-    let first = rects.first().map_or(Point::ZERO, |r| r.origin());
-    let origins = super::newdoc::grid_origins_rc(&sizes, first, (rows, cols), spacing, layout == L::GridByColumn, rtl);
-    // A locked artboard stays where it is, and keeps its place in the grid.
-    let deltas: Vec<Vec2> =
-        rects.iter().zip(origins).zip(&d.artboards).map(|((r, o), a)| if a.locked { Vec2::ZERO } else { o - r.origin() }).collect();
+    // The grid's top-left: `at`, else the first artboard laid out's.
+    let origin = at.unwrap_or_else(|| rects.first().map_or(Point::ZERO, |r| r.origin()));
+    let (origins, rows, cols) = super::newdoc::rearrange_grid(&sizes, origin, layout, lines, spacing, rtl);
+    // A locked artboard stays where it is, and keeps its place in the grid; an artboard not laid
+    // out stays where it is.
+    let mut deltas = vec![Vec2::ZERO; count];
+    for ((i, r), o) in laid.iter().zip(&rects).zip(origins) {
+        if let Some(dl) = deltas.get_mut(*i)
+            && !d.artboards.get(*i).is_some_and(|a| a.locked)
+        {
+            *dl = o - r.origin();
+        }
+    }
+    let moved = deltas.iter().filter(|dl| dl.x.abs() > 1e-9 || dl.y.abs() > 1e-9).count();
+    let result = match &picked {
+        Some(indices) => json!({ "artboards": count, "indices": indices, "moved": moved, "rows": rows, "columns": cols }),
+        None => json!({ "artboards": count, "rows": rows, "columns": cols }),
+    };
     // When no artboard moves more than 1e-9 pt on either axis, or there is none, the document and
     // its undo history stay as they are.
-    if deltas.iter().all(|dl| dl.x.abs() <= 1e-9 && dl.y.abs() <= 1e-9) {
-        return Ok(json!({ "artboards": count, "rows": rows, "columns": cols }));
+    if moved == 0 {
+        return Ok(result);
     }
     // With moveArtwork, each top-level object (a child of a layer or sublayer) moves with the
     // artboard its center is on, with symbol instances measured by their art as
@@ -1780,5 +1953,5 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    Ok(json!({ "artboards": count, "rows": rows, "columns": cols }))
+    Ok(result)
 }

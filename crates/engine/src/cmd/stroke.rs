@@ -1,17 +1,18 @@
 //! The Stroke panel: weight, cap, join, alignment, dashes, arrowheads, width profiles and brushes.
 //! With type selected it edits the characters' stroke (weight, cap, join, miter limit, dashes).
 
+use craft_geom::PathData;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
     ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, Node, NodeKind, SavedProfile, Scaling, StrokeAlign, StrokeLayer,
     Unit, WidthProfile,
 };
-use vectorcraft_geom::PathData;
+use vectorcraft_tools::builder::is_live_paint;
 
 use super::appearance::{ItemTarget, edit_items, item_target};
-use super::paint::painted;
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, ok, str_param};
+use super::paint::{live_paint_parts_skipped, painted};
+use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, index_opt, ok, str_param};
 use crate::DocState;
 use crate::inspect::{ALIGNS, CAPS, JOINS, StrokeMixed, node_stroke, scale_layer};
 
@@ -22,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             ["Window", "Stroke"],
             None,
-            "{weight?: pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?, align?: center|inside|outside, dash?: [d,g,…]|null (a 0 dash with a round or projecting cap draws dots or squares; a new pattern keeps the current offset and alignment), dashOffset? (exact dashes only), alignDashes?: bool (true: dashes fitted to corners and path ends, every run between them holding whole periods with a dash centred on each corner and end; false, the default for a new pattern: exact lengths), startArrow?, endArrow?: Arrow|ArrowOpen|LineArrow|Barbed|Concave|DoubleArrow|HalfArrowLeft|HalfArrowRight|Chevron|Feather|Swallowtail|Triangle|TriangleOpen|TriangleReverse|TriangleBar|Kite|Leaf|Drop|Circle|CircleOpen|HalfCircle|Oval|Target|Square|SquareOpen|Tag|TagOpen|Diamond|DiamondOpen|Hexagon|HexagonOpen|Star|Cross|Plus|Bar|DoubleBar|DotOnBar|Slash|DoubleSlash|Bracket|Fork|null|{custom: name} (a custom arrowhead of the arrowheads file, stroke.arrowheads.list)|{Custom: {name, path}} (a custom head with its art, as document.inspect reports one; refused when the path fills no area, parts thinner than a millionth of a head unit counting as none, or has more than 4096 anchors, more than 4096 subpaths or a point more than 64 head units from the tip) (HalfArrowLeft/Right: one barb, left or right of the direction the head points), arrowAlign?: \"extend\" (tip past the end point, default)|\"tip\" (tip on the end point; the stroke is shortened), profile?: \"uniform\"|\"lens\"|\"taperStart\"|\"taperEnd\"|\"pinch\"|\"teardrop\"|\"wave\"|a saved profile's name (stroke.widthProfile.list), widthPoints?, gradientMode? (as document.inspect reports them in strokeOptions, so those read back unchanged; ignored here: a custom profile is set with the Width tool, gradientMode with paint.editGradient), item?: stroke item index|null (omitted: the Appearance panel's active item if it is a stroke, else the top stroke, created when missing), ids?|id?, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} Without a stroke item, type takes weight, cap, join, miterLimit, align (around its glyph outlines; the type stays live) and the dash options as its characters' stroke (every run; text.setRangeStyle `strokeOptions` styles a range), and images and symbol instances (also in groups) are left alone. With nothing selected (and no ids) they set up the next object drawn (appearance.newArt; weight always does). On a path directly in a graph series, the graph also stores a weight it changes on the topmost visible stroke (docs/mcp.md); on a graph label's stroke row, the graph stores the label's topmost visible fill and stroke rows for every label of its kind, and on its characters the stroke options they take; on a graph's axis line, tick mark or radar ring, the graph stores the paint, weight, opacity and blend mode of its topmost visible fill and stroke rows that the edit changes, and the weight it writes to the topmost visible stroke, for every line of its kind, and not its caps, joins, dashes, alignment or arrowheads. While the Live Paint Bucket is the active tool and no ids, id or item are given (a null ids or id counts as none), only the stroke for new art changes (the bucket paints edges with its color and weight) → {objects: how many objects took the stroke options}",
+            "{weight?: pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?, align?: center|inside|outside, dash?: [d,g,…]|null (a 0 dash with a round or projecting cap draws dots or squares; a new pattern keeps the current offset and alignment), dashOffset? (exact dashes only), alignDashes?: bool (true: dashes fitted to corners and path ends, every run between them holding whole periods with a dash centred on each corner and end; false, the default for a new pattern: exact lengths), startArrow?, endArrow?: Arrow|NotchedArrow|ArrowOpen|LineArrow|Barbed|Concave|DoubleArrow|HalfArrowLeft|HalfArrowRight|Chevron|Feather|Swallowtail|Triangle|TriangleOpen|TriangleReverse|TriangleBar|Kite|Leaf|Drop|Circle|CircleOpen|HalfCircle|Oval|Target|Square|SquareOpen|Tag|TagOpen|Diamond|DiamondOpen|Hexagon|HexagonOpen|Star|Cross|Plus|Bar|DoubleBar|DotOnBar|Slash|DoubleSlash|Bracket|Fork|null|{custom: name} (a custom arrowhead of the arrowheads file, stroke.arrowheads.list)|{Custom: {name, path, stop?}} (a custom head with its art, as document.inspect reports one; stop: where the stroke ends under the head, in head units back from the tip, 0..64 (otherwise, or without one, halfway along the head); refused when the path fills no area, parts thinner than a millionth of a head unit counting as none, or has more than 4096 anchors, more than 4096 subpaths or a point more than 64 head units from the tip) (HalfArrowLeft/Right: one barb, left or right of the direction the head points), arrowAlign?: \"extend\" (tip past the end point, default)|\"tip\" (tip on the end point; the stroke is shortened), profile?: \"uniform\"|\"lens\"|\"taperStart\"|\"taperEnd\"|\"pinch\"|\"teardrop\"|\"wave\"|a saved profile's name (stroke.widthProfile.list), widthPoints?, gradientMode? (as document.inspect reports them in strokeOptions, so those read back unchanged; ignored here: a custom profile is set with the Width tool, gradientMode with paint.editGradient), item?: stroke item index|null (omitted: the Appearance panel's active item if it is a stroke, else the top stroke, created when missing), ids?|id?, objectOnly?: bool (requires ids or id; keeps new-art paint, the active proxy and remembered colors), defaultsOnly?: bool, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} Without a stroke item, type takes weight, cap, join, miterLimit, align (around its glyph outlines; the type stays live) and the dash options as its characters' stroke (every run; text.setRangeStyle `strokeOptions` styles a range), and images and symbol instances (also in groups) are left alone; a Live Paint group takes them on its edges only. With nothing selected (and no ids) they set up the next object drawn (appearance.newArt; weight always does). On a path directly in a graph series, the graph also stores a weight it changes on the topmost visible stroke (docs/mcp.md); on a graph label's stroke row, the graph stores the label's topmost visible fill and stroke rows for every label of its kind, and on its characters the stroke options they take; on a graph's axis line, tick mark or radar ring, the graph stores the paint, weight, opacity and blend mode of its topmost visible fill and stroke rows that the edit changes, and the weight it writes to the topmost visible stroke, for every line of its kind, and not its caps, joins, dashes, alignment or arrowheads. While the Live Paint Bucket is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given (refused with ids, id or item), only the stroke for new art changes (the bucket paints edges with its color and weight) → {objects: how many objects took the stroke options}",
             has_doc,
             stroke_set
         ),
@@ -31,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Weight Up",
             [],
             Some("Cmd+Alt+."),
-            "{ids?|id?} raise each selected stroke's weight by one step of Units › Stroke (a quarter unit below one unit, then whole units; up to 1000 pt), each from its own weight: the selected objects' active or top stroke, type's stroked characters; objects without a stroke are left alone. With nothing selected (and no ids), the weight of the next object drawn, and so while the Live Paint Bucket is the active tool and no ids or id are given (a null one counts as none). On a path directly in a graph series, the graph also stores the new weight of the topmost visible stroke, and on a graph label the new weight of its characters' stroke or its stroke row for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {objects}",
+            "{ids?|id?, defaultsOnly?: bool (as stroke.set)} raise each selected stroke's weight by one step of Units › Stroke (a quarter unit below one unit, then whole units; up to 1000 pt), each from its own weight: the selected objects' active or top stroke, type's stroked characters; objects without a stroke, and a Live Paint group's faces, are left alone. With nothing selected (and no ids), the weight of the next object drawn, and so while the Live Paint Bucket is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given. On a path directly in a graph series, the graph also stores the new weight of the topmost visible stroke, and on a graph label the new weight of its characters' stroke or its stroke row for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {objects}",
             has_doc,
             |s, p| stroke_step(s, p, true)
         ),
@@ -40,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Weight Down",
             [],
             Some("Cmd+Alt+,"),
-            "{ids?|id?} lower each selected stroke's weight by one step, as stroke.weightUp raises it, down to a quarter unit (a thinner weight is kept) → {objects}",
+            "{ids?|id?, defaultsOnly?: bool (as stroke.set)} lower each selected stroke's weight by one step, as stroke.weightUp raises it, down to a quarter unit (a thinner weight is kept) → {objects}",
             has_doc,
             |s, p| stroke_step(s, p, false)
         ),
@@ -49,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             [],
             None,
-            "{arrowScale?: [start %, end %], swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, target?: \"object\"|\"contents\"} Stroke panel extras (with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool and no ids, id, item or brush are given, a null ids or id counting as none)",
+            "{arrowScale?: [start %, end %], swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, a null ids or id counting as none; without item, a Live Paint group's edges take them and its faces are left alone)",
             has_doc,
             stroke_advanced
         ),
@@ -72,13 +73,31 @@ pub fn specs() -> Vec<CommandSpec> {
             profile_delete
         ),
         cmd!(
+            "stroke.widthProfile.rename",
+            "Rename Profile",
+            [],
+            None,
+            "{name: a saved profile's name, to: its new name (trimmed; unique, not a built-in's, and not its current name; a change of case alone is allowed)} rename a saved profile in its place in the Profile list (kept with the preferences, no undo step); built-in profiles can't be renamed, and strokes keep their widths → {name}",
+            has_saved_profiles,
+            profile_rename
+        ),
+        cmd!(
             "stroke.widthProfile.reset",
             "Reset Profiles",
             [],
             None,
-            "{} remove every saved profile, leaving the built-ins → {removed: count}",
-            has_saved_profiles,
+            "{} remove every saved profile, leaving the built-ins in their first order → {removed: count}",
+            can_reset_profiles,
             profile_reset
+        ),
+        cmd!(
+            "stroke.widthProfile.move",
+            "Move Width Profile",
+            [],
+            None,
+            "{name: a profile's id or label (stroke.widthProfile.list; not Uniform, which stays first), to: its new place among the profiles after Uniform (0 = right after Uniform)} reorder the Profile list (kept with the preferences) → {order: the ids after Uniform}",
+            always,
+            profile_move
         ),
         cmd!(
             query "stroke.widthProfile.list",
@@ -210,20 +229,25 @@ fn no_targets(ids: &[vectorcraft_doc::NodeId], p: &Value) -> bool {
 
 /// The objects `stroke.set` edits with no `item`: a selected group or layer with a stroke row of
 /// its own edits that row, as the Stroke panel does with the group targeted (#6739); the other
-/// targets reach their painted leaves, as before.
+/// targets reach their painted leaves, as before (a Live Paint group's edges, not its faces).
 fn own_stroke_or_leaves(s: &Session, p: &Value) -> Result<Vec<vectorcraft_doc::NodeId>> {
     let picked = super::targets(s, p)?;
     let d = &s.doc()?.doc;
+    // A Live Paint group's stroke is its edges' strokes, also when it has a stroke row of its own.
     let own = |id: &vectorcraft_doc::NodeId| {
         d.node(*id).is_some_and(|n| {
-            matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape() && n.appearance.stroke().is_some()
+            matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+                && !n.is_compound_shape()
+                && n.appearance.stroke().is_some()
+                && !is_live_paint(n)
         })
     };
     let (mut out, rest): (Vec<_>, Vec<_>) = picked.into_iter().partition(own);
+    let faces = live_paint_parts_skipped(d, &rest, false);
     // A leaf already listed is skipped; a set keeps this linear in the number of leaves.
     let mut seen: std::collections::HashSet<vectorcraft_doc::NodeId> = out.iter().copied().collect();
     for id in super::leaf_targets(s, &rest)? {
-        if seen.insert(id) {
+        if !faces.contains(&id) && seen.insert(id) {
             out.push(id);
         }
     }
@@ -235,7 +259,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     let change = StrokeChange::parse(p, C)?;
     // The stroke the Live Paint Bucket paints with changes; the selection keeps its own, and its
     // active Appearance row is not a target.
-    let bucket_p = super::paint::bucket_color_params(s, p, C)?;
+    let bucket_p = super::paint::tool_color_params(s, p, C, true)?;
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
     let item = item_target(s, p, C)?.of_kind(s, false);
@@ -244,13 +268,20 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     } else if item == ItemTarget::Top {
         own_stroke_or_leaves(s, p)?
     } else {
-        item.targets(s, p)?
+        item.targets_for(s, p, false)?
     };
-    let new_art = bucket || no_targets(&ids, p);
-    let given = !ids.is_empty();
+    // A Live Paint group without edges was still selected or given: the options do not go to new art.
+    let live_paint = !bucket
+        && if item == ItemTarget::Top {
+            !live_paint_parts_skipped(&s.doc()?.doc, &super::targets(s, p)?, false).is_empty()
+        } else {
+            !super::appearance::contents_skipped(s, p, false)?.is_empty()
+        };
+    let new_art = bucket || (no_targets(&ids, p) && !live_paint);
+    let given = !ids.is_empty() || live_paint;
     // The art of a graph design in a series keeps the design's stroke.
     ids = super::appearance::drop_design_art_rows(s, ids, item, false, C)?;
-    // With only design art, the weight for new art stays as it is too.
+    // With only design art, or only Live Paint groups without edges, the weight for new art stays as it is too.
     let only_design_art = given && ids.is_empty();
     if item == ItemTarget::Top {
         // Images and symbol instances take no stroke from the panel.
@@ -275,7 +306,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
                 // The region the outline fills (non-zero rule), down to slivers a millionth of a
                 // head unit thin. Measured only once `fits` has bounded the anchors.
                 let fills = |p: &PathData| {
-                    let area = vectorcraft_pathops::unite_all_with(&[(p, vectorcraft_geom::FillRule::NonZero)], 1e-6);
+                    let area = vectorcraft_pathops::unite_all_with(&[(p, craft_geom::FillRule::NonZero)], 1e-6);
                     area.subpaths.iter().map(|sp| sp.area().abs()).sum::<f64>() > 1e-12
                 };
                 if !CustomArrowhead::fits(&path) || !fills(&path) {
@@ -384,12 +415,12 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let unit = s.stroke_unit();
     // The weight the Live Paint Bucket paints with changes; the selection keeps its own, and its
     // active Appearance row is not a target.
-    let bucket_p = super::paint::bucket_color_params(s, p, c)?;
+    let bucket_p = super::paint::tool_color_params(s, p, c, true)?;
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
     let item = item_target(s, p, c)?.of_kind(s, false);
-    let ids = if bucket { vec![] } else { item.targets(s, p)? };
-    if bucket || no_targets(&ids, p) {
+    let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
+    if bucket || (no_targets(&ids, p) && !skipped) {
         let w = step_weight(s.paint.stroke_width, unit, up);
         s.paint.stroke_width = w;
         if let Some(st) = s.new_art_stroke_mut() {
@@ -428,15 +459,16 @@ impl Session {
 
     /// The stroke the Stroke panel, the Control bar and the Properties panel show, picked as the
     /// Stroke proxy picks its paint: the Appearance panel's active item when it is a stroke, else
-    /// the first selected object's (a group's first painted object's) top stroke, type's first
-    /// run's character stroke; with an object of a dynamic symbol instance selected
+    /// the first selected object's (a group's first painted object's, a Live Paint group's first
+    /// edge's, or the next selected object's when a Live Paint group has no edge) top stroke, type's
+    /// first run's character stroke; with an object of a dynamic symbol instance selected
     /// ([`DocState::selected_symbol_part`]), that object's as the instance draws it; with nothing
     /// selected, the next object drawn's ([`Session::new_art_stroke`]), and so while the Live Paint
     /// Bucket is the active tool (the stroke it paints with). None without a document or the
     /// selection's stroke.
     pub fn shown_stroke(&self) -> Option<StrokeLayer> {
         let st = self.active()?;
-        if self.tool_id() == super::paint::LIVE_PAINT_BUCKET {
+        if self.tool_paints(true) {
             return Some(self.new_art_stroke());
         }
         if let Some(part) = st.selected_symbol_part() {
@@ -444,12 +476,26 @@ impl Session {
         }
         let Some(first) = st.selection.objects.first() else { return Some(self.new_art_stroke()) };
         let first = st.doc.node(*first)?;
+        // Only an active Appearance row is shown here: it is a row of the first selected object.
         if let Some(i) = first.appearance.item_of_kind(self.appearance_item(), false) {
             return first.appearance.stroke_at(Some(i)).cloned();
         }
-        let mut nodes = vec![];
-        painted(first, true, &mut nodes);
-        node_stroke(nodes.first()?)
+        // A Live Paint group without edges shows the next selected object's stroke; any other object
+        // without a painted object shows none. A face or edge selected with its Live Paint group counts
+        // with the group, wherever it is in the selection.
+        let covered = st.selection_live_paint_covered(&st.selection.objects);
+        for id in st.selection.objects.iter().filter(|id| !covered.contains(*id)) {
+            let Some(n) = st.doc.node(*id) else { continue };
+            let mut nodes = vec![];
+            painted(n, true, true, &mut nodes);
+            if let Some(n) = nodes.first() {
+                return node_stroke(n);
+            }
+            if !is_live_paint(n) {
+                return None;
+            }
+        }
+        None
     }
 
     /// Do all the strokes that `stroke.set` edits without `ids` or `item` draw with a brush
@@ -469,6 +515,32 @@ impl Session {
     /// and with a target that has no stroke row, since `stroke.set` gives such a target a plain
     /// stroke.
     pub fn brushed_strokes_profiled(&self) -> Option<bool> {
+        let st = self.active()?;
+        let strokes: Vec<&StrokeLayer> = self.edited_strokes(false)?.into_iter().map(|s| s.filter(|s| s.brush.is_some())).collect::<Option<_>>()?;
+        if strokes.is_empty() {
+            return None;
+        }
+        // The library is read only when every stroke names a brush.
+        let lib = vectorcraft_brush::library(&st.doc);
+        strokes.iter().all(|s| vectorcraft_brush::keeps_brush_size(&lib, s)).then(|| strokes.iter().any(|s| s.profile.is_some()))
+    }
+
+    /// Does any of the strokes that `stroke.set` edits without `ids` or `item` have a width
+    /// profile? The strokes are the ones [`Session::brushed_strokes_profiled`] reads, with or without
+    /// a brush. Type without an active Appearance row is left out, since `stroke.set` gives its
+    /// characters no profile. False with nothing selected, with an object inside a symbol instance
+    /// selected, and with a target that has no stroke row, which a profile from `stroke.set` would
+    /// give a plain stroke.
+    pub fn edited_strokes_profiled(&self) -> bool {
+        self.edited_strokes(true)
+            .and_then(|strokes| strokes.into_iter().collect::<Option<Vec<_>>>())
+            .is_some_and(|strokes| strokes.iter().any(|s| s.profile.is_some()))
+    }
+
+    /// The strokes that `stroke.set` edits without `ids` or `item`, one for each target, `None` for
+    /// a target without a stroke row (see [`Session::brushed_strokes_profiled`]). Type without an
+    /// active Appearance row is skipped with `skip_type`, and makes the result `None` without it.
+    fn edited_strokes(&self, skip_type: bool) -> Option<Vec<Option<&StrokeLayer>>> {
         const C: &str = "stroke.set";
         let st = self.active()?;
         if st.selected_symbol_part().is_some() {
@@ -482,20 +554,18 @@ impl Session {
             ids.retain(|id| !matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Image(_) | NodeKind::SymbolInstance { .. })));
         }
         let mut strokes = vec![];
-        for (id, each) in ids.iter().zip(item.per_target(self, &ids)) {
+        for (id, each) in ids.iter().zip(item.each_target(self, &ids)) {
             let n = st.doc.node(*id)?;
             let row = each?.resolve(&n.appearance, false, C).ok()?;
             if row.is_none() && matches!(n.kind, NodeKind::Text(_)) {
+                if skip_type {
+                    continue;
+                }
                 return None;
             }
-            strokes.push(n.appearance.stroke_at(row).filter(|s| s.brush.is_some())?);
+            strokes.push(n.appearance.stroke_at(row));
         }
-        if strokes.is_empty() {
-            return None;
-        }
-        // The library is read only when every stroke names a brush.
-        let lib = vectorcraft_brush::library(&st.doc);
-        strokes.iter().all(|s| vectorcraft_brush::keeps_brush_size(&lib, s)).then(|| strokes.iter().any(|s| s.profile.is_some()))
+        Some(strokes)
     }
 }
 
@@ -508,12 +578,13 @@ impl DocState {
         let part = self.selected_symbol_part();
         let mut nodes = vec![];
         if let Some(part) = &part {
-            painted(part, true, &mut nodes);
+            painted(part, true, true, &mut nodes);
         } else {
-            for id in &self.selection.objects {
-                if let Some(n) = self.doc.node(*id) {
-                    painted(n, true, &mut nodes);
-                }
+            let selected: Vec<&Node> = self.selection.objects.iter().filter_map(|id| self.doc.node(*id)).collect();
+            // The faces and edges of the selected Live Paint groups: selected as well, they count with their group's.
+            let covered = self.selection_live_paint_covered(&self.selection.objects);
+            for n in selected.into_iter().filter(|n| !covered.contains(&n.id)) {
+                painted(n, true, true, &mut nodes);
             }
         }
         let mut strokes = vec![];
@@ -589,13 +660,16 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "nothing to change"));
     }
     // As stroke.set: the stroke the Live Paint Bucket paints with changes; the selection keeps its own.
-    // A brush still goes to the selection.
-    let bucket_p = if brush.is_none() { super::paint::bucket_color_params(s, p, C)? } else { None };
+    // A brush still goes to the selection, and new art has no brush for `defaultsOnly` to set.
+    if brush.is_some() && super::switch_or(p, "defaultsOnly", false, C)? {
+        return Err(bad(C, "`defaultsOnly` cannot be combined with `brush`"));
+    }
+    let bucket_p = if brush.is_none() { super::paint::tool_color_params(s, p, C, true)? } else { None };
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
     let item = item_target(s, p, C)?.of_kind(s, false);
-    let ids = if bucket { vec![] } else { item.targets(s, p)? };
-    let new_art = bucket || no_targets(&ids, p);
+    let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
+    let new_art = bucket || (no_targets(&ids, p) && !skipped);
     // The art of a graph design in a series keeps the design's stroke.
     let ids = super::appearance::drop_design_art_rows(s, ids, item, false, C)?;
     let arrows_and_profile = |st: &mut StrokeLayer| {
@@ -654,12 +728,23 @@ impl ProfileEntry<'_> {
 }
 
 impl Session {
-    /// The Profile list: the built-in profiles, then the saved ones.
+    /// The Profile list: Uniform, then the other built-in profiles and the saved ones in
+    /// [`Prefs::width_profile_order`](crate::Prefs::width_profile_order) (by default the built-ins, then the saved
+    /// ones). A profile the order doesn't name follows the ones it does, in the default order.
     pub fn profile_entries(&self) -> impl Iterator<Item = ProfileEntry<'_>> {
-        let built_in = WidthProfile::PRESETS.iter().map(|p| ProfileEntry { id: p.id, label: p.label, points: p.points, built_in: true });
-        let saved =
-            self.prefs.width_profiles.iter().map(|p| ProfileEntry { id: &p.name, label: &p.name, points: &p.profile.points, built_in: false });
-        built_in.chain(saved)
+        let uniform = std::iter::once(WidthProfile::PRESETS[0]).map(|p| ProfileEntry { id: p.id, label: p.label, points: p.points, built_in: true });
+        let mut rest: Vec<ProfileEntry<'_>> = WidthProfile::PRESETS[1..]
+            .iter()
+            .map(|p| ProfileEntry { id: p.id, label: p.label, points: p.points, built_in: true })
+            .chain(self.prefs.width_profiles.iter().map(|p| ProfileEntry { id: &p.name, label: &p.name, points: &p.profile.points, built_in: false }))
+            .collect();
+        let order = &self.prefs.width_profile_order;
+        if !order.is_empty() {
+            let place: std::collections::HashMap<&str, usize> = order.iter().enumerate().rev().map(|(at, id)| (id.as_str(), at)).collect();
+            // A stable sort keeps the default order among the profiles the order doesn't name.
+            rest.sort_by_key(|e| place.get(e.id).copied().unwrap_or(usize::MAX));
+        }
+        uniform.chain(rest)
     }
 
     /// The Profile list row showing `p` (`None`: the plain stroke), if it is listed.
@@ -681,7 +766,7 @@ impl Session {
 
     /// Does a listed profile have `name` as its id or label (ignoring case)?
     fn profile_name_taken(&self, name: &str) -> bool {
-        self.profile_entries().any(|e| e.id.eq_ignore_ascii_case(name) || e.label.eq_ignore_ascii_case(name))
+        self.profile_entries().any(|e| same_profile_name(e.id, name) || same_profile_name(e.label, name))
     }
 
     /// The variable width Add to Profiles saves: the shown stroke's profile, when it isn't listed.
@@ -694,6 +779,11 @@ impl Session {
     }
 }
 
+/// Are `a` and `b` the same profile name apart from the case of their letters, non-ASCII letters included?
+fn same_profile_name(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+}
+
 fn can_add_profile(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     s.profile_to_add().map(|_| ())
@@ -701,6 +791,21 @@ fn can_add_profile(s: &Session) -> std::result::Result<(), String> {
 
 fn has_saved_profiles(s: &Session) -> std::result::Result<(), String> {
     if s.prefs.width_profiles.is_empty() { Err("no saved profiles".into()) } else { Ok(()) }
+}
+
+fn can_reset_profiles(s: &Session) -> std::result::Result<(), String> {
+    if s.prefs.width_profiles.is_empty() && s.prefs.width_profile_order.is_empty() {
+        Err("no saved profiles, and the list is in its first order".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Keeps `order` (the ids after Uniform) as the Profile list's order, storing none when it is the default one.
+fn set_profile_order(s: &mut Session, order: Vec<String>) {
+    let default: Vec<&str> = WidthProfile::PRESETS[1..].iter().map(|p| p.id).chain(s.prefs.width_profiles.iter().map(|p| p.name.as_str())).collect();
+    let is_default = order.len() == default.len() && order.iter().zip(&default).all(|(a, b)| a == b);
+    s.prefs.width_profile_order = if is_default { vec![] } else { order };
 }
 
 fn profile_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -731,12 +836,79 @@ fn profile_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
     s.prefs.width_profiles.remove(i);
+    // A profile saved later under the same name goes to the end of the list, not to this one's place.
+    if !s.prefs.width_profile_order.is_empty() {
+        // The whole list as it now shows, so an order that matches the default is no longer stored.
+        let order = s.profile_entries().skip(1).map(|e| e.id.to_string()).collect();
+        set_profile_order(s, order);
+    }
     Ok(json!({ "deleted": name }))
+}
+
+fn profile_rename(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.widthProfile.rename";
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?;
+    let to = str_param(p, "to").map(str::trim).ok_or_else(|| bad(C, "missing `to`"))?;
+    if WidthProfile::PRESETS.iter().any(|b| same_profile_name(b.id, name) || same_profile_name(b.label, name)) {
+        return Err(bad(C, format!("{name} is built in and can't be renamed")));
+    }
+    let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
+    if to.is_empty() {
+        return Err(bad(C, "the name is empty"));
+    }
+    if to == name {
+        return Err(bad(C, format!("{name} already has that name")));
+    }
+    // Every listed profile but the renamed one counts, so a change of case alone is allowed unless another profile
+    // (one saved before names were compared without case) already has the name in some case.
+    let taken = WidthProfile::PRESETS.iter().any(|b| same_profile_name(b.id, to) || same_profile_name(b.label, to))
+        || s.prefs.width_profiles.iter().enumerate().any(|(j, sp)| j != i && same_profile_name(&sp.name, to));
+    if taken {
+        return Err(bad(C, format!("a profile is already called {to}")));
+    }
+    s.prefs.width_profiles[i].name = to.to_string();
+    // The order names saved profiles by name, so the renamed one keeps its place under its new name.
+    let order = &mut s.prefs.width_profile_order;
+    order.retain(|id| id != to);
+    for id in order.iter_mut().filter(|id| *id == name) {
+        *id = to.to_string();
+    }
+    Ok(json!({ "name": to }))
 }
 
 fn profile_reset(s: &mut Session, _: &Value) -> Result<Value> {
     let removed = std::mem::take(&mut s.prefs.width_profiles).len();
+    s.prefs.width_profile_order.clear();
     Ok(json!({ "removed": removed }))
+}
+
+fn profile_move(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.widthProfile.move";
+    let name = match p.get("name") {
+        None | Some(Value::Null) => return Err(bad(C, "missing `name`")),
+        Some(v) => v.as_str().ok_or_else(|| bad(C, "`name` must be a profile's id or label"))?,
+    };
+    let to = index_opt(p, "to", C)?.ok_or_else(|| bad(C, "missing `to`"))?;
+    let mut entries = s.profile_entries();
+    let uniform = entries.next().map(|e| (e.id, e.label));
+    if uniform.is_some_and(|(id, label)| id == name || label == name) {
+        return Err(bad(C, "Uniform stays first in the Profile list"));
+    }
+    let mut order: Vec<String> = entries.map(|e| e.id.to_string()).collect();
+    let from = s
+        .profile_entries()
+        .skip(1)
+        .position(|e| e.id == name || e.label == name)
+        .ok_or_else(|| bad(C, format!("no width profile called {name} (see stroke.widthProfile.list)")))?;
+    if to >= order.len() {
+        return Err(bad(C, format!("`to` must be less than {}, the number of profiles after Uniform", order.len())));
+    }
+    if from != to {
+        let id = order.remove(from);
+        order.insert(to, id);
+        set_profile_order(s, order.clone());
+    }
+    Ok(json!({ "order": order }))
 }
 
 fn profile_list(s: &mut Session, _: &Value) -> Result<Value> {

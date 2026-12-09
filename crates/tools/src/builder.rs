@@ -1,7 +1,7 @@
-//! Shape Builder (Shift+M), Live Paint Bucket (K) and Live Paint Selection (Shift+L).
+//! Shape Builder (Shift+M), Live Paint Bucket (K), Fill Area and Live Paint Selection (Shift+L).
 //!
-//! The tools only emit commands (`shapeBuilder.merge`, `livePaint.fill`, `livePaint.strokeEdge`,
-//! `select.*`); the planar arrangement comes from `vectorcraft_pathops::shape_builder` (Shape
+//! The tools only emit commands (`shapeBuilder.merge`, `shapeBuilder.copyRegion`, `livePaint.fill`,
+//! `livePaint.strokeEdge`, `select.*`); the planar arrangement comes from `vectorcraft_pathops::shape_builder` (Shape
 //! Builder) and `vectorcraft_pathops::live_paint` (Live Paint).
 //!
 //! **Live Paint groups** are ordinary groups (no special node kind): the group's name starts with
@@ -15,10 +15,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape as _, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape as _, SubPath};
 use vectorcraft_pathops as po;
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, json_ids};
@@ -28,11 +28,16 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 pub use po::SHAPE_BUILDER_MAX_GAP;
 
 mod cache;
+mod fill_area;
 mod live_paint;
 mod lookup;
 mod map;
 
+#[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+pub mod testing;
+
 use cache::{BACKGROUND_SEGMENTS, CacheKey, RegionCache};
+pub use fill_area::{AreaFinder, EnclosedArea, FillAreaTool, every_layer, fill_area_roots};
 #[cfg(test)]
 use live_paint::LpHover;
 pub use live_paint::{
@@ -61,11 +66,12 @@ pub struct ShapeBuilderOptions {
     /// region as if an invisible edge closed it. When it is off, the path cuts the regions it crosses
     /// as a line does.
     pub open_filled_as_closed: bool,
-    /// Pick Color From Color Swatches (`pickColorFrom: "swatches"`; off: `"artwork"`): a merge
+    /// Pick Color From Color Swatches (`pickColorFrom: "swatches"`, on; off: `"artwork"`): a merge
     /// fills the new shape with the current fill, and the Left and Right arrow keys step the current
     /// fill through the document's color swatches. With Artwork, the shape takes the look of the
     /// object where the drag starts, else of the one where it ends, else of the front-most selected
-    /// object.
+    /// object. A saved `pickColorFrom` is kept, except that preferences saved by an earlier version
+    /// read a saved Artwork as Color Swatches once; preferences without one take Color Swatches.
     pub swatches: bool,
     /// Cursor Swatch Preview (`cursorSwatchPreview`, off): with Color Swatches, the current fill
     /// and the swatches before and after it show as chips above the pointer while no drag is on.
@@ -100,7 +106,7 @@ impl Default for ShapeBuilderOptions {
     fn default() -> Self {
         Self {
             open_filled_as_closed: true,
-            swatches: false,
+            swatches: true,
             cursor_swatch_preview: false,
             straight_line: false,
             highlight_fill: true,
@@ -258,7 +264,18 @@ struct PendingMerge {
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_merge(map: Arc<BuilderMap>, touched: Touched, gap: f64, inputs: Vec<MergeInput>) -> Option<Receiver<MergeGeometry>> {
     let (tx, done) = std::sync::mpsc::channel();
+    #[cfg(feature = "testing")]
+    let gate = testing::take();
+    #[cfg(test)]
+    let tell = background_finished().tell();
     let spawned = std::thread::Builder::new().name("vectorcraft-shape-builder-merge".into()).spawn(move || {
+        // The sender goes first, so the count comes after the result or the merge's failure.
+        #[cfg(test)]
+        let (_tell, tx) = (tell, tx);
+        #[cfg(feature = "testing")]
+        if let Some(gate) = gate {
+            gate.wait();
+        }
         // The tool may have dropped the receiver meanwhile (another tool, another document).
         let _ = tx.send(merge_geometry(&map, &touched, gap, &inputs));
     });
@@ -269,6 +286,58 @@ fn spawn_merge(map: Arc<BuilderMap>, touched: Touched, gap: f64, inputs: Vec<Mer
 #[cfg(target_arch = "wasm32")]
 fn spawn_merge(_map: Arc<BuilderMap>, _touched: Touched, _gap: f64, _inputs: Vec<MergeInput>) -> Option<Receiver<MergeGeometry>> {
     None
+}
+
+/// How many of the map builds and merges a thread started on other threads have finished: sent
+/// their result, or failed without one.
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct Finished(std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+#[cfg(test)]
+impl Finished {
+    /// Counts one more finished when the returned value is dropped, by the thread doing the work.
+    fn tell(self) -> Tell {
+        Tell(self)
+    }
+
+    /// How many have finished so far.
+    fn seen(&self) -> usize {
+        *self.0.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether more than `seen` have finished, waiting up to `wait` for the next one.
+    fn more_than(&self, seen: usize, wait: std::time::Duration) -> bool {
+        let (n, changed) = &*self.0;
+        let n = n.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (n, _) = changed.wait_timeout_while(n, wait, |n| *n <= seen).unwrap_or_else(std::sync::PoisonError::into_inner);
+        *n > seen
+    }
+}
+
+/// Counts one more [`Finished`] when dropped.
+#[cfg(test)]
+struct Tell(Finished);
+
+#[cfg(test)]
+impl Drop for Tell {
+    fn drop(&mut self) {
+        let (n, changed) = &*self.0.0;
+        *n.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The map builds and merges this thread started on other threads that have finished.
+    static FINISHED: Finished = Finished::default();
+}
+
+/// The count of map builds and merges started on this thread that have finished.
+#[cfg(test)]
+fn background_finished() -> Finished {
+    FINISHED.with(Finished::clone)
 }
 
 /// How close (screen px) the pointer must come to a line piece or an edge to delete it.
@@ -868,11 +937,16 @@ impl Tool for ShapeBuilderTool {
 /// is not true or false, a `pickColorFrom` other than `artwork` or `swatches`, a `selection` other
 /// than `freeform` or `straightLine`, a `highlightColor` that is not an RGB color without an alpha
 /// part and a `gapLength` that is not a finite number are errors. A finite gap length out of 0 to
-/// [`SHAPE_BUILDER_MAX_GAP`] is not an error: the tool clamps it. The Live Paint tools are checked
-/// by [`check_live_paint_options`]; Ok for every other tool. Saved settings go to the tools'
-/// `set_option` instead, which skips a value it cannot read.
+/// [`SHAPE_BUILDER_MAX_GAP`] is not an error: the tool clamps it. `fillArea` takes only
+/// `gapDetection`, `gapLength` and `openFilledAsClosed`, checked the same way. The Live Paint tools
+/// are checked by [`check_live_paint_options`]; Ok for every other tool. Saved settings go to the
+/// tools' `set_option` instead, which skips a value it cannot read.
 pub fn check_builder_options(tool: &str, values: &serde_json::Map<String, Value>) -> Result<(), String> {
-    if tool != "shapeBuilder" {
+    if tool == "fillArea" {
+        if let Some(key) = values.keys().find(|k| !matches!(k.as_str(), "gapDetection" | "gapLength" | "openFilledAsClosed")) {
+            return Err(format!("unknown Fill Area option `{key}`"));
+        }
+    } else if tool != "shapeBuilder" {
         return check_live_paint_options(tool, values);
     }
     let one_of = |key: &str, v: &Value, names: &[&str]| {
@@ -902,6 +976,7 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
         "shapeBuilder" => Box::new(ShapeBuilderTool::default()),
         "livePaintBucket" => Box::new(LivePaintBucketTool::default()),
         "livePaintSelection" => Box::new(LivePaintSelectionTool::default()),
+        "fillArea" => Box::new(FillAreaTool::new()),
         _ => return None,
     })
 }

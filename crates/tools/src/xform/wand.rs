@@ -8,10 +8,10 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{AnchorRef, NodeId, NodeKind};
-use vectorcraft_geom::Point;
 
 use super::paint_owner;
 use crate::meshedit::{MeshEdit, grid_of};
@@ -145,7 +145,12 @@ impl Tool for LassoTool {
                 let poly = std::mem::take(&mut self.points);
                 let (add, sub) = (ev.mods.shift, ev.mods.alt);
                 if poly.len() < 3 {
-                    return if add || sub { vec![] } else { vec![Action::Exec("select.none".into(), json!({}))] };
+                    if add || sub {
+                        return vec![];
+                    }
+                    // The click deselects everything, so no mesh point stays picked.
+                    self.mesh.unfocus();
+                    return vec![Action::Exec("select.none".into(), json!({}))];
                 }
                 vec![lasso_select(cx, &mut self.mesh, &poly, add, sub)]
             }
@@ -165,7 +170,7 @@ impl Tool for LassoTool {
         self.mesh.options()
     }
 
-    /// Pick the gradient mesh points the Eyedropper held (`meshPoints`).
+    /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &Value) {
         if key == "meshPoints" {
             self.mesh.set_options(value);
@@ -262,10 +267,10 @@ mod tests {
     /// anchor there, besides picking the envelope's grid point (#5351).
     #[test]
     fn lasso_keeps_picking_the_anchors_of_an_envelopes_path() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::Node;
         use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, grid_points};
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, a) = doc_with_rect();
         let rect = d.node(a).cloned().unwrap();
         let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points: grid_points(Rect::new(100.0, 100.0, 200.0, 200.0), 1, 1), handles: vec![] };

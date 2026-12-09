@@ -4,8 +4,8 @@ use super::compare::{
 };
 use super::plan::{made_only, make_slots, plan, readable_all};
 use super::slots::{
-    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT, TYPE_LEFT_OUT,
-    collect_slots, extent, few, fill_slots, letters, text_objects, words,
+    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
+    TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, text_objects, words,
 };
 use super::{
     Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
@@ -178,17 +178,33 @@ impl ReadText {
         self.frames.get_or_insert_with(|| ai::text_frames(data))
     }
 
-    /// The text document of `data` ([`Texts::read`]), if it has one that can be read.
-    fn texts(&mut self, data: &[u8]) -> Option<&Texts> {
+    /// The text document of `data` ([`Texts::read`]), if it has one that can be read, with the widths
+    /// `page_widths` the file's page gives its fonts ([`Texts::with_page_widths`]). They are given
+    /// when it is first read, before any of its fonts is found: each is found once, with the widths
+    /// it has then. Every check and build of one open passes the same widths.
+    fn texts(&mut self, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths) -> Option<&Texts> {
         self.forget_in_tests();
-        self.texts.get_or_insert_with(|| Texts::read(data)).as_ref()
+        self.texts.get_or_insert_with(|| Texts::read(data).map(|t| t.with_page_widths(page_widths))).as_ref()
     }
 
-    /// [`Self::texts`] with its characters painted by `patterns` ([`Texts::with_patterns`]).
-    fn texts_with(&mut self, data: &[u8], patterns: std::collections::HashMap<String, vectorcraft_color::Paint>) -> Option<&Texts> {
+    /// [`Self::texts`] with its characters painted by `paints` ([`Texts::with_paints`]).
+    fn texts_with(
+        &mut self,
+        data: &[u8],
+        paints: std::collections::HashMap<String, vectorcraft_color::Paint>,
+        page_widths: &vectorcraft_pdf::PageWidths,
+    ) -> Option<&Texts> {
         self.forget_in_tests();
-        let texts = self.texts.take().unwrap_or_else(|| Texts::read(data)).map(|t| t.with_patterns(patterns));
-        self.texts.insert(texts).as_ref()
+        let read = self.texts.take().unwrap_or_else(|| Texts::read(data).map(|t| t.with_page_widths(page_widths)));
+        self.texts.insert(read.map(|t| t.with_paints(paints))).as_ref()
+    }
+}
+
+/// Sets Document Setup `setup` to the Superscript, Subscript and Small Caps proportions of the text
+/// document `texts`, which its type is set at. Without a text document, `setup` keeps its own.
+fn take_type_proportions(setup: &mut vectorcraft_doc::DocSetup, texts: Option<&Texts>) {
+    if let Some(t) = texts {
+        t.scripts().apply(setup);
     }
 }
 
@@ -217,7 +233,7 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     for info in &mut infos {
         info.art_path = info.story.and_then(|s| frames.get(&(s, info.frame))).map(|p| PathData::from_bezpath(&(structure.to_doc * p.clone())));
     }
-    let Some(texts) = text.texts(data) else { return false };
+    let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
     let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
     let stories: Vec<Option<Arc<Story>>> = infos
         .iter()
@@ -334,12 +350,15 @@ pub(super) fn build_weighing(
         placeholders,
         placed_elsewhere,
         placed_pages,
+        placed_eps,
         envelopes_drawn,
         styles_read,
-        text_patterns,
+        text_paints,
+        page_widths,
         canvas_scale,
         symbols_own_size,
         xml_ids,
+        text_looks,
         bindings,
         bindings_skipped,
         warped_type,
@@ -497,7 +516,8 @@ pub(super) fn build_weighing(
     // The page's type that needs no text object of the layers: the layers' own legacy text, or
     // placed files that show it.
     let as_outlines = page_type_elsewhere(infos.is_empty(), infos.iter().all(|i| !i.shown), &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
-    let texts = text.texts_with(data, text_patterns);
+    let texts = text.texts_with(data, text_paints, &page_widths);
+    take_type_proportions(&mut doc.setup, texts);
     // Each story is read once, however many text objects name it.
     let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
     let stories: Vec<Option<Arc<Story>>> = infos
@@ -555,7 +575,11 @@ pub(super) fn build_weighing(
     // other live envelopes, one opens live only where the layers with it draw as the page.
     let warped_type = warped_type.compared(frame.is_some(), &mut notes);
     let bound = [&bound_text, &bound_visible];
-    let typed = settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
+    let ai::TypedSettled { put_back: typed, retyped, .. } =
+        settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
+    // A live envelope's type is the text object it took the place of, under an id of its own.
+    let made_ids: std::collections::HashMap<NodeId, (u32, usize)> = made.iter().map(|(story, frame, id)| (*id, (*story, *frame))).collect();
+    made.extend(retyped.into_iter().filter_map(|(old, new)| made_ids.get(&old).map(|(story, frame)| (*story, *frame, new))));
     // Each live envelope of type's place among the envelopes of type, by its id.
     let places: Vec<(NodeId, usize)> = typed.iter().map(|(place, id, _)| (*id, *place)).collect();
     // The live envelopes and what takes the place of each again, when the layers with them don't
@@ -643,34 +667,64 @@ pub(super) fn build_weighing(
         None => unmark(&mut doc.layers, true, true, &mut vec![]),
     }
     doc.limit_depth_noting(&mut notes);
-    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &mut notes);
-    placed_documents(&mut doc, &placed_pages);
+    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &text_looks, &mut notes);
+    if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
+        notes.push(ai::LINKED_PREVIEWS.to_string());
+    }
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
+    }
+    if let Some(texts) = texts {
+        // The text objects made from the text document that the document still holds, with the
+        // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
+        // paragraph style.
+        let story_of: std::collections::HashMap<u32, &Story> =
+            infos.iter().zip(&stories).filter_map(|(i, s)| Some((i.story?, s.as_deref()?))).collect();
+        let kept = made.iter().filter_map(|(story, frame, id)| {
+            let NodeKind::Text(t) = &doc.node(*id)?.kind else { return None };
+            Some((story_of.get(story)?.own_scale(*frame)?, &**t))
+        });
+        let own_scales = crate::import::ate::linked_own_scales(kept);
+        doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
     Ok((doc, notes))
 }
 
-/// The linked images of `pages` that are still in `doc`, opacity-mask art included, as placed
-/// documents of their page and box, over the same place, each showing the same preview until its
-/// file is read. An image bound to an image variable stays a linked image, the object an image
-/// variable binds.
-fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage]) {
-    if pages.is_empty() {
-        return;
+/// The linked images of `pages` and included `eps` still in `doc`, opacity-mask art included, as placed
+/// documents of their page and box. PDF pages keep their previews, and EPS files keep their included
+/// bytes. An image bound to an image variable stays a linked image, the object an image variable binds.
+/// Returns whether an included EPS file stays a linked image that way, showing its preview.
+pub(in crate::import) fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
+    if pages.is_empty() && eps.is_empty() {
+        return false;
     }
     let vars = &doc.variables;
     let image_bound = |id: &NodeId| {
         vars.bindings.get(id).is_some_and(|names| names.iter().any(|v| vars.variable(v).is_some_and(|v| v.kind == VariableKind::Image)))
     };
     let pages: std::collections::HashMap<NodeId, ai::PlacedPage> = pages.iter().filter(|p| !image_bound(&p.id)).map(|p| (p.id, *p)).collect();
+    let previews = eps.iter().any(|p| image_bound(&p.id));
+    let eps: std::collections::HashMap<NodeId, &ai::PlacedEps> = eps.iter().filter(|p| !image_bound(&p.id)).map(|p| (p.id, p)).collect();
     for layer in &mut doc.layers {
-        to_placed_documents(Arc::make_mut(layer), &pages);
+        to_placed_documents(Arc::make_mut(layer), &pages, &eps, &mut doc.images);
     }
+    previews
 }
 
 /// [`placed_documents`] in `n` and everything in it.
-fn to_placed_documents(n: &mut Node, pages: &std::collections::HashMap<NodeId, ai::PlacedPage>) {
+fn to_placed_documents(
+    n: &mut Node,
+    pages: &std::collections::HashMap<NodeId, ai::PlacedPage>,
+    eps: &std::collections::HashMap<NodeId, &ai::PlacedEps>,
+    images: &mut std::collections::BTreeMap<String, vectorcraft_doc::ImageBlob>,
+) {
+    if let Some(eps) = eps.get(&n.id)
+        && let NodeKind::Image(im) = &n.kind
+        && im.link.is_some()
+    {
+        images.entry(eps.placed.key.clone()).or_insert_with(|| eps.blob.clone());
+        n.kind = NodeKind::PlacedDocument(Box::new(eps.placed.clone()));
+    }
     // A box too small to take the image's pixels to (its transform not finite) keeps the linked image.
     if let Some(page) = pages.get(&n.id)
         && let NodeKind::Image(im) = &n.kind
@@ -694,17 +748,19 @@ fn to_placed_documents(n: &mut Node, pages: &std::collections::HashMap<NodeId, a
         n.kind = NodeKind::PlacedDocument(Box::new(placed));
     }
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        to_placed_documents(Arc::make_mut(&mut m.art), pages);
+        to_placed_documents(Arc::make_mut(&mut m.art), pages, eps, images);
     }
     for c in n.children_mut().into_iter().flatten() {
-        to_placed_documents(Arc::make_mut(c), pages);
+        to_placed_documents(Arc::make_mut(c), pages, eps, images);
     }
 }
 
 /// Bind the objects of `doc` to the variables of its library that `bindings` binds them to, each
 /// object named by its XML id (`ids`: the object read with that id, or what `filled` made of a text
 /// object's slot: for a visibility variable every object that took the slot's place, for a text
-/// variable the one text object among them). An object is bound when it is of the variable's kind:
+/// variable the one text object among them). A visibility variable binds a styled text object's
+/// group with its look (`text_looks`, by slot) in place of the type: the group is what is hidden or
+/// shown. An object is bound when it is of the variable's kind:
 /// type for a text variable, a linked image for an image variable, any object for a visibility
 /// variable. Locked and hidden objects, objects in locked or hidden layers and groups, and objects
 /// on locked artboards keep their bindings. Graph variables and
@@ -716,6 +772,7 @@ fn bind_variables(
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
+    text_looks: &std::collections::HashMap<NodeId, NodeId>,
     notes: &mut Vec<String>,
 ) {
     let mut skipped = skipped;
@@ -726,7 +783,12 @@ fn bind_variables(
     let mut bound = vec![];
     for b in bindings {
         let kind = doc.variables.variable(&b.variable).map(|v| v.kind);
-        let targets = match (b.target.as_ref().and_then(|t| ids.get(t).copied().flatten()), kind) {
+        let target = b.target.as_ref().and_then(|t| ids.get(t).copied().flatten());
+        let target = match kind {
+            Some(VariableKind::Visibility) => target.map(|id| text_looks.get(&id).copied().unwrap_or(id)),
+            _ => target,
+        };
+        let targets = match (target, kind) {
             (Some(id), Some(kind)) => match filled.get(&id) {
                 Some(f) if kind == VariableKind::Visibility => f.objects.clone(),
                 Some(f) => match f.text.as_slice() {
@@ -783,9 +845,10 @@ fn bound_slots(
 /// anchors. Before that, the envelopes of type open live where they draw as their drawn art, with
 /// the type of their text slots (made type, one text object for the slot, not threaded, bound to
 /// no text variable and no visibility variable, `bound`'s second set, and no wrap object); the
-/// others keep their drawn art, with a note. Returns each live envelope of type's place among the
-/// envelopes of type (in the order they were read) and id, with what takes its place again (its
-/// hidden type, then its drawn art).
+/// others keep their drawn art, with a note. Returns what the envelopes of type did: each live one's
+/// place among them (in the order they were read) and id, with what takes its place again (its
+/// hidden type, then its drawn art), and each hidden text object a live one's type took the place
+/// of, with the id of that type.
 fn settle_warped_type(
     mut warped: ai::WarpedType,
     doc: &mut Document,
@@ -794,7 +857,7 @@ fn settle_warped_type(
     bound: [&BTreeSet<NodeId>; 2],
     restyled: &mut Vec<Rect>,
     notes: &mut Vec<String>,
-) -> Result<Vec<(usize, NodeId, Vec<Node>)>, String> {
+) -> Result<ai::TypedSettled, String> {
     let [bound_text, bound_visible] = bound;
     let made = |slot| match filled.get(&slot).map(|f| f.text.as_slice()).filter(|_| !bound_text.contains(&slot)) {
         Some(&[one]) => Some(one),
@@ -824,7 +887,7 @@ fn settle_warped_type(
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
         resolve_text_wrap(doc)?;
     }
-    Ok(typed.put_back)
+    Ok(typed)
 }
 
 /// Most anchors copied into the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]).
@@ -1487,9 +1550,11 @@ fn slot_content(
     }
     // The page's type is matched with every text object whose type isn't made, and weighed against
     // where every made one draws: that has its limits (the slots of type that looks draw are within
-    // them, see `build_from`).
+    // them, see `build_from`). A file whose text document makes all but a few text objects is
+    // matched only with those few (#9176).
     let open = infos.iter().zip(&made).filter(|(i, m)| i.look.is_none() && m.is_none()).count();
-    if open > MAX_SLOTS || infos.len().saturating_mul(pages[0].len()) > MAX_PAIRS {
+    let shown = pages[0].len();
+    if open > MAX_SLOTS || open.saturating_mul(shown) > MAX_PAIRS || infos.len().saturating_mul(shown) > MAX_PLACE_PAIRS {
         return Err("it has too many text objects".into());
     }
     let mut content = plan(infos, stories, made, template, to_doc, pages, notes);
@@ -1570,6 +1635,7 @@ fn settle_blank_stories(
             for (left_out, note) in [
                 (story.tabs_left_out(), crate::import::ate::TABS_LEFT_OUT),
                 (story.kinsoku_sets_left_out(), crate::import::ate::KINSOKU_SETS_LEFT_OUT),
+                (story.mojikumi_sets_left_out(), crate::import::ate::MOJIKUMI_SETS_LEFT_OUT),
             ] {
                 if left_out && !notes.iter().any(|n| n == note) {
                     notes.push(note.into());
@@ -1682,7 +1748,7 @@ fn held_back(frame: &Frame<'_>, view: &mut PageView, doc: &Document, drawn: &[(N
             held.insert(id);
             continue;
         }
-        match vectorcraft_geom::union_opt(live.visual_bounds(), art.visual_bounds()) {
+        match craft_geom::union_opt(live.visual_bounds(), art.visual_bounds()) {
             Some(b) if past(b) => {
                 held.insert(id);
             }
@@ -1905,11 +1971,12 @@ fn outside_placed_files(objects: &[Vec<Arc<Node>>], doc: &Document, placed: &[(N
 }
 
 /// Where the placed files that show in `nodes` are: the linked images the editing data's reader
-/// makes of them.
+/// makes of them, and the placed documents it makes of the EPS files whose bytes it includes.
 fn placed_files(nodes: &[Arc<Node>], out: &mut Vec<Rect>) {
     for n in nodes.iter().filter(|n| n.visible) {
         match &n.kind {
             NodeKind::Image(im) if im.link.is_some() => out.extend(n.visual_bounds()),
+            NodeKind::PlacedDocument(_) => out.extend(n.visual_bounds()),
             _ => {
                 if let Some(c) = n.children() {
                     placed_files(c, out);
@@ -2392,7 +2459,7 @@ mod candidate_tests {
         let square = |doc: &mut Document, x: f64| {
             let art = Node::path(
                 doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)),
+                craft_geom::shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)),
                 vectorcraft_doc::Appearance::basic(
                     vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
                     vectorcraft_color::Paint::None,
@@ -2427,7 +2494,7 @@ mod candidate_tests {
         let square = |doc: &mut Document, x: f64| {
             let art = Node::path(
                 doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)),
+                craft_geom::shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)),
                 vectorcraft_doc::Appearance::basic(
                     vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
                     vectorcraft_color::Paint::None,
@@ -2470,7 +2537,7 @@ mod candidate_tests {
         let square = |doc: &mut Document, x: f64| {
             let art = Node::path(
                 doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)),
+                craft_geom::shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)),
                 vectorcraft_doc::Appearance::basic(
                     vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
                     vectorcraft_color::Paint::None,
@@ -2527,7 +2594,7 @@ mod candidate_tests {
         let mut ids = vec![];
         for (x, offset) in [(0.0, 6.0), (20.0, 200.0), (40.0, -150.0)] {
             let id = doc.alloc_id();
-            let mut n = Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Default::default());
+            let mut n = Node::path(id, craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Default::default());
             n.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset, invert: true });
             doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
             ids.push(id);
@@ -2544,7 +2611,7 @@ mod candidate_tests {
     #[test]
     fn scaling_the_symbols_keeps_their_instances_in_place() {
         let mut doc = Document::new(100.0, 100.0);
-        let boxed = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(-1.0, -0.5, 1.0, 0.5)), Default::default());
+        let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -0.5, 1.0, 0.5)), Default::default());
         doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
         let turn = Affine::translate((3.0, 4.0)) * Affine::rotate(0.5) * Affine::scale(2.0);
         let nested = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: turn });
@@ -2601,10 +2668,10 @@ mod candidate_tests {
             let mut doc = Document::new(100.0, 100.0);
             let mut boxes = vec![];
             for linked in [true, false] {
-                let mask = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(1.0, 2.0, 3.0, 4.0)), Default::default());
+                let mask = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(1.0, 2.0, 3.0, 4.0)), Default::default());
                 let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
                 mask.linked = linked;
-                let mut n = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Default::default());
+                let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Default::default());
                 n.extras_mut().mask = Some(Box::new(mask));
                 boxes.push((linked, doc.insert(Some(doc.layers[0].id), 0, n).unwrap()));
             }
@@ -2619,8 +2686,8 @@ mod candidate_tests {
 
     /// Area type in `doc`'s first layer at `index`, in the frame `r`.
     fn insert_area(doc: &mut Document, index: usize, r: Rect) -> NodeId {
-        let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "Wrapped", Default::default());
-        t.kind = vectorcraft_doc::TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(r) };
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Wrapped", Default::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
         let id = doc.alloc_id();
         doc.insert(Some(doc.layers[0].id), index, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap()
     }
@@ -2672,7 +2739,7 @@ mod candidate_tests {
         for (texts, ok) in [(150, true), (250, false)] {
             let mut doc = Document::new(100.0, 100.0);
             (0..texts).for_each(|_| _ = insert_area(&mut doc, 0, Rect::new(0.0, 0.0, 100.0, 100.0)));
-            let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(50.0, 50.0), "TILT", Default::default());
+            let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 50.0), "TILT", Default::default());
             let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
             let mut appearance = vectorcraft_doc::Appearance::default();
             appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true });
@@ -2789,7 +2856,7 @@ mod candidate_tests {
             bind("v_graph", "path"),
         ];
         let mut notes = vec![];
-        bind_variables(&mut doc, &refs, 3, &ids, &filled, &mut notes);
+        bind_variables(&mut doc, &refs, 3, &ids, &filled, &Default::default(), &mut notes);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v
@@ -2836,7 +2903,7 @@ mod candidate_tests {
     fn page_image_with_different_proxy_keeps_editing_layer() {
         let mut doc = Document::new(100.0, 100.0);
         let placeholder_id = doc.alloc_id();
-        let placeholder = Node::path(placeholder_id, vectorcraft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 54.0, 54.0)), Default::default());
+        let placeholder = Node::path(placeholder_id, craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 54.0, 54.0)), Default::default());
         doc.insert(Some(doc.layers[0].id), 0, placeholder).unwrap();
 
         let mut page = Document::new(100.0, 100.0);
@@ -2884,17 +2951,13 @@ mod candidate_tests {
     fn unread_object_across_two_pages_is_not_replaced() {
         let mut doc = Document::new(200.0, 100.0);
         let id = doc.alloc_id();
-        doc.insert(
-            Some(doc.layers[0].id),
-            0,
-            Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(90.0, 10.0, 110.0, 20.0)), Default::default()),
-        )
-        .unwrap();
+        doc.insert(Some(doc.layers[0].id), 0, Node::path(id, craft_geom::shapes::rectangle(Rect::new(90.0, 10.0, 110.0, 20.0)), Default::default()))
+            .unwrap();
         let mut page = Document::new(200.0, 100.0);
         for bounds in [Rect::new(91.0, 11.0, 99.0, 19.0), Rect::new(101.0, 11.0, 109.0, 19.0)] {
             let art = Node::path(
                 page.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(bounds),
+                craft_geom::shapes::rectangle(bounds),
                 vectorcraft_doc::Appearance::basic(
                     vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
                     vectorcraft_color::Paint::None,
@@ -2922,16 +2985,12 @@ mod candidate_tests {
         let mut doc = Document::new(100.0, 100.0);
         doc.artboards.push(vectorcraft_doc::Artboard { id: 2, rect: Rect::new(100.0, 0.0, 200.0, 100.0), ..doc.artboards[0].clone() });
         let id = doc.alloc_id();
-        doc.insert(
-            Some(doc.layers[0].id),
-            0,
-            Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(90.0, 10.0, 110.0, 20.0)), Default::default()),
-        )
-        .unwrap();
+        doc.insert(Some(doc.layers[0].id), 0, Node::path(id, craft_geom::shapes::rectangle(Rect::new(90.0, 10.0, 110.0, 20.0)), Default::default()))
+            .unwrap();
         let mut page = Document::new(100.0, 100.0);
         let art = Node::path(
             page.alloc_id(),
-            vectorcraft_geom::shapes::rectangle(Rect::new(91.0, 11.0, 99.0, 19.0)),
+            craft_geom::shapes::rectangle(Rect::new(91.0, 11.0, 99.0, 19.0)),
             vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0),
         );
         page.insert(Some(page.layers[0].id), 0, art).unwrap();
@@ -2941,7 +3000,7 @@ mod candidate_tests {
         assert_eq!(result.unwrap_err(), "an unread object lies on an artboard that has no page");
 
         // Half a point onto it is still on it.
-        let narrow = Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(90.0, 10.0, 100.5, 20.0)), Default::default());
+        let narrow = Node::path(id, craft_geom::shapes::rectangle(Rect::new(90.0, 10.0, 100.5, 20.0)), Default::default());
         *doc.node_mut(id).unwrap() = narrow;
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object lies on an artboard that has no page");
@@ -2952,9 +3011,9 @@ mod candidate_tests {
     fn nested_placeholder_corner_cannot_replace_readable_sibling() {
         let mut doc = Document::new(100.0, 100.0);
         let group_id = doc.alloc_id();
-        let placeholder = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), Default::default());
+        let placeholder = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), Default::default());
         let placeholder_id = placeholder.id;
-        let sibling = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(70.0, 70.0, 74.0, 74.0)), Default::default());
+        let sibling = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(70.0, 70.0, 74.0, 74.0)), Default::default());
         let sibling_id = sibling.id;
         let group = Node::group(group_id, vec![Arc::new(placeholder), Arc::new(sibling)]);
         doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
@@ -2962,7 +3021,7 @@ mod candidate_tests {
         let mut page = Document::new(100.0, 100.0);
         let art = Node::path(
             page.alloc_id(),
-            vectorcraft_geom::shapes::rectangle(Rect::new(81.0, 81.0, 89.0, 89.0)),
+            craft_geom::shapes::rectangle(Rect::new(81.0, 81.0, 89.0, 89.0)),
             vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0),
         );
         page.insert(Some(page.layers[0].id), 0, art).unwrap();
@@ -2986,7 +3045,7 @@ mod candidate_tests {
     fn alternative_box_can_carry_opacity_when_first_box_cannot() {
         let mut doc = Document::new(100.0, 100.0);
         let id = doc.alloc_id();
-        let mut editing = Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), Default::default());
+        let mut editing = Node::path(id, craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), Default::default());
         editing.opacity = 0.5;
         doc.insert(Some(doc.layers[0].id), 0, editing).unwrap();
 
@@ -2994,7 +3053,7 @@ mod candidate_tests {
         for (bounds, opacity) in [(Rect::new(11.0, 11.0, 19.0, 19.0), 1.0), (Rect::new(51.0, 51.0, 59.0, 59.0), 0.5)] {
             let mut art = Node::path(
                 page.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(bounds),
+                craft_geom::shapes::rectangle(bounds),
                 vectorcraft_doc::Appearance::basic(
                     vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
                     vectorcraft_color::Paint::None,
@@ -3027,7 +3086,7 @@ mod candidate_tests {
     fn opacity_on_one_of_two_page_objects_is_not_identifiable() {
         let mut doc = Document::new(100.0, 100.0);
         let id = doc.alloc_id();
-        let mut editing = Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), Default::default());
+        let mut editing = Node::path(id, craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), Default::default());
         editing.opacity = 0.5;
         doc.insert(Some(doc.layers[0].id), 0, editing).unwrap();
 
@@ -3035,7 +3094,7 @@ mod candidate_tests {
         for (bounds, opacity) in [(Rect::new(11.0, 11.0, 19.0, 19.0), 0.5), (Rect::new(21.0, 21.0, 39.0, 39.0), 1.0)] {
             let mut art = Node::path(
                 page.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(bounds),
+                craft_geom::shapes::rectangle(bounds),
                 vectorcraft_doc::Appearance::basic(
                     vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
                     vectorcraft_color::Paint::None,
@@ -3058,7 +3117,7 @@ mod candidate_tests {
         let first = doc.alloc_id();
         let second = doc.alloc_id();
         for (id, bounds) in [(first, Rect::new(10.0, 10.0, 20.0, 20.0)), (second, Rect::new(12.0, 12.0, 22.0, 22.0))] {
-            let node = Node::path(id, vectorcraft_geom::shapes::rectangle(bounds), Default::default());
+            let node = Node::path(id, craft_geom::shapes::rectangle(bounds), Default::default());
             doc.insert(Some(doc.layers[0].id), doc.layers[0].children().unwrap().len(), node).unwrap();
         }
 
@@ -3066,7 +3125,7 @@ mod candidate_tests {
         for bounds in [Rect::new(14.0, 14.0, 16.0, 16.0), Rect::new(51.0, 51.0, 59.0, 59.0)] {
             let art = Node::path(
                 page.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(bounds),
+                craft_geom::shapes::rectangle(bounds),
                 vectorcraft_doc::Appearance::basic(
                     vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
                     vectorcraft_color::Paint::None,
@@ -3098,18 +3157,14 @@ mod candidate_tests {
     fn only_page_type_in_the_chosen_box_is_taken_for_an_unread_object() {
         let mut doc = Document::new(100.0, 100.0);
         let id = doc.alloc_id();
-        doc.insert(
-            Some(doc.layers[0].id),
-            0,
-            Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), Default::default()),
-        )
-        .unwrap();
+        doc.insert(Some(doc.layers[0].id), 0, Node::path(id, craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), Default::default()))
+            .unwrap();
         let mut page = Document::new(100.0, 100.0);
         let mut nodes = vec![];
         for bounds in [Rect::new(12.0, 12.0, 18.0, 18.0), Rect::new(52.0, 52.0, 58.0, 58.0)] {
             let art = Node::path(
                 page.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(bounds),
+                craft_geom::shapes::rectangle(bounds),
                 vectorcraft_doc::Appearance::basic(
                     vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
                     vectorcraft_color::Paint::None,
@@ -3136,7 +3191,7 @@ mod candidate_tests {
         let paint = vectorcraft_color::Paint::solid(color);
         Node::path(
             doc.alloc_id(),
-            vectorcraft_geom::shapes::rectangle(rect),
+            craft_geom::shapes::rectangle(rect),
             vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0),
         )
     }

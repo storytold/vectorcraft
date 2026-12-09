@@ -3,10 +3,10 @@
 //! its swatch and labelled with the swatch's name and colour values, as one group made in one undo
 //! step.
 
+use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint, cms::Model};
 use vectorcraft_doc::{Appearance, AreaFit, Node, NodeKind, TextKind, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 use super::super::super::{CommandSpec, bad, cmd, has_doc};
 use crate::{Result, Session};

@@ -6,7 +6,7 @@ impl Session {
     /// Open an undo group in the active document: until [`Session::end_undo_group`], the edits
     /// made there (commands, committed interactions) are one undo step. A scrubbed numeric field
     /// applies each value it passes as its own command, as a typed value is applied; the drag is
-    /// one step.
+    /// one step. Its paints and default-paint marks are captured when the group begins; art marks accompany the first edit.
     pub fn begin_undo_group(&mut self) {
         self.begin_named_undo_group(None);
     }
@@ -14,10 +14,12 @@ impl Session {
     /// [`Session::begin_undo_group`] with the undo step named `label` (else after its first edit).
     pub fn begin_named_undo_group(&mut self, label: Option<String>) {
         let paint = self.paint.clone();
+        let gradient_marks = self.gradient_marks();
         if let Some(st) = self.active_mut()
             && st.undo_group.is_none()
         {
-            st.undo_group = Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint });
+            let isolation = st.isolation;
+            st.undo_group = Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation });
         }
     }
 
@@ -25,13 +27,23 @@ impl Session {
     /// group's name in each document that the top-level command just run opened or created (its
     /// [`DocState::uid`] is not in `open`). The group takes the edits after that command: the
     /// command's own edits there stay its undo step, and a canceled group keeps them, as the journal
-    /// entry that made the document stays.
+    /// entry that made the document stays. Paints and gradient marks are captured when each group opens.
     pub(super) fn open_undo_groups_in_new_documents(&mut self, open: &[u64]) {
         let Some(label) = &self.explicit_undo_group else { return };
         let paint = self.paint.clone();
+        let gradient_marks = self.gradient_marks();
         for st in &mut self.docs {
             if !open.contains(&st.uid) && st.undo_group.is_none() {
-                st.undo_group = Some(UndoGroup { first: None, journal: vec![], steps: vec![], label: label.clone(), paint: paint.clone() });
+                let isolation = st.isolation;
+                st.undo_group = Some(UndoGroup {
+                    first: None,
+                    journal: vec![],
+                    steps: vec![],
+                    label: label.clone(),
+                    paint: paint.clone(),
+                    gradient_marks,
+                    isolation,
+                });
             }
         }
     }
@@ -84,10 +96,16 @@ impl Session {
 
     /// [`Session::end_undo_group`] without ending a group begun with `edit.undoGroup.begin`, for the
     /// document with [`DocState::uid`] `only` alone when given. The groups that stay open follow the
-    /// journal entries and batch steps of theirs that a cancel renumbers.
+    /// journal entries and batch steps of theirs that a cancel renumbers. A cancel restores gradient marks with their
+    /// document and keeps other documents' default-paint marks only when their fill or stroke stays unchanged.
     fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>) {
         let mut journal: Vec<(usize, Option<usize>)> = vec![];
         let mut steps: Vec<BatchSteps> = vec![];
+        // The selected gradient stops, midpoints and freeform points and the paints each canceled group began with.
+        let mut marks = vec![];
+        let mut kept = self.gradient_marks();
+        let paint_before = self.paint.clone();
+        let mut paints_restored = false;
         for st in &mut self.docs {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
@@ -110,20 +128,37 @@ impl Session {
                 && st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, &first))
                 && let Some(e) = st.history.undo.pop()
             {
+                kept = kept.without_art_in(st.uid);
+                if let Some(m) = e.gradient_marks {
+                    marks.push((st.uid, m, g.paint, e.color_mode_paints.is_some()));
+                }
                 if let Some((before, _)) = e.color_mode_paints {
                     self.paint = before;
+                    paints_restored = true;
                 }
-                st.doc = e.doc;
+                let undone = std::mem::replace(&mut st.doc, e.doc);
                 st.selection = Arc::unwrap_or_clone(e.selection);
+                st.selections = st.selections.wrapping_add(1);
                 deselect_hidden(&self.menu, &st.doc, &mut st.selection);
+                st.restore_isolation(g.isolation, &undone);
                 st.sync_new_art();
                 cmd::globaledit::follow_history(st);
                 st.drop_stale_variables_highlight();
+                st.history_restores += 1;
                 st.revision += 1;
                 // The journal drops only the canceled groups' own entries and keeps the ones made in other documents meanwhile.
                 journal.extend(g.journal);
                 steps.extend(g.steps);
             }
+        }
+        // Clear current marks on all restored art and on changed default paints before applying any saved marks.
+        if paints_restored {
+            kept = kept.matching_defaults(&paint_before, &self.paint);
+        }
+        self.put_gradient_marks(kept);
+        for (uid, m, paint, group_paints_restored) in marks {
+            let m = if group_paints_restored { m.matching_defaults(&paint, &self.paint) } else { m };
+            self.apply_restored_gradient_marks(uid, m, group_paints_restored);
         }
         // A batch that edited two of the documents is in both groups.
         journal.sort_unstable();
@@ -229,10 +264,11 @@ impl Session {
             .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)).and_then(|e| e.color_mode_paints.clone()));
         let paint = self.paint.clone();
         let joined = st.undo_group.as_ref().map(|g| (st.doc.clone(), st.selection.clone(), g.first.clone()));
+        let isolation = st.isolation;
         if joined.is_none() {
             self.begin_undo_group();
         }
-        Some(UndoScope { uid, journal, joined, paint, color_mode_paints })
+        Some(UndoScope { uid, journal, joined, isolation, paint, color_mode_paints })
     }
 
     /// End `scope` in its own document, whichever document is active now; undo groups open in other
@@ -268,12 +304,17 @@ impl Session {
             }
             Some(_) => return,
         }
-        st.doc = doc;
+        let undone = std::mem::replace(&mut st.doc, doc);
         st.selection = selection;
+        st.selections = st.selections.wrapping_add(1);
+        st.restore_isolation(scope.isolation, &undone);
         cmd::globaledit::follow_history(st);
         st.drop_stale_variables_highlight();
         deselect_hidden(&menu, &st.doc, &mut st.selection);
         st.history.recost_last(&st.doc);
+        if !Arc::ptr_eq(&undone, &st.doc) {
+            st.history_restores += 1;
+        }
         st.revision += 1;
         if colors_changed {
             self.paint = scope.paint;

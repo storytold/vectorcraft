@@ -2,19 +2,20 @@
 //! order. Fills are their outlines then solid hatches (the outlines alone in R12 or with
 //! hatches left out), placed images are linked image files unless left out, strokes
 //! polylines (with bulges for circular arcs) and cubic splines with a lineweight and dashes, or
-//! filled outlines where the look needs them.
+//! filled outlines where the look needs them. With [`DxfOptions::group_blocks`] each group is a
+//! block, placed by an INSERT.
 
 use std::collections::HashMap;
 
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::PathEl;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
 use vectorcraft_effects::stroke;
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 
 use crate::aci::nearest_aci;
 use crate::{CAP_HEIGHT, ColorDepth, DxfImage, DxfOptions, DxfOutput, MAX_NEST, Preserve, RasterFormat};
-use craft_dxf::drawing::{Codes, Drawing, EntityStyle, Handle, ImageDef, Layer, LineType, STANDARD_STYLE, fixed};
+use craft_dxf::drawing::{Block, Codes, Drawing, EntityStyle, Handle, ImageDef, Layer, LineType, STANDARD_STYLE, fixed};
 
 /// Curves are flattened to within this distance (points) where DXF needs straight segments
 /// (hatch boundaries, R12 polylines).
@@ -34,6 +35,7 @@ const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";
 const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and brushes are left out (Maximize Editability writes strokes as lines)";
 const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
+const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
 const TYPE_ITEMS: &str = "fills and strokes added to whole type objects are left out of text entities (outline the text to keep them)";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
@@ -416,7 +418,7 @@ fn polygons(bp: &BezPath) -> Vec<Vec<Point>> {
     };
     let elements = bp.iter().take_while(|_| points.get() < MAX_POINTS && segments.get() < MAX_FLATTEN_SEGMENTS);
     // Each curve is flattened into a bounded number of segments, however large it is.
-    vectorcraft_geom::flatten(elements, FLATNESS, |el| match el {
+    craft_geom::flatten(elements, FLATNESS, |el| match el {
         PathEl::MoveTo(p) => {
             out.push(std::mem::take(&mut cur));
             push(p, &mut cur);
@@ -502,8 +504,13 @@ pub(crate) struct Scene<'a> {
     to_dxf: Affine,
     /// Drawing units per point.
     k: f64,
-    /// The entities written so far.
+    /// The entities written so far: those of model space, or of the group block being written.
     e: Codes,
+    /// The owner of the entities in `e`: model space, or the group block's record.
+    owner: Handle,
+    /// Group blocks written so far ([`DxfOptions::group_blocks`]), each after the blocks it inserts.
+    blocks: Vec<Block>,
+    block_names: Names,
     next: u32,
     layers: Vec<Layer>,
     layer_names: Names,
@@ -543,6 +550,9 @@ impl<'a> Scene<'a> {
             to_dxf: Affine::new([k, 0.0, 0.0, -k, -r.x0 * k, r.y1 * k]),
             k,
             e: Codes::new(o.version.into()),
+            owner: fixed::MODEL_RECORD,
+            blocks: vec![],
+            block_names: Names::with(&["*Model_Space", "*Paper_Space"]),
             next: fixed::FIRST_FREE,
             layers: vec![],
             layer_names: Names::with(&["0", "Defpoints"]),
@@ -560,8 +570,10 @@ impl<'a> Scene<'a> {
             extents: None,
             opacity: 1.0,
             nest: 0,
-            // Tests spend all but a million of it up front.
-            symbol_nodes: if cfg!(test) { vectorcraft_doc::MAX_SYMBOL_NODES - 1_000_000 } else { 0 },
+            #[cfg(test)]
+            symbol_nodes: crate::expansion_test::initial_used(),
+            #[cfg(not(test))]
+            symbol_nodes: 0,
         }
     }
 
@@ -583,6 +595,7 @@ impl<'a> Scene<'a> {
             linetypes: self.linetypes,
             styles: self.styles,
             images: self.images,
+            blocks: self.blocks,
             entities: self.e.into_string(),
             extents: self.extents.unwrap_or(limits),
             limits,
@@ -657,6 +670,7 @@ impl<'a> Scene<'a> {
                 self.children(children, *clip);
                 (self.layer, self.flags) = outer;
             }
+            NodeKind::Group { children, clip } if self.o.group_blocks => self.group_block(n, children, *clip),
             NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
@@ -671,7 +685,18 @@ impl<'a> Scene<'a> {
                 self.shape(n, &bp, *rule);
             }
             NodeKind::Text(t) => self.text(n, t),
-            NodeKind::Image(im) => self.image(&self.doc.shown_image(n, im)),
+            NodeKind::Image(im) => match vectorcraft_doc::image_quad::nearest_affine(n) {
+                // DXF clips nothing, so a distorted image is written at the affine placement nearest
+                // its corners, with the warning once it is written.
+                Some(xf) => {
+                    if self.image(&ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() }) {
+                        self.warn(DISTORTED_IMAGES);
+                    }
+                }
+                None => {
+                    self.image(&self.doc.shown_image(n, im));
+                }
+            },
             NodeKind::SymbolInstance { symbol, xf } => {
                 let doc = self.doc;
                 if self.symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES {
@@ -699,7 +724,6 @@ impl<'a> Scene<'a> {
                         }
                         Some(None) => {}
                         None => {
-                            self.symbol_nodes = vectorcraft_doc::MAX_SYMBOL_NODES;
                             self.warn(SYMBOLS_LEFT_OUT);
                         }
                     }
@@ -739,6 +763,27 @@ impl<'a> Scene<'a> {
         if let Some(s) = &paint.stroke {
             self.node(s, false);
         }
+    }
+
+    /// Group `n` as a block of its children's entities and an INSERT that places it on the current
+    /// layer ([`DxfOptions::group_blocks`]). The block's base point is the drawing's origin, so its
+    /// entities keep their coordinates. A group that writes no entity writes no block.
+    fn group_block(&mut self, n: &Node, children: &[std::sync::Arc<Node>], clip: bool) {
+        let (record, begin, end, insert) = (self.handle(), self.handle(), self.handle(), self.handle());
+        let outer = std::mem::replace(&mut self.e, Codes::new(self.o.version.into()));
+        let owner = std::mem::replace(&mut self.owner, record);
+        self.children(children, clip);
+        let entities = std::mem::replace(&mut self.e, outer).into_string();
+        self.owner = owner;
+        if entities.is_empty() {
+            return;
+        }
+        let long = self.o.version.r2000();
+        let base = symbol_name(n.name.as_deref().unwrap_or_default(), long);
+        let base = if base.is_empty() { symbol_name("Group", long) } else { base };
+        let name = self.block_names.unique(&base, if long { 255 } else { 31 });
+        self.e.insert(insert, self.owner, &self.layer, &name);
+        self.blocks.push(Block { name, record, begin, end, entities });
     }
 
     /// Warn about what DXF can't hold in `n`'s look.
@@ -946,7 +991,7 @@ impl<'a> Scene<'a> {
         }
         let h = self.handle();
         let layer = self.layer.clone();
-        self.e.entity("HATCH", h, fixed::MODEL_RECORD, &layer, style, "AcDbHatch");
+        self.e.entity("HATCH", h, self.owner, &layer, style, "AcDbHatch");
         self.e.xyz(10, 0.0, 0.0);
         self.e.normal();
         self.e.raw(2, "SOLID");
@@ -1027,7 +1072,7 @@ impl<'a> Scene<'a> {
         let (a, b) = (self.pt(a), self.pt(b));
         let layer = self.layer.clone();
         let h = self.handle();
-        self.e.entity("LINE", h, fixed::MODEL_RECORD, &layer, style, "AcDbLine");
+        self.e.entity("LINE", h, self.owner, &layer, style, "AcDbLine");
         self.e.xyz(10, a.x, a.y);
         self.e.xyz(11, b.x, b.y);
     }
@@ -1045,7 +1090,7 @@ impl<'a> Scene<'a> {
         // Bit 128: a linetype runs on through the vertices instead of restarting at each one.
         let flags = i64::from(closed) | if style.linetype.is_some() { 128 } else { 0 };
         if self.o.version.lwpolyline() {
-            self.e.entity("LWPOLYLINE", h, fixed::MODEL_RECORD, &layer, style, "AcDbPolyline");
+            self.e.entity("LWPOLYLINE", h, self.owner, &layer, style, "AcDbPolyline");
             self.e.int(90, pts.len() as i64);
             self.e.int(70, flags);
             if let Some(w) = width {
@@ -1059,7 +1104,7 @@ impl<'a> Scene<'a> {
             }
             return;
         }
-        self.e.entity("POLYLINE", h, fixed::MODEL_RECORD, &layer, style, "AcDb2dPolyline");
+        self.e.entity("POLYLINE", h, self.owner, &layer, style, "AcDb2dPolyline");
         self.e.int(66, 1);
         self.e.xyz(10, 0.0, 0.0);
         self.e.int(70, flags);
@@ -1121,7 +1166,7 @@ impl<'a> Scene<'a> {
         let layer = self.layer.clone();
         let h = self.handle();
         if sub.closed {
-            self.e.entity("CIRCLE", h, fixed::MODEL_RECORD, &layer, style, "AcDbCircle");
+            self.e.entity("CIRCLE", h, self.owner, &layer, style, "AcDbCircle");
             self.e.xyz(10, centre.x, centre.y);
             self.e.num(40, radius);
             self.e.normal();
@@ -1137,7 +1182,7 @@ impl<'a> Scene<'a> {
         if !on_ccw_arc(a0, a1, am) {
             std::mem::swap(&mut a0, &mut a1);
         }
-        self.e.entity("ARC", h, fixed::MODEL_RECORD, &layer, style, "AcDbCircle");
+        self.e.entity("ARC", h, self.owner, &layer, style, "AcDbCircle");
         self.e.xyz(10, centre.x, centre.y);
         self.e.num(40, radius);
         self.e.normal();
@@ -1184,7 +1229,7 @@ impl<'a> Scene<'a> {
 
         let layer = self.layer.clone();
         let h = self.handle();
-        self.e.entity("ELLIPSE", h, fixed::MODEL_RECORD, &layer, style, "AcDbEllipse");
+        self.e.entity("ELLIPSE", h, self.owner, &layer, style, "AcDbEllipse");
         self.e.xyz(10, centre.x, centre.y);
         self.e.xyz(11, axis.x, axis.y);
         self.e.normal();
@@ -1219,7 +1264,7 @@ impl<'a> Scene<'a> {
         let ctrl: Vec<Point> = ctrl.iter().map(|p| self.pt(*p)).collect();
         let layer = self.layer.clone();
         let h = self.handle();
-        self.e.entity("SPLINE", h, fixed::MODEL_RECORD, &layer, style, "AcDbSpline");
+        self.e.entity("SPLINE", h, self.owner, &layer, style, "AcDbSpline");
         self.e.normal();
         // Planar (bit 3) and, if the subpath is closed, also closed (bit 0). A geometrically
         // closed cut needs the closed flag set so CAM/CAM tools (e.g. VCarve) treat it as a
@@ -1295,7 +1340,7 @@ impl<'a> Scene<'a> {
                 let p = self.pt(t.xf * origin);
                 let layer = self.layer.clone();
                 let h = self.handle();
-                self.e.entity("TEXT", h, fixed::MODEL_RECORD, &layer, &style, "AcDbText");
+                self.e.entity("TEXT", h, self.owner, &layer, &style, "AcDbText");
                 self.e.xyz(10, p.x, p.y);
                 self.e.num(40, height);
                 let s: String = s.chars().take(MAX_TEXT).collect();
@@ -1325,18 +1370,19 @@ impl<'a> Scene<'a> {
         name
     }
 
-    /// A placed image, linked to its file (written once per image).
-    fn image(&mut self, im: &ImageObject) {
+    /// A placed image, linked to its file (written once per image). False when no `IMAGE` entity is
+    /// written.
+    fn image(&mut self, im: &ImageObject) -> bool {
         if !self.o.version.handles() {
             self.warn(NO_IMAGES);
-            return;
+            return false;
         }
         if !self.o.include_images {
             self.note_setting(IMAGES_OFF);
-            return;
+            return false;
         }
-        let Some(i) = self.image_def(im) else { return };
-        let Some((dw, dh)) = self.images.get(i).map(|d| (f64::from(d.size.0), f64::from(d.size.1))) else { return };
+        let Some(i) = self.image_def(im) else { return false };
+        let Some((dw, dh)) = self.images.get(i).map(|d| (f64::from(d.size.0), f64::from(d.size.1))) else { return false };
         let (w, h) = (f64::from(im.width.max(1)), f64::from(im.height.max(1)));
         let map = self.to_dxf * im.xf;
         let lin = |v: kurbo::Vec2| (map * v.to_point()) - (map * Point::ZERO);
@@ -1349,12 +1395,12 @@ impl<'a> Scene<'a> {
         let at = map * Point::new(0.0, h);
         let handle = self.handle();
         let reactor = self.handle();
-        let Some(def) = self.images.get_mut(i) else { return };
+        let Some(def) = self.images.get_mut(i) else { return false };
         def.reactors.push((reactor, handle));
         let def = def.handle;
         let layer = self.layer.clone();
         let style = EntityStyle { aci: 7, ..EntityStyle::default() };
-        self.e.entity("IMAGE", handle, fixed::MODEL_RECORD, &layer, &style, "AcDbRasterImage");
+        self.e.entity("IMAGE", handle, self.owner, &layer, &style, "AcDbRasterImage");
         self.e.int(90, 0);
         self.e.xyz(10, at.x, at.y);
         self.e.xyz(11, u.x, u.y);
@@ -1375,6 +1421,7 @@ impl<'a> Scene<'a> {
         if self.o.version >= crate::DxfVersion::R2010 {
             self.e.int(290, 0);
         }
+        true
     }
 
     /// The image file for image `im`, encoded once in the chosen format (`None`: left out).

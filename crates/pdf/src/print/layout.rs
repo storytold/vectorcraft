@@ -9,7 +9,7 @@
 
 use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
-use vectorcraft_doc::marks::outset;
+use vectorcraft_doc::marks::{PrinterMarks, outset};
 use vectorcraft_doc::range::parse_range;
 use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
 
@@ -96,7 +96,7 @@ fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
 
 /// Is there art that prints in `r`? The box of a symbol instance whose art holds brushed strokes
 /// grows by as far as their brush art can paint ([`SymbolBoxes::with_brush_art`]).
-fn has_art(doc: &Document, r: Rect) -> bool {
+pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
     let symbols = doc.symbol_boxes().with_brush_art();
     let mut any = false;
     for l in &doc.layers {
@@ -183,6 +183,56 @@ fn turns(set: &PrintSettings, (w, h): (f64, f64), flipped: bool) -> (Affine, (f6
     (v, (w, h))
 }
 
+/// The bleed at scale `s` and how far it and the marks reach around the artboard,
+/// `[top, bottom, left, right]` each.
+fn reach_around(marks: &PrinterMarks, bleed: [f64; 4], s: (f64, f64)) -> ([f64; 4], [f64; 4]) {
+    let b = scaled(bleed, s);
+    let reach = marks.reach(b);
+    (b, std::array::from_fn::<f64, 4, _>(|i| b[i].max(reach[i])))
+}
+
+/// The horizontal and vertical scale `set` prints the artboard `r` at on `imageable` (1 = 100%);
+/// `None` when Fit to Page finds no scale at which it fits with its bleed and marks.
+fn print_scale(set: &PrintSettings, marks: &PrinterMarks, bleed: [f64; 4], imageable: Rect, r: Rect) -> Option<(f64, f64)> {
+    match set.scaling {
+        PrintScaling::None => Some((1.0, 1.0)),
+        PrintScaling::Fit => {
+            // The largest scale whose artboard with its bleed and marks fits: the marks reach
+            // further when a larger scale grows the bleed.
+            let fit = |s: f64| {
+                let (_, most) = reach_around(marks, bleed, (s, s));
+                ((imageable.width() - most[2] - most[3]) / r.width()).min((imageable.height() - most[0] - most[1]) / r.height())
+            };
+            let first = fit(1.0);
+            let s = if first <= 1.0 { first } else { fit(first) };
+            (s.is_finite() && s > 0.0).then_some((s, s))
+        }
+        _ => Some((set.scale.width / 100.0, set.scale.height / 100.0)),
+    }
+}
+
+/// The scale `set` prints the region `r` of `doc` at (1 = 100%), as [`layout`] works it out,
+/// without laying out its pages: the horizontal and vertical scales. `None` for a
+/// region with no area, a margin that leaves no imageable area, or art that doesn't fit.
+pub(crate) fn region_scale(doc: &Document, set: &PrintSettings, r: Rect) -> Option<(f64, f64)> {
+    if !(r.width() > 0.0 && r.height() > 0.0) {
+        return None;
+    }
+    let (pw, ph) = set.paper();
+    let landscape = match set.auto_rotate {
+        true => (r.width() > r.height()) != (pw > ph),
+        false => set.orientation.landscape(),
+    };
+    let paper = if landscape { (ph, pw) } else { (pw, ph) };
+    let m = set.margin;
+    let imageable = Rect::new(m, m, paper.0 - m, paper.1 - m);
+    if imageable.width() < 1.0 || imageable.height() < 1.0 {
+        return None;
+    }
+    let marks = crate::printer_marks(&set.marks);
+    print_scale(set, &marks, crate::page_bleed(&set.bleed, doc), imageable, r)
+}
+
 fn too_many_pages() -> PdfError {
     PdfError::BadSetting(format!("the job would print more than {} pages", super::MAX_PAGES))
 }
@@ -196,8 +246,8 @@ pub(crate) fn layout(
     warnings: &mut Vec<String>,
     setting_notes: &mut Vec<String>,
 ) -> Result<(Vec<Layout>, Vec<TileGrid>), PdfError> {
-    let marks = set.marks.printer_marks();
-    let bleed = set.bleed.of(doc);
+    let marks = crate::printer_marks(&set.marks);
+    let bleed = crate::page_bleed(&set.bleed, doc);
     let (pw, ph) = set.paper();
     let origin = set.tile_origin.placed.then_some((set.tile_origin.x, set.tile_origin.y));
     let (mut pages, mut grids) = (vec![], vec![]);
@@ -222,31 +272,10 @@ pub(crate) fn layout(
         if imageable.width() < 1.0 || imageable.height() < 1.0 {
             return Err(PdfError::BadSetting(format!("margin: a {m} pt margin leaves no imageable area on the paper")));
         }
-        // How far the bleed and marks reach around the artboard at scale `s`, `[top, bottom, left, right]`.
-        let around = |s: (f64, f64)| {
-            let b = scaled(bleed, s);
-            let reach = marks.reach(b);
-            (b, std::array::from_fn::<f64, 4, _>(|i| b[i].max(reach[i])))
+        let Some(scale) = print_scale(set, &marks, bleed, imageable, r) else {
+            return Err(PdfError::BadSetting(format!("{what} doesn't fit the paper with its bleed and marks")));
         };
-        let scale = match set.scaling {
-            PrintScaling::None => (1.0, 1.0),
-            PrintScaling::Fit => {
-                // The largest scale whose artboard with its bleed and marks fits: the marks reach
-                // further when a larger scale grows the bleed.
-                let fit = |s: f64| {
-                    let (_, most) = around((s, s));
-                    ((imageable.width() - most[2] - most[3]) / r.width()).min((imageable.height() - most[0] - most[1]) / r.height())
-                };
-                let first = fit(1.0);
-                let s = if first <= 1.0 { first } else { fit(first) };
-                if !(s.is_finite() && s > 0.0) {
-                    return Err(PdfError::BadSetting(format!("{what} doesn't fit the paper with its bleed and marks")));
-                }
-                (s, s)
-            }
-            _ => (set.scale.width / 100.0, set.scale.height / 100.0),
-        };
-        let (bleed_s, most) = around(scale);
+        let (bleed_s, most) = reach_around(&marks, bleed, scale);
         let size = (r.width() * scale.0, r.height() * scale.1);
         let extent = (most[2] + size.0 + most[3], most[0] + size.1 + most[1]);
         let flipped = !set.auto_rotate && orientation.flipped();

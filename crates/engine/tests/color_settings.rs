@@ -5,12 +5,12 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use craft_geom::Affine;
 use serde_json::json;
-use vectorcraft_color::cms;
+use vectorcraft_color::{Color, cms};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::colormgmt::{PROFILES_KEY, ProfileChoice, ProfileIssue, doc_profiles};
 use vectorcraft_engine::store::MAX_PRESET_FILE;
-use vectorcraft_geom::Affine;
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_testkit::fixtures::{exec, id_of, rect, select, session};
 
@@ -18,6 +18,22 @@ use vectorcraft_testkit::fixtures::{exec, id_of, rect, select, session};
 fn settings() -> MutexGuard<'static, ()> {
     static SETTINGS: Mutex<()> = Mutex::new(());
     SETTINGS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The working Color Settings as a test found them, put back when it ends (a failing one too)
+/// before the next test takes its turn.
+struct Restored(cms::ColorSettings, #[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for Restored {
+    fn drop(&mut self) {
+        let _ = cms::set_active(&self.0);
+    }
+}
+
+/// [`settings`], with the working Color Settings put back afterwards.
+fn restored_settings() -> Restored {
+    let g = settings();
+    Restored(cms::working_settings(), g)
 }
 
 #[test]
@@ -413,12 +429,12 @@ fn raster_effects_draw_through_new_color_settings() {
 /// its own yet) draws it.
 #[test]
 fn pattern_tiles_draw_through_new_color_settings() {
+    use craft_geom::Rect;
+    use craft_geom::shapes::rectangle;
     use std::sync::Arc;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::Rect;
-    use vectorcraft_geom::shapes::rectangle;
     let _g = settings();
     let old = cms::active_settings();
     let mut d = Document::new(200.0, 100.0);
@@ -619,10 +635,10 @@ fn the_eyedropper_takes_an_image_pixel_into_the_working_rgb_space() {
 /// that show the colors the gradient shows there.
 #[test]
 fn a_freeform_gradient_expands_with_its_rgb_values_in_the_working_rgb_space() {
+    use craft_geom::Rect;
     use vectorcraft_color::freeform::spread_scale;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::NodeKind;
-    use vectorcraft_geom::Rect;
     let _g = settings();
     let old = cms::active_settings();
     cms::set_active(&cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..old.clone() }).unwrap();
@@ -666,10 +682,10 @@ fn a_freeform_gradient_expands_with_its_rgb_values_in_the_working_rgb_space() {
 /// and in a writer, as Object > Expand mixes them.
 #[test]
 fn freeform_rgb_points_mix_in_the_working_rgb_space() {
+    use craft_geom::{Point, Rect, shapes};
     use vectorcraft_color::freeform::spread_scale;
     use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, Paint};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::{Point, Rect, shapes};
     let _g = settings();
     let old = cms::active_settings();
     cms::set_active(&cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..old.clone() }).unwrap();
@@ -923,6 +939,138 @@ fn saved_color_settings_that_cannot_be_used_leave_the_defaults() {
     }
 }
 
+/// With a working RGB space other than sRGB, `color.contrast` writes the background in working RGB,
+/// the form `against` takes: a given brown comes back as it was given, and the background read
+/// behind the selection, given back, answers the same ratio.
+#[test]
+fn contrast_writes_the_background_as_against_takes_it_with_another_working_space() {
+    let _g = restored_settings();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+    let given = s.execute("color.contrast", &json!({"color": "#000000", "against": "#806040"}));
+    exec(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    exec(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 80.3, "height": 160}));
+    exec(&mut s, "paint.setFill", json!({"color": "#2050a0"}));
+    exec(&mut s, "object.lock", json!({}));
+    exec(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}));
+    exec(&mut s, "paint.setFill", json!({"color": "#808080"}));
+    let below = s.execute("color.contrast", &json!({}));
+    let again = below.as_ref().ok().and_then(|b| s.execute("color.contrast", &json!({"against": b["against"].clone()})).ok());
+    let given = given.unwrap();
+    assert_eq!(given["against"], "#806040", "{given}");
+    let (below, again) = (below.unwrap(), again.unwrap());
+    assert_eq!(below["against"], again["against"], "{below} {again}");
+    assert!((below["ratio"].as_f64().unwrap() - again["ratio"].as_f64().unwrap()).abs() < 1e-9, "{below} {again}");
+}
+
+/// View › Proof Setup › Customize's Preserve CMYK Numbers proofs each color from its own inks:
+/// with Device CMYK as the working space, C50 M50 Y50 and K50 show as the same gray, and on
+/// VectorCraft Generic CMYK they print, and so proof, as different grays; a pattern's tile art
+/// proofs the same way. Without it the proof starts from the drawn pixels, which are the same.
+#[test]
+fn preserve_cmyk_numbers_proofs_each_color_from_its_inks() {
+    let _g = restored_settings();
+    let mut s = session();
+    s.execute("edit.colorSettings", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    let k50 = json!({"c": 0, "m": 0, "y": 0, "k": 50});
+    let cmy = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [cmy.0], "color": {"c": 50, "m": 50, "y": 50, "k": 0}}));
+    let k = rect(&mut s, 100.0, 0.0, 100.0, 100.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [k.0], "color": k50}));
+    // A pattern whose tile is all K50, filling a band below the squares.
+    let tile = rect(&mut s, 300.0, 0.0, 10.0, 10.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [tile.0], "color": k50}));
+    exec(&mut s, "object.pattern.make", json!({"ids": [tile.0], "name": "K50 Tile", "edit": false}));
+    let band = rect(&mut s, 0.0, 130.0, 200.0, 40.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [band.0], "swatch": "K50 Tile"}));
+    let proof = |preserve_numbers| vectorcraft_render::proof::ProofSetup {
+        target: vectorcraft_render::proof::ProofTarget::Cmyk(cms::GENERIC_CMYK.into()),
+        preserve_numbers,
+        ..Default::default()
+    };
+    let doc = s.doc().unwrap().doc.clone();
+    let pixel = |px: &[u8], x: usize, y: usize| [px[(y * 200 + x) * 4], px[(y * 200 + x) * 4 + 1], px[(y * 200 + x) * 4 + 2]];
+    // The pixels at the centers of the two squares and in the patterned band.
+    let shown = |proof: Option<vectorcraft_render::proof::ProofSetup>| {
+        let opts = RenderOptions { proof, background: Some([255, 255, 255, 255]), ..Default::default() };
+        let px = Renderer::new().render(&doc, 200, 200, Affine::IDENTITY, &opts).pixels;
+        (pixel(&px, 50, 50), pixel(&px, 150, 50), pixel(&px, 55, 155))
+    };
+    let (a, b, _) = shown(None);
+    let (pa, pb, _) = shown(Some(proof(false)));
+    let (ca, cb, cp) = shown(Some(proof(true)));
+    let want = |c: Color| cms::active().proof_color(&c, &proof(true)).map(|v| (v * 255.0).round() as i32);
+    let cmy_want = want(Color::cmyk(0.5, 0.5, 0.5, 0.0));
+    let k_want = want(Color::cmyk(0.0, 0.0, 0.0, 0.5));
+    // With Simulate Paper Color the art sits on the device's paper, not on white.
+    let paper = vectorcraft_render::proof::ProofSetup { simulate_paper: true, ..proof(true) };
+    let tint = cms::active().proof_srgb([1.0; 3], &paper).map(|v| (v * 255.0).round() as i32);
+    let opts = RenderOptions { proof: Some(paper), background: Some([255, 255, 255, 255]), ..Default::default() };
+    let bare = pixel(&Renderer::new().render(&doc, 200, 200, Affine::IDENTITY, &opts).pixels, 50, 115);
+    assert_eq!(a, b, "the two builds show as one gray in Device CMYK");
+    assert_eq!(pa, pb, "proofed from the pixels, they stay one gray");
+    assert!(ca != cb, "proofed from their inks, they print differently: {ca:?} vs {cb:?}");
+    let near = |got: [u8; 3], want: [i32; 3]| got.iter().zip(want).all(|(g, w)| (i32::from(*g) - w).abs() <= 2);
+    assert!(near(ca, cmy_want) && near(cb, k_want), "{ca:?} {cmy_want:?}, {cb:?} {k_want:?}");
+    assert!(near(cp, k_want), "the pattern's tile proofs from its inks: {cp:?} vs {k_want:?}");
+    assert!(tint != [255; 3] && near(bare, tint), "the bare page shows the paper: {bare:?} vs {tint:?}");
+}
+
+/// With Preserve CMYK Numbers, an image in an opacity mask keeps its pixels as they are, so the
+/// mask covers the same in a pattern's tile as outside one.
+#[test]
+fn preserve_cmyk_numbers_leaves_mask_images_in_pattern_tiles_as_they_are() {
+    let _g = restored_settings();
+    let mut s = session();
+    // A K100 square masked by a blue image, the same at (0, 0) and as a pattern's tile.
+    let masked = |s: &mut Session, x: f64| {
+        let obj = rect(s, x, 0.0, 20.0, 20.0);
+        exec(s, "paint.setFill", json!({"ids": [obj.0], "color": {"c": 0, "m": 0, "y": 0, "k": 100}}));
+        let blue = rect(s, x, 0.0, 20.0, 20.0);
+        exec(s, "paint.setFill", json!({"ids": [blue.0], "color": "#0000ff"}));
+        select(s, &[blue]);
+        exec(s, "object.rasterize", json!({"ppi": 72}));
+        let image = s.doc().unwrap().selection.objects[0];
+        select(s, &[obj, image]);
+        exec(s, "transparency.makeOpacityMask", json!({"clip": true}));
+        obj
+    };
+    masked(&mut s, 0.0);
+    let tile = masked(&mut s, 300.0);
+    exec(&mut s, "object.pattern.make", json!({"ids": [tile.0], "name": "Masked Tile", "edit": false}));
+    let band = rect(&mut s, 0.0, 100.0, 200.0, 40.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [band.0], "swatch": "Masked Tile"}));
+    // An unmasked K100 square, for the color the masked one covers the page with.
+    let solid = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [solid.0], "color": {"c": 0, "m": 0, "y": 0, "k": 100}}));
+    let proof = vectorcraft_render::proof::ProofSetup {
+        target: vectorcraft_render::proof::ProofTarget::Cmyk(cms::GENERIC_CMYK.into()),
+        preserve_numbers: true,
+        ..Default::default()
+    };
+    let doc = s.doc().unwrap().doc.clone();
+    let pixel = |px: &[u8], x: usize, y: usize| [px[(y * 200 + x) * 4], px[(y * 200 + x) * 4 + 1], px[(y * 200 + x) * 4 + 2]];
+    // The masked square, the middle of a tile (the tiles start at the art's left and top edges,
+    // every 20 points), the unmasked square and the bare page.
+    let shown = |proof: Option<vectorcraft_render::proof::ProofSetup>| {
+        let opts = RenderOptions { proof, background: Some([255, 255, 255, 255]), ..Default::default() };
+        let px = Renderer::new().render(&doc, 200, 200, Affine::IDENTITY, &opts).pixels;
+        (pixel(&px, 10, 10), pixel(&px, 50, 130), pixel(&px, 110, 10), pixel(&px, 190, 60))
+    };
+    let (plain, plain_tile, plain_k, plain_page) = shown(None);
+    let (proofed, proofed_tile, proofed_k, proofed_page) = shown(Some(proof));
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| (i32::from(*a) - i32::from(b)).abs() <= 2);
+    assert!(plain != [255; 3] && near(plain, plain_tile), "the tile shows the masked square: {plain:?} vs {plain_tile:?}");
+    assert!(near(proofed, proofed_tile), "the tile's mask covers as the square's does: {proofed:?} vs {proofed_tile:?}");
+    // The proof changes the ink's color but not how much of the page the mask lets it cover.
+    let channel = |v: [u8; 3], i: usize| f32::from(v[i]);
+    let cover = (0..3).map(|i| (channel(plain_page, i) - channel(plain, i)) / (channel(plain_page, i) - channel(plain_k, i))).sum::<f32>() / 3.0;
+    assert!(cover > 0.02 && cover < 0.98, "the mask covers part of the square: {cover}");
+    let want: [u8; 3] =
+        std::array::from_fn(|i| (channel(proofed_page, i) + cover * (channel(proofed_k, i) - channel(proofed_page, i))).round() as u8);
+    assert!(near(proofed, want), "the proofed square keeps the mask's coverage: {proofed:?} vs {want:?}");
+}
+
 /// Edit › Color Settings' color management policies decide what opening a document tagged with
 /// profiles other than the working spaces does with them: Preserve Embedded Profiles keeps them,
 /// Off and Preserve Numbers take them off and keep the color numbers, and Convert to Working Space
@@ -1081,6 +1229,62 @@ fn color_management_policies_are_checked_and_kept() {
     let mut next = Session::new();
     next.attach_color_settings(file);
     assert_eq!(cms::active_settings(), cms::ColorSettings::default());
+}
+
+/// `color.parse` takes `oklch()` only while the working RGB space is sRGB; a hex color still gives
+/// its numbers as the document's RGB numbers in another working space.
+#[test]
+fn color_parse_takes_oklch_only_in_an_srgb_working_space() {
+    let _g = settings();
+    let old = cms::active_settings();
+    let mut s = session();
+    s.execute("edit.colorSettings", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
+    let oklch = s.execute("color.parse", &json!({"text": "oklch(0.6 0.1 30)"})).map_err(|e| e.to_string());
+    let hex = s.execute("color.parse", &json!({"text": "#33669980"})).map_err(|e| e.to_string());
+    cms::set_active(&old).unwrap();
+    assert!(oklch.as_ref().unwrap_err().ends_with("OKLCH needs sRGB as the working RGB space"), "{oklch:?}");
+    let hex = hex.unwrap();
+    assert_eq!((&hex["hex"], &hex["opacity"]), (&json!("#336699"), &json!(50.2)));
+    assert!(s.execute("color.parse", &json!({"text": "oklch(0.6 0.1 30)"})).is_ok(), "sRGB again");
+}
+
+/// `color.format` writes `oklch()` only while the working RGB space is sRGB, and writes every CSS
+/// form of a CMYK color from the RGB numbers the rendering intent gives, so `color.parse` reads each
+/// back to the hex color `color.format` gives.
+#[test]
+fn color_format_writes_every_css_form_through_the_intent() {
+    let _g = settings();
+    let old = cms::active_settings();
+    let mut s = session();
+    let format = |s: &mut Session, color: &serde_json::Value, notation: &str| {
+        s.execute("color.format", &json!({"color": color, "notation": notation})).map(|r| r["text"].as_str().unwrap_or_default().to_string())
+    };
+    s.execute("edit.colorSettings", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
+    let wide = format(&mut s, &json!("#336699"), "oklch").map_err(|e| e.to_string());
+    // The Generic CMYK profile's file loaded as an ICC profile, which converts through the intent.
+    let icc = cms::register_icc(&cms::icc_bytes(cms::GENERIC_CMYK).unwrap(), Some("Format Intent CMYK".into())).unwrap().name;
+    s.execute("edit.colorSettings", &json!({"rgb": cms::SRGB, "cmyk": icc, "intent": "absolute"})).unwrap();
+    let cyan = json!({"c": 100, "m": 0, "y": 0, "k": 0});
+    let absolute = cms::active().cmyk_to_rgb([1.0, 0.0, 0.0, 0.0], cms::Intent::AbsoluteColorimetric).map(|v| (v * 255.0).round() as u8);
+    let intents_differ =
+        absolute != cms::active().cmyk_to_rgb([1.0, 0.0, 0.0, 0.0], cms::Intent::RelativeColorimetric).map(|v| (v * 255.0).round() as u8);
+    // Collected as results, so that a failure still restores the process-wide settings first.
+    let mut read_back = vec![];
+    for notation in ["hex", "rgb", "hsl", "oklch"] {
+        let text = format(&mut s, &cyan, notation).map_err(|e| e.to_string());
+        let hex = text.clone().and_then(|t| s.execute("color.parse", &json!({"text": t})).map(|r| r["hex"].clone()).map_err(|e| e.to_string()));
+        read_back.push((notation, text, hex));
+    }
+    cms::set_active(&old).unwrap();
+    cms::unregister_icc(&icc);
+    assert!(wide.as_ref().unwrap_err().ends_with("OKLCH needs sRGB as the working RGB space"), "{wide:?}");
+    assert!(intents_differ, "absolute and relative colorimetric give cyan the same RGB");
+    let hex = read_back[0].1.clone().unwrap();
+    let [r, g, b] = absolute;
+    assert_eq!(hex, format!("#{r:02x}{g:02x}{b:02x}"), "hex is the absolute colorimetric RGB");
+    for (notation, text, back) in read_back {
+        assert_eq!(back, Ok(json!(hex)), "{notation}: {text:?}");
+    }
 }
 
 /// The Ask boxes of Edit › Color Settings are checked, come back in the reply and are kept in
@@ -1639,6 +1843,37 @@ fn paste_on_all_artboards_leaves_artboard_backgrounds_out() {
     assert_eq!(models(&mut s, json!({})), 1, "a plain paste brings the RGB background");
     assert_eq!(models(&mut s, json!({"allArtboards": true})), 0);
     assert!(s.execute("clipboard.profileMismatch", &json!({"allArtboards": "yes"})).is_err());
+    let r = exec(&mut s, "edit.pasteOnAllArtboards", json!({"profileMismatch": "convert"}));
+    assert!(r.get("profileMismatch").is_none(), "{r}");
+}
+
+/// The swatch conflicts Paste on All Artboards raises leave copied artboard backgrounds out, as the
+/// paste does: pasting back into the document the objects came from, where only the RGB background
+/// of the copied artboard now has another profile, converts nothing for it, so its edited CMYK
+/// swatch raises no conflict. A plain paste, which brings the background and converts it, compares
+/// the swatches and lists the edited one.
+#[test]
+fn swatch_conflicts_on_all_artboards_leave_artboard_backgrounds_out() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let mut s = session();
+    exec(&mut s, "swatch.new", json!({"name": "Brand", "color": {"c": 20, "m": 40, "y": 60, "k": 10}, "global": true}));
+    let ink = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [ink.0], "swatch": "Brand"}));
+    exec(&mut s, "paint.setStroke", json!({"ids": [ink.0], "none": true}));
+    exec(&mut s, "artboard.setProps", json!({"index": 0, "color": "#3366cc"}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+    exec(&mut s, "artboard.copy", json!({"index": 0}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": null}));
+    exec(&mut s, "swatch.edit", json!({"name": "Brand", "color": {"c": 60, "m": 40, "y": 20, "k": 0}}));
+    let conflicts = |s: &mut Session, p: serde_json::Value| exec(s, "clipboard.conflicts", p)["swatches"].as_array().unwrap().len();
+    assert_eq!(conflicts(&mut s, json!({"profileMismatch": "convert"})), 1, "a plain paste converts the RGB background");
+    assert_eq!(conflicts(&mut s, json!({"profileMismatch": "convert", "allArtboards": true})), 0);
+    assert_eq!(conflicts(&mut s, json!({"profileMismatch": "convert", "allArtboards": false})), 1);
+    assert_eq!(conflicts(&mut s, json!({"profileMismatch": "convert", "allArtboards": null})), 1, "null is the default");
+    for bad in [json!("yes"), json!(1)] {
+        assert!(s.execute("clipboard.conflicts", &json!({ "allArtboards": bad })).is_err(), "{bad}");
+    }
     let r = exec(&mut s, "edit.pasteOnAllArtboards", json!({"profileMismatch": "convert"}));
     assert!(r.get("profileMismatch").is_none(), "{r}");
 }
