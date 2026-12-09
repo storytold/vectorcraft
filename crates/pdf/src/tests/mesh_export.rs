@@ -1,0 +1,183 @@
+//! Gradient meshes written as PDF Type 6 (Coons patch) shadings (ISO 32000-1, 8.7.4.5.7): the
+//! viewer blends each patch's corner colours smoothly, instead of the mesh being cut into small
+//! flat-coloured paths that band, show seams and make the file large.
+
+use craft::pdf::syntax::content::{TypedIter, ops::TypedInstruction};
+use craft::pdf::syntax::object::{Name, Object};
+use craft_geom::{Rect, shapes};
+use vectorcraft_color::Color;
+use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+
+use super::import_fidelity::stream;
+use crate::*;
+
+/// A 200 × 200 pt document with a 2 × 2 mesh over (20, 20)–(180, 180), its nine points coloured
+/// by `color(row, col)` and made `opacity` opaque.
+fn doc(color: impl Fn(usize, usize) -> Color, opacity: f32) -> Document {
+    let mut m = GradientMesh::for_path(&shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), 2, 2, Color::BLACK, MeshAppearance::Flat, 0.0)
+        .expect("a mesh");
+    for r in 0..=2 {
+        for c in 0..=2 {
+            let i = m.idx(r, c);
+            m.points[i].color = color(r, c);
+            m.points[i].opacity = opacity;
+        }
+    }
+    let mut d = Document::new(200.0, 200.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::new(id, NodeKind::Mesh(m))).unwrap();
+    d
+}
+
+fn rgb(r: usize, c: usize) -> Color {
+    Color::rgb(r as f32 / 2.0, c as f32 / 2.0, 1.0 - (r + c) as f32 / 4.0)
+}
+
+/// How many meshes and paths `d` holds.
+fn kinds(d: &Document) -> (usize, usize) {
+    let (mut meshes, mut paths) = (0, 0);
+    d.walk(|n| match n.kind {
+        NodeKind::Mesh(_) => meshes += 1,
+        NodeKind::Path { .. } => paths += 1,
+        _ => {}
+    });
+    (meshes, paths)
+}
+
+fn import_patches(boundaries: &[[(u8, u8); 12]]) -> Document {
+    use std::fmt::Write as _;
+    let mut data = String::new();
+    for boundary in boundaries {
+        data.push_str("00"); // Every patch supplies all its vertices.
+        for (x, y) in boundary {
+            write!(data, "{x:02X}{y:02X}").unwrap();
+        }
+        data.push_str(&"28465A".repeat(4));
+    }
+    data.push('>');
+    let shading = stream(
+        "/ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 \
+         /Decode [0 255 0 255 0 1 0 1 0 1] /Filter /ASCIIHexDecode",
+        &data,
+    );
+    let page = PdfPage {
+        resources: format!("/Shading << /Mesh {} 0 R >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "q 0.8 0 0 0.8 10 10 cm /Mesh sh Q")
+    };
+    let imported = import(&pdf_with(&[page], &[&shading], None)).unwrap();
+    assert_eq!(kinds(&imported).0, boundaries.len());
+    imported
+}
+
+fn has_curved_outline(bytes: &[u8]) -> bool {
+    let output = crate::pages::open(bytes, None).unwrap();
+    let pages = output.pages();
+    let has_curve = |content: &[u8]| {
+        let mut ops = TypedIter::new(content);
+        while let Some(op) = ops.next() {
+            if matches!(op, TypedInstruction::CubicTo(_) | TypedInstruction::CubicStartTo(_) | TypedInstruction::CubicEndTo(_)) {
+                return true;
+            }
+        }
+        false
+    };
+    if has_curve(pages.iter().next().unwrap().page_stream().unwrap()) {
+        return true;
+    }
+    output.objects().into_iter().any(|object| match object {
+        Object::Stream(form) if form.dict().get::<Name<'_>>(b"Subtype").is_some_and(|name| name.as_ref() == b"Form") => {
+            has_curve(&form.decoded().unwrap())
+        }
+        _ => false,
+    })
+}
+
+#[test]
+fn joined_opaque_pdf_meshes_keep_their_shading_edges_on_export() {
+    // The same cubic, in opposite directions, is the two patches' inner edge.
+    let imported = import_patches(&[
+        [(10, 95), (10, 65), (10, 35), (10, 5), (25, 5), (40, 5), (55, 5), (61, 30), (41, 70), (45, 95), (35, 95), (22, 95)],
+        [(45, 95), (41, 70), (61, 30), (55, 5), (68, 5), (82, 5), (90, 5), (90, 35), (90, 65), (90, 95), (75, 95), (60, 95)],
+    ]);
+    let bytes = export(&imported, &PdfOptions::default()).unwrap();
+    assert!(!has_curved_outline(&bytes), "the writer must leave the shared curved edge to the shading itself");
+    let reimported = import(&bytes).unwrap();
+    assert_eq!(kinds(&reimported).0, 2, "both patches still export as vector shadings");
+    assert_similar(&render_artboard(&imported), &render_artboard(&reimported), 6.0, 0.01);
+}
+
+#[test]
+fn folded_pdf_mesh_still_uses_its_outline() {
+    let imported =
+        import_patches(&[[(10, 95), (92, 65), (93, 35), (10, 5), (25, 5), (40, 5), (90, 5), (4, 30), (3, 70), (90, 95), (65, 95), (42, 95)]]);
+    let bytes = export(&imported, &PdfOptions::default()).unwrap();
+    assert!(has_curved_outline(&bytes), "a rectangle would expose folded paint outside the intended outline");
+}
+
+#[test]
+fn a_gradient_mesh_is_written_as_a_smooth_patch_shading() {
+    let d = doc(rgb, 1.0);
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    let back = import(&bytes).unwrap();
+    // The shading comes back as a mesh, not as the 256 flat quads 8 × 8 a patch made.
+    let (meshes, paths) = kinds(&back);
+    assert!(meshes >= 1 && paths <= 4, "meshes {meshes}, paths {paths}");
+    let mut corners = vec![];
+    back.walk(|n| {
+        if let NodeKind::Mesh(m) = &n.kind {
+            corners.extend(m.points.iter().map(|p| p.color.to_rgb()));
+        }
+    });
+    for want in [rgb(0, 0), rgb(2, 2), rgb(1, 1)] {
+        let want = want.to_rgb();
+        assert!(corners.iter().any(|c| c.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.02)), "{want:?} in {corners:?}");
+    }
+    assert_similar(&render_artboard(&d), &render_artboard(&back), 6.0, 0.01);
+}
+
+#[test]
+fn a_cmyk_mesh_is_written_smooth_in_its_inks() {
+    let cmyk = |r: usize, c: usize| Color::Cmyk { c: r as f32 / 2.0, m: c as f32 / 2.0, y: 0.2, k: 0.0 };
+    let mut d = doc(cmyk, 1.0);
+    d.color_mode = ColorMode::Cmyk;
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    let (meshes, paths) = kinds(&back);
+    assert!(meshes >= 1 && paths <= 4, "meshes {meshes}, paths {paths}");
+    let mut points = vec![];
+    back.walk(|n| {
+        if let NodeKind::Mesh(m) = &n.kind {
+            points.extend(m.points.iter().map(|p| p.color));
+        }
+    });
+    assert!(!points.is_empty(), "the meshes have points");
+    assert!(points.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{points:?}");
+    assert_similar(&render_artboard(&d), &render_artboard(&back), 6.0, 0.02);
+}
+
+#[test]
+fn a_see_through_mesh_is_still_written_as_quads() {
+    // Its opacities would need a soft mask of a second patch shading; the quads carry their own.
+    let d = doc(rgb, 0.5);
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    assert_eq!(kinds(&back).0, 0);
+    // The seams between quads, as before.
+    assert_similar(&render_artboard(&d), &render_artboard(&back), 6.0, 0.05);
+}
+
+#[test]
+fn a_mesh_of_mixed_colour_models_still_exports() {
+    // RGB, grey and CMYK points: the PDF writer needs one colour space a shading.
+    let mixed = |r: usize, c: usize| match (r + c) % 3 {
+        0 => Color::rgb(1.0, 0.2, 0.2),
+        1 => Color::gray(0.4),
+        _ => Color::Cmyk { c: 0.8, m: 0.0, y: 0.3, k: 0.0 },
+    };
+    let d = doc(mixed, 1.0);
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    assert!(kinds(&back).0 >= 1);
+    assert_similar(&render_artboard(&d), &render_artboard(&back), 8.0, 0.02);
+}

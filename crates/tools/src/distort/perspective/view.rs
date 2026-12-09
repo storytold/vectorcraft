@@ -2,8 +2,8 @@
 //! gridlines), the gridline colours and opacity, and Show Rulers (a ruler up the vertical line
 //! where the planes meet, in Define Grid's real-world units).
 
+use craft_geom::{Point, Rect, Vec2};
 use vectorcraft_doc::Unit;
-use vectorcraft_geom::{Point, Rect, Vec2};
 
 use super::{PerspectiveGrid, Plane};
 use crate::Overlay;
@@ -121,6 +121,16 @@ mod tests {
         assert_eq!(g.snap_offset(b, Vec2::new(27.0, 30.0)), Vec2::new(26.0, 30.0));
         assert_eq!(g.snap_offset(b, Vec2::new(30.0, 0.0)), Vec2::new(30.0, 0.0), "an edge on a line stays");
         assert_eq!(g.snap_offset(b, Vec2::new(18.0, 0.0)), Vec2::new(18.0, 0.0), "nothing within reach");
+    }
+
+    #[test]
+    fn a_tiny_stored_grid_draws_a_bounded_number_of_lines() {
+        // A stored grid can carry extreme values: the loop bound must not depend on a fixed
+        // tolerance swallowing the whole domain.
+        let g = PerspectiveGrid { cell: 1e-18, extent: 1e-18, height: 1e-18, ..PerspectiveGrid::normal(2, Rect::new(0.0, 0.0, 800.0, 600.0)) };
+        for pl in Plane::ALL {
+            assert!(g.lines(pl).len() <= 121 + 121, "at most 121 lines a way on {pl:?}");
+        }
     }
 
     #[test]

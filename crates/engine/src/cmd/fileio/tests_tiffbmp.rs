@@ -1,5 +1,6 @@
 //! TIFF, BMP and Targa export through `document.export`: the options reach the files, impossible
-//! ones are refused, and the files open again; Targa files open and place.
+//! ones are refused, and the files open again; Targa files, and BMP and PNG files by their other
+//! extensions, open and place.
 
 use serde_json::{Value, json};
 
@@ -103,8 +104,15 @@ fn bmp_options_reach_the_file() {
     assert_eq!(i32::from_le_bytes(flipped[22..26].try_into().unwrap()), -40, "top-down rows");
     let os2 = bmp(&mut s, json!({"fileFormat": "os2", "depth": 4}));
     assert_eq!(u32::from_le_bytes(os2[14..18].try_into().unwrap()), 12, "OS/2 core header");
-    let gray = image::load_from_memory_with_format(&bmp(&mut s, json!({"colorModel": "gray", "depth": 8})), image::ImageFormat::Bmp).unwrap();
-    assert!(gray.to_rgb8().pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+    // A red square, whose gray is neither black nor white.
+    let red = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 40})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [red], "color": "#ff0000"})).unwrap();
+    let gray =
+        image::load_from_memory_with_format(&bmp(&mut s, json!({"colorModel": "gray", "depth": 8})), image::ImageFormat::Bmp).unwrap().to_rgb8();
+    assert_eq!(gray.dimensions(), (60, 40));
+    assert!(gray.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+    let [r, _, _] = gray.get_pixel(5, 20).0;
+    assert!(r > 0 && r < 255, "red is a middle gray: {r}");
     for bad in [
         json!({"depth": 2}),
         json!({"depth": 24, "rle": true}),
@@ -130,8 +138,38 @@ fn targa_depth_reaches_the_file() {
     }
     let tga = export(&mut s, json!({"format": "tga"}));
     assert_eq!(tga[16], 24, "24 bits by default");
-    for bad in [json!({"depth": 8}), json!({"colorModel": "gray"})] {
-        assert!(s.execute("document.export", &merge(json!({"format": "tga"}), bad.clone())).is_err(), "{bad}");
+    for bad in [
+        json!({"depth": 8}),
+        json!({"colorModel": "cmyk"}),
+        json!({"colorModel": "lab"}),
+        json!({"colorModel": "gray", "depth": 24}),
+        json!({"colorModel": "gray", "depth": 32}),
+    ] {
+        let e = s.execute("document.export", &merge(json!({"format": "tga"}), bad.clone())).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn targa_color_model_gray_writes_grayscale() {
+    let mut s = session();
+    let gray = export(&mut s, json!({"format": "tga", "colorModel": "gray"}));
+    assert_eq!((gray[2], gray[16], gray[17]), (3, 8, 0), "grayscale, 8 bits by default, no alpha");
+    let img = image::load_from_memory_with_format(&gray, image::ImageFormat::Tga).unwrap().to_rgba8();
+    assert_eq!(img.dimensions(), (60, 40));
+    assert_eq!(img.get_pixel(5, 5).0, [255; 4], "flattened on white");
+    let black = img.get_pixel(40, 20).0;
+    assert!(black[0] == black[1] && black[1] == black[2] && black[0] < 80, "{black:?}");
+
+    let alpha = export(&mut s, json!({"format": "tga", "colorModel": "gray", "depth": 16}));
+    assert_eq!((alpha[2], alpha[16], alpha[17]), (3, 16, 8), "grayscale with an 8-bit alpha");
+    let img = image::load_from_memory_with_format(&alpha, image::ImageFormat::Tga).unwrap().to_rgba8();
+    assert_eq!(img.get_pixel(5, 5).0[3], 0, "transparent where nothing is drawn");
+    assert_eq!(img.get_pixel(40, 20).0[3], 255);
+
+    for file in [gray, alpha] {
+        let r = s.execute("document.open", &json!({"name": "back.tga", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
+        assert_eq!(r["format"], "tga");
     }
 }
 
@@ -169,7 +207,7 @@ fn targa_files_open_and_place() {
         let tga = export(&mut s, json!({"format": "tga", "depth": depth}));
         let r = s.execute("document.open", &json!({"name": "art.tga", "dataBase64": b64(&tga)})).unwrap();
         assert_eq!((&r["format"], &r["warnings"]), (&json!("tga"), &json!([])), "{depth} bits: {r}");
-        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), vectorcraft_geom::Size::new(60.0, 40.0));
+        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), craft_geom::Size::new(60.0, 40.0));
         let px = stored_pixels(&s);
         assert_eq!(px.dimensions(), (60, 40));
         let corner = if depth == 24 { [255; 4] } else { [0, 0, 0, 0] };
@@ -201,6 +239,57 @@ fn targa_files_open_and_place() {
     }
     let targa = ("Targa", &["tga", "vda", "icb", "vst"][..]);
     assert!(open_filters().any(|f| f == targa) && place_filters().any(|f| f == targa));
+}
+
+/// BMP files named `.dib` or `.rle` (an RLE8 bitmap) and PNG files named `.pns` open and place as
+/// BMP and PNG, in any case; the dialogs and a drop on the window take them by their extension, and
+/// the desktop packaging doesn't associate them.
+#[test]
+fn dib_rle_and_pns_files_open_and_place() {
+    let mut s = session();
+    let b64 = vectorcraft_format::base64_encode;
+    let bmp = export(&mut s, json!({"format": "bmp"}));
+    let rle = export(&mut s, json!({"format": "bmp", "depth": 8, "rle": true}));
+    assert_eq!(u32::from_le_bytes(rle[30..34].try_into().unwrap()), 1, "RLE8");
+    let png = export(&mut s, json!({"format": "png"}));
+    for (name, bytes, id) in [
+        ("art.dib", &bmp, "bmp"),
+        ("ART.DIB", &bmp, "bmp"),
+        ("art.rle", &rle, "bmp"),
+        ("Art.RLE", &rle, "bmp"),
+        ("art.pns", &png, "png"),
+        ("ART.PNS", &png, "png"),
+    ] {
+        assert_eq!(readable_format_for_name(name).map(|f| f.id), Some(id), "{name}");
+        let r = s.execute("document.open", &json!({"name": name, "dataBase64": b64(bytes)})).unwrap();
+        assert_eq!((&r["format"], &r["warnings"]), (&json!(id), &json!([])), "{name}: {r}");
+        assert_eq!(stored_pixels(&s).dimensions(), (60, 40), "{name}");
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let r = s.execute("file.place", &json!({"name": name, "dataBase64": b64(bytes)})).unwrap();
+        assert_eq!((&r["format"], r["ids"].as_array().map(Vec::len)), (&json!(id), Some(1)), "{name}: {r}");
+        let black = stored_pixels(&s).get_pixel(40, 20).0;
+        assert!(black[3] == 255 && black[..3].iter().all(|c| *c < 80), "{name}: {black:?}");
+    }
+    // The dialogs list the extensions; the desktop packaging doesn't associate them.
+    for e in ["dib", "rle", "pns"] {
+        assert!(OPEN_EXTS.contains(&e) && PLACE_EXTS.contains(&e) && UNASSOCIATED_EXTS.contains(&e), "{e}");
+    }
+    let (bitmap, png) = (("BMP", &["bmp", "dib", "rle"][..]), ("PNG", &["png", "pns"][..]));
+    assert!(open_filters().any(|f| f == bitmap) && place_filters().any(|f| f == bitmap));
+    assert!(open_filters().any(|f| f == png) && place_filters().any(|f| f == png));
+    // An export picks BMP or PNG by extension only for `.bmp` and `.png`: an export to one of the
+    // other names is refused as before, and save panels don't offer them. An explicit `format`
+    // writes that format to any name except `.dws` and `.dwt`, which are refused with their hint.
+    let named: Vec<&str> = export_extensions().into_iter().filter(|e| ["bmp", "dib", "rle", "png", "pns"].contains(e)).collect();
+    assert_eq!(named, ["png", "bmp"]);
+    for (name, id) in [("x.dib", "bmp"), ("x.rle", "bmp"), ("x.pns", "png")] {
+        assert!(format_for_name(name).is_none() && writable_format(None, Some(name)).is_err(), "{name}");
+        assert_eq!(writable_format(Some(id), Some(name)).map(|f| f.id), Ok(id), "{name}");
+        assert!(s.execute("document.export", &json!({"path": name})).is_err(), "{name}");
+    }
+    for id in ["bmp", "png"] {
+        assert!(writable_format(Some(id), Some("x.dwt")).is_err_and(|e| e.contains(".dwt")), "{id}");
+    }
 }
 
 /// Targa pixels in every layout: run-length encoded rows stored top down (as the `image` crate

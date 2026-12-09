@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
 use super::text::{self, Story};
-use super::*;
+use super::{Paint, Result, bad, fileio};
 
 /// RTF files as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -60,6 +60,41 @@ const MAX_RUNS: usize = 100_000;
 pub(super) fn is_rtf(bytes: &[u8]) -> bool {
     let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
     bytes.get(start..).is_some_and(|b| b.starts_with(b"{\\rtf"))
+}
+
+/// Does the RTF file `bytes` close every group it opens? A control symbol's escaped brace (`\{`,
+/// `\}`), an escaped backslash (`\\`) and the bytes of `\binN` binary data open and close nothing.
+/// A file that ends inside a group was cut short; bytes after the outermost group's closing brace
+/// are not checked.
+pub(super) fn is_complete(bytes: &[u8]) -> bool {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'\\' => {
+                let (word, n, end) = control_word(bytes, i + 1);
+                if word != "bin" {
+                    i += 2;
+                    continue;
+                }
+                // The binary data's length as `import` reads it; data that runs past the end of the
+                // file leaves the file incomplete.
+                let len = usize::try_from(n.unwrap_or(0)).unwrap_or(0);
+                match end.checked_add(len) {
+                    Some(next) if next <= bytes.len() => i = next,
+                    _ => return false,
+                }
+                continue;
+            }
+            b'{' => depth += 1,
+            // The document ends where its outermost group closes; bytes after it are not read.
+            b'}' if depth <= 1 => return true,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The text of an RTF file's `bytes` with its character and paragraph formatting.
@@ -108,7 +143,12 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<Story> {
                 match next {
                     b'*' => starred = true,
                     b'\'' => {
-                        if let Some(v) = bytes.get(i..i + 2).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                        if let Some(v) = bytes
+                            .get(i..i + 2)
+                            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+                            .and_then(|h| std::str::from_utf8(h).ok())
+                            .and_then(|h| u8::from_str_radix(h, 16).ok())
+                        {
                             i += 2;
                             r.byte(v);
                         }
@@ -646,8 +686,15 @@ mod tests {
         let s = read(concat!(r"{\rtf1\ansi\uc1 caf\u233?\uc2 \u", "8364", r"\'80\'80 \uc1\u-10179?\u-8704? end\'93q\'94}"));
         assert_eq!(text_of(&s), "café€ 😀 end“q”");
         assert_eq!(text_of(&read(r"{\rtf1\uc1\u233\bin1 ?X}")), "éX", "binary data is one fallback character");
-        let mac = read(r"{\rtf1\mac \'8e\'a5}");
-        assert_eq!(text_of(&mac), "é•", "Mac Roman");
+        let mac = read(r"{\rtf1\mac \'8e\'ca\'a5\'db\'de}");
+        assert_eq!(text_of(&mac), "é\u{a0}•€ﬁ", "Mac Roman");
+    }
+
+    #[test]
+    fn hex_escapes_need_two_hex_digits() {
+        assert_eq!(text_of(&read(r"{\rtf1\ansi A\'+1B}")), "A+1B");
+        assert_eq!(text_of(&read(r"{\rtf1\ansi A\'-1B}")), "A-1B");
+        assert_eq!(text_of(&read(r"{\rtf1\ansi A\'g0B}")), "Ag0B");
     }
 
     #[test]
@@ -705,6 +752,12 @@ mod tests {
         let deep = format!("{{\\rtf1 {}x{}}}", "{".repeat(5000), "}".repeat(5000));
         assert_eq!(text_of(&read(&deep)), "x");
         assert_eq!(text_of(&read(r"{\rtf1 unclosed {\b group")), "unclosed group");
+        assert!(!is_complete(br"{\rtf1 unclosed {\b group"), "cut short");
+        assert!(is_complete(br"{\rtf1 a \{ b \} c \\}"), "escaped braces");
+        assert!(is_complete(b"{\\rtf1 done}\r\n{ trailing bytes"), "bytes after the document's group");
+        assert!(is_complete(b"{\\rtf1 {\\*\\blipuid x}{\\pict\\bin3 {{{}}"), "binary data");
+        assert!(!is_complete(b"{\\rtf1 {\\pict\\bin9 }}"), "binary data past the end of the file");
+        assert!(!is_complete(b"{\\rtf1 {\\pict\\bin99999999999 }}"), "an overflowing binary length");
         assert!(import(b"{\\rt", "file.place").is_err(), "not RTF");
         assert!(import(b"Plain words", "file.place").is_err(), "not RTF");
     }

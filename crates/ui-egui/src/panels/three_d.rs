@@ -1,0 +1,795 @@
+//! Window › 3D and Materials: edits the selection's 3D effect in place. The object types (Plane,
+//! Extrude, Revolve, Inflate) apply a 3D effect to a selection without one (`effect.apply`) or
+//! change the applied one (`effect.setParams` with `threeDType`). Below them are the 3D effect
+//! dialogs' own Object, Rotation and Lighting rows ([`crate::dialogs::revolve::params`]) and the
+//! panel's Materials page ([`materials`]); each change runs `effect.setParams` as one undo step,
+//! and a drag previews and commits once, when the gesture ends. While the Materials page is open,
+//! the artboard shows a handle on each mapped graphic ([`handles`]), which drags it over its face.
+//! At the bottom, Export 3D Object adds the selected objects that have a 3D effect to Asset Export
+//! as 3D assets (`assets.add3D`) and shows that panel with their assets selected.
+
+use std::borrow::Cow;
+use std::sync::{Arc, RwLock};
+
+use craft::behavior::EditEvents;
+use craft::behavior::{CancelReason, EditEvent, GestureId, SelectionChange, keyed};
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, Trigger, clicked};
+use craft::ui::display::{Shade, Text};
+use craft::ui::menu::Menu;
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamRows};
+use craft::ui::tabs::{Tab, TabKind, TabStrip};
+use egui::Ui;
+use serde_json::{Map, Value, json};
+use vectorcraft_doc::{Effect, Node, NodeId, NodeKind};
+use vectorcraft_effects::{BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, THREE_D_TYPES, is_three_d};
+
+use super::{Live, live_run};
+use crate::VectorcraftApp;
+use crate::dialogs::form;
+use crate::dialogs::revolve::{self, Place};
+use crate::dialogs::three_d as host;
+use crate::dialogs::three_d_materials as materials;
+
+pub(crate) mod handles;
+pub(crate) use handles::FrameKey;
+pub(crate) mod raster;
+
+/// The panel's id (`window.panel`).
+pub const ID: &str = "threeD";
+
+/// The name of the undo step a change makes, as the effect dialogs' commits name it.
+const LABEL: &str = "Effect Options";
+
+/// The field that holds the page the panel shows.
+const PAGE: &str = "__page";
+/// The field that holds the selected light.
+const LIGHT: &str = "__light";
+/// The field that holds Bevel Shape's Edit Bevels… request.
+const EDIT_BEVELS: &str = "__editBevels";
+
+/// The panel's view state and the edit in progress, kept on the app between passes.
+#[derive(Default)]
+pub(crate) struct Model {
+    /// The page the rows show (`rotation`, `materials`, `lighting`); empty until one is picked.
+    page: String,
+    /// The selected light of the Lighting page.
+    light: usize,
+    /// What the gesture in progress goes to, taken when it began.
+    plan: Option<Plan>,
+    /// The gesture whose preview is open.
+    gesture: Option<GestureId>,
+    /// The settings changed during the gesture, sent again with each preview.
+    pending: Map<String, Value>,
+    /// The graphics frame the handles last built, with what it was built for.
+    frames: Option<(FrameKey, Arc<Option<vectorcraft_effects::GraphicFrame>>)>,
+    /// The mapped graphic the Materials page edits.
+    graphic: usize,
+    /// Whether a graphic handle on the canvas is being dragged: the handles end that drag when
+    /// they go away, and leave a drag of one of the panel's controls running.
+    grabbing: bool,
+    /// The settings as they were when the gesture began.
+    before: Value,
+    /// [`crate::state::UiState::status_sets`] when the gesture began: a live warning shown after it is the gesture's own.
+    began_sets: u64,
+}
+
+/// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
+/// rendered 3D effects at Low quality ([`vectorcraft_render::RenderOptions::three_d_draft`]). The
+/// drag's release, a cancel and a return to the starting value end it. A drag of a graphic's
+/// handle on the canvas draws at the quality each effect holds.
+pub(crate) fn drafting(app: &VectorcraftApp) -> bool {
+    !app.three_d.pending.is_empty()
+        && !app.three_d.grabbing
+        && app.session.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| !Arc::ptr_eq(&st.doc, &it.doc)))
+}
+
+/// The selection's 3D effect: the appearance item whose effects hold it (`None`: the object's
+/// own effects), its index there, and its id and parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Target {
+    pub item: Option<usize>,
+    pub index: usize,
+    pub effect: String,
+    pub params: Value,
+}
+
+/// The 3D effect of the first selected object: its own effects first, then its fills' and
+/// strokes'. `None` without a selection or without a 3D effect.
+pub(crate) fn target(app: &VectorcraftApp) -> Option<Target> {
+    let st = app.session.active()?;
+    let n = st.selection.objects.first().and_then(|id| st.doc.node(*id))?;
+    find(n)
+}
+
+fn find(n: &Node) -> Option<Target> {
+    let in_list = |fx: &[Effect], item: Option<usize>| {
+        fx.iter().position(|e| is_three_d(&e.id)).map(|index| Target { item, index, effect: fx[index].id.clone(), params: fx[index].params.clone() })
+    };
+    in_list(&n.appearance.effects, None).or_else(|| n.appearance.items.iter().enumerate().find_map(|(k, item)| in_list(item.effects(), Some(k))))
+}
+
+/// The panel's object type of effect `id` (`plane`, `extrude`, `revolve` or `inflate`).
+pub(crate) fn type_of(id: &str) -> Option<&'static str> {
+    THREE_D_TYPES.iter().find(|(_, effect)| *effect == id).map(|(kind, _)| *kind)
+}
+
+/// Picks object type `kind` for each selected object: changes its 3D effect into that type, or
+/// applies that type's effect to it when it has none, all as one undo step. An object whose 3D
+/// effect already has that type is left as it is (`effect.setParams` records nothing for it).
+pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), String> {
+    let Some(&(_, effect)) = THREE_D_TYPES.iter().find(|(k, _)| *k == kind) else {
+        let key = "threeDType";
+        return Err(format!("`{key}` must be one of {}", THREE_D_TYPES.map(|(k, _)| k).join(", ")));
+    };
+    let steps: Vec<(&str, Value)> = app.session.active().map_or_else(Vec::new, |st| {
+        st.selection
+            .objects
+            .iter()
+            .filter_map(|id| st.doc.node(*id).map(|n| (id.0, find(n))))
+            .map(|(id, t)| match t {
+                Some(t) => ("effect.setParams", json!({"ids": [id], "index": t.index, "item": t.item, "threeDType": kind})),
+                None => ("effect.apply", json!({"ids": [id], "effect": effect, "item": null})),
+            })
+            .collect()
+    });
+    match steps.as_slice() {
+        // Without a selection, `effect.apply` says why nothing changed.
+        [] => app.run("effect.apply", json!({"effect": effect, "item": null})).map(|_| ()),
+        [(id, p)] => app.run(id, p.clone()).map(|_| ()),
+        _ => {
+            app.run("edit.undoGroup.begin", json!({"label": LABEL}))?;
+            for (id, p) in &steps {
+                if let Err(e) = app.run(id, p.clone()) {
+                    app.run("edit.undoGroup.end", json!({"cancel": true})).ok();
+                    return Err(e);
+                }
+            }
+            app.run("edit.undoGroup.end", json!({})).map(|_| ())
+        }
+    }
+}
+
+/// Commits the gesture in progress, when the panel has one.
+fn finish(app: &mut VectorcraftApp) {
+    let m = &mut app.three_d;
+    let previewed = !m.pending.is_empty();
+    m.pending.clear();
+    m.plan = None;
+    m.gesture = None;
+    m.before = Value::Null;
+    if previewed {
+        app.session.commit_interaction().ok();
+        app.sync_views();
+    }
+}
+
+/// Commits the gesture in progress when its control went away while it ran
+/// (`FrameOutput::removed_gestures`), as a `Cancel` with [`CancelReason::Removed`] does: the panel
+/// closed or showed another page during a drag.
+pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    if app.three_d.gesture.is_some_and(|id| removed.contains(&id)) {
+        finish(app);
+    }
+}
+
+/// Rolls back what the gesture in progress previewed.
+fn rollback(app: &mut VectorcraftApp) {
+    let m = &mut app.three_d;
+    let previewed = !m.pending.is_empty();
+    m.pending.clear();
+    m.plan = None;
+    m.gesture = None;
+    m.before = Value::Null;
+    if previewed {
+        app.session.cancel_interaction().ok();
+        restored(app);
+    }
+}
+
+/// After a preview was rolled back: clears the warning the gesture's preview put in the status bar
+/// while the status line still holds it, shows the restored selection's own rendered warning, and
+/// redraws. A warning shown before the gesture began is kept.
+fn restored(app: &mut VectorcraftApp) {
+    if let Some((cmd, sets, text)) = app.ui.live_warning.take() {
+        if sets <= app.three_d.began_sets {
+            app.ui.live_warning = Some((cmd, sets, text));
+        } else if app.ui.status_sets == sets && app.ui.status == text {
+            app.ui.status.clear();
+            show_rendered_warning(app);
+        }
+    }
+    app.sync_views();
+}
+
+/// What a change goes to, taken when it starts (before any preview): the selected objects' ids,
+/// and each selected object with a 3D effect, the effect, and whether its list of lights matches
+/// the first one's (a light list edited in the panel replaces only those).
+#[derive(Clone, Debug)]
+struct Plan {
+    selection: Vec<u64>,
+    targets: Vec<(u64, Target, bool)>,
+}
+
+fn plan(app: &VectorcraftApp) -> Plan {
+    let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    plan_of(app, &selection)
+}
+
+/// The plan of a change to the objects `ids` of the active document, with the current selection
+/// as its selection; ids no longer in the document are left out.
+fn plan_of(app: &VectorcraftApp, ids: &[u64]) -> Plan {
+    let Some(st) = app.session.active() else { return Plan { selection: vec![], targets: vec![] } };
+    let selection: Vec<u64> = st.selection.objects.iter().map(|id| id.0).collect();
+    let found: Vec<(u64, Target)> = ids.iter().filter_map(|id| Some((*id, find(st.doc.node(NodeId(*id))?)?))).collect();
+    let lights = |t: &Target| vectorcraft_effects::merged_params(&t.effect, &t.params).get("lights").cloned();
+    let first = found.first().map(|(_, t)| lights(t));
+    let targets = found
+        .into_iter()
+        .map(|(id, t)| {
+            let same = first.as_ref() == Some(&lights(&t));
+            (id, t, same)
+        })
+        .collect();
+    Plan { selection, targets }
+}
+
+/// Commits the settings `changed` to the 3D effects of the objects `ids` as one undo step.
+/// An active edit is left in progress and returns an error; ids no longer in the document are left out.
+pub(crate) fn send_to(app: &mut VectorcraftApp, changed: Map<String, Value>, ids: &[u64]) -> Result<(), String> {
+    if app.session.in_interaction() {
+        return Err(tl!("Finish the active edit first.").to_owned());
+    }
+    let steps = settings_steps(&plan_of(app, ids), &changed);
+    match steps.as_slice() {
+        [] => Ok(()),
+        [step] => app.run("effect.setParams", step["params"].clone()).map(|_| ()),
+        _ => app.run("command.batch", json!({"label": LABEL, "commands": steps})).map(|_| ()),
+    }
+}
+
+/// Sends the settings `changed` to the 3D effect of each selected object (only the settings its
+/// effect takes; objects without a 3D effect are left as they are): previews them while the
+/// gesture runs (`Live::Dragging`) and commits them as one undo step when it ends. Settings
+/// changed earlier in the same gesture are sent again with them, to the objects the gesture
+/// started with, since each preview starts again from the document as it was before the gesture.
+/// A gesture whose selection changes is committed first, and the change starts a new one.
+pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase: Live) {
+    let dragging = matches!(phase, Live::Dragging);
+    if changed.is_empty() {
+        // A gesture that ended without a change in its last pass is committed now.
+        if !dragging {
+            finish(app);
+        }
+        return;
+    }
+    let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    if app.three_d.plan.as_ref().is_some_and(|p| p.selection != selection) {
+        finish(app);
+    }
+    let held = app.three_d.plan.take().unwrap_or_else(|| plan(app));
+    let mut pending = std::mem::take(&mut app.three_d.pending);
+    pending.extend(changed);
+    let steps = settings_steps(&held, &pending);
+    match steps.as_slice() {
+        [] => {}
+        [step] => live_run(app, LABEL, "effect.setParams", step["params"].clone(), phase),
+        _ => live_run(app, LABEL, "command.batch", json!({"label": LABEL, "commands": steps}), phase),
+    }
+    if dragging {
+        app.three_d.pending = pending;
+        app.three_d.plan = Some(held);
+    }
+}
+
+fn settings_steps(held: &Plan, pending: &Map<String, Value>) -> Vec<Value> {
+    held.targets
+        .iter()
+        .filter_map(|(id, t, same_lights)| {
+            let takes = vectorcraft_effects::default_params(&t.effect).unwrap_or(Value::Null);
+            // A custom bevel's name and points go with `bevel` to the effects that take one.
+            let custom_bevel = |k: &str| (k == BEVEL_NAME || k == BEVEL_PROFILE) && takes.get("bevel").is_some();
+            let mut params: Map<String, Value> = pending
+                .iter()
+                .filter(|(k, _)| (takes.get(k.as_str()).is_some() || custom_bevel(k)) && (k.as_str() != "lights" || *same_lights))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if takes.get(vectorcraft_effects::MATERIAL).is_some() {
+                let merged = vectorcraft_effects::merged_params(&t.effect, &t.params);
+                let mut material = merged[vectorcraft_effects::MATERIAL].as_object().cloned().unwrap_or_default();
+                let mut edited = false;
+                for (field, key, _) in materials::MATERIAL_KEYS {
+                    if let Some(value) = pending.get(field) {
+                        material.insert(key.into(), value.clone());
+                        edited = true;
+                    }
+                }
+                if edited {
+                    params.insert(vectorcraft_effects::MATERIAL.into(), Value::Object(material));
+                }
+            }
+            // The edited render fields go into each target's own render settings.
+            if let Some(Value::Object(edited)) = params.get(vectorcraft_effects::RENDER) {
+                let mut render = render_of(t);
+                render.extend(edited.iter().map(|(k, v)| (k.clone(), v.clone())));
+                params.insert(vectorcraft_effects::RENDER.into(), Value::Object(render));
+            }
+            (!params.is_empty())
+                .then(|| json!({"command": "effect.setParams", "params": {"ids": [id], "index": t.index, "item": t.item, "params": params}}))
+        })
+        .collect()
+}
+
+/// Applies the edits of one pass of the panel's rows: `Begin` takes the plan and the settings as
+/// they were (`input`, the values the rows were shown with), `Update` previews, `Commit` and a
+/// one-step `Set` commit. A cancel rolls back, except the ones that keep what was previewed: the
+/// document moved under the gesture, or the panel was removed (the gesture commits as one step).
+pub(crate) fn apply(app: &mut VectorcraftApp, params: &[Param], input: &DialogFields, events: &EditEvents<DialogFields>) {
+    let settings = |fields: &DialogFields| {
+        let mut settings = form::json_of(params, fields);
+        for (field, _, _) in materials::MATERIAL_KEYS {
+            if let Some(value) = fields.number(field) {
+                // The Properties fields stand for `material`: an object that only writes out a
+                // default it left out is not a change.
+                settings.remove(vectorcraft_effects::MATERIAL);
+                settings.insert(field.into(), json!(value));
+            }
+        }
+        Value::Object(settings)
+    };
+    // The one-step changes of a pass (several key presses in one frame) are one undo step, to where the last left them.
+    let mut set = None;
+    for event in events {
+        match event {
+            EditEvent::Begin { id, .. } => {
+                // A gesture still running (its selection changed under it) ends with what it previewed.
+                finish(app);
+                app.three_d.gesture = Some(*id);
+                app.three_d.began_sets = app.ui.status_sets;
+                app.three_d.before = settings(input);
+                app.three_d.plan = Some(plan(app));
+            }
+            EditEvent::Update { value, .. } => {
+                let changed = changed_settings(&app.three_d.before, &settings(value));
+                if changed.is_empty() && !app.three_d.pending.is_empty() && !selection_moved(app) {
+                    // Back where it began: the document returns to its state before the preview, and the
+                    // gesture goes on.
+                    app.three_d.pending.clear();
+                    app.session.cancel_interaction().ok();
+                    restored(app);
+                } else {
+                    let changed = returned(app, changed);
+                    send(app, changed, Live::Dragging);
+                }
+            }
+            EditEvent::Commit { after, .. } => {
+                let changed = changed_settings(&app.three_d.before, &settings(after));
+                if changed.is_empty() && !selection_moved(app) {
+                    // Back where it began: the preview is rolled back and no undo step is recorded.
+                    rollback(app);
+                } else {
+                    let changed = returned(app, changed);
+                    send(app, changed, Live::Released);
+                }
+            }
+            EditEvent::Set { after, .. } => set = Some(after),
+            EditEvent::Cancel { reason, .. } => {
+                if matches!(reason, CancelReason::Removed) || reason.document_moved() {
+                    send(app, Map::new(), Live::Released);
+                } else {
+                    rollback(app);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(after) = set {
+        send(app, changed_settings(&settings(input), &settings(after)), Live::Released);
+    }
+}
+
+/// The 3D and Materials panel.
+pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let target = target(app);
+    let selected = app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
+    let current = target.as_ref().and_then(|t| type_of(&t.effect));
+    let labels = [tl!("Plane"), tl!("Extrude"), tl!("Revolve"), tl!("Inflate")];
+    let tabs: Vec<(&'static str, &'static str)> = THREE_D_TYPES.iter().map(|(kind, _)| *kind).zip(labels).collect();
+    let source = keyed(&tabs[..], |tab: &(&'static str, &'static str)| tab.0).with_text(|tab| Cow::Borrowed(tab.1));
+    let mut strip = TabStrip::new(tl!("Object type")).kind(TabKind::Text).enabled(selected);
+    if let Some(kind) = current {
+        strip = strip.shown(kind);
+    }
+    let out = strip.show_items(ui, &source, &mut |key, _| Tab::new(tabs.iter().find(|tab| tab.0 == *key).map_or("", |tab| tab.1)));
+    for event in out.response.events {
+        if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
+            && let Some(kind) = keys.last()
+            && let Err(e) = set_type(app, kind)
+        {
+            app.ui.status = e;
+        }
+    }
+    // Shown while any selected object's 3D effect takes render settings, whichever is first.
+    let renders = selected_renders(app);
+    if !renders.is_empty() {
+        render_settings(app, ui, &renders);
+    }
+    let Some(t) = target else {
+        // The selection changed during a gesture: it ends with what it previewed.
+        finish(app);
+        Text::new(tl!("Select objects, then pick an object type to give them a 3D effect.")).shade(Shade::Faint).show(ui);
+        // The Graphics stay at hand, so art can be added before the 3D object is picked.
+        let data = Arc::new(RwLock::new(host::data(app, None, &Map::new())));
+        let params = [materials::row(data)];
+        let out = ParamRows::new(tl!("Graphics"), &params, Bind::given(DialogFields::new())).show(ui);
+        if let Some(action) = out.values.as_ref().and_then(action_of) {
+            run_action(app, action);
+        }
+        export_button(app, ui);
+        return;
+    };
+    let (params, fields) = rows(app, &t);
+    let out = ParamRows::new(tl!("3D and Materials"), &params, Bind::given(fields.clone())).show(ui);
+    apply(app, &params, &fields, &out.events);
+    let mut edit_bevels = false;
+    let mut action = None;
+    if let Some(values) = &out.values {
+        if let Some(page) = values.text(PAGE) {
+            app.three_d.page = page.to_string();
+        }
+        if let Some(light) = values.int(LIGHT) {
+            app.three_d.light = usize::try_from(light).unwrap_or(0);
+        }
+        if let Some(graphic) = values.int(materials::SELECTED) {
+            app.three_d.graphic = usize::try_from(graphic).unwrap_or(0);
+        }
+        edit_bevels = values.contains(EDIT_BEVELS);
+        action = action_of(values);
+    }
+    // Bevel Shape's Edit Bevels…: the bevels file opens as a document of its own.
+    if edit_bevels {
+        finish(app);
+        if let Err(e) = app.run("threeD.bevels.edit", json!({})) {
+            app.ui.status = e;
+        }
+        return;
+    }
+    if quick_actions_shown(&t.effect, &app.three_d.page) {
+        Text::new(tl!("Quick Actions")).show(ui);
+        let tip = tl!("Replace the selected 3D objects with the edges of their faces, as stroked paths.");
+        if clicked(&Button::new(tl!("Expand as Wireframes")).tooltip(tip).show(ui)) {
+            finish(app);
+            if let Err(e) = expand_as_wireframes(app) {
+                app.ui.status = e;
+            }
+        }
+    }
+    if let Some(action) = action {
+        run_action(app, action);
+    }
+    export_button(app, ui);
+}
+
+/// The panel's rows for the applied effect `t` and the values they show: the effect's settings over the panel's view
+/// state, the settings another selected effect has with another value marked mixed.
+fn rows(app: &VectorcraftApp, t: &Target) -> (Vec<Param>, DialogFields) {
+    let merged = vectorcraft_effects::merged_params(&t.effect, &t.params).as_object().cloned().unwrap_or_default();
+    let data = host::data(app, Some(&t.effect), &merged);
+    let mut json = merged;
+    json.insert(PAGE.into(), json!(app.three_d.page));
+    json.insert(LIGHT.into(), json!(app.three_d.light));
+    json.insert(materials::SELECTED.into(), json!(app.three_d.graphic));
+    // The rows depend on the values (the page, which settings the selected effects disagree on) and the values' types
+    // on the rows, so the first pass over the bare values only fixes the rows.
+    let mut bare = form::fields_of(&[], &json);
+    mark_mixed(app, &mut bare);
+    let params = revolve::params(&data, &bare, Place::Panel);
+    let mut fields = form::fields_of(&params, &json);
+    mark_mixed(app, &mut fields);
+    (params, fields)
+}
+
+/// What the Materials row asked for in `fields`, if anything.
+fn action_of(fields: &DialogFields) -> Option<materials::Action> {
+    match fields.get(materials::ACTION)? {
+        FieldValue::Json(v) => materials::Action::from_value(v),
+        _ => None,
+    }
+}
+
+/// The Export 3D Object button, available while a selected object has a 3D effect that
+/// `assets.add3D` exports ([`can_export_3d_shown`]). An error goes to the status bar.
+fn export_button(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let any = can_export_3d_shown(app);
+    if clicked(&Button::new(tl!("Export 3D Object")).enabled(any).show(ui)) {
+        finish(app);
+        if let Err(e) = export_3d_object(app) {
+            app.ui.status = e;
+        }
+    }
+}
+
+/// Does a selected object have a 3D effect that `assets.add3D` exports
+/// ([`vectorcraft_effects::exports_three_d`])? A path of a compound path counts as the compound
+/// path, which holds the effects.
+pub(crate) fn can_export_3d(app: &VectorcraftApp) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    let compound = |id: NodeId| st.doc.parent_of(id).filter(|p| st.doc.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
+    st.selection.objects.iter().any(|id| st.doc.node(compound(*id).unwrap_or(*id)).is_some_and(vectorcraft_effects::exports_three_d))
+}
+
+/// [`can_export_3d`], worked out once per (document uid, revision)
+/// ([`crate::caches::CanvasCache::three_d_exportable`]): the panel reads it every frame, and Select
+/// All can select hundreds of thousands of objects.
+pub(crate) fn can_export_3d_shown(app: &mut VectorcraftApp) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    let key = (st.uid, st.revision);
+    if let Some((k, any)) = app.canvas.three_d_exportable
+        && k == key
+    {
+        return any;
+    }
+    let any = can_export_3d(app);
+    app.canvas.three_d_exportable = Some((key, any));
+    any
+}
+
+/// Export 3D Object: adds the selected objects that have a 3D effect to Asset Export as 3D assets
+/// (`assets.add3D` on the selection, one undo step, none when each is an asset already), selects
+/// their assets there and shows the Asset Export panel. The command leaves out the selected
+/// objects without a 3D effect and those inside another selected 3D object.
+pub(crate) fn export_3d_object(app: &mut VectorcraftApp) -> Result<(), String> {
+    use super::asset_export;
+    asset_export::add_3d(app, None)?;
+    if !crate::panel_docking::visible(app, asset_export::ID) {
+        app.run("window.panel", json!({"panel": asset_export::ID}))?;
+    }
+    Ok(())
+}
+
+/// Does 3D effect `id` take render settings (`render`)? Extrude & Bevel, Revolve, Inflate and Rotate
+/// do; the 3D (Classic) effects have a Wireframe surface of their own.
+fn takes_render(id: &str) -> bool {
+    vectorcraft_effects::default_params(id).is_some_and(|d| d.get(vectorcraft_effects::RENDER).is_some())
+}
+
+/// Is target `t`'s 3D effect drawn as a wireframe (`render.mode` is `wireframe`)?
+#[cfg(test)]
+pub(crate) fn wireframe_on(t: &Target) -> bool {
+    let p = vectorcraft_effects::merged_params(&t.effect, &t.params);
+    p.get(vectorcraft_effects::RENDER).and_then(|r| r.get("mode")).and_then(Value::as_str) == Some("wireframe")
+}
+
+/// Target `t`'s 3D effect's render settings (`render`), empty when it has none.
+fn render_of(t: &Target) -> Map<String, Value> {
+    let p = vectorcraft_effects::merged_params(&t.effect, &t.params);
+    p.get(vectorcraft_effects::RENDER).and_then(Value::as_object).cloned().unwrap_or_default()
+}
+
+/// Render setting `key` in `render`, or the value it takes when it is left out.
+fn render_value(render: &Map<String, Value>, key: &str) -> Value {
+    render.get(key).cloned().unwrap_or_else(|| match key {
+        "mode" => json!("shaded"),
+        "quality" => json!("medium"),
+        "background" => json!("transparent"),
+        "colorModel" => json!("document"),
+        _ => Value::Null,
+    })
+}
+
+/// The render settings of each selected object whose 3D effect takes them.
+fn selected_renders(app: &VectorcraftApp) -> Vec<Map<String, Value>> {
+    let Some(st) = app.session.active() else { return vec![] };
+    st.selection.objects.iter().filter_map(|id| find(st.doc.node(*id)?)).filter(|t| takes_render(&t.effect)).map(|t| render_of(&t)).collect()
+}
+
+/// The value render setting `key` has in every one of `renders`; `None` when they hold it
+/// differently, or with none.
+fn shared_render(renders: &[Map<String, Value>], key: &str) -> Option<Value> {
+    let mut values = renders.iter().map(|r| render_value(r, key));
+    let first = values.next()?;
+    values.all(|v| v == first).then_some(first)
+}
+
+/// The Render Settings menu at the top of the panel: Wireframe, checked while every selected
+/// object's 3D effect draws the edges of its faces; Rendered, checked while every one draws an
+/// image of the lit solid; the rendered image's Low, Medium and High quality, checked while every
+/// one renders at it; and Raster Settings… ([`raster`]). A setting the selected objects hold
+/// differently shows no check. Choosing Wireframe or Rendered turns that mode on, or off when it
+/// is checked, and choosing a quality renders at it ([`set_render`]), for every selected object's
+/// 3D effect.
+fn render_settings(app: &mut VectorcraftApp, ui: &mut Ui, renders: &[Map<String, Value>]) {
+    let (mode, quality) = (shared_render(renders, "mode"), shared_render(renders, "quality"));
+    let is = |v: &Option<Value>, s: &str| v.as_ref().and_then(Value::as_str) == Some(s);
+    let (wireframe, rendered) = (is(&mode, "wireframe"), is(&mode, "rendered"));
+    let opener = Button::new(tl!("Render Settings")).show(ui);
+    let entries = [
+        Entry::new(0usize, tl!("Wireframe")).checked(wireframe),
+        Entry::new(1, tl!("Rendered")).checked(rendered),
+        Entry::new(2, tl!("Low Quality")).checked(rendered && is(&quality, "low")),
+        Entry::new(3, tl!("Medium Quality")).checked(rendered && is(&quality, "medium")),
+        Entry::new(4, tl!("High Quality")).checked(rendered && is(&quality, "high")),
+        Entry::new(5, tl!("Raster Settings…")),
+    ];
+    let picked = Menu::new(tl!("Render Settings")).values().opened_by(&opener, Trigger::Press).pick(ui, &entries).picked;
+    match picked {
+        Some(0) => set_render(app, if wireframe { "shaded" } else { "wireframe" }, None),
+        Some(1) => set_render(app, if rendered { "shaded" } else { "rendered" }, None),
+        Some(k @ 2..=4) => set_render(app, "rendered", vectorcraft_effects::RENDER_QUALITIES.get(k - 2).copied()),
+        Some(5) => {
+            finish(app);
+            if let Err(e) = raster::open(app) {
+                app.ui.status = e;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Render Settings › Wireframe: sets `render.mode` of each selected object's 3D effect to
+/// `wireframe` (`on`) or `shaded` ([`set_render`]).
+#[cfg(test)]
+pub(crate) fn set_wireframe(app: &mut VectorcraftApp, on: bool) {
+    set_render(app, if on { "wireframe" } else { "shaded" }, None);
+}
+
+/// Sets `render.mode` and, when given, `render.quality` of each selected object's 3D effect, as one
+/// undo step (`effect.setParams`); each object keeps its other render settings. Objects whose
+/// effect does not take render settings are left as they are.
+pub(crate) fn set_render(app: &mut VectorcraftApp, mode: &str, quality: Option<&str>) {
+    finish(app);
+    let mut render = Map::new();
+    render.insert("mode".into(), json!(mode));
+    if let Some(quality) = quality {
+        render.insert("quality".into(), json!(quality));
+    }
+    let mut changed = Map::new();
+    changed.insert(vectorcraft_effects::RENDER.into(), Value::Object(render));
+    send(app, changed, Live::Released);
+    if mode == "rendered" {
+        show_rendered_warning(app);
+    }
+}
+
+/// Shows the first rendered fallback warning for selected objects whose effects take render settings.
+pub(crate) fn show_rendered_warning(app: &mut VectorcraftApp) {
+    let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    show_rendered_warning_of(app, &selection);
+}
+
+/// Shows the first rendered fallback warning for the objects `ids` whose effects take render settings.
+pub(crate) fn show_rendered_warning_of(app: &mut VectorcraftApp, ids: &[u64]) {
+    if let Some(message) = rendered_warning_of(app, ids) {
+        app.ui.status = message;
+    }
+}
+
+/// The first rendered fallback warning for the objects `ids` whose effects take render settings.
+pub(crate) fn rendered_warning_of(app: &VectorcraftApp, ids: &[u64]) -> Option<String> {
+    rendered_warnings(app, ids).next()
+}
+
+/// The rendered fallback warnings for the objects `ids` whose effects take render settings, in
+/// their order, each checked only when it is asked for.
+pub(crate) fn rendered_warnings<'a>(app: &'a VectorcraftApp, ids: &'a [u64]) -> impl Iterator<Item = String> + 'a {
+    let st = app.session.active();
+    ids.iter()
+        .filter_map(move |id| Some((st?, st?.doc.node(NodeId(*id))?)))
+        .filter(|(_, n)| {
+            find(n).is_some_and(|t| vectorcraft_effects::default_params(&t.effect).is_some_and(|p| p.get(vectorcraft_effects::RENDER).is_some()))
+        })
+        .filter_map(|(st, n)| vectorcraft_effects::rendered_warning(&st.doc, n))
+}
+
+/// Runs what a click in the Materials page's Graphics asked for: maps the graphic onto the selected
+/// objects, its row then selected, or keeps art as a new graphic. An error goes to the status bar.
+fn run_action(app: &mut VectorcraftApp, action: materials::Action) {
+    finish(app);
+    let result = match &action {
+        materials::Action::Map(name) => app.run("threeD.mapGraphic", json!({"symbol": name})),
+        materials::Action::Add(Some(ids)) => app.run("threeD.addGraphic", json!({"ids": ids})),
+        materials::Action::Add(None) => app.run("threeD.addGraphic", json!({})),
+    };
+    match result {
+        Ok(_) => {
+            if let materials::Action::Map(_) = action
+                && let Some(t) = target(app)
+            {
+                let count = vectorcraft_effects::mapped_graphics(&vectorcraft_effects::merged_params(&t.effect, &t.params)).len();
+                set_selected_graphic(app, count.saturating_sub(1));
+            }
+        }
+        Err(e) => app.ui.status = e,
+    }
+}
+
+/// Makes the mapped graphic at `index` the one the Materials page edits.
+fn set_selected_graphic(app: &mut VectorcraftApp, index: usize) {
+    app.three_d.graphic = index;
+}
+
+/// Does the panel show its Quick Actions? On the Object page of the effects that have one, and on
+/// the first page of the others (Revolve, Rotate), never on Lighting.
+fn quick_actions_shown(effect: &str, page: &str) -> bool {
+    let object_tab = [EXTRUDE, INFLATE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE].contains(&effect);
+    page != "lighting" && (!object_tab || page != "rotation")
+}
+
+/// Quick Actions › Expand as Wireframes: each selected object with a 3D effect becomes a group of
+/// the edges of its faces (`effect.expandAsWireframes`), one undo step.
+pub(crate) fn expand_as_wireframes(app: &mut VectorcraftApp) -> Result<(), String> {
+    app.run("effect.expandAsWireframes", json!({})).map(|_| ())
+}
+
+/// Marks in `fields` (the first selected object's 3D effect) each setting that the 3D effect of
+/// another selected object has with another value, including each material property separately.
+/// An edit of a mixed setting applies to every effect. The light list (`lights`, where null
+/// is the single light) is left as it is.
+pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
+    let Some(st) = app.session.active() else { return };
+    let effects =
+        st.selection.objects.iter().filter_map(|id| find(st.doc.node(*id)?)).map(|t| vectorcraft_effects::merged_params(&t.effect, &t.params));
+    let effects: Vec<_> = effects.collect();
+    for (field, key, default) in materials::MATERIAL_KEYS {
+        let mut values =
+            effects.iter().filter_map(|p| p.get(vectorcraft_effects::MATERIAL)).map(|m| m.get(key).and_then(Value::as_f64).unwrap_or(default));
+        if let Some(first) = values.next() {
+            fields.set(field, first);
+            if values.any(|v| v != first) {
+                fields.set_mixed(field);
+            }
+        }
+    }
+    let Some(first) = effects.first() else { return };
+    for other in effects.iter().skip(1) {
+        let differing: Vec<&String> = other
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| key.as_str() != "lights" && first.get(key.as_str()).is_some_and(|v| v != *value))
+            .map(|(key, _)| key)
+            .collect();
+        for key in differing {
+            fields.set_mixed(key.as_str());
+        }
+    }
+}
+
+/// Whether the selection is no longer the one the gesture in progress started with.
+fn selection_moved(app: &VectorcraftApp) -> bool {
+    let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    app.three_d.plan.as_ref().is_some_and(|p| p.selection != selection)
+}
+
+/// Drops from the gesture's previewed settings each one that `changed` no longer holds (it is back at
+/// its value from when the gesture began), so the next preview, which starts again from the document
+/// as it was, leaves it as it was stored. A selection that moved keeps them: the gesture's objects are
+/// committed first with what they previewed. Returns `changed`.
+fn returned(app: &mut VectorcraftApp, changed: Map<String, Value>) -> Map<String, Value> {
+    if !selection_moved(app) {
+        app.three_d.pending.retain(|key, _| changed.contains_key(key));
+    }
+    changed
+}
+
+/// The settings whose values differ between `before` and `after`, with their values in `after`.
+/// A change to a custom bevel (`bevel` `"custom"`, its name or its points) sends all three, so an
+/// effect of a mixed selection that had none takes the whole bevel.
+pub(crate) fn changed_settings(before: &Value, after: &Value) -> Map<String, Value> {
+    let Some(after) = after.as_object() else { return Map::new() };
+    let mut changed: Map<String, Value> =
+        after.iter().filter(|(k, v)| before.get(k.as_str()) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let custom = ["bevel", BEVEL_NAME, BEVEL_PROFILE];
+    if after.get("bevel").and_then(Value::as_str) == Some("custom") && custom.iter().any(|k| changed.contains_key(*k)) {
+        for k in custom {
+            if let Some(v) = after.get(k) {
+                changed.insert(k.into(), v.clone());
+            }
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+#[path = "tests_three_d.rs"]
+mod tests;

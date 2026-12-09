@@ -32,6 +32,14 @@
 //! that adapter, as the next one in the order would be tried. Each restart leaves out one more
 //! adapter, so it ends when none is left.
 //!
+//! When no adapter is picked at all, because none is left or no graphics backend started (wgpu
+//! needs Vulkan, OpenGL 3.3 or OpenGL ES 3.0, and the driver of Intel's Ironlake graphics offers
+//! none of them, so the window's surface failed "for any enabled backend" with no backend listed,
+//! #2654), Linux and the BSDs start once more on Mesa's software renderer ([`Software`]). macOS
+//! starts once more with eframe's OpenGL renderer, which draws through the system's OpenGL: Metal
+//! is wgpu's only backend there, and a GPU without Metal support lists no adapter at all (#11042).
+//! After that, the error that ends the app says what the graphics driver needs.
+//!
 //! An adapter can also hang instead of failing: on a hybrid laptop with High Performance chosen,
 //! the discrete GPU never put the window's first frame on the screen, with no error and no panic,
 //! and the app stayed in the background without a window (#964). [`watch_first_frame`] gives the
@@ -126,20 +134,70 @@ pub fn preferred_compositor(pref: Option<&str>, env: Option<PowerPreference>) ->
     if automatic(pref, env) { crate::compositor_gpu::compositor_gpu() } else { None }
 }
 
-/// The graphics backends the window starts with: on Windows Direct3D 12, falling back to OpenGL,
-/// unless `WGPU_BACKEND` names others (`env_set`; `default` then holds them). Creating a Vulkan
-/// instance loads every installed Vulkan driver into the process, and a faulty one (Intel's
-/// `igvk64.dll`, #806) crashed the app before its window appeared. DX12 is Windows' own backend,
-/// as in PdfCraft. Elsewhere, `default`.
-pub fn backends(default: Backends, env_set: bool) -> Backends {
-    if cfg!(windows) && !env_set { Backends::DX12 | Backends::GL } else { default }
+/// The graphics backends the window starts with: on Windows Direct3D 12, with OpenGL beside it
+/// only when `opengl` ([`windows_opengl`]), unless `WGPU_BACKEND` names others (`env_set`;
+/// `default` then holds them). Creating a Vulkan instance loads every installed Vulkan driver into
+/// the process, and a faulty one (Intel's `igvk64.dll`, #806) crashed the app before its window
+/// appeared. DX12 is Windows' own backend, as in PdfCraft. Elsewhere, `default`.
+pub fn backends(default: Backends, env_set: bool, opengl: bool) -> Backends {
+    match (cfg!(windows) && !env_set, opengl) {
+        (true, true) => Backends::DX12 | Backends::GL,
+        (true, false) => Backends::DX12,
+        (false, _) => default,
+    }
 }
 
-/// The largest texture side to ask the device for, which bounds the window's surface: the
-/// adapter's own limit when it is above eframe's `default` (8192 px), so a window larger than
-/// that keeps its surface (#1459). Never below `default`, which is what was asked for before.
-pub fn surface_limit(default: u32, adapter: u32) -> u32 {
-    default.max(adapter)
+/// Whether a Windows start lists OpenGL's adapters beside Direct3D 12's: only when it leaves an
+/// adapter out (an earlier start crashed on it, or a restart failed on it), when
+/// `WGPU_ADAPTER_NAME` names one (it may be an OpenGL adapter), or when DX12 lists no hardware
+/// adapter (Windows 7, or a GPU without a DX12 driver, which then draws through OpenGL as before
+/// rather than on the CPU with WARP). wgpu's OpenGL backend keeps a hidden window on a thread that
+/// pumps no messages, and Windows waits on it when the input language changes, so the whole app
+/// hung on a switch to another keyboard layout (#4150, gfx-rs/wgpu#10504), even drawing with DX12.
+pub fn windows_opengl(left_out: &LeftOut) -> bool {
+    opengl_needed(left_out, !skipped().is_empty(), std::env::var_os(NAME_ENV).is_some(), dx12_lists_hardware)
+}
+
+/// [`windows_opengl`], with a restart leaving adapters out (`skipping`) and an adapter named
+/// (`named`): `dx12_hardware` is asked only when nothing else decides.
+fn opengl_needed(left_out: &LeftOut, skipping: bool, named: bool, dx12_hardware: impl FnOnce() -> bool) -> bool {
+    left_out.opengl_only || !left_out.adapters.is_empty() || skipping || named || !dx12_hardware()
+}
+
+/// Whether Direct3D 12 lists a hardware adapter; WARP, its software one, doesn't count. A driver
+/// that crashes here crashes a start while it lists the adapters, which the next start answers with
+/// OpenGL alone.
+#[cfg(windows)]
+fn dx12_lists_hardware() -> bool {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = Backends::DX12;
+    // The shader compiler the window's own instance takes (#1194).
+    descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::from_env().unwrap_or(wgpu::Dx12Compiler::Fxc);
+    let instance = wgpu::Instance::new(descriptor);
+    let kinds: Vec<DeviceType> = pollster::block_on(instance.enumerate_adapters(Backends::DX12)).iter().map(|a| a.get_info().device_type).collect();
+    log::info!("Direct3D 12 lists these graphics adapters: {kinds:?}");
+    any_hardware(&kinds)
+}
+
+#[cfg(not(windows))]
+fn dx12_lists_hardware() -> bool {
+    false
+}
+
+/// Is one of the adapters of these kinds hardware, not software such as WARP?
+#[cfg(any(windows, test))]
+fn any_hardware(kinds: &[DeviceType]) -> bool {
+    kinds.iter().any(|k| *k != DeviceType::Cpu)
+}
+
+/// The limits to ask the device for: what eframe `asked` for, lowered to what the `adapter` offers
+/// wherever it offers less, so a GPU short of one of them still gets a device (#2105). The texture
+/// side, which bounds the window's surface, is the adapter's own, above eframe's 8192 px when the
+/// adapter allows more, so a window larger than that keeps its surface (#1459).
+pub fn device_limits(asked: wgpu::Limits, adapter: &wgpu::Limits) -> wgpu::Limits {
+    let mut limits = asked.or_worse_values_from(adapter);
+    limits.max_texture_dimension_2d = adapter.max_texture_dimension_2d;
+    limits
 }
 
 /// One adapter, as [`adapter_order`] sees it.
@@ -260,7 +318,7 @@ fn pci_ids(device_id: &str) -> Option<(u32, u32)> {
     let field = |key: &str| {
         device_id.split(['\\', '&']).find_map(|part| {
             let (name, hex) = part.split_at_checked(key.len())?;
-            if name.eq_ignore_ascii_case(key) { u32::from_str_radix(hex, 16).ok() } else { None }
+            if name.eq_ignore_ascii_case(key) && hex.bytes().all(|b| b.is_ascii_hexdigit()) { u32::from_str_radix(hex, 16).ok() } else { None }
         })
     };
     Some((field("VEN_")?, field("DEV_")?))
@@ -346,6 +404,31 @@ pub fn adapter_order(
         )
     });
     order.into_iter().map(|(i, _)| i).collect()
+}
+
+/// [`adapter_order`] without the adapters a restart left out after they failed (`skip`) and those
+/// that crashed an earlier start (`crashed`), and `true` when that left none and the ones that
+/// crashed are tried again. A crash record can't stop a start that has no other adapter to try:
+/// the record may be from a start ended from outside before its first frame (#9183), which looks
+/// the same as a crash in the driver. An adapter in `skip` failed in this run of the app and
+/// stays left out.
+pub fn order_leaving_out(
+    candidates: &[Candidate],
+    power: PowerPreference,
+    displays: &[DisplayGpu],
+    compositor: Option<(u32, u32)>,
+    named: Option<&str>,
+    skip: &[String],
+    crashed: &[String],
+) -> (Vec<usize>, bool) {
+    let left_out: Vec<String> = skip.iter().chain(crashed).cloned().collect();
+    let order = adapter_order(candidates, power, displays, compositor, named, &left_out);
+    if !order.is_empty() || crashed.is_empty() {
+        return (order, false);
+    }
+    let again = adapter_order(candidates, power, displays, compositor, named, skip);
+    let retried = !again.is_empty();
+    (again, retried)
 }
 
 /// wgpu's own ranking for a power preference: the preferred kind of GPU, the other kind, unknown,
@@ -554,6 +637,15 @@ struct StartFile {
     record: StartRecord,
 }
 
+impl Drop for StartFile {
+    /// Frees the lock when the start releases the file. A child process that any thread starts holds
+    /// a copy of the file's handle until it runs its program, and the lock is only freed by closing
+    /// every copy or by unlocking.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 impl StartFile {
     /// Open `dir`'s [`START_FILE`], with the record the last start left in it (`None` when there is
     /// none or it can't be read). `Ok(None)` when another copy of the app holds it.
@@ -633,7 +725,7 @@ impl Startup {
                 return LeftOut::default();
             }
         };
-        let (record, crash) = StartRecord::begin(previous, env!("CARGO_PKG_VERSION"), preference_name(preference));
+        let (record, crash) = StartRecord::begin(previous, vectorcraft_ui_egui::os_window::version(), preference_name(preference));
         let left_out = record.left_out(crash.clone(), explicit);
         match &crash {
             Some(Crash::Adapter { key, name }) => {
@@ -672,6 +764,8 @@ impl Startup {
 
     /// The window's first frame reached the screen, or the window started minimized.
     fn presented(&self) {
+        #[cfg(target_os = "macos")]
+        super::open_documents::presented();
         self.update(StartRecord::presented, true);
     }
 
@@ -703,13 +797,22 @@ enum FirstFrame {
     Shown,
     /// Overdue.
     Hung,
+    /// Overdue, but the UI is still building the first frame: the app's own work (on a slow
+    /// machine, or with antivirus reading every font file), not the adapter, which has been given
+    /// nothing to show yet.
+    Busy,
 }
 
-/// The window's start after `frames` frames run, `since` its first frame was due.
-fn first_frame(frames: u64, since: Duration, minimized: bool) -> FirstFrame {
+/// The window's start after `frames` frames run, `since` its first frame was due and
+/// `since_built` the first frame's UI pass ended (`None` while it runs). A frame counts once its
+/// UI pass ends, before it is painted, so the adapter's time starts there: with no frame run, the
+/// UI thread is in the app's code, and starting again without the adapter wouldn't help (#5160).
+fn first_frame(frames: u64, since: Duration, since_built: Option<Duration>, minimized: bool) -> FirstFrame {
     if frames >= 2 || minimized {
         FirstFrame::Shown
-    } else if since >= FIRST_FRAME_TIMEOUT {
+    } else if frames == 0 {
+        if since >= FIRST_FRAME_TIMEOUT { FirstFrame::Busy } else { FirstFrame::Wait }
+    } else if since_built.unwrap_or(since) >= FIRST_FRAME_TIMEOUT {
         FirstFrame::Hung
     } else {
         FirstFrame::Wait
@@ -717,18 +820,34 @@ fn first_frame(frames: u64, since: Duration, minimized: bool) -> FirstFrame {
 }
 
 /// Watch the window's first frame from another thread: once it reaches the screen, clear the start
-/// from [`START_FILE`]; when it hasn't reached the screen [`FIRST_FRAME_TIMEOUT`] after the app was
-/// created ([`Startup::ready`]), start the app again without the adapter, as [`finish`] does for
-/// one that failed, and end this process, whose UI thread is stuck in the graphics driver.
+/// from [`START_FILE`]; when it hasn't reached the screen [`FIRST_FRAME_TIMEOUT`] after its UI pass
+/// ended, start the app again without the adapter, as [`finish`] does for one that failed, and end
+/// this process, whose UI thread is stuck in the graphics driver. A first frame still being built
+/// that long is waited for, with a note in the log.
 pub fn watch_first_frame(startup: Arc<Startup>) {
+    let mut built: Option<Instant> = None;
+    let mut noted = false;
     let watch = move || loop {
         std::thread::sleep(Duration::from_millis(250));
         let Some(due) = startup.ready.get() else { continue };
         let ui = startup.ui.get();
         let frames = ui.map_or(0, egui::Context::cumulative_frame_nr);
+        if frames >= 1 && built.is_none() {
+            built = Some(Instant::now());
+        }
         let minimized = ui.and_then(|c| c.input(|i| i.viewport().minimized)).unwrap_or(false);
-        match first_frame(frames, due.elapsed(), minimized) {
+        match first_frame(frames, due.elapsed(), built.map(|t| t.elapsed()), minimized) {
             FirstFrame::Wait => continue,
+            FirstFrame::Busy => {
+                if !noted {
+                    log::warn!(
+                        "the window's first frame is still being built after {}s: waiting for it (the app's work, not the graphics adapter)",
+                        FIRST_FRAME_TIMEOUT.as_secs()
+                    );
+                    noted = true;
+                }
+                continue;
+            }
             FirstFrame::Shown => {
                 startup.presented();
                 return;
@@ -744,7 +863,7 @@ pub fn watch_first_frame(startup: Arc<Startup>) {
         // The new app records its own start.
         startup.ended();
         skip.push(failed.to_string());
-        match restart(&skip.join(",")) {
+        match restart(&skip.join(","), false) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 log::error!("starting again failed: {e}");
@@ -770,10 +889,9 @@ pub fn selector(
 ) -> NativeAdapterSelectorMethod {
     let named = std::env::var(NAME_ENV).ok();
     let skip = skipped();
-    let left_out: Vec<String> = skip.iter().chain(&crashed).cloned().collect();
     Arc::new(move |adapters, surface| {
         let candidates: Vec<Candidate> = adapters.iter().map(|a| Candidate::new(a, surface)).collect();
-        let order = adapter_order(&candidates, power, &displays, compositor, named.as_deref(), &left_out);
+        let (order, retried) = order_leaving_out(&candidates, power, &displays, compositor, named.as_deref(), &skip, &crashed);
         let listed: Vec<String> = candidates
             .iter()
             .map(|c| {
@@ -797,6 +915,9 @@ pub fn selector(
             })
             .collect();
         log::info!("graphics adapters: {}", listed.join("; "));
+        if retried {
+            log::warn!("every graphics adapter that can show the window crashed an earlier start: trying them again");
+        }
         let first = order.first().and_then(|&i| adapters.get(i).zip(candidates.get(i)));
         let Some((adapter, chosen)) = first else {
             startup.none_left();
@@ -819,7 +940,7 @@ pub fn selector(
 static GRAPHICS_PANIC: AtomicBool = AtomicBool::new(false);
 
 /// Note whether each panic comes from the graphics stack, so [`finish`] can tell a failing adapter
-/// from a bug. The default hook still prints it.
+/// from a bug. The hook installed before it (`logging::install`) still logs it.
 pub fn watch_panics() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -828,15 +949,163 @@ pub fn watch_panics() {
     }));
 }
 
-/// A source file of wgpu (`wgpu-core-30.0.1/src/…`, `wgpu-hal-…`), egui-wgpu or naga.
+/// A source file of wgpu (`wgpu-core-30.0.1/src/…`, `wgpu-hal-…`), egui-wgpu or naga, or of the
+/// OpenGL renderer macOS falls back to: egui_glow, glutin, glow and eframe's
+/// `glow_integration.rs`. egui-wgpu and egui_glow come from the egui fork's git checkout
+/// (`…/crates/egui-wgpu/src/…`), whose folders carry no version.
 fn in_graphics_stack(file: &str) -> bool {
-    file.split(['/', '\\']).any(|dir| ["wgpu-", "egui-wgpu-", "naga-"].iter().any(|p| dir.starts_with(p)))
+    file.split(['/', '\\']).any(|dir| {
+        ["egui-wgpu", "egui_glow", "glow_integration.rs"].contains(&dir)
+            || ["wgpu-", "egui-wgpu-", "naga-", "glutin-", "glutin_", "glow-"].iter().any(|p| dir.starts_with(p))
+    })
 }
 
 /// The adapter to start again without: the one picked, when the graphics failed while the window
 /// was starting up and it wasn't already left out.
 fn restart_without<'a>(graphics_failed: bool, frames: u64, picked: Option<&'a str>, skip: &[String]) -> Option<&'a str> {
     picked.filter(|p| graphics_failed && frames < STARTUP_FRAMES && !skip.iter().any(|s| s == p))
+}
+
+/// Whether a start whose window no graphics adapter could show may start again on the
+/// [`FALLBACK`] renderer: Mesa's software renderer, which draws OpenGL on the CPU (llvmpipe), on
+/// Linux and the BSDs, and eframe's OpenGL renderer on macOS (#11042).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Software {
+    /// Linux, the BSDs and macOS, and this start isn't on the fallback renderer yet.
+    Possible,
+    /// This start already draws on it: the app started again with [`SOFTWARE_ENV`], or the user
+    /// set `LIBGL_ALWAYS_SOFTWARE` (Linux and the BSDs).
+    Tried,
+    /// Windows, or a start that `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` chooses.
+    Unavailable,
+}
+
+impl Software {
+    /// This start's [`Software`], from the platform and the environment.
+    pub fn from_env() -> Self {
+        let libgl_software = !cfg!(target_os = "macos") && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_some();
+        Self::decide(cfg!(windows), explicit_choice(), software_start() || libgl_software)
+    }
+
+    /// [`from_env`](Self::from_env), on Windows when `windows`, with `WGPU_BACKEND` or
+    /// `WGPU_ADAPTER_NAME` set when `explicit`, and already on the fallback renderer when `tried`.
+    fn decide(windows: bool, explicit: bool, tried: bool) -> Self {
+        if windows || explicit {
+            Software::Unavailable
+        } else if tried {
+            Software::Tried
+        } else {
+            Software::Possible
+        }
+    }
+}
+
+/// The renderer a start makes when no graphics adapter could show the window, in messages.
+pub const FALLBACK: &str = if cfg!(target_os = "macos") { "the OpenGL renderer" } else { "Mesa's software renderer" };
+
+/// Set by the app when it starts again on the [`FALLBACK`] renderer because no graphics adapter
+/// could show the window (#2654, #11042).
+pub const SOFTWARE_ENV: &str = "VECTORCRAFT_GPU_SOFTWARE";
+
+/// Whether this start is the one the app made on the [`FALLBACK`] renderer ([`SOFTWARE_ENV`]).
+pub fn software_start() -> bool {
+    std::env::var_os(SOFTWARE_ENV).is_some()
+}
+
+/// The [`renderer`] this start draws the window with: the [`FALLBACK`] renderer on a start the
+/// app made on it ([`software_start`]), unless `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` names the
+/// graphics ([`explicit_choice`]).
+pub fn start_renderer() -> eframe::Renderer {
+    renderer(uses_fallback(software_start(), explicit_choice()))
+}
+
+/// Whether a start draws with the [`FALLBACK`] renderer: one the app made on it (`software`)
+/// with no graphics named in the environment (`explicit`).
+fn uses_fallback(software: bool, explicit: bool) -> bool {
+    software && !explicit
+}
+
+/// The environment of a start on the [`FALLBACK`] renderer: [`SOFTWARE_ENV`], and on Linux and
+/// the BSDs `LIBGL_ALWAYS_SOFTWARE`, which puts Mesa's OpenGL on llvmpipe.
+fn fallback_env() -> &'static [(&'static str, &'static str)] {
+    if cfg!(target_os = "macos") { &[(SOFTWARE_ENV, "1")] } else { &[("LIBGL_ALWAYS_SOFTWARE", "1"), (SOFTWARE_ENV, "1")] }
+}
+
+/// The renderer eframe draws the window with: wgpu, and on macOS eframe's OpenGL renderer for a
+/// start on the [`FALLBACK`] renderer (`fallback`), since Metal listed no adapter that could show
+/// the window. Elsewhere Mesa's software renderer draws through wgpu's OpenGL backend.
+#[cfg(target_os = "macos")]
+pub fn renderer(fallback: bool) -> eframe::Renderer {
+    if fallback { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn renderer(_fallback: bool) -> eframe::Renderer {
+    eframe::Renderer::Wgpu
+}
+
+/// Whether eframe's error comes from the graphics: wgpu, or on macOS the OpenGL renderer.
+fn graphics_error(e: &eframe::Error) -> bool {
+    match e {
+        eframe::Error::Wgpu(_) => true,
+        #[cfg(target_os = "macos")]
+        eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..) | eframe::Error::OpenGL(_) => true,
+        _ => false,
+    }
+}
+
+/// The graphics APIs the window can draw with on this platform, for the error that ends the app
+/// when no adapter can show it and for the note of a start on the [`FALLBACK`] renderer.
+pub const NEEDS: &str = if cfg!(windows) {
+    "Direct3D 12, OpenGL 3.3 or OpenGL ES 3.0"
+} else if cfg!(target_os = "macos") {
+    "Metal or OpenGL"
+} else {
+    "Vulkan, OpenGL 3.3 or OpenGL ES 3.0"
+};
+
+/// What follows the window's run ([`next`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// The window closed normally.
+    Done,
+    /// Start again without the adapters in `skip`, on the [`FALLBACK`] renderer when `software`.
+    Restart { skip: Vec<String>, software: bool },
+    /// End the app with this error.
+    Stop(String),
+}
+
+/// What follows the window's run: `why` it failed (`None` when it closed normally), whether the
+/// graphics failed, the `frames` the UI ran, the adapter `picked`, those left out (`skip`) and
+/// whether the [`FALLBACK`] renderer is still to try. A failure on an adapter while starting up
+/// starts again without it. When no adapter was picked, because none can show the window or no
+/// graphics backend started at all (an old GPU whose driver offers neither Vulkan nor OpenGL 3.3 or
+/// OpenGL ES 3.0, such as Intel's Ironlake graphics, #2654, or a Mac GPU without Metal support,
+/// #11042), the app starts once more on the fallback renderer, and after that the error says what
+/// the window needs.
+fn next(why: Option<String>, graphics_failed: bool, frames: u64, picked: Option<&str>, mut skip: Vec<String>, software: Software) -> Next {
+    let Some(why) = why else { return Next::Done };
+    if let Some(failed) = restart_without(graphics_failed, frames, picked, &skip) {
+        log::error!("the window failed on graphics adapter {failed} ({why}): starting again without it");
+        skip.push(failed.to_string());
+        return Next::Restart { skip, software: false };
+    }
+    if !graphics_failed {
+        return Next::Stop(why);
+    }
+    if picked.is_some() || frames >= STARTUP_FRAMES {
+        return Next::Stop(format!("{why} ({HELP})"));
+    }
+    match software {
+        Software::Possible => {
+            log::error!("no graphics adapter could show the window ({why}): starting again on {FALLBACK}");
+            Next::Restart { skip, software: true }
+        }
+        Software::Tried => {
+            Next::Stop(format!("{why}: no graphics adapter could show the window, not even {FALLBACK} (the graphics driver needs {NEEDS}; {HELP})"))
+        }
+        Software::Unavailable => Next::Stop(format!("{why}: no graphics adapter could show the window (the graphics driver needs {NEEDS}; {HELP})")),
+    }
 }
 
 /// After the window's run: `Ok` when it closed normally or the app started again (see the module
@@ -846,785 +1115,165 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
     // Whatever follows, this start didn't crash; a new app records its own start.
     startup.ended();
     let (why, graphics_failed) = match outcome {
-        Ok(Ok(())) => return Ok(()),
-        Ok(Err(e @ eframe::Error::Wgpu(_))) => (e.to_string(), true),
-        Ok(Err(e)) => (e.to_string(), false),
-        Err(panic) => (panic, GRAPHICS_PANIC.load(Ordering::Relaxed)),
+        Ok(Ok(())) => (None, false),
+        Ok(Err(e)) => (Some(e.to_string()), graphics_error(&e)),
+        Err(panic) => (Some(panic), GRAPHICS_PANIC.load(Ordering::Relaxed)),
     };
     let frames = startup.ui.get().map_or(0, egui::Context::cumulative_frame_nr);
-    let mut skip = skipped();
-    let Some(failed) = restart_without(graphics_failed, frames, startup.adapter.get().map(String::as_str), &skip) else {
-        return Err(if graphics_failed { format!("{why} ({HELP})") } else { why });
-    };
-    log::error!("the window failed on graphics adapter {failed} ({why}): starting again without it");
-    skip.push(failed.to_string());
-    restart(&skip.join(",")).map_err(|e| format!("{why}; starting again failed: {e}"))
+    let picked = startup.adapter.get().map(String::as_str);
+    match next(why.clone(), graphics_failed, frames, picked, skipped(), Software::from_env()) {
+        Next::Done => Ok(()),
+        Next::Stop(e) => Err(e),
+        Next::Restart { skip, software } => {
+            let why = why.unwrap_or_default();
+            restart(&skip.join(","), software).map_err(|e| format!("{why}; starting again failed: {e}"))
+        }
+    }
 }
 
-/// Start the app again with the same arguments, leaving out the adapters in `skip`. On Unix the
-/// new app replaces this process (same process id, so an AppImage keeps its files mounted), and
-/// this returns only on failure; on Windows it starts beside this one, which then exits.
-fn restart(skip: &str) -> std::io::Result<()> {
+/// Start the app again with the same arguments, leaving out the adapters in `skip`, and on the
+/// [`FALLBACK`] renderer when `software` ([`fallback_env`], with [`SOFTWARE_ENV`] so it is tried
+/// once). On Unix the new app replaces this process (same process id, so an AppImage keeps
+/// its files mounted), and this returns only on failure; on Windows it starts beside this one,
+/// which then exits. On macOS a restart writes Finder and Dock requests taken during graphics
+/// startup, together with requests still queued, to a file named by `VECTORCRAFT_OPEN_HANDOFF`.
+/// The new app queues them with `take_open_handoff`. This start retains the paths if the restart
+/// fails.
+fn restart(skip: &str, software: bool) -> std::io::Result<()> {
+    restart_with(skip, software, crate::logging::installed(), |c| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            Err(c.exec())
+        }
+        #[cfg(not(unix))]
+        {
+            c.spawn().map(|_| ())
+        }
+    })
+}
+
+/// [`restart`] with `logger` (the installed one, if any) and `launch`, which starts `c`.
+pub(crate) fn restart_with(
+    skip: &str,
+    software: bool,
+    logger: Option<&craft::platform::logs::AppLogger>,
+    launch: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     log::logger().flush();
     let mut c = std::process::Command::new(std::env::current_exe()?);
-    c.args(std::env::args_os().skip(1)).env(SKIP_ENV, skip);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        Err(c.exec())
+    // The new app moves this run's log to `vectorcraft.1.log` (`docs/development.md`).
+    if let Some(logger) = logger {
+        crate::logging::hand_over_from(logger);
     }
-    #[cfg(not(unix))]
-    c.spawn().map(|_| ())
+    c.args(std::env::args_os().skip(1)).env(SKIP_ENV, skip);
+    if software {
+        c.envs(fallback_env().iter().copied());
+    }
+    #[cfg(target_os = "macos")]
+    let handoff = {
+        let queued = super::open_documents::restart_paths();
+        if !queued.is_empty() {
+            match write_open_handoff(&std::env::temp_dir(), &queued) {
+                Ok(path) => {
+                    c.env(OPEN_HANDOFF_ENV, &path);
+                    Some(path)
+                }
+                Err(e) => {
+                    log::warn!("the files macOS asked to open could not be passed to the new start ({e}): they won't open");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    let started = launch(&mut c);
+    if started.is_err() {
+        #[cfg(target_os = "macos")]
+        if let Some(path) = handoff {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(logger) = logger {
+            // This run goes on writing its log: keep the next start from moving it away.
+            crate::logging::take_back_from(logger);
+        }
+    }
+    started
+}
+
+/// Names the file in which a start that [`restart`]s hands the new app the files macOS asked it
+/// to open.
+#[cfg(target_os = "macos")]
+pub const OPEN_HANDOFF_ENV: &str = "VECTORCRAFT_OPEN_HANDOFF";
+
+/// The paths taken during graphics startup followed by those still queued, without duplicates.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn open_handoff_paths(taken: &[String], queued: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for path in taken.iter().chain(queued) {
+        if !paths.contains(path) {
+            paths.push(path.clone());
+        }
+    }
+    paths
+}
+
+/// Create a private handoff file in `dir` with each path ended by a NUL, which no path holds.
+#[cfg(any(target_os = "macos", test))]
+fn write_open_handoff(dir: &Path, paths: &[String]) -> std::io::Result<std::path::PathBuf> {
+    let mut bytes = Vec::new();
+    for p in paths {
+        bytes.extend_from_slice(p.as_bytes());
+        bytes.push(0);
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    for attempt in 0..128 {
+        let path = dir.join(format!("vectorcraft-open-{}-{stamp}-{attempt}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = file.write_all(&bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        return Ok(path);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not create an open-document handoff file"))
+}
+
+/// The files a [`restart`] handed this start in the file `OPEN_HANDOFF_ENV` names, removing the
+/// file. None when it is unset or the file no longer exists; an error naming the file when it
+/// exists but can't be read.
+#[cfg(target_os = "macos")]
+pub fn take_open_handoff() -> Result<Vec<String>, String> {
+    let Some(f) = std::env::var_os(OPEN_HANDOFF_ENV) else { return Ok(Vec::new()) };
+    let file = Path::new(&f);
+    read_open_handoff(file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// The paths [`write_open_handoff`] wrote to `file`, which is then removed. None when `file`
+/// does not exist; any other read error is returned.
+#[cfg(any(target_os = "macos", test))]
+fn read_open_handoff(file: &Path) -> std::io::Result<Vec<String>> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let _ = std::fs::remove_file(file);
+    Ok(bytes.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn gpu(name: &str, backend: Backend, device_type: DeviceType) -> Candidate {
-        Candidate { key: format!("{backend:?}:{name}"), name: name.into(), backend, device_type, pci: (0, 0), presents: true }
-    }
-
-    /// #1459: a 9048 px wide window (two display scales' ratio past 8192) fits an adapter that
-    /// takes 16384 px textures; an adapter with less than eframe asks for changes nothing.
-    #[test]
-    fn the_surface_may_be_as_large_as_the_adapter_allows() {
-        assert_eq!(surface_limit(8192, 16384), 16384);
-        assert_eq!(surface_limit(8192, 4096), 8192);
-    }
-
-    fn names(c: &[Candidate], order: &[usize]) -> Vec<String> {
-        order.iter().map(|&i| c[i].name.clone()).collect()
-    }
-
-    const NVIDIA_3090: (u32, u32) = (0x10de, 0x2204);
-    const AMD_IGPU: (u32, u32) = (0x1002, 0x164e);
-    const INTEL_IGPU: (u32, u32) = (0x8086, 0xa780);
-    const WARP: (u32, u32) = (0x1414, 0x008c);
-
-    fn pci_gpu(name: &str, backend: Backend, device_type: DeviceType, pci: (u32, u32)) -> Candidate {
-        Candidate { key: key(backend, pci.0, pci.1, name), name: name.into(), backend, device_type, pci, presents: true }
-    }
-
-    fn monitor(pci: (u32, u32)) -> DisplayGpu {
-        DisplayGpu { pci, primary: false }
-    }
-
-    fn primary(pci: (u32, u32)) -> DisplayGpu {
-        DisplayGpu { pci, primary: true }
-    }
-
-    /// The desktop of pdfcraft#378 as wgpu lists it on Windows: a Ryzen's integrated GPU without a
-    /// monitor and an RTX 3090 driving both monitors, each under Vulkan and DX12, then WARP and
-    /// OpenGL (which reports no device id).
-    fn ryzen_desktop() -> Vec<Candidate> {
-        vec![
-            pci_gpu("NVIDIA GeForce RTX 3090", Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_3090),
-            pci_gpu("AMD Radeon(TM) Graphics", Backend::Vulkan, DeviceType::IntegratedGpu, AMD_IGPU),
-            pci_gpu("NVIDIA GeForce RTX 3090", Backend::Dx12, DeviceType::DiscreteGpu, NVIDIA_3090),
-            pci_gpu("AMD Radeon(TM) Graphics", Backend::Dx12, DeviceType::IntegratedGpu, AMD_IGPU),
-            pci_gpu("Microsoft Basic Render Driver", Backend::Dx12, DeviceType::Cpu, WARP),
-            pci_gpu("NVIDIA GeForce RTX 3090/PCIe/SSE2", Backend::Gl, DeviceType::Other, (NVIDIA_3090.0, 0)),
-        ]
-    }
-
-    /// pdfcraft#378: power saving picked the integrated GPU, whose driver reset when Windows had to
-    /// present its frames on the monitors of the NVIDIA card. The GPU that drives the displays now
-    /// comes first, through DX12 (#545); the integrated GPU stays the fallback a restart reaches.
-    #[test]
-    fn a_desktop_draws_on_the_gpu_that_drives_its_monitors() {
-        let c = ryzen_desktop();
-        for displays in [vec![primary(NVIDIA_3090)], vec![monitor(NVIDIA_3090)]] {
-            assert_eq!(adapter_order(&c, PowerPreference::LowPower, &displays, None, None, &[]), [2, 0, 3, 1, 5, 4], "{displays:?}");
-            assert_eq!(adapter_order(&c, PowerPreference::None, &displays, None, None, &[]), [2, 0, 3, 1, 5, 4], "{displays:?}");
-        }
-        // Without the display information the order is power saving's, as before.
-        assert_eq!(adapter_order(&c, PowerPreference::LowPower, &[], None, None, &[]), [3, 1, 2, 0, 5, 4]);
-        // After the NVIDIA adapters failed, the integrated GPU is next.
-        let skip = vec![c[2].key.clone(), c[0].key.clone()];
-        assert_eq!(adapter_order(&c, PowerPreference::LowPower, &[primary(NVIDIA_3090)], None, None, &skip), [3, 1, 5, 4]);
-    }
-
-    /// A hybrid laptop: the panel (primary) on the integrated GPU, an external monitor on the
-    /// discrete one. Power saving and the display agree, in either enumeration order.
-    #[test]
-    fn a_hybrid_laptop_draws_on_the_integrated_gpu_that_drives_its_panel() {
-        let c = ryzen_desktop();
-        for displays in [vec![primary(AMD_IGPU), monitor(NVIDIA_3090)], vec![monitor(NVIDIA_3090), primary(AMD_IGPU)], vec![primary(AMD_IGPU)]] {
-            assert_eq!(adapter_order(&c, PowerPreference::LowPower, &displays, None, None, &[]), [3, 1, 2, 0, 5, 4], "{displays:?}");
-        }
-        // Linux names no primary unless there is a built-in panel: a monitor on each GPU keeps the
-        // system's order among them (Mesa puts the compositor's GPU first), and a GPU without one
-        // comes after both.
-        let linux = vec![
-            pci_gpu("AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)", Backend::Vulkan, DeviceType::IntegratedGpu, AMD_IGPU),
-            pci_gpu("NVIDIA GeForce RTX 3090", Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_3090),
-            pci_gpu("Intel(R) Arc(TM) A380", Backend::Vulkan, DeviceType::DiscreteGpu, INTEL_IGPU),
-            pci_gpu("llvmpipe (LLVM 20.1.8, 256 bits)", Backend::Vulkan, DeviceType::Cpu, (0x10005, 0)),
-        ];
-        let both = [monitor(AMD_IGPU), monitor(NVIDIA_3090)];
-        assert_eq!(adapter_order(&linux, PowerPreference::None, &both, None, None, &[]), [0, 1, 2, 3]);
-        assert_eq!(adapter_order(&linux, PowerPreference::None, &[monitor(INTEL_IGPU)], None, None, &[]), [2, 0, 1, 3]);
-        assert_eq!(adapter_order(&linux, PowerPreference::None, &[monitor(NVIDIA_3090), primary(AMD_IGPU)], None, None, &[]), [0, 1, 2, 3]);
-    }
-
-    /// A hybrid laptop whose Wayland compositor runs on the discrete GPU (Hyprland with
-    /// `AQ_DRM_DEVICES` naming it first), as Vulkan lists it there: the integrated GPU drives the
-    /// built-in panel, yet the compositor shows nothing it draws, and reports no error. The GPU the
-    /// compositor draws with comes first; without it, the panel's, as before.
-    #[test]
-    fn the_gpu_the_compositor_draws_with_comes_before_the_panels() {
-        const RTX_3050: (u32, u32) = (0x10de, 0x25ac);
-        const INTEL_RPL: (u32, u32) = (0x8086, 0xa7a8);
-        let mut c = vec![
-            pci_gpu("NVIDIA GeForce RTX 3050 6GB Laptop GPU", Backend::Vulkan, DeviceType::DiscreteGpu, RTX_3050),
-            pci_gpu("Intel(R) Graphics (RPL-P)", Backend::Vulkan, DeviceType::IntegratedGpu, INTEL_RPL),
-            pci_gpu("NVIDIA GeForce RTX 3050 6GB Laptop GPU/PCIe/SSE2", Backend::Gl, DeviceType::Other, (RTX_3050.0, 0)),
-        ];
-        c[2].presents = false;
-        let panel = [primary(INTEL_RPL)];
-        assert_eq!(adapter_order(&c, PowerPreference::None, &panel, Some(RTX_3050), None, &[]), [0, 1]);
-        assert_eq!(adapter_order(&c, PowerPreference::None, &panel, None, None, &[]), [1, 0]);
-        // The usual hybrid laptop, with the compositor on the integrated GPU: the panel's GPU.
-        assert_eq!(adapter_order(&c, PowerPreference::None, &[primary(INTEL_RPL), monitor(RTX_3050)], Some(INTEL_RPL), None, &[]), [1, 0]);
-        // `WGPU_ADAPTER_NAME` still comes first, and a restart after a failure still moves on.
-        assert_eq!(adapter_order(&c, PowerPreference::None, &panel, Some(RTX_3050), Some("intel"), &[]), [1, 0]);
-        assert_eq!(adapter_order(&c, PowerPreference::None, &panel, Some(RTX_3050), None, &[c[0].key.clone()]), [1]);
-        // A compositor GPU no adapter matches (a virtual one) leaves the displays in charge.
-        assert_eq!(adapter_order(&c, PowerPreference::None, &panel, Some((0x1af4, 0x1050)), None, &[]), [1, 0]);
-    }
-
-    /// A Windows desktop with a monitor on each GPU: the window opens on the primary display, so
-    /// its GPU draws, whichever kind it is.
-    #[test]
-    fn the_primary_display_decides_between_gpus_that_both_drive_a_monitor() {
-        let c = ryzen_desktop();
-        assert_eq!(adapter_order(&c, PowerPreference::LowPower, &[monitor(AMD_IGPU), primary(NVIDIA_3090)], None, None, &[]), [2, 0, 3, 1, 5, 4]);
-        assert_eq!(adapter_order(&c, PowerPreference::LowPower, &[primary(AMD_IGPU), monitor(NVIDIA_3090)], None, None, &[]), [3, 1, 2, 0, 5, 4]);
-        // The displays only matter among adapters that can show the window; a GPU driving no
-        // display still loses to one that does.
-        assert_eq!(adapter_order(&c, PowerPreference::LowPower, &[monitor(AMD_IGPU), monitor(INTEL_IGPU)], None, None, &[]), [3, 1, 2, 0, 5, 4]);
-    }
-
-    /// Display GPUs none of the adapters match (another driver's ids, OpenGL's missing device id,
-    /// Metal's zeros) change nothing: power saving's order, the old behaviour.
-    #[test]
-    fn displays_no_adapter_matches_leave_the_power_preference_in_charge() {
-        let c = ryzen_desktop();
-        let low = adapter_order(&c, PowerPreference::LowPower, &[], None, None, &[]);
-        for displays in [vec![monitor(INTEL_IGPU)], vec![primary((0x8086, 0x1234)), monitor((0x8086, 0x5678))], vec![primary((0, 0))]] {
-            assert_eq!(adapter_order(&c, PowerPreference::LowPower, &displays, None, None, &[]), low, "{displays:?}");
-        }
-        assert_eq!(
-            names(&c, &adapter_order(&c, PowerPreference::HighPerformance, &[monitor(INTEL_IGPU)], None, None, &[]))[0],
-            "NVIDIA GeForce RTX 3090"
-        );
-        // The #502 machine's adapters report no ids in these tests: the primary display never matches.
-        let c = issue_502();
-        assert_eq!(
-            adapter_order(&c, PowerPreference::None, &[primary(NVIDIA_3090)], None, None, &[]),
-            adapter_order(&c, PowerPreference::None, &[], None, None, &[])
-        );
-        assert!(adapter_order(&[], PowerPreference::LowPower, &[primary(NVIDIA_3090)], None, None, &[]).is_empty());
-    }
-
-    /// `WGPU_ADAPTER_NAME` and "can't present" still come before the displays.
-    #[test]
-    fn a_named_adapter_comes_before_the_one_driving_the_display() {
-        let mut c = ryzen_desktop();
-        let displays = [primary(NVIDIA_3090)];
-        assert_eq!(adapter_order(&c, PowerPreference::LowPower, &displays, None, Some("radeon"), &[]), [3, 1, 2, 0, 5, 4]);
-        c[2].presents = false;
-        c[0].presents = false;
-        assert_eq!(adapter_order(&c, PowerPreference::LowPower, &displays, None, None, &[]), [3, 1, 5, 4]);
-    }
-
-    /// A user's own choice (Preferences or `WGPU_POWER_PREF`) is kept as it is; only Automatic
-    /// looks at the displays.
-    #[test]
-    fn only_automatic_considers_which_gpu_drives_the_display() {
-        assert!(automatic(None, None));
-        assert!(automatic(Some("automatic"), None));
-        assert!(automatic(Some("powerSaving"), None));
-        assert!(!automatic(Some("lowPower"), None));
-        assert!(!automatic(Some("highPerformance"), None));
-        assert!(!automatic(None, Some(PowerPreference::None)));
-        assert!(!automatic(Some("automatic"), Some(PowerPreference::LowPower)));
-        assert!(preferred_displays(Some("lowPower"), None).is_empty());
-        assert!(preferred_displays(None, Some(PowerPreference::HighPerformance)).is_empty());
-        // Automatic reports whatever this machine has (nothing on macOS, in CI, or under Remote Desktop).
-        assert_eq!(preferred_displays(None, None), display_gpus());
-        assert_eq!(preferred_compositor(Some("lowPower"), None), None);
-        assert_eq!(preferred_compositor(None, Some(PowerPreference::HighPerformance)), None);
-        assert_eq!(preferred_compositor(None, None), crate::compositor_gpu::compositor_gpu());
-    }
-
-    #[test]
-    fn pci_ids_come_from_windows_device_ids() {
-        assert_eq!(pci_ids("PCI\\VEN_10DE&DEV_2204&SUBSYS_40421458&REV_A1"), Some(NVIDIA_3090));
-        assert_eq!(pci_ids("PCI\\VEN_1002&DEV_164E&SUBSYS_88771043&REV_C1"), Some(AMD_IGPU));
-        assert_eq!(pci_ids("pci\\ven_1002&dev_164e"), Some(AMD_IGPU));
-        // Remote Desktop and other non-PCI display devices, and malformed ids.
-        assert_eq!(pci_ids("ROOT\\BasicDisplay\\0000"), None);
-        assert_eq!(pci_ids("PCI\\VEN_10DE&SUBSYS_40421458"), None);
-        assert_eq!(pci_ids("PCI\\VEN_10DE&DEV_ZZZZ"), None);
-        assert_eq!(pci_ids("VEN_&DEV_"), None);
-        assert_eq!(pci_ids(""), None);
-    }
-
-    /// Whatever this machine has: every GPU listed is a PCI device, at most one drives the primary
-    /// display, and none is listed twice. (A headless CI runner may list none.)
-    #[cfg(windows)]
-    #[test]
-    fn windows_lists_each_gpu_with_a_monitor_once() {
-        let gpus = windows_display_gpus();
-        assert!(gpus.iter().filter(|g| g.primary).count() <= 1, "{gpus:?}");
-        for (i, g) in gpus.iter().enumerate() {
-            assert_ne!(g.pci.0, 0, "{gpus:?}");
-            assert!(!gpus[..i].iter().any(|h| h.pci == g.pci), "{gpus:?}");
-        }
-    }
-
-    #[test]
-    fn internal_panels_are_edp_lvds_and_dsi_connectors() {
-        for name in ["eDP-1", "LVDS-1", "DSI-1"] {
-            assert!(is_internal_panel(name), "{name}");
-        }
-        for name in ["DP-3", "HDMI-A-1", "DVI-D-1", "VGA-1", "Writeback-1", ""] {
-            assert!(!is_internal_panel(name), "{name}");
-        }
-    }
-
-    /// A sysfs like a hybrid laptop's with an external monitor: the panel and a disconnected port
-    /// on the integrated GPU (card0), the monitor on the discrete one (card1), and a card without
-    /// PCI ids. Each GPU is listed once, the one with the panel as primary.
-    #[test]
-    fn linux_display_gpus_come_from_the_connected_connectors() -> std::io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("vectorcraft-drm-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let card = |name: &str, (vendor, device): (u32, u32)| -> std::io::Result<()> {
-            std::fs::create_dir_all(dir.join(name).join("device"))?;
-            std::fs::write(dir.join(name).join("device/vendor"), format!("{vendor:#06x}\n"))?;
-            std::fs::write(dir.join(name).join("device/device"), format!("{device:#06x}\n"))
-        };
-        let connector = |name: &str, status: &str| -> std::io::Result<()> {
-            std::fs::create_dir_all(dir.join(name))?;
-            std::fs::write(dir.join(name).join("status"), format!("{status}\n"))
-        };
-        card("card0", AMD_IGPU)?;
-        card("card1", NVIDIA_3090)?;
-        std::fs::create_dir_all(dir.join("card2"))?;
-        connector("card0-eDP-1", "connected")?;
-        connector("card0-HDMI-A-1", "disconnected")?;
-        connector("card1-DP-1", "connected")?;
-        connector("card1-DP-2", "connected")?;
-        connector("card2-Virtual-1", "connected")?;
-        std::fs::write(dir.join("renderD128"), "")?;
-        let mut gpus = linux_display_gpus(&dir);
-        gpus.sort_by_key(|g| g.pci);
-        assert_eq!(gpus, [primary(AMD_IGPU), monitor(NVIDIA_3090)]);
-        assert!(linux_display_gpus(&dir.join("no such dir")).is_empty());
-        std::fs::remove_dir_all(&dir)
-    }
-
-    #[test]
-    fn display_gpus_are_logged_as_pci_ids() {
-        assert_eq!(primary(NVIDIA_3090).to_string(), "10de:2204 (primary)");
-        assert_eq!(monitor(AMD_IGPU).to_string(), "1002:164e");
-        let mut gpus = vec![];
-        add_display_gpu(&mut gpus, NVIDIA_3090, false);
-        add_display_gpu(&mut gpus, NVIDIA_3090, true);
-        add_display_gpu(&mut gpus, AMD_IGPU, false);
-        assert_eq!(gpus, [primary(NVIDIA_3090), monitor(AMD_IGPU)]);
-    }
-
-    /// The machine of #502 as Vulkan lists it with Mesa's device-select layer: the GPU KDE's
-    /// compositor runs on (NVIDIA) first, then the Ryzen's integrated GPU, Mesa's software
-    /// renderer, and OpenGL.
-    fn issue_502() -> Vec<Candidate> {
-        vec![
-            gpu("NVIDIA GeForce RTX 5070", Backend::Vulkan, DeviceType::DiscreteGpu),
-            gpu("AMD Ryzen 9 7900X (RADV RAPHAEL_MENDOCINO)", Backend::Vulkan, DeviceType::IntegratedGpu),
-            gpu("llvmpipe (LLVM 20.1.8, 256 bits)", Backend::Vulkan, DeviceType::Cpu),
-            gpu("NVIDIA GeForce RTX 5070/PCIe/SSE2", Backend::Gl, DeviceType::Other),
-        ]
-    }
-
-    #[test]
-    fn automatic_keeps_the_systems_order_on_linux_and_saves_power_elsewhere() {
-        let c = issue_502();
-        let order = adapter_order(&c, power_preference(None, None), &[], None, None, &[]);
-        let first = &c[order[0]].name;
-        if cfg!(any(windows, target_os = "macos")) {
-            assert_eq!(first, "AMD Ryzen 9 7900X (RADV RAPHAEL_MENDOCINO)");
-        } else {
-            // #502: the integrated GPU couldn't show frames to a compositor on the NVIDIA GPU.
-            assert_eq!(first, "NVIDIA GeForce RTX 5070");
-        }
-    }
-
-    #[test]
-    fn each_preference_orders_the_adapters_then_falls_back_to_opengl_and_software() {
-        let c = issue_502();
-        let order = |power| names(&c, &adapter_order(&c, power, &[], None, None, &[]));
-        assert_eq!(
-            order(PowerPreference::None),
-            [
-                "NVIDIA GeForce RTX 5070",
-                "AMD Ryzen 9 7900X (RADV RAPHAEL_MENDOCINO)",
-                "NVIDIA GeForce RTX 5070/PCIe/SSE2",
-                "llvmpipe (LLVM 20.1.8, 256 bits)"
-            ]
-        );
-        assert_eq!(
-            order(PowerPreference::LowPower),
-            [
-                "AMD Ryzen 9 7900X (RADV RAPHAEL_MENDOCINO)",
-                "NVIDIA GeForce RTX 5070",
-                "NVIDIA GeForce RTX 5070/PCIe/SSE2",
-                "llvmpipe (LLVM 20.1.8, 256 bits)"
-            ]
-        );
-        assert_eq!(
-            order(PowerPreference::HighPerformance),
-            [
-                "NVIDIA GeForce RTX 5070",
-                "AMD Ryzen 9 7900X (RADV RAPHAEL_MENDOCINO)",
-                "NVIDIA GeForce RTX 5070/PCIe/SSE2",
-                "llvmpipe (LLVM 20.1.8, 256 bits)"
-            ]
-        );
-    }
-
-    /// A restart leaves out the adapter the window failed on, so Power Saving on the machine of
-    /// #502 ends up on the NVIDIA GPU, and once every adapter failed there is nothing to try.
-    /// A dual-GPU Mac reports both GPUs under Metal with no PCI ids (#651): their keys still
-    /// differ, so when the integrated GPU fails, the restart renders on the discrete one.
-    #[test]
-    fn gpus_without_pci_ids_are_told_apart_by_name() {
-        let mac = |name: &str, device_type| Candidate {
-            key: key(Backend::Metal, 0, 0, name),
-            name: name.into(),
-            backend: Backend::Metal,
-            device_type,
-            pci: (0, 0),
-            presents: true,
-        };
-        let c = vec![mac("NVIDIA GeForce GT 750M", DeviceType::DiscreteGpu), mac("Intel Iris Pro Graphics", DeviceType::IntegratedGpu)];
-        assert_eq!((c[0].key.as_str(), c[1].key.as_str()), ("Metal:NVIDIA GeForce GT 750M", "Metal:Intel Iris Pro Graphics"));
-        let first = adapter_order(&c, PowerPreference::LowPower, &[], None, None, &[]);
-        assert_eq!(names(&c, &first)[0], "Intel Iris Pro Graphics");
-        let skip = parse_skip(&c[first[0]].key);
-        assert_eq!(names(&c, &adapter_order(&c, PowerPreference::LowPower, &[], None, None, &skip)), ["NVIDIA GeForce GT 750M"]);
-        // A comma in a name can't split the list.
-        assert_eq!(parse_skip(&key(Backend::Gl, 0, 0, "Mesa, llvmpipe")), ["Gl:Mesa  llvmpipe"]);
-    }
-
-    #[test]
-    fn a_first_frame_that_never_reaches_the_screen_hangs_its_adapter() {
-        let s = Duration::from_secs;
-        // The second frame began: the first was presented.
-        assert_eq!(first_frame(2, s(60), false), FirstFrame::Shown);
-        // Still drawing (or presenting) the first frame: waited for, then given up on (#964).
-        for frames in [0, 1] {
-            assert_eq!(first_frame(frames, s(3), false), FirstFrame::Wait);
-            assert_eq!(first_frame(frames, FIRST_FRAME_TIMEOUT, false), FirstFrame::Hung);
-        }
-        // A window minimized at the start may not draw again until restored.
-        assert_eq!(first_frame(1, s(60), true), FirstFrame::Shown);
-        // A hung adapter is left out once, like one that failed.
-        let skip = vec!["Dx12:10de:28a0".to_string()];
-        assert_eq!(restart_without(true, 1, Some("Dx12:10de:28a0"), &skip), None);
-        assert_eq!(restart_without(true, 1, Some("Dx12:8086:a7a8"), &skip), Some("Dx12:8086:a7a8"));
-    }
-
-    #[test]
-    fn a_restart_tries_the_next_adapter() {
-        let c = issue_502();
-        let mut skip = vec![];
-        let mut tried = vec![];
-        while let Some(&i) = adapter_order(&c, PowerPreference::LowPower, &[], None, None, &skip).first() {
-            tried.push(c[i].name.clone());
-            skip.push(c[i].key.clone());
-        }
-        assert_eq!(
-            tried,
-            [
-                "AMD Ryzen 9 7900X (RADV RAPHAEL_MENDOCINO)",
-                "NVIDIA GeForce RTX 5070",
-                "NVIDIA GeForce RTX 5070/PCIe/SSE2",
-                "llvmpipe (LLVM 20.1.8, 256 bits)"
-            ]
-        );
-    }
-
-    #[test]
-    fn adapters_that_cannot_present_to_the_window_are_never_tried() {
-        let mut c = issue_502();
-        c[0].presents = false;
-        c[3].presents = false;
-        for power in [PowerPreference::None, PowerPreference::LowPower, PowerPreference::HighPerformance] {
-            let order = adapter_order(&c, power, &[], None, None, &[]);
-            assert!(!order.contains(&0) && !order.contains(&3), "{power:?}: {order:?}");
-            assert_eq!(order.len(), 2);
-        }
-        for p in &mut c {
-            p.presents = false;
-        }
-        assert!(adapter_order(&c, PowerPreference::None, &[], None, None, &[]).is_empty());
-        assert!(adapter_order(&[], PowerPreference::HighPerformance, &[], None, None, &[]).is_empty());
-    }
-
-    #[test]
-    fn wgpu_adapter_name_picks_an_adapter_first_and_the_rest_stay_as_fallbacks() {
-        let c = issue_502();
-        let order = adapter_order(&c, PowerPreference::HighPerformance, &[], None, Some("radv"), &[]);
-        assert_eq!(c[order[0]].name, "AMD Ryzen 9 7900X (RADV RAPHAEL_MENDOCINO)");
-        assert_eq!(order.len(), 4);
-        // Any case; every match comes before the rest, natively first.
-        let order = adapter_order(&c, PowerPreference::LowPower, &[], None, Some("GeForce"), &[]);
-        assert_eq!(names(&c, &order[..2]), ["NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 5070/PCIe/SSE2"]);
-        // An empty name or one nothing matches changes nothing.
-        for named in ["", "no such gpu"] {
-            assert_eq!(
-                adapter_order(&c, PowerPreference::LowPower, &[], None, Some(named), &[]),
-                adapter_order(&c, PowerPreference::LowPower, &[], None, None, &[])
-            );
-        }
-        // A named adapter that failed is left out like any other.
-        let skip = vec![c[1].key.clone()];
-        assert_eq!(adapter_order(&c, PowerPreference::None, &[], None, Some("radv"), &skip)[0], 0);
-    }
-
-    /// A Windows machine lists every GPU twice (Vulkan and DX12): power saving still takes the
-    /// integrated GPU first, as wgpu's own choice did (#306), each GPU through DX12 first (#545).
-    #[test]
-    fn hybrid_laptop_on_windows_renders_on_the_integrated_gpu_with_power_saving() {
-        let c = vec![
-            gpu("Intel(R) Arc(TM) A370M", Backend::Vulkan, DeviceType::DiscreteGpu),
-            gpu("Intel(R) Iris(R) Xe Graphics", Backend::Vulkan, DeviceType::IntegratedGpu),
-            gpu("Intel(R) Arc(TM) A370M", Backend::Dx12, DeviceType::DiscreteGpu),
-            gpu("Intel(R) Iris(R) Xe Graphics", Backend::Dx12, DeviceType::IntegratedGpu),
-            gpu("Microsoft Basic Render Driver", Backend::Dx12, DeviceType::Cpu),
-        ];
-        let order = adapter_order(&c, PowerPreference::LowPower, &[], None, None, &[]);
-        assert_eq!(order, [3, 1, 2, 0, 4]);
-        assert_eq!(adapter_order(&c, PowerPreference::HighPerformance, &[], None, None, &[]), [2, 0, 3, 1, 4]);
-    }
-
-    /// The machine of #545: one Intel GPU, whose Vulkan driver made the window flicker black.
-    /// DX12 comes first whatever the preference; Vulkan stays a fallback, and `WGPU_ADAPTER_NAME`
-    /// or a restart leaving DX12 out still reach it.
-    #[test]
-    fn a_windows_gpu_renders_through_dx12_before_vulkan() {
-        let c = vec![
-            gpu("Intel(R) Graphics", Backend::Vulkan, DeviceType::IntegratedGpu),
-            gpu("Intel(R) Graphics", Backend::Dx12, DeviceType::IntegratedGpu),
-            gpu("Microsoft Basic Render Driver", Backend::Dx12, DeviceType::Cpu),
-            gpu("Intel(R) Graphics", Backend::Gl, DeviceType::Other),
-        ];
-        for power in [PowerPreference::LowPower, PowerPreference::HighPerformance, PowerPreference::None] {
-            assert_eq!(adapter_order(&c, power, &[], None, None, &[]), [1, 0, 3, 2], "{power:?}");
-        }
-        assert_eq!(adapter_order(&c, PowerPreference::LowPower, &[], None, None, &[c[1].key.clone()]), [0, 3, 2], "DX12 failed: Vulkan next");
-    }
-
-    #[test]
-    fn windows_never_loads_vulkan_drivers_unless_asked() {
-        let all = Backends::all();
-        let start = backends(all, false);
-        if cfg!(windows) {
-            assert_eq!(start, Backends::DX12 | Backends::GL, "#806");
-        } else {
-            assert_eq!(start, all);
-        }
-        assert_eq!(backends(Backends::VULKAN, true), Backends::VULKAN, "WGPU_BACKEND=vulkan still picks it");
-    }
-
-    #[test]
-    fn power_preference_follows_the_environment_then_the_preference() {
-        assert_eq!(power_preference(None, None), AUTOMATIC);
-        assert_eq!(power_preference(Some("automatic"), None), AUTOMATIC);
-        assert_eq!(power_preference(Some("lowPower"), None), PowerPreference::LowPower);
-        assert_eq!(power_preference(Some("highPerformance"), None), PowerPreference::HighPerformance);
-        // 0.5.0's default, and values this version doesn't know (a newer or damaged file).
-        for old in ["powerSaving", "turbo", ""] {
-            assert_eq!(power_preference(Some(old), None), AUTOMATIC, "{old}");
-        }
-        // WGPU_POWER_PREF wins over the preference, either way.
-        assert_eq!(power_preference(Some("lowPower"), Some(PowerPreference::HighPerformance)), PowerPreference::HighPerformance);
-        assert_eq!(power_preference(Some("highPerformance"), Some(PowerPreference::LowPower)), PowerPreference::LowPower);
-        assert_eq!(power_preference(Some("lowPower"), Some(PowerPreference::None)), PowerPreference::None);
-        assert_eq!(AUTOMATIC, if cfg!(any(windows, target_os = "macos")) { PowerPreference::LowPower } else { PowerPreference::None });
-    }
-
-    /// The preference the engine saves is the one the app reads back before the window opens.
-    #[test]
-    fn the_saved_engine_preference_is_found() {
-        let mut prefs = vectorcraft_engine::Prefs::default();
-        let saved = prefs.to_json();
-        assert_eq!(saved.get("gpuPreference").and_then(serde_json::Value::as_str), Some("automatic"));
-        for (value, power) in [("lowPower", PowerPreference::LowPower), ("highPerformance", PowerPreference::HighPerformance)] {
-            prefs.gpu_preference = value.into();
-            let saved = prefs.to_json();
-            assert_eq!(power_preference(saved.get("gpuPreference").and_then(serde_json::Value::as_str), None), power);
-        }
-        // Every choice Preferences offer means something here.
-        for (value, _) in vectorcraft_engine::cmd::prefscmds::GPU_PREFERENCES {
-            assert!(["automatic", "lowPower", "highPerformance"].contains(value), "{value}");
-        }
-    }
-
-    #[test]
-    fn skipped_adapters_parse_from_a_comma_separated_list() {
-        assert_eq!(parse_skip("Vulkan:1002:164e, Gl:10de:2f04,,"), ["Vulkan:1002:164e", "Gl:10de:2f04"]);
-        assert!(parse_skip("").is_empty());
-        assert_eq!(key(Backend::Vulkan, 0x1002, 0x164e, "AMD Radeon"), "Vulkan:1002:164e");
-        assert_eq!(key(Backend::Gl, 0x10de, 0x2f04, "NVIDIA"), "Gl:10de:2f04");
-    }
-
-    #[test]
-    fn panics_in_wgpu_egui_wgpu_and_naga_are_graphics_failures() {
-        for file in [
-            "/home/u/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/egui-wgpu-0.36.2/src/winit.rs",
-            r"C:\Users\u\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-core-30.0.1\src\device\mod.rs",
-            "/rustc/deps/wgpu-hal-30.0.1/src/vulkan/adapter.rs",
-            "naga-30.0.0/src/back/spv/writer.rs",
-        ] {
-            assert!(in_graphics_stack(file), "{file}");
-        }
-        for file in [
-            "apps/vectorcraft/src/main.rs",
-            "/home/wgpu/vectorcraft/crates/ui-egui/src/lib.rs",
-            "egui-0.36.2/src/context.rs",
-            "winit-0.30.12/src/x.rs",
-        ] {
-            assert!(!in_graphics_stack(file), "{file}");
-        }
-    }
-
-    #[test]
-    fn only_a_graphics_failure_while_starting_up_restarts_without_the_adapter() {
-        let amd = Some("Vulkan:1002:164e");
-        assert_eq!(restart_without(true, 0, amd, &[]), amd);
-        assert_eq!(restart_without(true, STARTUP_FRAMES - 1, amd, &[]), amd);
-        // After start-up the adapter has shown frames; a lost window is something else.
-        assert_eq!(restart_without(true, STARTUP_FRAMES, amd, &[]), None);
-        // A bug outside the graphics, or no adapter picked: nothing another adapter would change.
-        assert_eq!(restart_without(false, 0, amd, &[]), None);
-        assert_eq!(restart_without(true, 0, None, &[]), None);
-        // Never the same adapter twice, so restarts end.
-        assert_eq!(restart_without(true, 0, amd, &["Vulkan:1002:164e".into()]), None);
-    }
-
-    #[test]
-    fn a_normal_exit_or_another_failure_does_not_restart() {
-        let startup = Startup::default();
-        assert_eq!(finish(Ok(Ok(())), &startup), Ok(()));
-        // No adapter was picked (none can show the window): the error is returned, nothing restarts.
-        let none =
-            eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::CustomNativeAdapterSelectionError("no graphics adapter can show the window".into()));
-        assert_eq!(
-            finish(Ok(Err(none)), &startup),
-            Err(format!("WGPU error: Adapter selection failed: no graphics adapter can show the window ({HELP})"))
-        );
-        let _ = startup.adapter.set("Vulkan:1002:164e".into());
-        GRAPHICS_PANIC.store(false, Ordering::Relaxed);
-        assert_eq!(finish(Err("a bug".into()), &startup), Err("a bug".into()));
-    }
-
-    /// A log folder of its own for each test.
-    fn start_dir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("vectorcraft-gpu-start-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
-    }
-
-    /// What a start in `dir` leaves out; it then ends without crashing.
-    fn next_start(dir: &std::path::Path, explicit: bool) -> LeftOut {
-        let s = Startup::default();
-        let left_out = s.track(dir, None, explicit);
-        s.ended();
-        left_out
-    }
-
-    /// The machine of #2243: one Intel UHD Graphics 605, listed through DX12 and OpenGL, and
-    /// Windows' software adapter.
-    fn issue_2243() -> Vec<Candidate> {
-        vec![
-            pci_gpu("Intel(R) UHD Graphics 605", Backend::Dx12, DeviceType::IntegratedGpu, (0x8086, 0x3184)),
-            pci_gpu("Microsoft Basic Render Driver", Backend::Dx12, DeviceType::Cpu, (0x1414, 0x008c)),
-            pci_gpu("Intel(R) UHD Graphics 605", Backend::Gl, DeviceType::Other, (0x8086, 0)),
-        ]
-    }
-
-    /// #2243: the driver ends the process after the adapter was picked, before the first frame.
-    /// The next start leaves that adapter out and draws through OpenGL, and so do the starts after
-    /// it, without a status-bar note.
-    #[test]
-    fn a_start_that_never_showed_a_frame_leaves_its_adapter_out_of_the_next() {
-        let dir = start_dir("crash");
-        let c = issue_2243();
-        let first = Startup::default();
-        assert_eq!(first.track(&dir, None, false), LeftOut::default());
-        first.picked(&c[0].key, &c[0].name, true);
-        // The process ends here: its file is closed and unlocked, and the start is still recorded.
-        drop(first);
-
-        let second = Startup::default();
-        let left_out = second.track(&dir, Some("automatic"), false);
-        assert_eq!(left_out.adapters, ["Dx12:8086:3184"]);
-        assert_eq!(left_out.crash, Some(Crash::Adapter { key: "Dx12:8086:3184".into(), name: "Intel(R) UHD Graphics 605".into() }));
-        assert!(!left_out.opengl_only);
-        assert_eq!(left_out.backends(Backends::DX12 | Backends::GL), Backends::DX12 | Backends::GL);
-        let order = adapter_order(&c, AUTOMATIC, &[], None, None, &left_out.adapters);
-        assert_eq!(order, [2, 1], "OpenGL on the same GPU before the software adapter");
-        second.picked(&c[2].key, &c[2].name, true);
-        second.presented();
-
-        let third = Startup::default();
-        let left_out = third.track(&dir, None, false);
-        assert_eq!(left_out.adapters, ["Dx12:8086:3184"], "kept");
-        assert_eq!(left_out.crash, None, "the note is shown once");
-        third.ended();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A start whose first frame reached the screen, or that ended without crashing (a normal exit,
-    /// an error, a restart on another adapter), leaves nothing out of the next.
-    #[test]
-    fn a_start_that_showed_its_first_frame_or_ended_is_cleared() {
-        let dir = start_dir("shown");
-        let c = issue_2243();
-        for end in [Startup::presented as fn(&Startup), Startup::ended] {
-            let first = Startup::default();
-            first.track(&dir, None, false);
-            first.picked(&c[0].key, &c[0].name, true);
-            end(&first);
-            drop(first);
-            assert_eq!(next_start(&dir, false), LeftOut::default());
-        }
-        // So does a start that ended before it picked an adapter.
-        let first = Startup::default();
-        first.track(&dir, None, false);
-        assert!(finish(Ok(Ok(())), &first).is_ok());
-        drop(first);
-        assert_eq!(next_start(&dir, false), LeftOut::default());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The process ended while the adapters were being listed (wgpu's DX12 backend creates a
-    /// device on each GPU to list it): the next starts list OpenGL's adapters alone, except on
-    /// macOS, where wgpu has none.
-    #[test]
-    fn a_crash_while_listing_lists_opengl_alone() {
-        let dir = start_dir("listing");
-        let first = Startup::default();
-        first.track(&dir, None, false);
-        drop(first);
-        let second = Startup::default();
-        let left_out = second.track(&dir, None, false);
-        assert!(left_out.adapters.is_empty());
-        if cfg!(target_os = "macos") {
-            assert_eq!(left_out, LeftOut::default());
-        } else {
-            assert_eq!(left_out.crash, Some(Crash::Listing));
-            assert_eq!(left_out.backends(Backends::DX12 | Backends::GL), Backends::GL);
-            assert_eq!(left_out.backends(Backends::PRIMARY | Backends::GL), Backends::GL);
-            assert_eq!(left_out.backends(Backends::METAL), Backends::METAL, "no OpenGL to fall back to");
-        }
-        // Listing OpenGL alone found nothing that can show the window: the next start lists every
-        // backend again.
-        second.none_left();
-        second.ended();
-        assert_eq!(next_start(&dir, false), LeftOut::default());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` choose for a start whatever crashed before; when that
-    /// start shows its first frame on the adapter that crashed, the adapter counts again.
-    #[test]
-    fn wgpu_backend_or_adapter_name_ignores_the_crashes() {
-        let dir = start_dir("explicit");
-        let c = issue_2243();
-        let first = Startup::default();
-        first.track(&dir, None, false);
-        first.picked(&c[0].key, &c[0].name, true);
-        drop(first);
-        assert_eq!(next_start(&dir, true), LeftOut::default());
-        assert_eq!(next_start(&dir, false).adapters, ["Dx12:8086:3184"], "still left out without them");
-
-        let explicit = Startup::default();
-        explicit.track(&dir, None, true);
-        explicit.picked(&c[0].key, &c[0].name, true);
-        explicit.presented();
-        assert_eq!(next_start(&dir, false), LeftOut::default(), "a new driver shows the window");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A damaged record, a file that can't be opened and one another starting copy of the app holds
-    /// are ignored: the start goes on with nothing left out.
-    #[test]
-    fn a_damaged_or_unreadable_start_file_is_ignored() {
-        let dir = start_dir("damaged");
-        std::fs::create_dir_all(&dir).unwrap();
-        let damaged: [&[u8]; 9] = [
-            b"",
-            b"{",
-            b"[]",
-            b"null",
-            b"{\"version\":1}",
-            b"{\"starting\":{}}",
-            b"\xef\xbb\xbf\0",
-            b"\xff\xfe{",
-            &[b' '; START_FILE_LIMIT as usize + 1],
-        ];
-        for text in damaged {
-            std::fs::write(dir.join(START_FILE), text).unwrap();
-            assert_eq!(next_start(&dir, false), LeftOut::default(), "{:?}", String::from_utf8_lossy(&text[..text.len().min(20)]));
-        }
-
-        // Another copy of the app is starting: this start neither reads nor writes the file.
-        let c = issue_2243();
-        let starting = Startup::default();
-        starting.track(&dir, None, false);
-        starting.picked(&c[0].key, &c[0].name, true);
-        assert_eq!(next_start(&dir, false), LeftOut::default());
-        drop(starting);
-        assert_eq!(next_start(&dir, false).adapters, ["Dx12:8086:3184"]);
-
-        // A folder in the file's place.
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(START_FILE)).unwrap();
-        assert_eq!(next_start(&dir, false), LeftOut::default());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn crashes_are_forgotten_in_another_version_or_under_another_preference() {
-        let starting = |key: &str| Starting { adapter: Some(Recorded { key: key.into(), name: "GPU".into() }), native: true };
-        let (mut record, crash) = StartRecord::begin(None, "0.9.0", "automatic");
-        assert_eq!(crash, None);
-        record.starting = Some(starting("Dx12:8086:3184"));
-        let (record, crash) = StartRecord::begin(Some(record), "0.9.0", "automatic");
-        assert_eq!(crash, Some(Crash::Adapter { key: "Dx12:8086:3184".into(), name: "GPU".into() }));
-        assert_eq!(record.left_out(None, false).adapters, ["Dx12:8086:3184"]);
-        // Written and read back.
-        assert_eq!(StartRecord::parse(&record.to_json()), Some(record.clone()));
-        assert!(StartRecord::begin(Some(record.clone()), "0.9.1", "automatic").0.crashed.is_empty());
-        assert!(StartRecord::begin(Some(record.clone()), "0.9.0", "highPerformance").0.crashed.is_empty());
-        assert_eq!(preference_name(None), "automatic");
-        assert_eq!(preference_name(Some("powerSaving")), "automatic");
-        assert_eq!(preference_name(Some("lowPower")), "lowPower");
-        // An adapter is listed once, and the list is bounded.
-        let mut record = record;
-        for n in 0..CRASHED_LIMIT + 4 {
-            for _ in 0..2 {
-                record.starting = Some(starting(&format!("Dx12:10de:{n:04x}")));
-                record = StartRecord::begin(Some(record), "0.9.0", "automatic").0;
-            }
-        }
-        assert_eq!(record.crashed.len(), CRASHED_LIMIT);
-        assert_eq!(record.crashed.last().map(|c| c.key.as_str()), Some("Dx12:10de:0013"));
-    }
-}
+mod tests;
