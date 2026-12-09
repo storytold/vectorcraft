@@ -62,6 +62,20 @@ fn exporting_a_dictionary_draft_round_trips_without_saving_it() {
     assert_eq!(craft_proof::user_dictionary(), before, "exporting an unsaved draft must not accept its edits");
 }
 
+#[test]
+fn dictionary_export_refuses_words_that_expand_past_the_readable_length() {
+    let mut s = Session::new();
+    // Lowercasing U+0130 yields i + combining dot. A valid-length input can
+    // therefore normalize to a word a subsequent import must reject.
+    let word = "İ".repeat(craft_proof::MAX_CUSTOM_WORD_CHARS);
+    let error = s.execute("text.spelling.exportDictionary", &json!({ "words": [word] })).unwrap_err();
+    assert!(error.to_string().contains("cannot be read back"), "{error}");
+    assert!(
+        s.execute("text.spelling.importDictionary", &json!({ "data": word, "preview": true })).is_err(),
+        "preview must not offer an unreadable normalized word"
+    );
+}
+
 /// A session with a new 400 × 400 document.
 fn session() -> Session {
     let mut s = Session::new();

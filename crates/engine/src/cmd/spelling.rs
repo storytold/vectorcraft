@@ -541,7 +541,9 @@ fn import_dictionary(s: &mut Session, p: &Value) -> Result<Value> {
         if count > MAX_EDIT_WORDS {
             return Err(bad(C, "the dictionary contains too many words"));
         }
-        let word = custom_word(line).ok_or_else(|| bad(C, format!("line {count} is not one valid custom word")))?;
+        let word = custom_word(line)
+            .filter(|word| custom_word(word).as_deref() == Some(word.as_str()))
+            .ok_or_else(|| bad(C, format!("line {count} is not one valid custom word")))?;
         words.insert(word);
     }
     let words: Vec<String> = words.into_iter().collect();
@@ -565,6 +567,9 @@ fn export_dictionary(_s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut data = String::new();
     for word in words {
+        if custom_word(&word).as_deref() != Some(word.as_str()) {
+            return Err(bad(C, "a normalized dictionary word cannot be read back"));
+        }
         data.push_str(&word);
         data.push('\n');
         if data.len() as u64 > MAX_DICTIONARY_FILE_BYTES {
