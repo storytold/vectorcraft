@@ -722,8 +722,9 @@ pub(crate) fn place_from_cursor(app: &mut VectorcraftApp, p: &Value) {
     let shift_click = p.get("showImportOptions") == Some(&Value::Bool(true));
     let ask = app.place.queue_asks || locked || shift_click;
     let mut p = if ask { clicked_at_full_size(app, p) } else { p.clone() };
+    vectorcraft_engine::cmd::place::hpgl_cursor_click_at_full_size(&mut p);
     if let Some(params) = p.as_object_mut() {
-        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK] {
+        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
             params.remove(key);
         }
     }

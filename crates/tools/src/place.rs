@@ -16,6 +16,9 @@ pub const SOURCE_INDEX: &str = "__placeSourceIndex";
 /// Whether a cursor placement was a click under the pointer tolerance, rather than a drag.
 pub const CLICK: &str = "__placeCursorClick";
 
+/// The detected format of the queued file for a cursor placement request.
+pub const FORMAT: &str = "__placeCursorFormat";
+
 /// One loaded file.
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
@@ -24,6 +27,8 @@ struct Entry {
     /// `file.place` params (the file and its options).
     params: Value,
     name: String,
+    /// The file's detected format, when supplied by the queue.
+    format: Option<String>,
     /// Its size at 100% (pt).
     width: f64,
     height: f64,
@@ -108,6 +113,9 @@ impl Tool for PlaceTool {
                 p[SOURCE_INDEX] = json!(e.source_index);
                 let clicked = (ev.pos.x - a.x).abs().max((ev.pos.y - a.y).abs()) < cx.tol(3.0);
                 p[CLICK] = json!(clicked);
+                if let Some(format) = &e.format {
+                    p[FORMAT] = json!(format);
+                }
                 p["rect"] = json!([r.x0, r.y0, r.width(), r.height()]);
                 // A Shift-click (not a drag) asks for the file's import options before placing it.
                 if ev.mods.shift && clicked {
@@ -172,7 +180,7 @@ impl Tool for PlaceTool {
         })
     }
 
-    /// `queue`: `{entries: [{params, name, width, height}], prev?}` loads the cursor (replacing what
+    /// `queue`: `{entries: [{params, name, width, height, format?}], prev?}` loads the cursor (replacing what
     /// it held); `current`: index of the file to place next.
     fn set_option(&mut self, key: &str, value: &Value) {
         match key {
@@ -187,6 +195,7 @@ impl Tool for PlaceTool {
                             source_index,
                             params: e.get("params").filter(|p| p.is_object())?.clone(),
                             name: e["name"].as_str().unwrap_or_default().to_string(),
+                            format: e["format"].as_str().map(str::to_string),
                             width: e["width"].as_f64().filter(|v| v.is_finite())?,
                             height: e["height"].as_f64().filter(|v| v.is_finite())?,
                         })
@@ -325,6 +334,29 @@ mod tests {
         let acts = t.pointer(&c, &ev(PointerKind::Up, 0.0, 0.0));
         assert_eq!(acts.last(), Some(&Action::SwitchTool("pen".into())));
         assert!(!t.claims_key(&c, ToolKey::Escape), "an empty cursor takes no keys");
+    }
+
+    /// Queue entries carry their optional detected format into click and drag requests.
+    #[test]
+    fn queued_format_is_carried_into_placement_params() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Default::default(), paint());
+        let c = cx(&d, &s, &p);
+        for format in [None, Some("hpgl"), Some("png")] {
+            let mut entry = json!({"params": {"name": "pages"}, "name": "pages", "width": 40.0, "height": 20.0});
+            if let Some(format) = format {
+                entry["format"] = json!(format);
+            }
+            for drag in [false, true] {
+                let mut t = PlaceTool::default();
+                t.set_option("queue", &json!({"entries": [entry]}));
+                t.pointer(&c, &ev(PointerKind::Down, 10.0, 10.0));
+                let x = if drag { 100.0 } else { 10.0 };
+                let acts = t.pointer(&c, &ev(PointerKind::Up, x, 10.0));
+                assert!(matches!(&acts[0], Action::Exec(cmd, params)
+                    if cmd == "file.place" && params.get(FORMAT) == format.map(Value::from).as_ref()));
+            }
+        }
     }
 
     #[test]

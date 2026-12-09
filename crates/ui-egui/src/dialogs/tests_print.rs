@@ -183,6 +183,29 @@ fn the_print_dialog_is_titled_print_and_the_preset_editor_keeps_its_title() {
 }
 
 #[test]
+fn print_lengths_show_and_take_the_documents_general_unit() {
+    let (mut app, _) = app();
+    app.run("document.setUnits", json!({"units": "mm"})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("custom"));
+    // A4's width, and 10 mm, both stored in points.
+    set(&mut app, "width", json!(595.2756));
+    set(&mut app, "placement.x", json!(28.346457));
+    let texts = window_texts(&mut app);
+    let shows = |text: &str| texts.iter().any(|(t, _)| t == text);
+    assert!(shows("210 mm"), "Width shows in millimeters: {texts:?}");
+    assert!(shows("10 mm"), "the placement X shows in millimeters: {texts:?}");
+    assert!(!shows("595.28 pt"), "Width is not shown in points: {texts:?}");
+    // A number typed into Width is read in millimeters and stored in points.
+    press_control(&mut app, json!({"name": "Width", "index": 0}));
+    call(&mut app, "ui.text", json!({"text": "100"}));
+    call(&mut app, "ui.key", json!({"key": "Tab"}));
+    let width = fields(&app)["width"].as_f64().unwrap();
+    assert!((width - 100.0 * 72.0 / 25.4).abs() < 1e-6, "100 mm is stored as {width} pt");
+}
+
+#[test]
 fn print_sends_every_page_to_the_chosen_printer_and_keeps_the_settings() {
     let (mut app, jobs) = app();
     app.run("file.print", json!({})).unwrap();
