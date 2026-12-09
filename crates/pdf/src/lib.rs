@@ -219,6 +219,8 @@ pub struct ImportReport {
     /// Every page shows only text, over an editor's private data: that data, where it reads,
     /// is the file's art (a file saved without its PDF part shows a notice there instead).
     pub only_text: bool,
+    /// The original frame of a single page with Illustrator editing data before bounding crop.
+    pub bounding_source: Option<kurbo::Rect>,
     /// The size in points of a unit of the first page read's user space: the `UserUnit` the PDF
     /// reader applies to that page (1 for a page without one). The page came in at its size in
     /// points, its numbers times this.
