@@ -589,6 +589,31 @@ pub fn private_data(doc: &Document, o: &AiEditingOptions) -> Result<(PrivateData
     Ok((p, out.warnings))
 }
 
+/// The editing section of an EPS, encoded as PostScript comments.
+#[derive(Clone, Debug)]
+pub struct EpsEditingData(pub(crate) String);
+
+/// Write the editing program using the EPS reader's clear-header and ASCII85 Zstandard sections.
+pub fn eps_editing_data(doc: &Document, options: &AiEditingOptions) -> Result<(EpsEditingData, Vec<String>), String> {
+    let out = export_ai_editing(doc, options)?;
+    let bounding_box = b"\n%%BoundingBox:";
+    let split = out.header.windows(bounding_box.len()).position(|line| line == bounding_box).ok_or("editing data has no bounding box")? + 1;
+    let (header, program) = out.program.split_at(split);
+    let header = std::str::from_utf8(header).map_err(|_| "editing data has an invalid header")?;
+    let header = header.strip_prefix(PS_HEADER).ok_or("editing data has an invalid version line")?;
+    let compressed = ruzstd::encoding::compress_to_vec(program, ruzstd::encoding::CompressionLevel::Fastest);
+    let mut section = String::from("%AI9_PrivateDataBegin\n%!PS-Adobe-3.0 EPSF-3.0"); // brand-ok: DSC EPS header
+    section.push_str(header);
+    section.push_str("%AI24_DataStream\n");
+    for line in ps::ascii85(&compressed).lines() {
+        section.push('%');
+        section.push_str(line);
+        section.push('\n');
+    }
+    section.push_str("%AI9_PrivateDataEnd\n");
+    Ok((EpsEditingData(section), out.warnings))
+}
+
 /// Where art space's origin lies on the canvas (y down, [`CANVAS_SIZE`] points square): the
 /// artboards together centered on the canvas's center, on whole points, as the files users sent
 /// place them.
