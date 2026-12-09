@@ -3,8 +3,8 @@
 //! clipped to them.
 //!
 //! Fields: `preserve` (transforms|bounds|fileDimensions|fit|fill), `align` (0-8, row by row from
-//! the top left) and `clip`. OK runs `links.placementOptions` with them and `ids` (null: the
-//! selected images): one undo step.
+//! the top left) and `clip`. OK runs `links.placementOptions` with them and the `ids` the dialog
+//! opened on (by default the images selected then): one undo step.
 
 // PLAN: assumed craft_ui paths for ParamDialog, ParamKind, Param, DialogFields, FieldValue, HostedParamDialog and Label.
 use craft::ui::contract::Bind;
@@ -45,9 +45,11 @@ fn params() -> Vec<Param> {
 /// Open the dialog on the placement options of images `ids` (default: the selected ones).
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let active = app.session.active().ok_or("no document open")?;
-    let source = (active.uid, active.reverts);
+    let source = (active.uid, active.reverts, active.history_restores);
     let ids = p.get("ids").cloned().unwrap_or(Value::Null);
     let r = app.session.execute(CMD, &json!({ "ids": ids })).map_err(|e| e.to_string())?;
+    // The images read: OK applies to these, whatever is selected by then.
+    let ids = r["ids"].clone();
     let placement = &r["placement"];
     let align = ALIGN.iter().position(|a| Some(*a) == placement["align"].as_str()).unwrap_or(CENTRE);
     let mut fields = DialogFields::from_pairs([
@@ -55,7 +57,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         ("align", FieldValue::Int(align as i64)),
         ("clip", FieldValue::Bool(placement["clip"].as_bool().unwrap_or(false))),
     ]);
-    fields.set(OPENING, FieldValue::Json(json!({"uid": source.0, "reverts": source.1, "ids": ids})));
+    fields.set(OPENING, FieldValue::Json(json!({"uid": source.0, "reverts": source.1, "historyRestores": source.2, "ids": ids})));
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let dialog = HostedParamDialog::new(&ctx, KEY, fields, |fields| {
         ParamDialog::new(KEY, tl!("Placement Options"), params())
@@ -71,6 +73,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         };
         if Some(active.reverts) != opening["reverts"].as_u64() {
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+        }
+        if Some(active.history_restores) != opening["historyRestores"].as_u64() {
+            return Err(tl!("Reopen Placement Options after Undo, Redo or a canceled edit.").to_owned());
         }
         let align = f.int("align").and_then(|i| usize::try_from(i).ok()).and_then(|i| ALIGN.get(i).copied()).unwrap_or(ALIGN[CENTRE]);
         let params = json!({ "ids": opening["ids"], "preserve": f.text("preserve"), "align": align, "clip": f.bool("clip").unwrap_or(false) });
@@ -167,5 +172,80 @@ mod tests {
         open(&mut app, &json!({"ids": [link]})).unwrap();
         crate::tests::picks::answer_dialog(&mut app, dialog, &[("preserve", json!("fit"))], true);
         assert_eq!(placement(&mut app)["preserve"], "fit");
+    }
+
+    #[test]
+    fn held_placement_options_do_not_edit_an_image_placed_after_undo() {
+        let dir = vectorcraft_testkit::TempDir::new("placement-options-undo");
+        let path = dir.join("linked.png");
+        let image = Image::from_raw(2, 2, ChannelLayout::Rgba, SampleType::U8, vec![255; 16]).unwrap();
+        std::fs::write(&path, craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap()).unwrap();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let place = |app: &mut VectorcraftApp| {
+            app.run("file.place", json!({"path": path, "at": [100, 100], "link": true})).unwrap()["ids"][0].as_u64().unwrap()
+        };
+        let link = place(&mut app);
+        let placement = |app: &mut VectorcraftApp| app.run(CMD, json!({"ids": [link]})).unwrap()["placement"].clone();
+        open(&mut app, &json!({"ids": [link]})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let dialog = dialog_id(KEY);
+        let host = app.dialogs().unwrap();
+        host.with(|h| {
+            h.set_json_field(&ctx, dialog, "preserve", json!("fit")).unwrap();
+            assert!(!h.confirm_by_id(&ctx, dialog));
+        });
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(place(&mut app), link, "the replacement image takes the undone image's id");
+        let original = placement(&mut app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(placement(&mut app), original, "the replacement image keeps its Placement Options");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        assert!(matches!(host.with(|h| h.held_state(dialog)), Some(HeldOk::Refused(_))));
+    }
+
+    /// The Placement Options requests in docs/control-protocol.md that the test sends.
+    const CONTROL_PLACEMENT: [&str; 3] = [
+        "`ui.placementOptionsDialog {ids?}` for agents",
+        "`align`: an index from 0 to 8, row by row from the top left, so 0 is the top left, 4 the center and 8 the bottom right",
+        "`align` and `clip` take input only while `preserve` is not `bounds`",
+    ];
+
+    /// Placement Options answered with the requests docs/control-protocol.md gives, sent through the control channel:
+    /// the dialog lists no `ids`, `align` takes no input while `preserve` is `bounds`, and `align` 8 is the bottom
+    /// right.
+    #[test]
+    fn the_documented_placement_options_requests_set_the_alignment() {
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_PLACEMENT);
+        let dir = vectorcraft_testkit::TempDir::new("placement-options-documented");
+        let path = dir.join("linked.png");
+        let image = Image::from_raw(2, 2, ChannelLayout::Rgba, SampleType::U8, vec![255; 16]).unwrap();
+        std::fs::write(&path, craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap()).unwrap();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let link = app.run("file.place", json!({"path": path, "at": [100, 100], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+        app.run("ui.placementOptionsDialog", json!({"ids": [link]})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the dialog is listed");
+        assert_eq!(listed["key"], KEY, "{listed}");
+        assert!(listed["fields"].get("ids").is_none(), "Placement Options lists no `ids`: {listed}");
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "ids", "value": [link]}));
+        assert_eq!(r["error"], "unknown field `ids`", "{r}");
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "preserve", "value": "bounds"}));
+        assert_eq!(r["ok"], true, "{r}");
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "align", "value": 8}));
+        assert_eq!(r["ok"], false, "`align` takes no input with Bounds: {r}");
+        for (method, params) in [
+            ("ui.dialog.set", json!({"field": "preserve", "value": "fit"})),
+            ("ui.dialog.set", json!({"field": "align", "value": 8})),
+            ("ui.dialog.set", json!({"field": "clip", "value": true})),
+            ("ui.dialog.confirm", json!({})),
+        ] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+        }
+        let placement = app.run(CMD, json!({"ids": [link]})).unwrap()["placement"].clone();
+        assert_eq!(placement, json!({"preserve": "fit", "align": "bottomRight", "clip": true}), "`align` 8 is the bottom right");
     }
 }

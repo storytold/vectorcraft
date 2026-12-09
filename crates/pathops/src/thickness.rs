@@ -4,8 +4,8 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use craft_geom::{FillRule, PathData};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape as _};
-use vectorcraft_geom::{FillRule, PathData};
 
 use crate::boolean::{eps_for, fill_bezpath, normalize_bez};
 
@@ -225,7 +225,7 @@ fn hull_width(bp: &BezPath) -> f64 {
 }
 
 /// Add `bp`'s outline to `edges` as line pieces within `tolerance` of it: false when that takes
-/// more than [`MAX_THICKNESS_PIECES`], or when a curve is too long for [`vectorcraft_geom::flatten`]
+/// more than [`MAX_THICKNESS_PIECES`], or when a curve is too long for [`craft_geom::flatten`]
 /// to keep within `tolerance`.
 fn flatten_into(bp: &BezPath, tolerance: f64, edges: &mut Vec<(Point, Point)>) -> bool {
     let push = |from: Point, to: Point, edges: &mut Vec<(Point, Point)>| {
@@ -234,7 +234,7 @@ fn flatten_into(bp: &BezPath, tolerance: f64, edges: &mut Vec<(Point, Point)>) -
         }
     };
     let (mut start, mut last) = (Point::ZERO, Point::ZERO);
-    let most = vectorcraft_geom::MAX_FLATTEN_PER_CURVE * vectorcraft_geom::MAX_FLATTEN_PER_CURVE;
+    let most = craft_geom::MAX_FLATTEN_PER_CURVE * craft_geom::MAX_FLATTEN_PER_CURVE;
     for el in bp.iter() {
         if edges.len() > MAX_THICKNESS_PIECES {
             return false;
@@ -262,7 +262,7 @@ fn flatten_into(bp: &BezPath, tolerance: f64, edges: &mut Vec<(Point, Point)>) -
                     return false;
                 }
                 let mut from = last;
-                vectorcraft_geom::flatten([PathEl::MoveTo(last), el], tolerance, |piece| {
+                craft_geom::flatten([PathEl::MoveTo(last), el], tolerance, |piece| {
                     if let PathEl::LineTo(to) = piece {
                         push(from, to, edges);
                         from = to;
@@ -405,7 +405,7 @@ fn search_up_to(edges: &[(Point, Point)], bounds: Rect, rule: FillRule, (goal, f
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_geom::{Anchor, SubPath};
+    use craft_geom::{Anchor, SubPath};
 
     use super::*;
 
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn a_tiny_round_dot_is_kept() {
-        let dot = vectorcraft_geom::shapes::ellipse(kurbo::Rect::new(10.0, 10.0, 10.3, 10.3));
+        let dot = craft_geom::shapes::ellipse(kurbo::Rect::new(10.0, 10.0, 10.3, 10.3));
         assert!(thick(&dot, FillRule::NonZero, 0.085));
         assert!(thick(&dot, FillRule::NonZero, 0.29));
         assert!(thin(&dot, FillRule::NonZero, 0.4));

@@ -122,11 +122,18 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
 
 /// A key bound only to commands that can't run now (`FrameOutput::dimmed`) does what production's key did, its menu
 /// item's action, which says why it can't run or does nothing; nothing while a dialog or a text field has the keys or the
-/// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode).
+/// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode). A focused control that types
+/// no text (a document tab, a button) and an icon column's flyout leave the key to the window, as nothing focused does.
 pub(crate) fn run_dimmed(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
-    if !app.any_dialog_open() && !ctx.egui_wants_keyboard_input() && crate::menus::model::gate_lets(app, &fired.command) {
+    if !app.dialog_has_keys() && !text_has_keys(app, ctx) && crate::menus::model::gate_lets(app, &fired.command) {
         run_fired(app, ctx, fired);
     }
+}
+
+/// Whether a text field of the key window or the Type tool has the keys. Focus on a control that types no text (a
+/// document tab, a button, a checkbox) does not count.
+pub(crate) fn text_has_keys(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    WindowHost::of(ctx).typing() || app.session.tool_wants_text()
 }
 
 /// The engine's id of a framework edit command that no focused part took: Select All and Delete. Cut, Copy, Paste,
@@ -225,7 +232,7 @@ fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
 
 /// An arrow nudge of the window or of a tool that left it. `direction` points the way of the arrow. In
 /// Presentation Mode Left and Right step the artboard and nothing moves; with only type selected, Alt steps the
-/// type's spacing; otherwise the selection moves (Shift ×10, Alt copies, `patterns_only` moves pattern fills only).
+/// type's spacing; otherwise the selection moves (Shift ×10, Ctrl/Cmd ÷10, Alt copies, `patterns_only` moves pattern fills only).
 pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods, patterns_only: bool) {
     if app.ui.screen_mode == 3 {
         if direction.x != 0.0 {
@@ -249,7 +256,7 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         return;
     }
     if app.session.active().is_some_and(|d| d.selection.has_objects_or_guides()) {
-        let mut params = json!({"dx": f64::from(direction.x), "dy": f64::from(direction.y), "big": mods.shift, "copy": mods.alt});
+        let mut params = json!({"dx": f64::from(direction.x), "dy": f64::from(direction.y), "big": mods.shift, "fine": mods.cmd, "copy": mods.alt});
         if patterns_only {
             params["objects"] = json!(false);
             params["patterns"] = json!(true);

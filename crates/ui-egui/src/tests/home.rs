@@ -125,6 +125,70 @@ fn home_screen(app: VectorcraftApp) -> Panel {
     home
 }
 
+/// Where one frame of the whole window `size` big painted Home's title, after `events`.
+fn home_title_after(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2, events: Vec<egui::Event>) -> egui::Rect {
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default() };
+    let out = crate::testing::app_frame(app, ctx, raw);
+    let titles: Vec<egui::Rect> = crate::tests_labels::painted_shapes(&out.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| match shape {
+            egui::Shape::Text(t) if t.galley.text() == "Welcome to VectorCraft" => Some(transform * t.visual_bounding_rect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(titles.len(), 1, "Home paints its title once: {titles:?}");
+    titles[0]
+}
+
+/// How far a wheel turned to the end over Home's title moves the title, with no recent files in a window `size` big.
+fn home_title_moved_by_a_wheel(size: egui::Vec2) -> f32 {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        home_title_after(&mut app, &ctx, size, vec![]);
+    }
+    assert!(crate::menus::home_showing(&app), "Home with no document open");
+    let before = home_title_after(&mut app, &ctx, size, vec![]);
+    home_title_after(&mut app, &ctx, size, vec![egui::Event::PointerMoved(before.center())]);
+    home_title_after(&mut app, &ctx, size, vec![craft::ui::testing::pointer::wheel(-2000.0)]);
+    let mut after = before;
+    for _ in 0..3 {
+        after = home_title_after(&mut app, &ctx, size, vec![]);
+    }
+    after.top() - before.top()
+}
+
+/// At the app's default window size, Home's column fits the canvas view, so the page has no room to scroll and shows no
+/// scroll bar beside the docks: a wheel leaves the title where it is. In a smaller window, where the Learn cards stand
+/// two by two and the column is taller than the view, the page scrolls.
+#[test]
+fn home_scrolls_only_when_its_column_is_taller_than_the_window() {
+    let moved = home_title_moved_by_a_wheel(egui::vec2(1440.0, 900.0));
+    assert!(moved.abs() < 0.5, "at 1440 by 900 the column fits, so the page does not scroll: moved {moved}");
+    let moved = home_title_moved_by_a_wheel(egui::vec2(1280.0, 800.0));
+    assert!(moved < -1.0, "at 1280 by 800 the column is taller than the view, so the page scrolls: moved {moved}");
+}
+
+/// Home's Open while a file dialog is still open (a window the system may have placed out of sight)
+/// says so in the status bar and asks for no second picker; once the first answers, Open asks again
+/// (#6160).
+#[test]
+fn home_open_while_a_file_dialog_is_open_says_so() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let picker = crate::tests::picks::scripted(&mut app);
+    let mut home = home_screen(app);
+    home.click("Open");
+    assert_eq!(picker.requests().len(), 1);
+    assert!(home.app().ui.status.is_empty());
+    home.click("Open");
+    assert_eq!(picker.requests().len(), 1, "no second picker waits behind the first");
+    assert_eq!(home.app().ui.status, crate::file_asks::busy());
+    picker.cancel();
+    crate::file_asks::poll(&mut home.app());
+    home.click("Open");
+    assert_eq!(picker.requests().len(), 2, "Open asks again once the first dialog answered");
+}
+
 /// The Home screen lists the first recent files (#663); opening one that can't be opened says so.
 #[test]
 fn home_lists_recent_files_and_a_click_opens_one() {
@@ -142,6 +206,81 @@ fn home_lists_recent_files_and_a_click_opens_one() {
     let app = home.app();
     assert!(app.session.documents().is_empty());
     assert!(!app.ui.status.is_empty(), "a file that can't be opened says so");
+}
+
+/// The Home screen heads its recent files "Recent Files", in the interface language where the catalog translates it.
+#[test]
+fn home_heads_the_recent_files_recent_files() {
+    use crate::i18n::LangExt as _;
+    let shown = |lang: &str| {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.session.prefs.interface_language = lang.into();
+        app.ui.recent_files = vec![std::env::temp_dir().join("vectorcraft-home-heading").join("Drawing.svg").to_string_lossy().into_owned()];
+        home_screen(app)
+    };
+    let home = shown("en");
+    assert!(home.shows("Recent Files"), "the recent files are headed Recent Files");
+    assert!(!home.shows("Recent"), "not Recent alone");
+    let home = shown("de");
+    let de = crate::i18n::Lang::from_code("de").expect("German is registered");
+    let german = crate::i18n::tr(de, "Recent Files");
+    // Without a German row for Recent Files, the framework's heading stays.
+    let heading = if german == "Recent Files" { crate::i18n::tr_id(de, "startScreen.recent", "Recent") } else { german };
+    assert!(home.shows(heading), "German shows {heading}");
+}
+
+/// The accessible name of the More Settings card: its name, then the line under it.
+const MORE_SETTINGS: &str = "More Settings, Custom size and units";
+
+/// Sets the open dialog's `fields` and presses its OK through the control channel, as automation does, then lets the
+/// app run the dialog's answer.
+fn set_and_confirm(app: &mut VectorcraftApp, ctx: &egui::Context, fields: serde_json::Value) {
+    use craft::automation::{ControlRequest, Reply};
+    let (req, _) = ControlRequest::new("ui.dialog.set", json!({ "fields": fields }));
+    let Reply::Done(r) = crate::control::handle(app, ctx, &req) else { panic!("ui.dialog.set answers at once") };
+    assert_eq!(r["ok"], true, "{r}");
+    // The confirm answers once the app has run the dialog's answer, in the frames that follow.
+    let (req, _) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    let _ = crate::control::handle(app, ctx, &req);
+    crate::dialogs::host::pump(app, ctx);
+    for _ in 0..2 {
+        crate::testing::app_frame(app, ctx, egui::RawInput::default());
+    }
+}
+
+/// "Quickly start a new file" ends with More Settings, after the last preset: it opens the New Document dialog
+/// without making a document, and a custom size in inches set there makes that document.
+#[test]
+fn home_quick_start_ends_with_more_settings_which_opens_new_document() {
+    let mut home = home_screen(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    let (last, more) = (home.rect("Social Square Post 1080×1080, 1080 × 1080 px"), home.rect(MORE_SETTINGS));
+    let same_row = (more.center().y - last.center().y).abs() < last.height() / 2.0;
+    assert!(more.top() >= last.bottom() || (same_row && more.left() >= last.right()), "More Settings follows the last preset: {last:?} {more:?}");
+    home.click(MORE_SETTINGS);
+    let ctx = home.ctx().clone();
+    let mut app = home.app();
+    assert!(app.session.documents().is_empty(), "the card makes no document by itself");
+    assert!(dialogs_open(&mut app, &ctx), "More Settings opens the New Document dialog");
+    set_and_confirm(
+        &mut app,
+        &ctx,
+        json!([{"field": "units", "value": "Inches"}, {"field": "width", "value": 360}, {"field": "height", "value": 504}]),
+    );
+    let doc = &app.session.active().expect("Create makes the document").doc;
+    let r = doc.artboards[0].rect;
+    assert_eq!((doc.units, r.width(), r.height()), (vectorcraft_doc::Unit::Inches, 360.0, 504.0), "5 by 7 in");
+}
+
+/// More Settings is a card like the presets: focused and opened with Enter, it opens the New Document dialog.
+#[test]
+fn home_more_settings_opens_new_document_from_the_keyboard() {
+    let mut home = home_screen(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    home.focus(MORE_SETTINGS);
+    home.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let ctx = home.ctx().clone();
+    let mut app = home.app();
+    assert!(app.session.documents().is_empty());
+    assert!(dialogs_open(&mut app, &ctx), "Enter on More Settings opens the New Document dialog");
 }
 
 /// The Home screen has a Learn section: every tutorial of the Learn panel under its skill. A

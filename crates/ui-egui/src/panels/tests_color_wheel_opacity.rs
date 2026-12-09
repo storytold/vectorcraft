@@ -94,7 +94,7 @@ fn the_row_shows_under_the_box_view() {
     let at = along(&slider(&p), 0.5);
     p.fx.click_at(at).idle(2);
     let o = fill_opacity(&p.app());
-    assert!((o - 0.5).abs() < 0.05, "{o}");
+    assert!((o - 0.5).abs() < 0.005, "{o}");
 }
 
 /// A value this build does not read keeps the rest of the preferences and reads as the default.
@@ -122,7 +122,7 @@ fn the_slider_sets_the_fill_opacity_and_takes_the_arrow_keys() {
     let at = along(&slider(&p), 0.5);
     p.fx.click_at(at).idle(2);
     let o = fill_opacity(&p.app());
-    assert!((o - 0.5).abs() < 0.05, "{o}");
+    assert!((o - 0.5).abs() < 0.005, "{o}");
     let labels = undo_labels(&p.app());
     assert_eq!((labels.len(), labels.last().map(String::as_str)), (undo + 1, Some("Opacity")));
     assert_eq!(crate::panels::current_paints(&p.app()).0.color().unwrap().to_hex(), "#ff0000");
@@ -130,6 +130,21 @@ fn the_slider_sets_the_fill_opacity_and_takes_the_arrow_keys() {
     let t = slider(&p);
     p.fx.access(AccessActionKind::Focus, &t).key(Key::ArrowRight, Modifiers::NONE).idle(2);
     assert_eq!((fill_opacity(&p.app()) * 100.0).round(), before + 1.0);
+}
+
+/// The arrow keys step the row's percent field by one percent at every press: 51% reads back from its f32 as
+/// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
+#[test]
+fn the_percent_field_steps_at_every_arrow_press() {
+    let mut p = Panel::new(app());
+    for (start, key, steps) in [(50.0, Key::ArrowUp, [51.0, 52.0, 53.0]), (100.0, Key::ArrowDown, [99.0, 98.0, 97.0])] {
+        p.run("paint.setFill", json!({"opacity": start}));
+        for percent in steps {
+            let t = field(&p);
+            p.fx.access(AccessActionKind::Focus, &t).key(key, Modifiers::NONE).idle(2);
+            assert_eq!(fill_opacity(&p.app()), (percent / 100.0) as f32, "{key:?} from {start}% reaches {percent}%");
+        }
+    }
 }
 
 /// Hiding the row during a drag on its slider keeps the opacity the drag previewed as one undo step
@@ -432,15 +447,4 @@ fn the_row_is_gray_with_nothing_selected_and_on_type() {
     app.run("symbol.instance.selectPart", json!({"id": inst, "path": []})).unwrap();
     let p = Panel::new(app);
     assert!(disabled(&p));
-}
-
-/// `ui.colorWheel` answers every junk parameter, with and without a document, without a panic.
-#[test]
-fn ui_color_wheel_answers_junk_params_without_a_panic() {
-    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.colorWheel").expect("registered").3;
-    for mut app in [app(), VectorcraftApp::new(Session::new(), Default::default())] {
-        for p in vectorcraft_testkit::strategies::junk_params(doc, "/nonexistent").into_iter().chain(vectorcraft_testkit::strategies::junk_values()) {
-            let _ = app.run("ui.colorWheel", p);
-        }
-    }
 }

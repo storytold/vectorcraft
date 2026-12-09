@@ -362,6 +362,52 @@ fn canceled_pattern_scale_edits_do_not_reach_the_brush() {
     assert_eq!(panel.app().run("brush.get", json!({"name": "Diamonds"})).unwrap(), original);
 }
 
+/// Bristle Brush Options' sliders: a held drag ended with Escape leaves the open dialog's field as it
+/// opened, and OK then leaves the brush as it was; a released drag is kept by OK.
+#[test]
+fn canceled_bristle_slider_drags_do_not_reach_the_brush() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    for (key, label, _) in BRISTLE {
+        let mut app = app();
+        let params = json!({"length": 150.0, "density": 50.0, "thickness": 50.0, "opacity": 50.0, "stiffness": 50.0});
+        app.run("brush.options", json!({"name": "Bristle Round", "params": params})).unwrap();
+        let original = app.run("brush.get", json!({"name": "Bristle Round"})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, draw_hosted_options);
+        panel.room(egui::vec2(1000.0, 1000.0));
+        open(&mut panel.app(), "Bristle Round");
+        panel.frame();
+        let initial = fields_of(&panel.app()).number(key).unwrap();
+        panel.drag_hold_role(label, Role::SLIDER, egui::vec2(40.0, 0.0));
+        assert_ne!(fields_of(&panel.app()).number(key), Some(initial), "the held drag previews another {key}");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.release();
+        assert!(is_open(&panel.app()));
+        assert_eq!(fields_of(&panel.app()).number(key), Some(initial), "the canceled drag restores the opening {key}");
+        panel.click("OK");
+        panel.frame();
+        assert!(!is_open(&panel.app()));
+        assert_eq!(panel.app().run("brush.get", json!({"name": "Bristle Round"})).unwrap(), original, "OK after a canceled {key} drag");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+
+        open(&mut panel.app(), "Bristle Round");
+        panel.frame();
+        panel.drag_hold_role(label, Role::SLIDER, egui::vec2(40.0, 0.0));
+        panel.release();
+        let accepted = fields_of(&panel.app()).number(key).unwrap();
+        assert_ne!(accepted, initial);
+        panel.click("OK");
+        panel.frame();
+        assert_eq!(panel.app().run("brush.get", json!({"name": "Bristle Round"})).unwrap()[key], accepted);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(panel.app().run("brush.get", json!({"name": "Bristle Round"})).unwrap(), original);
+    }
+}
+
 /// What a step of the table expects at a JSON pointer of the saved brush.
 enum Expect {
     Is(Value),
@@ -798,18 +844,15 @@ fn pattern_options_tiles_open_empty_and_show_the_brushs_own_tile() {
 
 #[test]
 fn pattern_tile_menus_use_document_patterns_and_side_none_keeps_dialog_open() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     app.session
         .edit("Pattern", |doc, _| {
-            let art = Node::path(
-                doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
-                vectorcraft_doc::Appearance::default_art(),
-            );
+            let art =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
             doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Wide", vec![Arc::new(art)]) });
             Ok(())
         })
@@ -876,19 +919,16 @@ fn pattern_tile_menus_use_document_patterns_and_side_none_keeps_dialog_open() {
 
 #[test]
 fn new_pattern_brush_keeps_a_tile_swatch_choice() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     app.run("shape.rectangle", json!({"x":0,"y":0,"width":20,"height":4})).unwrap();
     app.session
         .edit("Pattern", |doc, _| {
-            let art = Node::path(
-                doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
-                vectorcraft_doc::Appearance::default_art(),
-            );
+            let art =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
             doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Wide", vec![Arc::new(art)]) });
             Ok(())
         })
@@ -922,7 +962,7 @@ fn pattern_options_keep_the_corner_art_a_corner_borrows() {
 
 #[test]
 fn pattern_options_preview_and_save_borrowed_corner_before_clearing_source() {
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
 
     let mut app = app();
     let chain = app.run("brush.get", json!({"name": "Chain"})).unwrap();
@@ -950,18 +990,15 @@ fn pattern_options_preview_and_save_borrowed_corner_before_clearing_source() {
 
 #[test]
 fn pattern_options_borrowed_swatch_corner_keeps_its_frame() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     app.session
         .edit("Pattern", |doc, _| {
-            let art = Node::path(
-                doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
-                vectorcraft_doc::Appearance::default_art(),
-            );
+            let art =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
             doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Corner", vec![Arc::new(art)]) });
             Ok(())
         })
@@ -981,9 +1018,9 @@ fn pattern_options_borrowed_swatch_corner_keeps_its_frame() {
 
 #[test]
 fn pattern_options_selects_swatches_with_reserved_names() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     let names = ["none", "original", "autoCentered", "autoBetween", "autoSliced", "autoOverlap"];
@@ -992,7 +1029,7 @@ fn pattern_options_selects_swatches_with_reserved_names() {
             for name in names {
                 let art = Node::path(
                     doc.alloc_id(),
-                    vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
+                    craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
                     vectorcraft_doc::Appearance::default_art(),
                 );
                 doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new(name, vec![Arc::new(art)]) });

@@ -1607,7 +1607,7 @@ fn a_column_design_keeps_its_own_opacity_under_a_series_opacity() {
     let mut d = vectorcraft_doc::Document::new(800.0, 800.0);
     let mut look = vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
     look.fill_mut().unwrap().opacity = 0.5;
-    let rect = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let art = vectorcraft_doc::Node::path(d.alloc_id(), rect, look);
     d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Square".into(), art: std::sync::Arc::new(art) });
     let options = ColumnDesign { design: "Square".into(), column_type: ColumnType::Vertical, ..ColumnDesign::default() };
@@ -2588,6 +2588,7 @@ fn a_line_series_draws_its_kept_stroke_on_the_line_and_its_kept_fill_on_the_mark
     s.execute("graph.setData", &json!({"rows": [[1, 2], [3, 4]]})).unwrap();
     let (drawn, others) = line_parts(&s, id);
     assert_eq!((drawn.appearance.fill_paint(), drawn.appearance.stroke_paint()), (Paint::None, red));
+    assert!(!others.is_empty(), "the markers and the legend swatch are drawn");
     assert!(others.iter().all(|m| m.appearance.fill_paint() == blue), "{others:?}");
 }
 
@@ -4173,14 +4174,14 @@ fn a_gradient_edit_on_a_series_mark_is_kept() {
 }
 
 /// Where gradient `paint` sits on box `b`: its vector's start and end, then each freeform point, as fractions of the box.
-fn gradient_place(paint: &Paint, b: vectorcraft_geom::Rect) -> Vec<f64> {
+fn gradient_place(paint: &Paint, b: craft_geom::Rect) -> Vec<f64> {
     let Paint::Gradient(g) = paint else { panic!("not a gradient: {paint:?}") };
     let points = g.geom.iter().flat_map(|geom| [geom.start, geom.end]).chain(g.freeform.iter().flat_map(|f| f.points.iter().map(|p| p.at)));
     points.flat_map(|p| [(p.x - b.x0) / b.width(), (p.y - b.y0) / b.height()]).collect()
 }
 
 /// The box a gradient on `mark`'s fill (`stroke` false) or stroke is placed on.
-fn paint_box_of(mark: &vectorcraft_doc::Node, stroke: bool) -> vectorcraft_geom::Rect {
+fn paint_box_of(mark: &vectorcraft_doc::Node, stroke: bool) -> craft_geom::Rect {
     let b = mark.geometric_bounds().unwrap();
     if stroke { vectorcraft_doc::appearance::stroke_paint_bounds(b, mark.appearance.stroke_width()) } else { b }
 }
@@ -4867,7 +4868,7 @@ fn blanks_read_back_as_null_and_year_header_rows_still_read_as_headers() {
 #[test]
 fn a_huge_ragged_grid_is_capped() {
     let g = GraphSpec { rows: vec![vec![0.0; vectorcraft_doc::MAX_GRAPH_SERIES + 10]; 3], ..GraphSpec::default() };
-    assert!(g.cells().iter().all(|r| r.len() == vectorcraft_doc::MAX_GRAPH_SERIES));
+    assert_eq!(g.cells().iter().map(Vec::len).collect::<Vec<_>>(), [vectorcraft_doc::MAX_GRAPH_SERIES; 3]);
 }
 
 #[test]
@@ -4919,7 +4920,7 @@ fn spec(s: &Session, id: NodeId) -> GraphSpec {
 }
 
 /// Bounds of a series' marks, without its legend swatch (the last child).
-fn marks(s: &Session, id: NodeId, index: u32) -> Vec<vectorcraft_geom::Rect> {
+fn marks(s: &Session, id: NodeId, index: u32) -> Vec<craft_geom::Rect> {
     let n = s.doc().unwrap().doc.node(id).unwrap().clone();
     let ch = series(&n, index).children().unwrap().to_vec();
     ch[..ch.len() - 1].iter().map(|c| c.geometric_bounds().unwrap()).collect()
@@ -5086,7 +5087,7 @@ fn series_types_survive_save_and_open_and_older_files_have_none() {
 }
 
 /// The value axis labels: text and bounds of the texts in the Axes group that read as numbers.
-fn value_labels(s: &Session, id: NodeId) -> Vec<(String, vectorcraft_geom::Rect)> {
+fn value_labels(s: &Session, id: NodeId) -> Vec<(String, craft_geom::Rect)> {
     let n = s.doc().unwrap().doc.node(id).unwrap().clone();
     group(&n, "Axes")
         .children()
@@ -5351,7 +5352,7 @@ fn data_without_a_right_axis_series_drops_its_assignment() {
 }
 
 /// Bounds of the straight lines in the Axes group.
-fn axis_lines(s: &Session, id: NodeId) -> Vec<vectorcraft_geom::Rect> {
+fn axis_lines(s: &Session, id: NodeId) -> Vec<craft_geom::Rect> {
     let n = s.doc().unwrap().doc.node(id).unwrap().clone();
     group(&n, "Axes").children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Path { .. })).filter_map(|c| c.geometric_bounds()).collect()
 }
@@ -6720,7 +6721,17 @@ fn designs_and_markers_survive_save_and_open() {
     d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Dot".into(), art: std::sync::Arc::new(dot) });
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
-    assert!(s0.children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    let marks = s0.children().unwrap();
+    assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 5.0)).count(), 1, "a default square at the one data point");
+}
+
+/// Whether `n` is a square path `side` points across, drawn as the four corners of its bounds (a default point marker
+/// is 5, a default legend swatch 8).
+fn sized(n: &vectorcraft_doc::Node, side: f64) -> bool {
+    let Some(b) = n.geometric_bounds() else { return false };
+    let square = matches!(&n.kind, NodeKind::Path { path, .. } if *path == craft_geom::shapes::rectangle(b));
+    square && (b.width() - side).abs() < 1e-6 && (b.height() - side).abs() < 1e-6
 }
 
 #[test]
@@ -6773,7 +6784,11 @@ fn designs_too_big_for_a_graph_are_refused_and_drawn_as_squares() {
     let mut d = (*s.doc().unwrap().doc).clone();
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
-    assert!(s0.children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    let marks = s0.children().unwrap();
+    assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 5.0)).count(), 200, "a default square at each of the 200 points");
+    let line = marks.iter().filter(|n| n.geometric_bounds().is_some_and(|b| b.width() > 100.0)).count();
+    assert_eq!(line, 1, "the series line is drawn as well");
     // Too many objects for one design.
     let ids: Vec<u64> = (0..2001)
         .map(|i| s.execute("shape.rectangle", &json!({"x": i % 40, "y": i / 40, "width": 1, "height": 1})).unwrap()["id"].as_u64().unwrap())
@@ -6876,6 +6891,11 @@ fn new_design_rename_delete_and_select_unused() {
     assert_eq!(spec(&s, id).series_markers, [Some("Dot".to_string()), Some("Dot".to_string())]);
     assert!(s.execute("graph.design", &json!({"rename": "Dot", "to": "New Design 2"})).is_err(), "taken");
     assert!(s.execute("graph.design", &json!({"rename": "Nope", "to": "X"})).is_err());
+    // Renaming a design to its own name succeeds and records no undo step.
+    let (steps, designs) = (s.doc().unwrap().history.undo.len(), s.execute("graph.design", &json!({})).unwrap()["designs"].clone());
+    assert_eq!(s.execute("graph.design", &json!({"rename": "Dot", "to": "Dot"})).unwrap()["name"], "Dot");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["designs"], designs);
     // Delete several at once.
     s.execute("graph.design", &json!({"delete": ["Dot", "New Design 2"]})).unwrap();
     assert_eq!(s.execute("graph.design", &json!({})).unwrap()["designs"], json!([]));
@@ -6912,11 +6932,11 @@ fn one_series(s: &mut Session, ty: &str, values: &[f64]) -> NodeId {
 }
 
 /// The bounds of the backmost object (the frame) of each copy of a design inside `n`, a column drawn with it.
-fn frames(n: &vectorcraft_doc::Node) -> Vec<vectorcraft_geom::Rect> {
+fn frames(n: &vectorcraft_doc::Node) -> Vec<craft_geom::Rect> {
     n.children().unwrap().iter().filter_map(|c| c.children()?.first()?.geometric_bounds()).collect()
 }
 
-fn near(a: vectorcraft_geom::Rect, b: [f64; 4]) -> bool {
+fn near(a: craft_geom::Rect, b: [f64; 4]) -> bool {
     [a.x0 - b[0], a.y0 - b[1], a.x1 - b[2], a.y1 - b[3]].iter().all(|d| d.abs() < 1e-6)
 }
 
@@ -6944,7 +6964,7 @@ fn a_repeating_column_design_stacks_a_copy_per_ten_and_chops_or_scales_the_last(
     assert!(clip.x0 <= copy.x0 && clip.x1 >= copy.x1 && clip.y1 >= copy.y1 && copy.x0 < plain.x0, "{clip:?} {copy:?}");
     // Nor is the brush art of a brushed path inside a group of the design.
     let mut d = vectorcraft_doc::Document::new(800.0, 800.0);
-    let square = |x0: f64, x1: f64| vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x0, 0.0, x1, 10.0));
+    let square = |x0: f64, x1: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, 0.0, x1, 10.0));
     let frame = vectorcraft_doc::Node::path(d.alloc_id(), square(0.0, 10.0), vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0));
     let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
     for item in &mut look.items {
@@ -7157,7 +7177,16 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
     let mut d = (*s.doc().unwrap().doc).clone();
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
-    assert!(s0.children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    let marks = s0.children().unwrap();
+    assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 8.0)).count(), 1, "a default square as the legend swatch");
+    let columns: Vec<_> = marks.iter().filter(|n| !sized(n, 8.0)).collect();
+    assert_eq!(columns.len(), 1, "one plain column for the one value");
+    let bounds = columns[0].geometric_bounds();
+    let height = bounds.map(|b| b.height());
+    assert!(height.is_some_and(|h| (h - 140.0).abs() < 1e-6), "the column has the value's height: {height:?}");
+    let rectangle = bounds.map(craft_geom::shapes::rectangle);
+    assert!(matches!(&columns[0].kind, NodeKind::Path { path, .. } if Some(path) == rectangle.as_ref()), "the plain column is a rectangle");
     // Columns of 0 on a value axis from 10,000 to 10,001 run 2,000,000 points from the clamped zero line: a copy each
     // 0.1 is past the budget too.
     let far = one_series(&mut s, "column", &[0.0, 0.0]);
@@ -7180,14 +7209,14 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
 /// A column design with totals: a 10 × 10 rectangle at the back, type "%31" set from 2 points above its top, and a
 /// group of type "Votes" inside it and type "%02 and %00" set from 4 points below it, with a horizontal guide line 5
 /// points from the top when `guide`, saved as `name`. Returns the points the two totals are set from.
-fn save_totals_design(s: &mut Session, name: &str, guide: bool) -> [vectorcraft_geom::Point; 2] {
+fn save_totals_design(s: &mut Session, name: &str, guide: bool) -> [craft_geom::Point; 2] {
     let id_of = |v: serde_json::Value| v["id"].as_u64().unwrap();
     let frame = id_of(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap());
     let above = id_of(s.execute("text.create", &json!({"x": 600, "y": 598, "text": "%31", "size": 4})).unwrap());
     let votes = id_of(s.execute("text.create", &json!({"x": 601, "y": 606, "text": "Votes", "size": 3})).unwrap());
     let below = id_of(s.execute("text.create", &json!({"x": 600, "y": 614, "text": "%02 and %00", "size": 4})).unwrap());
     let origin = |s: &Session, id: u64| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.xf * vectorcraft_geom::Point::ZERO,
+        NodeKind::Text(t) => t.xf * craft_geom::Point::ZERO,
         k => panic!("type: {k:?}"),
     };
     let points = [origin(s, above), origin(s, below)];
@@ -7217,21 +7246,21 @@ fn texts_in(n: &vectorcraft_doc::Node) -> Vec<String> {
 }
 
 /// The type among `nodes`, each as its text and the point it is set from; each must be type at its own size.
-fn totals_of(nodes: &[std::sync::Arc<vectorcraft_doc::Node>]) -> Vec<(String, vectorcraft_geom::Point)> {
+fn totals_of(nodes: &[std::sync::Arc<vectorcraft_doc::Node>]) -> Vec<(String, craft_geom::Point)> {
     nodes
         .iter()
         .map(|n| match &n.kind {
             NodeKind::Text(t) => {
                 let [a, b, c, d, x, y] = t.xf.as_coeffs();
                 assert_eq!([a, b, c, d], [1.0, 0.0, 0.0, 1.0], "a total keeps its size: {:?}", t.xf);
-                (t.plain_text(), vectorcraft_geom::Point::new(x, y))
+                (t.plain_text(), craft_geom::Point::new(x, y))
             }
             k => panic!("a total: {k:?}"),
         })
         .collect()
 }
 
-fn close(a: vectorcraft_geom::Point, b: vectorcraft_geom::Point) -> bool {
+fn close(a: craft_geom::Point, b: craft_geom::Point) -> bool {
     (a - b).hypot() < 1e-6
 }
 
@@ -7250,7 +7279,7 @@ fn column_design_totals_show_each_columns_value_at_their_own_size() {
             assert_eq!(texts_in(&children[0]), ["Votes"]);
             let frame = frames(column)[0];
             let (sx, sy) = (frame.width() / 10.0, frame.height() / 10.0);
-            let at = |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(frame.x0 + (p.x - 600.0) * sx, frame.y0 + (p.y - 600.0) * sy);
+            let at = |p: craft_geom::Point| craft_geom::Point::new(frame.x0 + (p.x - 600.0) * sx, frame.y0 + (p.y - 600.0) * sy);
             let totals = totals_of(&children[1..]);
             assert_eq!(totals.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), want);
             // Each set from where the design's copy puts the point it was set from.
@@ -7272,7 +7301,7 @@ fn column_design_totals_show_each_columns_value_at_their_own_size() {
     let bar = series_parts(&s, bars, 0)[0].clone();
     let frame = frames(&bar)[0];
     let (sx, sy) = (frame.width() / 10.0, frame.height() / 10.0);
-    let at = |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(frame.x0 + (p.x - 600.0) * sx, frame.y0 + (p.y - 600.0) * sy);
+    let at = |p: craft_geom::Point| craft_geom::Point::new(frame.x0 + (p.x - 600.0) * sx, frame.y0 + (p.y - 600.0) * sy);
     let totals = totals_of(&bar.children().unwrap()[1..]);
     assert_eq!(totals.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["-015.0", "-15.00 and -15"]);
     assert!((frame.x1 - 250.0).abs() < 1e-6 && close(totals[0].1, at(above)) && close(totals[1].1, at(below)), "{totals:?} {frame:?}");
@@ -7309,7 +7338,7 @@ fn a_repeating_design_shows_its_totals_once_at_the_value_end_and_a_sliding_one_b
     assert!(children[..4].iter().all(|c| texts_in(c) == ["Votes"]));
     // Set as in a whole copy that ends at the value: 40 points tall from y 160, as wide as the column.
     let sx = plain.width() / 10.0;
-    let at = |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(plain.x0 + (p.x - 600.0) * sx, 160.0 + (p.y - 600.0) * 4.0);
+    let at = |p: craft_geom::Point| craft_geom::Point::new(plain.x0 + (p.x - 600.0) * sx, 160.0 + (p.y - 600.0) * 4.0);
     let totals = totals_of(&children[4..]);
     assert_eq!(totals.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["035.0", "35.00 and 35"]);
     assert!(close(totals[0].1, at(above)) && close(totals[1].1, at(below)), "{totals:?}");
@@ -7321,17 +7350,17 @@ fn a_repeating_design_shows_its_totals_once_at_the_value_end_and_a_sliding_one_b
     assert_eq!(children.len(), 4, "two halves and two totals: {children:?}");
     let k = (140.0 - 5.0 * sx) / 5.0;
     let totals = totals_of(&children[2..]);
-    let kept = vectorcraft_geom::Point::new(plain.x0 + (above.x - 600.0) * sx, 160.0 + (above.y - 600.0) * sx);
-    let stretched = vectorcraft_geom::Point::new(plain.x0 + (below.x - 600.0) * sx, 300.0 + (below.y - 610.0) * k);
+    let kept = craft_geom::Point::new(plain.x0 + (above.x - 600.0) * sx, 160.0 + (above.y - 600.0) * sx);
+    let stretched = craft_geom::Point::new(plain.x0 + (below.x - 600.0) * sx, 300.0 + (below.y - 610.0) * k);
     assert!(close(totals[0].1, kept) && close(totals[1].1, stretched), "{totals:?} {kept:?} {stretched:?}");
     // A total's pattern fill moves with it.
     let mut d = vectorcraft_doc::Document::new(800.0, 800.0);
-    let square = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let frame = vectorcraft_doc::Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0));
-    let origin = vectorcraft_geom::Point::new(0.0, -2.0);
+    let origin = craft_geom::Point::new(0.0, -2.0);
     let t = vectorcraft_doc::TextObject::point(origin, "%00", CharStyle::default());
     let mut total = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
-    let dots = Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let dots = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
     total.appearance = vectorcraft_doc::Appearance::basic(dots, Paint::None, 0.0).into();
     let art = vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(frame), std::sync::Arc::new(total)]);
     d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Dotted".into(), art: std::sync::Arc::new(art) });
@@ -7467,7 +7496,7 @@ fn totals_take_their_places_from_the_two_digits_after_the_percent_sign() {
     }
     // Each `%` and two digits, left to right; any other `%` stays.
     let style = CharStyle::default;
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "%31 and %%12, %1x, 50%", style());
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "%31 and %%12, %1x, 50%", style());
     assert!(super::fill_totals(&mut t, 7.25));
     assert_eq!(t.plain_text(), "007.3 and %7.25, %1x, 50%");
     // A total split between two runs takes the style of its `%`.
@@ -7476,7 +7505,7 @@ fn totals_take_their_places_from_the_two_digits_after_the_percent_sign() {
     assert!(super::fill_totals(&mut t, 7.25));
     assert_eq!(t.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect::<Vec<_>>(), [("a 007.3", 10.0), (" b", 20.0)]);
     // Type without a total is left as it is.
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "Votes: 50%", style());
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Votes: 50%", style());
     assert!(!super::fill_totals(&mut t, 7.25));
     assert_eq!(t.plain_text(), "Votes: 50%");
 }
@@ -7840,7 +7869,9 @@ fn the_legend_across_top_keeps_above_labels_over_the_plot() {
     let n = s.doc().unwrap().doc.node(col).unwrap().clone();
     let texts: Vec<_> = group(&n, "Legend").children().unwrap().iter().filter_map(|c| c.geometric_bounds()).collect();
     let last_row = texts.iter().map(|b| b.y0).fold(f64::MIN, f64::max);
-    assert!(texts.iter().filter(|b| b.y0 < last_row - 1e-6).all(|b| b.x1 <= 400.0 + 1e-6), "{texts:?}");
+    let above: Vec<_> = texts.iter().filter(|b| b.y0 < last_row - 1e-6).collect();
+    assert!(!above.is_empty(), "the legend takes more than one row: {texts:?}");
+    assert!(above.iter().all(|b| b.x1 <= 400.0 + 1e-6), "{texts:?}");
 }
 
 #[test]
@@ -8024,6 +8055,7 @@ fn formatting_the_whole_graphs_text_survives_it_being_drawn_again() {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute("text.setStyle", &json!({"size": 12})).unwrap();
     let looks = label_looks(&mut s, id);
+    assert!(!looks.is_empty());
     assert!(looks.iter().all(|(_, size, _)| (*size - 12.0).abs() < 1e-6), "{looks:?}");
     let g = spec(&s, id);
     assert!(g.label_styles.values.is_some() && g.label_styles.categories.is_some() && g.label_styles.legend.is_some());
@@ -8318,9 +8350,9 @@ fn a_graph_saved_with_only_its_whole_bounds_and_left_with_a_line_keeps_its_plot(
 /// clip does not change them; a clipping group whose clip is type is measured on its other art.
 #[test]
 fn a_clipping_group_holding_type_is_measured_on_its_clip() {
+    use craft_geom::Affine;
     use std::sync::Arc;
     use vectorcraft_doc::graph::graph_art_without_type as measure;
-    use vectorcraft_geom::Affine;
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
     let id = graph(&mut s, "column");
@@ -8369,7 +8401,7 @@ fn a_graph_whose_art_without_type_kept_no_width_still_follows_a_move() {
     let rect = spec(&s, id).rect;
     let mut flat = spec(&s, id);
     let art = flat.placed_art.unwrap();
-    flat.placed_art = Some(vectorcraft_geom::Rect::new(art.x0, art.y0, art.x0, art.y1));
+    flat.placed_art = Some(craft_geom::Rect::new(art.x0, art.y0, art.x0, art.y1));
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().extras_mut().graph = Some(Box::new(flat));
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute("object.move", &json!({"dx": 25, "dy": 5})).unwrap();
@@ -9145,10 +9177,13 @@ fn line_look(n: &vectorcraft_doc::Node) -> (String, f64, f32) {
     (stroke, n.appearance.stroke_width(), n.opacity)
 }
 
-/// The looks of graph `id`'s lines after it is drawn again.
+/// The looks of graph `id`'s lines after it is drawn again: more than three (a radar graph's
+/// three spokes come first, then its rings).
 fn redrawn_line_looks(s: &mut Session, id: NodeId) -> Vec<(String, f64, f32)> {
     s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
-    line_nodes(s, id).iter().map(line_look).collect()
+    let looks: Vec<_> = line_nodes(s, id).iter().map(line_look).collect();
+    assert!(looks.len() > 3, "the graph is drawn with its lines: {looks:?}");
+    looks
 }
 
 /// A stroke, a weight, no stroke or an opacity given to one axis line is kept for every axis line and tick mark when the
@@ -10253,6 +10288,60 @@ fn a_color_mode_change_keeps_the_default_legend_fill_of_other_graphs() {
         assert_eq!(after.legend.as_ref().map(|st| st.fill.clone()), Some(black), "{kind}: {after:?}");
         assert!(!after.legend_fill_set && !after.legend_fill_is_own(), "{kind}: still the default: {after:?}");
     }
+}
+
+/// Past the limit on wedge measurements, a legend label of a pie with Legends in Wedges takes the contrast most of the
+/// wedges of its series show: dark when 2 of its 3 wedges are dark, light when 1 of its 3 is.
+#[test]
+fn past_the_wedge_limit_a_legend_label_takes_the_contrast_most_of_its_wedges_show() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "pie", ",a,b\nP1,1,2\nP2,1,2\nP3,1,2");
+    s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+    // The first two wedges of series a are dark and the third light; only the first wedge of series b is dark.
+    let wedge_ids = |s: &Session, index: u32| -> Vec<NodeId> {
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let mut ids = vec![];
+        series(&n, index).walk(&mut |m| {
+            if matches!(m.kind, NodeKind::Path { .. }) {
+                ids.push(m.id);
+            }
+        });
+        ids
+    };
+    let (a, b) = (wedge_ids(&s, 0), wedge_ids(&s, 1));
+    assert_eq!((a.len(), b.len()), (3, 3), "one wedge of each series in each of the 3 pies");
+    s.edit("shade", |d, _| {
+        for (ids, darks) in [(&a, 2), (&b, 1)] {
+            for (i, w) in ids.iter().enumerate() {
+                let color = if i < darks { vectorcraft_color::Color::BLACK } else { vectorcraft_color::Color::WHITE };
+                d.node_mut(*w).unwrap().appearance.set_fill(Paint::solid(color));
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let g = spec(&s, id);
+    let label = |text: &str| -> Vec<NodeId> {
+        group(&n, "Legend")
+            .children()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(&c.kind, NodeKind::Text(t) if t.plain_text() == text))
+            .map(|c| c.id)
+            .collect()
+    };
+    let (label_a, label_b) = (label("a"), label("b"));
+    assert!(!label_a.is_empty() && !label_b.is_empty(), "the legend labels a and b");
+    let measured = super::legend_on_dark(&n, &g);
+    super::WEDGE_BUDGET.with(|b| b.set(0));
+    let past = super::legend_on_dark(&n, &g);
+    super::WEDGE_BUDGET.with(|b| b.set(1 << 20));
+    let on_dark = |map: &std::collections::HashMap<NodeId, bool>, ids: &[NodeId]| -> Vec<bool> { ids.iter().map(|i| map[i]).collect() };
+    assert!(on_dark(&measured, &label_a).contains(&false), "measured: a label of a sits on its light wedge: {measured:?}");
+    assert!(on_dark(&past, &label_a).iter().all(|d| *d), "past the limit: 2 of 3 dark gives dark: {past:?}");
+    assert!(on_dark(&past, &label_b).iter().all(|d| !*d), "past the limit: 1 of 3 dark gives light: {past:?}");
 }
 
 #[test]
