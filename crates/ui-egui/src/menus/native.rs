@@ -38,11 +38,13 @@ pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// What the native menu may run this frame. Text editing is on while a text field or the Type tool has the keys; a
-/// focused control that types no text (a document tab, a button) leaves it off, so the menus' key equivalents and
-/// clicks reach the app's shortcuts as they do with nothing focused.
+/// What the native menu may run this frame. File dialogs and app dialogs that take the keyboard block menu commands.
+/// A text field or the Type tool can take the keyboard. A focused document tab or button leaves it to the window.
 pub(crate) fn gate(app: &VectorcraftApp, ctx: &egui::Context) -> Gate {
-    Gate::default().modal(app.file_dialog_open()).recording_shortcut(recording_shortcut(app)).text_editing(crate::shortcuts::text_has_keys(app, ctx))
+    Gate::default()
+        .modal(app.file_dialog_open() || app.dialog_has_keys())
+        .recording_shortcut(recording_shortcut(app))
+        .text_editing(crate::shortcuts::text_has_keys(app, ctx))
 }
 
 /// Once per frame, after the UI: bring the native menu up to date. A frame with a click away from

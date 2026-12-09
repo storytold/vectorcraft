@@ -76,6 +76,20 @@ fn the_native_menu_gate_counts_text_fields_not_tabs() {
     assert!(editing(&p), "a focused text field is text editing");
 }
 
+#[test]
+fn a_modal_dialog_blocks_undo_in_the_native_menu() {
+    let mut app = crate::testing::windowed(two_docs());
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let undo = craft::keymap::CommandRef::new("edit.undo");
+    assert!(crate::menus::native::gate(&app, &ctx).allows_command(&undo));
+
+    crate::dialogs::confirm::tell(&mut app, "Test dialog", "");
+    assert!(app.dialog_has_keys());
+    let gate = crate::menus::native::gate(&app, &ctx);
+    assert!(!gate.text_editing);
+    assert!(!gate.allows_command(&undo));
+}
+
 /// A dimmed command's shortcut says why it can't run while an icon column's flyout shows a panel, as it does with
 /// the flyout closed.
 #[test]
@@ -83,7 +97,7 @@ fn a_dimmed_shortcut_says_why_with_a_panel_flyout_showing() {
     let mut app = crate::testing::windowed(two_docs());
     let ctx = app.ui_ctx.clone().expect("a window");
     let mut time = 0.0;
-    let mut frame = move |app: &mut VectorcraftApp, events: Vec<Event>| {
+    let mut frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
         time += 0.05;
         crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), events, ..Default::default() });
     };
@@ -105,6 +119,7 @@ fn a_dimmed_shortcut_says_why_with_a_panel_flyout_showing() {
     }
     assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout shows the panel");
     assert!(app.any_dialog_open() && !app.dialog_has_keys(), "the flyout is a popup that leaves the keys to the window");
+    assert!(crate::menus::native::gate(&app, &ctx).allows_command(&craft::keymap::CommandRef::new("edit.undo")));
     assert_eq!(group(&mut app, &mut frame), closed);
     assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stayed open");
 }
