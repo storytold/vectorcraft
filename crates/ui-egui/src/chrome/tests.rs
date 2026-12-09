@@ -3817,6 +3817,69 @@ fn stroke_link_popovers_are_a_dock_column_wide() {
     }
 }
 
+/// The popover a Fill or Stroke chip opens, found by the chip's name.
+fn paint_chip_popover(bar: &Shown, chip: &str) -> Option<Target> {
+    bar.fixture.by_role(Role::DIALOG).into_iter().find(|t| bar.tree().name_of(t.node) == Some(chip))
+}
+
+/// Shows the Fill and Stroke chips that `draw` lays out, with one rectangle selected, and checks that a second click
+/// on a chip closes the popover the first click opened, that a Shift-click switches the open popover to the color
+/// mixer and a second Shift-click closes it (#11338), and, where the chips sit `beside` each other so that the open
+/// popover leaves the other chip uncovered, that a click on the other chip moves the popover there.
+fn check_paint_chips_toggle(draw: impl FnMut(&mut crate::VectorcraftApp, &mut egui::Ui) + 'static, place: &str, beside: bool) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 900.0), draw);
+    bar.settle();
+    for (chip, other) in [("Fill", "Stroke"), ("Stroke", "Fill")] {
+        assert!(paint_chip_popover(&bar, chip).is_none(), "{place} {chip}: starts closed");
+        bar.click(chip).settle();
+        assert!(paint_chip_popover(&bar, chip).is_some(), "{place} {chip}: a click opens the popover: {:?}", bar.names());
+        bar.click(chip).advance(1.0).settle();
+        assert!(paint_chip_popover(&bar, chip).is_none(), "{place} {chip}: a second click closes the popover");
+        if !beside {
+            continue;
+        }
+        bar.click(chip).settle();
+        assert!(paint_chip_popover(&bar, chip).is_some(), "{place} {chip}: a third click opens it again");
+        bar.click(other).advance(1.0).settle();
+        assert!(
+            paint_chip_popover(&bar, other).is_some() && paint_chip_popover(&bar, chip).is_none(),
+            "{place} {chip}: a click on {other} moves the popover there"
+        );
+        bar.click(other).advance(1.0).settle();
+        assert!(paint_chip_popover(&bar, other).is_none(), "{place} {other}: a second click closes the moved popover");
+    }
+    // The mixer adds a Panel menu button of its own beside the ones the bar or panel already shows.
+    let menus = |bar: &Shown| bar.tree().keys().into_iter().filter(|k| bar.tree().name_of(*k) == Some("Panel menu")).count();
+    let closed = menus(&bar);
+    let mixer_menu = |bar: &Shown| menus(bar) > closed;
+    bar.click("Fill").settle();
+    assert!(!mixer_menu(&bar), "{place}: a plain click opens the swatches");
+    bar.fixture.hold(egui::Modifiers::SHIFT);
+    bar.click("Fill").settle();
+    assert!(paint_chip_popover(&bar, "Fill").is_some() && mixer_menu(&bar), "{place}: a Shift-click switches the open popover to the mixer");
+    bar.click("Fill").advance(1.0).settle();
+    bar.fixture.hold(egui::Modifiers::NONE);
+    assert!(paint_chip_popover(&bar, "Fill").is_none(), "{place}: a second Shift-click closes the mixer");
+}
+
+/// A second click on the Control bar's Fill or Stroke chip closes the popover the first click opened.
+#[test]
+fn control_bar_paint_chips_close_their_popover_on_a_second_click() {
+    check_paint_chips_toggle(super::control_bar, "Control bar", true);
+}
+
+/// A second click on the Properties panel's Fill or Stroke chip closes the popover the first click opened. The chips
+/// sit in rows one above the other, so the Fill popover covers the Stroke chip.
+#[test]
+fn properties_paint_chips_close_their_popover_on_a_second_click() {
+    check_paint_chips_toggle(crate::panels::properties::show, "Properties", false);
+}
+
 /// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
 /// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1700 points it
 /// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
