@@ -2666,6 +2666,7 @@ axis	Both	Και τα δύο
 @msg	a drag or an undo group is open; finish it before running a script	είναι ανοιχτή μια μεταφορά ή ομάδα αναίρεσης· ολοκληρώστε την πριν εκτελέσετε σενάριο
 @msg	the script left a document that cannot be kept	το σενάριο άφησε ένα έγγραφο που δεν μπορεί να διατηρηθεί
 @msg	the script is no longer in the Scripts folder	το σενάριο δεν βρίσκεται πλέον στον φάκελο Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Το σενάριο ζητά να απενεργοποιηθεί η προειδοποίηση που εμφανίζεται πριν εκτελεστεί ένα σενάριο που επιλέχθηκε με Αρχείο › Δέσμες ενεργειών › Άλλο σενάριο… Τα σενάρια που θα επιλεγούν αργότερα θα εκτελούνται τότε χωρίς αυτήν. Να απενεργοποιηθεί η προειδοποίηση;
 	Some scripts were not listed	Ορισμένα σενάρια δεν εμφανίζονται στη λίστα
 	The Scripts folder cannot be read	Δεν είναι δυνατή η ανάγνωση του φακέλου Scripts
 	Loading scripts…	Φόρτωση σεναρίων…
@@ -2811,6 +2812,8 @@ liquify-list-end	{0}, {1}	{0} και {1}
 @msg	there is no script engine named {name}	δεν υπάρχει μηχανή σεναρίων με όνομα {name}
 @msg	`answers` must be a list of answers	το `answers` πρέπει να είναι λίστα απαντήσεων
 @msg	`answers` has more than {MAX_ANSWERS} answers	το `answers` έχει περισσότερες από {MAX_ANSWERS} απαντήσεις
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	ήδη περιμένουν {MAX_WAITING} συμβάντα παλετών σεναρίων· αυτό δεν κρατήθηκε
+@msg	The list's items changed before the choice was taken	Τα στοιχεία της λίστας άλλαξαν πριν ληφθεί η επιλογή
 @msg	`answers` is larger than 1 MiB	το `answers` είναι μεγαλύτερο από 1 MiB
 @msg	`answers[{i}]` {e}	το `answers[{i}]` {e}
 @msg	must be an object with `kind` and `value`	πρέπει να είναι αντικείμενο με `kind` και `value`
@@ -3612,6 +3615,9 @@ theme	Appearance	Εμφάνιση
 	No CSS	Δεν υπάρχει CSS
 	No document open.	Δεν υπάρχει ανοιχτό έγγραφο.
 	No filter plug-ins installed	Δεν έχουν εγκατασταθεί πρόσθετα φίλτρων
+	No panel plug-ins installed	Δεν έχουν εγκατασταθεί πρόσθετα πινάκων
+	This plug-in is no longer installed.	Αυτό το πρόσθετο δεν είναι πλέον εγκατεστημένο.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	Το αρχείο είναι μεγαλύτερο από 4 MiB, το μέγιστο που δέχεται ένας πίνακας προσθέτου.
 	No fonts are available.	Δεν υπάρχουν διαθέσιμες γραμματοσειρές.
 	No gradient swatches	Δεν υπάρχουν δείγματα ντεγκραντέ
 	No graphic styles	Δεν υπάρχουν στυλ γραφικών
@@ -3820,6 +3826,8 @@ theme	Appearance	Εμφάνιση
 	Append adds the default set after the current sets instead.	Η Προσάρτηση προσθέτει αντί γι’ αυτό το προεπιλεγμένο σύνολο μετά τα τρέχοντα σύνολα.
 	Append	Προσάρτηση
 	Plug-in Info	Πληροφορίες προσθέτου
+	Plug-in Panel	Πίνακας προσθέτου
+	Plug-in Panel Event	Συμβάν πίνακα προσθέτου
 	Plug-in…	Πρόσθετο…
 	Point Text Objects	Αντικείμενα κειμένου σημείου
 	Points: clicks add free points	Σημεία: τα κλικ προσθέτουν ελεύθερα σημεία

@@ -183,7 +183,7 @@
 //! (gradients that dither are written without dither's noise, Perceptual gradients and gradients
 //! mixed around the hue wheel as the stops on their curve in process colors, at most 256, and
 //! gradient stops linked to global process colors as their colors), pattern fills whose tiles aren't a grid, whose art reaches past
-//! the tile or is painted with patterns, and pattern fills in symbols, as their tiles cut
+//! the tile or is painted with patterns, and pattern fills in large-canvas symbols, as their tiles cut
 //! to the shape, clipping groups and clipping layers whose clipping object isn't a path,
 //! and the clipping groups inside them, as their art cut to that object (its fill cut too, its
 //! stroke not; an image in a clipping group of the region it is cut to), images that can't be
@@ -220,14 +220,14 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::{Document, Node, Unit};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_pdf::PrivateData;
 
 use crate::ps;
 
 mod writer;
-pub(crate) use writer::{DYNAMIC_KEY, OVERRIDES_KEY, hex_decode};
+pub(crate) use writer::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 
 use writer::Writer;
 

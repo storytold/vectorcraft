@@ -560,7 +560,7 @@ fn a_brush_dragged_onto_another_of_its_type_moves_before_it() {
 /// and those of them that are Pinstripes blue.
 fn pixels(doc: &Document, def: &Value) -> (usize, usize) {
     let preview = preview_doc(doc, def, 80.0, 40.0).expect("a preview");
-    let img = vectorcraft_render::Renderer::new().render_region(&preview, vectorcraft_geom::Rect::new(0.0, 0.0, 80.0, 40.0), 2.0, false);
+    let img = vectorcraft_render::Renderer::new().render_region(&preview, craft_geom::Rect::new(0.0, 0.0, 80.0, 40.0), 2.0, false);
     let painted: Vec<&[u8; 4]> = img.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).collect();
     let blue = painted.iter().filter(|p| p[2] > 170 && p[0] < 90 && (100..160).contains(&p[1])).count();
     (painted.len(), blue)
@@ -579,7 +579,7 @@ fn library_brush_previews_show_the_patterns_their_art_uses() {
     assert_eq!(blue, 0, "without the pattern: {painted} painted");
     // A square tile still shows a stroke.
     let square = preview_doc(&lib.doc, &def, 40.0, 40.0).unwrap();
-    let img = vectorcraft_render::Renderer::new().render_region(&square, vectorcraft_geom::Rect::new(0.0, 0.0, 40.0, 40.0), 2.0, false);
+    let img = vectorcraft_render::Renderer::new().render_region(&square, craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0), 2.0, false);
     assert!(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 200));
 }
 
@@ -622,8 +622,7 @@ fn previews_render_again_only_when_what_they_show_changes() {
         .session
         .edit("Pattern", |d, _| {
             let p = d.patterns.iter_mut().find(|p| p.name == "Pinstripes").unwrap();
-            let dot =
-                Node::path(NodeId(0), vectorcraft_geom::shapes::ellipse(vectorcraft_geom::Rect::new(0.0, 0.0, 3.0, 3.0)), Appearance::default_art());
+            let dot = Node::path(NodeId(0), craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 3.0, 3.0)), Appearance::default_art());
             p.art = vec![std::sync::Arc::new(dot)];
             Ok(())
         })
@@ -765,16 +764,13 @@ fn previews_follow_the_swatches_images_and_pattern_options_their_art_uses() {
     let wave = lib.brush("Wave").unwrap().clone();
     let striped = lib.brush("Striped Ribbon").unwrap().art()[0].clone();
     let ink = Paint::Solid { color: Color::BLACK, swatch: Some("Ink".into()), tint: 1.0 };
-    let inked = Node::path(
-        NodeId(0),
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)),
-        Appearance::basic(ink, Paint::None, 0.0),
-    );
+    let inked =
+        Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)), Appearance::basic(ink, Paint::None, 0.0));
     let im = ImageObject {
         key: "pic".into(),
         width: 4,
         height: 4,
-        xf: vectorcraft_geom::Affine::scale(5.0),
+        xf: craft_geom::Affine::scale(5.0),
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -789,7 +785,7 @@ fn previews_follow_the_swatches_images_and_pattern_options_their_art_uses() {
     faded_paint.swatch = Some("Fade".into());
     let faded = Node::path(
         NodeId(0),
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)),
         Appearance::basic(Paint::Gradient(Box::new(faded_paint)), Paint::None, 0.0),
     );
     app.session

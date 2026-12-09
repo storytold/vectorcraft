@@ -11,10 +11,10 @@ use craft::ui::contract::{
     Common, Component, Cx, DragPreview, DropMark, DropTarget, ListDrag, MeasureCx, OsFiles, Pointer as _, Props, Role, Show as _,
 };
 use craft::ui::style::{ComponentStyle, StyleCx};
+use craft_geom::Point;
 use egui::{Pos2, Rect, Response, Ui, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::Point;
 
 use super::BodyKind;
 use super::outline::{hit_at, hit_with};
@@ -213,16 +213,11 @@ impl Component for CanvasDrops<'_> {
 /// the carry it catches: the pane's area is noted instead.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKind) {
     let rect = ui.max_rect();
-    if kind == BodyKind::Pane {
-        if let Some(later) = &mut app.canvas.panes.drops {
-            later.push((win, rect, ui.layer_id()));
-            return;
-        }
-        // A pane outside Tile (a floating window's, the main window's while the current window floats), as shown: a
-        // measuring run's area is not where it draws.
-        if !craft::ui::runtime::measure::active(ui.ctx()) {
-            app.canvas.windows.noted.push((win, rect));
-        }
+    if kind == BodyKind::Pane
+        && let Some(later) = &mut app.canvas.panes.drops
+    {
+        later.push((win, rect, ui.layer_id()));
+        return;
     }
     let view = match kind {
         BodyKind::Live => app.canvas_view(),
@@ -230,7 +225,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
     };
     let (Some(view), Some((document, reverts))) = (view, app.session.documents().get(win.0).map(|d| (d.uid, d.reverts))) else { return };
     let contents = app.session.documents().iter().map(|d| (d.uid, d.reverts)).collect();
-    let sources = app.session.documents().iter().map(|d| (d.uid, d.revision)).chain(app.canvas.panes.released_from).collect();
+    let sources = app.session.documents().iter().map(|d| (d.uid, d.revision)).collect();
     // A tab rest leaves the art to the document it showed while that is the current one: any canvas or pane takes it
     // then, and nothing once that document was closed or left by other means.
     let current = app.session.active().map(|d| d.uid);
@@ -278,17 +273,6 @@ pub(crate) fn drop_on_pane(app: &mut VectorcraftApp, win: Win, drop: &Dropped) {
     if let Err(e) = result {
         app.status(e);
     }
-}
-
-/// Art carried off the canvas and released at `at` (screen) over a pane this pass noted, or a pane outside Tile the
-/// last frame drew (the front one first), in the frame the pointer reached it, before the pane could take it as a drop:
-/// the pane's window and the drop there.
-pub(crate) fn released_on_pane(app: &VectorcraftApp, art: CarriedArt, at: Pos2, op: DropOperation) -> Option<(Win, Dropped)> {
-    let outside = app.canvas.windows.last_noted.iter().rev();
-    let waiting = app.canvas.panes.drops.iter().flatten().rev().map(|(win, rect, _)| (*win, *rect));
-    let (win, rect) = outside.copied().chain(waiting).find(|(_, rect)| rect.contains(at))?;
-    let view = pane_view(app, win, rect)?;
-    Some((win, Dropped { payload: Payload::Art(art), at: view.to_doc(at), zoom: view.zoom, op }))
 }
 
 /// Starts carrying the art of a Selection, Direct Selection or Group Selection move that left the canvas, handing it
