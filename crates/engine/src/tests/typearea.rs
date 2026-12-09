@@ -766,3 +766,34 @@ fn text_scale_bake_keeps_the_drawn_rounded_frame() {
         assert!(near(old.p, new.p) && near(old.h_in, new.h_in) && near(old.h_out, new.h_out));
     }
 }
+
+#[test]
+fn text_frame_radius_command_uses_document_points_after_scaling() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[id]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200, "origin": [0, 0]})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 10})).unwrap();
+    let st = s.doc().unwrap();
+    let radius = LiveCorners::of(st.doc.node(id).unwrap()).unwrap().radius(0);
+    let scale = text(&s, id).xf.determinant().abs().sqrt();
+    assert!((radius * scale - 10.0).abs() < 1e-6);
+    let n = undo_len(&s);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 10})).unwrap();
+    assert_eq!(undo_len(&s), n);
+}
+
+#[test]
+fn recutting_text_corners_keeps_a_selected_straight_anchor() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0, "t": 0.5})).unwrap();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1], [0, 2]], "mode": "set"})).unwrap();
+    let midpoint = text(&s, id).area_frame().unwrap().subpaths[0].anchors[1].p;
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 10})).unwrap();
+    let st = s.doc().unwrap();
+    let frame = text(&s, id).area_frame().unwrap();
+    let selected = st.selection.anchors.get(&id).unwrap();
+    assert!(selected.iter().any(|(si, ai)| frame.subpaths.get(*si).and_then(|sp| sp.anchors.get(*ai)).is_some_and(|a| near(a.p, midpoint))));
+}

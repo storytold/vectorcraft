@@ -377,6 +377,8 @@ pub struct CornerDrag {
     dragging: bool,
     alt: bool,
     radius: f64,
+    /// The pressed text frame's conversion from local radius to document points.
+    radius_scale: f64,
     /// The pointer went past fully round: the dragged corner is at its largest radius.
     at_limit: bool,
     at: Point,
@@ -440,6 +442,15 @@ impl CornerDrag {
         let (mut widgets, p) = (CornerWidgets::for_tool(cx, any_path)?.with_frame_picks(cx.doc, frames), ev.pos);
         let widget = widgets.hit(p, cx.tol(5.0))?;
         let (radius, unpicked) = widgets.widget(widget.0, widget.1).map(|w| (w.radius, !w.picked))?;
+        let radius_scale = widgets
+            .paths
+            .get(widget.0)
+            .and_then(|path| cx.doc.node(path.id))
+            .and_then(|node| match &node.kind {
+                NodeKind::Text(t) => Some(t.xf.determinant().abs().sqrt()),
+                _ => None,
+            })
+            .unwrap_or(1.0);
         let frame_click = widgets.paths.get(widget.0).and_then(|path| {
             cx.doc.node(path.id).filter(|n| crate::select::is_area_type(n))?;
             let corner = path.widgets.get(widget.1)?.corner.index;
@@ -513,6 +524,7 @@ impl CornerDrag {
             dragging: false,
             alt: ev.mods.alt,
             radius,
+            radius_scale,
             at_limit: false,
             at: p,
             click,
@@ -597,16 +609,17 @@ impl CornerDrag {
     /// the arrows picked. An arrow press without a drag sends the kind alone, so the corners keep
     /// their own radii.
     fn preview(&self) -> Action {
+        let radius = self.radius * self.radius_scale;
         let p = match (self.dragging, self.kind) {
             (true, kind) => {
-                let mut p = self.widgets.command("radius", json!(self.radius));
+                let mut p = self.widgets.command("radius", json!(radius));
                 if let Some(k) = kind {
                     p["kind"] = json!(k);
                 }
                 p
             }
             (false, Some(k)) => self.widgets.command("kind", json!(k)),
-            (false, None) => self.widgets.command("radius", json!(self.radius)),
+            (false, None) => self.widgets.command("radius", json!(radius)),
         };
         Action::Preview("object.setLiveShape".into(), p)
     }
@@ -673,7 +686,7 @@ impl CornerDrag {
         }
         let mut out = vec![];
         if cx.measurement_labels {
-            out.push(Overlay::Measure { p: self.at, text: format!("Radius: {}", cx.len(self.radius)) });
+            out.push(Overlay::Measure { p: self.at, text: format!("Radius: {}", cx.len(self.radius * self.radius_scale)) });
         }
         if self.at_limit {
             out.push(Overlay::Path { path: self.corners_at_limit(), color: crate::builder::HIGHLIGHT_RED, width: 2.0, dashed: false });
