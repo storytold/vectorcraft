@@ -13,6 +13,76 @@ fn desktop_shell_reports_the_backend_selected_for_docking() {
     }
 }
 
+#[test]
+fn desktop_titlebar_at_start_respects_the_saved_opt_in() {
+    use craft::host::target::{Os, Runtime, WindowKind};
+    use craft::window::policy::{Desktop, DesktopKind, Frame, decide};
+    use serde_json::json;
+
+    for (backend, kind, ssd, desktop_default) in [
+        (Backend::X11, DesktopKind::Gnome, None, true),
+        (Backend::Wayland, DesktopKind::Gnome, Some(false), false),
+        (Backend::Wayland, DesktopKind::Kde, Some(true), true),
+        (Backend::Wayland, DesktopKind::Tiling, Some(true), true),
+    ] {
+        let desktop = Desktop { kind, ssd, gtk_theme: None, icon_theme: None };
+        let choose = |saved: &serde_json::Value, env| {
+            window_frame::startup_titlebar(
+                backend,
+                true,
+                |key| saved.get(key).cloned(),
+                |_| None,
+                |pref| decide(Os::Linux, Runtime::Native, backend, &desktop, WindowKind::Main, pref, env),
+            )
+        };
+        let (default, desktop_keeps_frame) = choose(&json!({}), None);
+        assert_eq!(matches!(default.frame, Frame::Native), desktop_default, "{desktop:?}");
+        assert_eq!(desktop_keeps_frame, desktop_default, "{desktop:?}");
+
+        let (opted_in, _) = choose(&json!({"appTitleBar": true}), None);
+        assert!(matches!(opted_in.frame, Frame::Integrated(_)), "{desktop:?}");
+        assert_eq!(opted_in.overridden, None, "the preference is not an environment override");
+
+        let (system, _) = choose(&json!({"systemTitleBar": true, "appTitleBar": true}), None);
+        assert_eq!(system.frame, Frame::Native, "{desktop:?}");
+        let (forced_app, _) = choose(&json!({"systemTitleBar": true}), Some("app"));
+        assert!(matches!(forced_app.frame, Frame::Integrated(_)), "{desktop:?}");
+        assert_eq!(forced_app.overridden, Some(true));
+        let (forced_desktop, _) = choose(&json!({"appTitleBar": true}), Some("desktop"));
+        assert_eq!(forced_desktop.frame, Frame::Native, "{desktop:?}");
+        assert_eq!(forced_desktop.overridden, Some(false));
+        let (unknown_override, _) = choose(&json!({"appTitleBar": "invalid"}), Some("unknown"));
+        assert_eq!(unknown_override, default, "invalid values fall back to the saved default");
+    }
+}
+
+#[test]
+fn desktop_titlebar_opt_in_keeps_caption_overrides_on_tiling_desktops() {
+    use craft::host::target::{Os, Runtime, WindowKind};
+    use craft::window::Button;
+    use craft::window::policy::{CaptionFamily, Desktop, DesktopKind, Frame, decide};
+
+    let backend = Backend::Wayland;
+    let desktop = Desktop { kind: DesktopKind::Tiling, ssd: Some(true), gtk_theme: None, icon_theme: None };
+    let (decision, _) = window_frame::startup_titlebar(
+        backend,
+        true,
+        |key| (key == "appTitleBar").then_some(serde_json::Value::Bool(true)),
+        |key| match key {
+            "VECTORCRAFT_CAPTION_STYLE" => Some("breeze".into()),
+            "CRAFT_CAPTION_STYLE" => Some("windows".into()),
+            "CRAFT_CAPTION_LAYOUT" => Some("close:maximize,minimize".into()),
+            _ => None,
+        },
+        |pref| decide(Os::Linux, Runtime::Native, backend, &desktop, WindowKind::Main, pref, None),
+    );
+    let Frame::Integrated(captions) = decision.frame else { panic!("the saved opt-in draws the title bar") };
+    assert_eq!(captions.family, CaptionFamily::Breeze);
+    assert_eq!(captions.layout.left, [Button::Close]);
+    assert_eq!(captions.layout.right, [Button::Maximize, Button::Minimize]);
+    assert_eq!(decision.overridden, None);
+}
+
 /// The main window's install spec hands each link the app opens to the link opener once: Help › Discord reaches it,
 /// and the window integration does not get the same request as well.
 #[test]
