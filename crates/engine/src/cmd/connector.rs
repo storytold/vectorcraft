@@ -147,3 +147,36 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document, selection: &Selecti
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connector_follows_its_bound_port_and_undo_restores_both() {
+        for route in ["straight", "curved", "elbow"] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+            let left = session.execute("shape.rectangle", &json!({"x": 80, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
+            let right = session.execute("shape.rectangle", &json!({"x": 340, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
+            let id = session
+                .execute(
+                    "connector.create",
+                    &json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}, "route": route}),
+                )
+                .unwrap()["id"]
+                .clone();
+            let query = json!({"id": id});
+            let before = session.execute("connector.get", &query).unwrap();
+            assert_eq!(before["points"], json!([[140.0, 130.0], [340.0, 130.0]]), "{route}");
+
+            session.execute("object.move", &json!({"ids": [left], "dx": 15, "dy": 20})).unwrap();
+            let moved = session.execute("connector.get", &query).unwrap();
+            assert_eq!(moved["points"], json!([[155.0, 150.0], [340.0, 130.0]]), "{route}");
+            assert_eq!((&moved["start"], &moved["end"]), (&before["start"], &before["end"]));
+
+            session.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(session.execute("connector.get", &query).unwrap(), before, "{route}");
+        }
+    }
+}
