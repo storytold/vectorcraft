@@ -1,5 +1,5 @@
 //! Tests for the ports a cut job is sent through, on what this computer has without a cutter: a
-//! file and a local socket.
+//! file, a local socket and, on Linux, a pseudo-terminal.
 
 use super::*;
 
@@ -8,19 +8,64 @@ fn one(address: &str) -> SocketAddr {
 }
 
 #[test]
-fn a_usb_device_of_any_vendor_in_the_machine_table_is_taken_as_a_cutter() {
-    let alpha = crate::machine("silhouette-cameo-5-alpha").and_then(|m| m.usb).map(|(vendor, _)| vendor);
-    assert_eq!(alpha, Some(0x3844));
-    assert!(is_usb_cutter(0x3844));
-    assert!(is_usb_cutter(USB_VENDOR));
-    assert!(!is_usb_cutter(0x1234));
+fn a_usb_device_with_the_ids_of_a_machine_in_the_table_is_taken_as_a_cutter() {
+    let alpha = crate::machine("silhouette-cameo-5-alpha").and_then(|m| m.usb);
+    assert_eq!(alpha, Some((0x3844, 0x0001)));
+    assert!(is_usb_cutter(0x3844, 0x0001));
+    assert!(is_usb_cutter(0x3844, 0x0002));
+    // Any device of Graphtec's vendor id is taken, listed or not.
+    assert!(is_usb_cutter(USB_VENDOR, 0x1137));
+    assert!(is_usb_cutter(USB_VENDOR, 0xffff));
+    assert!(!is_usb_cutter(0x1234, 0x0001));
 }
 
 #[test]
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos")))]
-fn usb_listing_and_sending_fail_with_unsupported_where_nusb_has_no_backend() {
-    assert_eq!(usb_cutters().map_err(|e| e.kind()), Err(io::ErrorKind::Unsupported));
-    assert_eq!(Connection::Usb { location: None }.open().err().map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
+fn a_usb_device_of_a_machine_vendor_with_an_unlisted_product_is_not_a_cutter() {
+    // A Roland DG or CAMEO 5 Alpha vendor id alone does not make a device a cutter: the
+    // maker's printers and scanners carry it too.
+    assert!(!is_usb_cutter(crate::ROLAND_USB_VENDOR, 0x0001));
+    assert!(!is_usb_cutter(0x3844, 0x0003));
+    // Every Roland machine in the table is still taken.
+    let roland: Vec<_> = crate::MACHINES.iter().filter_map(|m| m.usb).filter(|&(vendor, _)| vendor == crate::ROLAND_USB_VENDOR).collect();
+    assert!(!roland.is_empty());
+    for (vendor, product) in roland {
+        assert!(is_usb_cutter(vendor, product), "{vendor:04x}:{product:04x}");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+fn endpoint(address: u8, bulk: bool, out: bool) -> UsbEndpoint {
+    UsbEndpoint { address, bulk, out }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_usb_cutter_is_sent_to_through_its_first_bulk_endpoints() {
+    // An interrupt endpoint comes first, and a second bulk pair after the first.
+    let endpoints = [
+        endpoint(0x83, false, false),
+        endpoint(0x01, true, true),
+        endpoint(0x82, true, false),
+        endpoint(0x03, true, true),
+        endpoint(0x84, true, false),
+    ];
+    assert_eq!(bulk_pair(endpoints).unwrap(), (0x01, 0x82));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_usb_device_without_a_bulk_endpoint_each_way_is_refused() {
+    let no_in = [endpoint(0x01, true, true), endpoint(0x81, false, false)];
+    assert_eq!(bulk_pair(no_in).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    let no_out = [endpoint(0x81, true, false), endpoint(0x02, false, true)];
+    assert_eq!(bulk_pair(no_out).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    assert!(bulk_pair([]).is_err());
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_usb_location_is_the_bus_and_the_address() {
+    assert_eq!(usb_location(3, 12), "3-12");
 }
 
 #[test]
@@ -36,14 +81,60 @@ fn a_network_address_takes_the_raw_port_when_it_gives_none() {
 
 #[test]
 fn a_roland_usb_cutter_is_found_and_named_from_the_machine_table() {
-    assert!(is_usb_cutter(0x0b75));
-    assert!(is_usb_cutter(0x0b4d));
-    assert!(!is_usb_cutter(0x05ac));
+    assert!(is_usb_cutter(0x0b75, 0x017d));
+    assert!(is_usb_cutter(0x0b4d, 0x017d));
+    assert!(!is_usb_cutter(0x05ac, 0x017d));
     // A device that reports no product name takes the name of the machine with its ids.
     assert_eq!(usb_name(0x0b75, 0x017d, None), "Roland GX-24");
     assert_eq!(usb_name(0x0b75, 0x0163, Some("  ")), "Roland GX-640");
     assert_eq!(usb_name(0x0b75, 0x017d, Some("CAMM-1 GX-24")), "CAMM-1 GX-24");
     assert_eq!(usb_name(0x0b75, 0x0001, None), "0b75:0001");
+}
+
+/// A Silhouette CAMEO 4 and a Roland GX-24, both connected, the Silhouette found first.
+fn silhouette_and_roland() -> [(u16, u16, String); 2] {
+    [(0x0b4d, 0x1137, "1-4".to_string()), (0x0b75, 0x017d, "1-7".to_string())]
+}
+
+#[test]
+fn a_usb_send_with_no_cutter_chosen_goes_to_the_cutter_of_the_machine() {
+    assert_eq!(crate::machine("silhouette-cameo-4").and_then(|m| m.usb), Some((0x0b4d, 0x1137)));
+    assert_eq!(crate::machine("roland-gx-24").and_then(|m| m.usb), Some((0x0b75, 0x017d)));
+    // The Roland is found second, yet a Roland job goes to it, and a Silhouette job to the Silhouette.
+    assert_eq!(default_usb_cutter(Some("roland-gx-24"), silhouette_and_roland()).unwrap(), "1-7");
+    assert_eq!(default_usb_cutter(Some("silhouette-cameo-4"), silhouette_and_roland()).unwrap(), "1-4");
+    // A job for a machine with USB ids goes to the cutter with those ids only.
+    let e = default_usb_cutter(Some("roland-gx-640"), silhouette_and_roland()).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        e.to_string(),
+        "no cutter connected by USB matches the Roland GX-640: choose the cutter to send to (reopen Cut to list a cutter connected since it opened)"
+    );
+}
+
+#[test]
+fn a_usb_send_with_no_cutter_chosen_asks_for_it_when_the_machine_has_no_usb_ids() {
+    // An unlisted Graphtec device does not show which model it is, so a CE job is not sent to it.
+    let unlisted = [(0x0b4d, 0x2001, "1-4".to_string())];
+    assert!(crate::MACHINES.iter().all(|m| m.usb != Some((0x0b4d, 0x2001))), "the Graphtec ids must be unlisted");
+    for id in ["graphtec-ce6000-60", "gcc-expert-ii-24", "generic-hpgl"] {
+        let e = default_usb_cutter(Some(id), unlisted.clone()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{id}");
+        assert!(e.to_string().starts_with("the machine list gives no USB ids for the "), "{id}: {e}");
+    }
+}
+
+#[test]
+fn a_usb_send_with_no_cutter_chosen_asks_for_it_when_several_match() {
+    let e = default_usb_cutter(None, silhouette_and_roland()).unwrap_err();
+    assert!(e.to_string().starts_with("2 cutters connected by USB match the job: choose the cutter to send to"), "{e}");
+    let two = [(0x0b75, 0x017d, "1-2".to_string()), (0x0b75, 0x017d, "1-3".to_string())];
+    let e = default_usb_cutter(Some("roland-gx-24"), two.clone()).unwrap_err();
+    assert!(e.to_string().starts_with("2 cutters connected by USB match the Roland GX-24: choose the cutter to send to"), "{e}");
+    assert_eq!(default_usb_cutter(None, two[..1].to_vec()).unwrap(), "1-2");
+    let no_cutters: [(u16, u16, String); 0] = [];
+    assert_eq!(default_usb_cutter(Some("roland-gx-24"), no_cutters).unwrap_err().to_string(), "no cutter is connected by USB");
+    assert_eq!(default_usb_cutter(Some("no-such-machine"), two).unwrap_err().kind(), io::ErrorKind::InvalidInput);
 }
 
 #[test]
@@ -267,4 +358,41 @@ fn two_paths_that_lead_to_one_new_file_do_not_both_open_it() {
     let same = OpenOptions::new().write(true).open(&path).unwrap();
     assert_eq!(by_path.opened(&same).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_hard_link_to_a_file_in_use_is_refused() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-hard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, hard) = (dir.join("job.plt"), dir.join("hard.plt"));
+    std::fs::write(&path, b"").unwrap();
+    std::fs::hard_link(&path, &hard).unwrap();
+    assert_eq!(path_identity(&path), path_identity(&hard));
+    assert!(path_identity(&path).is_some());
+    let port = Connection::File { path: path.clone() }.open().unwrap();
+    let second = Connection::File { path: hard.clone() }.open().map(drop).map_err(|e| e.kind());
+    assert_eq!(second, Err(io::ErrorKind::ResourceBusy));
+    drop(port);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A serial port on a pseudo-terminal, as a cutter on a USB serial adapter shows up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_serial_port_stays_exclusive_and_taken_while_a_job_runs() {
+    use serialport::SerialPort as _;
+
+    let (_cutter, terminal) = serialport::TTYPort::pair().unwrap();
+    let path = terminal.name().unwrap();
+    let mut port = Connection::Serial { path: path.clone(), baud: 9600 }.open().unwrap();
+    port.write_all(b"IN;").unwrap();
+    // After a chunk has gone out, another program still cannot open the port, and a send to it
+    // as a file waits for this one.
+    let other = OpenOptions::new().read(true).write(true).open(&path).map(drop).map_err(|e| e.raw_os_error());
+    assert_eq!(other, Err(Some(16)), "EBUSY");
+    assert_eq!(InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
+    port.close().unwrap();
+    drop(port);
+    let as_file = InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind());
+    assert_eq!(as_file, Ok(()));
 }

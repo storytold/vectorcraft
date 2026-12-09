@@ -1637,7 +1637,7 @@ fn ai_integrations_page_saves_the_agent_settings_on_ok() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1665,7 +1665,7 @@ fn ok_does_not_save_agent_settings_edited_while_automation_drove_the_window() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1712,7 +1712,7 @@ fn ok_sent_by_automation_keeps_the_persons_agent_edit_unsaved_in_the_window() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1740,7 +1740,7 @@ fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1754,6 +1754,63 @@ fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
     let last = saved.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.read_root, "/elsewhere", "the window did not send back the folder it opened with");
     assert_eq!(last.when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
+
+/// Without the suite's `AI-MCP` flag, "Let AI agents use this window" is ticked only by the person: an agent's click
+/// through the control channel reaches the window and leaves it off, and the person's own click turns it on.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_the_persons_click_lets_agents_use_the_window() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    const NAME: &str = "Let AI agents use this window";
+    fn pass(a: &mut VectorcraftApp, events: Vec<Event>) -> egui::accesskit::TreeUpdate {
+        let ctx = a.ui_ctx.clone().expect("a window context");
+        let time = ctx.input(|i| i.time) + 0.1;
+        let raw = RawInput {
+            events,
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            focused: true,
+            ..Default::default()
+        };
+        crate::testing::app_frame(a, &ctx, raw).platform_output.accesskit_update.expect("an accessibility tree")
+    }
+    let on = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.draft.get::<bool>("integrations.connectAgents")).unwrap_or(false);
+    let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    for _ in 0..4 {
+        pass(&mut a, vec![]);
+    }
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    // Named by role too, so no other node with the same name (a label beside it) makes the target ambiguous.
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.click", json!({"control": {"name": NAME, "role": "CheckBox"}}));
+    if let craft::automation::Reply::Done(r) = crate::control::handle(&mut a, &ctx, &request) {
+        assert_eq!(r["ok"], true, "the agent's click: {r}");
+    }
+    for _ in 0..3 {
+        pass(&mut a, vec![]);
+    }
+    assert!(a.prefs.as_ref().is_some_and(|w| w.automated), "the agent's click reached the window");
+    assert!(!on(&a), "an agent's click doesn't let agents in");
+    cancel(&mut a);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    let mut tree = pass(&mut a, vec![]);
+    for _ in 0..3 {
+        tree = pass(&mut a, vec![]);
+    }
+    let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(NAME) && n.bounds().is_some()).expect("the checkbox, by its name");
+    let b = node.bounds().unwrap();
+    let at = Pos2::new((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+    pass(&mut a, vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        pass(&mut a, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    pass(&mut a, vec![]);
+    assert!(on(&a), "the person's click");
 }
 
 /// After a frame of the whole app: whether the root it gives the runtime runs right to left, and whether egui's own

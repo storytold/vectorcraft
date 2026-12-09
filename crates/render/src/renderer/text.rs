@@ -205,11 +205,15 @@ impl Renderer {
     pub(super) fn draw_text_geom(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &Arc<TextGeom>, kept: bool) {
         let xf = f.view * t.xf;
         if f.opts.outline {
+            // Live type draws its characters filled black, edged with the hairline so small type
+            // still shows; type converted to outlines draws as hollow paths.
             let mut p = g.all.clone();
             p.apply_affine(xf);
             ctx.set_transform(Affine::IDENTITY);
-            ctx.set_stroke(kurbo::Stroke::new(self.hairline));
             ctx.set_paint(peniko::Color::BLACK);
+            ctx.set_fill_rule(peniko::Fill::NonZero);
+            ctx.fill_path(&p);
+            ctx.set_stroke(kurbo::Stroke::new(self.hairline));
             ctx.stroke_path(&p);
             // Colour bitmap glyphs: their boxes, as images show in outline mode.
             for (_, image, to_text) in &g.images {
@@ -217,7 +221,7 @@ impl Renderer {
                 b.apply_affine(t.xf * *to_text);
                 self.hairline(ctx, f, &b, [0, 0, 0, 255]);
             }
-            // COLR glyphs: their layers' outlines.
+            // COLR glyphs draw their layers filled black.
             for (_, art) in &g.colours {
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
@@ -565,7 +569,10 @@ impl Renderer {
     fn draw_colour_glyph(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, xf: Affine) {
         let (node, kept) = self.placed_art(art, xf, true, None);
         let outer = std::mem::replace(&mut self.made_again, !kept);
+        let type_outer = self.outline_type;
+        self.outline_type |= f.opts.outline;
         self.draw_node(ctx, f, &node, true);
+        self.outline_type = type_outer;
         self.made_again = outer;
     }
 
