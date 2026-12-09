@@ -151,8 +151,17 @@ fn substitute_warnings_follow_current_font_inventory() {
 }
 
 impl VectorcraftApp {
-    /// Run a UI or engine command by id. The single entry point for every frontend path.
+    /// Run a UI or engine command by id.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_command(id, params, false)
+    }
+
+    /// Run an export command for a browser download and discard its journal entry.
+    pub(crate) fn run_for_download(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_command(id, params, true)
+    }
+
+    fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
         // A plug-in run that holds the documents (the web's worker runs of a filter that calls
         // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
@@ -172,7 +181,7 @@ impl VectorcraftApp {
         crate::prefs_dialog::apply_prefs_resets(self);
         let guard = crate::addons::dialogs::artboard_deletion_guard(self);
         let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
-        let result = self.run_now(id, params);
+        let result = self.run_now(id, params, for_download);
         self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
         if id == "prefs.import" && result.is_ok() {
@@ -236,8 +245,18 @@ impl VectorcraftApp {
         }
     }
 
-    /// [`Self::run`]'s work.
-    fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
+    fn execute_engine_command(&mut self, id: &str, params: &Value, for_download: bool) -> Result<Value, String> {
+        let at = self.session.journal.len();
+        let result = crate::print::execute_listing_printers(self, id, params);
+        // Remove the provisional entry before counting recorded steps.
+        if for_download && result.is_ok() {
+            let _ = self.session.take_back_journaled(at, id);
+        }
+        panels::actions::after_recorded_command(self, result)
+    }
+
+    /// [`Self::run_command`]'s work.
+    fn run_now(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
         // In debug builds the app's own calls are held to the params descriptions too (#1442): a
         // panel passing a key its command doesn't read shows up in the tests. Saved steps aren't
@@ -345,14 +364,13 @@ impl VectorcraftApp {
         }
         // While an action records, a command that the recording would keep as a step runs only
         // when the step fits in the action.
-        if let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
+        if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
             self.set_command_error(id, &e);
             return Err(e);
         }
         let spot_base = panels::color_guide::before_command(self);
         let plugins_before = dialogs::plugin::before_command();
-        let r = crate::print::execute_listing_printers(self, id, &params);
-        let r = panels::actions::after_recorded_command(self, r);
+        let r = self.execute_engine_command(id, &params, for_download);
         if r.is_ok()
             && let Some(op) = completed_pathfinder_operation(id, &params)
         {
