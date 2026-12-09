@@ -1193,7 +1193,7 @@ pub fn placed_summary(i: &Value) -> (String, String) {
     let name = i["fileName"].as_str().or_else(|| i["name"].as_str()).unwrap_or_default().to_string();
     let format = i["format"].as_str().unwrap_or_default();
     let details = match i["page"].as_u64() {
-        Some(page) => format!("{format}   Page: {page}"),
+        Some(page) => format!("{format}   {}: {page}", tl!("Page")),
         None => format.to_string(),
     };
     (name, details)
@@ -1217,6 +1217,10 @@ impl SelectedFile {
     /// The link actions that apply to it ([`LinkAction::shown`]).
     pub(crate) fn actions(&self, app: &VectorcraftApp) -> &'static [LinkAction] {
         LinkAction::shown(self.linked, !self.document && is_dcs_image(app, self.id))
+    }
+
+    pub(crate) fn can_replace(&self, app: &VectorcraftApp) -> bool {
+        crate::file_asks::can(app, craft::host::PickKind::Open) && (!self.document || app.files_host().files().can_pick())
     }
 }
 
@@ -1385,13 +1389,14 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
     }
     let Some(file) = selected_file(app) else { return false };
     let actions = file.actions(app);
+    let can_replace = file.can_replace(app);
     let SelectedFile { id, name, details, linked, document } = file;
     // The file name is a link: its menu relinks (replaces) the image and reaches the Links
     // panel's other actions for it.
     Row::new().fit_rank(rank::GROUP).show(ui, |ui, _| {
         let link = Link::new(name.clone()).show(ui);
         Menu::new(name.clone()).opened_by(&link, Trigger::Press).show(ui, |ui, _| {
-            if MenuItem::new(tl!("Replace…").to_string()).enabled(crate::file_asks::can(app, craft::host::PickKind::Open)).show(ui).ran {
+            if (!document || can_replace) && MenuItem::new(tl!("Replace…").to_string()).enabled(can_replace).show(ui).ran {
                 crate::panels::links::replace(app, vec![id]);
             }
             if MenuItem::new(tl!("Go To Link").to_string()).show(ui).ran {

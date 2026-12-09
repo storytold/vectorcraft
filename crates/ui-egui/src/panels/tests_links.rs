@@ -783,7 +783,7 @@ fn properties_shows_the_selected_image_and_its_link_actions() {
 
 #[test]
 fn replace_image_uses_browser_picker_bytes_and_fits_them_in_one_undo_step() {
-    use crate::tests::picks::{poll, scripted};
+    use crate::tests::picks::{poll, scripted_browser};
     use craft_geom::Rect;
     use vectorcraft_doc::{NodeId, NodeKind};
 
@@ -792,7 +792,7 @@ fn replace_image_uses_browser_picker_bytes_and_fits_them_in_one_undo_step() {
     let before = app.session.doc().unwrap().doc.clone();
     let undo = app.session.doc().unwrap().history.undo.len();
     let journal = app.session.journal.len();
-    let picker = scripted(&mut app);
+    let picker = scripted_browser(&mut app);
     let ctx = app.ui_ctx.clone().unwrap();
     let bytes = png(10, 20);
 
@@ -936,6 +936,41 @@ fn a_placed_document_offers_embed_and_edit_original() {
         app.run("edit.undo", json!({})).unwrap();
         assert!(is_placed_document(&app, id), "{surface}: one undo places it linked again");
     }
+}
+
+#[test]
+fn placed_document_replace_is_available_only_with_desktop_paths() {
+    let dir = Folder::new("placed-document-replace-capability");
+    for browser in [false, true] {
+        for (surface, mut h) in image_surfaces(|| {
+            let (mut app, _) = placed_pdf(&dir);
+            if browser {
+                app.services.download = Some(Box::new(|_, _| Ok(())));
+                crate::tests::picks::scripted_browser(&mut app);
+            } else {
+                crate::tests::picks::scripted(&mut app);
+            }
+            app
+        }) {
+            assert!(h.shows("Embed"), "{surface}: embedding remains available");
+            if surface == "Control bar" {
+                h.click("flyer.pdf");
+            }
+            assert_eq!(h.shows("Replace…"), !browser, "{surface}: browser={browser}");
+        }
+    }
+}
+
+#[test]
+fn placed_document_page_details_use_the_current_language() {
+    let german = crate::i18n::Lang::from_code("de").unwrap();
+    let original = crate::i18n::current();
+    crate::i18n::set_current(german);
+    let (_, details) = crate::place::placed_summary(&json!({"fileName": "flyer.pdf", "format": "PDF", "page": 2}));
+    crate::i18n::set_current(original);
+    let page = crate::i18n::tr(german, "Page");
+    assert_ne!(page, "Page");
+    assert!(details.contains(page), "{details}");
 }
 
 /// With a placed document and a linked image selected, both surfaces offer Embed, which embeds
