@@ -1270,9 +1270,9 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
                 }
                 r.key = r.file_key();
             }
-            Row { options: merge(with_black_output(s, &r.options), fill.clone()), ..r }
+            Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let export = ScreenExport { cmd: C, o, rows, naming, items, unused, hidden: None, ungrown };
     match &mut s.screens_hand_off {
         Some(slot) => {
