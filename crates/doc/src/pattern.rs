@@ -988,7 +988,7 @@ mod tests {
         let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
         let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
         // About 160,000 positions for each box, 230,000 for both together.
-        assert!(!far.offsets_covering(Rect::new(0.0, 0.0, 3950.0, 3950.0)).is_empty());
+        assert_eq!(far.offsets_covering(Rect::new(0.0, 0.0, 3950.0, 3950.0)).len(), 225_025);
     }
 
     /// A region far too large to count for either box gives none, though the two boxes' counts
