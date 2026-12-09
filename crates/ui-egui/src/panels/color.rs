@@ -735,7 +735,11 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
     };
     let scoped = params.get("target").is_some();
     let edited = srgba(&tgt.color().unwrap_or(Color::BLACK));
+    let previous_mode = app.ui.color_panel.mode;
     let outcome = ColorPanelMenu::run_command(&mut app.ui.color_panel, command, edited).map_or(Ok(()), |action| carry_out(app, &tgt, action));
+    if outcome.is_err() {
+        app.ui.color_panel.mode = previous_mode;
+    }
     if scoped {
         crate::dialogs::gradient_stop::finish_mode_command(app, outcome.is_ok());
     }

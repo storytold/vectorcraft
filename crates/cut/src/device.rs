@@ -65,9 +65,10 @@ const DISCARD_BYTES: usize = 64 * 1024;
 /// Where a cut job is sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Connection {
-    /// A USB cutter: the one at `location` (`bus-address`, as [`usb_cutters`] lists it), or the
-    /// first one found.
-    Usb { location: Option<String> },
+    /// A USB cutter: the one at `location` (`bus-address`, as [`usb_cutters`] lists it), or, with no
+    /// location, the one connected cutter that [`default_usb_cutter`] picks for `machine` (a
+    /// [`crate::MACHINES`] id).
+    Usb { location: Option<String>, machine: Option<String> },
     /// A serial port at `baud` bits per second.
     Serial { path: String, baud: u32 },
     /// A raw socket at `host` or `host:port`.
@@ -88,7 +89,7 @@ impl Connection {
     pub fn open(&self) -> io::Result<Box<dyn Port + Send>> {
         match self {
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
-            Self::Usb { location } => Ok(Box::new(UsbPort::open(location.as_deref())?)),
+            Self::Usb { location, machine } => Ok(Box::new(UsbPort::open(location.as_deref(), machine.as_deref())?)),
             #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd")))]
             Self::Usb { .. } => Err(no_usb()),
             Self::Serial { path, baud } => {
@@ -118,14 +119,16 @@ impl Connection {
                 // is written over, from the first write on, so that a job refused before then
                 // leaves it as it was.
                 let path = path.clone();
-                let (file, regular, busy) = bounded(WRITE_TIMEOUT, move || {
+                let (file, write_over, busy) = bounded(WRITE_TIMEOUT, move || {
                     let busy = Arc::new(InUse::claim(&path)?);
                     let regular = std::fs::metadata(&path).map_or(true, |m| m.is_file());
                     let file = OpenOptions::new().write(true).create(regular).open(&path)?;
                     busy.opened(&file)?;
-                    Ok((file, regular, busy))
+                    // The file opened decides, should the path have changed kind since it was looked at.
+                    let write_over = file.metadata()?.is_file();
+                    Ok((file, write_over, busy))
                 })?;
-                Ok(Box::new(FilePort { file: Some(file), write_over: regular, busy: Some(busy) }))
+                Ok(Box::new(FilePort { file: Some(file), write_over, busy: Some(busy) }))
             }
         }
     }
@@ -157,7 +160,7 @@ impl Target {
             let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             Some(std::fs::canonicalize(folder).ok()?.join(path.file_name()?))
         });
-        Self { path: resolved.unwrap_or_else(|| path.to_path_buf()), file: std::fs::metadata(path).ok().as_ref().and_then(identity) }
+        Self { path: resolved.unwrap_or_else(|| path.to_path_buf()), file: path_identity(path) }
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -165,29 +168,47 @@ impl Target {
     }
 }
 
-/// The device and inode of a file, where the system gives them.
+/// The device and inode of the file at `path`, where the system gives them.
 #[cfg(unix)]
-fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn path_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
-    Some((meta.dev(), meta.ino()))
+    std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
 }
 
-#[cfg(not(unix))]
-fn identity(_: &std::fs::Metadata) -> Option<(u64, u64)> {
-    None
-}
-
-/// The device and inode of the open file `file`, or on Windows its volume serial number and file
-/// index, where the system gives them.
-#[cfg(not(windows))]
+/// The device and inode of `file`, where the system gives them.
+#[cfg(unix)]
 fn file_identity(file: &File) -> Option<(u64, u64)> {
-    file.metadata().ok().as_ref().and_then(identity)
+    use std::os::unix::fs::MetadataExt as _;
+    file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
 }
 
+/// The volume serial number and file index of the regular file at `path`, which two hard links to
+/// one file share. Only a regular file is opened for them, and with no read or write access, so
+/// that looking up a device such as a serial port does not open it.
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    file_identity(&OpenOptions::new().access_mode(0).open(path).ok()?)
+}
+
+/// The volume serial number and file index of `file`, where the system gives them.
 #[cfg(windows)]
 fn file_identity(file: &File) -> Option<(u64, u64)> {
     let info = winapi_util::file::information(file).ok()?;
     Some((info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_identity(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_: &File) -> Option<(u64, u64)> {
+    None
 }
 
 /// A file or device taken for one send: another send to it, by any path that leads to it, is
@@ -208,10 +229,9 @@ impl InUse {
         Ok(Self(claim))
     }
 
-    /// Records the file `file` opened for this claim, or an error when another claim holds that
-    /// file: two paths that were not files yet, such as a dangling link and the file it names, can
-    /// lead to one file once it is made, and on Windows, where a path gives no file identity before
-    /// it is opened, two hard links to one file are told apart only here.
+    /// Records the file `file` opened for this claim, for a file the open made, or an error when
+    /// another claim holds that file: two paths that were not files yet, such as a dangling link
+    /// and the file it names, can lead to one file once it is made.
     fn opened(&self, file: &File) -> io::Result<()> {
         let Some(id) = file_identity(file) else { return Ok(()) };
         let mut held = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -266,7 +286,7 @@ impl Drop for InUse {
 
 /// Runs `io` on a thread of its own and waits at most `limit` for it: a file or device that does
 /// not take a job fails the send with [`io::ErrorKind::TimedOut`]. The thread is left to finish on
-/// its own, holding its copy of the file, and the file's [`InUse`] claim, until the system returns.
+/// its own and retains the resources passed to `io` until the system returns.
 fn bounded<T: Send + 'static>(limit: Duration, io: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
     let (tell, done) = mpsc::channel();
     std::thread::Builder::new().name("vectorcraft-cut-file".into()).spawn(move || {
@@ -324,6 +344,43 @@ pub fn is_usb_cutter(vendor: u16, product: u16) -> bool {
     vendor == USB_VENDOR || crate::MACHINES.iter().any(|m| m.usb == Some((vendor, product)))
 }
 
+/// How an error asks for the cutter to be chosen by its location.
+const CHOOSE_THE_CUTTER: &str = "choose the cutter to send to (reopen Cut to list a cutter connected since it opened)";
+
+/// The cutter a USB send with no location goes to, of `cutters` (the vendor id, product id and
+/// device of each connected cutter): for `machine` (a [`crate::MACHINES`] id) the cutter with the
+/// machine's USB ids, and with no machine any cutter. An error when `machine` is not in the table,
+/// when the table gives it no USB ids (a Graphtec CE or FC, a GCC or a generic cutter), or when no
+/// cutter, or more than one, matches, so that the cutter is chosen by its location instead.
+pub fn default_usb_cutter<T>(machine: Option<&str>, cutters: impl IntoIterator<Item = (u16, u16, T)>) -> io::Result<T> {
+    let machine = match machine {
+        Some(id) => Some(crate::machine(id).ok_or_else(|| invalid(&format!("unknown machine {id:?}")))?),
+        None => None,
+    };
+    let mut connected = false;
+    let mut matching = Vec::new();
+    for (vendor, product, device) in cutters {
+        connected = true;
+        if machine.is_none_or(|m| m.usb == Some((vendor, product))) {
+            matching.push(device);
+        }
+    }
+    if !connected {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"));
+    }
+    if let Some(m) = machine.filter(|m| m.usb.is_none()) {
+        return Err(invalid(&format!("the machine list gives no USB ids for the {}: {CHOOSE_THE_CUTTER}", m.name)));
+    }
+    let name = machine.map_or_else(|| "the job".to_string(), |m| format!("the {}", m.name));
+    let count = matching.len();
+    let mut matching = matching.into_iter();
+    match (matching.next(), count) {
+        (Some(one), 1) => Ok(one),
+        (None, _) => Err(io::Error::new(io::ErrorKind::NotFound, format!("no cutter connected by USB matches {name}: {CHOOSE_THE_CUTTER}"))),
+        _ => Err(invalid(&format!("{count} cutters connected by USB match {name}: {CHOOSE_THE_CUTTER}"))),
+    }
+}
+
 /// The error for a USB connection on a system this build has no USB support for.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd")))]
 fn no_usb() -> io::Error {
@@ -379,7 +436,7 @@ pub fn usb_cutters() -> io::Result<Vec<Found>> {
         .map(|d| {
             let location = location(&d);
             let product = usb_name(d.vendor_id(), d.product_id(), d.product_string());
-            Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location) } }
+            Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location), machine: None } }
         })
         .collect())
 }
@@ -415,13 +472,15 @@ struct UsbPort {
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 impl UsbPort {
-    fn open(at: Option<&str>) -> io::Result<Self> {
-        let info = nusb::list_devices()
-            .wait()
-            .map_err(io::Error::from)?
-            .filter(|d| is_usb_cutter(d.vendor_id(), d.product_id()))
-            .find(|d| at.is_none_or(|l| location(d) == l))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?;
+    fn open(at: Option<&str>, machine: Option<&str>) -> io::Result<Self> {
+        let mut cutters = nusb::list_devices().wait().map_err(io::Error::from)?.filter(|d| is_usb_cutter(d.vendor_id(), d.product_id()));
+        let info = match at {
+            Some(at) => {
+                cutters.find(|d| location(d) == at).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?
+            }
+            // The device that matched is the one opened: two devices can share a location string.
+            None => default_usb_cutter(machine, cutters.map(|d| (d.vendor_id(), d.product_id(), d)))?,
+        };
         let device = info.open().wait().map_err(io::Error::from)?;
         // The system may have bound a printer driver to the interface.
         let interface = device.detach_and_claim_interface(0).wait().map_err(io::Error::from)?;
@@ -500,20 +559,44 @@ struct SerialPort {
     port: Option<Box<dyn serialport::SerialPort>>,
     /// The speed, bits per second.
     baud: u32,
-    /// The port's claim, shared with every drain still running on it; `None` once closed.
+    /// The port's claim, shared with a drain still running on it; `None` once closed.
     busy: Option<Arc<InUse>>,
+}
+
+impl SerialPort {
+    /// Waits up to `limit` for the port to send its queued bytes. The drain takes the port and
+    /// returns it on success. Dropping a cloned port would release exclusive access on Linux.
+    /// After a timeout, the drain keeps the port and its claim until the system returns.
+    fn drain(&mut self, limit: Duration) -> io::Result<()> {
+        let mut port = self.port.take().ok_or_else(closed)?;
+        let held = self.busy.clone();
+        let drained = bounded(limit, move || {
+            let flushed = port.flush();
+            Ok((port, flushed, held))
+        });
+        match drained {
+            Ok((port, Ok(()), _)) => {
+                self.port = Some(port);
+                Ok(())
+            }
+            Ok((port, Err(e), _held)) => {
+                drop(port);
+                self.busy = None;
+                Err(e)
+            }
+            Err(e) => {
+                self.busy = None;
+                Err(e)
+            }
+        }
+    }
 }
 
 impl Port for SerialPort {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let port = self.port.as_mut().ok_or_else(closed)?;
         port.write_all(bytes)?;
-        let drained = drain_output(port.as_ref(), drain_limit(bytes.len(), self.baud), self.busy.clone());
-        if drained.is_err() {
-            // A drain still held up keeps its own copy of the port; this one is closed now.
-            self.port = None;
-        }
-        drained
+        self.drain(drain_limit(bytes.len(), self.baud))
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let port = self.port.as_mut().ok_or_else(closed)?;
@@ -523,9 +606,14 @@ impl Port for SerialPort {
         self.port.as_mut().ok_or_else(closed)?.clear(serialport::ClearBuffer::Input).map_err(io::Error::from)
     }
     fn close(&mut self) -> io::Result<()> {
-        let held = self.busy.take();
-        let Some(port) = self.port.take() else { return Ok(()) };
-        drain_output(port.as_ref(), WRITE_TIMEOUT, held)
+        if self.port.is_none() {
+            return Ok(());
+        }
+        let drained = self.drain(WRITE_TIMEOUT);
+        // The port is closed before its claim is let go.
+        self.port = None;
+        self.busy = None;
+        drained
     }
 }
 
@@ -536,17 +624,6 @@ fn drain_limit(bytes: usize, baud: u32) -> Duration {
     let bits = u64::try_from(bytes).unwrap_or(u64::MAX).saturating_mul(SERIAL_BITS_PER_BYTE);
     let on_line = Duration::from_millis(bits.saturating_mul(1000).div_ceil(u64::from(baud.max(1))));
     WRITE_TIMEOUT.saturating_add(on_line)
-}
-
-/// Waits, at most `limit`, for what `port` holds queued to go out: a port that stopped sending
-/// fails the send instead of holding it, and Cancel Send, for good. The drain holds `held`, the
-/// port's claim, until it ends.
-fn drain_output(port: &dyn serialport::SerialPort, limit: Duration, held: Option<Arc<InUse>>) -> io::Result<()> {
-    let mut copy = port.try_clone().map_err(io::Error::from)?;
-    bounded(limit, move || {
-        let _held = held;
-        copy.flush()
-    })
 }
 
 struct NetworkPort {

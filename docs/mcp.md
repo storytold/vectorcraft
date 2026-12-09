@@ -14,7 +14,7 @@ It has three ways to run:
 |---|---|---|
 | **Open window** | `vectorcraft-cli mcp` while agents may use VectorCraft: *Let AI agents use this window* and *Allow Agent Control* on in *Edit › Preferences › AI Integrations* (see [Agents in the open window](#agents-in-the-open-window)); `--automation-read-root` or `--automation-write-root` make it headless instead | Everything. Each tool call goes to the open VectorCraft window, so you watch the app change live. |
 | **Headless** | `vectorcraft-cli mcp --headless` or with automation roots, or plain `mcp` while agents may not use the open window | An in-process engine session with a CPU renderer. Everything except the UI-only tools (`inspect_ui` or `ui_inspect`, `type_text`, `answer_dialog`, `open_panel`, `screenshot {window:true}` or `ui_screenshot`). |
-| **Remote** (deprecated) | `vectorcraft-cli mcp --connect 127.0.0.1:7979` (the app must run with `vectorcraft --control 7979` and `VECTORCRAFT_CONTROL_TOKEN`) | Everything, over the [control protocol](control-protocol.md). `--connect` prints a deprecation line and goes away in a later release. |
+| **Remote** (deprecated) | `vectorcraft-cli mcp --connect 127.0.0.1:7979` with an [explicit loopback connection](#explicit-loopback-connection-deprecated) | Everything, over the [control protocol](control-protocol.md). `--connect` prints a deprecation line and goes away in a later release. |
 
 Logs go to stderr; stdout carries only protocol messages.
 
@@ -205,6 +205,22 @@ The server finds the window whenever it opens, unless the session already went h
 VectorCraft was closed, with the headless closed-app choice); such a session needs a new MCP session to use
 the window.
 
+### Explicit loopback connection (deprecated)
+
+If your setup still uses `--connect`, start the desktop app with a fixed port and an absolute path to a
+private token file. VectorCraft creates the file if it is missing and rejects an existing file that
+other users can access.
+
+```sh
+vectorcraft --control 7979 --control-token-file "/absolute/path/to/control-7979.token"
+```
+
+Pass `--control-token-file` to the desktop app. Run `vectorcraft-cli mcp --connect 127.0.0.1:7979`
+with `VECTORCRAFT_CONTROL_TOKEN_FILE` set to the same absolute path in the MCP server's environment.
+Leave `VECTORCRAFT_CONTROL_TOKEN` unset in both processes when using a file. If the CLI reports
+`no control token`, check that the MCP client passed the environment variable and that the file
+contains a token, then restart the MCP server.
+
 ## Confining file access
 
 ```sh
@@ -239,7 +255,7 @@ the suite) keep the agent to the folders you give it:
   records only that metadata for the next such check. A save without a path known (`file.saveAs` and `file.saveCopy` without
   one, a document never saved) leaves out the suggested `folder`. `document.exportForScreens` into the `folder`
   of its `exportPreset` leaves out the ZIP's `path` and lists `files` relative to that folder, and an error
-  for that export names the folder by its name alone. With Background Export on, an export into the `folder` of
+  for that export names the folder by its name alone. With Background Export on and no action recording, an export into the `folder` of
   its `exportPreset` runs in the background as one into a `folder` the agent gives, and its replies, errors and
   status bar text name that folder the same way.
   `document.exportSettings`, `document.exportPresets.list` and `document.exportPresets.export` (as data and as
@@ -1597,6 +1613,10 @@ Native files: `run_command document.save {compress: true}` writes a gzip-compres
 `useCompression` preference makes that the default for saves; compressed files open like any other, told apart by
 their content). `version: 2` or `1` writes a file older VectorCraft versions open (format name `drawcraft`, never
 compressed), and `preview: true` embeds a PNG of the first artboard, at most 256 px on its longer side.
+With `useRememberedOptions: false`, saves use format defaults for omitted options. The native defaults are
+`pdfCompatible: true` and `compress: false`. Explicit options still apply.
+For VectorCraft documents and templates, `rememberCompression: false` applies `compress` to the current write.
+When the write updates the document's saved options, later saves without `compress` use the current preference.
 `precision: 4` (0 to 9) rounds the anchors and handles of paths to that many decimal places (in the layers, symbols,
 graph designs, patterns, opacity masks and brushes); colors, transforms, opacity and type are written exactly.
 Each coordinate goes to the nearest step of its stored binary value, and a value exactly halfway rounds away from
@@ -1676,6 +1696,11 @@ exporter plug-in's parameters. Other formats are written at once. OK writes the 
 OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text Export Options: `{path}`). Any
 option skips the options dialog, but without `path` the save panel still picks the file. To write without a
 dialog, pass `path`. `file.exportAs {path, exportSelection: true, …options}` writes the selection the same way.
+
+For TXT, `file.exportAs` with `selectionOnly: true` writes text from the selected objects. Set `selectionOnly: false` or
+omit it to write text from the whole document unless `selectedOnly` or `exportSelection` is true. Recorded
+`document.export` steps apply `selectionOnly` to the selection at playback.
+
 In the Save PDF dialog, `ui.dialogReset {}` (Cancel while Alt, or Option on macOS, is held) puts every option back to
 the chosen preset's settings, clears the passwords, and leaves the dialog open with its preset, path, artboard range and
 section; `answer_dialog {action: "cancel"}` still closes it without saving. If the chosen saved preset was deleted
@@ -6878,6 +6903,40 @@ already walks Image Trace. Short agent entry points:
   `ui.action.stop` keeps the steps that fit. A stop that playback reaches
   then is not recorded, and the status bar shows the reason. `ui.action.stop` leaves out any recorded steps still past
   either limit and shows which one in the status bar.
+  A save or an export that the app writes through its save panel or an options dialog is recorded once the file is
+  written, as the engine command it stands for with the params it ran with, the picked `path` and the chosen options
+  among them: File › Save as `document.save`, Save As, Save a Copy and Save as Template as `file.saveAs`,
+  `file.saveCopy` and `file.saveAsTemplate`, Export As and the PNG and SVG exports as `document.export` with its
+  `format`, an export of the selection as `document.exportSelection`, and Save as PDF, Save for Office Documents, Text
+  Export, Export Cut File and a print to a file as the command that made their bytes. A save or export whose panel or
+  options dialog is canceled, that is refused, or whose write fails is not recorded, and neither is a download on the
+  web. A Save to the document's own file in its own format records `document.save {}`. Playback uses the active
+  document's own path, format, and options. Playback stops with an error if the active document has no file of its own to save to.
+  A document converted from an older version or restored by Data Recovery keeps the `path` in its Save step.
+  A save that keeps its `path` records the resolved format and effective options, including remembered options.
+  The step sets `useRememberedOptions: false` so any omitted options use the format's defaults in playback.
+  When a native save takes compression from the `useCompression` preference, the step records the value
+  and sets `rememberCompression: false` so the replayed write leaves later saves to use the current preference.
+  Recorded saves and exports keep the resolved settings of saved PDF presets. Built-in PDF presets can stay by
+  name. Exports warn when the format ignores a supplied PDF preset. An export that resolves its format records
+  the format it writes, including `svgz` for an SVG export to a
+  `.svgz` name. Export As, Export Selection, and Save for Office Documents keep the effective `richBlack` value
+  when they record a raster export. An explicit `richBlack` value overrides the `blackOutput` preference for RGB
+  raster output. The recorded step leaves out `acknowledgeLoss`.
+  The status bar explains when a file is written and the action skips its step. This applies to a save or export
+  given a PDF password (`openPassword` or `permissionsPassword`), including a save that reuses remembered security
+  settings. It also applies when the journal changes while an export that has prepared its bytes or artwork waits
+  for a destination or for confirmation to replace an existing file, and when Export Selection also writes an image
+  map or linked files. These writes do not check the recording's limits. An export prepared during one recording cannot
+  add a step to a later recording.
+  While an action records, Background Save and Background Export do not apply. With the destination and options
+  chosen, the app writes the file and records the step before returning. A save or export whose step would not fit
+  in the action returns an error with the reason and writes nothing. Playing the action writes the file again.
+  Desktop Export for Screens and Asset Export also finish writing before recording their steps. A failed write
+  returns an error and leaves out the step. Action recordings omit web downloads from Export for Screens and
+  Asset Export.
+  In `action.batch`, `overrideSave` points the Save and Save As
+  steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,
   `color` its Button Mode color and `automaticAlignTo` how its Align steps play, as `ui.action.new` takes them; a param
@@ -9233,10 +9292,10 @@ freeform art. A freeform default recolors its points along the edited stops.
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 
-The gradient stop popover's mode menu passes `{"target": "gradientStop"}` to its existing
-`colorPanel.*` mode command. It edits the popover's selected stop or point, including a mixed selection.
-If a targeted freeform gradient lacks the selected point, the mode command returns an error and the
-gradients stay unchanged. If a Location edit moves a stop to different indices across the compatible
+Pass `{"target": "gradientStop"}` to a `colorPanel.*` mode command to convert the popover's selected
+stop or point, including a mixed selection. If a targeted freeform gradient lacks the selected point,
+the command returns an error and leaves the gradients and panel mode unchanged.
+If a Location edit moves a stop to different indices across the compatible
 gradients, the popover closes and clears the selected stop. Pick a stop again to continue editing.
 The same commands without that parameter retain the Color panel's active-proxy behavior.
 
@@ -11832,7 +11891,9 @@ selected the key clears the selected objects as usual (`edit.clear`). The Puppet
 same way. With the Width tool, `press_key` Escape deselects the selected width points (`handledBy: "tool"`) and
 leaves the document and its undo history as they were.
 A compound path's stroke is the compound's: width point commands given one of its members edit the compound's
-profile, which runs along every subpath (the Width tool shows each subpath's points).
+profile, which runs along every subpath (the Width tool shows each subpath's points). An Alt+Shift-click
+(`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
+stroke's current width in one undo step without opening Width Point Edit.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn
@@ -12090,7 +12151,7 @@ Documents) shows one document under its tab again and returns `{tiled: false}`. 
 `window.arrange.floatInWindow` (Window › Arrange › Float in Window) moves the current document
 out of the tab strip into a floating window of its own, `window.arrange.floatAllInWindows` (Float All in Windows) does
 so for every tabbed document, and `window.arrange.cascade` (Cascade) floats every document and stacks the windows 30 pt
-apart from the upper left of the document area; each returns `{floating}`, the floating documents' indices. On the
+apart from the upper left of the document area (the upper right in a right-to-left interface); each returns `{floating}`, the floating documents' indices. On the
 desktop each window is an OS window; on the web, on Wayland and while the control channel is attached (`--control`),
 it is a window inside the app's window, so `ui.click`, `ui.drag` and `ui.screenshot` reach it. The current
 document's window holds the canvas, and a press in another document's window makes its document the current one.
@@ -13147,7 +13208,7 @@ text field or the Type tool has the keyboard, the app waits for them. On Windows
 the system clipboard while another app holds it open pastes nothing, and the status bar says "Couldn't paste from the
 clipboard: the clipboard is busy". Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
-throughout, at most 32768 px a side and 256 MiB and 4 KiB of uncompressed data for the two formats together, and 64 MiB for each compressed one); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
+throughout, at most 32768 px a side and 256 MiB and 4 KiB of uncompressed data for the two formats together, and 64 MiB for each compressed one, checked on a bitmap's first 20 bytes (the whole bitmap if shorter) before any remaining data is copied); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
 PDF and PNG on the same pasteboard item, #6310); Linux copies the text, SVG, PDF and PNG in one offer, through the
 compositor's data-control protocol where it has one, otherwise as the owner of the X11 `CLIPBOARD` selection (a copy
 with only one of them carries that one; when either of these offers can't be made, the copy uses the text if it has
@@ -13161,6 +13222,11 @@ centered where the view was and goes where new art went (the current layer, the 
 Inside drew into), and Paste in Front and Paste in Back paste next
 to the objects selected when it was given (a second paste given before the first is pasted goes next to the first).
 A Copy or Cut made meanwhile keeps the internal clipboard it made. `edit.paste*` over MCP and scripts reads the bitmap at once.
+When another app's copy is on the clipboard but can't be read (a bitmap over the size limit or one that can't be
+decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste pastes
+nothing, not the internal clipboard, records no undo step, and the status bar
+shows `Couldn't paste from the clipboard: what was copied could not be read`. When the picture's address is on the
+clipboard beside it, the address pastes as text instead.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
@@ -14119,7 +14185,8 @@ the media: for a Graphtec or Roland GX machine this is its cutting width, which 
 loads, listed as `mediaLoad`; a job for one may give the loaded media's width, up to `mediaLoad` (484 mm for a
 CE7000-40 that cuts 375 mm), and its cut is still refused past the cutting width), the program's step for each language
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
-the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
+the machine's panel), for a Graphtec machine its tool conditions (`conditions`, the count, numbered from 1), the
+`speeds` it takes in cm/s and its `acceleration` range, its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
 `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
 ([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
 and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutting width from GCC's product pages:
@@ -14149,11 +14216,22 @@ past the widest media the machine loads is refused (for a Graphtec machine, the 
 width), and a `mediaLength` past the longest cut the machine makes along the feed is refused, however short the cut
 (3,000 mm for a CAMEO 4). `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
 `punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
-`toolSpeed` is set only in the GP-GL languages and `toolForce` and `bladeOffset` (mm, from 0 to 2; default 0.9)
-only in the Silhouette ones: given in another language, or for a
-machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
-255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
-Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
+`toolSpeed` and `toolForce` are set only in the GP-GL languages, `toolAcceleration` and `toolCondition` only in
+`"gpgl"`, and `bladeOffset` (mm, from 0 to 2; default 0.9) only in the Silhouette ones: given in another language, or
+for a machine that takes the setting from its panel, each is refused, and a step outside the machine's range is
+refused too. Without a machine, a Silhouette language takes only the forces every machine of that generation
+takes: 1 to 33 for `"silhouetteLegacy"`, `"silhouetteCameo3"` and `"silhouetteCameo4"`. Other steps are from 1 to
+255 without a machine. In `"gpgl"`, `toolForce` and `toolAcceleration` are given together or not at
+all, and `toolCondition` names the machine's tool condition to cut with (from 1 to the machine's `conditions`, or 1
+to 8 without a machine); the speed, force and acceleration given are set on that condition. A Graphtec machine takes
+its speed in cm/s and only the speeds its `speeds` lists, as each series' user manual gives them (for example the
+[CE7000 User Manual](https://mygraphtec.jp/site_download/manual/CE7000-UM-152-ENG.pdf), "Setting the speed", and the
+[CE8000 manual](https://mygraphtec.jp/site_download/manual/ce8000/HTML_ENG/ce8000_eng/CE8000-151-02-01.html), 2.10
+"Selecting Tool Condition"); with an acceleration and a speed that the machine replaces with values it works out
+itself (64 cm/s with acceleration 3 on the CE6000-60, CE7000-60, CE8000-40 and CE8000-60, and 65 cm/s or faster with
+acceleration 2 on the CE6000-120, CE7000-130, CE7000-160 and CE8000-130), the job is made with a warning. Left out,
+the tool condition, speed, force and acceleration are set on the machine's panel; a Silhouette job with a blade, not a
+pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
 the depth of a blade the machine adjusts, in the machine's own steps (`TF`): `autoblade` takes 1 to 10. The `ratchet`,
 `deepCut` and `kraft` blades are adjusted by hand and take no `toolDepth`. `toolDepth` is set only in `"silhouetteCameo3"` and `"silhouetteCameo4"`; given in another language,
 for another tool or outside the tool's range, it is refused, and left out, the machine keeps its own depth.
@@ -14186,7 +14264,10 @@ moves follow the device definition the [DMPL article](https://en.wikipedia.org/w
 not been checked on a machine), or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
-describes; the cutter's panel must be set to 0.1 mm steps; `toolSpeed` adds `!` with the speed), or the GP-GL
+describes; the cutter's panel must be set to 0.1 mm steps; before the moves, `toolCondition` adds `J` with the
+condition, `toolSpeed` adds `!` with the speed, and `toolForce` with `toolAcceleration` adds `*` with the
+acceleration and the force, the last two followed by `,` and the condition when one is given; a Graphtec machine's
+speed in cm/s is written as 100 plus the cm/s, which the command list reads as cm/s), or the GP-GL
 dialect of Silhouette cutters in three generations, `"silhouetteLegacy"`, `"silhouetteCameo3"` and
 `"silhouetteCameo4"` (a setup that sets the speed, force and blade offset given and a cutting region of the media's
 size, or of the cut's reach when the job has no media size, then the moves in 0.05 mm steps, as craft-plotter writes
@@ -14210,7 +14291,7 @@ ranges, layout and order rules above are VectorCraft's own.
 ```
 
 File › Cut… (`ui.cutDialog`) opens the `cut` dialog for the selected paths. Its fields are `machine`, `language`,
-`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `toolDepth`, `passes`, `overcut`, `origin`, the position as `positionX` and
+`tool`, `toolCondition`, `toolSpeed`, `toolForce`, `toolAcceleration`, `bladeOffset`, `toolDepth`, `passes`, `overcut`, `origin`, the position as `positionX` and
 `positionY`, `scale` in percent, `rotation`, `mirrorHorizontal`, `mirrorVertical`, `copies`, `columns` (unset for one
 row), `spacing`, `mediaWidth` and `mediaLength`; the tool settings a machine's language does not set are hidden. The
 dialog cuts the selection with the default `tolerance` and estimates the time at 100 mm per second; `ids`,
@@ -14220,7 +14301,9 @@ of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
 changes. The preview checks the toolpaths before they are rounded to the language's units, so OK, Dry Run or Send can
 still refuse a job whose rounded coordinates fall past the media's edge. Choosing a machine loads the tool settings
-and media size last used with it. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
+and media size last used with it. A `ui.dialog.set` request keeps the tool settings it gives with the machine; send
+the machine and its tool settings in the same `fields` list, since a later request that chooses another machine before
+the dialog is next drawn loads that machine's settings over the ones an earlier request gave. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
 keeps the dialog open, and so does a `path` field naming the file the document was read from when reading it left
 things out. When that file is picked in the save panel instead, OK asks before writing over it and, when the answer
 allows, writes the program made when OK was pressed, whichever document or selection is active by then. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
@@ -14229,7 +14312,11 @@ preferences, the tool settings and media size under the machine.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
-`first`, or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
+`first`, shown as Cutter for This Machine, sends to the one connected cutter with the USB ids that `cut.machines`
+gives the machine the job is written for. Send fails when no cutter is connected by USB. If cutters are connected,
+Send fails and asks for the cutter to be chosen when the machine list gives the machine no USB ids or when none or
+several of the connected cutters have the machine's ids;
+or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
 `cut.machines` (a device with Roland DG's vendor id 0B75 or the CAMEO 5 Alpha line's 3844 is listed only when its
 product id is in the table) connected when the dialog opened, each named by the
 product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and
@@ -14955,6 +15042,9 @@ or a link to one is named as the server, the lookup asks `localhost` on port 631
 In the desktop Print dialog, installed printers appear once the background lookup has returned and the dialog has
 applied the list. `ui.dialog.set` accepts a named `printer` once it appears in that list. PDF File is available at once.
 The dialog shows and announces printer discovery. Physical Print is disabled until the list is applied; PDF File and Done remain available.
+The status bar shows the reason if the print queue refuses the job, even if another message appeared while it was pending.
+If a save or export finishes while the refusal is shown in place of its pending message, the completion message
+includes the refusal in its hover notes. If the job fails, the refusal's hover notes list the error.
 A scheduler named without a port is on the port in `IPP_PORT` when it is set. This overrides the "no port or port 631"
 rule above: a loopback name without a port counts as local only when `IPP_PORT` is unset or 631. With `localhost` and
 `IPP_PORT=8631`, the printer sizes come from that server instead of the local PPD folder. An IPv6

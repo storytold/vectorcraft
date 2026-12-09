@@ -773,7 +773,9 @@ fn at_param(p: &Value) -> Result<Option<Point>> {
 /// The transform that puts new art with the natural box `natural` where `old` is: an image's scale
 /// and rotation relative to its 100% size (its resolution's) and its centre are kept (with
 /// `image_xf`), also for an image alone in a clip group when the new art is a raster or DCS image, clipped by
-/// its file's clipping path or not (`new_image`); other objects keep their centre.
+/// its file's clipping path or not (`new_image`). A placed document's scale and rotation relative
+/// to its 100% box and its box's center are kept the same way (with `image_xf`), whatever the new
+/// art is. Other objects keep their centre.
 fn replace_xf(d: &Document, old: &Node, natural: Rect, image_xf: bool, new_image: bool) -> Affine {
     let image = replace_measured(d, old, new_image);
     if image_xf && let NodeKind::Image(im) = &image.kind {
@@ -783,6 +785,16 @@ fn replace_xf(d: &Document, old: &Node, natural: Rect, image_xf: bool, new_image
         if Homography::affine_is_invertible(im.xf) {
             return im.xf * full.inverse() * Affine::translate(centre - natural.center());
         }
+    }
+    if image_xf
+        && let NodeKind::PlacedDocument(placed) = &image.kind
+        && placed.width.is_finite()
+        && placed.height.is_finite()
+        && placed.width > 0.0
+        && placed.height > 0.0
+        && Homography::affine_is_invertible(placed.xf)
+    {
+        return placed.xf * Affine::translate(placed.natural().center() - natural.center());
     }
     let c = old.geometric_bounds_with(&d.symbol_boxes()).map_or(natural.center(), |b| b.center());
     Affine::translate(c - natural.center())
