@@ -214,11 +214,12 @@ fn export_selection_across_clip_groups_and_of_whole_ones() {
     // The clip groups themselves.
     run(&mut s, "select.set", json!({"ids": [ga, gb]}));
     selection_png_matches_canvas(&mut s, Rect::new(150.0, 150.0, 470.0, 470.0), "two clip groups");
-    // Nested clip groups: the inner group's member is clipped by both, cropped to the outer clip.
+    // Nested clip groups: the inner group's member is clipped by both, cropped to where the outer
+    // clip shows the inner clip's art.
     let strip = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 200, "width": 500, "height": 100})));
     run(&mut s, "object.clippingMask.make", json!({"ids": [strip, ga]}));
     run(&mut s, "select.set", json!({"ids": [a]}));
-    selection_png_matches_canvas(&mut s, Rect::new(0.0, 200.0, 500.0, 300.0), "a member of nested clip groups");
+    selection_png_matches_canvas(&mut s, Rect::new(150.0, 200.0, 350.0, 300.0), "a member of nested clip groups");
 }
 
 #[test]
@@ -496,7 +497,8 @@ fn deep_clip_groups_symbols_and_large_selections_keep_their_clips() {
         group = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [clip, group]})));
     }
     run(&mut s, "select.set", json!({"ids": [square]}));
-    selection_png_matches_canvas(&mut s, Rect::new(190.0, 190.0, 310.0, 590.0), "a member of five nested clip groups");
+    // The clips are taller than the circle: the crop ends where the circle does.
+    selection_png_matches_canvas(&mut s, Rect::new(190.0, 190.0, 310.0, 350.0), "a member of five nested clip groups");
 
     // A symbol instance in a clip group.
     let mut s = session();
@@ -563,4 +565,29 @@ fn selected_only_keeps_holders_and_takes_a_blend_object_alone() {
         l.walk(&mut |n| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
     }
     assert_eq!(paths, 1, "the blend object alone, without the steps: {svg}");
+}
+
+#[test]
+fn a_member_of_a_large_clip_group_is_cropped_to_what_it_draws() {
+    // A small logo in a large panel clip group, beside a copy the panel clips away, and a third
+    // copy in a second clip group that clips it away too (the panels of a book cover).
+    let mut s = session();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    let logo = id(&run(&mut s, "shape.rectangle", json!({"x": 300, "y": 400, "width": 80, "height": 20})));
+    let hidden = id(&run(&mut s, "shape.rectangle", json!({"x": 20, "y": 400, "width": 80, "height": 20})));
+    let panel = id(&run(&mut s, "shape.rectangle", json!({"x": 250, "y": 0, "width": 250, "height": 500})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [panel, logo, hidden]}));
+    let other = id(&run(&mut s, "shape.rectangle", json!({"x": 300, "y": 300, "width": 80, "height": 20})));
+    let left = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 240, "height": 500})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [left, other]}));
+    let want = Rect::new(300.0, 400.0, 380.0, 420.0);
+    // The logo alone: its own bounds, not the panel's.
+    run(&mut s, "select.set", json!({"ids": [logo]}));
+    selection_png_matches_canvas(&mut s, want, "a logo in a large clip group");
+    // The copies the clips hide add nothing to the crop.
+    run(&mut s, "select.set", json!({"ids": [logo, hidden, other]}));
+    selection_png_matches_canvas(&mut s, want, "a logo with copies clipped away");
+    // Only clipped-away copies: nothing to draw, as with nothing selected.
+    run(&mut s, "select.set", json!({"ids": [hidden, other]}));
+    assert!(s.execute("document.exportSelection", &json!({"format": "png"})).is_err(), "nothing of the copies is drawn");
 }
