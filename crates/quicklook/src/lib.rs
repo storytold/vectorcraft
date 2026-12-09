@@ -17,9 +17,8 @@ pub const MAX_THUMBNAIL_SIDE: u32 = 2048;
 pub const MAX_EMBEDDED_SIDE: u32 = 4096;
 /// Allocation limit for PNG decoding and for converting decoded pixels to RGBA8.
 const MAX_DECODE_ALLOC: u64 = 64 << 20;
-/// What reading a compressed file for its embedded preview may unpack: the JSON, and the data after
-/// it when the preview is kept there (VectorCraft keeps a preview of
-/// [`vectorcraft_format::INLINE_MAX`] bytes or more first after the JSON). Finder
+/// What reading a compressed file for its embedded preview may unpack: the JSON, where VectorCraft
+/// keeps the preview, and the data after it when another writer keeps the preview there. Finder
 /// asks for thumbnails of every file it shows, unasked, so these are a quarter of what opening
 /// the document may unpack (`vectorcraft_format::MAX_JSON`, 1 GiB); a file past them keeps its
 /// icon.

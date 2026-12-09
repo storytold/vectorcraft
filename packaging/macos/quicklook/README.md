@@ -33,9 +33,9 @@ Both providers use the PNG stored when the Preview option is enabled in the nati
 (or `document.save {preview: true}`). VectorCraft saves previews at up to 1024 pixels on the longer
 side. The thumbnail provider scales the preview to the pixel size Finder asks for (its size in
 points times the screen's scale), so it does not enlarge the preview for icons up to 512 points
-on a Retina screen or 1024 points on other screens. The Space-bar preview shows a preview larger than 256 pixels at two
-pixels a point, and a preview of 256 pixels or fewer, from files saved before, at one pixel a
-point. Finder shows its generic icon for files without a usable embedded preview.
+on a Retina screen or 1024 points on other screens. The Space-bar preview shows a preview larger
+than 256 pixels at two pixels a point, and a preview of 256 pixels or fewer, from files saved
+before, at one pixel a point. Finder shows its generic icon for files without a usable embedded preview.
 
 ## Failure behaviour
 
