@@ -467,7 +467,8 @@ fn file_open_keeps_each_pdf_import_question_with_its_file() {
     assert!(app.session.documents().is_empty());
     answer_dialog(&mut app, first_dialog, &[("allPages", json!(false)), ("range", json!("1"))], true);
     let doc = app.session.active().expect("the first PDF opened");
-    assert_eq!(doc.path.as_deref(), Some(a));
+    assert!(doc.path.is_none());
+    assert_eq!(doc.links_from.as_deref(), Some(a));
     assert_eq!(doc.doc.artboards.len(), 1);
     assert_eq!(doc.doc.artboards[0].rect.width(), 100.0);
 
@@ -477,7 +478,8 @@ fn file_open_keeps_each_pdf_import_question_with_its_file() {
     assert_eq!(open_dialogs(&app).len(), 1);
     answer_dialog(&mut app, second_dialog, &[("allPages", json!(false)), ("range", json!("2"))], true);
     let doc = app.session.active().expect("the second PDF opened");
-    assert_eq!(doc.path.as_deref(), Some(b));
+    assert!(doc.path.is_none());
+    assert_eq!(doc.links_from.as_deref(), Some(b));
     assert_eq!(doc.doc.artboards.len(), 1);
     assert_eq!(doc.doc.artboards[0].rect.width(), 220.0);
     assert_eq!(app.session.documents().len(), 2);
