@@ -580,7 +580,7 @@ look = "ArrowHollow with a lens badge (a stroke that swells in the middle). Widt
 [[cursor]]
 id = "WidthAdd"
 group = "Width, blend, slice and shape builder"
-shown_when = ["The Width tool over a stroke, away from its width points (a drag adds one)."]
+shown_when = ["The Width tool over a stroke, away from a width point's centre and handle ends (a drag adds a point; an Alt+Shift-click adds one if that path position does not already have one)."]
 hotspot = "The arrow's tip."
 look = "The Width cursor with a plus."
 
