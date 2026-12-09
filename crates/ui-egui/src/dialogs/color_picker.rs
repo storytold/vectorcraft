@@ -76,12 +76,24 @@ impl Target {
             // A script's picker answers the run whichever document is active.
             Self::Answer { .. } | Self::Script { .. } => return None,
         };
-        match (app.session.active(), document) {
+        let problem = match (app.session.active(), document) {
             (None, None) => None,
             (Some(st), Some(document)) if st.uid == document && st.reverts == reverts => None,
             (Some(st), Some(document)) if st.uid == document => Some(tl!("The document was reverted. Reopen this dialog to continue.")),
             _ => Some(tl!("The active document changed while the Color Picker was open")),
-        }
+        };
+        problem.or_else(|| self.paint_row_problem(app))
+    }
+
+    /// A gradient picker edits one appearance row by index: when the proxy no longer shows the node
+    /// and row it opened on (the selection changed, or a row was removed or reordered so another
+    /// row sits at its index), its preview and OK would land on an unrelated gradient.
+    fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
+        let (Self::GradientStop { stroke, owner: Some(owner), .. } | Self::FreeformPoint { stroke, owner: Some(owner), .. }) = self else {
+            return None;
+        };
+        (app.session.proxy_source_id(*stroke) != Some(*owner))
+            .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }
 

@@ -718,3 +718,28 @@ fn a_script_picker_opens_an_rgb_color_as_its_rgb_fields_read_it() {
     assert_ne!(Srgba::rgb(r, g, b), srgba(&color), "the two RGB profiles show the color differently");
     assert_eq!(srgba_in(&color, Some(&inks)), srgba(&color), "the opening color and the RGB fields use one profile");
 }
+
+#[test]
+fn a_gradient_picker_closes_over_another_row_instead_of_editing_it() {
+    // The picker edits stop 1 of the first object's gradient by index. A new selection puts another
+    // object (with no gradient) in the proxy, so OK must not write that stop onto it, or anywhere.
+    let (mut app, ctx) = app();
+    let id_a = app.session.doc().unwrap().selection.objects[0];
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
+    let id_b = app.session.doc().unwrap().selection.objects[0];
+    assert_ne!(app.session.proxy_source_id(false), Some((id_a, None)), "the proxy now shows the new object");
+    let before = undo_len(&app);
+    set_hex(&mut app, &ctx, "#ff0000");
+    ok(&mut app, &ctx);
+    assert_eq!(undo_len(&app), before, "a picker over another object's paint writes nothing");
+    let doc = &app.session.doc().unwrap().doc;
+    let Paint::Gradient(a) = doc.node(id_a).unwrap().appearance.paint_at(None, true).unwrap() else { panic!("A keeps its gradient") };
+    let hexes: Vec<_> = a.gradient.stops.iter().map(|s| s.color.to_hex()).collect();
+    assert_eq!(hexes, vec!["#ffffff", "#000000"], "A's stops are as they were");
+    assert!(!matches!(doc.node(id_b).unwrap().appearance.paint_at(None, true), Some(Paint::Gradient(_))), "B did not become a gradient");
+}
