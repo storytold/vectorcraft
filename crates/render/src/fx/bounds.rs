@@ -24,7 +24,7 @@ pub(super) fn node_bezpath(n: &Node) -> Option<BezPath> {
 
 /// The box geometry effects on `bp` work from: the object's geometric bounds, lone anchors
 /// included, as [`craft_geom::PathData::bounds`] measures them.
-fn reference_box(bp: &BezPath) -> Rect {
+pub(super) fn reference_box(bp: &BezPath) -> Rect {
     craft_geom::path::anchored_curve_bounds(bp).unwrap_or_default()
 }
 
