@@ -743,6 +743,7 @@ mod tests {
         let want = cms::active().proof_srgb([0.0; 3], &proof).map(|v| (v * 255.0).round() as i32);
         let px = shown.data()[0];
         let got = [px.r, px.g, px.b].map(i32::from);
+        // test-lint: allow all-unguarded both sides are three-element arrays
         assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 2), "{got:?} vs {want:?}");
     }
 
