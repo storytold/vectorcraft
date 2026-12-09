@@ -411,15 +411,36 @@ fn item_paints(i: &vectorcraft_doc::AppearanceItem) -> bool {
 /// stroke of it paints ([`item_paints`]). A cut line on the trim edge shows where the die cuts the
 /// page; it is not art that has to reach the bleed. Without `roles` nothing is one.
 fn fold_line_only(n: &Node, roles: Option<&RoleTable>) -> bool {
-    let top = n.appearance.items.iter().rposition(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(_)));
-    roles.is_some_and(|r| r.role_of(n).is_some()) && !n.appearance.items.iter().enumerate().any(|(k, i)| Some(k) != top && item_paints(i))
+    role_stroke(n, roles).is_some_and(|top| !n.appearance.items.iter().enumerate().any(|(k, i)| k != top && item_paints(i)))
+}
+
+/// Where in `n`'s appearance its top stroke is, when that stroke carries a Packaging Tools role
+/// ([`RoleTable::role_of`] of `roles`). Without `roles`, `None`.
+fn role_stroke(n: &Node, roles: Option<&RoleTable>) -> Option<usize> {
+    roles.filter(|r| r.role_of(n).is_some())?;
+    n.appearance.items.iter().rposition(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(_)))
+}
+
+/// `n` without its role's stroke ([`role_stroke`]): the art a fold line with more paint draws. A
+/// wide cut line stroke that reaches the bleed must not hide a narrower stroke under it that stops
+/// short.
+fn without_role_stroke<'a>(n: &'a Node, roles: Option<&RoleTable>) -> std::borrow::Cow<'a, Node> {
+    match role_stroke(n, roles) {
+        Some(top) => {
+            let mut art = n.clone();
+            art.appearance.items.remove(top);
+            std::borrow::Cow::Owned(art)
+        }
+        None => std::borrow::Cow::Borrowed(n),
+    }
 }
 
 /// What `n` draws on a page, by its visual bounds (strokes included): a group without a clipping
 /// path by the members that draw, and a clip group by the part of them inside its clipping path
 /// together with what the clipping path paints itself ([`clip_paint_drawn`]).
 /// Hidden objects, guides, objects at 0% opacity, paths that paint nothing and fold lines that
-/// paint nothing else ([`fold_line_only`], by `roles`) draw nothing; a group that paints fills or
+/// paint nothing else ([`fold_line_only`], by `roles`) draw nothing, and a fold line that paints
+/// more is measured without its role's stroke ([`without_role_stroke`]); a group that paints fills or
 /// strokes of its own paints them with all its members' outlines, so its members are measured
 /// without `roles`, fold lines too. Art
 /// with a brushed stroke that draws, in `n` or (outside groups) in the objects it holds, art with
@@ -462,7 +483,7 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, roles: Option<
             }
         }
         _ if vectorcraft_brush::reach_within(n) > 0.0 => return Drawn::Unknown,
-        _ => n.visual_bounds_with(symbols),
+        _ => without_role_stroke(n, roles).visual_bounds_with(symbols),
     };
     measured.map_or(Drawn::Nothing, Drawn::Bounds)
 }
@@ -476,12 +497,13 @@ fn clip_region(children: &[Arc<Node>], symbols: &vectorcraft_doc::SymbolBoxes) -
 /// What clipping path `clip` paints itself ([`Node::clip_paint`]): its fills inside `region`, the
 /// region it clips to, and its strokes over the clipped art, unclipped. Nothing when `clip` is a
 /// fold line that paints nothing else ([`fold_line_only`], by `roles`); that is decided on `clip`
-/// itself, since its strokes split off have no fill.
+/// itself, since its strokes split off have no fill. Otherwise its role's stroke is left out, as
+/// [`drawn_bounds`] leaves it out of a path.
 fn clip_paint_drawn(clip: &Node, region: craft_geom::Rect, symbols: &vectorcraft_doc::SymbolBoxes, roles: Option<&RoleTable>) -> Drawn {
     if fold_line_only(clip, roles) {
         return Drawn::Nothing;
     }
-    let paint = clip.clip_paint();
+    let paint = without_role_stroke(clip, roles).clip_paint();
     let mut out = None;
     for (part, clipped) in [(paint.fill, true), (paint.stroke, false)] {
         let Some(part) = part else { continue };
