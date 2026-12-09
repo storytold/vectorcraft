@@ -232,28 +232,27 @@ fn a_files_spec_is_checked_before_typesetting() {
 }
 
 #[test]
-fn confined_automation_keeps_typst_out_of_folders_it_may_not_read() {
+fn confined_automation_cant_typeset_even_with_typst_on() {
     if !have_typst() {
         return;
     }
     let base = std::env::temp_dir().join(format!("vectorcraft-typst-roots-{}", std::process::id()));
-    let (docs, allowed) = (base.join("docs"), base.join("allowed"));
-    std::fs::create_dir_all(&docs).unwrap();
-    std::fs::create_dir_all(&allowed).unwrap();
-    std::fs::write(docs.join("secret.txt"), "secret").unwrap();
+    std::fs::create_dir_all(&base).unwrap();
     let mut s = session();
-    s.doc_mut().unwrap().path = Some(docs.join("figure.vectorcraft").to_string_lossy().into_owned());
-    let read = json!({"source": "#read(\"secret.txt\")"});
-    // Unconfined (the person at the keyboard), the document's folder is Typst's root.
-    s.execute("type.typst.insert", &read).unwrap();
-    // Confined to another folder, it isn't.
-    let roots = crate::file_access::AutomationRoots::new(&[allowed.as_path()], &[]).unwrap();
-    let r = crate::file_access::confine(roots.as_ref(), || s.execute("type.typst.insert", &read));
-    assert!(r.is_err(), "{r:?}");
-    // Nor confined to a folder that holds it: a link in it could lead anywhere.
-    let roots = crate::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
-    let r = crate::file_access::confine(roots.as_ref(), || s.execute("type.typst.insert", &read));
-    assert!(r.is_err(), "{r:?}");
+    s.doc_mut().unwrap().path = Some(base.join("figure.vectorcraft").to_string_lossy().into_owned());
+    // Unconfined (the person at the keyboard), Typst runs.
+    let id = id_of(&s.execute("type.typst.insert", &json!({"source": "a"})).unwrap());
+    // Confined, even to a folder that holds the document, it doesn't: markup can make Typst
+    // download packages, which the roots can't keep in.
+    let roots = crate::file_access::AutomationRoots::new(&[base.as_path()], &[base.as_path()]).unwrap();
+    crate::file_access::confine(roots.as_ref(), || {
+        for (cmd, p) in [("type.typst.insert", json!({"source": "b"})), ("type.typst.edit", json!({"id": id, "source": "b"}))] {
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains("automation"), "{cmd}: {e}");
+        }
+        // Reading an object's source runs nothing.
+        assert_eq!(s.execute("type.typst.info", &json!({"id": id})).unwrap()["source"], "a");
+    });
     let _ = std::fs::remove_dir_all(&base);
 }
 

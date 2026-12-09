@@ -9,7 +9,10 @@ Typst. It isn't an Illustrator feature.
 
 Typst is **off by default**: turn on **Enable Typst** in Preferences › Type, or in the dialog. Until then
 nothing is typeset, so a document, the control channel or MCP can't make the app run `typst`. Automation
-confined with `--automation-read-root` can't turn it on (`prefs.set` refuses), only off.
+confined to folders (`--automation-read-root`, `--automation-write-root`), and plugins and batch runs, never
+typeset, even with Enable Typst on: markup can make Typst download packages, which the folder limits can't
+keep in. They can't turn Enable Typst on either (`prefs.set` refuses), only off. `type.typst.info` still
+reads an object's source for them.
 
 - **Text**: the Typst markup. Write math between dollar signs (`$ sum_(k=1)^n k = (n(n+1))/2 $`) or ordinary
   Typst markup (`#emph[hello]`, `#table(…)`).
@@ -41,8 +44,7 @@ export the paths.
   download, and Typst has no setting to turn it off; the dialog says so next to Enable Typst.
 - `#image` and `#read` paths are relative to the document's folder (for a document not yet saved, a private
   empty folder made for the run, under a random name, and removed after it). Typst can't read outside it,
-  except through links in it. When automation is confined (`--automation-read-root`), Typst always gets the
-  empty folder, since a link in the document's folder could lead outside the read root.
+  except through links in it.
 - Typst gets 30 seconds per typesetting.
 
 ## Commands

@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Typst",
             [],
             None,
-            "{source: string (Typst markup; `$ … $` for math), preamble?: string (markup read first: #set, #import, #let), fontSize?: pt (default 11), at?: [x, y] (centre; default the first artboard's)} typeset with the `typst` program (desktop builds, once prefs enableTypst is on; `typst` on the PATH or $VECTORCRAFT_TYPST) and place it as one selected group of paths that keeps its source → {id, width, height}",
+            "{source: string (Typst markup; `$ … $` for math), preamble?: string (markup read first: #set, #import, #let), fontSize?: pt (default 11), at?: [x, y] (centre; default the first artboard's)} typeset with the `typst` program (desktop builds, once prefs enableTypst is on, and never for automation confined to folders; `typst` on the PATH or $VECTORCRAFT_TYPST) and place it as one selected group of paths that keeps its source → {id, width, height}",
             has_doc,
             insert
         ),
@@ -225,7 +225,13 @@ fn enabled(s: &Session) -> Result<()> {
 }
 
 /// `source` typeset, with `preamble` before it, from the folder of the document at `doc_path`.
+///
+/// Refused while automation is confined ([`crate::file_access`]), even with Enable Typst on: markup
+/// can make Typst download packages from its registry, which the automation roots can't keep in.
 pub(crate) fn typeset(source: &str, preamble: &str, font_size: f64, doc_path: Option<&str>, cmd: &str) -> Result<Typeset> {
+    if crate::file_access::current().is_some() {
+        return Err(EngineError::Other("Typst doesn't run for automation confined to folders: it can download packages".into()));
+    }
     if source.trim().is_empty() {
         return Err(bad(cmd, "the Typst source is empty"));
     }
