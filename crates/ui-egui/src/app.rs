@@ -113,12 +113,7 @@ impl VectorcraftApp {
             services,
             host,
             canvas: CanvasCache {
-                renderer: {
-                    // A canvas draws again: stacks past a frame's budget are made in the next frames.
-                    let mut r = vectorcraft_render::Renderer::new();
-                    r.set_stack_budget(vectorcraft_render::STACK_WORK_BUDGET);
-                    r
-                },
+                renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
                 key: None,
                 shown: None,

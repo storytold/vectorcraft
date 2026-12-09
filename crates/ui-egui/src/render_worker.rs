@@ -96,8 +96,6 @@ impl Worker {
             .name("vectorcraft-render".into())
             .spawn(move || {
                 let mut r = Renderer::new();
-                // A canvas draws again: stacks past a frame's budget are made in the next frames.
-                r.set_stack_budget(vectorcraft_render::STACK_WORK_BUDGET);
                 let mut kept = None;
                 while let Ok(mut job) = jobs.recv() {
                     // Skip stale jobs: only the newest matters.

@@ -124,7 +124,6 @@ fn web_patch_renderer(slot: &mut Option<Box<vectorcraft_render::Renderer>>) -> &
     slot.get_or_insert_with(|| {
         let mut renderer = vectorcraft_render::Renderer::new();
         renderer.threads = 0;
-        renderer.set_stack_budget(vectorcraft_render::STACK_WORK_BUDGET);
         Box::new(renderer)
     })
 }
@@ -274,6 +273,7 @@ fn composed_frame(
 /// nothing but the position of the view differs from that frame. A frame after a zoom or an edit
 /// holds none, so it costs no copy, and the first pan step after it renders whole.
 pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option<KeptFrame>, job: &crate::render_worker::Job) -> WorkerFrame {
+    r.set_stack_budget(canvas_stack_budget());
     let holds_pixels = kept.as_ref().is_none_or(|k| only_position_differs(k, job));
     let copied = kept.as_ref().and_then(|k| {
         let pan = whole_pixel_pan(k, job)?;
@@ -301,7 +301,31 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     // The kept frame stays sRGB, so the next frame's copied pixels are converted only once.
     let width = img.width;
     crate::display_profile::convert_over(job.display.as_deref(), &mut img.pixels, width, job.view, job.key.over());
+    r.set_stack_budget(u64::MAX);
     WorkerFrame { img, moved, reused, view_sized, deferred }
+}
+
+/// [`vectorcraft_render::Renderer::set_stack_budget`] for a frame of the canvas, which draws again:
+/// [`vectorcraft_render::STACK_WORK_BUDGET`]. A renderer is limited only while it draws such a
+/// frame ([`render_job`], [`draw_changed`], [`draw_frame`]), so whatever else it draws (a PNG
+/// render for automation, an import preview) draws every stack whole.
+#[cfg(not(test))]
+fn canvas_stack_budget() -> u64 {
+    vectorcraft_render::STACK_WORK_BUDGET
+}
+
+/// [`canvas_stack_budget`] in unit tests: the budget [`TEST_STACK_BUDGET`] holds.
+#[cfg(test)]
+fn canvas_stack_budget() -> u64 {
+    TEST_STACK_BUDGET.with(std::cell::Cell::get)
+}
+
+/// Draw with `r` as a frame of the canvas draws ([`canvas_stack_budget`]), then without a limit again.
+fn canvas_render<T>(r: &mut vectorcraft_render::Renderer, draw: impl FnOnce(&mut vectorcraft_render::Renderer) -> T) -> T {
+    r.set_stack_budget(canvas_stack_budget());
+    let out = draw(r);
+    r.set_stack_budget(u64::MAX);
+    out
 }
 
 /// Upload the art's raster directly into the canvas texture without reallocating or copying pixels;
@@ -760,6 +784,9 @@ thread_local! {
     /// frame the test finished before it lands in the wait. A test that answers the job from
     /// another thread sets [`std::time::Duration::MAX`] to wait for that answer.
     pub(crate) static TEST_FIRST_FRAME_GRACE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// The budget for making stacks' pixels a frame of the canvas has in unit tests
+    /// ([`canvas_stack_budget`]). A test can set a small one to make the canvas defer stacks.
+    pub(crate) static TEST_STACK_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(vectorcraft_render::STACK_WORK_BUDGET) };
 }
 
 /// [`render_ms`] in unit tests: the time [`TEST_RENDER_MS`] holds.
@@ -797,11 +824,13 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
         let plain_patch = app.canvas.view_sized_bounds.is_some();
         let renderer = if plain_patch { web_patch_renderer(&mut app.canvas.web_patch_renderer) } else { &mut app.canvas.renderer };
         let part = effects.view(|| {
-            if plain_patch {
-                renderer.render_plain_patch(doc, x1 - x0, y1 - y0, part_view, opts)
-            } else {
-                Some(renderer.render(doc, x1 - x0, y1 - y0, part_view, opts))
-            }
+            canvas_render(renderer, |renderer| {
+                if plain_patch {
+                    renderer.render_plain_patch(doc, x1 - x0, y1 - y0, part_view, opts)
+                } else {
+                    Some(renderer.render(doc, x1 - x0, y1 - y0, part_view, opts))
+                }
+            })
         });
         let Some(mut part) = part else {
             app.canvas.view_sized_bounds = None;
@@ -929,7 +958,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         _ => {
             let t0 = monotonic_ms();
             let renderer = &mut app.canvas.renderer;
-            let mut img = effects.view(|| renderer.render(doc, w, h, view, &opts));
+            let mut img = effects.view(|| canvas_render(renderer, |renderer| renderer.render(doc, w, h, view, &opts)));
             effects.first_view_done();
             let width = img.width;
             crate::display_profile::convert_over(display.as_deref(), &mut img.pixels, width, view, key.over());

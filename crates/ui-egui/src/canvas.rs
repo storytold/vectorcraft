@@ -50,6 +50,8 @@ pub use fill::Fill;
 use home::home;
 pub use panes::{Layout as TileLayout, Panes};
 pub(crate) use panes::{consolidate, pane, tile, tiled_area};
+#[cfg(test)]
+pub(crate) use raster::TEST_STACK_BUDGET;
 pub(crate) use raster::{KeptFrame, color_image, color_image_owned, render_job};
 pub(crate) use rulers::{general_lengths, stroke_lengths};
 pub use selection::HoverObjectKey;

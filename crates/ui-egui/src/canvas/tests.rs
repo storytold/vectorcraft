@@ -6948,3 +6948,54 @@ fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
     }
     assert!(asks() > before, "once the view is still, the tool gives the cursor again");
 }
+
+/// A worker frame that left stacks of colorized images for a later frame (past its budget for
+/// making their pixels) is not kept for a pan to copy from, and the canvas renders it whole again
+/// once the view is still; that frame makes them.
+#[test]
+fn a_frame_that_left_stacks_for_later_renders_again() {
+    keeping_color_settings(a_frame_that_left_stacks_renders_again);
+}
+
+fn a_frame_that_left_stacks_renders_again() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(crate::testing::two_stacks(), None);
+    app.canvas.worker_started = true;
+    let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp, t: f64| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(t), ..Default::default() };
+        ctx.run_ui(raw, |ui| show(app, ui)).textures_delta.clear();
+    };
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    // Room for the lower stack's pixels (two 400-pixel squares) a frame, not for both stacks'.
+    super::raster::TEST_STACK_BUDGET.with(|b| b.set(400 * 400 * 2));
+    frame(&mut app, 1.0);
+    let job = jobs.try_recv().expect("the canvas asks for a frame");
+    let f = render_job(&mut r, &mut kept, &job);
+    assert!(f.deferred && !f.reused, "room for one stack: the other is left for later");
+    assert!(kept.is_none(), "a frame that left a stack for later is not kept");
+    let done = crate::render_worker::Done {
+        key: job.key,
+        doc: job.doc,
+        opts: job.opts,
+        img: f.img,
+        ms: 40.0,
+        moved: f.moved,
+        reused: f.reused,
+        view_sized: f.view_sized,
+        deferred: f.deferred,
+    };
+    done_tx.send(done).unwrap();
+    frame(&mut app, 1.0);
+    assert!(jobs.try_recv().is_err(), "shown, not asked for again yet");
+    frame(&mut app, 1.0 + STILL_SECS + 0.1);
+    let job = jobs.try_recv().expect("still: the canvas asks for the frame again");
+    let f = render_job(&mut r, &mut kept, &job);
+    super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
+    assert!(!f.reused, "rendered whole");
+    assert!(!f.deferred, "it makes the stack left for later");
+}
