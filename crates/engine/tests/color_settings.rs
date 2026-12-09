@@ -1814,6 +1814,36 @@ fn a_removed_assigned_profile_pastes_as_the_working_space() {
     assert!(moved != blue0 && cms::delta_e2000(cms::working().lab(&blue0), p3.lab(&moved)) < 1.0, "{blue0:?} → {moved:?}");
 }
 
+#[test]
+fn a_stale_installed_assignment_copies_colors_in_the_space_used_to_draw_them() {
+    let _reset = restored_settings();
+    cms::set_active(&cms::ColorSettings::default()).unwrap();
+    let folder = installed_folder("installed-stale-copy");
+    let mut s = session();
+    let blue = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [blue.0], "color": "#3366cc"}));
+    select(&mut s, &[blue]);
+    exec(&mut s, "color.installedProfiles", json!({}));
+    std::fs::remove_file(folder.dir.join("vendor/screen.icm")).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).color_profiles.rgb = Some(INSTALLED_RGB.into());
+    assert!(cms::profile(INSTALLED_RGB).is_some(), "the unreadable ICC file is still listed");
+    let drawing = vectorcraft_engine::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+    assert_eq!(drawing.settings().rgb, cms::SRGB);
+    exec(&mut s, "edit.copy", json!({}));
+    exec(&mut s, "color.installedProfiles", json!({"rescan": true}));
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+    let mismatch = exec(&mut s, "clipboard.profileMismatch", json!({}))["mismatches"][0].clone();
+    assert_eq!(mismatch["clipboard"], cms::SRGB);
+    assert_eq!(mismatch["convertible"], true);
+    let pasted = exec(&mut s, "edit.paste", json!({"profileMismatch": "convert"}));
+    assert_eq!(pasted["profileMismatch"][0]["choice"], "convert");
+    let original = vectorcraft_color::Color::from_hex("#3366cc").unwrap();
+    let moved = pasted_fill(&s, &pasted);
+    let destination = cms::for_document(Some(cms::DISPLAY_P3), None);
+    assert!(moved != original && cms::delta_e2000(drawing.lab(&original), destination.lab(&moved)) < 1.0);
+}
+
 /// Colors copied from a document whose profile was removed after the copy can't convert: the
 /// mismatch says so (convertible false, and default preserveNumbers under a converting policy), and
 /// a paste that asks to convert keeps their numbers.

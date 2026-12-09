@@ -433,14 +433,17 @@ fn builtin_name(name: &str) -> bool {
 /// The installed profile `name`, read from its file the first time and then kept until
 /// [`use_folders`]: `None` when none is listed under that name, an error when its file can't be
 /// read or no longer holds a profile of the listed kind. A cached error is given again without
-/// reading the file until the next reading. Later lookups can start another reading after
-/// [`FRESH`], even if the profile was left out. Clearing a cached error changes
+/// reading the file until the next reading. A lookup that previously failed or is absent from the
+/// listing refreshes it after [`FRESH`]. Clearing a cached error changes
 /// [`super::profiles_generation`] so that conversions made without the profile are made again.
 pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
     loop {
         let refresh = {
             let st = state();
-            !st.folders.is_empty() && (st.read_at.is_none() || (st.retry_names.contains(name) && st.listing_is_stale()))
+            !st.folders.is_empty()
+                && st.listing_is_stale()
+                && st.pinned(name).is_none()
+                && (st.retry_names.contains(name) || !st.listed.iter().any(|entry| entry.name == name))
         };
         if refresh {
             listing_and_warnings(false);
@@ -610,6 +613,28 @@ mod tests {
         let list = rescan();
         assert_eq!(names(&list), [("Test Press CMYK", ProfileKind::Cmyk), ("Test Screen RGB", ProfileKind::Rgb)]);
         assert!(list[1].path.ends_with("Vendor/Press/screen.icc"), "{:?}", list[1].path);
+    }
+
+    #[test]
+    fn a_new_profile_is_resolved_by_name_after_the_listing_expires() {
+        let f = Folders::new("new-by-name");
+        use_folders(vec![f.dir.clone()]);
+        assert!(list().is_empty());
+        set_listing_age(Duration::ZERO);
+        let name = "Test New ICC RGB";
+        let path = f.dir.join("screen.icc");
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        assert!(load(name).is_none(), "an unexpired miss does not refresh the listing");
+        assert_eq!(state().readings, 1);
+
+        set_listing_age(FRESH);
+        let loaded = load(name).expect("a stale miss refreshes the listing by name").unwrap();
+        assert_eq!(state().readings, 2);
+
+        std::fs::remove_file(path).unwrap();
+        set_listing_age(FRESH);
+        assert!(Arc::ptr_eq(&load(name).unwrap().unwrap(), &loaded));
+        assert_eq!(state().readings, 2, "a pinned profile needs no refresh");
     }
 
     #[test]

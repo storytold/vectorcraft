@@ -1055,13 +1055,8 @@ pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, co
 /// the working spaces. An assigned profile that is not available (removed since) is the working
 /// space, as the document draws through it ([`cms::for_document`]).
 pub(crate) fn effective_profiles(d: &vectorcraft_doc::Document) -> [String; 2] {
-    let working = cms::working_settings();
-    let (rgb, cmyk) = doc_profiles(d);
-    let available = |name: Option<String>, kind: cms::ProfileKind| name.filter(|n| cms::profile(n).is_some_and(|p| p.kind == kind));
-    [
-        available(rgb, cms::ProfileKind::Rgb).unwrap_or_else(|| cms::canonical_name(&working.rgb).to_string()),
-        available(cmyk, cms::ProfileKind::Cmyk).unwrap_or_else(|| cms::canonical_name(&working.cmyk).to_string()),
-    ]
+    let c = doc_cms(d);
+    [c.settings().rgb.clone(), c.settings().cmyk.clone()]
 }
 
 /// What Paste does with the colors of a model when the document they were copied from showed them
@@ -1171,7 +1166,7 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
             .map(|(model, from, to, policy)| {
                 let kind = if model == ColorMode::Rgb { cms::ProfileKind::Rgb } else { cms::ProfileKind::Cmyk };
                 // Both profiles must be here to convert between them.
-                let here = |name: &str| cms::profile(name).is_some_and(|p| p.kind == kind);
+                let here = |name: &str| cms::validate_profile(name, kind).is_ok();
                 let convertible = here(from) && here(&to);
                 let default = if convertible { PasteProfile::of(policy) } else { PasteProfile::PreserveNumbers };
                 PasteMismatch { model, from: from.clone(), to, default, convertible }

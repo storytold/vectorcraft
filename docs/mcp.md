@@ -1517,18 +1517,20 @@ profile with the name of a built-in profile, of a loaded one or of an installed 
 Settings, Assign Profile, Document Setup and Proof Setup offer them with the other profiles of their kind, and Print
 and Save PDF list them with the other profiles (`edit.colorSettings` lists them with `system: true`). A setting names
 one by its name. The file is read in place and not copied, and `color.removeProfile` leaves it. VectorCraft reads
-the folders at most every 5 seconds unless `rescan: true` requests an immediate reading. If a setting cannot load a
-listed profile, the next reading tries the file again and leaves the profile out if it still cannot read it. A later
-use of the name starts another reading once the listing is 5 seconds old, even if the last reading left the profile
-out. These retries continue until the profile loads or the app restarts. `rescan: true` re-reads eligible files even
+the folders at most every 5 seconds unless `rescan: true` requests an immediate reading. A lookup by an unlisted
+name refreshes the listing once it is 5 seconds old. If a setting cannot load a listed profile, the next reading
+tries the file again and leaves the profile out if it still cannot read it. A later use of the name starts another
+reading once the listing is 5 seconds old, even if the last reading left the profile out. These retries continue
+until the profile loads or the app restarts. `rescan: true` re-reads eligible files even
 when their size and modification time match the previous scan. A profile a setting has used stays as it was
-first read, and listed, until the next start, also when its file changes or is removed. Saved Color Settings that
-name an installed profile whose file was removed leave the defaults, and the desktop app shows a message naming the
-profile, also when a profile of the other kind has that name. Document-carried profiles in Assign Profile,
-Document Setup and profile-mismatch messages show their description followed by “(document profile)” rather
-than their internal identifier.
+first read until the next start, even when its file changes or is removed. Its entry remains listed while discovery
+is enabled. Saved Color Settings that name an installed profile whose file was removed leave the defaults, and the
+desktop app shows a message naming the profile, also when a profile of the other kind has that name. Document-carried
+profiles in Assign Profile, Document Setup and profile-mismatch messages show their description followed by
+“(document profile)” beside the name.
 OS profile discovery is disabled in the web build and when the desktop control channel or headless server
 has automation roots, including when agent control is enabled in an already open window.
+Previously loaded profiles can still be used from memory for drawing and export after discovery stops.
 In that desktop process, installed profiles stop being listed or loaded and discovery stays disabled even
 if the agent link stops or restarts. Restart VectorCraft with agent control off and without automation roots
 to use installed profiles again. Built-in, explicitly loaded and document-carried profiles remain available;
