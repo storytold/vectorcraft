@@ -1,9 +1,9 @@
 //! File → New (`file.new`, `file.newPresets*`): artboard layouts, orientation, bleed, colour mode,
 //! raster effects resolution, background, presets, Recent and Saved.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -135,6 +135,45 @@ fn a_preset_starts_the_document_and_params_change_it() {
     assert_eq!(s.doc().unwrap().doc.units, Unit::Millimeters);
     s.execute("file.new", &json!({"preset": "HDTV 720p"})).unwrap();
     assert_eq!(s.doc().unwrap().doc.units, Unit::Pixels);
+}
+
+#[test]
+fn a_bad_preset_or_preset_category_is_an_error() {
+    let s = new_doc(json!({"preset": "A4", "presetCategory": "print"}));
+    assert!((s.doc().unwrap().doc.artboards[0].rect.height() - 841.89).abs() < 0.01);
+    for p in [
+        json!({"preset": "A4", "presetCategory": "Napkins"}),
+        json!({"preset": "A4", "presetCategory": 5}),
+        json!({"preset": "A4", "presetCategory": ""}),
+        json!({"preset": "A4", "presetCategory": " Print "}),
+        json!({"presetCategory": "Print"}),
+        json!({"presetCategory": "Napkins"}),
+        json!({"preset": 5}),
+        json!({"preset": true, "presetCategory": "Print"}),
+    ] {
+        assert!(Session::new().execute("file.new", &p).is_err(), "file.new {p}");
+        let mut save = p.clone();
+        save["name"] = json!("Mine");
+        assert!(Session::new().execute("file.newPresets.save", &save).is_err(), "file.newPresets.save {save}");
+    }
+    let e = Session::new().execute("file.new", &json!({"preset": "A4", "presetCategory": "Napkins"})).unwrap_err().to_string();
+    assert!(e.contains("unknown category `Napkins`"), "{e}");
+    // Null leaves a param out.
+    Session::new().execute("file.new", &json!({"preset": null, "presetCategory": null})).unwrap();
+    // A step this version took replays, and one an earlier version took still plays as it did then.
+    let recorded = new_doc(json!({"preset": "A4", "presetCategory": "print"}));
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+    let mut recorded = new_doc(json!({}));
+    recorded.journal.last_mut().unwrap().1["presetCategory"] = json!("Print");
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
 }
 
 #[test]
@@ -517,6 +556,48 @@ fn align_new_objects_to_pixel_grid_follows_the_preset() {
     assert_eq!(presets(&mut old, "Saved")[0]["alignNewObjectsToPixelGrid"], false);
     old.execute("file.new", &json!({"preset": "My Web"})).unwrap();
     assert!(!align(&old));
+}
+
+/// A pixel preset made into an inch or millimeter document does not align new objects to the pixel
+/// grid (#11134): a rectangle with a 1 pt stroke drawn between guides stays on them, and a position
+/// typed for it stays as typed. In pixels, or with the setting given along with the units, new
+/// objects are still aligned.
+#[test]
+fn a_pixel_preset_in_other_units_does_not_align_new_objects() {
+    let align = |s: &Session| s.doc().unwrap().doc.setup.align_new_objects_to_pixel_grid;
+    let side = Unit::Millimeters.to_pt(50.0);
+    for units in ["Inches", "Millimeters"] {
+        let mut s = new_doc(json!({"preset": "Web 1920×1080", "units": units}));
+        assert!(!align(&s), "{units}");
+        let id = NodeId(s.execute("shape.rectangle", &json!({"x": 72, "y": 72, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap());
+        s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+        let bounds = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+        let b = bounds(&s);
+        assert!((b.x0 - 72.0).abs() < 1e-9 && (b.y0 - 72.0).abs() < 1e-9 && (b.width() - side).abs() < 1e-9, "{units}: {b:?}");
+        s.execute("object.setBounds", &json!({"x": 36, "y": 36, "reference": 0})).unwrap();
+        let b = bounds(&s);
+        assert!((b.x0 - 36.0).abs() < 1e-9 && (b.y0 - 36.0).abs() < 1e-9, "{units}: {b:?}");
+    }
+    assert!(align(&new_doc(json!({"preset": "Web 1920×1080"}))));
+    assert!(align(&new_doc(json!({"preset": "Web 1920×1080", "units": "Inches", "alignNewObjectsToPixelGrid": true}))));
+    // Units changed between two units other than pixels leave the setting as it is.
+    assert!(align(&new_doc(json!({"preset": "A4", "units": "Inches", "alignNewObjectsToPixelGrid": true}))));
+}
+
+#[test]
+fn saved_rows_past_the_limit_read_as_the_limit_and_others_stay() {
+    let mut s = Session::new();
+    let saved = json!({"newDocPresets": [
+        {"name": "Many", "width": 100, "height": 100, "artboards": 2, "layout": "gridByColumn", "rows": 1001},
+        {"name": "Four", "width": 100, "height": 100, "artboards": 2, "layout": "gridByColumn", "rows": 4},
+    ]});
+    s.apply_prefs(serde_json::from_value(saved).unwrap());
+    for (name, rows) in [("Many", 1000), ("Four", 4)] {
+        let layout = presets(&mut s, "Saved").iter().find(|p| p["name"] == name).unwrap()["artboardLayout"].clone();
+        assert_eq!(layout["rows"], json!(rows), "{name}");
+        // `file.new` takes the layout `file.newPresets` lists.
+        s.execute("file.new", &json!({"preset": name, "artboardLayout": layout})).unwrap();
+    }
 }
 
 #[test]

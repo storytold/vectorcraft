@@ -34,9 +34,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use craft_geom::Point;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{CharStyle, Shared, TextObject, TextStyleDef};
-use vectorcraft_geom::Point;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref};
 
 use super::{
@@ -471,7 +471,7 @@ fn write_char(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
     let leading = old.get("leading").and_then(Value::as_f64);
     let sample = CharStyle { size, leading, ..base };
     let t = TextObject::point(Point::default(), "", sample.clone());
-    let (param, _) = attr_param(h, attr, name, arg(a, 1), (&t, &sample, 0))?;
+    let (param, _) = attr_param(h, attr, name, arg(a, 1), (&t, &sample, 0), None)?;
     let mut attrs = old.clone();
     for (k, v) in param.as_object().into_iter().flatten() {
         let Some((_, key)) = CHAR_KEYS.iter().find(|(p, _)| *p == k.as_str()) else { continue };

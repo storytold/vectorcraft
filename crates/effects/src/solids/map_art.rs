@@ -16,10 +16,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect};
 use vectorcraft_three_d::{Extrude, FaceMap, Facet, MapCell, PlanarFace, SolidSurface, SurfaceKind, View};
 
 use super::{
@@ -361,7 +361,7 @@ impl<'a> MapArt<'a> {
         // An end's holes are contours of the same path wound against its outline, so turning the
         // whole path keeps them holes under the nonzero rule.
         let mut outline = f.path().to_bezpath();
-        if vectorcraft_geom::kurbo::Shape::area(&outline) < 0.0 {
+        if craft_geom::kurbo::Shape::area(&outline) < 0.0 {
             outline = outline.reverse_subpaths();
         }
         let clip = Node::path(id, PathData::from_bezpath(&outline), Appearance::default());
@@ -575,11 +575,11 @@ fn reaching_outline(regions: Vec<(Vec<Point>, Mapper)>, cell: &MapCell, f: &Face
     let mut out = vec![];
     let outline = outline.to_bezpath();
     let t = SURFACE_TOLERANCE;
-    vectorcraft_geom::kurbo::flatten(outline.elements().iter().copied(), t, |el| {
-        if let vectorcraft_geom::kurbo::PathEl::MoveTo(p) | vectorcraft_geom::kurbo::PathEl::LineTo(p) = el
+    craft_geom::kurbo::flatten(outline.elements().iter().copied(), t, |el| {
+        if let craft_geom::kurbo::PathEl::MoveTo(p) | craft_geom::kurbo::PathEl::LineTo(p) = el
             && beyond(&around, p, &|_, _| true) > -2.0 * t
         {
-            out.extend([(t, t), (t, -t), (-t, t), (-t, -t)].map(|(x, y)| p + vectorcraft_geom::Vec2::new(x, y)));
+            out.extend([(t, t), (t, -t), (-t, t), (-t, -t)].map(|(x, y)| p + craft_geom::Vec2::new(x, y)));
         }
     });
     if out.is_empty() {
@@ -618,12 +618,12 @@ fn reaching_outline(regions: Vec<(Vec<Point>, Mapper)>, cell: &MapCell, f: &Face
 fn grown_window(window: &[Point], by: f64, moves: &dyn Fn(Point, Point) -> bool) -> Vec<Point> {
     let count = window.len();
     // Each edge as a point on its line and its direction, moved out where it moves.
-    let lines: Vec<(Point, vectorcraft_geom::Vec2)> = (0..count)
+    let lines: Vec<(Point, craft_geom::Vec2)> = (0..count)
         .filter_map(|k| {
             let (a, b) = (*window.get(k)?, *window.get((k + 1) % count)?);
             let d = b - a;
             let length = d.hypot();
-            let out = if moves(a, b) && length > 0.0 { vectorcraft_geom::Vec2::new(d.y, -d.x) * (by / length) } else { vectorcraft_geom::Vec2::ZERO };
+            let out = if moves(a, b) && length > 0.0 { craft_geom::Vec2::new(d.y, -d.x) * (by / length) } else { craft_geom::Vec2::ZERO };
             Some((a + out, d))
         })
         .collect();
@@ -728,8 +728,8 @@ fn cell_art(
     Some(out)
 }
 
-fn el_is_finite(el: &vectorcraft_geom::kurbo::PathEl) -> bool {
-    use vectorcraft_geom::kurbo::PathEl;
+fn el_is_finite(el: &craft_geom::kurbo::PathEl) -> bool {
+    use craft_geom::kurbo::PathEl;
     match *el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => p.is_finite(),
         PathEl::QuadTo(a, p) => a.is_finite() && p.is_finite(),

@@ -200,6 +200,11 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
     Err(bad(cmd, "select a graph"))
 }
 
+/// Whether a graph command can find a graph from the current selection.
+pub fn has_graph_selection(s: &Session) -> bool {
+    target(s, &Value::Null, "graph.setData").is_ok()
+}
+
 pub(super) fn spec_of(s: &Session, id: NodeId) -> Result<GraphSpec> {
     s.doc()?.doc.node(id).and_then(|n| n.extras().graph.as_deref().cloned()).ok_or(EngineError::NoNode(id))
 }

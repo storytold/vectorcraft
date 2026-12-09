@@ -1,9 +1,9 @@
 //! Drawing again only what an edit changed gives the pixels of drawing it all again.
 
 use crate::*;
+use craft_geom::{Anchor, PathData, Point, SubPath, Vec2, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::Appearance;
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath, Vec2, shapes};
 
 const W: u32 = 160;
 const H: u32 = 120;
@@ -314,7 +314,7 @@ fn reshaping_the_path_of_type_on_a_path_changes_where_its_letters_were_and_are()
             vectorcraft_doc::text::CharStyle { size: 14.0, ..Default::default() },
         );
         let line = kurbo::Line::new((10.0, 60.0), (90.0, y)).to_path(0.1);
-        t.kind = vectorcraft_doc::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
         t.xf = Affine::IDENTITY;
         // The engine lays out type that changed ([`vectorcraft_doc::TextObject::cached_bounds`]).
         t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
@@ -602,7 +602,7 @@ fn a_3d_effect_changed_on_type_or_a_group_changes_where_its_solid_was() {
         let style = CharStyle { size: 14.0, fill: Paint::solid(blue), ..Default::default() };
         let mut t = TextObject::point(Point::ZERO, "Along", style);
         let line = kurbo::Line::new((30.0, 55.0), (80.0, 35.0)).to_path(0.1);
-        t.kind = vectorcraft_doc::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
         t.xf = Affine::IDENTITY;
         t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
         Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))

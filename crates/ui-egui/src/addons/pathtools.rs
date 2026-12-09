@@ -28,9 +28,9 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::SliderScale;
+use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::addons::tangent_circle as tangent_circle_tool;
 use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, parametric_shape, slide_anchor, trim};
 
@@ -153,7 +153,7 @@ pub fn menu() -> Vec<Node> {
 }
 
 /// The first direct-selected anchor (path, subpath, anchor) and how many are selected.
-fn first_anchor(app: &VectorcraftApp) -> Option<(vectorcraft_geom::Anchor, usize)> {
+fn first_anchor(app: &VectorcraftApp) -> Option<(craft_geom::Anchor, usize)> {
     let st = app.session.active()?;
     let count = st.selection.anchors.values().map(|a| a.len()).sum();
     let (id, set) = st.selection.anchors.iter().find(|(_, a)| !a.is_empty())?;
@@ -295,7 +295,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Tools whose options the dialog edits.
 pub fn has_options(tool: &str) -> bool {
-    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID].contains(&tool)
+    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID, trim::ID].contains(&tool)
 }
 
 /// The dialog's values from a tool's options object.
@@ -321,6 +321,9 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
     if tool == extend_path::ID {
         let modes = EXTEND_MODES.iter().map(|(value, label)| ((*value).to_owned(), tl!(*label).into())).collect();
         return vec![Param::new("mode", tl!("Mode"), ParamKind::choice(modes, Some("straight".into())))];
+    }
+    if tool == trim::ID {
+        return vec![Param::new("join", tl!("Join"), ParamKind::bool(true))];
     }
     if tool == tangent_circle_tool::ID {
         let (lo, hi) = tangent_circle_tool::RADIUS_RANGE;

@@ -367,12 +367,14 @@ impl LayerRows {
     }
 
     /// Whether rows `moving` (objects only when `objects`) may land inside `group`: never into one of
-    /// them or a row inside it, in isolation mode only inside the isolated art, and only where the
-    /// group takes them ([`super::rows::takes`]).
+    /// them or a row inside it, never into a locked layer or group or one inside a locked layer
+    /// (`layer.move` refuses it), in isolation mode only inside the isolated art, and only where
+    /// the group takes them ([`super::rows::takes`]).
     pub(super) fn lands_in(&self, group: NodeId, moving: &[NodeId], objects: bool) -> bool {
         let Some(g) = self.doc.node(group) else { return false };
         let around = self.doc.ancestry(group).unwrap_or_default();
         !moving.iter().any(|m| around.contains(m))
+            && !vectorcraft_engine::cmd::locked_within(&self.doc, group)
             && self.root.is_none_or(|r| around.contains(&r))
             && super::rows::takes(g, objects, moving, &self.doc)
     }

@@ -30,13 +30,12 @@ impl FontDb {
             // The catalog first: the first scan takes the faces' lock, which a guard held here would block.
             // The bundled faces have no file to read. The catalog lists a bundled face ahead of an
             // installed file of the same face, so each face's file is its first installed version.
-            let cataloged: Vec<(String, String, PathBuf)> = self
-                .catalog
+            let catalog = self.catalog();
+            let cataloged: Vec<(String, String, PathBuf)> = catalog
                 .faces()
                 .iter()
                 .filter_map(|f| {
-                    let path =
-                        self.catalog.versions(f).into_iter().filter(|v| v.source != craft::font_catalog::Source::Bundled).find_map(|v| v.path)?;
+                    let path = catalog.versions(f).into_iter().filter(|v| v.source != craft::font_catalog::Source::Bundled).find_map(|v| v.path)?;
                     Some((f.family.clone(), f.style.clone(), path))
                 })
                 .collect();

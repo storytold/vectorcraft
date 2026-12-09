@@ -399,6 +399,8 @@ pub(crate) struct Interp {
     /// the same one give the same object. It is not a root: an object that was collected is dropped
     /// after each collection.
     pub(crate) host_objects: crate::host_classes::Made,
+    /// Host objects with assigned Files stay reachable until the next script run.
+    pub(crate) host_file_objects: Vec<ObjId>,
     /// `UnitValue`, once a host has added it ([`crate::Realm::add_unit_values`]). Until then the
     /// operators take no object as a measurement.
     pub(crate) unit_values: Option<crate::unit_value::Classes>,
@@ -822,6 +824,7 @@ impl Interp {
             host_classes: Vec::new(),
             write_hosted: false,
             host_objects: crate::host_classes::Made::default(),
+            host_file_objects: Vec::new(),
             unit_values: None,
             date_host: crate::date_builtins::DateHost::default(),
             held: Rc::default(),
@@ -1110,6 +1113,7 @@ impl Interp {
         roots.objects.extend(self.script_ui.iter().flat_map(crate::scriptui::Classes::objects));
         roots.objects.extend(self.xmp.iter().flat_map(crate::xmp_classes::Classes::objects));
         roots.objects.extend(self.host_classes.iter().flat_map(crate::host_classes::Entry::objects));
+        roots.objects.extend(self.host_file_objects.iter().copied());
         roots.values.extend(self.symbols.root_values());
         roots.objects.extend(self.symbols.root_objects());
         roots.objects.extend(self.unit_values.iter().map(crate::unit_value::Classes::object));
@@ -4813,7 +4817,8 @@ impl Interp {
     /// A block function's variable in script or eval code can be declared (Annex B.3.3.2 and
     /// B.3.3.3, <https://tc39.es/ecma262/#sec-web-compat-globaldeclarationinstantiation>): no
     /// `let`, `const` or block function from `env` out to `var_env` has the name, a `catch`
-    /// parameter does not count, and on the global object the name is its own property or the
+    /// parameter does not count, no parameter has the name when the code is in a default
+    /// parameter's value (B.3.2.3), and on the global object the name is its own property or the
     /// object is extensible. Each environment passed takes a unit of fuel.
     fn annex_var_declarable(&mut self, name: &Key, env: EnvId, var_env: EnvId) -> JsResult<bool> {
         let mut cur = Some(env).filter(|&e| e != var_env);
@@ -4832,7 +4837,14 @@ impl Interp {
             .filter(|&o| o != var_env);
         }
         if var_env != self.global_env {
-            return Ok(true);
+            // Eval code in a default parameter's value declares into the parameters' environment,
+            // where the parameters are lexical bindings.
+            self.use_fuel()?;
+            return match self.heap.env(var_env) {
+                Some(Env::Decl { bindings, .. }) => Ok(!bindings.get(name).is_some_and(|b| b.lexical)),
+                Some(Env::Obj { .. }) => Ok(true),
+                None => internal("environment out of range"),
+            };
         }
         let global = self.global;
         Ok(self.get_own_property(global, name)?.is_some() || self.object(global)?.extensible)
