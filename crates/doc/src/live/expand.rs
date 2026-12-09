@@ -232,14 +232,16 @@ pub(crate) fn mesh_warp_image_with(
     if let Some(e) = g.extras_if_any() {
         e.colorize = None;
         e.colorize_overprint = false;
+        e.colorize_opaque = false;
         e.image_quad = None;
     }
     if mesh_warp_cost(k) > MAX_GENERATED {
         return g;
     }
-    // A grayscale image's fill color colorizes each piece, overprinting as the image's does; the
-    // group of pieces takes none.
-    let (colorize, colorize_overprint) = (n.extras().colorize.clone(), n.extras().colorize_overprint);
+    // A grayscale image's fill color colorizes each piece, overprinting and opaque as the image's
+    // does; the group of pieces takes none.
+    let (colorize, colorize_overprint, colorize_opaque) =
+        (n.extras().colorize.clone(), n.extras().colorize_overprint, n.extras().colorize_opaque);
     // Each piece shows what the image shows: its color mask's masked pixels.
     let color_mask = n.extras().color_mask.clone();
     let (pw, ph) = (im.width as f64, im.height as f64);
@@ -274,6 +276,7 @@ pub(crate) fn mesh_warp_image_with(
                 image.extras_mut().pixelated = pixelated;
                 image.extras_mut().colorize = colorize.clone();
                 image.extras_mut().colorize_overprint = colorize_overprint;
+                image.extras_mut().colorize_opaque = colorize_opaque;
                 image.extras_mut().color_mask = color_mask.clone();
                 if masked {
                     // Preserve Shape Using Transparency: the triangle is the piece's alpha (a

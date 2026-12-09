@@ -109,6 +109,47 @@ fn gray_and_1_bit_images_draw_in_their_spot_color_with_white_transparent() {
     }
 }
 
+/// An opaque colorized image draws its white pixels as paper over what is below, and its black
+/// pixels in its color.
+#[test]
+fn an_opaque_colorized_image_draws_its_white_pixels_as_paper() {
+    let ink = Color::rgb(1.0, 0.0, 0.0);
+    for image_mips in [false, true] {
+        let mut d = doc(ImageBlob::new("image/png", gray_png()), Some(Paint::solid(ink)));
+        let Some(id) = d.layers[0].children().and_then(|c| c.last()).map(|n| n.id) else { panic!("the image") };
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let out = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { image_mips, smooth_images: false, ..Default::default() });
+        assert_eq!(out.pixel(10, 10), [255, 0, 0, 255], "the black pixel takes the color");
+        assert_eq!(out.pixel(30, 10), [255, 255, 255, 255], "the white pixel hides the band below");
+    }
+}
+
+/// Separations Preview shows an opaque spot-colorized image knocking out a cyan square under its
+/// white pixel as well as under its black one.
+#[test]
+fn separations_preview_shows_an_opaque_colorized_image_knocking_out() {
+    let mut d = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let ink = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+    let square = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    d.insert(Some(d.layers[0].id), 0, square).unwrap();
+    d.images.insert("pic".into(), ImageBlob::new("image/png", gray_png()));
+    let im = ImageObject { key: "pic".into(), width: 2, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.extras_mut().colorize = Some(Box::new(Paint::Solid { color: ink, swatch: Some("Ink".into()), tint: 1.0 }));
+    n.extras_mut().colorize_opaque = true;
+    d.insert(Some(d.layers[0].id), 1, n).unwrap();
+    let cyan = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(&["Cyan"]));
+    for x in [10, 30] {
+        let px = cyan.pixel(x, 10);
+        assert!(px[..3].iter().all(|v| *v >= 250), "the Cyan plate shows paper under pixel {x}, got {px:?}");
+    }
+}
+
 /// A shrunk copy kept from one frame draws colorized in the next, and the uncolorized image keeps
 /// its own copy.
 #[test]

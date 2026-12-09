@@ -203,8 +203,8 @@ fn expand_image_patterns(d: &mut Document) -> Result<()> {
 
 /// The images of `d` a legacy `.ai` can't hold, in paint order with their places in it (as
 /// [`Document::walk`] counts). These have see-through pixels (a color-masked image's masked pixels
-/// counted as its own) or a colorize paint (except the
-/// colorized images the writer writes as image masks, clear pixels included,
+/// counted as its own) or a colorize paint that is not opaque ([`vectorcraft_doc::Node::colorize_opaque`])
+/// (except the colorized images the writer writes as image masks, clear pixels included,
 /// [`vectorcraft_eps::writes_image_mask`]), or
 /// have opacity or a blending mode of their own or, with `flatten`, of a group they are in.
 /// With `flatten` only visible images are returned, because a hidden one (which the hidden objects
@@ -215,7 +215,7 @@ fn see_through_images(d: &Document, mode: SeeThrough) -> Vec<(usize, NodeId)> {
     let mut at = 0;
     d.walk(|n| {
         if let NodeKind::Image(im) = &n.kind
-            && (((keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || n.extras().colorize.is_some())
+            && (((keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || (n.extras().colorize.is_some() && !n.colorize_opaque()))
                 && !vectorcraft_eps::writes_image_mask(d, n))
                 || n.opacity < 1.0
                 || n.blend != BlendMode::Normal

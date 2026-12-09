@@ -1087,7 +1087,7 @@ impl<'p> Builder<'p> {
     }
 
     pub(super) fn add_image(&mut self, key: u128, make: impl FnOnce() -> Option<(ImageBlob, u32, u32)>, xf: Affine) {
-        self.add_image_masked(key, make, xf, None, None);
+        self.add_image_masked(key, make, xf, None, None, false);
     }
 
     /// An image's alpha (its soft mask, stencil mask or colour key, at its own resolution) as a
@@ -1139,7 +1139,9 @@ impl<'p> Builder<'p> {
 
     /// An image of key `key` (its blob made by `make` the first time), placed by `xf`, with opacity
     /// mask `mask` and the solid paint that colorizes it (`colorize`, for a grayscale image), which
-    /// overprints when the interpreter says the image does ([`Self::image_overprint`]).
+    /// overprints when the interpreter says the image does ([`Self::image_overprint`]). With
+    /// `opaque` the colorized image is opaque ([`vectorcraft_doc::NodeExtras::colorize_opaque`]), as
+    /// an image in one ink is; without it, its white pixels are clear, as a stencil mask's are.
     pub(super) fn add_image_masked(
         &mut self,
         key: u128,
@@ -1147,7 +1149,9 @@ impl<'p> Builder<'p> {
         xf: Affine,
         mask: Option<OpacityMask>,
         colorize: Option<Paint>,
+        opaque: bool,
     ) {
+        let opaque = opaque && colorize.is_some();
         let overprint = colorize.as_ref().is_some_and(|p| self.image_overprint(p));
         let (k, w, h) = if let Some(v) = self.image_keys.get(&key).cloned() {
             v
@@ -1170,6 +1174,7 @@ impl<'p> Builder<'p> {
         n.extras_mut().mask = mask.map(Box::new);
         n.extras_mut().colorize = colorize.map(Box::new);
         n.extras_mut().colorize_overprint = overprint;
+        n.extras_mut().colorize_opaque = opaque;
         self.push_node(n);
     }
 

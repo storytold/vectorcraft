@@ -1240,6 +1240,21 @@ fn binary_colorized_images_are_ink_stencils_at_both_levels() {
     }
 }
 
+/// An opaque colorized image is an image of its ink's tints at both levels, black and white pixels
+/// included: no stencil, no color key and no transparency warning, so its white pixels knock out.
+#[test]
+fn an_opaque_colorized_image_writes_every_pixel_as_a_sample() {
+    let mut d = colorized_doc(vec![0, 255, 128], Some(Paint::Solid { color: Color::rgb8(255, 0, 0), swatch: Some("Ink".into()), tint: 1.0 }));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    for level in [Level::Two, Level::Three] {
+        let (ps, samples, warnings) = colorized_samples(&d, level);
+        assert!(!ps.contains("imagemask") && ps.contains("/ImageType 1") && !ps.contains("/MaskColor"), "{level:?}: {ps}");
+        assert_eq!(samples, vec![255, 0, 127], "{level:?}");
+        assert!(warnings.is_empty(), "{level:?}: {warnings:?}");
+    }
+}
+
 #[test]
 fn one_bit_source_uses_the_same_stencil_coverage() {
     let mut d = colorized_doc(vec![0, 255, 255], Some(Paint::solid(Color::rgb8(0, 0, 255))));

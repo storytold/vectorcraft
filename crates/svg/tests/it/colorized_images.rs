@@ -230,3 +230,26 @@ fn uncolorized_and_color_image_controls_keep_original_paths() {
     assert!(!out.svg.contains("/original/gray.tiff") && !out.svg.contains("<image"));
     assert_eq!(out.warnings, ["an image couldn't be decoded and is missing from the picture"]);
 }
+
+/// An opaque colorized image hides what is below its white pixels in both profiles: its color over
+/// white is in its pixels, with no mask.
+#[test]
+fn an_opaque_colorized_image_covers_the_art_below() {
+    let mut d = document(bilevel(), Some(Paint::solid(Color::rgb8(255, 0, 0))));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    for profile in [Profile::Svg11, Profile::Tiny12] {
+        let svg = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None).svg;
+        assert!(!svg.contains("colorize-mask"), "{profile:?}: {svg}");
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(80, 40).unwrap();
+        // Green art below the image.
+        pixmap.fill(resvg::tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        let px = |x| {
+            let p = pixmap.pixel(x, 15).unwrap().demultiply();
+            [p.red(), p.green(), p.blue(), p.alpha()]
+        };
+        assert_eq!([px(15), px(45)], [[255, 0, 0, 255], [255, 255, 255, 255]], "{profile:?}");
+    }
+}

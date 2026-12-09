@@ -636,7 +636,7 @@ impl<'a> Scene<'a> {
                         let on = self.overprint_on(n.colorize_overprints() && !discarded);
                         // Inside an overprinting pattern fill the image overprints with its tiles.
                         let overprinting = self.overprinting;
-                        self.colorized_image(im, blob, p, overprinting);
+                        self.colorized_image(im, blob, p, overprinting, n.colorize_opaque());
                         self.overprint_off(on);
                     }
                     _ => self.image(&im.key, blob, im.width, im.height, im.xf),
@@ -1930,8 +1930,10 @@ impl<'a> Scene<'a> {
     /// Binary coverage is a stencil; continuous coverage leaves zero pixels untouched at Level 3
     /// and writes them as paper at Level 2. With `overprint` a CMYK or gray color is written in only the
     /// process inks it puts down ([`Self::overprint_passes`]), since a zero sample in an image
-    /// replaces the ink below it.
-    fn colorized_image(&mut self, im: &vectorcraft_doc::ImageObject, blob: Option<&ImageBlob>, paint: &Paint, overprint: bool) {
+    /// replaces the ink below it. With `opaque` ([`vectorcraft_doc::NodeExtras::colorize_opaque`])
+    /// its white pixels are written as paper, so the image knocks out where its own alpha does not
+    /// make it clear.
+    fn colorized_image(&mut self, im: &vectorcraft_doc::ImageObject, blob: Option<&ImageBlob>, paint: &Paint, overprint: bool, opaque: bool) {
         let place = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)), f64::from(im.height.max(1)));
         if !invertible(place) {
             return;
@@ -1943,7 +1945,7 @@ impl<'a> Scene<'a> {
                 let (was, placed, codes) = (self.body.len(), self.placements.len(), self.codes.len());
                 for pass in &passes {
                     let before = self.placements.len();
-                    self.colorized_pass(&im.key, blob, place, paint, Some(pass));
+                    self.colorized_pass(&im.key, blob, place, paint, Some(pass), opaque);
                     if self.placements.len() == before {
                         self.body.truncate(was);
                         self.unplace(placed);
@@ -1952,7 +1954,7 @@ impl<'a> Scene<'a> {
                     }
                 }
             }
-            None => self.colorized_pass(&im.key, blob, place, paint, None),
+            None => self.colorized_pass(&im.key, blob, place, paint, None, opaque),
         }
     }
 
@@ -2003,11 +2005,14 @@ impl<'a> Scene<'a> {
     }
 
     /// One drawing of a colorized image on the unit square mapped by `place`: in `paint`, or with
-    /// `pass` in that pass's inks alone ([`Self::overprint_passes`]).
-    fn colorized_pass(&mut self, key: &str, blob: Option<&ImageBlob>, place: Affine, paint: &Paint, pass: Option<&InkPass>) {
+    /// `pass` in that pass's inks alone ([`Self::overprint_passes`]); opaque with `opaque`.
+    fn colorized_pass(&mut self, key: &str, blob: Option<&ImageBlob>, place: Affine, paint: &Paint, pass: Option<&InkPass>, opaque: bool) {
         let mut look = format!("{paint:?}");
         if let Some(pass) = pass {
             let _ = write!(look, "\u{0}{} {:?}", pass.space, pass.values);
+        }
+        if opaque {
+            look.push_str("\u{0}opaque");
         }
         let cache = (key.to_string(), look);
         let encoded = match self.colorized_images.get(&cache) {
@@ -2025,7 +2030,7 @@ impl<'a> Scene<'a> {
                 {
                     self.encodes += 1;
                 }
-                let code = self.encode_colorized(blob, paint, pass);
+                let code = self.encode_colorized(blob, paint, pass, opaque);
                 // An image that can't be placed isn't kept.
                 if let Some(c) = &code
                     && self.size().saturating_add(c.inline_len).saturating_add(64) > self.max_body
@@ -2045,8 +2050,22 @@ impl<'a> Scene<'a> {
     }
 
     /// The operators and data of a colorized image of `paint`, or with `pass` of that pass's inks.
-    fn encode_colorized(&mut self, blob: Option<&ImageBlob>, paint: &Paint, pass: Option<&InkPass>) -> Option<ImageCode> {
-        let Some((w, h, coverage)) = blob.and_then(ImageBlob::coverage) else {
+    /// With `opaque` the samples are the pixels' darkness, never a stencil, and a white pixel is
+    /// paper; only the pixels its own alpha makes clear are clear.
+    fn encode_colorized(&mut self, blob: Option<&ImageBlob>, paint: &Paint, pass: Option<&InkPass>, opaque: bool) -> Option<ImageCode> {
+        let read = if opaque {
+            blob.and_then(ImageBlob::darkness_and_alpha).map(|(w, h, dark, alpha)| {
+                // Over white: a partly transparent pixel lays its tint as much as it is opaque.
+                let coverage = match &alpha {
+                    Some(a) => dark.iter().zip(a).map(|(&d, &a)| ((u32::from(d) * u32::from(a) + 127) / 255) as u8).collect(),
+                    None => dark,
+                };
+                (w, h, coverage, alpha)
+            })
+        } else {
+            blob.and_then(ImageBlob::coverage).map(|(w, h, coverage)| (w, h, coverage, None))
+        };
+        let Some((w, h, coverage, alpha)) = read else {
             self.warn(UNDECODED);
             return None;
         };
@@ -2056,9 +2075,16 @@ impl<'a> Scene<'a> {
         }
         let Paint::Solid { color, swatch, tint } = paint else { return None };
         let ink = self.solid(color, swatch.as_deref(), *tint);
-        let binary = coverage.iter().all(|&v| v == 0 || v == 255);
-        let clear = coverage.contains(&0);
-        if coverage.iter().any(|&v| v > 0 && v < 255) {
+        // A clear pixel: no coverage, or for an opaque image no alpha.
+        let is_clear = |i: usize| if opaque { alpha.as_ref().is_some_and(|a| a.get(i) == Some(&0)) } else { coverage.get(i) == Some(&0) };
+        let binary = !opaque && coverage.iter().all(|&v| v == 0 || v == 255);
+        let clear = (0..coverage.len()).any(is_clear);
+        let partly = match &alpha {
+            _ if !opaque => coverage.iter().any(|&v| v > 0 && v < 255),
+            Some(a) => a.iter().any(|&v| v > 0 && v < 255),
+            None => false,
+        };
+        if partly {
             self.warn(IMAGE_PARTLY);
         }
         let keyed = !binary && clear && self.o.level == Level::Three;
@@ -2091,8 +2117,8 @@ impl<'a> Scene<'a> {
                 }
             }
         } else {
-            for &v in &coverage {
-                if v == 0 && keyed {
+            for (i, &v) in coverage.iter().enumerate() {
+                if keyed && is_clear(i) {
                     data.extend(key.iter().take(n));
                     continue;
                 }

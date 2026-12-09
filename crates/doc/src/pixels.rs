@@ -221,6 +221,26 @@ impl ImageBlob {
         Some((w, h, cover))
     }
 
+    /// [`Self::coverage`] with the alpha kept apart, for an opaque colorized image
+    /// ([`crate::NodeExtras::colorize_opaque`]): how dark each pixel is (255 less its Rec. 709
+    /// luma), and its alpha, row by row from the top. Returns the width, the height, the darkness
+    /// and the alpha, one byte a pixel each; the alpha is `None` when every pixel is opaque. `None`
+    /// when the image can't be decoded within [`MAX_RASTER_ALLOC`].
+    pub fn darkness_and_alpha(&self) -> Option<(u32, u32, Vec<u8>, Option<Vec<u8>>)> {
+        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let (w, h) = img.dimensions();
+        let dark = img
+            .pixels()
+            .map(|p| {
+                let [r, g, b, _] = p.0;
+                let luma = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+                (255.0 - luma).clamp(0.0, 255.0).round() as u8
+            })
+            .collect();
+        let alpha = img.pixels().any(|p| p.0[3] < 255).then(|| img.pixels().map(|p| p.0[3]).collect());
+        Some((w, h, dark, alpha))
+    }
+
     /// The pixels as straight RGBA, row by row from the top, with the width and the height;
     /// `None` when the image can't be decoded within [`MAX_RASTER_ALLOC`].
     pub fn rgba(&self) -> Option<(u32, u32, Vec<u8>)> {

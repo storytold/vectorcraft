@@ -10,15 +10,17 @@ use crate::images;
 /// The color image node `n` of `doc` is colorized with ([`vectorcraft_doc::NodeExtras::colorize`]),
 /// if it is and its pixels take it ([`vectorcraft_doc::ImageBlob::takes_colorize`]), as `ink`
 /// paints it: the display color, or on an ink plane the color's own inks, as a fill of that color
-/// paints them.
-pub(super) fn image_tint(doc: &Document, n: &Node, ink: Ink) -> Option<[u8; 3]> {
+/// paints them. An opaque colorized image ([`Node::colorize_opaque`]) also has paper white as `ink`
+/// paints it.
+pub(super) fn image_tint(doc: &Document, n: &Node, ink: Ink) -> Option<images::Tint> {
     let c = n.extras().colorize.as_deref()?.color()?;
     if let NodeKind::Image(im) = &n.kind
         && doc.image_blob(&doc.shown_image(n, im)).is_some_and(|b| !b.takes_colorize())
     {
         return None;
     }
-    Some(ink.rgb(&c).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+    let rgb = |c: &vectorcraft_color::Color| ink.rgb(c).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    Some(images::Tint { rgb: rgb(&c), paper: n.colorize_opaque().then(|| rgb(&vectorcraft_color::Color::WHITE)) })
 }
 
 impl Renderer {
@@ -63,7 +65,7 @@ impl Renderer {
     }
 
     /// Draw an image, colorized with `tint` when given ([`image_tint`]).
-    pub(crate) fn draw_image(&mut self, ctx: &mut RenderContext, f: &Frame, im: &vectorcraft_doc::ImageObject, tint: Option<[u8; 3]>) {
+    pub(crate) fn draw_image(&mut self, ctx: &mut RenderContext, f: &Frame, im: &vectorcraft_doc::ImageObject, tint: Option<images::Tint>) {
         self.draw_image_in(ctx, f, im, None, tint, false);
     }
 
@@ -120,7 +122,7 @@ impl Renderer {
         f: &Frame,
         im: &vectorcraft_doc::ImageObject,
         area: Option<&(BezPath, FillRule)>,
-        tint: Option<[u8; 3]>,
+        tint: Option<images::Tint>,
         pixelated: bool,
     ) {
         let rect = Rect::new(0.0, 0.0, im.width as f64, im.height as f64);
@@ -353,7 +355,7 @@ impl Renderer {
         key: &str,
         own: Option<&vectorcraft_doc::ImageBlob>,
         grey: bool,
-        tint: Option<[u8; 3]>,
+        tint: Option<images::Tint>,
         m: Affine,
     ) -> Option<Arc<Pixmap>> {
         let (key, (w, h)) = self.image_key(f.doc, key, own, grey)?;
@@ -375,7 +377,7 @@ impl Renderer {
         key: &str,
         own: Option<&vectorcraft_doc::ImageBlob>,
         grey: bool,
-        tint: Option<[u8; 3]>,
+        tint: Option<images::Tint>,
         m: Affine,
     ) -> Option<Arc<Pixmap>> {
         let (key, (w, h)) = self.image_key(f.doc, key, own, grey)?;
@@ -424,11 +426,11 @@ fn shown_pixmap(
     key: images::ImageKey,
     pm: Arc<Pixmap>,
     grey: bool,
-    tint: Option<[u8; 3]>,
+    tint: Option<images::Tint>,
     blob: Option<&vectorcraft_doc::ImageBlob>,
 ) -> Arc<Pixmap> {
     let (key, pm) = match tint {
-        Some(rgb) => colorized_pixmap(key, &pm, rgb),
+        Some(tint) => colorized_pixmap(key, &pm, tint),
         None => (key, pm),
     };
     // A colorized image is already in the frame's ink ([`image_tint`]), and with Separations
@@ -454,7 +456,7 @@ fn in_view(
     key: &images::ImageKey,
     pm: &Pixmap,
     grey: bool,
-    tint: Option<[u8; 3]>,
+    tint: Option<images::Tint>,
 ) -> Option<([u32; 2], [u32; 2])> {
     let made = !grey && (tint.is_some() || ink::ink_key(key, f.ink) != *key || f.plates.is_some());
     let (w, h) = (u32::from(pm.width()), u32::from(pm.height()));
@@ -488,7 +490,7 @@ fn window_pixmap(
     pm: &Pixmap,
     (cols, rows): ([u32; 2], [u32; 2]),
     grey: bool,
-    tint: Option<[u8; 3]>,
+    tint: Option<images::Tint>,
     blob: Option<&vectorcraft_doc::ImageBlob>,
 ) -> Shown {
     let (w, h) = (u32::from(pm.width()), u32::from(pm.height()));
@@ -513,7 +515,7 @@ fn window_pixmap(
 /// The key [`Renderer::draw_image_in`] gives the pixels it draws of image pixels `key`: in
 /// greyscale with `grey` (the outline view's) or colorized with `tint` as they are, else painted
 /// with the frame's ink and shown through its Separations Preview plates.
-fn shown_key(f: &Frame, key: images::ImageKey, grey: bool, tint: Option<[u8; 3]>) -> images::ImageKey {
+fn shown_key(f: &Frame, key: images::ImageKey, grey: bool, tint: Option<images::Tint>) -> images::ImageKey {
     let key = images::ImageKey { tint, ..key };
     if grey || tint.is_some() {
         return key;
@@ -525,13 +527,13 @@ fn shown_key(f: &Frame, key: images::ImageKey, grey: bool, tint: Option<[u8; 3]>
     }
 }
 
-/// Image pixels `pm` (kept as `key`) colorized with `rgb` ([`images::colorized`]), kept with the
+/// Image pixels `pm` (kept as `key`) colorized with `tint` ([`images::colorized`]), kept with the
 /// images and marked used there, and their key.
-fn colorized_pixmap(key: images::ImageKey, pm: &Pixmap, rgb: [u8; 3]) -> (images::ImageKey, Arc<Pixmap>) {
-    let key = images::ImageKey { tint: Some(rgb), ..key };
+fn colorized_pixmap(key: images::ImageKey, pm: &Pixmap, tint: images::Tint) -> (images::ImageKey, Arc<Pixmap>) {
+    let key = images::ImageKey { tint: Some(tint), ..key };
     if let Some(p) = lookup(&key, true) {
         return (key, p);
     }
-    let pm = images::store().insert(key.clone(), Arc::new(images::colorized(pm, rgb)));
+    let pm = images::store().insert(key.clone(), Arc::new(images::colorized(pm, tint)));
     (key, pm)
 }

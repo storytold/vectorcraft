@@ -273,7 +273,9 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
     Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }
 }
 
-type ColorizedKey = (String, u32, u32, Option<[u8; 3]>);
+/// A colorized image's pixels as written: the image's key and size, the color when it is in the
+/// pixels, and whether the image is opaque.
+type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool);
 
 struct Writer<'a> {
     doc: &'a Document,

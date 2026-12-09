@@ -208,8 +208,8 @@ pub(crate) struct ImageKey {
     pub adjust: Option<u64>,
     /// Greyscale (outline mode).
     pub grey: bool,
-    /// Colorized with this display color ([`colorized`]).
-    pub tint: Option<[u8; 3]>,
+    /// Colorized with this display color, over paper when the image is opaque ([`colorized`]).
+    pub tint: Option<Tint>,
     /// The ink plane painted ([`Ink::Display`]: the colours themselves).
     pub ink: Ink,
     /// Generations of the colour tables the pixels were made with (0 = none): a CMYK image's
@@ -557,19 +557,43 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
     }
 }
 
-/// Pixels `pm` colorized with `rgb`: each pixel takes the color, as opaque as the pixel is dark
-/// (255 less its Rec. 709 luma) times its alpha, so white pixels are transparent.
-pub(crate) fn colorized(pm: &Pixmap, [r, g, b]: [u8; 3]) -> Pixmap {
+/// Pixels `pm` colorized with `tint`: each pixel takes the color, as opaque as the pixel is dark
+/// (255 less its Rec. 709 luma) times its alpha, so white pixels are transparent. With a paper
+/// color ([`Tint::paper`]) the pixel keeps its own alpha and shows the paper where it is light, so
+/// white pixels paint the paper.
+pub(crate) fn colorized(pm: &Pixmap, tint: Tint) -> Pixmap {
+    let [r, g, b] = tint.rgb;
     let mut out = pm.clone();
     for px in out.data_mut() {
         // The luma of premultiplied components is the premultiplied luma: the alpha less it is
         // the darkness times the alpha.
         let luma = 0.2126 * px.r as f32 + 0.7152 * px.g as f32 + 0.0722 * px.b as f32;
         let a = (px.a as f32 - luma).clamp(0.0, 255.0);
-        let mul = |c: u8| (c as f32 * a / 255.0).round() as u8;
-        *px = PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 };
+        *px = match tint.paper {
+            Some(paper) => {
+                // The paper shows as much as the pixel is light, times its alpha.
+                let light = px.a as f32 - a;
+                let mix = |c: u8, p: u8| ((c as f32 * a + p as f32 * light) / 255.0).round() as u8;
+                PremulRgba8 { r: mix(r, paper[0]), g: mix(g, paper[1]), b: mix(b, paper[2]), a: px.a }
+            }
+            None => {
+                let mul = |c: u8| (c as f32 * a / 255.0).round() as u8;
+                PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 }
+            }
+        };
     }
     out
+}
+
+/// The color a colorized image is drawn in ([`colorized`]), and for an opaque one
+/// ([`vectorcraft_doc::NodeExtras::colorize_opaque`]) the paper color its light pixels show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Tint {
+    /// The color, as the frame's ink paints it.
+    pub rgb: [u8; 3],
+    /// Paper white as the frame's ink paints it, for an opaque colorized image; `None`: its light
+    /// pixels are clear.
+    pub paper: Option<[u8; 3]>,
 }
 
 /// How many times to halve an image drawn with `m` (image pixels → device pixels): while a pixel

@@ -1160,6 +1160,29 @@ fn image_masks_are_for_images_the_writer_draws_as_they_are() {
     assert!(!writes_image_mask(&doc, &big));
 }
 
+/// An opaque colorized image of black and white pixels is no image mask: it is written with its
+/// color over white in its pixels, which is how it draws, so no transparency warning comes with it.
+#[test]
+fn an_opaque_colorized_image_is_written_over_white() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    let layer = doc.add_layer(Some("Art"));
+    let paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    assert!(!writes_image_mask(&doc, &n));
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let xi = images[0].iter().find(|l| l.ends_with(" XI")).copied().unwrap_or_default();
+    assert!(xi.ends_with(" 0 0 2 1 2 1 8 3 0 0 0 0 XI"), "{xi}");
+    let data: Vec<&str> = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    assert_eq!(data.concat(), "FF0000FFFFFF");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
 #[test]
 fn a_gradient_fill_and_its_stroke_are_one_object() {
     let mut doc = Document::new(100.0, 100.0);

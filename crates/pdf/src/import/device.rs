@@ -274,10 +274,11 @@ impl<'a> Device<'a> for Builder<'_> {
                     // Its mask (read by the interpreter, whatever its kind) becomes an opacity
                     // mask, so the inks stay as they are.
                     let mask = if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { None };
-                    return self.add_image_masked(key, || cmyk.map(|blob| (blob, w, h)), transform, mask, None);
+                    return self.add_image_masked(key, || cmyk.map(|blob| (blob, w, h)), transform, mask, None, false);
                 }
                 // An image of one ink keeps it: its tints as a grayscale image that the ink at
-                // 100 % colorizes, as a mask painted in the ink comes in. Its mask becomes an
+                // 100 % colorizes. Unlike a mask painted in the ink, it is opaque: a pixel of tint 0
+                // paints paper white over what is below (ISO 32000-1 §8.9). Its mask becomes an
                 // opacity mask, as a CMYK image's does. Read once per image: the decision is kept,
                 // so one that opens in RGB stays RGB, and the gray pixels have their own key.
                 if !white {
@@ -292,7 +293,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     if let Some((paint, gray)) = found {
                         let mask = if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { None };
                         let make = || gray.and_then(|g| gray_png(g, w, h)).map(|png| (ImageBlob::new("image/png", png), w, h));
-                        return self.add_image_masked(key ^ 0x5e9_a7e5, make, transform, mask, Some(paint));
+                        return self.add_image_masked(key ^ 0x5e9_a7e5, make, transform, mask, Some(paint), true);
                     }
                 }
                 // JPEG passthrough for plain DeviceRGB/DeviceGray DCT images.
@@ -391,6 +392,7 @@ impl<'a> Device<'a> for Builder<'_> {
                         xf,
                         None,
                         Some(paint),
+                        false,
                     ),
                     None => self.add_image(key ^ 0x5_7e9c, || rgba_png(px, w, h).map(|png| (ImageBlob::new("image/png", png), w, h)), xf),
                 }

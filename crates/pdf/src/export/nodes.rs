@@ -556,14 +556,15 @@ impl Exporter<'_> {
     }
 
     /// Draw image `im` of node `n` colorized with `p` ([`Self::colorized_image`]), overprinting
-    /// when its color does ([`Node::colorize_overprints`]). A paper white color ([`Self::paper_white`])
+    /// when its color does ([`Node::colorize_overprints`]) and opaque when it is
+    /// ([`Node::colorize_opaque`]). A paper white color ([`Self::paper_white`])
     /// that overprints (Discard White Overprint off) puts no ink down, so it paints nothing.
     fn colorized(&mut self, s: &mut Surface, n: &Node, im: &vectorcraft_doc::ImageObject, p: &Paint) {
         let overprint = n.colorize_overprints() && self.overprint;
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
-        match self.colorized_image(im, p, !n.extras().pixelated, overprint) {
+        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque()) {
             Some(colorized) => {
                 let pixelated = n.extras().pixelated;
                 self.overprinting(s, overprint, p, |ex, s| ex.image(s, im, Some(colorized), pixelated));

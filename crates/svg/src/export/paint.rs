@@ -69,25 +69,36 @@ impl Writer<'_> {
             if self.doc.image_blob(im).is_none_or(|blob| blob.gray_source().is_none()) {
                 return;
             }
-            let key = self.colorized_key(im, *color);
+            let key = self.colorized_key(im, *color, n.colorize_opaque());
             *self.colorized_counts.entry(key).or_default() += 1;
         });
     }
 
-    fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color) -> super::ColorizedKey {
+    fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color, opaque: bool) -> super::ColorizedKey {
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        (im.key.clone(), im.width, im.height, self.tiny().then_some(rgb))
+        (im.key.clone(), im.width, im.height, (self.tiny() || opaque).then_some(rgb), opaque)
     }
 
     /// Colorize the decoded gray pixels without changing the source blob. The white pixels of the
     /// coverage image contribute their alpha to an alpha mask; Tiny uses the same alpha in RGBA.
+    /// An opaque colorized image ([`Node::colorize_opaque`]) is written as the color over white at
+    /// each pixel's darkness, with the pixel's own alpha, in both profiles.
     pub(super) fn colorized_image(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject, color: Color, blob: &ImageBlob) {
-        let key = self.colorized_key(im, color);
+        let opaque = n.colorize_opaque();
+        let key = self.colorized_key(im, color, opaque);
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        // Over white.
+        let over = |c: u8, a: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a)) + 127) / 255) as u8;
         let href = if let Some(href) = self.colorized_hrefs.get(&key) {
             href.clone()
         } else {
-            let Some((width, height, coverage)) = blob.coverage() else {
+            // An opaque image's darkness and its own alpha; another image's coverage, its alpha.
+            let read = if opaque {
+                blob.darkness_and_alpha()
+            } else {
+                blob.coverage().map(|(w, h, cover)| (w, h, cover, None))
+            };
+            let Some((width, height, coverage, own_alpha)) = read else {
                 self.warn(UNDECODED);
                 return;
             };
@@ -100,8 +111,15 @@ impl Writer<'_> {
                 return;
             }
             let mut rgba = Vec::with_capacity(coverage.len().saturating_mul(4));
-            for alpha in coverage {
-                rgba.extend_from_slice(&if self.tiny() { [rgb[0], rgb[1], rgb[2], alpha] } else { [255, 255, 255, alpha] });
+            for (i, alpha) in coverage.into_iter().enumerate() {
+                rgba.extend_from_slice(&if opaque {
+                    let own = own_alpha.as_ref().and_then(|a| a.get(i).copied()).unwrap_or(255);
+                    [over(rgb[0], alpha), over(rgb[1], alpha), over(rgb[2], alpha), own]
+                } else if self.tiny() {
+                    [rgb[0], rgb[1], rgb[2], alpha]
+                } else {
+                    [255, 255, 255, alpha]
+                });
             }
             let Ok(pixels) =
                 craft_image_codecs::Image::from_raw(width, height, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, rgba)
@@ -141,7 +159,7 @@ impl Writer<'_> {
         let transform = self.matrix(self.xf * im.xf);
         let outer = self.attrs(&css::transparency(n));
         let sampling = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
-        if self.tiny() {
+        if self.tiny() || opaque {
             if let Some(shared) = shared {
                 self.line(&format!("<use{id} transform=\"{transform}\"{outer}{sampling} xlink:href=\"#{shared}\"/>"));
             } else {

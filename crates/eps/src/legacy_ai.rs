@@ -173,7 +173,8 @@ pub struct LegacyAiOutput {
 }
 
 /// Whether image node `n` of `doc` is written as a 1-bit image mask in its colorize color
-/// (ImageMask 1, §8.1) that draws as the document does: it is colorized with a solid color, its
+/// (ImageMask 1, §8.1) that draws as the document does: it is colorized with a solid color and is
+/// not opaque ([`Node::colorize_opaque`]), its
 /// pixels take the color and are all black or white (or clear), it has no opacity mask turned on,
 /// and it has no more pixels than the writer writes. Such an image keeps its clear pixels in the file.
 pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
@@ -182,6 +183,7 @@ pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
     let fits =
         |bytes: &[u8]| vectorcraft_doc::header_size(bytes).is_some_and(|(w, h)| w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS);
     matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. }))
+        && !n.colorize_opaque()
         && !n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
         && doc
             .image_blob(&doc.shown_image(n, im))
