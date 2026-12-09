@@ -9,6 +9,43 @@ use vectorcraft_doc::{ImageObject, NodeKind};
 
 use super::*;
 
+#[test]
+fn svg_open_sizing_prefers_the_command_then_the_file_handling_setting() {
+    let source = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+    let data = vectorcraft_format::base64_encode(source);
+    let mut session = Session::new();
+    let options = |mode: Option<&str>| {
+        let mut params = json!({"name": "sizing.svg", "dataBase64": data});
+        if let Some(mode) = mode {
+            params["svgSizing"] = json!(mode);
+        }
+        params
+    };
+    let open = |session: &mut Session, mode| {
+        let result = session.execute("document.open", &options(mode)).unwrap();
+        assert_eq!(result["restored"], false, "{result}");
+        session.doc().unwrap().doc.artboards[0].rect.width()
+    };
+    assert_eq!(open(&mut session, None), 96.0);
+    assert_eq!(open(&mut session, Some("standard")), 72.0);
+    session.execute("prefs.set", &json!({"key": "svgImportStandardSizing", "value": true})).unwrap();
+    assert_eq!(open(&mut session, None), 72.0);
+    assert_eq!(open(&mut session, Some("legacy")), 96.0);
+}
+
+#[test]
+fn standard_svg_open_keeps_preserved_editing_document_size() {
+    let folder = Folder::new("native-sizing");
+    let path = folder.file("native.svg");
+    let mut source = Session::new();
+    source.execute("file.new", &json!({"width": 96, "height": 48})).unwrap();
+    source.execute("document.save", &json!({"path": path, "svg": {"preserveEditing": true}})).unwrap();
+    let mut opened = Session::new();
+    let result = opened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+    assert_eq!(result["restored"], true, "{result}");
+    assert_eq!(opened.doc().unwrap().doc.artboards[0].rect.width(), 96.0);
+}
+
 /// A fresh folder for one test (removed when dropped).
 struct Folder(PathBuf);
 
@@ -32,9 +69,41 @@ impl Drop for Folder {
 
 fn png(w: u32, h: u32) -> Vec<u8> {
     let mut out = vec![];
-    image::RgbaImage::from_pixel(w, h, image::Rgba([230, 20, 20, 255]))
-        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .unwrap();
+    {
+        let __dyn: image::DynamicImage = (image::RgbaImage::from_pixel(w, h, image::Rgba([230, 20, 20, 255]))).into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| out.extend_from_slice(&__b))
+    }
+    .unwrap();
     out
 }
 
@@ -85,7 +154,7 @@ fn opening_an_svg_links_its_images_from_its_folder() {
     assert_eq!(r["updated"].as_array().unwrap().len(), 1, "{r}");
     let gone = &images(&s)[1];
     assert_eq!((gone.width, gone.height), (50, 50));
-    let b = gone.xf.transform_rect_bbox(vectorcraft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    let b = gone.xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
     assert!((b.x0 - 200.0).abs() < 1e-6 && (b.width() - 100.0).abs() < 1e-6, "{b:?}");
 }
 

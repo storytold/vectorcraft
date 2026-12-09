@@ -123,13 +123,13 @@ fn base_swatches() -> (Vec<Swatch>, Vec<SwatchGroup>) {
         .collect();
     let grad = |name: &str, a: &str, b: &str, kind: GradientKind| Swatch {
         name: name.into(),
-        paint: Paint::Gradient(Box::new(crate::GradientPaint::new(Gradient {
+        paint: Paint::Gradient(Box::new(crate::GradientPaint::new(Gradient::new(
             kind,
-            stops: vec![
+            vec![
                 GradientStop::new(0.0, Color::from_hex(a).unwrap_or(Color::WHITE)),
                 GradientStop::new(1.0, Color::from_hex(b).unwrap_or(Color::BLACK)),
             ],
-        }))),
+        )))),
         global: false,
         spot: false,
     };
@@ -186,13 +186,20 @@ mod tests {
 
     #[test]
     fn default_swatches_parse() {
-        // `solid`/`grad` fall back to black or white on a bad literal instead of panicking; make sure
-        // none falls back.
-        let src = include_str!("swatch.rs");
-        let hexes: Vec<&str> = src.split('"').filter(|t| t.starts_with('#') && t.len() == 7).collect();
-        assert!(hexes.len() > 30);
-        for h in hexes {
-            assert!(Color::from_hex(h).is_some(), "{h}");
-        }
+        // `solid` and `grad` fall back to black or white on a bad hex literal. A fallback gives a
+        // solid the color of Black or White, and a gradient a stop that differs from the swatch
+        // its hex literal names.
+        let (s, g) = default_swatches(Model::Rgb);
+        let solids: Vec<Color> = s.iter().chain(g.iter().flat_map(|g| &g.swatches)).filter_map(|w| w.paint.color()).collect();
+        assert!(solids.len() > 40, "{}", solids.len());
+        let repeated: Vec<&Color> = solids.iter().enumerate().filter(|(i, c)| solids[..*i].contains(c)).map(|(_, c)| c).collect();
+        assert_eq!(repeated, Vec::<&Color>::new(), "colors of more than one default swatch");
+        let color = |name: &str| s.iter().find(|w| w.name == name).and_then(|w| w.paint.color());
+        let stops = |name: &str| match s.iter().find(|w| w.name == name).map(|w| &w.paint) {
+            Some(Paint::Gradient(gp)) => gp.gradient.stops.iter().map(|st| Some(st.color)).collect::<Vec<_>>(),
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(stops("Sunset"), [color("Amber"), color("Rose")]);
+        assert_eq!(stops("Ocean"), [color("Cyan"), color("Blue")]);
     }
 }

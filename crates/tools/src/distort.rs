@@ -19,15 +19,15 @@ mod width;
 
 use std::sync::Arc;
 
+use craft_geom::{Homography, Point};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Homography, Point};
 
 use crate::Tool;
 
 pub use liquify::LiquifyTool;
 pub use perspective::{PerspectiveGridTool, PerspectiveSelectionTool};
 pub use puppet::{PinSet, PuppetWarpTool, mesh_for, mesh_input, rest_and_pins, warp_from_rest};
-pub use width::{WidthTool, stroke_owner};
+pub use width::{KEEPS_SIZE, WidthTool, stroke_owner};
 
 /// Create a distortion tool by id (None = not one of ours).
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {
@@ -50,9 +50,31 @@ pub fn warp_node_with(n: &mut Node, f: &dyn Fn(Point) -> Point) {
 }
 
 /// [`warp_node_with`] for the projective map `h` (perspective): type and symbol instances keep
-/// their flat art and are drawn through `h` (composed with the projection they had).
-pub fn project_node(n: &mut Node, h: &Homography) {
+/// their flat art and are drawn through `h` (composed with the projection they had). Returns
+/// `false`, and leaves `n` as it is, when the projection of a type or symbol instance in `n` would
+/// have an entry that is not finite.
+pub fn project_node(n: &mut Node, h: &Homography) -> bool {
+    if !projects_finitely(n, h) {
+        return false;
+    }
     warp_node(n, &|p| h.apply(p).unwrap_or(p), Some(h));
+    true
+}
+
+/// Whether every type and symbol instance that [`project_node`] reaches in `n` keeps a projection
+/// whose entries are all finite.
+fn projects_finitely(n: &Node, h: &Homography) -> bool {
+    match &n.kind {
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => {
+            let had = n.extras().perspective.as_deref().and_then(|p| p.homography()).unwrap_or(Homography::IDENTITY);
+            h.checked_then_after(&had).is_some()
+        }
+        NodeKind::Layer { children, .. }
+        | NodeKind::Group { children, .. }
+        | NodeKind::Compound { children, .. }
+        | NodeKind::Blend { children, .. } => children.iter().all(|c| projects_finitely(c, h)),
+        _ => true,
+    }
 }
 
 fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>) {
@@ -62,7 +84,9 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>) {
         let mut extras = n.extras_mut();
         let rec = extras.perspective.get_or_insert_with(Default::default);
         let had = rec.homography().unwrap_or(Homography::IDENTITY);
-        rec.projection = Some(h.then_after(&had).to_array());
+        if let Some(c) = h.checked_then_after(&had) {
+            rec.projection = Some(c.to_array());
+        }
         return;
     }
     let bounds = n.geometric_bounds();
@@ -123,23 +147,23 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
 pub(crate) const BLUE: [u8; 3] = [0x4a, 0x7c, 0xff];
 
 /// A small diamond polygon at `p` (half-diagonal `r`).
-pub(crate) fn diamond(p: Point, r: f64) -> vectorcraft_geom::BezPath {
+pub(crate) fn diamond(p: Point, r: f64) -> craft_geom::BezPath {
     crate::xform::polygon(&[Point::new(p.x, p.y - r), Point::new(p.x + r, p.y), Point::new(p.x, p.y + r), Point::new(p.x - r, p.y)], true)
 }
 
 /// A circle / ellipse outline for brush feedback.
-pub(crate) fn ellipse_path(c: Point, rx: f64, ry: f64, angle_deg: f64) -> vectorcraft_geom::BezPath {
-    use vectorcraft_geom::Shape;
-    let e = vectorcraft_geom::kurbo::Ellipse::new(c, (rx.max(0.01), ry.max(0.01)), angle_deg.to_radians());
+pub(crate) fn ellipse_path(c: Point, rx: f64, ry: f64, angle_deg: f64) -> craft_geom::BezPath {
+    use craft_geom::Shape;
+    let e = craft_geom::kurbo::Ellipse::new(c, (rx.max(0.01), ry.max(0.01)), angle_deg.to_radians());
     e.to_path(0.05)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::{Affine, PathData, Rect, shapes};
     use vectorcraft_color::{Gradient, GradientPaint, Paint};
     use vectorcraft_doc::Appearance;
-    use vectorcraft_geom::{Affine, PathData, Rect, shapes};
 
     #[test]
     fn create_covers_all_distort_tools() {

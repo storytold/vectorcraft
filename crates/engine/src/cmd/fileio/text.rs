@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
-use super::super::*;
+use super::super::{Result, bad};
 use super::FormatOption;
 
 const C: &str = "document.export";
@@ -21,8 +21,12 @@ const ENCODING: FormatOption = FormatOption {
 };
 const LINE_ENDINGS: FormatOption =
     FormatOption { name: "lineEndings", ty: "string", default: "\"lf\"", description: "lf (macOS, Linux) or crlf (Windows)" };
-const SELECTION_ONLY: FormatOption =
-    FormatOption { name: "selectionOnly", ty: "boolean", default: "false", description: "only the selected type objects (document.export)" };
+const SELECTION_ONLY: FormatOption = FormatOption {
+    name: "selectionOnly",
+    ty: "boolean",
+    default: "false",
+    description: "only the selected type objects (document.export and file.exportAs)",
+};
 
 /// The options `document.formats` lists for text.
 pub(super) const OPTIONS: &[FormatOption] = &[ENCODING, LINE_ENDINGS, SELECTION_ONLY];

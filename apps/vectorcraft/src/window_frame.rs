@@ -1,0 +1,212 @@
+//! Keeps the custom title bar's undecorated window truly borderless on Windows (#1758).
+//!
+//! winit 0.30 gives an undecorated window the `WS_CAPTION | WS_BORDER` styles, and on some systems
+//! the desktop compositor still reserves that frame for the window surface: the content is drawn
+//! offset by the caption and border while the pointer keeps the un-offset client coordinates
+//! (rust-windowing/winit#2419). `craft::window::native::NativeWindow::keep_borderless` takes the two styles
+//! off and keeps a maximize clear of the taskbar on every edge (#1977, #3242, #3723), one pixel
+//! short of an auto-hidden taskbar's edge, and leaves a full-screen window alone. winit puts the
+//! styles back whenever it changes the window flags (maximize, restore, …), so [`service`]'s guard
+//! runs every frame.
+//!
+//! Floating panels and dialogs that draw their own title bar (Preferences, a floating Color panel)
+//! are undecorated winit windows as well, and on the same systems their content was drawn offset
+//! by the caption and border too (#10797). `Hooks` records those windows as eframe makes them and
+//! runs the same guard on each one in each of its frames.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Run once per frame with whether the window is in full screen; a no-op once the window is
+/// borderless.
+pub type WindowFrameFn = Box<dyn FnMut(bool)>;
+
+/// Whether the main window is in full screen, read from a frame's input. eframe runs the input
+/// hook for floating panels and dialogs too, and their own viewport's state is not the main
+/// window's.
+pub fn main_window_fullscreen(raw: &egui::RawInput) -> bool {
+    raw.viewports.get(&egui::ViewportId::ROOT).and_then(|v| v.fullscreen).unwrap_or(false)
+}
+
+#[cfg(all(windows, feature = "wgpu"))]
+pub use platform::Hooks;
+pub use platform::service;
+
+#[cfg(all(windows, feature = "wgpu"))]
+mod platform {
+    use craft::window::native::NativeWindow;
+
+    /// A guard that keeps the window borderless each frame, or `None` with the system title bar
+    /// (the window is decorated) or when its handle can't be found.
+    pub fn service(cc: &eframe::CreationContext<'_>, custom_titlebar: bool) -> Option<super::WindowFrameFn> {
+        if !custom_titlebar {
+            return None;
+        }
+        let window = NativeWindow::of_handle(cc)?;
+        window.keep_borderless(false);
+        Some(Box::new(move |fullscreen| {
+            window.keep_borderless(fullscreen);
+        }))
+    }
+
+    /// The undecorated windows of floating panels and dialogs, which [`Hooks`] records.
+    static SECONDARY: std::sync::LazyLock<super::Viewports<NativeWindow>> = std::sync::LazyLock::new(super::Viewports::default);
+
+    /// Keeps the undecorated windows of floating panels and dialogs borderless, as [`service`]
+    /// keeps the main window: the guard runs when eframe makes such a window and before each of its
+    /// frames. Set as [`eframe::NativeOptions::viewport_hooks`].
+    pub struct Hooks;
+
+    impl eframe::ViewportHooks for Hooks {
+        fn window_created(&self, viewport: egui::ViewportId, window: &winit::window::Window) {
+            SECONDARY.created(viewport, window.is_decorated(), NativeWindow::of_handle(window));
+            let fullscreen = window.fullscreen().is_some();
+            SECONDARY.with(viewport, |w| {
+                w.keep_borderless(fullscreen);
+            });
+        }
+
+        fn window_destroyed(&self, viewport: egui::ViewportId) {
+            SECONDARY.destroyed(viewport);
+        }
+
+        fn raw_input(&self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+            let fullscreen = raw_input.viewports.get(&raw_input.viewport_id).and_then(|v| v.fullscreen).unwrap_or(false);
+            SECONDARY.with(raw_input.viewport_id, |w| {
+                w.keep_borderless(fullscreen);
+            });
+        }
+    }
+}
+
+#[cfg(not(all(windows, feature = "wgpu")))]
+mod platform {
+    pub fn service(_cc: &eframe::CreationContext<'_>, _custom_titlebar: bool) -> Option<super::WindowFrameFn> {
+        None
+    }
+}
+
+/// The windows of the undecorated floating panels and dialogs, by viewport, while eframe holds
+/// them. A record holds `None` while [`Viewports::with`] has its window out. Platform-neutral so
+/// it is tested everywhere.
+#[cfg_attr(not(all(windows, feature = "wgpu")), allow(dead_code))]
+struct Viewports<H>(Mutex<HashMap<egui::ViewportId, Option<H>>>);
+
+impl<H> Default for Viewports<H> {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+#[cfg_attr(not(all(windows, feature = "wgpu")), allow(dead_code))]
+impl<H> Viewports<H> {
+    /// eframe made `viewport`'s window, with `handle`. It is recorded when it is an undecorated
+    /// window other than the main one, which [`service`] keeps; otherwise any earlier record of the
+    /// viewport is removed, so a window made again with the system title bar is left alone.
+    fn created(&self, viewport: egui::ViewportId, decorated: bool, handle: Option<H>) {
+        let mut windows = self.lock();
+        match handle {
+            Some(handle) if viewport != egui::ViewportId::ROOT && !decorated => windows.insert(viewport, Some(handle)),
+            _ => windows.remove(&viewport),
+        };
+    }
+
+    /// eframe dropped `viewport`'s window.
+    fn destroyed(&self, viewport: egui::ViewportId) {
+        self.lock().remove(&viewport);
+    }
+
+    /// Runs `f` on `viewport`'s recorded window, if any. The window is taken out of its record
+    /// while `f` runs, so window messages that `f` sends and that reach the hooks again do not wait
+    /// on the lock. It goes back only if the record is still there and empty: a window dropped or
+    /// made again for the viewport in the meantime wins.
+    fn with(&self, viewport: egui::ViewportId, f: impl FnOnce(&H)) {
+        let Some(handle) = self.lock().get_mut(&viewport).and_then(Option::take) else {
+            return;
+        };
+        f(&handle);
+        if let Some(slot @ None) = self.lock().get_mut(&viewport) {
+            *slot = Some(handle);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<egui::ViewportId, Option<H>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Viewports;
+
+    fn viewport(name: &str) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(name)
+    }
+
+    /// The windows `with` reaches for each viewport, in order.
+    fn reached(windows: &Viewports<u32>, viewports: &[egui::ViewportId]) -> Vec<Option<u32>> {
+        viewports
+            .iter()
+            .map(|&id| {
+                let mut seen = None;
+                windows.with(id, |&h| seen = Some(h));
+                seen
+            })
+            .collect()
+    }
+
+    /// Floating panels and dialogs with their own title bar are kept borderless (#10797); the main
+    /// window, which `service` keeps, and windows with the system title bar are not recorded.
+    #[test]
+    fn undecorated_floating_windows_are_recorded_until_dropped() {
+        let windows = Viewports::default();
+        let (prefs, color, hang) = (viewport("Preferences"), viewport("Color"), viewport("Not responding"));
+        windows.created(egui::ViewportId::ROOT, false, Some(1));
+        windows.created(prefs, false, Some(7));
+        windows.created(color, false, Some(9));
+        windows.created(hang, true, Some(11));
+        assert_eq!(reached(&windows, &[egui::ViewportId::ROOT, prefs, color, hang]), [None, Some(7), Some(9), None]);
+        // Each frame reaches the window again.
+        assert_eq!(reached(&windows, &[prefs]), [Some(7)]);
+        windows.destroyed(prefs);
+        assert_eq!(reached(&windows, &[prefs, color]), [None, Some(9)]);
+        // A window made again with the system title bar, or without a handle, is left alone.
+        windows.created(color, true, Some(13));
+        assert_eq!(reached(&windows, &[color]), [None]);
+        windows.created(color, false, Some(15));
+        windows.created(color, false, None);
+        assert_eq!(reached(&windows, &[color]), [None]);
+    }
+
+    /// A window dropped or made again while the guard runs on the old one is not brought back.
+    #[test]
+    fn a_window_dropped_or_made_again_during_the_guard_wins() {
+        let windows = Viewports::default();
+        let prefs = viewport("Preferences");
+        windows.created(prefs, false, Some(7));
+        windows.with(prefs, |_| windows.destroyed(prefs));
+        assert_eq!(reached(&windows, &[prefs]), [None]);
+        windows.created(prefs, false, Some(7));
+        windows.with(prefs, |_| windows.created(prefs, false, Some(8)));
+        assert_eq!(reached(&windows, &[prefs]), [Some(8)]);
+        // The guard can reach the hooks again for the same viewport without waiting on itself.
+        let mut inner = None;
+        windows.with(prefs, |_| windows.with(prefs, |&h| inner = Some(h)));
+        assert_eq!(inner, None);
+        assert_eq!(reached(&windows, &[prefs]), [Some(8)]);
+    }
+
+    /// A floating panel's frame reports the main window's full-screen state, not its own.
+    #[test]
+    fn a_floating_panel_frame_reads_the_main_window_full_screen() {
+        let prefs = viewport("Preferences");
+        let mut raw = egui::RawInput { viewport_id: prefs, ..Default::default() };
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { fullscreen: Some(true), ..Default::default() });
+        raw.viewports.insert(prefs, egui::ViewportInfo { fullscreen: Some(false), ..Default::default() });
+        assert!(super::main_window_fullscreen(&raw), "the main window is in full screen");
+        raw.viewport_id = egui::ViewportId::ROOT;
+        assert!(super::main_window_fullscreen(&raw));
+        raw.viewports.clear();
+        assert!(!super::main_window_fullscreen(&raw), "no state: not full screen");
+    }
+}

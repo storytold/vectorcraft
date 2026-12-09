@@ -5,5 +5,17 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 serde_json = { workspace = true }
+# The interface faces the web site serves under fonts/ui/, written as crates/text/build.rs serves them.
+craft-fonts-build = { workspace = true }
+# The private scratch folder web-fonts writes the served-faces table to. Already in Cargo.lock
+# (the apps use it), so this adds no new crate.
+tempfile = "3"
+
+# The files of other crates that this crate compiles, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/text/build/web_fonts.rs"]

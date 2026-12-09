@@ -9,5 +9,9 @@ description = "Portable 3D effect geometry (revolve, extrude and bevel, inflate,
 workspace = true
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-pathops = { workspace = true }
+craft-pbr = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

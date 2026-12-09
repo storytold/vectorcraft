@@ -1,0 +1,152 @@
+//! Object → Vector Halftone.
+
+use serde_json::json;
+
+use crate::tests_adjust::{fill_hex, node, red_rect, session};
+use crate::tests_menucmds::{place_undecodable_png, warns_undecoded};
+use crate::*;
+
+#[test]
+fn halftone_turns_art_into_dots_by_tone() {
+    let mut s = session();
+    let id = red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    assert!(s.doc().unwrap().doc.node(id).is_none(), "the original is replaced");
+    let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    let dots = r["dots"].as_u64().unwrap();
+    // 60 pt at 18 lpi (4 pt cells) turned 45°: about 225 cells, all black.
+    assert!((180..=320).contains(&dots), "{dots}");
+    let ch = g.children().unwrap();
+    assert_eq!(ch.len(), 1);
+    let (pd, b) = (ch[0].path_data().unwrap(), ch[0].geometric_bounds().unwrap());
+    assert!(pd.subpaths.len() as u64 >= dots / 2);
+    // Clipped to the art.
+    assert!(b.x0 >= 19.9 && b.y0 >= 19.9 && b.x1 <= 80.1 && b.y1 <= 80.1, "{b:?}");
+}
+
+#[test]
+fn halftone_says_when_an_image_could_not_be_decoded() {
+    for mode in ["mono", "cmyk"] {
+        let mut s = session();
+        let id = red_rect(&mut s);
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let cut = place_undecodable_png(&mut s);
+        s.execute("select.set", &json!({"ids": [id.0, cut.0]})).unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 18, "mode": mode})).unwrap();
+        assert!(warns_undecoded(&r), "{mode}: {r}");
+    }
+}
+
+#[test]
+fn halftone_options() {
+    let mut s = session();
+    let id = red_rect(&mut s);
+    // Red art in CMYK: magenta and yellow screens, no cyan or black.
+    let r = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "shape": "square", "keepOriginal": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).is_some(), "the original is kept");
+    let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    let inks: Vec<String> = g.children().unwrap().iter().map(|c| fill_hex(c)).collect();
+    assert_eq!(inks.len(), 2, "{inks:?}");
+    assert!(g.children().unwrap().iter().all(|c| c.blend == vectorcraft_color::BlendMode::Multiply));
+    // Light art gets no dots; inverted, it does.
+    let mut s = session();
+    let id = red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    assert!(s.execute("object.vectorHalftone", &json!({})).is_err());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    assert!(s.execute("object.vectorHalftone", &json!({"invert": true, "shape": "line"})).is_ok());
+    // Bad input is refused.
+    for bad in [json!({"frequency": 0}), json!({"shape": "star"}), json!({"mode": "rgb"}), json!({"color": "nope"})] {
+        let mut s = session();
+        red_rect(&mut s);
+        assert!(s.execute("object.vectorHalftone", &bad).is_err(), "{bad}");
+    }
+}
+
+/// The dot path Vector Halftone makes from a gray square with `params`.
+fn dots_of(params: serde_json::Value) -> craft_geom::PathData {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    let r = s.execute("object.vectorHalftone", &params).unwrap();
+    let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    g.children().unwrap()[0].path_data().unwrap().clone()
+}
+
+#[test]
+fn halftone_styles_set_the_shape_and_angle_unless_given() {
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots"})), dots_of(json!({"frequency": 18, "shape": "circle", "angle": 0})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridAngle"})), dots_of(json!({"frequency": 18, "shape": "euclidean", "angle": 45})));
+    assert_ne!(dots_of(json!({"frequency": 18, "style": "grid"})), dots_of(json!({"frequency": 18})));
+    // A given shape or angle wins over the style's.
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "grid", "shape": "circle"})), dots_of(json!({"frequency": 18, "angle": 0})));
+    assert_ne!(dots_of(json!({"frequency": 18, "style": "grid", "shape": "circle"})), dots_of(json!({"frequency": 18, "style": "grid"})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots", "angle": 45})), dots_of(json!({"frequency": 18, "style": "gridDotsAngle"})));
+    // An unknown style is refused and leaves the document as it was.
+    let mut s = session();
+    red_rect(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("object.vectorHalftone", &json!({"style": "checker"})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn halftone_refuses_null_and_non_string_styles() {
+    for style in [json!(null), json!(42), json!(true), json!([]), json!({})] {
+        let mut s = session();
+        red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let result = s.execute("object.vectorHalftone", &json!({"style": style}));
+        assert!(matches!(result, Err(EngineError::BadParams { .. })), "{style}: {result:?}");
+        assert_eq!(s.doc().unwrap().doc, before, "{style}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{style}");
+    }
+    assert_eq!(dots_of(json!({"style": "custom"})), dots_of(json!({})));
+}
+
+/// The live effect refuses an unknown style when applied or edited, and leaves the document as it
+/// was; a known style in another letter case is taken.
+#[test]
+fn halftone_effect_refuses_an_unknown_style() {
+    const HALFTONE: &str = "addon.color.halftone";
+    let mut s = session();
+    red_rect(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "gridDot"}})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "GRIDDOTS"}})).unwrap();
+    let applied = s.doc().unwrap().doc.clone();
+    assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "gridDot"}})).is_err());
+    assert_eq!(s.doc().unwrap().doc, applied);
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "custom"}})).unwrap();
+}
+
+#[test]
+fn halftone_refuses_a_param_of_the_wrong_type() {
+    for bad in [
+        json!({"frequency": "60"}),
+        json!({"angle": "30"}),
+        json!({"shape": 1}),
+        json!({"mode": true}),
+        json!({"invert": "true"}),
+        json!({"clip": "false"}),
+        json!({"keepOriginal": 1}),
+        json!({"color": 0}),
+    ] {
+        let mut s = session();
+        let id = red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(s.execute("object.vectorHalftone", &bad).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad} changed the document");
+        assert!(s.doc().unwrap().doc.node(id).is_some());
+    }
+    // Null stands for an omitted value.
+    let mut s = session();
+    red_rect(&mut s);
+    let p = json!({"frequency": null, "angle": null, "shape": null, "mode": null, "color": null, "invert": null, "clip": null, "keepOriginal": null});
+    assert!(s.execute("object.vectorHalftone", &p).is_ok());
+}
