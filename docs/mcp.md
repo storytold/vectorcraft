@@ -13164,7 +13164,9 @@ the saved text and the search finishes without another usable format. It reports
 the search finishes without reading a usable format or confirming the saved text. VectorCraft captures each
 canvas paste shortcut's clipboard offer when egui routes the input batch. A clipboard change between native
 key receipt and routing is not detected.
-If a click arrives with the shortcut, it waits for the click to settle focus. When Cut or Copy precedes a plain text
+If a click comes before a canvas paste shortcut in the same batch, the click settles focus before Paste.
+If the shortcut comes first, Paste uses the existing focus and the click waits for a later frame.
+When Cut or Copy precedes a plain text
 paste, including across queued input batches, the paste adopts the offer current at replay if the editor outputs
 copied text or a picture. Another app's copy between publication and replay can replace that offer.
 A Copy with no output keeps the paste's original offer. Starting or queuing a worker paste sets
