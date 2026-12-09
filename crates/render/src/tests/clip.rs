@@ -659,6 +659,44 @@ fn export_and_artboard_bounds_leave_out_unpainted_divide_pieces_past_a_clip() {
 }
 
 #[test]
+fn effect_bounds_leave_out_unpainted_divide_pieces_past_a_clip() {
+    for group in [true, false] {
+        let mut d = Document::new(400.0, 100.0);
+        let NodeKind::Group { children, .. } = add_over_clip(&mut d, 50.0).kind else { panic!("a group") };
+        let mut clipped = Arc::unwrap_or_clone(children[0].clone());
+        let unpainted = path(&mut d, rect(Rect::new(300.0, 0.0, 350.0, 100.0)), FillRule::NonZero);
+        clipped.children_mut().unwrap().push(unpainted);
+        let l = d.layers[0].id;
+        let id = if group {
+            let container = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+            let id = container.id;
+            d.insert(Some(l), 0, container).unwrap();
+            id
+        } else {
+            d.insert(Some(l), 0, clipped).unwrap();
+            l
+        };
+        d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+            id: "pathfinder.divide".into(),
+            params: serde_json::json!({}),
+            visible: true,
+        });
+        let top = if group { d.layers[0].children().unwrap()[0].clone() } else { d.layers[0].clone() };
+        let items = crate::bounds::container_result_members(&d, &top).unwrap();
+        assert!(
+            crate::bounds::container_result_pieces(&top, &items)
+                .any(|c| !crate::bounds::result_piece_paints(c) && c.geometric_bounds().is_some_and(|b| b.x0 >= 300.0)),
+            "Divide keeps the distant unpainted piece"
+        );
+        let symbols = d.symbol_boxes();
+        let effects = crate::effect_bounds(&symbols, &top);
+        assert!(effects.is_some_and(|b| b.x1 <= 100.0), "effect bounds leave out the distant unpainted Divide piece: {effects:?}");
+        let kept = Renderer::new().effect_bounds(&symbols, &top);
+        assert!(kept.is_some_and(|b| b.x1 <= 100.0), "a renderer's effect bounds leave out the distant unpainted Divide piece: {kept:?}");
+    }
+}
+
+#[test]
 fn export_bounds_of_a_trap_layer_leave_out_hidden_art_in_a_sublayer_with_a_ruler_guide() {
     let mut d = Document::new(600.0, 100.0);
     let visible = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
@@ -753,6 +791,11 @@ fn drawn_columns(r: &Rendered) -> Option<(f64, f64)> {
     let first = (0..r.width).find(|&x| drawn(x))?;
     let last = (0..r.width).rev().find(|&x| drawn(x))?;
     Some((f64::from(first), f64::from(last + 1)))
+}
+
+/// How many pixels of `r` in columns `xs` and rows `ys` are not transparent.
+fn drawn_pixels(r: &Rendered, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>) -> usize {
+    xs.flat_map(|x| ys.clone().map(move |y| (x, y))).filter(|&(x, y)| r.pixel(x, y)[3] > 0).count()
 }
 
 #[test]
@@ -926,7 +969,7 @@ fn artboard_bounds_copied_add_replacement_clip_leaves_the_gap_empty() {
     assert!(!crate::effects::needs_bake(clip), "the evaluated clip needs no further baking");
     let mut renderer = Renderer::new();
     let image = renderer.render(&d, 600, 100, Affine::IDENTITY, &RenderOptions::default());
-    assert!((150..200).all(|x| (0..100).all(|y| image.pixel(x, y)[3] == 0)), "the replacement clip placements leave the gap clear");
+    assert_eq!(drawn_pixels(&image, 150..200, 0..100), 0, "the replacement clip placements leave the gap clear");
     for board in [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(150.0, 0.0, 200.0, 100.0), Rect::new(300.0, 0.0, 400.0, 100.0)] {
         let on = crate::encode::art_bounds_on(&d, board);
         let cached = renderer.art_bounds_on(&d, board);
@@ -962,7 +1005,7 @@ fn artboard_bounds_copied_add_replacement_group_clip_leaves_the_gap_empty() {
     assert!(!crate::effects::needs_bake(clip), "the evaluated clip needs no further baking");
     let mut renderer = Renderer::new();
     let image = renderer.render(&d, 600, 100, Affine::IDENTITY, &RenderOptions::default());
-    assert!((150..200).all(|x| (0..100).all(|y| image.pixel(x, y)[3] == 0)), "the replacement group clip placements leave the gap clear");
+    assert_eq!(drawn_pixels(&image, 150..200, 0..100), 0, "the replacement group clip placements leave the gap clear");
     for board in [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(150.0, 0.0, 200.0, 100.0), Rect::new(300.0, 0.0, 400.0, 100.0)] {
         let on = crate::encode::art_bounds_on(&d, board);
         let cached = renderer.art_bounds_on(&d, board);
@@ -1072,7 +1115,7 @@ fn artboard_bounds_copied_gradient_clip_does_not_paint_member_strokes() {
     let image = Renderer::new().render(&d, 600, 100, Affine::IDENTITY, &RenderOptions::default());
     assert!(image.pixel(25, 50)[3] > 0 && image.pixel(325, 50)[3] > 0, "both gradient clip placements draw inside their geometry");
     for x in [55_u32, 355] {
-        assert!((x..x + 10).all(|x| (20..80).all(|y| image.pixel(x, y)[3] == 0)), "the copied gradient clip leaves its member stroke reach clear");
+        assert_eq!(drawn_pixels(&image, x..x + 10, 20..80), 0, "the copied gradient clip leaves its member stroke reach clear");
     }
     let art = crate::effects::evaluate_container(Some(&d), &d.layers[0]).unwrap();
     let clip = &art.children().unwrap()[0];
@@ -1103,7 +1146,7 @@ fn artboard_bounds_clipping_add_uses_the_results_transform_reference_box() {
     });
     let board = Rect::new(15.0, 30.0, 35.0, 70.0);
     let image = Renderer::new().render(&d, 600, 100, Affine::IDENTITY, &RenderOptions::default());
-    assert!((15..35).all(|x| (30..70).all(|y| image.pixel(x, y)[3] == 0)), "scaling the Add result leaves the original clip's center clear");
+    assert_eq!(drawn_pixels(&image, 15..35, 30..70), 0, "scaling the Add result leaves the original clip's center clear");
     assert!(drawn_columns(&image).is_some(), "the scaled Add result draws elsewhere");
     let on = crate::encode::art_bounds_on(&d, board);
     assert_eq!(on, Renderer::new().art_bounds_on(&d, board), "both entry points use the evaluated reference box");
@@ -1149,7 +1192,7 @@ fn artboard_bounds_copied_gradient_add_contours_leave_the_gap_empty() {
         ]);
         let image = Renderer::new().render(&d, 600, 400, Affine::IDENTITY, &RenderOptions::default());
         assert!(image.pixel(25, 250)[3] > 0 && image.pixel(550, 250)[3] > 0, "both copied contours draw: retained {retained}");
-        assert!((200..300).all(|x| (200..300).all(|y| image.pixel(x, y)[3] == 0)), "the copied contours leave a clear gap");
+        assert_eq!(drawn_pixels(&image, 200..300, 200..300), 0, "the copied contours leave a clear gap");
         let mut renderer = Renderer::new();
         for (board, has_art) in [(Rect::new(200.0, 200.0, 300.0, 300.0), false), (Rect::new(0.0, 200.0, 50.0, 300.0), true)] {
             let on = crate::encode::art_bounds_on(&d, board);
@@ -1295,7 +1338,7 @@ fn artboard_bounds_group_clip_does_not_paint_member_strokes() {
     });
     let board = Rect::new(55.0, 220.0, 65.0, 280.0);
     let image = Renderer::new().render(&d, 600, 400, Affine::IDENTITY, &RenderOptions::default());
-    assert!((55..65).all(|x| (220..280).all(|y| image.pixel(x, y)[3] == 0)), "the group's mask strokes do not paint outside its geometry");
+    assert_eq!(drawn_pixels(&image, 55..65, 220..280), 0, "the group's mask strokes do not paint outside its geometry");
     let on = crate::encode::art_bounds_on(&d, board);
     assert_eq!(on, Renderer::new().art_bounds_on(&d, board), "both entry points use the group's clipping geometry");
     assert!(on.is_none(), "unpainted group mask strokes give no art bounds: {on:?}");

@@ -20,7 +20,7 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// still counts). A group or layer without effects of its own that does not clip is measured by
 /// its members, leaving out the transparent source art of a Shaper group as
 /// [`Node::visual_bounds_with`] does; one with a Pathfinder effect is measured by its members, and
-/// also by the effect's result, which can draw past them. A clipping layer with a Pathfinder
+/// also by the effect's painted result pieces, which can draw past them. A clipping layer with a Pathfinder
 /// effect is measured by the region its clip shows and by the result's objects that paint past
 /// it. Symbol instances are measured by their art in `symbols`.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
@@ -70,7 +70,9 @@ pub(crate) fn effect_bounds_with(
                         None => return members,
                     },
                 };
-                container_result_pieces(n, &items).fold(members, |acc, c| craft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
+                container_result_pieces(n, &items)
+                    .filter(|c| result_piece_paints(c))
+                    .fold(members, |acc, c| craft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
             } else {
                 members
             }
