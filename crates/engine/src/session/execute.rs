@@ -328,8 +328,11 @@ impl Session {
             // A document the command brought back measured in other fonts (Undo, Redo, leaving
             // symbol editing, New Document from State) is laid out in the fonts now, in those
             // composite fonts, also where no frame polls for it (the automation interface), and
-            // before the active tool hears of the command below.
-            self.poll_fonts_quietly();
+            // before the active tool hears of the command below. The Type tool keeps its caret within
+            // the text that flowed; Undo and Redo place it by the text as it ends.
+            if self.poll_fonts_quietly().0 && !matches!(id, "edit.undo" | "edit.redo") {
+                self.notify_text_tool("text.relayoutAfterCommand");
+            }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {

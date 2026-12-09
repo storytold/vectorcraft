@@ -756,10 +756,23 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         // Measuring is not an edit of the symbol: leaving with no edit still takes the entering
         // step back.
         let edited = d.symbol_edit.as_ref().map(|e| e.changed);
+        let symbol_art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
+        let old_art = symbol_art(d);
         if d.symbol_edit.is_some()
             && let Err(e) = cmd::symboledit::sync(&before, d)
         {
             log::warn!("the symbol being edited keeps its type as measured before: {e}");
+        }
+        // When that changes the symbol (its area type took new wrap shapes), its inline graphics
+        // follow it and the threads they are in flow again, as after an edit.
+        if let (Some(old), Some(new)) = (&old_art, &symbol_art(d))
+            && !Arc::ptr_eq(old, new)
+        {
+            let synced = d.clone();
+            d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+            if !d.text_threads.is_empty() {
+                cmd::threads::reflow(&synced, d);
+            }
         }
         if let (Some(e), Some(edited)) = (d.symbol_edit.as_mut(), edited) {
             e.changed = edited;

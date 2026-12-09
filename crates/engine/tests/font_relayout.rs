@@ -584,3 +584,91 @@ fn the_type_tool_keeps_its_caret_through_a_batch_that_refreshes_the_font_list() 
     let caret = o["caret"].as_u64().unwrap_or_else(|| panic!("{o}"));
     assert!(caret as usize <= held, "caret {caret} past the frame's {held} bytes");
 }
+
+/// Symbol editing: area type in the symbol whose Auto Size frame grows around a wrap object that
+/// widened; type outside it with an inline graphic of the symbol takes the symbol's new size.
+#[test]
+fn inline_graphics_follow_the_symbol_being_edited() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Inline Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let area = id_of(
+        &s.execute("text.create", &json!({"x": 0, "y": 0, "text": "word ".repeat(60), "size": 12, "area": {"width": 200, "height": 100}})).unwrap(),
+    );
+    s.execute("text.areaOptions", &json!({"id": area, "fit": "autoHeight"})).unwrap();
+    let label = id_of(&s.execute("text.create", &json!({"x": 10, "y": 30, "text": "Wide words wide", "font": FAMILY, "size": 24})).unwrap());
+    s.execute("select.set", &json!({"ids": [label]})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [area, group]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Card"})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let line = id_of(&s.execute("text.create", &json!({"x": 10, "y": 400, "text": "In", "size": 12})).unwrap());
+    s.execute("text.insertInline", &json!({"id": line, "at": 0, "symbol": "Card"})).unwrap();
+    s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
+    let before = s.doc().unwrap().doc.symbol_art_bounds("Card").unwrap();
+    install(&mut s, FAMILY);
+    let d = &s.doc().unwrap().doc;
+    assert_ne!(d.symbol_art_bounds("Card").unwrap(), before, "the symbol's art changed size");
+    let t = text(&s, line);
+    assert!(matches!(d.inline_resolved(&t), std::borrow::Cow::Borrowed(_)), "the inline graphic keeps the symbol's old size");
+}
+
+/// A `command.batch` whose Undo brings back threaded type measured before the fonts changed: the
+/// Type tool's caret ends within the frame's text as it flowed.
+#[test]
+fn the_type_tool_follows_type_flowed_again_after_a_batch_undo() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Batch Undo Sans";
+    let v = ViewInfo::default();
+    let mut s = Session::new();
+    s.prefs.placeholder_text = false;
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": FAMILY, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &p).unwrap());
+    let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
+    s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap();
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+    s.select_tool("type", v).unwrap();
+    let end = text(&s, b).plain_text().len();
+    s.set_tool_option("textSelection", &json!({"editing": b, "start": end, "end": end}));
+    assert_eq!(s.tool_options()["editing"], json!(b));
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    s.execute("command.batch", &json!({"commands": [{"command": "edit.undo", "params": {}}]})).unwrap();
+    let held = text(&s, b).plain_text().len();
+    assert!(held < end, "the wider face leaves less in the frame");
+    let o = s.tool_options();
+    let caret = o["caret"].as_u64().unwrap_or_else(|| panic!("{o}"));
+    assert!(caret as usize <= held, "caret {caret} past the frame's {held} bytes");
+}
+
+/// Select All in threaded type selects the whole story; type flowing again in the fonts now leaves
+/// it selected.
+#[test]
+fn select_all_keeps_the_whole_story_selected_when_type_flows_again() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Select All Sans";
+    let v = ViewInfo::default();
+    let mut s = Session::new();
+    s.prefs.placeholder_text = false;
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": FAMILY, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &p).unwrap());
+    let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
+    let c = id_of(&s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap());
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b, "start": 0, "end": 0}));
+    s.set_tool_option("selectAll", &json!({"story": [a, b, c], "editing": b}));
+    let all = s.tool_options()["end"].as_u64().unwrap();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    assert!(!s.poll_fonts(), "nothing waits");
+    let o = s.tool_options();
+    assert_eq!((o["start"].as_u64(), o["end"].as_u64()), (Some(0), Some(all)), "the whole story stays selected: {o}");
+    assert_eq!(o["story"], json!([a, b, c]), "{o}");
+}
