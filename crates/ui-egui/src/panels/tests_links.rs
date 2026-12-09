@@ -895,6 +895,72 @@ fn several_mixed_images_offer_embed_and_unembed() {
     }
 }
 
+/// A new document with a one-page PDF file `flyer.pdf` (in `dir`) placed linked, and the placed
+/// document's id.
+fn placed_pdf(dir: &Folder) -> (VectorcraftApp, u64) {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let path = dir.file("flyer.pdf", &pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 100 50 re f")], None));
+    let id = app.run("file.place", json!({"path": path, "at": [50, 50], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    (app, id)
+}
+
+/// Whether object `id` is a placed document.
+fn is_placed_document(app: &VectorcraftApp, id: u64) -> bool {
+    let st = app.session.active().unwrap();
+    matches!(st.doc.node(vectorcraft_doc::NodeId(id)).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::PlacedDocument(_)))
+}
+
+/// With one placed PDF page selected, both surfaces show its file name with Embed and Edit
+/// Original; Embed turns it into editable art in one undo step, and the status names a linked
+/// file.
+#[test]
+fn a_placed_document_offers_embed_and_edit_original() {
+    let dir = Folder::new("placed-document");
+    let app = || {
+        let (mut app, id) = placed_pdf(&dir);
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app
+    };
+    for (surface, mut h) in image_surfaces(app) {
+        let id = selected(&h.app())[0];
+        assert!(is_placed_document(&h.app(), id), "{surface}: placed as a linked document");
+        assert!(h.shows("flyer.pdf") && h.shows("Embed") && h.shows("Edit Original"), "{surface}");
+        let undo = h.app().session.doc().unwrap().history.undo.len();
+        h.click("Embed");
+        let mut app = h.app();
+        assert!(!is_placed_document(&app, id), "{surface}: the page is editable art");
+        assert_eq!(app.ui.status, "Embedded 1 linked file", "{surface}");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{surface}: in one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(is_placed_document(&app, id), "{surface}: one undo places it linked again");
+    }
+}
+
+/// With a placed document and a linked image selected, both surfaces offer Embed, which embeds
+/// both.
+#[test]
+fn embed_takes_a_placed_document_with_a_linked_image() {
+    let dir = Folder::new("placed-document-and-image");
+    let ids = RefCell::new(vec![]);
+    let app = || {
+        let (mut app, document) = placed_pdf(&dir);
+        let png = dir.file("linked.png", &png(30, 20));
+        let image = app.run("file.place", json!({"path": png, "at": [250, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [document, image]})).unwrap();
+        ids.borrow_mut().push((document, image));
+        app
+    };
+    for (n, (surface, mut h)) in image_surfaces(app).into_iter().enumerate() {
+        let (document, image) = ids.borrow()[n];
+        h.click("Embed");
+        let mut app = h.app();
+        assert!(!is_placed_document(&app, document), "{surface}: the placed document is embedded");
+        assert!(is_embedded(&mut app, image), "{surface}: the linked image is embedded");
+    }
+}
+
 /// A single-file DCS 2.0 file with one Cyan plate, a 2 × 2 grayscale image on a 20 × 10 pt page,
 /// made from scratch as http://www.telegraphics.net/doc/DCS.txt describes it; without a clipping
 /// path it places as a plain linked image.
