@@ -3367,7 +3367,8 @@ fn group_items_list_every_depth_and_clipped_toggles_the_mask() {
     let st = s.active().unwrap();
     let g = st.doc.node(gid).unwrap();
     assert!(g.clips());
-    assert_eq!(g.children().unwrap()[0].id, b);
+    assert_eq!(children_of(&s, gid), [a, b]);
+    assert_eq!(g.clipping_path().map(|node| node.id), Some(b));
     assert_eq!(undo_steps(&s), steps + 1);
     assert!(failure(&mut s, "app.activeDocument.groupItems[0].clipped = 'yes';").contains("true or false"));
     assert!(failure(&mut s, "app.activeDocument.groupItems.getByName('none');").contains("Not found"));
