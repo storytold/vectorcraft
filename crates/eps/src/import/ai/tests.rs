@@ -1030,6 +1030,124 @@ fn an_image_in_a_patterns_definition_is_placed_from_the_canvas() {
     }
 }
 
+/// @yoriswind's cases from #10321: an embedded or linked image in a pattern's tile, under creators
+/// with and without the mark, with no `%%Creator` and with no template box. Under this template box
+/// the canvas point of art space's origin is (7860, 8559). Written about it, as Illustrator writes
+/// it (`[2 1 1 -3 -7855 8566]`), and in the tile's own space, as VectorCraft's earlier saves did
+/// (`[2 -1 1 3 5 -7]`), the image's pixel (0, 0) lands at (5, 7) in the pattern's y-down space,
+/// (2, 0) at (9, 9) and (0, 1) at (4, 10). Without a template box, or from a creator the reader
+/// doesn't take that way, the matrix is read in the tile's own space.
+#[test]
+fn pattern_rasters_use_the_canvas_origin_with_legacy_fallback() {
+    let template = "%AI3_TemplateBox: 331.5 367.5 331.5 367.5\n";
+    let canvas_matrix = "[2 1 1 -3 -7855 8566]";
+    let tile_matrix = "[2 -1 1 3 5 -7]";
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    for (creator, marker, template, matrix, linked) in [
+        (Some("Adobe Illustrator(R) 24.0"), "", template, canvas_matrix, false),
+        (Some("Adobe Illustrator"), "", template, canvas_matrix, true),
+        (Some(crate::ai_editing::CREATOR_TEXT), "", template, tile_matrix, false),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), template, canvas_matrix, false),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), template, canvas_matrix, true),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), "", tile_matrix, false),
+        (Some("Adobe Illustrator"), "", "", tile_matrix, false),
+        (None, "", template, tile_matrix, false),
+        (Some("Other App"), marker.as_str(), template, tile_matrix, false),
+    ] {
+        let raster = if linked {
+            raster7("(a.tif) 0 XG\n", matrix, (2, 1), "XF", "")
+        } else {
+            format!(
+                "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n{matrix} 2 1 0 Xh\n{matrix} 0 0 2 1 2 1 8 3 0 0 1 0 4 4 0 0\n\
+                 %%BeginData: 6\rXI\nABCDEF%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\n"
+            )
+        };
+        let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 -16 16 0\n{raster}E\n%AI3_EndPattern\n{}", layer(""));
+        let creator_line = creator.map_or_else(String::new, |name| format!("%%Creator: {name}\n"));
+        let header = format!("{creator_line}{marker}{template}");
+        let source = stream(&pattern).replacen("%%Creator: test\n", &header, 1);
+        let result = read(source.as_bytes()).unwrap();
+        let mut images = vec![];
+        result.doc.visit_images(|_, image| images.push(image));
+        assert_eq!(images.len(), 1, "{creator:?}, {matrix}: {:?}", result.warnings);
+        assert_eq!(images[0].link.is_some(), linked);
+        for ((u, v), (x, y)) in [((0.0, 0.0), (5.0, 7.0)), ((2.0, 0.0), (9.0, 9.0)), ((0.0, 1.0), (4.0, 10.0))] {
+            let got = images[0].xf * Point::new(u, v);
+            assert!((got - Point::new(x, y)).hypot() < 1e-9, "{creator:?}, {marker:?}, {matrix}: pixel ({u}, {v}) at {got:?}");
+        }
+    }
+}
+
+/// The asymmetric tile from @yoriswind's replay for #10320: a 20 × 40 tile whose only art is a
+/// 2 × 2 image of four colors over its upper half. Illustrator's data and VectorCraft's with the
+/// mark write the image's matrix about the canvas point (here 7941, 7941), `[10 0 0 -10 -7941 7901]`;
+/// the legacy control, VectorCraft's data without the mark, writes it in the tile's own space,
+/// `[10 0 0 10 0 40]`. All three come in the same: over the upper half, the first row on top. An
+/// image mirrored about the tile's y = 0 would land in the lower half with its rows reversed. A
+/// period of the tiling then needs one instance of the art (what SVG export places in its pattern),
+/// and `.ai` save writes the image once, in the pattern's definition, and reopens it in place.
+#[test]
+fn a_four_color_image_over_a_tall_tiles_upper_half_keeps_its_place_and_rows() {
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    let own = crate::ai_editing::CREATOR_TEXT;
+    let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7901 ]", "[ 10 0 0 10 0 40 ]");
+    // The samples, rows from the top: `zAA` `AzA` / `AAz` `zzA`.
+    let (red, green, blue, yellow) = ([122, 65, 65, 255], [65, 122, 65, 255], [65, 65, 122, 255], [122, 122, 65, 255]);
+    let opts = crate::ai_editing::AiEditingOptions { title: "Tall".into(), created: Some(0) };
+    for (creator, marker, m) in [("Adobe Illustrator(R) 24.0", "", about_canvas), (own, marker.as_str(), about_canvas), (own, "", in_tile)] {
+        let who = format!("{creator} {marker:?}");
+        let pattern = format!(
+            "%AI3_BeginPattern: (Tall)\n(Tall) 0 0 20 40\n%_0 A\n%_0 Xw\n%_0 Ae\n%_u\n\
+             %_%AI5_File:\n%_%AI5_BeginRaster\n%_() 1 XG\n%_/DeviceRGB XN\n%_{m} 2 2 0 Xh\n%_{m} 0 0 2 2 2 2 8 3 0 0 1 0 4 4 0 0\n\
+             %_%%BeginData: 15\nXI\nzAAAzAAAzzzA%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n"
+        );
+        let fill = format!("(Tall) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
+        let file = stream(&format!("{pattern}{}", layer(&fill)))
+            .replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{marker}"), 1)
+            .replace("%%EndComments", "%AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments");
+        let doc = read(file.as_bytes()).unwrap().doc;
+        // The color at `p` in the pattern's space, `None` off the image.
+        let colors = |doc: &Document| {
+            let def = doc.pattern("Tall").unwrap();
+            let mut found = vec![];
+            let mut stack: Vec<&Node> = def.art.iter().map(|a| a.as_ref()).collect();
+            while let Some(n) = stack.pop() {
+                match &n.kind {
+                    NodeKind::Image(im) => found.push(im.clone()),
+                    _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+                }
+            }
+            let [im] = &found[..] else { panic!("{who}: {:#?}", def.art) };
+            let rgba = craft_image_codecs::decode(&doc.images[&im.key].bytes).unwrap().to_rgba8();
+            let at = |x: f64, y: f64| {
+                let q = im.xf.inverse() * Point::new(x, y);
+                ((0.0..2.0).contains(&q.x) && (0.0..2.0).contains(&q.y)).then(|| {
+                    let i = (q.y as usize * 2 + q.x as usize) * 4;
+                    [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+                })
+            };
+            // The pattern's space is y down: the tile is 0..20 × -40..0, its upper half -40..-20.
+            [at(5.0, -35.0), at(15.0, -35.0), at(5.0, -25.0), at(15.0, -25.0), at(5.0, -15.0), at(15.0, -5.0)]
+        };
+        let want = [Some(red), Some(green), Some(blue), Some(yellow), None, None];
+        let def = doc.pattern("Tall").unwrap();
+        assert_eq!(def.tile, Rect::new(0.0, -40.0, 20.0, 0.0), "{who}");
+        assert_eq!(colors(&doc), want, "{who}");
+        let (pw, ph) = def.period();
+        assert_eq!(def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)).len(), 1, "{who}");
+
+        let out = crate::ai_editing::export_ai_editing(&doc, &opts).unwrap();
+        let program = String::from_utf8_lossy(&out.program);
+        assert_eq!(program.matches("%AI5_BeginRaster").count(), 1, "{who}: {:?}", out.warnings);
+        let (_, def_text) = program.split_once("%AI3_BeginPattern: (Tall)").unwrap_or_else(|| panic!("{who}: {:?}", out.warnings));
+        // The saved document's canvas point of art space's origin is (8091, 8141).
+        assert!(def_text.contains("[10 0 0 -10 -8091 8101] 2 2 0 Xh"), "{who}: {def_text}");
+        let (private, _) = crate::ai_editing::private_data(&doc, &opts).unwrap();
+        let back = crate::ai_alone(&private.data).unwrap().0;
+        assert_eq!(colors(&back), want, "{who}, saved and reopened");
+    }
+}
+
 /// A pattern whose definition it can't read whole isn't kept: a fill with it is something the file
 /// has that isn't read, where it shows. Its definition costs nothing else.
 #[test]
