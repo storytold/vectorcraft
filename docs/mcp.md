@@ -9224,13 +9224,20 @@ own color and removes its color-swatch link. A color or swatch replaces that sto
 Other stop fields stay unchanged. Solid paints and gradients without that stop are skipped.
 `stop` cannot accompany other gradient edits, and `colorMode` cannot accompany `color`, `swatch` or `tint`.
 The usual `stroke`, `item`, `aligned`, `id`, `ids`, `target` and `defaultsOnly` targeting applies.
-A multi-object edit creates one undo step. Freeform art refuses `stop`;
-edit its points with `paint.freeform.setPoint`. A freeform default recolors its points along the edited stops.
+A stop edit that changes multiple objects creates one undo step. If a stop edit targets art and changes
+no paint, it leaves the drawing defaults and remembered paint unchanged. Use `defaultsOnly: true` or
+clear the selection to edit the drawing defaults.
+Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop` returns an error on
+freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
+freeform art. A freeform default recolors its points along the edited stops.
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 
 The gradient stop popover's mode menu passes `{"target": "gradientStop"}` to its existing
 `colorPanel.*` mode command. It edits the popover's selected stop or point, including a mixed selection.
+If a targeted freeform gradient lacks the selected point, the mode command returns an error and the
+gradients stay unchanged. If a Location edit moves a stop to different indices across the compatible
+gradients, the popover closes and clears the selected stop. Pick a stop again to continue editing.
 The same commands without that parameter retain the Color panel's active-proxy behavior.
 
 Applying a gradient swatch (`paint.setFill {swatch}`) records it as the gradient's `swatch` (the Swatches panel

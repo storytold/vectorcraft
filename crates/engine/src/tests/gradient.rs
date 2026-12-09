@@ -288,6 +288,39 @@ fn stop_patch_keeps_coincident_stops_in_order_when_location_is_unchanged() {
 }
 
 #[test]
+fn review_11354_art_stop_noop_keeps_defaults_and_remembered_gradient() {
+    let mut s = session();
+    let solid = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let original = node(&s, solid).appearance.clone();
+    s.execute("paint.editGradient", &json!({"kind": "linear", "defaultsOnly": true})).unwrap();
+    let default = s.paint.fill.clone();
+    let remembered = s.last_gradient.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let patch = json!({"index": 0, "opacity": 0.25});
+    s.execute("paint.editGradient", &json!({"id": solid.0, "stop": patch})).unwrap();
+    assert_eq!(node(&s, solid).appearance, original);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(s.paint.fill, default, "a stop edit that skips all art must preserve the default");
+    assert_eq!(s.last_gradient, remembered);
+    let next = rect(&mut s, 120.0, 0.0, 100.0, 100.0);
+    assert_eq!(fill_gradient(&s, next).gradient, run_gradient(&default).gradient);
+
+    s.execute("paint.editGradient", &json!({"stop": patch})).unwrap();
+    s.execute("paint.editGradient", &json!({"defaultsOnly": true, "stop": {"index": 0, "opacity": 0.75}})).unwrap();
+    let remembered = s.last_gradient.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("paint.editGradient", &json!({"id": next.0, "stop": patch})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(run_gradient(&s.paint.fill).gradient.stops[0].opacity, 0.75, "an already matching art stop must preserve the default");
+    assert_eq!(s.last_gradient, remembered, "an already matching art stop must preserve the remembered gradient");
+
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.editGradient", &json!({"stop": patch})).unwrap();
+    assert_eq!(run_gradient(&s.paint.fill).gradient.stops[0].opacity, 0.25);
+}
+
+#[test]
 fn stop_patch_preserves_distinct_text_runs_and_undo() {
     for stroke in [false, true] {
         let mut s = session();

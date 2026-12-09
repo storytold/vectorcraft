@@ -40,14 +40,14 @@ use craft_geom::{Point, Rect};
 use egui::{Pos2, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::move_stop;
-use vectorcraft_color::{Color, FreeformPoint, GradientPaint, Paint};
+use vectorcraft_color::{Color, FreeformPoint, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::GradientEditPaints;
 use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
 use crate::panels::color::model_values;
-use crate::panels::gradient::{edit_point, edit_stop, edits_points, shown_points};
+use crate::panels::gradient::{edit_point, edit_stop, edits_points, select_stop, shown_points};
 use crate::panels::{Live, active_paint, c32};
 
 /// The dialog kind of the gradient stop popover.
@@ -304,25 +304,25 @@ pub(crate) fn mode_target(app: &VectorcraftApp, mode: ColorPanelMode) -> Result<
 }
 
 /// The popover records the paint produced by its mode command.
-pub(crate) fn finish_mode_command(app: &VectorcraftApp) {
-    let Some(target) = selected(app) else { return };
+pub(crate) fn finish_mode_command(app: &VectorcraftApp, succeeded: bool) {
     let Some(dialogs) = app.dialogs() else { return };
-    let Ok(edited) = app.session.gradient_edit_paints(!app.session.fill_active) else { return };
+    let updated = if succeeded { selected(app).zip(app.session.gradient_edit_paints(!app.session.fill_active).ok()) } else { None };
     let step = app.session.active().map(|state| state.history.step());
     let adopted = dialogs.with(|host| {
-        let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)) else { return false };
+        let popover = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND))?;
         popover.own_mode = None;
         popover.filed.mode_command = None;
+        let (target, edited) = updated?;
         if !popover.target.key.matches(app, &target) {
-            return false;
+            return None;
         }
         if popover.target.paints.shown != *target.paint() || popover.target.paints.edited != edited {
             let key = popover.target.key.clone();
             popover.target.adopt(Arc::new(TargetPaints { shown: target.paint().clone(), edited }), key, step);
         }
-        true
+        Some(target)
     });
-    if adopted && let Some(ctx) = &app.ui_ctx {
+    if let (Some(target), Some(ctx)) = (adopted, &app.ui_ctx) {
         refresh(app, ctx, dialog_id(KIND), &target);
     }
 }
@@ -854,10 +854,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if filed.fields != PopoverFields::default() {
         apply(app, &target, &filed.fields);
     }
-    if filed.fields.location.is_some()
-        && !owner.key.point
-        && let Some(index) = app.session.selected_stop()
-    {
+    if filed.fields.location.is_some() && !owner.key.point {
+        let Some(index) = app.session.selected_stop() else {
+            dialogs.with(|host| host.cancel_by_id(ctx, id));
+            return;
+        };
         // The stop can cross its neighbor when its location changes. A swatch picked for it moves with it.
         let moved = owner.key.clone();
         owner.key.index = index;
@@ -892,7 +893,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if let Some(mode) = filed.mode
         && let Some(target) = selected(app)
     {
-        crate::panels::color::set_mode(app, &target.panel_target(app), mode);
+        let _ = crate::panels::color::set_mode(app, &target.panel_target(app), mode);
     }
     if filed.eyedropper {
         dialogs.with(|host| host.cancel_by_id(ctx, id));
@@ -925,12 +926,27 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 fn pick_swatch(app: &mut VectorcraftApp, target: &Target, name: &str, color: Color) {
     match target {
         Target::Stop(_, i) => {
-            edit_stop(app, *i, json!({"swatch": name}), true, Some(*i), Live::Released);
+            let _ = edit_stop(app, *i, json!({"swatch": name}), true, Some(*i), Live::Released);
         }
         Target::Point(_, _, i) => {
             edit_point(app, "paint.freeform.setPoint", json!({ "index": i, "color": color_json(&color), "keepModel": true }));
         }
     }
+}
+
+fn common_moved_index(app: &VectorcraftApp, paint: &GradientPaint, index: usize, offset: f32) -> Option<usize> {
+    let moved_index = |paint: &GradientPaint| {
+        let stops = &paint.gradient.stops;
+        stops.get(index).map(|stop| if stop.offset == offset { index } else { move_stop(stops, index, offset).1 })
+    };
+    let shown = moved_index(paint)?;
+    let edited = app.session.gradient_edit_paints(!app.session.fill_active).ok()?;
+    edited
+        .all_paints_match(|paint| match paint {
+            Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform => moved_index(g).is_none_or(|index| index == shown),
+            _ => true,
+        })
+        .then_some(shown)
 }
 
 /// Apply the `color`, `opacity` and `location` or `spread` (percentages) set in `f` to the target as one edit.
@@ -948,15 +964,15 @@ fn apply(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields) {
             if let Some(o) = pct(f.opacity) {
                 patch["opacity"] = json!(o);
             }
-            let mut next = *i;
+            let mut select = Some(*i);
             if let Some(l) = f.location {
                 let offset = (l / 100.0).clamp(0.0, 1.0) as f32;
                 patch["offset"] = json!(offset);
-                if paint.gradient.stops.get(*i).is_some_and(|stop| stop.offset != offset) {
-                    next = move_stop(&paint.gradient.stops, *i, offset).1;
-                }
+                select = common_moved_index(app, paint, *i, offset);
             }
-            edit_stop(app, *i, patch, false, Some(next), Live::Released);
+            if edit_stop(app, *i, patch, false, select, Live::Released).is_ok() && select.is_none() {
+                select_stop(app, None);
+            }
         }
         Target::Point(_, _, i) => {
             let mut p = json!({ "index": i });
@@ -2172,16 +2188,139 @@ mod tests {
     }
 
     #[test]
-    fn mixed_stop_mode_command_uses_popover_target_and_undo() {
+    fn review_11354_move_keeps_the_popover_only_for_aligned_stop_indices() {
+        for (second_neighbor, aligned) in [(0.75, true), (0.95, false)] {
+            let mut app = distinct_gradients();
+            let ids = app.session.active().unwrap().selection.objects.clone();
+            for (id, offset, neighbor) in [(ids[0], 0.3, 0.4), (ids[1], 0.7, second_neighbor)] {
+                app.run(
+                    "paint.editGradient",
+                    json!({"id": id.0, "stops": [
+                        {"offset": 0, "color": "#ffffff"},
+                        {"offset": offset, "color": "#ff0000"},
+                        {"offset": neighbor, "color": "#0000ff"},
+                        {"offset": 1, "color": "#000000"}
+                    ]}),
+                )
+                .unwrap();
+            }
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            open_popover(&mut app);
+            let before = fills(&app);
+            let undo = app.session.active().unwrap().history.undo.len();
+            let context = ctx(&app);
+            let file = |app: &VectorcraftApp, fields| {
+                app.dialogs().unwrap().with(|host| {
+                    if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)) {
+                        popover.filed.fields = fields;
+                    }
+                });
+            };
+            file(&app, PopoverFields { location: Some(80.0), ..Default::default() });
+            host::pump(&mut app, &context);
+            let moved = fills(&app);
+            for (i, index) in [2, if aligned { 2 } else { 1 }].into_iter().enumerate() {
+                let (Paint::Gradient(was), Paint::Gradient(now)) = (&before[i], &moved[i]) else { panic!("expected gradients") };
+                assert_eq!(now.gradient.stops[index].offset, 0.8);
+                assert_eq!(now.gradient.stops[index].color, was.gradient.stops[1].color);
+            }
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+            file(&app, PopoverFields { opacity: Some(25.0), ..Default::default() });
+            host::pump(&mut app, &context);
+            if aligned {
+                for paint in fills(&app) {
+                    let Paint::Gradient(g) = paint else { panic!("expected gradient") };
+                    assert_eq!(g.gradient.stops[2].opacity, 0.25);
+                    assert_eq!(g.gradient.stops[1].opacity, 1.0);
+                }
+                assert_eq!(app.session.selected_stop(), Some(2));
+                assert!(is_open(&app));
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(fills(&app), moved);
+            } else {
+                assert_eq!(fills(&app), moved, "a later popover edit must leave the unrelated stop untouched");
+                assert_eq!(app.session.selected_stop(), None);
+                assert!(!is_open(&app));
+            }
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(fills(&app), before);
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        }
+    }
+
+    #[test]
+    fn review_11354_stop_popover_skips_a_secondary_freeform_gradient() {
+        let mut app = distinct_gradients();
+        let id = app.session.active().unwrap().selection.objects[1];
+        app.run("paint.editGradient", json!({"id": id.0, "kind": "freeform"})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        open_popover(&mut app);
+        let before = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let direct = app.run("paint.editGradient", json!({"id": id.0, "stop": {"index": 1, "opacity": 0.25}}));
+        assert!(direct.unwrap_err().contains("freeform points on art require paint.freeform.setPoint"));
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.fields.opacity = Some(25.0);
+        });
+        let context = ctx(&app);
+        host::pump(&mut app, &context);
+        let after = fills(&app);
+        let Paint::Gradient(mut expected) = before[0].clone() else { panic!("expected gradient") };
+        expected.gradient.stops[1].opacity = 0.25;
+        assert_eq!(after[0], Paint::Gradient(expected), "the linear stop edit must succeed");
+        assert_eq!(after[1], before[1]);
+        assert!(is_open(&app));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), before);
+    }
+
+    #[test]
+    fn review_11354_missing_freeform_point_returns_the_conversion_error() {
+        let mut app = distinct_gradients();
+        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+        let ids = app.session.active().unwrap().selection.objects.clone();
+        let point = app.run("paint.freeform.addPoint", json!({"id": ids[0].0, "at": [130, 130], "color": "#ff0000"})).unwrap()["index"]
+            .as_u64()
+            .unwrap() as usize;
+        let Paint::Gradient(second) = &fills(&app)[1] else { panic!("expected gradient") };
+        for index in (point..shown_points(second).points.len()).rev() {
+            app.run("paint.freeform.deletePoint", json!({"id": ids[1].0, "index": index})).unwrap();
+        }
+        app.run("paint.freeform.selectPoint", json!({"index": point})).unwrap();
+        open_at(&mut app, point, opener());
+        assert!(is_open(&app));
+        let before = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let command = mode_command(ColorPanelMode::GrayscaleSlider);
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.mode_command = Some(ColorPanelMode::GrayscaleSlider);
+        });
+        let result = app.run(&command.id, command.params);
+        assert_eq!(fills(&app), before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        app.dialogs().unwrap().with(|host| {
+            let popover = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap();
+            assert!(popover.own_mode.is_none());
+            assert!(popover.filed.mode_command.is_none());
+        });
+        assert!(result.unwrap_err().contains(&format!("no point {point}")));
+    }
+
+    #[test]
+    fn review_11354_rendered_stop_mode_menu_uses_popover_target_and_undo() {
         let mut app = distinct_gradients();
         let before = fills(&app);
-        open_popover(&mut app);
         let undo = app.session.active().unwrap().history.undo.len();
         let bare = CommandRef::from(ColorPanelMode::GrayscaleSlider.command());
         app.run(&bare.id, json!({})).unwrap();
         assert_eq!(fills(&app), before, "the real Color panel keeps its mixed-proxy semantics");
-        let command = mode_command(ColorPanelMode::GrayscaleSlider);
-        app.run(&command.id, command.params).unwrap();
+        let mut panel = gradient_panel(app);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open_popover(&mut panel.app());
+        panel.click("CMYK Sliders");
+        panel.click("Grayscale Slider");
+        let mut app = panel.app();
         let context = ctx(&app);
         host::pump(&mut app, &context);
         let after = fills(&app);
@@ -2200,6 +2339,9 @@ mod tests {
         assert_eq!(app.ui.color_panel.mode, ColorPanelMode::GrayscaleSlider);
         let target = selected(&app).unwrap();
         assert!(matches!(feed(&app, &target, None).shown, ColorPanelShown::Mode(ColorPanelMode::GrayscaleSlider)));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run(&bare.id, json!({"target": KIND})).unwrap();
+        assert_eq!(fills(&app), after);
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(fills(&app), before);

@@ -491,7 +491,7 @@ fn shown_stop(app: &VectorcraftApp, stops: &[GradientStop]) -> Option<usize> {
 
 /// Select stop `i` (the session's selected stop, shared with the Gradient tool's annotator, the
 /// Color panel and agents), or none.
-fn select_stop(app: &mut VectorcraftApp, i: Option<usize>) {
+pub(crate) fn select_stop(app: &mut VectorcraftApp, i: Option<usize>) {
     app.run("gradient.selectStop", json!({ "index": i })).ok();
 }
 
@@ -670,8 +670,16 @@ pub(crate) fn set_stops_keeping_models(app: &mut VectorcraftApp, stops: &[Gradie
 }
 
 /// Edit one stop on each targeted paint, selecting `select` when the gesture ends.
-pub(crate) fn edit_stop(app: &mut VectorcraftApp, index: usize, mut patch: Value, keep_model: bool, select: Option<usize>, phase: Live) {
+pub(crate) fn edit_stop(
+    app: &mut VectorcraftApp,
+    index: usize,
+    mut patch: Value,
+    keep_model: bool,
+    select: Option<usize>,
+    phase: Live,
+) -> Result<(), String> {
     patch["index"] = json!(index);
+    patch["skipFreeform"] = json!(true);
     let params = json!({"stop": patch, "keepModel": keep_model, "stroke": !app.session.fill_active});
     let previous = app.session.previews_stop().then(|| app.session.active()?.interaction.as_ref()?.preview.clone()).flatten();
     if let Some((command, previous)) = previous {
@@ -699,11 +707,12 @@ pub(crate) fn edit_stop(app: &mut VectorcraftApp, index: usize, mut patch: Value
         }
         commands.push(json!({"command": "paint.editGradient", "params": params}));
         batch["commands"] = json!(commands);
-        live_run(app, "Gradient", "command.batch", batch, phase);
-        select_written_stop(app, select, phase);
+        super::try_live_run(app, "Gradient", "command.batch", batch, phase)?;
     } else {
-        write_stops(app, params, select, phase);
+        super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)?;
     }
+    select_written_stop(app, select, phase);
+    Ok(())
 }
 
 /// Edit the stops with `params` (live while dragging) and, once released, select stop `select`.

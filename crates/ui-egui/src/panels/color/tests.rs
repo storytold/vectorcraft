@@ -282,7 +282,7 @@ fn color_panel_events_run_their_commands() {
     // A mode change converts the colour.
     app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
     let tgt = target_now(&app);
-    set_mode(&mut app, &tgt, ColorPanelMode::CmykSliders);
+    set_mode(&mut app, &tgt, ColorPanelMode::CmykSliders).unwrap();
     assert_eq!(picked_mode(app.ui.color_panel.mode), Some(ColorPanelMode::CmykSliders));
     assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Cmyk { .. })), "CMYK converts the colour");
     // A pick for the inactive proxy leaves the fill alone.
