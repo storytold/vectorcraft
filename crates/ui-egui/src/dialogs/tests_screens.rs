@@ -100,26 +100,38 @@ fn filename_pattern_reuses_the_documents_saved_date() {
 
 #[test]
 fn export_presets_keep_explicit_dates_and_ignore_an_old_invalid_document_counter() {
-    let (mut app, _) = app(1, false);
+    let (mut app, log) = app(1, true);
     let saved = app
         .run(
             "document.exportPresets.save",
             json!({
                 "name": "Dated",
-                "settings": {"name": "<date>-<name>", "date": "2022-04-09"},
+                "settings": {"name": "<date>-<name>-#", "date": "2022-04-09", "counterStart": 50, "counterPer": "file"},
             }),
         )
         .unwrap();
     assert_eq!(saved["settings"]["date"], "2022-04-09");
     let active = app.session.active_mut().unwrap();
-    Arc::make_mut(&mut active.doc).export_settings = Map::from_iter([("name".into(), json!("<filename>-#")), ("counterPer".into(), json!("future"))]);
+    Arc::make_mut(&mut active.doc).export_settings =
+        Map::from_iter([("name".into(), json!("<name>-#")), ("counterPer".into(), json!("future")), ("folders".into(), json!("none"))]);
     open(&mut app);
-    assert_eq!(field(&app, "name"), "<filename>-#");
-    assert!(field(&app, "counterPer").is_null());
+    assert_eq!(field(&app, "name"), "<name>-#");
+    try_confirm(&mut app).unwrap();
+    assert_eq!(log.borrow().last().unwrap().0, "Artboard 1-1.png");
+
+    open(&mut app);
     let mut dialog = values(&app);
     let saved = preset(&mut app, "Dated");
     screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(saved));
     assert_eq!(dialog["date"], "2022-04-09");
+    assert_eq!(dialog["counterStart"], 50);
+
+    let defaults = json!({"name": "Default numbering", "settings": {"name": "<date>-<name>-#"}});
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(defaults));
+    assert_eq!(dialog["name"], "<date>-<name>-#");
+    for field in ["date", "counterStart", "counterPer"] {
+        assert!(!dialog.contains_key(field), "{field} should use the new preset's default");
+    }
 }
 
 #[test]

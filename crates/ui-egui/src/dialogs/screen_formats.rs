@@ -312,8 +312,8 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
 }
 
 /// Set the dialog's `fields` to format preset `preset` (`{name, settings}`): its rows (or the mobile
-/// or density rows it names), their settings, the prefix and the sub-folders; what it doesn't name
-/// keeps the dialog's value.
+/// or density rows it names), their settings, the prefix and the sub-folders. A preset that
+/// replaces the filename pattern also supplies its naming defaults.
 pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> Result<(), String> {
     let st = &preset["settings"];
     let naming = Map::from_iter(NAMING_KEYS.into_iter().filter_map(|key| st.get(key).map(|value| (key.into(), value.clone()))));
@@ -353,6 +353,11 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
         fields.insert("prefix".into(), json!(prefix));
     }
     if fields.contains_key("name") {
+        if naming.contains_key("name") {
+            for key in NAMING_KEYS {
+                fields.remove(key);
+            }
+        }
         fields.extend(naming);
     }
     for key in ["includeBleed", "includeArtboardFill"] {
