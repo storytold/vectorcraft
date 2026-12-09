@@ -1067,6 +1067,29 @@ fn batch_trace_folder_traces_and_saves_each_image() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// JPEG files named `.jfif`, `.jfi`, `.jif` or `.jpe`, in any case, are traced like `.jpg` files.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn batch_trace_folder_traces_jpeg_files_by_their_other_names() {
+    let dir = folder("batch-trace-jfif");
+    let (src, out) = (dir.join("in"), dir.join("out"));
+    std::fs::create_dir_all(&src).unwrap();
+    let names = ["a.jfif", "b.JFI", "c.jif", "d.jpe"];
+    for name in names {
+        let pixels = image::RgbImage::from_fn(24, 24, |x, y| {
+            if (6..18).contains(&x) && (6..18).contains(&y) { image::Rgb([0, 0, 0]) } else { image::Rgb([255, 255, 255]) }
+        });
+        pixels.save_with_format(src.join(name), image::ImageFormat::Jpeg).unwrap();
+    }
+    let mut s = Session::new();
+    let r = s.execute("addon.document.batchTraceFolder", &json!({"folder": src, "destinationFolder": out, "format": "svg"})).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    let mut traced: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    traced.sort();
+    assert_eq!(traced, ["a.svg", "b.svg", "c.svg", "d.svg"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A layered PSD is traced as its merged image: a white layer under a black square gives the
 /// square's shape, not a trace of the white layer alone.
 #[cfg(not(target_arch = "wasm32"))]

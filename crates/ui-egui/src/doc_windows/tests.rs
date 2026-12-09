@@ -437,6 +437,24 @@ fn cascade_floats_every_document_and_stacks_the_windows() {
 }
 
 #[test]
+fn cascade_in_a_right_to_left_interface_stacks_from_the_upper_right() {
+    let mut app = app_with(3);
+    app.session.prefs.ui_direction = "rtl".to_owned();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    app.run("window.arrange.cascade", json!({})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let area = app.canvas.windows.area.unwrap();
+    let places: Vec<egui::Rect> = app.ui.floating.iter().map(|w| w.place).collect();
+    assert_eq!(places.len(), 3);
+    assert!(places.iter().all(|p| area.contains_rect(*p)), "every window is inside the document area: {places:?}");
+    assert!(area.right() - places[0].right() < places[0].left() - area.left(), "the first window is nearer the right edge: {places:?}");
+    for pair in places.windows(2) {
+        assert!(pair[1].max.x < pair[0].max.x && pair[1].min.y > pair[0].min.y, "each window is below and left of the one before: {places:?}");
+    }
+}
+
+#[test]
 fn float_all_in_windows_floats_the_tabbed_documents_and_consolidate_brings_them_back() {
     let mut app = app_with(3);
     let ctx = crate::testing::ui_context();
