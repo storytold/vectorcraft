@@ -155,14 +155,15 @@ fn letters_drawn_in_reading_order_stay_type() {
 const BEH: char = JOINING_LETTERS[0];
 const ALEF: char = JOINING_LETTERS[3];
 
-/// Arabic lines are checked too (#9949). The file draws two behs in their isolated forms: set as
-/// type they join, into an initial and a final beh, other glyphs. The file's glyphs stay.
+/// The file draws two isolated behs. Editable Arabic type joins them into initial and final
+/// forms, so its appearance may change while the text remains editable.
 #[test]
-fn an_arabic_line_whose_type_would_join_otherwise_keeps_the_files_glyphs() {
+fn an_arabic_line_whose_type_joins_differently_stays_editable() {
     let bytes = page_of(&TestFont::arabic(), "Identity-H", |id| format!("[{}{}] TJ", id(BEH), id(BEH)), "", &[], None);
     let report = open(&bytes);
-    assert_eq!(texts(&report.document), [""; 0], "no type that draws something else");
-    assert_eq!(outlines(&report.document), 1, "the glyphs, as one path");
+    assert_eq!(texts(&report.document), [format!("{BEH}{BEH}")]);
+    assert_eq!(outlines(&report.document), 0);
+    assert!(!report.warnings.iter().any(|warning| warning == RESHAPED_TEXT_NOTE));
 }
 
 /// Beh then alef, which don't join, drawn from left to right as right-to-left type sets them (alef

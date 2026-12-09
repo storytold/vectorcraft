@@ -3,23 +3,26 @@
 //! conjunct as one glyph that the file may not name, a mark placed over its base. Read glyph by
 //! glyph, the characters don't always make the text that was set, and type made from them draws
 //! other glyphs in other places. A line of such type is therefore set again and compared with what
-//! the file drew; one that would look different keeps the file's glyphs as outlines.
+//! the file drew; one that would look different keeps the file's glyphs as outlines. A line
+//! containing Arabic or Hebrew bypasses this visual fallback to keep its text editable.
 
 use kurbo::{Rect, Shape};
+use unicode_script::{Script, UnicodeScript};
 use vectorcraft_doc::TextObject;
 
-/// The scripts whose letters reorder, join or stack marks as they are set (#9949): Hebrew, Arabic,
-/// Syriac, Thaana, NKo and the others up to U+08FF, many of them right to left; the Brahmic scripts
-/// of U+0900 to U+0DFF (Devanagari to Sinhala); Thai, Lao and Tibetan; Myanmar; Khmer and
-/// Mongolian; and the Hebrew and Arabic presentation forms.
-const SHAPED: [std::ops::RangeInclusive<char>; 5] =
-    ['\u{0590}'..='\u{0FFF}', '\u{1000}'..='\u{109F}', '\u{1780}'..='\u{18AF}', '\u{FB1D}'..='\u{FDFF}', '\u{FE70}'..='\u{FEFC}'];
-
-/// Does `text` have a character of a script whose letters reorder, join or stack marks
-/// ([`SHAPED`])? Its line is compared with what the file drew by where each glyph draws, so a
-/// right-to-left line, which the file draws from left to right, compares in that visual order.
+/// Compare lines in the existing Brahmic range and in Thai, Lao, Tibetan, Myanmar, Khmer and
+/// Mongolian with the glyphs the PDF drew. The fallback acts on an entire line, so Arabic and
+/// Hebrew also keep mixed lines editable. Other RTL scripts retain their existing policy.
 pub(super) fn reshapes(text: &str) -> bool {
-    text.chars().any(|c| SHAPED.iter().any(|r| r.contains(&c)))
+    let mut check = false;
+    for c in text.chars() {
+        match c.script() {
+            Script::Arabic | Script::Hebrew => return false,
+            Script::Thai | Script::Lao | Script::Tibetan | Script::Myanmar | Script::Khmer | Script::Mongolian => check = true,
+            _ => check |= ('\u{0900}'..='\u{0DFF}').contains(&c),
+        }
+    }
+    check
 }
 
 /// Would type `t` draw its glyphs where the file drew them (`ink`: each glyph's ink box in
@@ -57,4 +60,19 @@ pub(super) fn draws_as(t: &TextObject, ink: &[Rect]) -> bool {
             None => false,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reshapes;
+
+    #[test]
+    fn only_the_supported_complex_scripts_get_the_visual_fallback() {
+        for text in ["क", "ก", "ກ", "ཀ", "က", "ក", "ᠠ"] {
+            assert!(reshapes(text), "check {text}");
+        }
+        for text in ["Latin", "ܐ", "ހ", "ߊ", "ب", "ש", "\u{FB1D}", "\u{FE91}", "क ب", "ג က"] {
+            assert!(!reshapes(text), "keep {text} editable");
+        }
+    }
 }
