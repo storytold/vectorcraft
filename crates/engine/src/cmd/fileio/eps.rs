@@ -384,16 +384,16 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     }
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
-    let mut editable = if set.editable {
-        let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
-        let (editing, warnings) = vectorcraft_eps::eps_editing_data(&doc.without_edit_modes(), &options).map_err(|e| bad(C, e))?;
-        enc.warnings.extend(warnings);
-        Some(editing)
-    } else {
-        None
-    };
     let mut renderer = vectorcraft_render::Renderer::new();
     for (board, region, origin) in pages {
+        let editable = if set.editable {
+            let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
+            let (editing, warnings) = vectorcraft_eps::eps_editing_data(&doc.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
+            enc.warnings.extend(warnings);
+            Some(editing)
+        } else {
+            None
+        };
         let rect = vectorcraft_eps::preview_rect(region, origin);
         let shown = match set.eps.preview {
             Preview::None => None,
@@ -413,7 +413,7 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
             title: doc.info_title().to_owned(),
             created,
             native: Some(native(&editing, if whole { None } else { board }, set.include_linked)),
-            editing: editable.take(),
+            editing: editable,
             ..set.eps.clone()
         };
         let out = vectorcraft_eps::export(drawn, &o, preview.as_ref(), thumbnail.as_ref()).map_err(|e| bad(C, e))?;

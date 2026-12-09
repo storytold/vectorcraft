@@ -40,6 +40,18 @@ fn text(out: &EpsOutput) -> String {
 
 #[test]
 fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
+    let board = Rect::new(0.0, 0.0, 200.0, 200.0);
+    editable_area_roundtrip(board, board, Point::new(0.0, 200.0));
+}
+
+#[test]
+fn editable_eps_aligns_a_fractional_print_page_with_large_canvas_art() {
+    let board = Rect::new(-25.25, -15.75, 17_000.0, 220.0);
+    let page = Rect::new(-2.25, 5.5, 198.125, 155.75);
+    editable_area_roundtrip(board, page, Point::new(-40.25, 190.75));
+}
+
+fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
     use craft_geom::SubPath;
     use vectorcraft_doc::{CharStyle, TextKind, TextObject};
 
@@ -49,18 +61,23 @@ fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
         text.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&points, true)) };
         vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
     });
+    d.artboards[0].rect = board;
     Arc::make_mut(&mut d.layers[0]).name = Some("Type layer".into());
     d.swatches = vec![Swatch { name: "Test ink".into(), paint: Paint::solid(Color::rgb(0.25, 0.5, 0.75)), global: true, spot: false }].into();
 
-    let ordinary = export(&d, &opts(&d), None, None).unwrap();
-    let (editing, _) = eps_editing_data(&d, &AiEditingOptions::default()).unwrap();
-    let editable = export(&d, &EpsOptions { editing: Some(editing), ..opts(&d) }, None, None).unwrap();
+    let options = EpsOptions { region: page, origin, ..opts(&d) };
+    let ordinary = export(&d, &options, None, None).unwrap();
+    let (editing, write_warnings) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
+    let editable = export(&d, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
     assert!(native(&editable.bytes).is_none());
 
-    let imported = import_trusting(&editable.bytes, true, true).unwrap().document;
+    let read = import_trusting(&editable.bytes, true, true).unwrap();
+    let imported = read.document;
     let layer = imported.layers.iter().find(|l| l.name.as_deref() == Some("Type layer")).expect("recovers the named layer from the editing copy");
-    let nodes = layer.children().expect("the imported layer holds artwork");
-    let [node] = nodes.as_slice() else { panic!("expected the live Area Type object as the layer's only child") };
+    let children = layer.children().expect("the imported layer holds artwork");
+    let [node] = children.as_slice() else {
+        panic!("expected one live text object in the named layer; EPS write warnings: {write_warnings:?}; read warnings: {:?}", read.warnings);
+    };
     let NodeKind::Text(value) = &node.kind else { panic!("expected editable text") };
     let TextKind::Area { frame } = &value.kind else { panic!("expected a live Area Type frame") };
     assert_eq!(value.plain_text(), "Editable area");

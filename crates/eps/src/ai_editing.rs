@@ -290,14 +290,20 @@ pub fn export_ai_editing(doc: &Document, o: &AiEditingOptions) -> Result<AiEditi
 
 /// [`export_ai_editing`] writing at most `max_objects` objects, counted as the reader counts them.
 fn export_within(doc: &Document, o: &AiEditingOptions, max_objects: usize) -> Result<AiEditingOutput, String> {
-    export_held(doc, o, max_objects, true)
+    export_held(doc, o, max_objects, true, None)
 }
 
 /// [`export_within`]; with `keep_wraps`, wrapped area type the reader wraps the same is written as
 /// type ([`writer::wraps_held`]). When such type is written and art is left out at the object
 /// limit, the wrap objects above it may be among what is left out, and the document is written
 /// again with that type as its outlines.
-fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool) -> Result<AiEditingOutput, String> {
+fn export_held(
+    source: &Document,
+    o: &AiEditingOptions,
+    max_objects: usize,
+    keep_wraps: bool,
+    eps_page: Option<Rect>,
+) -> Result<AiEditingOutput, String> {
     let doc = source;
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
@@ -364,7 +370,7 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
         w.layer(layer);
     }
     if w.wrapped_type_cut() {
-        return export_held(source, o, max_objects, false);
+        return export_held(source, o, max_objects, false, eps_page);
     }
     // The symbols no instance uses too; their art adds definitions.
     w.symbols();
@@ -379,15 +385,19 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
     }
     let library = w.variable_library();
     let first = to_art.transform_rect_bbox(board);
-    let art = doc
-        .layers
-        .iter()
-        .filter(|l| l.visible)
-        .filter_map(|l| l.visual_bounds())
-        .map(|b| to_art.transform_rect_bbox(b))
-        .filter(|b| b.is_finite())
-        .reduce(|a, b| a.union(b))
-        .unwrap_or(first);
+    let art = match eps_page {
+        // The reader aligns the private bounding box with the actual printed EPS page.
+        Some(page) => (to_art * Affine::scale(1.0 / scale)).transform_rect_bbox(page.abs()),
+        None => doc
+            .layers
+            .iter()
+            .filter(|l| l.visible)
+            .filter_map(|l| l.visual_bounds())
+            .map(|b| to_art.transform_rect_bbox(b))
+            .filter(|b| b.is_finite())
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(first),
+    };
     let header = header(doc, o, &w, art, first, origin, scale);
     let mut s = header.clone();
     s.push_str("%%BeginProlog\n%%EndProlog\n%%BeginSetup\n");
@@ -593,9 +603,9 @@ pub fn private_data(doc: &Document, o: &AiEditingOptions) -> Result<(PrivateData
 #[derive(Clone, Debug)]
 pub struct EpsEditingData(pub(crate) String);
 
-/// Write the editing program using the EPS reader's clear-header and ASCII85 Zstandard sections.
-pub fn eps_editing_data(doc: &Document, options: &AiEditingOptions) -> Result<(EpsEditingData, Vec<String>), String> {
-    let out = export_ai_editing(doc, options)?;
+/// Write the editing program for an EPS printed over `page`, in document coordinates.
+pub fn eps_editing_data(doc: &Document, options: &AiEditingOptions, page: Rect) -> Result<(EpsEditingData, Vec<String>), String> {
+    let out = export_held(doc, options, crate::import::MAX_EDITING_OBJECTS, true, Some(page))?;
     let bounding_box = b"\n%%BoundingBox:";
     let split = out.header.windows(bounding_box.len()).position(|line| line == bounding_box).ok_or("editing data has no bounding box")? + 1;
     let (header, program) = out.program.split_at(split);
