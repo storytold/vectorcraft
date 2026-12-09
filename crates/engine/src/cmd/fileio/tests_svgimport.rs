@@ -57,7 +57,7 @@ fn svg_open_revert_and_ordinary_save_keep_the_chosen_sizing() {
             let path = folder.file(&format!("{mode}.{extension}"));
             let bytes = if extension == "svgz" { vectorcraft_svg::compress(source) } else { source.as_bytes().to_vec() };
             std::fs::write(&path, bytes).unwrap();
-            for _ in 0..3 {
+            for params in [json!({"svg": {"decimals": 2}}), json!({}), json!({"svg": {"decimals": 3}})] {
                 let mut session = Session::new();
                 let result = session.execute("document.open", &json!({"path": path, "svgSizing": mode})).unwrap();
                 assert_eq!(result["restored"], false, "{result}");
@@ -73,12 +73,20 @@ fn svg_open_revert_and_ordinary_save_keep_the_chosen_sizing() {
                     assert_eq!(session.doc().unwrap().doc.artboards[0].rect.width(), width);
                 }
                 session.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
-                session.execute("document.save", &json!({})).unwrap();
+                session.execute("document.save", &params).unwrap();
                 let bytes = std::fs::read(&path).unwrap();
                 assert_eq!(vectorcraft_svg::is_svgz(&bytes), extension == "svgz");
                 let text = vectorcraft_svg::text_of(&bytes).unwrap();
                 assert!(text.contains(&format!("width=\"{saved_width}\"")), "{text}");
             }
+            // An explicit px request still writes bare numbers, including after Standard Open.
+            let mut session = Session::new();
+            session.execute("document.open", &json!({"path": path, "svgSizing": mode})).unwrap();
+            session.execute("document.save", &json!({"svg": {"decimals": 2, "units": "px"}})).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(vectorcraft_svg::is_svgz(&bytes), extension == "svgz");
+            let text = vectorcraft_svg::text_of(&bytes).unwrap();
+            assert!(text.contains(&format!("width=\"{width}\"")), "{text}");
         }
     }
 }
