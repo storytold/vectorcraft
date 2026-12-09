@@ -49,7 +49,7 @@ fn remove_all_does_what_removing_each_does() {
 /// objects at each level down to it, and leaves a selection it cannot open alone.
 #[test]
 fn expand_to_selects_a_member_in_place_of_its_selected_group() {
-    let rect = || vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rect = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let [x, g, e, h, b, c, dd] = [(); 7].map(|_| d.alloc_id());
@@ -221,7 +221,7 @@ fn set_slices_and_set_guides_keep_the_first_of_each_id() {
 /// for a layer with art, an empty layer and an object.
 #[test]
 fn toggle_target_does_what_toggling_its_art_one_by_one_does() {
-    let rect = || vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rect = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let art: Vec<NodeId> = (0..4).map(|_| d.alloc_id()).collect();
@@ -322,7 +322,7 @@ fn guides_are_selected_on_their_own() {
 /// or locks it, or one around it, or makes a layer around it a template, drops the pick.
 #[test]
 fn a_picked_symbol_part_is_dropped_once_it_cannot_be_edited() {
-    let rect = || vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rect = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let leaf = Node::path(d.alloc_id(), rect(), crate::Appearance::default_art());
@@ -331,7 +331,7 @@ fn a_picked_symbol_part_is_dropped_once_it_cannot_be_edited() {
     let root = Node::group(d.alloc_id(), vec![Arc::new(group), Arc::new(layer)]);
     d.symbols.push(crate::Symbol { dynamic: true, name: "Parts".into(), art: Arc::new(root.clone()) });
     let inst = d.alloc_id();
-    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Parts".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Parts".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     // The layer in the art holds a path too.
     let in_layer = Node::path(d.alloc_id(), rect(), crate::Appearance::default_art());
     let mut art = root;
@@ -452,7 +452,7 @@ fn selection_changes_clear_the_target() {
 
 #[test]
 fn a_chosen_object_on_a_path_needs_its_group_selected_alone() {
-    use vectorcraft_geom::{Point, Rect, shapes};
+    use craft_geom::{Point, Rect, shapes};
     let mut d = Document::new(200.0, 200.0);
     let l = d.layers[0].id;
     let (line, a, b, g, other) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());

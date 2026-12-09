@@ -2,7 +2,7 @@ use super::{
     Affine, Arc, BezPath, Document, FillRule, Frame, HashMap, Ink, Node, NodeKind, Pixmap, Rect, RenderContext, Renderer, Shape, blob_key,
     blob_pixmap, fill_rule, image_mip, ink, lookup, mip_level, peniko, proof, vello_cpu,
 };
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 use vello_cpu::peniko::{BlendMode, Compose, Mix};
 
 use crate::images;
@@ -464,7 +464,7 @@ fn in_view(
     // The view in the level's pixels, a couple wider for smoothing at its edge.
     let to_level = (im.xf * Affine::scale_non_uniform(im.width as f64 / f64::from(w), im.height as f64 / f64::from(h))).inverse();
     let v = f.visible;
-    let corners = [(v.x0, v.y0), (v.x1, v.y0), (v.x1, v.y1), (v.x0, v.y1)].map(|c| to_level * vectorcraft_geom::Point::from(c));
+    let corners = [(v.x0, v.y0), (v.x1, v.y0), (v.x1, v.y1), (v.x0, v.y1)].map(|c| to_level * craft_geom::Point::from(c));
     let (x0, x1) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.x), b.max(p.x)));
     let (y0, y1) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.y), b.max(p.y)));
     if ![x0, x1, y0, y1].iter().all(|v| v.is_finite()) {

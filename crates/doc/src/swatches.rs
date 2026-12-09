@@ -16,6 +16,23 @@ use vectorcraft_color::{Color, Paint, Swatch, tint_percent};
 
 use crate::{AppearanceItem, Document, Node, NodeId, NodeKind};
 
+#[cfg(any(test, feature = "swatch-scans"))]
+thread_local! {
+    /// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
+    /// name on this thread.
+    static SWATCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
+/// name on this thread, for other crates' tests that count how much work their lookups by name do (the
+/// `swatch-scans` feature, dev-dependencies only). A lookup compares the swatches up to the one it finds, or all of
+/// them for a name the document does not hold.
+#[cfg(any(test, feature = "swatch-scans"))]
+#[doc(hidden)]
+pub fn swatch_scans() -> usize {
+    SWATCH_SCANS.with(std::cell::Cell::get)
+}
+
 impl Document {
     /// Every swatch: the ungrouped ones first, then each colour group's in order.
     pub fn swatches_iter(&self) -> impl Iterator<Item = &Swatch> {
@@ -27,7 +44,12 @@ impl Document {
     /// Swatch `name`, the built-in Registration swatch ([`vectorcraft_color::swatch::registration`])
     /// included.
     pub fn swatch(&self, name: &str) -> Option<&Swatch> {
-        self.swatches_iter().find(|s| s.name == name).or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
+        let found = self.swatches_iter().find(|s| {
+            #[cfg(any(test, feature = "swatch-scans"))]
+            SWATCH_SCANS.with(|c| c.set(c.get() + 1));
+            s.name == name
+        });
+        found.or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
     }
     pub fn swatch_mut(&mut self, name: &str) -> Option<&mut Swatch> {
         self.swatches_iter_mut().find(|s| s.name == name)
@@ -74,7 +96,12 @@ impl Document {
     }
     /// Is `name` used by a swatch or a colour group (they share one namespace)?
     pub fn swatch_name_taken(&self, name: &str) -> bool {
-        self.swatch(name).is_some() || self.swatch_groups.iter().any(|g| g.name == name)
+        self.swatch(name).is_some()
+            || self.swatch_groups.iter().any(|g| {
+                #[cfg(any(test, feature = "swatch-scans"))]
+                SWATCH_SCANS.with(|c| c.set(c.get() + 1));
+                g.name == name
+            })
     }
     /// `base`, or the first of "base 2", "base 3"… no swatch or colour group uses.
     pub fn free_swatch_name(&self, base: &str) -> String {
@@ -576,8 +603,8 @@ fn map_trees(v: &mut [Arc<Node>], f: &mut PaintFn) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_color::SwatchGroup;
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
     use crate::Appearance;
@@ -962,15 +989,14 @@ mod tests {
             g.stops.truncate(stops);
             Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(g)))
         };
-        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
         let area = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
         let mesh = crate::GradientMesh::for_path_with(&area, 2, 2, &|_| (Color::BLACK, 1.0)).unwrap();
         let mut empty_mesh = mesh.clone();
         empty_mesh.points.clear();
         let text = |fill: Paint| {
             let style = crate::CharStyle { fill, stroke: Paint::None, ..Default::default() };
-            let mut n =
-                Node::new(NodeId(20), NodeKind::Text(Box::new(crate::TextObject::point(vectorcraft_geom::Point::new(0.0, 0.0), "Hi", style))));
+            let mut n = Node::new(NodeId(20), NodeKind::Text(Box::new(crate::TextObject::point(craft_geom::Point::new(0.0, 0.0), "Hi", style))));
             n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
             n
         };
@@ -979,7 +1005,7 @@ mod tests {
                 key: "k".into(),
                 width: 2,
                 height: 2,
-                xf: vectorcraft_geom::Affine::IDENTITY,
+                xf: craft_geom::Affine::IDENTITY,
                 link: None,
                 placement: Default::default(),
                 pixels: None,

@@ -213,16 +213,22 @@ Wayland). For a pen attached later, set the same preference to **X11 (XWayland)*
 
 ### Use it from Claude Code and other agents
 
-Register the MCP server with Claude Code:
+The MCP client starts `vectorcraft-cli` itself; register it by its absolute path (`cargo install --path
+apps/vectorcraft-cli --locked` from the repository root puts it in Cargo's `bin` folder, and release packages
+ship it beside the app).
+
+To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
+(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:
 
 ```sh
-claude mcp add vectorcraft -- /path/to/vectorcraft-cli mcp
+claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
 ```
 
-To keep an agent to one project's files, give it folders to read and write (the same flags as PhotoCraft):
+To run without a window and keep the agent to one project's files, give both folders, as existing absolute
+paths:
 
 ```sh
-claude mcp add vectorcraft -- /path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project
+claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 The details are in [`docs/mcp.md`](docs/mcp.md) and [`docs/control-protocol.md`](docs/control-protocol.md).
@@ -257,7 +263,7 @@ All 57 approximated Photoshop-style raster filters are available. The Effect Gal
 **What's missing:**
 - reliable exchange of .ai files (layer structure in real files; the editing copy a save writes keeps live effects only on paths, compound paths and groups that qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports (see [docs/file-format-parity.md](docs/file-format-parity.md)), leaves out other objects' effects other than geometry effects, and writes live objects as their art);
 - an interaction-fidelity pass covering every tool's modifiers and small behaviours;
-- the rest of 3D and Materials (base and Adobe Substance materials, shadows from lights after the first, ray-traced rendering, Turntable; see [docs/three-d.md](docs/three-d.md));
+- the rest of 3D and Materials (Adobe Substance materials, adding or deleting materials, shadows from lights after the first, ray-traced rendering, Turntable; the base material's Roughness and Metallic are built; see [docs/three-d.md](docs/three-d.md));
 - CJK composition for vertical type (vertical type itself has initial support, with a Japanese interface);
 - scripting, and the rest of Variables (image and graph kinds, dataset import);
 - generative AI features.
@@ -315,6 +321,8 @@ RISC-V (riscv64) packages are `vectorcraft-<ver>-linux-riscv64.deb`,
 `vectorcraft-<ver>-linux-riscv64.rpm`, and `vectorcraft-<ver>-linux-riscv64.tar.gz`.
 
 ### FreeBSD
+
+Prebuilt FreeBSD release archives target FreeBSD 15.1 or newer; FreeBSD 14.x is not supported by these builds.
 
 | Build | File |
 |---|---|

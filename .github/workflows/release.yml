@@ -44,7 +44,7 @@ jobs:
       app-title: VectorCraft
       macos-runner: macos-15
       macos-split-build: true
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       web-craft-fonts: true
       version: ${{ inputs.version }}
       contributors-artifact: ${{ needs.credits.outputs.artifact-name }}

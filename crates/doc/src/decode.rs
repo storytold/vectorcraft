@@ -2,6 +2,17 @@
 //! File › Open and Place, SVG import, and embedded and linked images read their pixels with
 //! [`decode_image`] and [`decode_within`], and size them from their header with [`decoded_layout`].
 
+thread_local! {
+    /// Images [`decode_image`] has decoded, or tried, on this thread ([`decodes`]).
+    static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many images [`decode_image`] has decoded on this thread so far, failed decodes included.
+/// Images other threads decode are not counted.
+pub fn decodes() -> u64 {
+    DECODES.with(std::cell::Cell::get)
+}
+
 /// Decoded pixels, as stored and as the image crate gave them, and the ICC profile the file embeds.
 pub type DecodedImage = (image::DynamicImage, Option<Vec<u8>>);
 
@@ -37,6 +48,7 @@ fn decode_source(
     bytes: &[u8],
     allowance: u64,
 ) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
+    DECODES.with(|n| n.set(n.get() + 1));
     let opts = craft_image_codecs::DecodeOptions {
         limits: craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: allowance },
         keep_orientation: true,
