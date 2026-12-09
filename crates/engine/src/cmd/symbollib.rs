@@ -828,7 +828,7 @@ fn loot_chests() -> SymbolLibrary {
             ("Gold Chest", poly(&[(-15.0, -8.0), (15.0, -8.0), (15.0, 14.0), (-15.0, 14.0)]), "#f1c40f"),
             (
                 "Locked Chest",
-                poly(&[(-15.0, -4.0), (15.0, -4.0), (15.0, 14.0), (-15.0, 14.0), (-4.0, -4.0), (-4.0, -12.0), (4.0, -12.0), (4.0, -4.0)]),
+                poly(&[(-15.0, -4.0), (15.0, -4.0), (15.0, 14.0), (-15.0, 14.0), (-15.0, -4.0), (-4.0, -4.0), (-4.0, -12.0), (4.0, -12.0), (4.0, -4.0)]),
                 "#95a5a6",
             ),
             (
@@ -838,7 +838,7 @@ fn loot_chests() -> SymbolLibrary {
             ),
             (
                 "Mimic",
-                poly(&[(-16.0, -4.0), (16.0, -4.0), (16.0, 14.0), (-16.0, 14.0), (-10.0, -4.0), (-6.0, -14.0), (6.0, -14.0), (10.0, -4.0)]),
+                poly(&[(-16.0, -4.0), (16.0, -4.0), (16.0, 14.0), (-16.0, 14.0), (-16.0, -4.0), (-10.0, -4.0), (-6.0, -14.0), (6.0, -14.0), (10.0, -4.0)]),
                 "#8e44ad",
             ),
         ],
@@ -1071,54 +1071,75 @@ fn ui_badges() -> SymbolLibrary {
 }
 
 /// Hazard Signs: original game/UI marks (no 9-slice).
-/// Trefoil radiation mark (three blades around a centre disc).
+/// Trefoil radiation mark: ~60° annular sectors around a centre disc.
 fn radiation_mark() -> PathData {
     let mut parts = Vec::new();
+    let half = std::f64::consts::PI / 6.0; // 30° each side => 60° blade
+    let r_in = 5.0;
+    let r_out = 16.0;
+    let steps = 10;
     for k in 0..3 {
         let a0 = -std::f64::consts::FRAC_PI_2 + (k as f64) * std::f64::consts::TAU / 3.0;
-        let a1 = a0 - 0.55;
-        let a2 = a0 + 0.55;
-        let r_in = 4.5;
-        let r_out = 16.0;
-        let pts = [
-            Point::new(r_in * a1.cos(), r_in * a1.sin()),
-            Point::new(r_out * a0.cos(), r_out * a0.sin()),
-            Point::new(r_in * a2.cos(), r_in * a2.sin()),
-        ];
+        let mut pts = Vec::with_capacity((steps + 1) * 2);
+        for i in 0..=steps {
+            let a = a0 - half + (2.0 * half) * (i as f64) / (steps as f64);
+            pts.push(Point::new(r_out * a.cos(), r_out * a.sin()));
+        }
+        for i in (0..=steps).rev() {
+            let a = a0 - half + (2.0 * half) * (i as f64) / (steps as f64);
+            pts.push(Point::new(r_in * a.cos(), r_in * a.sin()));
+        }
         parts.push(SubPath::polyline(&pts, true));
     }
-    let disc: Vec<Point> = (0..10)
+    let disc: Vec<Point> = (0..12)
         .map(|i| {
-            let a = (i as f64) * std::f64::consts::TAU / 10.0;
-            Point::new(3.2 * a.cos(), 3.2 * a.sin())
+            let a = (i as f64) * std::f64::consts::TAU / 12.0;
+            Point::new(3.0 * a.cos(), 3.0 * a.sin())
         })
         .collect();
     parts.push(SubPath::polyline(&disc, true));
     PathData::new(parts)
 }
 
-/// Biohazard mark: three lobes around a small centre.
+/// Biohazard mark: three crescent lobes (annular sectors) plus a centre ring.
 fn biohazard_mark() -> PathData {
     let mut parts = Vec::new();
+    let steps = 14;
+    // Three outer crescents at 120°.
     for k in 0..3 {
-        let a = -std::f64::consts::FRAC_PI_2 + (k as f64) * std::f64::consts::TAU / 3.0;
-        let cx = 7.5 * a.cos();
-        let cy = 7.5 * a.sin();
-        let pts: Vec<Point> = (0..12)
-            .map(|i| {
-                let t = (i as f64) * std::f64::consts::TAU / 12.0;
-                Point::new(cx + 7.0 * t.cos(), cy + 7.0 * t.sin())
-            })
-            .collect();
+        let a0 = -std::f64::consts::FRAC_PI_2 + (k as f64) * std::f64::consts::TAU / 3.0;
+        let cx = 6.5 * a0.cos();
+        let cy = 6.5 * a0.sin();
+        let r_out = 9.0;
+        let r_in = 4.0;
+        // Open ~220° facing outward so the lobe reads as a crescent, not a disc.
+        let open = 1.1;
+        let a_start = a0 - open;
+        let a_end = a0 + open;
+        let mut pts = Vec::with_capacity((steps + 1) * 2);
+        for i in 0..=steps {
+            let a = a_start + (a_end - a_start) * (i as f64) / (steps as f64);
+            pts.push(Point::new(cx + r_out * a.cos(), cy + r_out * a.sin()));
+        }
+        for i in (0..=steps).rev() {
+            let a = a_start + (a_end - a_start) * (i as f64) / (steps as f64);
+            pts.push(Point::new(cx + r_in * a.cos(), cy + r_in * a.sin()));
+        }
         parts.push(SubPath::polyline(&pts, true));
     }
-    let centre: Vec<Point> = (0..10)
-        .map(|i| {
-            let a = (i as f64) * std::f64::consts::TAU / 10.0;
-            Point::new(2.8 * a.cos(), 2.8 * a.sin())
-        })
-        .collect();
-    parts.push(SubPath::polyline(&centre, true));
+    // Centre ring (annulus).
+    let mut ring = Vec::with_capacity(40);
+    let r_out = 3.6;
+    let r_in = 1.8;
+    for i in 0..=18 {
+        let a = (i as f64) * std::f64::consts::TAU / 18.0;
+        ring.push(Point::new(r_out * a.cos(), r_out * a.sin()));
+    }
+    for i in (0..=18).rev() {
+        let a = (i as f64) * std::f64::consts::TAU / 18.0;
+        ring.push(Point::new(r_in * a.cos(), r_in * a.sin()));
+    }
+    parts.push(SubPath::polyline(&ring, true));
     PathData::new(parts)
 }
 
