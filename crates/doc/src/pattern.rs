@@ -116,6 +116,21 @@ fn near(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0
 }
 
+/// The integers in the closed ranges `spans`, each once, ascending (`up`) or descending.
+fn walk(spans: impl IntoIterator<Item = (i64, i64)>, up: bool) -> Vec<i64> {
+    let mut spans: Vec<(i64, i64)> = spans.into_iter().collect();
+    spans.sort_unstable();
+    let mut out: Vec<i64> = vec![];
+    for (a, b) in spans {
+        let a = out.last().map_or(a, |&l| a.max(l + 1));
+        out.extend(a..=b);
+    }
+    if !up {
+        out.reverse();
+    }
+    out
+}
+
 /// Position of instance (column `i`, row `j`) for a `w`×`h` tile. `(0, 0)` is at the origin.
 pub fn tile_offset(tt: TileType, w: f64, h: f64, i: i64, j: i64) -> Vec2 {
     let (i_f, j_f) = (i as f64, j as f64);
@@ -273,12 +288,14 @@ impl PatternDef {
             None => vec![tile],
         };
         let (sx, sy) = self.tile_type.steps(w, h);
-        let mut at = std::collections::BTreeSet::new();
-        for ab in boxes {
-            // Shifts of brick/hex rows or columns are < one tile.
-            // A region whose tile indices do not fit in integers (or are not finite) gives none, as
-            // does one with more than 250,000 positions for either box, or none.
-            let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
+        // Shifts of brick/hex rows or columns are < one tile.
+        // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
+        // one with no positions, or with more than 250,000 for all boxes together (positions both
+        // boxes' ranges hold count once, so the cap is never stricter than for the box round both).
+        let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
+        let mut ranges: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(boxes.len());
+        let mut total = 0i64;
+        for ab in &boxes {
             let (Some(i0), Some(i1), Some(j0), Some(j1)) = (
                 index(((region.x0 - ab.x1 - w) / sx).floor()),
                 index(((region.x1 - ab.x0 + w) / sx).ceil()),
@@ -289,26 +306,39 @@ impl PatternDef {
             };
             let (i0, i1, j0, j1) = (i0 - 1, i1 + 1, j0 - 1, j1 + 1);
             let (ni, nj) = (i1.saturating_sub(i0), j1.saturating_sub(j0));
-            if ni < 1 || nj < 1 || ni.saturating_mul(nj) > 250_000 {
+            if ni < 1 || nj < 1 {
                 return vec![];
             }
-            for j in j0..=j1 {
-                for i in i0..=i1 {
-                    let r = ab + self.offset(i, j);
-                    if r.x0 < region.x1 && r.x1 > region.x0 && r.y0 < region.y1 && r.y1 > region.y0 {
-                        at.insert((j, i));
-                    }
+            let shared: i64 = ranges
+                .iter()
+                .map(|r| (i1.min(r.1).saturating_sub(i0.max(r.0)).max(0)).saturating_mul(j1.min(r.3).saturating_sub(j0.max(r.2)).max(0)))
+                .sum();
+            total = total.saturating_add(ni.saturating_mul(nj)).saturating_sub(shared);
+            ranges.push((i0, i1, j0, j1));
+        }
+        if total > 250_000 {
+            return vec![];
+        }
+        let hits = |o: Vec2| {
+            boxes.iter().any(|&ab| {
+                let r = ab + o;
+                r.x0 < region.x1 && r.x1 > region.x0 && r.y0 < region.y1 && r.y1 > region.y0
+            })
+        };
+        // Paint order: rows, then columns, each in the order [`Overlap`] puts in front last. The
+        // walk visits each position of the boxes' ranges once, and none between them; the hits come
+        // in that order, with no set and no sort of the hits.
+        let mut out = vec![];
+        for j in walk(ranges.iter().map(|r| (r.2, r.3)), self.overlap.bottom_in_front) {
+            let cols = ranges.iter().filter(|r| (r.2..=r.3).contains(&j)).map(|r| (r.0, r.1));
+            for i in walk(cols, self.overlap.right_in_front) {
+                let o = self.offset(i, j);
+                if hits(o) {
+                    out.push(o);
                 }
             }
         }
-        // Paint order: rows, then columns, each in the order [`Overlap`] puts in front last.
-        let mut order: Vec<(i64, i64)> = at.into_iter().collect();
-        let (down, right) = (self.overlap.bottom_in_front, self.overlap.right_in_front);
-        order.sort_by(|a, b| {
-            let rows = if down { a.0.cmp(&b.0) } else { b.0.cmp(&a.0) };
-            rows.then(if right { a.1.cmp(&b.1) } else { b.1.cmp(&a.1) })
-        });
-        order.into_iter().map(|(j, i)| self.offset(i, j)).collect()
+        out
     }
     /// Offsets of the pattern-editing preview copies (`copies`×`copies` around the tile, the
     /// centre `(0, 0)` excluded), in row-major order (not paint order).
@@ -923,6 +953,58 @@ mod tests {
         let region = Rect::new(0.0, 0.0, 30.0, 20.0);
         let (near, far) = (near.offsets_covering(region), far.offsets_covering(region));
         assert!(!far.is_empty() && far.len() <= 2 * near.len(), "{} vs {}", far.len(), near.len());
+    }
+
+    /// The 250,000-position budget is shared by the art's box and the tile's: a region each box
+    /// alone could count, but not both, gives none.
+    #[test]
+    fn far_art_and_its_tile_share_one_position_budget() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        // Far enough that the two boxes' index ranges don't overlap.
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-10000.0, -10000.0, 10.0)]) };
+        // About 160,000 positions for each box.
+        let big = Rect::new(0.0, 0.0, 3950.0, 3950.0);
+        assert!(!near.offsets_covering(big).is_empty());
+        assert!(far.offsets_covering(big).is_empty());
+        assert!(!far.offsets_covering(Rect::new(0.0, 0.0, 3000.0, 3000.0)).is_empty());
+    }
+
+    /// Positions in both boxes' ranges count once: art whose range overlaps the tile's, in a
+    /// region the box round both fits under the budget, is placed though the two ranges add up
+    /// to more.
+    #[test]
+    fn positions_both_far_boxes_reach_count_once_in_the_budget() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        // About 160,000 positions for each box, 230,000 for both together.
+        assert!(!far.offsets_covering(Rect::new(0.0, 0.0, 3950.0, 3950.0)).is_empty());
+    }
+
+    /// Where the art's box and the tile's both reach the region, each instance comes once, in
+    /// paint order.
+    #[test]
+    fn far_art_instances_come_once_in_paint_order() {
+        let base = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let region = Rect::new(0.0, 0.0, 2000.0, 20.0);
+        // Art in the tile's rows, and art 3 rows up, so some rows are in only one box's range.
+        // The tile reaches the region from (0, 0), the art up to `last`.
+        let cases = [(-1000.0, 0.0, Vec2::new(2990.0, 10.0)), (-1000.0, -30.0, Vec2::new(2990.0, 40.0))];
+        for ((x, y, last), (right, down)) in
+            cases.into_iter().flat_map(|c| [(false, false), (true, false), (false, true), (true, true)].map(|o| (c, o)))
+        {
+            let far = PatternDef {
+                tile: base.tile,
+                overlap: Overlap { right_in_front: right, bottom_in_front: down },
+                ..PatternDef::new("far", vec![sq(x, y, 10.0)])
+            };
+            let offs = far.offsets_covering(region);
+            assert!(offs.contains(&Vec2::ZERO) && offs.contains(&last), "{y}");
+            for p in offs.windows(2) {
+                let row = if down { p[0].y.total_cmp(&p[1].y) } else { p[1].y.total_cmp(&p[0].y) };
+                let col = if right { p[0].x.total_cmp(&p[1].x) } else { p[1].x.total_cmp(&p[0].x) };
+                assert_eq!(row.then(col), std::cmp::Ordering::Less, "{y} {right} {down}: {:?}", p);
+            }
+        }
     }
 
     /// A symbol instance is measured without its symbol's art: where its tile reaches the region,
