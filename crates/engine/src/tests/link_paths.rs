@@ -328,23 +328,34 @@ fn links_stored_as_absolute_paths_are_found_in_the_documents_links_folder() {
     let dir = Folder::new("links-folder");
     std::fs::create_dir_all(dir.0.join("Links")).unwrap();
     std::fs::write(dir.file("Links/packaged.png"), png(8, 8, RED)).unwrap();
-    let stored = [
-        r"C:\Users\someone\Work\Flyer\Links\packaged.png".to_string(),
-        "/Users/someone/Work/Flyer/Links/packaged.png".to_string(),
-        r"C:\Users\someone\Work\Flyer\Links\absent.png".to_string(),
-        // A URL names another computer, whatever the case of its scheme.
-        "FILE:/Users/someone/Work/Flyer/Links/packaged.png".to_string(),
-        // Nor is a URL without `//` a path.
-        "data:,old/Links/packaged.png".to_string(),
+    let found = [
+        r"C:\Users\someone\Work\Flyer\Links\packaged.png",
+        "/Users/someone/Work/Flyer/Links/packaged.png",
+        // A classic Mac path, which Windows' own path rules take for a URL.
+        "Disk:Work:Flyer:Links:packaged.png",
     ];
-    let doc = save_linked(&dir, &stored);
+    let missing = [
+        r"C:\Users\someone\Work\Flyer\Links\absent.png",
+        // A URL names another computer, whatever the case of its scheme.
+        "FILE:/Users/someone/Work/Flyer/Links/packaged.png",
+        // Nor is a URL without `//` a path, with slashes or with colons.
+        "data:,old/Links/packaged.png",
+        "data:Work:Links:packaged.png",
+    ];
+    let packaged = dir.file("Links/packaged.png");
+    // A script's image capture reads the places of the document as saved, before `document.open`
+    // rewrites a link it found: the folder is looked in for the found ones only.
+    for (stored, is_found) in found.iter().map(|p| (p, true)).chain(missing.iter().map(|p| (p, false))) {
+        let doc = save_linked(&dir, &[stored.to_string()]);
+        let saved = vectorcraft_format::load(&std::fs::read(&doc).unwrap()).unwrap();
+        let places = crate::cmd::links::link_read_places(&saved, crate::cmd::links::LinkBase::file(Some(&doc)));
+        assert_eq!(places.contains(&packaged), is_found, "{stored}: {places:?}");
+    }
 
+    let stored: Vec<String> = found.iter().chain(&missing).map(|p| p.to_string()).collect();
+    let doc = save_linked(&dir, &stored);
     let mut s = Session::new();
     let r = s.execute("document.open", &json!({"path": doc})).unwrap();
     // Only the file that isn't in the folder and the URLs are missing.
-    assert_eq!(names(&r["missingLinks"]), stored[2..].iter().map(String::as_str).collect::<Vec<_>>(), "{r}");
-    // A script's image capture is checked against the same places.
-    let st = s.active().unwrap();
-    let places = crate::cmd::links::link_read_places(&st.doc, crate::cmd::links::LinkBase::of(st));
-    assert!(places.contains(&dir.file("Links/packaged.png")), "{places:?}");
+    assert_eq!(names(&r["missingLinks"]), missing, "{r}");
 }

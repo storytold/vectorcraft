@@ -482,17 +482,36 @@ fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = St
 /// The most folders of a link's stored path that [`path_tails`] keeps with its file name.
 const TAIL_FOLDERS: usize = 3;
 
+/// URL schemes a colon-separated path (`Disk:Work:Links:a.png`) is told from: its first name is a
+/// volume, unless it is one of these (compared ignoring ASCII case, `ms-…` too).
+const URL_SCHEMES: &[&str] = &["about", "blob", "data", "file", "ftp", "ftps", "http", "https", "javascript", "mailto", "sftp", "smb", "ssh"];
+
+/// Whether the stored path of a link may have its last folders looked for: not a network path, a
+/// device or a URL (`data:` too, without `//`) of another computer. `craft_docpath` follows a local
+/// `file:` URL, so that is ruled out by name. A colon-separated path (a classic Mac one, no slash in
+/// it) is decided by its first name, never by [`craft_docpath::classify`], which on Windows calls
+/// every `name:…` a URL, so it is searched on every system.
+fn tail_candidate(p: &str) -> bool {
+    if p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        return false;
+    }
+    match craft_docpath::classify(p) {
+        PathKind::Network | PathKind::Device => false,
+        PathKind::Url if path_separators(p) == [':'] => {
+            let first = p.split(':').next().unwrap_or_default().to_ascii_lowercase();
+            !(first.starts_with("ms-") || URL_SCHEMES.contains(&first.as_str()))
+        }
+        PathKind::Url => false,
+        _ => true,
+    }
+}
+
 /// The file name of `link` after its last one, two or three folders (`Links/a.png`,
 /// `Art/Links/a.png`), `/`-separated and relative, shortest first. A folder that names a drive or
 /// a place (`C:`, `.`, `..`) or holds a control character ends them: they stay inside the folder
 /// they are looked for from.
 fn path_tails(link: &LinkInfo) -> Vec<String> {
-    // A network path, a device or a URL (`data:` too, without `//`) is no folder of a computer that
-    // packaged the file. `craft_docpath` follows a local `file:` URL, so that is ruled out by name.
-    let p = link.path.as_str();
-    if p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"))
-        || matches!(craft_docpath::classify(p), PathKind::Network | PathKind::Device | PathKind::Url)
-    {
+    if !tail_candidate(link.path.as_str()) {
         return vec![];
     }
     let parts: Vec<&str> = link.path.split(path_separators(&link.path)).filter(|p| !p.is_empty()).collect();
