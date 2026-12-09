@@ -836,6 +836,24 @@ fn menu_flips_keep_the_reference_point() {
     assert_eq!(app.selection_box().unwrap().rect, Rect::new(120.0, -20.0, 220.0, 30.0));
 }
 
+#[test]
+fn panel_percentage_scaling_uses_the_panel_reference_and_one_undo_step() {
+    let mut app = new_app();
+    app.adopt_context(&crate::testing::ui_context());
+    assert!(!enabled(&app, SCALE_PERCENTAGE));
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    app.ui.transform_panel.reference_point = 2;
+    assert!(enabled(&app, SCALE_PERCENTAGE));
+    assert!(menu_rows(&app).iter().any(|row| matches!(row, PanelRow::Command(c) if *c == CommandRef::new(SCALE_PERCENTAGE))));
+    let before = app.selection_box().unwrap().rect;
+    app.run(SCALE_PERCENTAGE, json!({})).unwrap();
+    set_dialog_field(&mut app, "sx", json!(150));
+    confirm_dialog(&mut app);
+    assert_eq!(app.selection_box().unwrap().rect, Rect::new(-30.0, 30.0, 120.0, 105.0));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.selection_box().unwrap().rect, before);
+}
+
 /// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:
 /// `flip-vertical-2` when it mirrored the path left to right, `flip-horizontal-2` top to bottom. The
 /// flip is undone afterwards.
