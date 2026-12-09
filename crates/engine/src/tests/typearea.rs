@@ -731,6 +731,31 @@ fn cancelling_corner_drag_keeps_frame_anchor_selection() {
     s.tool_key(ToolKey::Escape, Mods::default(), view).unwrap();
     assert_eq!(s.frame_corner_picks(), before);
     assert!(s.tool_claims_key(ToolKey::Right, view));
+
+    sel(&mut s, &[id]);
+    for (kind, p) in [(PointerKind::Down, at), (PointerKind::Drag, at + craft_geom::Vec2::new(20.0, 20.0))] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), view).unwrap();
+    }
+    s.tool_key(ToolKey::Escape, Mods::default(), view).unwrap();
+    assert!(s.frame_corner_picks().is_empty(), "a whole-frame selection must not revive old anchor picks");
+}
+
+#[test]
+fn corner_drag_replaces_stale_picks_from_another_frame() {
+    use vectorcraft_tools::corners::CornerWidgets;
+    let mut s = session();
+    let a = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    let b = area(&mut s, 280.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[a]);
+    drag(&mut s, "directSelection", Point::new(40.0, 40.0), Point::new(40.0, 40.0));
+    sel(&mut s, &[b]);
+    let st = s.doc().unwrap();
+    let at = CornerWidgets::of(&st.doc, &st.selection, 1.0, true).unwrap().visible().next().unwrap();
+    drag(&mut s, "directSelection", at, at + craft_geom::Vec2::new(20.0, 20.0));
+    let picks = s.frame_corner_picks();
+    assert_eq!(picks.len(), 1);
+    assert_eq!(picks[0].0, b);
+    assert!(!picks[0].1.is_empty());
 }
 
 #[test]

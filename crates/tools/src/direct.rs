@@ -320,6 +320,8 @@ pub struct DirectSelectionTool {
     frame_revision: (u64, u64),
     /// Source points to remap only after a deferred preview has been committed.
     pending_frame_sources: BTreeMap<NodeId, BTreeSet<usize>>,
+    /// Valid frame picks at the start of a corner interaction, restored if Escape cancels it.
+    corner_frame_before: Option<BTreeMap<NodeId, BTreeSet<AnchorRef>>>,
     /// The already selected frame anchor the press landed on without Shift: a click (no drag)
     /// selects it alone, as a drag moves every selected frame anchor with it.
     frame_click: Option<(NodeId, AnchorRef)>,
@@ -380,6 +382,7 @@ impl DirectSelectionTool {
             frame: BTreeMap::new(),
             frame_revision: (0, 0),
             pending_frame_sources: BTreeMap::new(),
+            corner_frame_before: None,
             frame_click: None,
             handles: BTreeMap::new(),
             handles_revision: (0, 0),
@@ -1166,6 +1169,9 @@ impl Tool for DirectSelectionTool {
         // A mesh point drag ends here too; the `Action::Cancel` below undoes it.
         self.mesh.cancel();
         // The frame anchors or handles a cancelled drag held stay selected.
+        if matches!(self.state, State::Corner(_)) {
+            self.frame = self.corner_frame_before.take().unwrap_or_default();
+        }
         let frame = (matches!(self.state, State::TypeArea { .. } | State::Corner(_))
             || matches!(self.state, State::Handle { id, .. } if cx.doc.node(id).is_some_and(is_area_type)))
             && !self.frame.is_empty();
@@ -1239,9 +1245,12 @@ impl Tool for DirectSelectionTool {
                 self.click_segment = None;
                 self.click_group = None;
                 self.frame_click = None;
-                if let Some(c) = CornerDrag::hit_frames(cx, ev, true, &self.frame_anchors(cx))
+                self.corner_frame_before = None;
+                let frame_picks = self.frame_anchors(cx);
+                if let Some(c) = CornerDrag::hit_frames(cx, ev, true, &frame_picks)
                     && !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w)))
                 {
+                    self.corner_frame_before = Some(frame_picks.into_iter().map(|(id, refs)| (id, refs.into_iter().collect())).collect());
                     self.state = State::Corner(c);
                     return vec![];
                 }
@@ -2255,7 +2264,9 @@ impl DirectSelectionTool {
     }
     fn release_corner(&mut self, cx: &ToolContext, corner: CornerDrag) -> Vec<Action> {
         self.state = State::Idle;
+        self.corner_frame_before = None;
         if corner.adjusting() {
+            self.frame.clear();
             self.pending_frame_sources = corner.frame_sources();
         } else {
             let frames = corner.frame_anchors(cx.doc);
@@ -2289,7 +2300,7 @@ impl DirectSelectionTool {
             State::TypeArea { corners, .. } if began => corners.clone(),
             _ => BTreeMap::new(),
         };
-        self.pending_frame_sources = corners;
+        self.pending_frame_sources = if frame { corners } else { BTreeMap::new() };
         self.state = State::Idle;
         self.guides.clear();
         (self.anchor_snap, self.copy_snap, self.move_snap) = (None, None, None);
