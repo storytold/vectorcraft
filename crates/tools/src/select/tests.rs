@@ -2347,8 +2347,9 @@ fn handle_drag_lands_what_it_moves_on_the_grid() {
     // The bottom-right corner, dragged to (213, 204), lands on (216, 207).
     let r = drag((200.0, 200.0), (213.0, 204.0), none);
     assert!(near(r, Rect::new(100.0, 100.0, 216.0, 207.0)), "{r:?}");
-    // Shift: the corner, at (213, 213) in proportion, lands on (216, 216), still square.
-    let r = drag((200.0, 200.0), (213.0, 204.0), Mods { shift: true, ..none });
+    // Shift: the corner, at (212, 212) on its diagonal nearest the pointer, lands on (216, 216),
+    // still square.
+    let r = drag((200.0, 200.0), (213.0, 211.0), Mods { shift: true, ..none });
     assert!(near(r, Rect::new(100.0, 100.0, 216.0, 216.0)), "{r:?}");
     // Alt: the right side lands on 216 and the left side mirrors it about the center.
     let r = drag((200.0, 150.0), (213.0, 150.0), Mods { alt: true, ..none });
