@@ -840,6 +840,9 @@ fn the_add_tool_menu_adds_and_removes_commands() {
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     app.run("toolbar.addCommand", json!({"command": "object.group", "toolbar": "Mine"})).unwrap();
     let id = crate::custom_toolbars::find(&app.ui, "Mine").unwrap().id;
+    // A pass that draws only the palette's text, before the menu opens: a menu left out of a pass opens again without
+    // its submenu, and the pointer resting on the submenu's row does not open it a second time.
+    let clean_up = in_pass(&mut app, &ctx, |app, ui| crate::palette::button_text(app, ui, "object.path.cleanUp")).expect("Clean Up's result").name;
     // The menu's items called `name`, top first: inside the menu, the Add Tool… node larger than the + button.
     let items = |nodes: &Nodes, name: &str| -> Vec<Rect> {
         let menu = named(nodes, ADD).into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).expect("the menu is open");
@@ -861,8 +864,7 @@ fn the_add_tool_menu_adds_and_removes_commands() {
     let row = items(&nodes, "Add Command");
     assert_eq!(row.len(), 1, "the Add Command row");
     let nodes = click(&mut app, &ctx, 1.0, row[0].center());
-    let name = in_pass(&mut app, &ctx, |app, ui| crate::palette::button_text(app, ui, "object.path.cleanUp")).expect("Clean Up's result").name;
-    let at = named(&nodes, &name).first().copied().unwrap_or_else(|| panic!("{name} is listed"));
+    let at = named(&nodes, &clean_up).first().copied().unwrap_or_else(|| panic!("{clean_up} is listed"));
     click(&mut app, &ctx, 2.0, at.center());
     assert_eq!(mine_commands(&app), ["object.group", "object.path.cleanUp"], "added at the end");
     let pen = in_pass(&mut app, &ctx, |app, ui| crate::palette::command_matches(app, ui, "pen", 30));
