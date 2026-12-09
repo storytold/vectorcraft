@@ -44,6 +44,38 @@ fn standard_svg_open_keeps_preserved_editing_document_size() {
     let result = opened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
     assert_eq!(result["restored"], true, "{result}");
     assert_eq!(opened.doc().unwrap().doc.artboards[0].rect.width(), 96.0);
+    // Turning Preserve Editing off must use physical dimensions despite the old saved true.
+    let rect = opened.doc().unwrap().doc.artboards[0].rect;
+    opened.execute("document.save", &json!({"svg": {"preserveEditing": false}})).unwrap();
+    let mut reopened = Session::new();
+    let result = reopened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+    assert_eq!(result["restored"], false, "{result}");
+    assert_eq!(reopened.doc().unwrap().doc.artboards[0].rect, rect);
+}
+
+#[test]
+fn pathless_standard_svg_save_as_keeps_geometry_on_reopen() {
+    let folder = Folder::new("pathless-save-sizing");
+    let source = r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+    let mut session = Session::new();
+    session
+        .execute(
+            "document.open",
+            &json!({"name": "source.svg", "dataBase64": vectorcraft_format::base64_encode(source.as_bytes()), "svgSizing": "standard"}),
+        )
+        .unwrap();
+    let state = session.doc().unwrap();
+    let rect = state.doc.artboards[0].rect;
+    assert_eq!(rect.width(), 72.0);
+    assert!(state.path.is_none() && state.save_options.is_empty(), "Open leaves the untitled document's native Save options alone");
+    let native = session.execute("document.save", &json!({})).unwrap();
+    assert_eq!(native["format"], "vectorcraft", "{native}");
+    let path = folder.file("saved.svg");
+    session.execute("file.saveAs", &json!({"path": path, "svg": {"decimals": 2}})).unwrap();
+    let mut reopened = Session::new();
+    let result = reopened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+    assert_eq!(result["restored"], false, "{result}");
+    assert_eq!(reopened.doc().unwrap().doc.artboards[0].rect, rect);
 }
 
 /// Ordinary Save writes Standard's converted size in points; repeated opens and Reverts

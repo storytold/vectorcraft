@@ -1083,10 +1083,12 @@ fn open_loaded(
     if let Some(pdf) = native_pdf_compatible {
         st.save_options.insert("pdfCompatible".into(), json!(pdf));
     }
+    if matches!(format.id, "svg" | "svgz") {
+        st.svg_open_sizing = opts.svg_sizing;
+    }
     if saves_back {
         st.format = format.id;
         if matches!(format.id, "svg" | "svgz") {
-            st.svg_open_sizing = opts.svg_sizing;
             if restored {
                 // An SVG reopened as the full document keeps Preserve Editing (#3867).
                 st.save_options.insert("preserveEditing".into(), json!(true));

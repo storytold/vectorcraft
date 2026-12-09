@@ -302,15 +302,12 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let mut options = if from_memory { remembered_save_options(st) } else { given };
     // A plain Standard-open document defaults to physical sizing even when remembered
     // presentation options are reset. Explicit sizing choices override that default.
-    if st.path.is_some()
-        && is_svg(format)
-        && matches!(st.format, "svg" | "svgz")
+    if is_svg(format)
         && st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
         && st.doc.units.svg_unit().is_none()
         && !options.contains_key("units")
         && options.get("responsive").and_then(Value::as_bool) != Some(true)
         && options.get("preserveEditing").and_then(Value::as_bool) != Some(true)
-        && st.save_options.get("preserveEditing").and_then(Value::as_bool) != Some(true)
     {
         options.insert("units".into(), json!("pt"));
     }

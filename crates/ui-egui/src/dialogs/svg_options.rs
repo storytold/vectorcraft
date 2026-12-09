@@ -107,14 +107,27 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>
         .active()
         .filter(|st| mode != Mode::Export && matches!(st.format, "svg" | "svgz"))
         .map(|st| Value::Object(vectorcraft_engine::cmd::fileio::remembered_save_options(st)));
-    for last in [&app.ui.svg_options].into_iter().chain(saved.as_ref()) {
-        if let Some(o) = last.as_object() {
-            fields.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
+    if let Some(o) = app.ui.svg_options.as_object() {
+        fields.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     if mode != Mode::Export && saved.as_ref().unwrap_or(&app.ui.svg_options).get("units").is_none() {
         // A document's legacy SVG options must not inherit Pixels from the last export.
         fields.insert("units".into(), json!("document"));
+    }
+    // A prior export's Responsive or Pixels settings must not become this document's save defaults.
+    if mode != Mode::Export
+        && let Some(st) = app.session.active().filter(|st| st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard)
+    {
+        if saved.as_ref().and_then(|o| o.get("responsive")).is_none() {
+            fields.insert("responsive".into(), json!(false));
+        }
+        if saved.as_ref().and_then(|o| o.get("units")).is_none() {
+            let unit = if st.doc.units.svg_unit().is_none() { "pt" } else { "document" };
+            fields.insert("units".into(), json!(unit));
+        }
+    }
+    if let Some(Value::Object(o)) = saved {
+        fields.extend(o);
     }
     fields.insert("allArtboards".into(), json!(true));
     fields.insert("range".into(), json!(""));
@@ -722,26 +735,34 @@ mod tests {
     #[test]
     fn standard_open_svg_save_options_keep_physical_size_after_a_responsive_export() {
         for mode in [Mode::Save, Mode::SaveCopy] {
-            let (mut app, written) = app();
-            let source = std::env::temp_dir().join("vc-standard-source.svg").to_string_lossy().replace('\\', "/");
-            let path = std::env::temp_dir().join("vc-standard-saved.svg").to_string_lossy().replace('\\', "/");
-            let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
-            vectorcraft_engine::cmd::fileio::open_bytes_with(&mut app.session, &source, svg, Some(source.clone()), &json!({"svgSizing": "standard"}))
+            for pathless in [false, true] {
+                let (mut app, written) = app();
+                let source = std::env::temp_dir().join("vc-standard-source.svg").to_string_lossy().replace('\\', "/");
+                let path = std::env::temp_dir().join("vc-standard-saved.svg").to_string_lossy().replace('\\', "/");
+                let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+                vectorcraft_engine::cmd::fileio::open_bytes_with(
+                    &mut app.session,
+                    &source,
+                    svg,
+                    (!pathless).then(|| source.clone()),
+                    &json!({"svgSizing": "standard"}),
+                )
                 .unwrap();
-            app.ui.svg_options = json!({"responsive": true, "units": "px"});
-            start(&mut app, mode, &path, false);
-            assert_eq!(fields(&app).bool("responsive"), Some(false));
-            assert_eq!(fields(&app).text("units"), Some("pt"));
-            confirm(&mut app);
-            let bytes = text(&written, 0);
-            let (doc, _, _) = vectorcraft_svg::import_finding_with_sizing(
-                &bytes,
-                &Default::default(),
-                &Default::default(),
-                vectorcraft_svg::ImportSizing::Standard,
-            )
-            .unwrap();
-            assert_eq!(doc.artboards[0].rect.width(), 72.0);
+                app.ui.svg_options = json!({"responsive": true, "units": "px"});
+                start(&mut app, mode, &path, false);
+                assert_eq!(fields(&app).bool("responsive"), Some(false));
+                assert_eq!(fields(&app).text("units"), Some("pt"));
+                confirm(&mut app);
+                let bytes = text(&written, 0);
+                let (doc, _, _) = vectorcraft_svg::import_finding_with_sizing(
+                    &bytes,
+                    &Default::default(),
+                    &Default::default(),
+                    vectorcraft_svg::ImportSizing::Standard,
+                )
+                .unwrap();
+                assert_eq!(doc.artboards[0].rect.width(), 72.0);
+            }
         }
     }
 
