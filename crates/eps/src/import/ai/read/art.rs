@@ -568,13 +568,18 @@ impl<'a> Reader<'a> {
             return Ok(());
         };
         let opacity = opacity.filter(|_| alpha_len > 0);
-        // An image in one ink's Separation space (`XC`): its samples are the ink's tints, the most
-        // at 100 % (255, or a set bit). It comes in as a grayscale image of them, black at 100 %,
-        // that the ink colorizes, as a Separation image opens from a PDF; its alpha channel
-        // becomes its opacity mask.
+        // An image in one ink's Separation space (`XC`) comes in as a grayscale image of the ink,
+        // black at 100 %, that the ink colorizes, as a Separation image opens from a PDF; its alpha
+        // channel becomes its opacity mask. The number in ImageMask's place says how its samples
+        // read. In the files seen so far it is 2 or 3 after `XC`. With 2 a sample is the gray the ink
+        // shows, 0 at 100 % (the PDF part's Separation image of the same art holds 255 minus each
+        // sample), so it's kept as it is. With 3 it is the ink's tint, 255 (or a set bit) at 100 %
+        // (the PDF part's image holds the same bytes), so it's inverted. Any other number reads as
+        // gray, as a one-channel image does.
         let ink = if channels == 1 && !image_mask { self.raster.as_mut().and_then(|r| r.ink.take()) } else { None };
+        let tints = rest.first() == Some(&3.0);
         let inverted;
-        let samples = if ink.is_some() {
+        let samples = if ink.is_some() && tints {
             inverted = samples.iter().map(|b| !b).collect::<Vec<u8>>();
             inverted.as_slice()
         } else {
@@ -658,7 +663,7 @@ impl<'a> Reader<'a> {
     /// A one-channel image (`samples` of `bits` bits, `row` bytes a row) as a grayscale image
     /// colorized with `paint`: a 1-bit gray image whose ImageMask is 1, with the fill color (its 0
     /// bits, which open black with ImageMask 0, take that color, and its 1 bits are transparent; a
-    /// fill that isn't a solid color colorizes it black), or an ink's tints, inverted, with the ink.
+    /// fill that isn't a solid color colorizes it black), or an ink's gray levels with the ink.
     fn colorized_raster(
         &mut self,
         samples: &[u8],
