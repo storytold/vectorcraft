@@ -4151,6 +4151,7 @@ fn pencil_strokes_ease_into_ends_snapped_to_the_grid() {
     let on_grid = |v: f64| (v / step - (v / step).round()).abs() < 1e-9;
     let (first, last) = (out[0], out[out.len() - 1]);
     assert!(on_grid(first.0) && on_grid(first.1) && on_grid(last.0) && on_grid(last.1), "ends on the grid: {first:?} {last:?}");
+    assert_eq!(out.len(), pts.len(), "a point for each sample: {out:?}");
     assert!(out.windows(2).all(|w| w[1].0 > w[0].0), "no hook: the stroke keeps running forward {out:?}");
     // Halfway along, the hand's points as drawn.
     let mid = out[out.len() / 2];
@@ -4171,6 +4172,7 @@ fn a_short_eased_stroke_ends_without_a_step_back() {
     let acts = drag(&mut t, &cx, &[(51.0, 100.0), (200.0, 100.0), (200.0, 100.0)], Mods::default());
     let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
     let xs: Vec<f64> = v["points"].as_array().unwrap().iter().map(|q| q[0].as_f64().unwrap()).collect();
+    assert_eq!(xs.len(), 2, "a point for each sample: {xs:?}");
     assert!(xs.windows(2).all(|w| w[1] > w[0]), "no step back: {xs:?}");
     assert_eq!((xs.first().copied(), xs.last().copied()), (Some(100.0), Some(200.0)), "{xs:?}");
 }
@@ -4218,6 +4220,7 @@ fn a_stroke_eased_from_both_ends_at_once_keeps_running_forward() {
         let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
         let out: Vec<(f64, f64)> = v["points"].as_array().unwrap().iter().map(|q| (q[0].as_f64().unwrap(), q[1].as_f64().unwrap())).collect();
         assert_eq!((out.first().copied(), out.last().copied()), (Some((100.0, 200.0)), Some((200.0, 200.0))), "{out:?}");
+        assert_eq!(out.len(), raw.len(), "a point for each sample: {out:?}");
         assert!(out.windows(2).all(|w| w[1].0 > w[0].0), "x keeps increasing: {out:?}");
     }
 }
@@ -4238,6 +4241,7 @@ fn a_stroke_to_an_end_on_the_grid_does_not_step_back_at_the_end() {
     let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
     let xs: Vec<f64> = v["points"].as_array().unwrap().iter().map(|q| q[0].as_f64().unwrap()).collect();
     assert_eq!((xs.first().copied(), xs.last().copied()), (Some(100.0), Some(200.0)), "{xs:?}");
+    assert_eq!(xs.len(), 4, "a point for each sample: {xs:?}");
     assert!(xs.windows(2).all(|w| w[1] > w[0]), "x keeps increasing: {xs:?}");
 }
 
