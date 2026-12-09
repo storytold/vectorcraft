@@ -485,12 +485,28 @@ impl Tool for ArtboardTool {
                 }
                 self.drag = Some(Drag::Resize { index, handle, rect, grab, began: true });
                 let proportional = m.shift || self.scale_art;
-                let scale = if proportional && handle.is_corner() && (cx.snaps_to_pixel(PixelOp::Scaling) || cx.snap_to_grid) {
+                let scale = if proportional && handle.is_corner() {
                     let scale = scale_for_drag(rect, handle, p + grab, proportional, m.alt);
                     let bounds = OrientedBox { rect, angle: 0.0 };
-                    let (scale, guides) = PointSnap::scaling(cx, Targets::default).snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
-                    self.guides = guides;
-                    scale
+                    self.guides.clear();
+                    if cx.snaps_to_pixel(PixelOp::Scaling) || cx.snap_to_grid {
+                        let (scale, guides) = PointSnap::scaling(cx, Targets::default).snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
+                        self.guides = guides;
+                        scale
+                    } else if let Some(t) = &self.targets {
+                        let tol = cx.snap_tol();
+                        let (snapped, guides) = t.snap_scale(&bounds, handle, scale, proportional, m.alt, tol);
+                        let (snapped, guides) = if guides.is_empty() && snapped == scale && cx.doc.setup.has_bleed() {
+                            let bleed = Some((cx.doc.setup.bleed_rect(rect), true));
+                            t.snap_scale_edges(&bounds, bleed, handle, scale, proportional, m.alt, tol)
+                        } else {
+                            (snapped, guides)
+                        };
+                        self.guides = guides;
+                        snapped
+                    } else {
+                        scale
+                    }
                 } else {
                     let h = self.snap_handle(cx, p + grab, bleed_offset(cx, rect, handle));
                     scale_for_drag(rect, handle, h, proportional, m.alt)
