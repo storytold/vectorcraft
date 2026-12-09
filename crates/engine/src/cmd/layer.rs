@@ -1003,7 +1003,11 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "node.move";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
-    let parent = object_param(p, "parent", C)?;
+    // A null `parent` moves the node to the top level, as the params text says.
+    let parent = match p.get("parent") {
+        Some(Value::Null) => None,
+        _ => object_param(p, "parent", C)?,
+    };
     let index = p.get("index").and_then(Value::as_u64).map_or(usize::MAX, index);
     let d = &s.doc()?.doc;
     let n = d.node(id).ok_or(EngineError::NoNode(id))?;

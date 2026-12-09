@@ -978,6 +978,17 @@ fn a_null_on_layer_draws_normally_outside_an_isolated_group() {
     assert_eq!(d.isolation, Some(crate::NodeId(g)), "isolation mode stays on");
 }
 
+/// A null `parent` moves a nested layer to the top level.
+#[test]
+fn a_null_parent_moves_a_nested_layer_to_the_top_level() {
+    let (mut s, _) = square();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let sub = s.execute("layer.newSublayer", &json!({"name": "Sub"})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(crate::NodeId(sub)), Some(layer));
+    s.execute("node.move", &json!({"id": sub, "parent": null, "index": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(crate::NodeId(sub)), None);
+}
+
 /// A saved step recorded with an explicit null, as older versions accepted it, still plays: the
 /// null reads as the key left out, alone and as a step of a batch.
 #[test]
