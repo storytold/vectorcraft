@@ -145,7 +145,7 @@ fn placed(n: &Arc<Node>, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Mo
             if let Some(after) = placed(c, at, &mut vec![], &mut key_moves) {
                 if !key_moves.is_empty() {
                     let remapped = crate::blend::moved_start(c, &after, start as usize, |p, i| {
-                        key_moves.get(p).map_or(i, |&(from, to)| moved_index(i, from, to))
+                        key_moves.get(p).map_or(i, |&(from, to)| child_index_after_move(i, from, to))
                     });
                     starts.push((i, u32::try_from(remapped).unwrap_or(start)));
                 }
@@ -301,7 +301,7 @@ fn moved_path(path: &[u32], moves: &Moves) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::with_capacity(path.len());
     for &i in path {
         let i = match moves.get(&out) {
-            Some(&(from, to)) => u32::try_from(moved_index(i as usize, from, to)).unwrap_or(i),
+            Some(&(from, to)) => u32::try_from(child_index_after_move(i as usize, from, to)).unwrap_or(i),
             None => i,
         };
         out.push(i);
@@ -310,7 +310,7 @@ fn moved_path(path: &[u32], moves: &Moves) -> Vec<u32> {
 }
 
 /// Where the member at index `i` goes when the member at `from` moves to `to`.
-fn moved_index(i: usize, from: usize, to: usize) -> usize {
+pub fn child_index_after_move(i: usize, from: usize, to: usize) -> usize {
     if i == from {
         return to;
     }
@@ -381,9 +381,9 @@ mod tests {
     #[test]
     fn moved_index_follows_one_member_moving() {
         // [a, b, c, d]: b to the top, then back first.
-        assert_eq!((0..4).map(|i| moved_index(i, 1, 3)).collect::<Vec<_>>(), [0, 3, 1, 2]);
-        assert_eq!((0..4).map(|i| moved_index(i, 3, 0)).collect::<Vec<_>>(), [1, 2, 3, 0]);
-        assert_eq!((0..3).map(|i| moved_index(i, 1, 1)).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!((0..4).map(|i| child_index_after_move(i, 1, 3)).collect::<Vec<_>>(), [0, 3, 1, 2]);
+        assert_eq!((0..4).map(|i| child_index_after_move(i, 3, 0)).collect::<Vec<_>>(), [1, 2, 3, 0]);
+        assert_eq!((0..3).map(|i| child_index_after_move(i, 1, 1)).collect::<Vec<_>>(), [0, 1, 2]);
     }
 
     #[test]
