@@ -1161,6 +1161,10 @@ impl Tool for DirectSelectionTool {
             self.handles_revision = cx.revision;
         }
     }
+    fn pointer_cmd_released(&mut self) {
+        self.cmd.release();
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         self.bracket_hover = (ev.kind == PointerKind::Move).then_some(ev.pos);
         // The session takes Cmd/Ctrl off the press it lends the tool for, while the drags after it

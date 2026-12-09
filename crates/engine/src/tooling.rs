@@ -1471,6 +1471,13 @@ impl Session {
         self.pointer_held
     }
 
+    /// Records the Cmd/Ctrl release during a held pointer gesture without moving the tool.
+    pub fn pointer_cmd_released(&mut self) {
+        if self.pointer_held {
+            self.tool.pointer_cmd_released();
+        }
+    }
+
     /// What the Info panel shows for the active tool as it is now
     /// ([`vectorcraft_tools::Tool::readout`]), in the view of the last pointer event.
     pub fn tool_readout(&mut self) -> Option<vectorcraft_tools::Readout> {

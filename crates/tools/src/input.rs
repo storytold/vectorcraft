@@ -74,10 +74,14 @@ impl PressCmd {
     pub(crate) fn note(&mut self, ev: &PointerEvent) {
         if ev.kind == PointerKind::Down {
             self.held = ev.mods.cmd || self.lent;
-        } else {
-            self.lent &= ev.mods.cmd;
-            self.held &= ev.mods.cmd;
+        } else if !ev.mods.cmd {
+            self.release();
         }
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.lent = false;
+        self.held = false;
     }
 
     /// Whether a drag with `mods` goes without snapping: Cmd/Ctrl is down, pressed after the press.

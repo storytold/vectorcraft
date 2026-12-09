@@ -4626,6 +4626,58 @@ fn art_moved_off_the_canvas_resumes_when_the_pointer_returns() {
     assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "one move, one undo step");
 }
 
+#[test]
+fn cmd_released_while_carrying_art_suspends_snapping_when_pressed_again() {
+    use egui::{Event, Modifiers};
+
+    for outside_frames in [
+        vec![],
+        vec![vec![Event::ModifiersChanged(Modifiers::NONE)], vec![Event::ModifiersChanged(Modifiers::COMMAND)]],
+        vec![vec![Event::ModifiersChanged(Modifiers::NONE), Event::ModifiersChanged(Modifiers::COMMAND)]],
+    ] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let guide_x = 173.4;
+        app.run("guide.add", json!({"pos": guide_x, "vertical": true})).unwrap();
+        app.select_tool("directSelection");
+        app.ui.task_bar = false;
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+
+        let view = app.canvas_view().unwrap();
+        let from = view.to_screen(Point::new(150.0, 150.0));
+        let near_guide = view.to_screen(Point::new(172.0, 150.0));
+        let outside = pos2(view.rect.right() + 50.0, view.rect.center().y);
+        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::COMMAND };
+        let left = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
+
+        frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::PointerMoved(from), button(from, true)]);
+        assert_eq!(app.session.tool_id(), "selection", "Cmd/Ctrl lends Selection");
+        frame(&mut app, &ctx, vec![Event::PointerMoved(near_guide)]);
+        let snapped = left(&app);
+        assert!((snapped + 50.0 - guide_x).abs() < 0.001, "the drag starts with snapping");
+        frame(&mut app, &ctx, vec![Event::PointerMoved(outside)]);
+        assert_eq!(carried(&ctx), Some(vec![vectorcraft_doc::NodeId(id)]));
+
+        let release_cmd = !outside_frames.is_empty();
+        for events in outside_frames {
+            frame(&mut app, &ctx, events);
+        }
+        assert_eq!(left(&app), snapped, "modifier changes while carrying preserve the preview");
+
+        frame(&mut app, &ctx, vec![Event::PointerMoved(near_guide)]);
+        let returned = left(&app);
+        if release_cmd {
+            assert!(returned < snapped - 1.0, "Cmd/Ctrl pressed again suspends snapping: {returned}");
+        } else {
+            assert_eq!(returned, snapped, "continuously held Cmd/Ctrl keeps snapping");
+        }
+        frame(&mut app, &ctx, vec![button(near_guide, false)]);
+    }
+}
+
 // One frame of the canvas as the app runs it, with Escape taken last in the pass; the commands the
 /// frame's keys fired then run, as the next frame's input takes them first.
 fn typing_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {

@@ -1230,6 +1230,10 @@ impl Tool for SelectionTool {
         self.pressed_behind = None;
     }
 
+    fn pointer_cmd_released(&mut self) {
+        self.cmd.release();
+    }
+
     /// A press takes the selection's widgets, a ruler guide, a selected object's centre point or
     /// the art; the drags then move, scale, rotate, marquee or drag what it took.
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
