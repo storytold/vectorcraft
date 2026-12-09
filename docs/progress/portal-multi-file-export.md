@@ -1,0 +1,1 @@
+In a Flatpak sandbox, an export that writes files beside the one the save panel answered (Use Artboards exports, EPS saves with a file per artboard, linked images, Save for Web pages with images) is refused with an error before any file is written, instead of leaving only a hidden `.xdp-` temporary file in the folder (#10222). Headline numbers unchanged.
