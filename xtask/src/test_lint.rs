@@ -2677,15 +2677,7 @@ fn bound_at(body: &[u8], name: &[u8], pos: usize) -> bool {
 fn let_binding(body: &[u8], name: &[u8], pos: usize) -> Option<usize> {
     words(body, b"let", 0, pos).into_iter().rev().find(|&at| {
         let start = at + 3;
-        let mut end = start;
-        while end < body.len() {
-            if matches!(body[end], b'=' | b';')
-                || (body[end..].starts_with(b"else") && !is_ident(body[end - 1]) && !body.get(end + 4).copied().is_some_and(is_ident))
-            {
-                break;
-            }
-            end = if matches!(body[end], b'(' | b'[' | b'{') { matching(body, end).map_or(body.len(), |close| close + 1) } else { end + 1 };
-        }
+        let end = let_pattern_end(body, start);
         if !pattern_binds(body, name, start, end) {
             return false;
         }
@@ -2697,6 +2689,19 @@ fn let_binding(body: &[u8], name: &[u8], pos: usize) -> Option<usize> {
         }
         statement_end(body, at) < pos && pos < block_close(body, at)
     })
+}
+
+/// The end of the `let` pattern that starts at `end`: its `=`, its `;` or its `else`.
+fn let_pattern_end(body: &[u8], mut end: usize) -> usize {
+    while end < body.len() {
+        if matches!(body[end], b'=' | b';')
+            || (body[end..].starts_with(b"else") && !is_ident(body[end - 1]) && !body.get(end + 4).copied().is_some_and(is_ident))
+        {
+            break;
+        }
+        end = if matches!(body[end], b'(' | b'[' | b'{') { matching(body, end).map_or(body.len(), |close| close + 1) } else { end + 1 };
+    }
+    end
 }
 
 /// Whether the `let` pattern in `body[start..end]` binds `name`: not in its type annotation
@@ -7106,43 +7111,64 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
     if file.regions.is_empty() {
         return vec![];
     }
-    let m = &file.m;
+    let assertions: Vec<_> = macro_calls(&file.m, 0, file.m.len()).into_iter().filter(|a| is_assert_macro(&a.name)).collect();
+    // Failure messages run only after the assertion fails.
+    let mut masked = std::borrow::Cow::Borrowed(file.m.as_slice());
+    for a in &assertions {
+        let checked = guard_arg_count(&a.name);
+        if checked > 0
+            && let Some(&(from, _)) = a.args.get(checked)
+            && let Some(&(_, to)) = a.args.last()
+        {
+            blank(masked.to_mut(), from, to);
+        }
+    }
+    let m = masked.as_ref();
+    let time_modules = time_module_imports(m);
+    let tokio_path = |at| tokio_instant_path(m, at, &time_modules);
     let tokio_instant = imports_instant(m, false);
-    let elapsed = !imports_instant(m, true) && !words(m, b"Instant", 0, m.len()).into_iter().any(|at| tokio_instant_path(&m[..at]));
+    let elapsed = !imports_instant(m, true) && !words(m, b"Instant", 0, m.len()).into_iter().any(tokio_path);
     // The bodies of the functions in test code, for the locals an assertion reads.
     let bodies: Vec<(usize, usize)> = words(m, b"fn", 0, m.len())
         .into_iter()
         .filter(|&at| in_regions(&file.regions, at))
         .filter_map(|at| item_at(m, at).map(|(_, _, open, close)| (open, close)))
         .collect();
-    macro_calls(m, 0, m.len())
+    let patterns: Vec<_> = words(m, b"let", 0, m.len()).into_iter().map(|at| (at + 3, let_pattern_end(m, at + 3))).collect();
+    assertions
         .into_iter()
-        .filter(|a| is_assert_macro(&a.name) && in_regions(&file.regions, a.at))
+        .filter(|a| m[a.at] != b' ' && in_regions(&file.regions, a.at))
         .filter_map(|a| {
-            // Failure messages run only after the assertion failed.
             let checked = &a.args[..guard_arg_count(&a.name).max(1).min(a.args.len())];
             let &(last_from, last_to) = checked.last()?;
             let body = bodies.iter().filter(|&&(open, close)| open < a.at && a.at < close).max_by_key(|&&(open, _)| open);
             let bindings = body.map_or_else(Vec::new, |&(open, close)| value_bindings(m, open, close, a.at));
             let visible =
                 |name: &str, decl, at| body.is_some_and(|&(open, close)| shadow_binding(&m[open..=close], name, at - open) == Some(decl - open));
-            let reads = |f, t| reads_clock(m, f, t, tokio_instant, elapsed);
-            let clock_lets: Vec<_> = bound_locals(m, &bindings, &reads, &visible)
+            let reads = |f, t| reads_clock(m, f, t, tokio_instant, elapsed, &tokio_path);
+            let reads_local = |name: &str, decl, from, to| names_local(m, name.as_bytes(), from, to, &patterns, |at| visible(name, decl, at));
+            let clock_lets: Vec<_> = bound_locals(m, &bindings, &reads, &reads_local)
                 .into_iter()
-                .filter(|(name, decl, _)| checked.iter().any(|&(f, t)| names_local(m, name.as_bytes(), f, t)) && visible(name, *decl, a.at))
+                .filter(|(name, decl, _)| checked.iter().any(|&(f, t)| reads_local(name, *decl, f, t)))
                 .flat_map(|(_, _, spans)| spans)
                 .collect();
-            let (note, lets) = if !clock_lets.is_empty() || checked.iter().any(|&(f, t)| reads(f, t)) {
-                (format!("{}! compares a clock reading", a.name), clock_lets)
+            let (note, lets, attr) = if !clock_lets.is_empty() || checked.iter().any(|&(f, t)| reads(f, t)) {
+                (format!("{}! compares a clock reading", a.name), clock_lets, None)
             } else {
-                let paused = body.is_some_and(|&(open, _)| file.tests.iter().any(|t| t.open == open && starts_paused(m, t)));
-                (format!("{}! passes when a wait times out", a.name), timeout_sources(m, &a, checked, &bindings, &visible, paused)?)
+                let attr = body.and_then(|&(open, _)| file.tests.iter().find(|t| t.open == open)).and_then(|t| tokio_test_attr(m, t));
+                let paused = attr.is_some_and(|(from, to)| starts_paused(&m[from + 2..to]));
+                let lets = timeout_sources(m, &a, checked, &bindings, &visible, paused)?;
+                let attr = attr.filter(|_| !paused && timeout_sources(m, &a, checked, &bindings, &visible, true).is_none());
+                (format!("{}! passes when a wait times out", a.name), lets, attr)
             };
             let mut hit = file.hit(a.at, Rule::WallClock, file.test_at(a.at), note);
             let end = last_from + m[last_from..last_to].trim_ascii_end().len();
             hit.last = hit.last.max(file.lines.of(end.saturating_sub(1)));
             // An edit to a `let` the assertion reads, through a chain of locals, can make it read the clock.
             for (from, to) in lets {
+                hit.gates.extend(file.lines.of(from)..=file.lines.of(to));
+            }
+            if let Some((from, to)) = attr {
                 hit.gates.extend(file.lines.of(from)..=file.lines.of(to));
             }
             hit.gates.sort_unstable();
@@ -7152,68 +7178,109 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
         .collect()
 }
 
-/// Whether the test's attributes include `#[tokio::test(…, start_paused = true, …)]`, which runs it
-/// on tokio's paused clock.
-fn starts_paused(m: &[u8], test: &TestFn) -> bool {
+/// The test's `#[tokio::test…]` attribute, from its `#` to its `]`.
+fn tokio_test_attr(m: &[u8], test: &TestFn) -> Option<(usize, usize)> {
     let mut at = test.attr;
     while at < test.fn_at && m[at..].starts_with(b"#[") {
-        let Some(end) = matching(m, at + 1).filter(|&end| end < test.fn_at) else { return false };
+        let end = matching(m, at + 1).filter(|&end| end < test.fn_at)?;
         let attr = &m[at + 2..end];
-        if let Some(open) = attr.iter().position(|&c| c == b'(')
-            && matches!(norm(&attr[..open]).as_str(), "tokio::test" | "::tokio::test")
-            && let Some(close) = matching(attr, open)
-            && split_args(attr, open + 1, close).into_iter().any(|(f, t)| norm(&attr[f..t]) == "start_paused=true")
-        {
-            return true;
+        let path = attr.split(|&c| c == b'(').next().unwrap_or_default();
+        if matches!(norm(path).as_str(), "tokio::test" | "::tokio::test") {
+            return Some((at, end));
         }
         at = skip_ws(m, end + 1);
     }
-    false
+    None
+}
+
+/// Whether `#[tokio::test(…, start_paused = true, …)]` runs the test on Tokio's paused clock.
+fn starts_paused(attr: &[u8]) -> bool {
+    attr.iter().position(|&c| c == b'(').is_some_and(|open| {
+        matching(attr, open).is_some_and(|close| split_args(attr, open + 1, close).into_iter().any(|(f, t)| norm(&attr[f..t]) == "start_paused=true"))
+    })
 }
 
 /// Whether `m[from..to]` compares a clock reading ([`clock_reads`], [`compared`]).
-fn reads_clock(m: &[u8], from: usize, to: usize, tokio_instant: bool, elapsed: bool) -> bool {
-    clock_reads(m, from, to, tokio_instant, elapsed).into_iter().any(|p| compared(m, from, p))
+fn reads_clock(m: &[u8], from: usize, to: usize, tokio_instant: bool, elapsed: bool, tokio_path: &dyn Fn(usize) -> bool) -> bool {
+    clock_reads(m, from, to, tokio_instant, elapsed, tokio_path).into_iter().any(|p| compared(m, from, p))
 }
 
-/// Whether a `use` tree imports the named crate's `time::Instant`.
+/// Whether a `use` tree imports `tokio::time::Instant`.
 fn imports_instant(m: &[u8], aliases: bool) -> bool {
     let path = ["tokio", "time", "Instant"];
     words(m, b"use", 0, m.len()).into_iter().any(|at| {
         let end = statement_end(m, at);
         let tree = norm_words(&m[at + 3..end]);
-        imports_path(tree.strip_prefix("::").unwrap_or(&tree), &path, aliases)
+        imported_names(tree.strip_prefix("::").unwrap_or(&tree), &path).into_iter().any(|name| aliases || matches!(name, "Instant" | "*"))
     })
 }
 
-/// Whether a normalized use tree includes a path from the current prefix.
-fn imports_path(tree: &str, path: &[&str], aliases: bool) -> bool {
+/// The names a normalized use tree imports for `path`.
+fn imported_names<'a>(tree: &'a str, path: &[&'a str]) -> Vec<&'a str> {
     if let Some(group) = tree.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
-        return split_args(group.as_bytes(), 0, group.len()).into_iter().any(|(f, t)| imports_path(&group[f..t], path, aliases));
+        return split_args(group.as_bytes(), 0, group.len()).into_iter().flat_map(|(f, t)| imported_names(&group[f..t], path)).collect();
     }
     match path {
         [name] => {
-            tree == *name
-                || tree == "*"
-                || tree.strip_prefix(*name).and_then(|alias| alias.strip_prefix(" as ")).is_some_and(|alias| aliases || alias == *name)
+            if tree == *name || tree == "*" {
+                vec![tree]
+            } else if let Some(group) = tree.strip_prefix(*name).and_then(|tail| tail.strip_prefix("::")).filter(|tail| tail.starts_with('{')) {
+                imported_names(group, &["self"])
+                    .into_iter()
+                    .filter(|&imported| imported != "*")
+                    .map(|imported| if imported == "self" { *name } else { imported })
+                    .collect()
+            } else {
+                tree.strip_prefix(*name).and_then(|tail| tail.strip_prefix(" as ")).into_iter().collect()
+            }
         }
-        [name, rest @ ..] => tree.strip_prefix(*name).and_then(|tail| tail.strip_prefix("::")).is_some_and(|tail| imports_path(tail, rest, aliases)),
-        [] => false,
+        [name, rest @ ..] => {
+            tree.strip_prefix(*name).and_then(|tail| tail.strip_prefix("::")).map_or_else(Vec::new, |tail| imported_names(tail, rest))
+        }
+        [] => vec![],
     }
 }
 
-/// Whether the path before `Instant` ends in `tokio::time::`.
-fn tokio_instant_path(before: &[u8]) -> bool {
-    let Some(before) = before.trim_ascii_end().strip_suffix(b"::") else { return false };
-    let Some(before) = before.trim_ascii_end().strip_suffix(b"time") else { return false };
-    let Some(before) = before.trim_ascii_end().strip_suffix(b"::") else { return false };
-    before.trim_ascii_end().strip_suffix(b"tokio").is_some_and(|prefix| !prefix.last().copied().is_some_and(is_ident))
+/// A `use` of `tokio::time` or `std::time`: the name it imports the module as, the block it is
+/// visible in, and whether it is tokio's.
+struct TimeModule {
+    name: String,
+    open: usize,
+    close: usize,
+    tokio: bool,
+}
+
+/// The `use` declarations that import `tokio::time` or `std::time` as a module.
+fn time_module_imports(m: &[u8]) -> Vec<TimeModule> {
+    let mut imports = vec![];
+    for at in words(m, b"use", 0, m.len()) {
+        let tree = norm_words(&m[at + 3..statement_end(m, at)]);
+        let tree = tree.strip_prefix("::").unwrap_or(&tree);
+        for krate in ["tokio", "std"] {
+            for name in imported_names(tree, &[krate, "time"]).into_iter().filter(|name| *name != "*") {
+                let (open, close) = enclosing_block(m, at).and_then(|(open, _)| Some((open, matching(m, open)?))).unwrap_or((0, m.len()));
+                imports.push(TimeModule { name: name.to_owned(), open, close, tokio: krate == "tokio" });
+            }
+        }
+    }
+    imports
+}
+
+/// Whether `Instant` at `at` is qualified by `tokio::time` or its imported name.
+fn tokio_instant_path(m: &[u8], at: usize, imports: &[TimeModule]) -> bool {
+    let Some(path) = m[..at].trim_ascii_end().strip_suffix(b"::").map(<[u8]>::trim_ascii_end) else { return false };
+    let n = path.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let (head, name) = path.split_at(path.len() - n);
+    if let Some(owner) = head.trim_ascii_end().strip_suffix(b"::") {
+        return name == b"time" && owner.trim_ascii_end().strip_suffix(b"tokio").is_some_and(|prefix| !prefix.last().copied().is_some_and(is_ident));
+    }
+    imports.iter().filter(|i| i.open <= at && at < i.close && i.name.as_bytes() == name).max_by_key(|i| i.open).is_some_and(|i| i.tokio)
 }
 
 /// The offsets in `m[from..to]` of the calls that read the clock: `Instant::now()`,
 /// `SystemTime::now()` and `.elapsed()`. A difference of two times (`duration_since`) reads the
 /// clock only through one of these.
-fn clock_reads(m: &[u8], from: usize, to: usize, tokio_instant: bool, elapsed: bool) -> Vec<usize> {
+fn clock_reads(m: &[u8], from: usize, to: usize, tokio_instant: bool, elapsed: bool, tokio_path: &dyn Fn(usize) -> bool) -> Vec<usize> {
     calls_at(m, from, to)
         .into_iter()
         .filter(|(at, name, method)| {
@@ -7226,7 +7293,7 @@ fn clock_reads(m: &[u8], from: usize, to: usize, tokio_instant: bool, elapsed: b
                     CLOCK_TYPES.iter().any(|t| {
                         p.strip_suffix(*t).is_some_and(|prefix| {
                             !prefix.last().copied().is_some_and(is_ident)
-                                && (*t != b"Instant" || (!tokio_instant_path(prefix) && (!tokio_instant || prefix.trim_ascii_end().ends_with(b"::"))))
+                                && (*t != b"Instant" || (!tokio_path(prefix.len()) && (!tokio_instant || prefix.trim_ascii_end().ends_with(b"::"))))
                         })
                     })
                 })
@@ -7273,9 +7340,8 @@ fn turbofish_head(before: &[u8]) -> &[u8] {
     before
 }
 
-/// Whether `m[from..to]` names the local `name` where its value is compared ([`compared`]), not as
-/// a field, a path segment or a call.
-fn names_local(m: &[u8], name: &[u8], from: usize, to: usize) -> bool {
+/// Whether `m[from..to]` reads the visible local `name` where its value is compared ([`compared`]).
+fn names_local(m: &[u8], name: &[u8], from: usize, to: usize, patterns: &[(usize, usize)], visible: impl Fn(usize) -> bool) -> bool {
     words(m, name, from, to).into_iter().any(|p| {
         let before = m[..p].trim_ascii_end();
         let after = skip_ws(m, p + name.len());
@@ -7285,15 +7351,17 @@ fn names_local(m: &[u8], name: &[u8], from: usize, to: usize) -> bool {
             && !bang
             && m.get(after) != Some(&b'(')
             && !m[after..].starts_with(b"::")
+            && !patterns.iter().take_while(|&&(start, _)| start <= p).any(|&(_, end)| p < end)
             && compared(m, from, p)
+            && visible(p)
     })
 }
 
 /// A local's name, declaration offset and value source spans.
 type Bound = (String, usize, Vec<(usize, usize)>);
 
-/// The names in a pattern, with tuple positions for destructured names.
-type BindingNames = Vec<(String, Option<usize>)>;
+/// The names in a pattern, with the position and arity for each tuple binding.
+type BindingNames = Vec<(String, Option<(usize, usize)>)>;
 
 /// A statement's start, the names it binds, the offset of its value and its end.
 type ValueStatement = (usize, BindingNames, usize, usize);
@@ -7306,28 +7374,53 @@ fn bound_locals(
     m: &[u8],
     bindings: &[ValueBinding],
     reads: &dyn Fn(usize, usize) -> bool,
-    visible: &dyn Fn(&str, usize, usize) -> bool,
+    reads_local: &dyn Fn(&str, usize, usize, usize) -> bool,
 ) -> Vec<Bound> {
     let mut out: Vec<Bound> = vec![];
     for ((at, names, value, end), decl) in bindings {
-        let mut spans: Vec<_> = out
+        let tuple = if names.iter().any(|(_, pos)| pos.is_some()) { tuple_elements(m, *value, *end) } else { vec![] };
+        let next: Vec<_> = names
             .iter()
-            .filter(|(local, source, _)| names_local(m, local.as_bytes(), *value, *end) && visible(local, *source, *at))
-            .flat_map(|(_, _, spans)| spans.iter().copied())
+            .filter_map(|(name, pos)| {
+                let (from, to) = pos.filter(|&(_, len)| len == tuple.len()).and_then(|(i, _)| tuple.get(i).copied()).unwrap_or((*value, *end));
+                let mut spans: Vec<_> = out
+                    .iter()
+                    .filter(|(local, source, _)| reads_local(local, *source, from, to))
+                    .flat_map(|(_, _, spans)| spans.iter().copied())
+                    .collect();
+                if from == to || (spans.is_empty() && !reads(from, to)) {
+                    return None;
+                }
+                spans.push((*at, *end));
+                spans.sort_unstable();
+                spans.dedup();
+                Some((name.clone(), *decl, spans))
+            })
             .collect();
-        let bound = value < end && (reads(*value, *end) || !spans.is_empty());
         out.retain(|(local, source, _)| source != decl || !names.iter().any(|(name, _)| name == local));
-        if bound {
-            spans.push((*at, *end));
-            spans.sort_unstable();
-            spans.dedup();
-            out.extend(names.iter().map(|(name, _)| (name.clone(), *decl, spans.clone())));
-        }
+        out.extend(next);
     }
     out
 }
 
-/// Declarations and assignments before `to`, in statement order. A declaration without an
+/// The element spans of the tuple literal in `m[from..to]`, through grouping parentheses, else none.
+fn tuple_elements(m: &[u8], mut from: usize, mut to: usize) -> Vec<(usize, usize)> {
+    loop {
+        from = skip_ws(m, from).min(to);
+        to = from + m[from..to].trim_ascii_end().len();
+        if from >= to || m[from] != b'(' || matching(m, from) != Some(to - 1) {
+            return vec![];
+        }
+        from += 1;
+        to -= 1;
+        let parts = split_args(m, from, to);
+        if parts.len() != 1 || m[from..to].trim_ascii_end().ends_with(b",") {
+            return parts;
+        }
+    }
+}
+
+/// Declarations and assignments before `to`, in order of completion. A declaration without an
 /// initializer has an empty value span.
 fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBinding> {
     let body = &m[open..=close];
@@ -7357,7 +7450,7 @@ fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBi
         let decl = binding.0;
         (binding, decl)
     }));
-    out.sort_by_key(|&((at, ..), _)| at);
+    out.sort_by_key(|&((_, _, _, end), _)| end);
     out
 }
 
@@ -7374,14 +7467,14 @@ fn value_declarations(m: &[u8], open: usize, to: usize) -> Vec<(ValueStatement, 
         if !at_statement_start(m, at) || end >= to {
             continue;
         }
-        let eq =
-            (at + 3..end).find(|&i| m[i] == b'=' && m.get(i + 1) != Some(&b'=') && !matches!(m[i - 1], b'=' | b'!' | b'<' | b'>')).unwrap_or(end);
-        let pattern = m[at + 3..eq].split(|&c| c == b':').next().unwrap_or_default().trim_ascii();
+        let eq = let_pattern_end(m, at + 3).min(end);
+        let pattern = m[at + 3..annotation_start(m, at + 3, eq)].trim_ascii();
         let tuple = pattern.strip_prefix(b"(").and_then(|p| p.strip_suffix(b")"));
         let parts: Vec<&[u8]> = match tuple {
-            Some(inner) => inner.split(|&c| c == b',').collect(),
+            Some(inner) => split_args(inner, 0, inner.len()).into_iter().map(|(from, to)| &inner[from..to]).collect(),
             None => vec![pattern],
         };
+        let arity = parts.len();
         let names: BindingNames = parts
             .into_iter()
             .map(|p| {
@@ -7390,7 +7483,7 @@ fn value_declarations(m: &[u8], open: usize, to: usize) -> Vec<(ValueStatement, 
             })
             .enumerate()
             .filter(|(_, p)| !p.is_empty() && *p != b"_" && p.iter().all(|&c| is_ident(c)))
-            .map(|(i, p)| (String::from_utf8_lossy(p).into_owned(), tuple.map(|_| i)))
+            .map(|(i, p)| (String::from_utf8_lossy(p).into_owned(), tuple.map(|_| (i, arity))))
             .collect();
         if !names.is_empty() {
             declarations.push(((at, names, (eq + 1).min(end), end), block_close(m, at)));
@@ -7424,10 +7517,11 @@ fn assignment_reaches(m: &[u8], mut at: usize, to: usize) -> bool {
 }
 
 /// A wait's result, a value extracted from it, or a predicate's value on timeout.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum WaitValue {
     Future,
     Result,
+    Error,
     CondvarResult,
     CondvarPair,
     CondvarStatus,
@@ -7454,7 +7548,7 @@ fn timeout_sources(
         spans.push((*at, *to));
         for (name, pos) in names {
             let part = match (value, pos) {
-                (Some(WaitValue::CondvarPair), Some(1)) => Some(WaitValue::CondvarStatus),
+                (Some(WaitValue::CondvarPair), Some((1, _))) => Some(WaitValue::CondvarStatus),
                 (value, None) => value,
                 _ => None,
             };
@@ -7489,7 +7583,7 @@ fn asserts_timeout(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue
         let part = ungrouped(part);
         let Ok(text) = std::str::from_utf8(part) else { return false };
         if top_level_contains(text, "||") {
-            return false;
+            continue;
         }
         let ands = top_level_at(text, "&&");
         if !ands.is_empty() {
@@ -7528,19 +7622,27 @@ fn wait_comparison(
         {
             return Some((on_timeout == (expected == b"true")) == equal);
         }
-        if timeout_variant(expected) && matches!(wait_value(value, local, depth + 1, paused), Some(WaitValue::Result)) {
+        if let Some(kind) = timeout_variant(expected)
+            && wait_value(value, local, depth + 1, paused) == Some(kind)
+        {
             return Some(equal);
         }
     }
     None
 }
 
-/// Whether an operand is an `Err` containing a `Timeout` variant.
-fn timeout_variant(expr: &[u8]) -> bool {
+/// The wait value tested by a `Timeout` variant.
+fn timeout_variant(expr: &[u8]) -> Option<WaitValue> {
     let expr = norm(expr);
-    let Some(path) = expr.strip_prefix("Err(").and_then(|tail| tail.strip_suffix(')')) else { return false };
+    let (path, kind) = if let Some(path) = expr.strip_prefix("Err(").and_then(|tail| tail.strip_suffix(')')) {
+        (path, WaitValue::Result)
+    } else if expr.ends_with("::Timeout") {
+        (expr.as_str(), WaitValue::Error)
+    } else {
+        return None;
+    };
     let path = path.strip_prefix("::").unwrap_or(path);
-    path.split("::").all(|name| !name.is_empty() && name.bytes().all(is_ident)) && path.rsplit("::").next() == Some("Timeout")
+    (path.split("::").all(|name| !name.is_empty() && name.bytes().all(is_ident)) && path.rsplit("::").next() == Some("Timeout")).then_some(kind)
 }
 
 /// A wait-derived expression with a receiver or local that can be traced to its wait.
@@ -7570,7 +7672,7 @@ fn wait_value(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, de
     wait_receiver(expr, local, depth, paused)
 }
 
-/// A pattern check on a wait result that matches its timeout error.
+/// A pattern check on a wait result or its extracted error.
 fn wait_matches(args: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, depth: usize, paused: bool) -> Option<WaitValue> {
     let end = args.len().checked_sub(1)?;
     if args.first() != Some(&b'(') || matching(args, 0) != Some(end) {
@@ -7578,8 +7680,19 @@ fn wait_matches(args: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>, 
     }
     let parts = split_args(args, 1, end);
     let [(f, t), (g, u)] = parts.as_slice() else { return None };
-    (timeout_variant(ungrouped(&args[*g..*u])) && matches!(wait_value(&args[*f..*t], local, depth + 1, paused), Some(WaitValue::Result)))
-        .then_some(WaitValue::Predicate(true))
+    let pattern = ungrouped(&args[*g..*u]);
+    let (kind, on_timeout) = if let Some(kind) = timeout_variant(pattern) {
+        (kind, true)
+    } else {
+        let pattern = norm_words(pattern);
+        let payload = pattern.strip_prefix("Ok(")?.strip_suffix(')')?;
+        let payload = payload.strip_suffix(',').unwrap_or(payload);
+        if !matches!(payload, "_" | "..") {
+            return None;
+        }
+        (WaitValue::Result, false)
+    };
+    (wait_value(&args[*f..*t], local, depth + 1, paused) == Some(kind)).then_some(WaitValue::Predicate(on_timeout))
 }
 
 /// A wait call, local, or a supported operation on its receiver chain.
@@ -7610,6 +7723,7 @@ fn wait_receiver(expr: &[u8], local: &mut dyn FnMut(&[u8]) -> Option<WaitValue>,
     match (name, receiver(base?)?) {
         (b"is_err", WaitValue::Result) => Some(WaitValue::Predicate(true)),
         (b"is_ok", WaitValue::Result) => Some(WaitValue::Predicate(false)),
+        (b"unwrap_err" | b"expect_err", WaitValue::Result) => Some(WaitValue::Error),
         (b"unwrap" | b"expect", WaitValue::CondvarResult) => Some(WaitValue::CondvarPair),
         (b"timed_out", WaitValue::CondvarStatus) => Some(WaitValue::Predicate(true)),
         _ => None,
@@ -11729,6 +11843,129 @@ mod tests {
         for src in cases {
             assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), Vec::<usize>::new(), "{src}");
         }
+    }
+
+    #[test]
+    fn an_assertion_inside_a_failure_message_is_not_a_time_bound() {
+        let src = "#[test]\nfn t() {\n\
+            assert_eq!(compute(), 42, \"diagnostic: {:?}\", { assert!(start.elapsed() < D); });\n\
+            assert!({ assert_eq!(compute(), 42, \"diagnostic: {:?}\", { assert!(start.elapsed() < D); }); ready });\n\
+            assert_eq!({ assert!(rx.recv_timeout(D).is_err()); compute() }, 42);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [5]);
+    }
+
+    #[test]
+    fn removing_a_paused_clock_attribute_changes_the_wait_hit() {
+        let path = "crates/x/src/tests.rs";
+        let src = "#[cfg(test)]\n#[tokio::test]\nasync fn t() {\n    assert!(tokio::time::timeout(D, f()).await.is_err());\n}\n";
+        let paused = src.replace("#[tokio::test]", "#[tokio::test(start_paused = true)]");
+        assert!(wall_clock_lines(path, &paused).is_empty());
+        let found: Vec<_> = lint_file(path, src, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        let [hit] = found.as_slice() else { panic!("expected one wall-clock hit, got {found:?}") };
+        assert_eq!(hit.gates, [2]);
+        assert_eq!((hit.first, hit.last), (4, 4));
+        assert!(touches(hit, Some(&[2].into_iter().collect())));
+        let allowed = src.replace("    assert!", "    // test-lint: allow wall-clock checks the deadline itself\n    assert!");
+        assert!(wall_clock_lines(path, &allowed).is_empty());
+
+        for (attr, prefix) in [("#[test]", ""), ("#[tokio::test]", "async ")] {
+            let src = format!("#[allow(unused_variables)]\n{attr}\n{prefix}fn t() {{\n    assert!(rx.recv_timeout(D).is_err());\n}}\n");
+            let found: Vec<_> = lint_file(path, &src, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+            let [hit] = found.as_slice() else { panic!("expected one wall-clock hit, got {found:?}") };
+            assert!(hit.gates.is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn an_imported_tokio_time_module_uses_tokios_clock() {
+        let path = "crates/x/src/tests.rs";
+        for (import, module) in [
+            ("use tokio::time;", "time"),
+            ("use tokio::time as time;", "time"),
+            ("use tokio::time as tt;", "tt"),
+            ("use tokio::{time, task};", "time"),
+            ("use tokio::{time as tt, task};", "tt"),
+            ("use tokio::time::{self, Duration};", "time"),
+            ("use tokio::time::{self as clock, Duration};", "clock"),
+        ] {
+            let src = format!(
+                "{import}\n#[tokio::test(start_paused = true)]\nasync fn t() {{\n\
+                 assert!({module}::Instant::now() < deadline);\n\
+                 assert!(std::time::Instant::now() < std_deadline);\n\
+                 {{ use std::time; assert!(time::Instant::now() < std_deadline); }}\n\
+                 {{ use std::time::{{self, Duration}}; assert!(time::Instant::now() < std_deadline); }}\n\
+                 {{ use std::time::{{self as {module}, Duration}}; assert!({module}::Instant::now() < std_deadline); }}\n}}\n"
+            );
+            assert_eq!(wall_clock_lines(path, &src), [5, 6, 7, 8], "{src}");
+        }
+        let std = "use std::time;\n#[tokio::test(start_paused = true)]\nasync fn t() {\n    assert!(time::Instant::now() < deadline);\n}\n";
+        assert_eq!(wall_clock_lines(path, std), [4]);
+    }
+
+    #[test]
+    fn a_copied_clock_local_resolves_where_it_is_read() {
+        let src = "#[test]\nfn t() {\n\
+            let took = start.elapsed();\n\
+            let fixed = { let took = Duration::ZERO; took };\n\
+            assert_eq!(fixed, Duration::ZERO);\n\
+            let count = { let took: u32; 0 };\n\
+            assert_eq!(count, 0);\n\
+            let shown = { let x = 1; took };\n\
+            assert!(shown < D);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [9]);
+    }
+
+    #[test]
+    fn a_destructured_clock_read_follows_its_tuple_element() {
+        let src = "#[test]\nfn t() {\n\
+            let (_, answer) = (start.elapsed(), compute());\n\
+            assert_eq!(answer, 42);\n\
+            let (took, _) = (start.elapsed(), compute());\n\
+            assert!(took < D);\n\
+            let pair = (start.elapsed(), compute());\n\
+            let (copied, _) = pair;\n\
+            assert!(copied < D);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [6, 9]);
+    }
+
+    #[test]
+    fn a_grouped_disjunction_preserves_a_timeout_conjunct() {
+        let src = "#[test]\nfn t() {\n\
+            assert!(rx.recv_timeout(D).is_err() && (state_a || state_b));\n\
+            assert!(rx.recv_timeout(D).is_err() || state_a);\n\
+            assert!((rx.recv_timeout(D).is_err() || state_a) && state_b);\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [3]);
+    }
+
+    #[test]
+    fn a_negated_match_on_any_success_requires_a_wait_error() {
+        let path = "crates/x/src/tests.rs";
+        for payload in ["_", ".."] {
+            let src = format!(
+                "#[test]\nfn t() {{\n    assert!(!matches!(rx.recv_timeout(D), Ok({payload})));\n\
+                 assert!(matches!(rx.recv_timeout(D), Ok({payload})));\n}}\n"
+            );
+            assert_eq!(wall_clock_lines(path, &src), [3], "{src}");
+        }
+        let specific = "#[test]\nfn t() {\n    assert!(!matches!(rx.recv_timeout(D), Ok(true)));\n}\n";
+        assert!(wall_clock_lines(path, specific).is_empty());
+        let named = "#[test]\nfn t() {\n    const v: u8 = 7;\n    assert!(!matches!(rx.recv_timeout(D), Ok(v)));\n}\n";
+        assert!(wall_clock_lines(path, named).is_empty());
+    }
+
+    #[test]
+    fn an_extracted_wait_error_can_be_checked_for_timeout() {
+        let src = "#[test]\nfn t() {\n\
+            assert_eq!(rx.recv_timeout(D).unwrap_err(), RecvTimeoutError::Timeout);\n\
+            let e = rx.recv_timeout(D).unwrap_err();\n\
+            assert_eq!(e, RecvTimeoutError::Timeout);\n\
+            assert!(matches!(e, RecvTimeoutError::Timeout));\n\
+            assert_eq!(RecvTimeoutError::Timeout, rx.recv_timeout(D).expect_err(\"no reply\"));\n\
+            assert_eq!(rx.recv_timeout(D).unwrap(), x);\n\
+            assert_eq!(rx.recv_timeout(D).unwrap_err(), RecvTimeoutError::Disconnected);\n\
+            assert_ne!(e, RecvTimeoutError::Timeout);\n\
+            assert!(matches!(e, RecvTimeoutError::Disconnected));\n}\n";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [3, 5, 6, 7]);
     }
 
     #[test]
