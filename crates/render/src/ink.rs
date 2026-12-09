@@ -279,8 +279,9 @@ fn is_pure_black([c, m, y, k]: [f32; 4]) -> bool {
 }
 
 impl Renderer {
-    /// Whether `doc` is drawn by ink planes: a CMYK document that shows transparency, unless drawn
-    /// in Outline view or Separations Preview (which paints plates).
+    /// Whether `doc` is drawn by ink planes: a CMYK document that shows transparency or holds an
+    /// opaque colorized image ([`vectorcraft_doc::Node::colorize_opaque`], whose tints mix with
+    /// paper in its inks), unless drawn in Outline view or Separations Preview (which paints plates).
     pub(crate) fn blends_in_cmyk(&mut self, doc: &Document, opts: &RenderOptions) -> bool {
         doc.color_mode == ColorMode::Cmyk
             && !opts.outline
@@ -289,8 +290,9 @@ impl Renderer {
     }
 
     /// Whether `doc`'s layers, symbol art or pattern art show transparency
-    /// ([`vectorcraft_doc::Node::shows_transparency`]). The answer is kept with that art (see
-    /// [`Self::transparency`]) and found again only when the document holds other art.
+    /// ([`vectorcraft_doc::Node::shows_transparency`]) or hold an opaque colorized image. The
+    /// answer is kept with that art (see [`Self::transparency`]) and found again only when the
+    /// document holds other art.
     fn shows_transparency(&mut self, doc: &Document) -> bool {
         let art = || doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
         if let Some((held, shows)) = &self.transparency
@@ -299,10 +301,15 @@ impl Renderer {
         {
             return *shows;
         }
-        let shows = art().any(|a| a.shows_transparency());
+        let shows = art().any(|a| a.shows_transparency() || holds_opaque_colorized(a));
         self.transparency = Some((art().map(Arc::downgrade).collect(), shows));
         shows
     }
+}
+
+/// Whether `n` is or holds a shown opaque colorized image ([`vectorcraft_doc::Node::colorize_opaque`]).
+fn holds_opaque_colorized(n: &vectorcraft_doc::Node) -> bool {
+    n.visible && (n.colorize_opaque() || n.children().is_some_and(|ch| ch.iter().any(|c| holds_opaque_colorized(c))))
 }
 
 /// The inks of `c` in the working CMYK space: CMYK as it is, grey as black ink, RGB and Lab

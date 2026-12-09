@@ -146,7 +146,7 @@ fn separations_preview_shows_an_opaque_colorized_image_knocking_out() {
     let cyan = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(&["Cyan"]));
     for x in [10, 30] {
         let px = cyan.pixel(x, 10);
-        assert!(px[..3].iter().all(|v| *v >= 250), "the Cyan plate shows paper under pixel {x}, got {px:?}");
+        assert!(px[0] >= 250 && px[1] >= 250 && px[2] >= 250, "the Cyan plate shows paper under pixel {x}, got {px:?}");
     }
 }
 
@@ -678,4 +678,49 @@ fn separations_preview_keeps_an_images_pixels_per_plate_set() {
     assert_eq!(seen[3], seen[0], "and again after the preview");
     assert_ne!(seen[1], seen[2], "each plate set filters the image anew");
     assert_eq!(seen[..4], seen[4..], "frames drawn from kept copies draw the same");
+}
+
+/// An uncompressed 8-bit gray TIFF, BlackIsZero, of one pixel of `gray`.
+fn gray_pixel_tiff(gray: u8) -> Vec<u8> {
+    let entries: [(u16, u16, u32); 9] =
+        [(256, 3, 1), (257, 3, 1), (258, 3, 8), (259, 3, 1), (262, 3, 1), (273, 4, 122), (277, 3, 1), (278, 3, 1), (279, 4, 1)];
+    let mut out = b"II*\0".to_vec();
+    out.extend(8u32.to_le_bytes());
+    out.extend((entries.len() as u16).to_le_bytes());
+    for (tag, kind, value) in entries {
+        out.extend(tag.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(value.to_le_bytes());
+    }
+    out.extend(0u32.to_le_bytes());
+    out.push(gray);
+    out
+}
+
+/// In a CMYK document, an opaque colorized image's midtone mixes its ink with paper in the inks
+/// whether or not other art shows transparency: a half-transparent square beside it leaves its
+/// color as it is.
+#[test]
+fn an_opaque_colorized_midtone_draws_the_same_beside_transparency() {
+    let mut d = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = Some(d.layers[0].id);
+    d.images.insert("pic".into(), ImageBlob::new("image/tiff", gray_pixel_tiff(128)));
+    let im = ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0))));
+    n.extras_mut().colorize_opaque = true;
+    d.insert(layer, 0, n).unwrap();
+    let opts = RenderOptions { smooth_images: false, ..Default::default() };
+    let alone = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+    let mut square = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(30.0, 0.0, 40.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    square.opacity = 0.5;
+    d.insert(layer, 1, square).unwrap();
+    let beside = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+    assert!(near(alone, beside, 1), "alone {alone:?}, beside transparency {beside:?}");
+    assert!(alone[1] < 250 && alone[1] > 5, "a midtone, got {alone:?}");
 }
