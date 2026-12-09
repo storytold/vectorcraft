@@ -3,7 +3,7 @@
 //! the Quick Look extensions in `Contents/PlugIns` (packaging/macos/quicklook), signed ad hoc on a
 //! Mac (an app extension must be signed, sandboxed, to load).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn run(root: &Path) -> Result<(), String> {
@@ -25,14 +25,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     std::fs::copy(root.join("assets/app-icon/vectorcraft.icns"), app.join("Resources/VectorCraft.icns")).map_err(|e| format!("copy icon: {e}"))?;
     let sha = std::env::var("VECTORCRAFT_BUILD_SHA").unwrap_or_else(|_| "unknown".into());
     std::fs::write(app.join("Info.plist"), info_plist(env!("CARGO_PKG_VERSION"), &sha)).map_err(|e| e.to_string())?;
-    let mut appexes = vec![];
-    for x in EXTENSIONS {
-        let appex = app.join(format!("PlugIns/{}.appex/Contents", x.name));
-        std::fs::create_dir_all(appex.join("MacOS")).map_err(|e| e.to_string())?;
-        std::fs::copy(target.join("release").join(x.bin), appex.join("MacOS").join(x.name)).map_err(|e| format!("copy {}: {e}", x.bin))?;
-        std::fs::write(appex.join("Info.plist"), extension_plist(x.plist, env!("CARGO_PKG_VERSION"))).map_err(|e| e.to_string())?;
-        appexes.push(appex.parent().map(Path::to_path_buf).unwrap_or(appex));
-    }
+    let appexes = stage_extensions(&app, &target.join("release"), env!("CARGO_PKG_VERSION"))?;
     let bundle = root.join("dist/VectorCraft.app");
     if cfg!(target_os = "macos") {
         // Inside-out, as packaging/macos/package.sh signs a release (there with a real identity).
@@ -72,6 +65,19 @@ const EXTENSIONS: [Extension; 2] = [
         plist: include_str!("../../packaging/macos/quicklook/Preview-Info.plist.in"),
     },
 ];
+
+fn stage_extensions(app: &Path, binaries: &Path, version: &str) -> Result<Vec<PathBuf>, String> {
+    let mut appexes = vec![];
+    for x in EXTENSIONS {
+        let appex = app.join(format!("PlugIns/{}.appex", x.name));
+        let contents = appex.join("Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).map_err(|e| e.to_string())?;
+        std::fs::copy(binaries.join(x.bin), contents.join("MacOS").join(x.name)).map_err(|e| format!("copy {}: {e}", x.bin))?;
+        std::fs::write(contents.join("Info.plist"), extension_plist(x.plist, version)).map_err(|e| e.to_string())?;
+        appexes.push(appex);
+    }
+    Ok(appexes)
+}
 
 /// An extension's `Info.plist`: its template for `version`.
 fn extension_plist(template: &str, version: &str) -> String {
@@ -135,20 +141,27 @@ mod tests {
     }
 
     #[test]
-    fn extensions_declare_the_native_document_type() {
-        for x in EXTENSIONS {
-            let p = extension_plist(x.plist, "1.2.3-rc.1");
-            assert!(!p.contains('@'), "{}: every placeholder filled", x.name);
-            assert!(p.contains(&format!("<string>{}</string>", x.name)), "{}: executable named", x.name);
-            assert!(p.contains("<array><string>ai.storyteller.vectorcraft.document</string></array>"), "{}", x.name);
-            assert!(p.contains("<string>XPC!</string>") && p.contains("<string>ai.storyteller.vectorcraft."), "{}", x.name);
-        }
-        let point = |x: &Extension| ["thumbnail", "preview"].into_iter().find(|k| x.plist.contains(&format!("com.apple.quicklook.{k}</string>")));
-        assert_eq!(EXTENSIONS.iter().map(point).collect::<Vec<_>>(), [Some("thumbnail"), Some("preview")]);
-        // The release script adds the same ones.
-        let script = std::fs::read_to_string(crate::root().join("packaging/macos/package.sh")).unwrap();
-        for x in EXTENSIONS {
-            assert!(script.contains(&format!("add_appex {} {}", x.name, x.bin)), "{}", x.name);
+    fn stages_both_quick_look_extensions_for_native_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("VectorCraft.app/Contents");
+        std::fs::write(dir.path().join("vectorcraft-ql-thumbnail"), b"thumbnail").unwrap();
+        std::fs::write(dir.path().join("vectorcraft-ql-preview"), b"preview").unwrap();
+        let appexes = stage_extensions(&app, dir.path(), "1.2.3-rc.1").unwrap();
+        let thumbnail = app.join("PlugIns/VectorCraftThumbnail.appex");
+        let preview = app.join("PlugIns/VectorCraftPreview.appex");
+        assert_eq!(appexes, [thumbnail.clone(), preview.clone()]);
+        for (appex, name, point) in [(thumbnail, "VectorCraftThumbnail", "thumbnail"), (preview, "VectorCraftPreview", "preview")] {
+            let contents = appex.join("Contents");
+            let exe = std::fs::read(contents.join("MacOS").join(name)).unwrap();
+            assert_eq!(exe, point.as_bytes());
+            let plist = std::fs::read_to_string(contents.join("Info.plist")).unwrap();
+            assert!(plist.contains(&format!("<string>{name}</string>")));
+            assert!(plist.contains(&format!("<string>com.apple.quicklook.{point}</string>")));
+            assert!(plist.contains("<array><string>ai.storyteller.vectorcraft.document</string></array>"));
+            assert!(plist.contains("<string>XPC!</string>") && plist.contains("<string>ai.storyteller.vectorcraft."));
+            assert!(plist.contains("<key>CFBundleShortVersionString</key>\n  <string>1.2.3</string>"));
+            assert!(plist.contains("<key>CFBundleVersion</key>\n  <string>1.2.3</string>"));
+            assert!(!plist.contains('@'));
         }
         let entitlements = std::fs::read_to_string(crate::root().join("packaging/macos/quicklook/entitlements.plist")).unwrap();
         assert!(entitlements.contains("<key>com.apple.security.app-sandbox</key>\n  <true/>"), "app extensions are sandboxed");

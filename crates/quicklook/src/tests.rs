@@ -18,7 +18,10 @@ fn doc() -> Document {
 
 /// A `w` × `h` PNG of one opaque colour.
 fn png(w: u32, h: u32) -> Vec<u8> {
-    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([200, 30, 60, 255]));
+    encode_png(&image::RgbaImage::from_pixel(w, h, image::Rgba([200, 30, 60, 255])))
+}
+
+fn encode_png(img: &image::RgbaImage) -> Vec<u8> {
     let mut out = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
     out
@@ -59,11 +62,31 @@ fn thumbnails_are_the_embedded_preview_scaled() {
 fn files_from_before_the_rename_and_older_versions_have_thumbnails() {
     let text = String::from_utf8(saved(Some(png(64, 32)), false)).unwrap();
     let legacy = text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"drawcraft\"", 1);
-    assert!(thumbnail(legacy.as_bytes(), 128.0, 128.0).is_ok());
+    let expected = Picture { width: 128, height: 64, rgba: [200, 30, 60, 255].repeat(128 * 64) };
+    assert_eq!(thumbnail(legacy.as_bytes(), 128.0, 128.0).unwrap(), expected);
     for version in 1..VERSION {
         let bytes = save_with(&doc(), &SaveOptions { version, preview: Some(png(64, 32)), ..SaveOptions::default() }).unwrap();
-        assert!(thumbnail(&bytes, 128.0, 128.0).is_ok(), "version {version}");
+        assert_eq!(thumbnail(&bytes, 128.0, 128.0).unwrap(), expected, "version {version}");
     }
+}
+
+#[test]
+fn transparent_pixels_do_not_tint_scaled_thumbnails() {
+    let img = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 0]).unwrap();
+    let bytes = saved(Some(encode_png(&img)), false);
+    let scaled = thumbnail(&bytes, 1.0, 1.0).unwrap();
+    assert_eq!(scaled.rgba[..3], [255, 0, 0]);
+    assert!((1..255).contains(&scaled.rgba[3]));
+    assert_eq!(thumbnail(&bytes, 2.0, 1.0).unwrap().rgba, img.into_raw());
+}
+
+#[test]
+fn rgba_conversion_counts_both_buffers() {
+    let rgb = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb([30, 60, 90])));
+    assert!(matches!(rgba_within_budget(rgb.clone(), 6), Err(QuickLookError::BadPreview(_))));
+    let rgba = rgba_within_budget(rgb, 7).unwrap();
+    assert_eq!(rgba.get_pixel(0, 0).0, [30, 60, 90, 255]);
+    assert_eq!(rgba_within_budget(image::DynamicImage::ImageRgba8(rgba), 4).unwrap().into_raw(), [30, 60, 90, 255]);
 }
 
 #[test]

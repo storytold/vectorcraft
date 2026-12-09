@@ -6,6 +6,7 @@
 #   $DIST/vectorcraft-cli-<version>-macos-<arch>.zip      the headless CLI
 #
 # Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build]
+# --skip-build reuses the app and CLI binaries and builds any missing Quick Look binaries.
 #
 # Signing (env):
 #   MACOS_SIGN_IDENTITY   codesign identity (name or SHA-1). Default "-" = ad-hoc (local testing;
@@ -24,7 +25,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -60,6 +61,18 @@ if [[ "$SKIP_BUILD" = 0 ]]; then
   args=()
   for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
   (cd "$ROOT" && cargo build --release --locked -p vectorcraft -p vectorcraft-cli -p vectorcraft-ql "${args[@]}")
+else
+  # The shared split build downloads only the app and CLI for each architecture.
+  args=(-p vectorcraft-ql)
+  for t in "${TARGETS[@]}"; do
+    dir="$CARGO_TARGET_DIR/$t/release"
+    if [[ ! -f "$dir/vectorcraft-ql-thumbnail" || ! -f "$dir/vectorcraft-ql-preview" ]]; then
+      args+=(--target "$t")
+    fi
+  done
+  if [[ ${#args[@]} -gt 2 ]]; then
+    (cd "$ROOT" && cargo build --release --locked "${args[@]}")
+  fi
 fi
 
 rm -rf "$WORK"

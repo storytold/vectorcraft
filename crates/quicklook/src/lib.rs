@@ -15,7 +15,7 @@ pub const MAX_THUMBNAIL_SIDE: u32 = 2048;
 /// Largest side of an embedded preview the extensions decode (VectorCraft writes at most
 /// [`vectorcraft_format::PREVIEW_MAX`]; other writers may differ).
 pub const MAX_EMBEDDED_SIDE: u32 = 4096;
-/// Most bytes decoding an embedded preview may allocate.
+/// Allocation limit for PNG decoding and for converting decoded pixels to RGBA8.
 const MAX_DECODE_ALLOC: u64 = 64 << 20;
 /// What reading a compressed file for its embedded preview may unpack: the JSON, where VectorCraft
 /// keeps the preview, and the data after it when another writer keeps the preview there. Finder
@@ -112,12 +112,39 @@ pub fn fit(width: u32, height: u32, max_w: f64, max_h: f64) -> Option<(u32, u32)
 pub fn thumbnail(bytes: &[u8], max_w: f64, max_h: f64) -> Result<Picture> {
     let (_, img) = embedded_preview(bytes)?;
     let (w, h) = fit(img.width(), img.height(), max_w, max_h).ok_or(QuickLookError::Empty)?;
-    let img = if (w, h) == img.dimensions() { img } else { image::imageops::resize(&img, w, h, image::imageops::FilterType::CatmullRom) };
+    let mut img = rgba_within_budget(img, MAX_DECODE_ALLOC)?;
+    if (w, h) != img.dimensions() {
+        // The filter samples each channel independently. Scale premultiplied pixels so colors
+        // in transparent areas cannot bleed into the visible edges.
+        for pixel in img.pixels_mut() {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel.0[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
+        img = image::imageops::resize(&img, w, h, image::imageops::FilterType::CatmullRom);
+        for pixel in img.pixels_mut() {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel.0[..3] {
+                let rounded = u16::from(*channel) * 255 + alpha / 2;
+                *channel = rounded.checked_div(alpha).unwrap_or(0).min(255) as u8;
+            }
+        }
+    }
     Ok(Picture { width: w, height: h, rgba: img.into_raw() })
 }
 
+fn rgba_within_budget(img: image::DynamicImage, max_alloc: u64) -> Result<image::RgbaImage> {
+    // Conversion allocates the RGBA8 destination while the decoded pixels are still live.
+    let conversion_bytes = if matches!(&img, image::DynamicImage::ImageRgba8(_)) { 0 } else { u64::from(img.width()) * u64::from(img.height()) * 4 };
+    if img.as_bytes().len() as u64 + conversion_bytes > max_alloc {
+        return Err(QuickLookError::BadPreview("RGBA conversion exceeds the preview memory limit".into()));
+    }
+    Ok(img.into_rgba8())
+}
+
 /// An embedded preview, decoded within [`MAX_EMBEDDED_SIDE`] and a memory cap.
-fn decode_png(png: &[u8]) -> Result<image::RgbaImage> {
+fn decode_png(png: &[u8]) -> Result<image::DynamicImage> {
     let bad = |e: image::ImageError| QuickLookError::BadPreview(e.to_string());
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
@@ -125,7 +152,7 @@ fn decode_png(png: &[u8]) -> Result<image::RgbaImage> {
     limits.max_image_height = Some(MAX_EMBEDDED_SIDE);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
-    let img = reader.decode().map_err(bad)?.into_rgba8();
+    let img = reader.decode().map_err(bad)?;
     if img.width() == 0 || img.height() == 0 {
         return Err(QuickLookError::Empty);
     }
@@ -142,11 +169,10 @@ pub struct Preview {
 /// The Space-bar preview of a native file.
 pub fn preview(bytes: &[u8]) -> Result<Preview> {
     let (png, image) = embedded_preview(bytes)?;
-    let (width, height) = image.dimensions();
-    Ok(Preview { png, width, height })
+    Ok(Preview { png, width: image.width(), height: image.height() })
 }
 
-fn embedded_preview(bytes: &[u8]) -> Result<(Vec<u8>, image::RgbaImage)> {
+fn embedded_preview(bytes: &[u8]) -> Result<(Vec<u8>, image::DynamicImage)> {
     if bytes.len() as u64 > MAX_FILE {
         return Err(QuickLookError::TooLarge(bytes.len() as u64));
     }

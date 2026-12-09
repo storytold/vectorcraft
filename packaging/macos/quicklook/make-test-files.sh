@@ -20,20 +20,30 @@ CLI="$1"
 OUT="$2"
 mkdir -p "$OUT"
 
-# Two coloured shapes on a 600 × 400 artboard, saved with the native options in $1 (JSON members).
+path_params() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+params = json.loads(sys.argv[2])
+params["path"] = sys.argv[1]
+print(json.dumps(params))
+PY
+}
+
+# Two coloured shapes on a 600 × 400 artboard, saved with the native options in $2.
 save() {
-  local path="$1" options="$2"
+  local params
+  params="$(path_params "$1" "$2")"
   "$CLI" run --cmd file.new --params '{"width":600,"height":400}' \
     --cmd shape.rectangle --params '{"x":40,"y":40,"width":320,"height":220}' \
     --cmd paint.setFill --params '{"color":"#d0402c"}' \
     --cmd shape.ellipse --params '{"x":220,"y":150,"width":330,"height":220}' \
     --cmd paint.setFill --params '{"color":"#2c74d0"}' \
-    --cmd document.save --params "{\"path\":\"$path\"${options:+,$options}}" >/dev/null
+    --cmd document.save --params "$params" >/dev/null
 }
 
-save "$OUT/with-preview.vectorcraft" '"preview":true,"compress":false'
-save "$OUT/no-preview.vectorcraft" '"preview":false'
-save "$OUT/legacy.drawcraft" '"version":1,"preview":true,"compress":false'
+save "$OUT/with-preview.vectorcraft" '{"preview":true,"compress":false}'
+save "$OUT/no-preview.vectorcraft" '{"preview":false}'
+save "$OUT/legacy.drawcraft" '{"version":1,"preview":true,"compress":false}'
 
 # Compressed, with a placed image large enough to go after the JSON (version 4).
 python3 - "$OUT/noise.png" <<'PY'
@@ -46,11 +56,13 @@ def chunk(kind, data):
 png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 open(sys.argv[1], "wb").write(png)
 PY
+place_params="$(path_params "$OUT/noise.png" '{"link":false}')"
+save_params="$(path_params "$OUT/compressed.vectorcraft" '{"compress":true,"version":4,"preview":true}')"
 "$CLI" run --cmd file.new --params '{"width":600,"height":400}' \
-  --cmd file.place --params "{\"path\":\"$OUT/noise.png\",\"link\":false}" \
+  --cmd file.place --params "$place_params" \
   --cmd shape.ellipse --params '{"x":300,"y":100,"width":250,"height":250}' \
   --cmd paint.setFill --params '{"color":"#3aa14a"}' \
-  --cmd document.save --params "{\"path\":\"$OUT/compressed.vectorcraft\",\"compress\":true,\"version\":4,\"preview\":true}" >/dev/null
+  --cmd document.save --params "$save_params" >/dev/null
 rm -f "$OUT/noise.png"
 
 # 50,000 small paths, drawn as an SVG and saved as a native file.
@@ -64,7 +76,8 @@ for i in range(50_000):
 out.append("</svg>")
 open(sys.argv[1], "w").write("\n".join(out))
 PY
-"$CLI" run --in "$OUT/large.svg" --cmd document.save --params "{\"path\":\"$OUT/large.vectorcraft\",\"preview\":true}" >/dev/null
+save_params="$(path_params "$OUT/large.vectorcraft" '{"preview":true}')"
+"$CLI" run --in "$OUT/large.svg" --cmd document.save --params "$save_params" >/dev/null
 rm -f "$OUT/large.svg"
 
 python3 - "$OUT" <<'PY'
