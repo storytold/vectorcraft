@@ -16,7 +16,7 @@ fn caps(faces: &[Face]) -> impl Iterator<Item = &Face> {
 }
 
 fn area(face: &Face) -> f64 {
-    use vectorcraft_geom::Shape;
+    use craft_geom::Shape;
     face.path().to_bezpath().area().abs()
 }
 
@@ -93,14 +93,14 @@ fn caps_share_surface_limits_and_malformed_inputs_stay_bounded() {
     assert!(faces.len() <= 384);
     let mut excessive = BezPath::new();
     excessive.move_to((40.0, 0.0));
-    for i in 1..=1024 {
+    for i in 1..=MAX_PROFILE_POINTS {
         excessive.line_to((40.0, i as f64));
     }
-    assert!(revolve(&PathData::from_bezpath(&excessive), Rect::new(0.0, 0.0, 40.0, 1024.0), options()).is_err());
+    assert!(revolve(&PathData::from_bezpath(&excessive), Rect::new(0.0, 0.0, 40.0, MAX_PROFILE_POINTS as f64), options()).is_err());
     assert!(revolve(&PathData::default(), bounds, options()).unwrap().is_empty());
     // Viewed along the axis, the side walls disappear but the caps still consume
     // the same face budget. Repeated rings cannot bypass it through degenerate walls.
-    let repeated = PathData::new(vec![path.subpaths[0].clone(); 129]);
+    let repeated = PathData::new(vec![path.subpaths[0].clone(); 1025]);
     let o = Revolve { segments: 128, ..options() };
     assert!(revolve(&repeated, bounds, Revolve { cap_ends: false, ..o }).unwrap().is_empty());
     assert!(revolve(&repeated, bounds, o).unwrap_err().contains("surface is too complex"));
@@ -108,7 +108,7 @@ fn caps_share_surface_limits_and_malformed_inputs_stay_bounded() {
 
 #[test]
 fn caps_are_single_curved_paths_and_body_rims_share_their_exact_curves() {
-    use vectorcraft_geom::PathSeg;
+    use craft_geom::PathSeg;
     let (path, bounds) = cylinder();
     for smooth_shading in [false, true] {
         for angle in [90.0, 270.0, 360.0] {
@@ -173,7 +173,7 @@ fn cap_centers_follow_the_projected_axis_at_wide_perspective_angles() {
 
 #[test]
 fn capped_visibility_matches_painted_surfaces_above_below_and_for_major_sectors() {
-    use vectorcraft_geom::Shape;
+    use craft_geom::Shape;
     let (path, bounds) = cylinder();
     for edge in [Edge::Left, Edge::Right] {
         for (angle, rotation_x, perspective, smooth_shading) in

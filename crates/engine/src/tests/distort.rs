@@ -1,7 +1,7 @@
 //! Width points, Liquify, Puppet Warp and Perspective Grid commands and tools.
 
-use serde_json::json;
-use vectorcraft_geom::{PathData, Point, Rect, Shape};
+use craft_geom::{PathData, Point, Rect, Shape};
+use serde_json::{Value, json};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -263,6 +263,26 @@ fn liquify_without_selection_hits_paths_under_the_brush() {
     assert_eq!(r["ids"], json!([b.0]));
     assert_eq!(path(&s, a).bounds().unwrap(), Rect::new(100.0, 100.0, 300.0, 300.0));
     assert!(path(&s, b).bounds().unwrap().width() < 100.0);
+}
+
+/// The warning about objects under the brush that Liquify leaves as they are names their count
+/// with the matching noun and verb.
+#[test]
+fn liquify_warns_about_one_or_several_skipped_objects() {
+    let mut s = session();
+    let text =
+        |s: &mut Session, x: i32| s.execute("text.create", &json!({"x": x, "y": 460, "text": "Hi", "size": 24})).unwrap()["id"].as_u64().unwrap();
+    let pucker = json!({"tool": "pucker", "points": [[550, 450]], "diameter": 150, "intensity": 1});
+    let first = text(&mut s, 520);
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let r = s.execute("object.liquify", &pucker).unwrap();
+    assert_eq!(r["skipped"], json!([first]));
+    assert_eq!(r["warning"], "Pucker left 1 object under the brush as it was (type): it reshapes paths only");
+    let second = text(&mut s, 560);
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let r = s.execute("object.liquify", &pucker).unwrap();
+    assert_eq!(r["skipped"], json!([first, second]));
+    assert_eq!(r["warning"], "Pucker left 2 objects under the brush as they were (type): it reshapes paths only");
 }
 
 /// With nothing selected, a stroke leaves the art on a locked artboard as it is.
@@ -626,6 +646,25 @@ fn attach_projects_onto_the_plane_and_releases() {
 }
 
 #[test]
+fn a_repeated_id_attaches_moves_and_transforms_an_object_once() {
+    let edited = |cmd: &str, ids: &[u64], extra: Value| {
+        let mut s = session();
+        s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+        let a = rect(&mut s, 450.0, 300.0, 100.0, 100.0);
+        let ids: Vec<u64> = ids.iter().map(|_| a.0).collect();
+        let mut p = json!({"ids": ids, "plane": "right"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        s.execute(cmd, &p).unwrap();
+        path(&s, a)
+    };
+    let moved = json!({"from": [480.0, 330.0], "to": [500.0, 350.0], "constrain": true});
+    let scaled = json!({"matrix": [1.5, 0.0, 0.0, 1.5, 10.0, 0.0]});
+    for (cmd, extra) in [("perspective.attach", json!({})), ("perspective.move", moved), ("perspective.transform", scaled)] {
+        assert_eq!(edited(cmd, &[0, 0], extra.clone()), edited(cmd, &[0], extra), "{cmd}");
+    }
+}
+
+#[test]
 fn rectangle_tool_draws_in_perspective_on_the_active_plane() {
     let mut s = session();
     s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
@@ -677,15 +716,15 @@ fn perspective_selection_moves_within_the_plane() {
     s.execute("perspective.grid.snap", &json!({"on": false})).unwrap();
     let g = grid(&s);
     let before: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| g.to_plane(Plane::Right, an.p).unwrap()).collect();
-    let centre = before.iter().fold(vectorcraft_geom::Vec2::ZERO, |a, p| a + p.to_vec2()) / before.len() as f64;
+    let centre = before.iter().fold(craft_geom::Vec2::ZERO, |a, p| a + p.to_vec2()) / before.len() as f64;
     let from = g.to_page(Plane::Right, centre.to_point()).unwrap();
-    let to = g.to_page(Plane::Right, (centre + vectorcraft_geom::Vec2::new(40.0, 20.0)).to_point()).unwrap();
+    let to = g.to_page(Plane::Right, (centre + craft_geom::Vec2::new(40.0, 20.0)).to_point()).unwrap();
     let n = undo_len(&s);
     gesture(&mut s, "perspectiveSelection", &[(from.x, from.y), (to.x, to.y), (to.x, to.y)], Mods::default());
     assert_eq!(undo_len(&s), n + 1);
     let after: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| g.to_plane(Plane::Right, an.p).unwrap()).collect();
     for (b, c) in before.iter().zip(&after) {
-        assert!((*c - *b - vectorcraft_geom::Vec2::new(40.0, 20.0)).hypot() < 1e-6, "{b:?} → {c:?}");
+        assert!((*c - *b - craft_geom::Vec2::new(40.0, 20.0)).hypot() < 1e-6, "{b:?} → {c:?}");
     }
 }
 
@@ -796,9 +835,10 @@ fn perspective_grid_commands_refuse_a_boolean_given_as_text() {
 
 /// For an object in perspective, Move in Perspective by 0 (along its plane or its normal),
 /// Transform in Perspective by the identity, Transform Again after each, and a Perspective Selection
-/// drag that ends where it started record no undo step. So do a Move by 0 and a 1 pt Nudge that
-/// Snap to Grid takes back to the gridlines the object's edges are on, and Transform Again after
-/// each. With Copy, the identity copies the object in one undo step.
+/// drag that ends where it started record no undo step. So do a Move by 0 of an object Snap to Grid
+/// keeps on the gridlines its edges are on, and Transform Again after it. With Copy, the identity
+/// copies the object in one undo step. (A Nudge in Perspective isn't snapped: it moves by its step,
+/// see `arrow_keys_nudge_in_perspective_by_the_step_with_snap_to_grid`.)
 #[test]
 fn perspective_moves_that_move_nothing_record_no_undo_step() {
     let mut s = session();
@@ -830,24 +870,19 @@ fn perspective_moves_that_move_nothing_record_no_undo_step() {
     assert_eq!(s.journal.last().unwrap().0, "perspective.move");
     let (undo, redo, _) = history(&s);
     assert_eq!(((undo, redo), path(&s, a)), ((before.0, before.1), shape.clone()), "a drag back to its start");
-    // Snap to Grid takes a move that ends 0.3 pt past a gridline crossing onto the crossing. Then it
-    // takes a move by 0 and a 1 pt nudge back there, and Transform Again after each moves nothing.
+    // Snap to Grid takes a move that ends 0.3 pt past a gridline crossing onto the crossing. Then a
+    // move by 0 there, and Transform Again after it, moves nothing.
     s.execute("perspective.grid.snap", &json!({"on": true})).unwrap();
     let g = grid(&s);
     let (_, _, b) = g.plane_bounds(&s.doc().unwrap().doc, &[a]).unwrap();
     let past = |v: f64| (v / g.cell).ceil() * g.cell + 0.3 - v;
-    let (c, dv) = (b.center(), vectorcraft_geom::Vec2::new(past(b.x0), past(b.y0)));
+    let (c, dv) = (b.center(), craft_geom::Vec2::new(past(b.x0), past(b.y0)));
     let (from, to) = (g.to_page(Plane::Right, c).unwrap(), g.to_page(Plane::Right, c + dv).unwrap());
     s.execute("perspective.move", &json!({"from": [from.x, from.y], "to": [to.x, to.y]})).unwrap();
     with_a_step_to_redo(&mut s);
     let before = history(&s);
     let on_grid = path(&s, a);
-    let calls = [
-        ("perspective.move", json!({"from": [to.x, to.y], "to": [to.x, to.y]})),
-        ("object.transformAgain", json!({})),
-        ("perspective.nudge", json!({"dx": 1, "dy": 0})),
-        ("object.transformAgain", json!({})),
-    ];
+    let calls = [("perspective.move", json!({"from": [to.x, to.y], "to": [to.x, to.y]})), ("object.transformAgain", json!({}))];
     for (c, p) in calls {
         assert_eq!(s.execute(c, &p).unwrap(), json!({"ids": [a.0]}), "{c} {p}");
         assert_eq!((history(&s), path(&s, a)), (before, on_grid.clone()), "{c} {p}");
@@ -859,7 +894,7 @@ fn perspective_moves_that_move_nothing_record_no_undo_step() {
 }
 
 /// Move in Perspective refuses a `copy`, `perpendicular` or `snap`, Transform in Perspective a `copy`,
-/// and Nudge in Perspective a `big` or `copy`, given as text or as another value that is not true or
+/// and Nudge in Perspective a `big`, `fine` or `copy`, given as text or as another value that is not true or
 /// false: the object stays where it is, nothing is copied, and the undo history stays as it was. Null
 /// is read as the key left out.
 #[test]
@@ -877,7 +912,7 @@ fn perspective_moves_refuse_a_boolean_given_as_text() {
             refuses_non_boolean(&mut s, "perspective.move", &json!({"from": from, "to": to, key: v}), key);
         }
         refuses_non_boolean(&mut s, "perspective.transform", &json!({"matrix": [1.5, 0, 0, 1.5, 0, 0], "copy": v}), "copy");
-        for key in ["big", "copy"] {
+        for key in ["big", "fine", "copy"] {
             refuses_non_boolean(&mut s, "perspective.nudge", &json!({"dx": 1, "dy": 0, key: v}), key);
         }
         assert_eq!(state(&s), before, "{v}");
@@ -885,7 +920,7 @@ fn perspective_moves_refuse_a_boolean_given_as_text() {
     let calls = [
         ("perspective.move", json!({"from": from, "to": to, "copy": null, "perpendicular": null, "snap": null})),
         ("perspective.transform", json!({"matrix": [1.5, 0, 0, 1.5, 0, 0], "copy": null})),
-        ("perspective.nudge", json!({"dx": 1, "dy": 0, "big": null, "copy": null})),
+        ("perspective.nudge", json!({"dx": 1, "dy": 0, "big": null, "fine": null, "copy": null})),
     ];
     for (i, (c, p)) in calls.into_iter().enumerate() {
         assert_eq!(s.execute(c, &p).unwrap(), json!({"ids": [a.0]}), "{c} {p}");

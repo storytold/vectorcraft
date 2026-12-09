@@ -5,8 +5,8 @@
 //! deletes them without refitting. `[` and `]` make the brush smaller and larger. With Pressure on,
 //! a pen's pressure scales the brush.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_geom::Point;
 
 use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, previews_at};
 
@@ -150,6 +150,16 @@ impl Tool for AnchorEraserTool {
             "tolerance" => self.tolerance = num(v, TOLERANCE_RANGE).unwrap_or(self.tolerance),
             "pressure" => self.pressure = v.as_bool().unwrap_or(self.pressure),
             _ => {}
+        }
+    }
+
+    fn check_option(&self, key: &str, v: &Value) -> Result<(), String> {
+        use crate::option_check as c;
+        match key {
+            "size" => c::number(key, v, SIZE_RANGE.0, SIZE_RANGE.1),
+            "tolerance" => c::number(key, v, TOLERANCE_RANGE.0, TOLERANCE_RANGE.1),
+            "pressure" => c::boolean(key, v),
+            _ => Err(c::unknown(key)),
         }
     }
 }

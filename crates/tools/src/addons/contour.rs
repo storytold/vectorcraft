@@ -10,9 +10,9 @@
 //! anywhere changes nothing until the pointer moves, and a Contour that already stands at some
 //! distance continues from there. Shift rounds the distance to whole points.
 
+use craft_geom::{BezPath, FillRule, Point, hit};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{BezPath, FillRule, Point, hit};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -245,6 +245,15 @@ impl Tool for ContourTool {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
+        match key {
+            "corners" if value.as_str().and_then(Corners::parse).is_some() => Ok(()),
+            "corners" => Err("`corners` must be one of `sharp`, `round`, `square`".into()),
+            "miterLimit" => crate::option_check::number(key, value, 1.0, 500.0),
+            _ => Err(crate::option_check::unknown(key)),
         }
     }
 

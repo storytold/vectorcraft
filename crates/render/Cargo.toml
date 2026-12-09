@@ -9,23 +9,24 @@ description = "VectorCraft renderer: document to pixels (vello_cpu backend)"
 workspace = true
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-effects = { workspace = true }
+vectorcraft-pathops = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vello_cpu = { workspace = true }
 # Filter types (Gaussian blur, drop shadow) are not re-exported by vello_cpu 0.2.
 vello_common = { version = "0.2", default-features = false }
+# Hands a rendered pixmap's buffer over as bytes (`group::into_bytes`).
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 image = { workspace = true }
-flate2 = { workspace = true }
+craft-gif = { workspace = true }
+craft-image-codecs = { workspace = true }
 jpeg-encoder = { workspace = true }
-gif = { workspace = true }
-# TIFF LZW compression (MIT OR Apache-2.0; already used by the image crate's TIFF reader).
-weezl = "0.2"
-# PNG rows read one at a time (MIT OR Apache-2.0; already used by the image crate's PNG reader).
-png = "0.18"
+craft-stream-codecs = { workspace = true }
+flate2 = { workspace = true }
 log = { workspace = true }
 # Combining marks inside a lam-alef cluster (MIT OR Apache-2.0; already used by vectorcraft-text).
 unicode-general-category = "1"
@@ -39,16 +40,19 @@ vello_cpu = { workspace = true, features = ["multithreading"] }
 winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
 
 [dev-dependencies]
+# The TIFF LZW writer before craft-stream-codecs, the reference encode/tests_tiff.rs compares it with.
+weezl = "0.2"
 vectorcraft-testkit = { workspace = true }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 # Live-effect plug-ins the cache tests install, written in WebAssembly text.
-vectorcraft-plugins = { workspace = true }
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 wat = { workspace = true }
 # Decoders the export tests read their files back with.
-image = { workspace = true, features = ["tga"] }
-tiff = "0.11"
-# Reads the PSD exports back (MIT OR Apache-2.0).
-psd = "0.3"
+image = { workspace = true }
+craft-tiff = { workspace = true }
+craft-psd = { workspace = true }
 proptest = { workspace = true }
 serde_json = { workspace = true }
+# How many times the symbol list is read to find symbols by name.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count"] }

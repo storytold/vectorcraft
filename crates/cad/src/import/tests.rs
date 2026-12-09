@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
-use kurbo::ParamCurve;
+use craft_geom::{Affine, FillRule, Point, Rect, shapes};
+use kurbo::{ParamCurve, Shape};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Justify, Node, NodeKind, TextObject, Unit};
-use vectorcraft_geom::{Affine, FillRule, Point, Rect, shapes};
+use vectorcraft_doc::{Appearance, Document, Justify, LineCap, Node, NodeKind, TextObject, Unit};
 
 use super::*;
 
@@ -140,6 +140,12 @@ fn units_choose_the_default_scale() {
         assert_eq!((i.unit, i.units.as_str()), (Unit::Millimeters, name));
         assert!((i.scale * pt - 72.0 / 25.4).abs() < 1e-9, "{name}: 1 mm is {} units", i.scale);
     }
+    // Miles and kilometers have no unit of their own, so they read as millimeters at their scale.
+    for (code, name, pt) in [("3", "Miles", 72.0 * 63_360.0), ("7", "Kilometers", 72.0 / 0.0254 * 1e3)] {
+        let i = info(&drawing(&[(9, "$INSUNITS"), (70, code)], &[], &[], LINE)).unwrap();
+        assert_eq!((i.unit, i.units.as_str()), (Unit::Millimeters, name));
+        assert!((i.scale * pt - 72.0 / 25.4).abs() < 1e-9, "{name}: 1 mm is {} units", i.scale);
+    }
     let survey_in = open(&drawing(&[(9, "$INSUNITS"), (70, "22")], &[], &[], LINE), &ImportOptions::default()).document;
     assert!((survey_in.artboards[0].rect.width() - 7200.0144000288).abs() < 1e-6, "{:?}", survey_in.artboards[0].rect);
     let imperial = info(&drawing(&[(9, "$MEASUREMENT"), (70, "0")], &[], &[], LINE)).unwrap();
@@ -240,6 +246,125 @@ fn polyline_bulges_are_exact_arcs() {
     let b = bounds(arc);
     assert!((b.width() - 20.0).abs() < 1e-4 && (b.height() - 10.0).abs() < 1e-4, "{b:?}");
     assert!((b.y1 - height(&doc)).abs() < 1e-4, "the arc's chord is at y 0: {b:?}");
+}
+
+/// The straight segments of the paths of the one object a drawing brings in, in drawing
+/// coordinates (y up), each with its ends in order, sorted.
+fn drawn_edges(r: &Imported) -> Vec<[(i64, i64); 2]> {
+    let doc = &r.document;
+    assert_eq!(doc.layers[0].children().map_or(0, Vec::len), 1, "one object: {:?}", r.warnings);
+    let h = height(doc);
+    let at = |p: Point| (p.x.round() as i64, (h - p.y).round() as i64);
+    let mut edges = vec![];
+    for n in leaves(doc) {
+        let NodeKind::Path { path, .. } = &n.kind else { panic!("not a path: {:?}", n.kind) };
+        for s in path.to_bezpath().segments() {
+            let kurbo::PathSeg::Line(l) = s else { panic!("not a line: {s:?}") };
+            edges.push([at(l.p0), at(l.p1)]);
+        }
+    }
+    sorted(edges)
+}
+
+/// Edges with their ends in order, sorted.
+fn sorted(mut e: Vec<[(i64, i64); 2]>) -> Vec<[(i64, i64); 2]> {
+    for x in &mut e {
+        x.sort_unstable();
+    }
+    e.sort_unstable();
+    e
+}
+
+fn vertex(flags: &'static str, x: &'static str, y: &'static str, z: &'static str) -> [(i32, &'static str); 5] {
+    [(0, "VERTEX"), (70, flags), (10, x), (20, y), (30, z)]
+}
+
+#[test]
+fn polyface_meshes_draw_their_faces_visible_edges_from_above() {
+    // A square at two heights as two triangles sharing a hidden diagonal, and a face naming a
+    // vertex the mesh doesn't have.
+    let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, "64"), (71, "4"), (72, "3")];
+    for (x, y, z) in [("0", "0", "5"), ("10", "0", "5"), ("10", "10", "0"), ("0", "10", "0")] {
+        e.extend(vertex("192", x, y, z));
+    }
+    for f in [["1", "2", "-3"], ["3", "4", "-1"], ["1", "2", "9"]] {
+        e.extend(vertex("128", "0", "0", "0"));
+        e.extend([(71, f[0]), (72, f[1]), (73, f[2])]);
+    }
+    e.push((0, "SEQEND"));
+    let r = open(&entities(&e), &points());
+    let square = sorted(vec![[(0, 0), (10, 0)], [(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]);
+    assert_eq!(drawn_edges(&r), square, "the outline without the diagonal");
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+    // With every edge visible, each face is a closed outline.
+    let e: Vec<(i32, &str)> = e.iter().map(|&(c, v)| (c, v.trim_start_matches('-'))).collect();
+    let r = open(&entities(&e), &points());
+    let diagonal = drawn_edges(&r).iter().filter(|e| **e == [(0, 0), (10, 10)]).count();
+    assert_eq!(diagonal, 2, "the diagonal, once per face");
+    let faces = leaves(&r.document);
+    assert_eq!(faces.len(), 2);
+    assert!(faces.iter().all(|f| f.path_data().is_some_and(|p| p.subpaths.iter().all(|s| s.closed))));
+}
+
+#[test]
+fn polygon_meshes_draw_their_m_and_n_lines_from_above() {
+    // Rows of 3 vertices: N runs along x, M along y.
+    let grid = |flags: &'static str, m: &'static str, n: &'static str, rows: &[&'static str]| {
+        let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, flags), (71, m), (72, n)];
+        for y in rows {
+            for x in ["0", "10", "20"] {
+                e.extend(vertex("64", x, y, "7"));
+            }
+        }
+        e.push((0, "SEQEND"));
+        e
+    };
+    let edges = |e: &[(i32, &str)]| drawn_edges(&open(&entities(e), &points()));
+    let rows = vec![[(0, 0), (10, 0)], [(10, 0), (20, 0)], [(0, 10), (10, 10)], [(10, 10), (20, 10)]];
+    let cols = vec![[(0, 0), (0, 10)], [(10, 0), (10, 10)], [(20, 0), (20, 10)]];
+    let open_grid = sorted([rows.clone(), cols.clone()].concat());
+    assert_eq!(edges(&grid("16", "2", "3", &["0", "10"])), open_grid);
+    // Closed in N (32): each row joins its last vertex to its first.
+    let wrap = vec![[(20, 0), (0, 0)], [(20, 10), (0, 10)]];
+    assert_eq!(edges(&grid("48", "2", "3", &["0", "10"])), sorted([rows, cols, wrap].concat()));
+    // Closed in M (1): each column joins its last vertex to its first.
+    let tall = edges(&grid("17", "3", "3", &["0", "10", "20"]));
+    for e in [[(0, 0), (0, 20)], [(10, 0), (10, 20)], [(20, 0), (20, 20)]] {
+        assert_eq!(tall.iter().filter(|x| **x == e).count(), 1, "{e:?} in {tall:?}");
+    }
+    // A smoothed mesh draws its surface (73 by 74 vertices), not the frame before it, even when
+    // the frame (3 by 2) has as many vertices.
+    let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, "20"), (71, "3"), (72, "2"), (73, "2"), (74, "3"), (75, "6")];
+    for (x, y) in [("-50", "-50"), ("50", "-50"), ("-50", "0"), ("50", "0"), ("-50", "50"), ("50", "50")] {
+        e.extend(vertex("80", x, y, "0"));
+    }
+    e.extend_from_slice(&grid("16", "2", "3", &["0", "10"])[5..]);
+    assert_eq!(edges(&e), open_grid);
+    // When the surface counts (2 by 4) don't fit, the frame's (3 by 2) don't describe the surface
+    // vertices either: the mesh is left out with a warning.
+    let i = e.iter().position(|t| *t == (74, "3")).unwrap_or_else(|| panic!("no group 74 in {e:?}"));
+    e[i] = (74, "4");
+    let r = open(&entities(&e), &points());
+    assert!(leaves(&r.document).is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+    // Vertices that don't fill the grid: the mesh is left out with a warning.
+    let r = open(&entities(&grid("16", "2", "4", &["0", "10"])), &points());
+    assert!(leaves(&r.document).is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+}
+
+#[test]
+fn three_d_faces_leave_out_their_hidden_edges() {
+    let edges = |hidden: &'static str| {
+        let mut e: Vec<(i32, &str)> = vec![(0, "3DFACE"), (70, hidden)];
+        e.extend([(10, "0"), (20, "0"), (11, "10"), (21, "0"), (12, "10"), (22, "10"), (13, "0"), (23, "10")]);
+        drawn_edges(&open(&entities(&e), &points()))
+    };
+    let square = sorted(vec![[(0, 0), (10, 0)], [(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]);
+    assert_eq!(edges("0"), square);
+    // Bit 0 hides the edge from the first corner, bit 2 the one from the third.
+    assert_eq!(edges("1"), sorted(vec![[(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]));
+    assert_eq!(edges("5"), sorted(vec![[(10, 0), (10, 10)], [(0, 10), (0, 0)]]));
 }
 
 #[test]
@@ -380,24 +505,629 @@ fn solid_hatches_fill_and_pattern_hatches_outline() {
     assert!(square.appearance.fill().is_some_and(|f| !f.paint.is_none()));
 }
 
+/// [`hatch`]'s square with a round hole, as a pattern hatch of level lines 10 apart through
+/// y 5, 15 … 95, in linetype `linetype`, with `dashes` (79 and 49 groups).
+fn pattern_hatch(linetype: &'static str, dashes: &[(i32, &'static str)]) -> Vec<(i32, &'static str)> {
+    let mut e = hatch("0");
+    e.insert(1, (6, linetype));
+    let seeds = e.iter().position(|p| *p == (98, "0")).unwrap();
+    let mut lines = vec![(78, "1"), (53, "0"), (43, "0"), (44, "5"), (45, "0"), (46, "10")];
+    lines.extend_from_slice(if dashes.is_empty() { &[(79, "0")] } else { dashes });
+    e.splice(seeds..seeds, lines);
+    e
+}
+
 #[test]
-fn hatch_declaring_many_absent_source_handles_parses_quickly() {
+fn ignore_islands_hatches_fill_and_pattern_through_the_hole() {
+    let mut e = hatch("1");
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "ignore islands leaves only the outer square");
+    assert!(path.subpaths[0].closed);
+    assert!(area.appearance.fill().is_some_and(|f| !f.paint.is_none()));
+    let box_area = bounds(area).area();
+    assert!((path.to_bezpath().area().abs() - box_area).abs() < box_area * 1e-9, "the whole square is filled");
+
+    let mut e = pattern_hatch("CONTINUOUS", &[]);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [lines] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &lines.kind else { panic!("{:?}", lines.kind) };
+    assert_eq!(children.len(), 10, "the ten level lines are not cut by the hole");
+    let width = bounds(lines).width();
+    assert!(children.iter().all(|c| (bounds(c).width() - width).abs() < width * 1e-9), "each line spans the square");
+}
+
+#[test]
+fn hatch_island_styles_select_nested_boundary_levels() {
+    let mut e = hatch("1");
+    let count = e.iter().position(|p| p.0 == 91).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    e[count] = (91, "3");
+    let mut loops = Vec::new();
+    // Innermost first so nesting depends on geometry, not boundary order or flags.
+    for (lo, hi) in [("40", "60"), ("0", "100"), ("20", "80")] {
+        loops.extend([
+            (92, "2"),
+            (72, "0"),
+            (73, "1"),
+            (93, "4"),
+            (10, lo),
+            (20, lo),
+            (10, hi),
+            (20, lo),
+            (10, hi),
+            (20, hi),
+            (10, lo),
+            (20, hi),
+            (97, "0"),
+        ]);
+    }
+    e.splice(count + 1..end, loops);
+    // The sides of the squares each style keeps: normal and unknown styles all three, outer the
+    // outermost and middle ones, ignore the outermost alone.
+    for (style, expected) in [("0", &[20.0, 60.0, 100.0][..]), ("1", &[60.0, 100.0]), ("2", &[100.0]), ("3", &[20.0, 60.0, 100.0])] {
+        *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, style);
+        let r = open(&entities(&e), &points());
+        assert!(r.warnings.is_empty(), "style {style}: {:?}", r.warnings);
+        let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+        let mut sides: Vec<f64> = match &area.kind {
+            NodeKind::Compound { children, rule } => {
+                assert_eq!(*rule, FillRule::EvenOdd);
+                children.iter().map(|c| bounds(c).width().round()).collect()
+            }
+            _ => {
+                assert_eq!(area.path_data().unwrap().subpaths.len(), 1);
+                vec![bounds(area).width().round()]
+            }
+        };
+        sides.sort_by(f64::total_cmp);
+        assert_eq!(sides, expected, "boundary loops for island style {style}");
+        assert!(area.appearance.fill().is_some_and(|f| !f.paint.is_none()));
+    }
+}
+
+#[test]
+fn hatch_ignore_islands_drops_small_island_far_from_origin() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    for (lo, hi) in [("100000000", "100000001"), ("100000000.2", "100000000.8")] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)] {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    // Centered, so the art far from the drawing's origin lands on the canvas.
+    let r = open(&entities(&e), &ImportOptions { center: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the small island far from the origin is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_small_island_with_distant_outer_loop() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    *e.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "3");
+    let mut loops = Vec::new();
+    for (lo, hi) in [("0", "1"), ("0.2", "0.8"), ("100000000", "100000001")] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)] {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    // Fitted to the artboard: the drawing spans more than the canvas holds at 1:1.
+    let r = open(&entities(&e), &ImportOptions { fit: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &area.kind else { panic!("both outer boundary loops must remain") };
+    assert_eq!(children.len(), 2, "the island is removed and both outer squares remain");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_tiny_island_with_distant_outer_loop() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    *e.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "3");
+    let mut loops = Vec::new();
+    for (lo, hi) in [("0", "0.000001"), ("0.0000002", "0.0000008"), ("100000000000", "100000000001")] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)] {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    // Fitted to the artboard: the drawing spans more than the canvas holds at 1:1.
+    let r = open(&entities(&e), &ImportOptions { fit: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &area.kind else { panic!("both outer boundary loops must remain") };
+    assert_eq!(children.len(), 2, "the tiny island is removed and both outer squares remain");
+}
+
+#[test]
+fn hatch_ignore_islands_keeps_squares_sharing_an_edge() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    // The first vertex lies on the second square's left edge.
+    for vertices in [[("10", "0"), ("10", "10"), ("0", "10"), ("0", "0")], [("10", "0"), ("20", "0"), ("20", "10"), ("10", "10")]] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &area.kind else { panic!("both boundary loops must remain") };
+    assert_eq!(children.len(), 2, "adjacent squares are both boundaries");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_square_touching_outer_boundary_at_a_vertex() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    // The island's first vertex touches the outer square's right edge, where
+    // winding is zero. Its other vertices and all segment midpoints are inside.
+    for vertices in [[("100", "50"), ("75", "75"), ("50", "50"), ("75", "25")], [("0", "0"), ("100", "0"), ("100", "100"), ("0", "100")]] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the touching island is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_square_sharing_two_outer_edges() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    for vertices in [[("50", "50"), ("100", "50"), ("100", "100"), ("50", "100")], [("0", "0"), ("100", "0"), ("100", "100"), ("0", "100")]] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the island sharing two outer edges is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_thin_island() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    for vertices in [
+        [("0", "0"), ("100", "0"), ("100", "0.00001"), ("0", "0.00001")],
+        [("10", "0.000002"), ("90", "0.000002"), ("90", "0.000008"), ("10", "0.000008")],
+    ] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the thin island is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_rotated_thin_island() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    // These are the previous test's corners turned 45 degrees about the origin.
+    for vertices in [
+        [("0", "0"), ("70.7106781187", "70.7106781187"), ("70.7106710476", "70.7106851897"), ("-0.00000707106781187", "0.00000707106781187")],
+        [
+            ("7.07106639765", "7.07106922608"),
+            ("63.6396088926", "63.6396117210"),
+            ("63.6396046499", "63.6396159636"),
+            ("7.07106215421", "7.07107346952"),
+        ],
+    ] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the rotated thin island is removed");
+}
+
+#[test]
+fn hatch_island_work_limit_keeps_all_loops_and_warns_only_for_island_styles() {
+    let mut e = hatch("1");
+    let count = e.iter().position(|p| p.0 == 91).unwrap();
+    let hole = e.iter().position(|p| *p == (92, "0")).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    e[count] = (91, "16");
+    // Keep the outer square and add 15 inner squares. With at least five path elements
+    // per square, 16 loops require at least 1,280 steps, over the test-time limit.
+    // Without the fallback, ignore style removes the inner squares.
+    let inner = [
+        (92, "2"),
+        (72, "0"),
+        (73, "1"),
+        (93, "4"),
+        (10, "20"),
+        (20, "20"),
+        (10, "80"),
+        (20, "20"),
+        (10, "80"),
+        (20, "80"),
+        (10, "20"),
+        (20, "80"),
+        (97, "0"),
+    ];
+    e.splice(hole..end, inner.repeat(15));
+    for style in ["2", "0"] {
+        *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, style);
+        let r = open(&entities(&e), &points());
+        let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+        let count = match &area.kind {
+            NodeKind::Compound { children, .. } => children.len(),
+            _ => area.path_data().unwrap().subpaths.len(),
+        };
+        assert_eq!(count, 16, "every boundary loop is kept for style {style}");
+        if style == "2" {
+            assert_eq!(r.warnings, ["hatches with too many boundary points to sort into islands are filled as if every loop were a boundary"]);
+        } else {
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        }
+    }
+}
+
+#[test]
+fn pattern_hatches_draw_their_lines_inside_the_boundary() {
+    // A dashed linetype on the hatch: its pattern lines stay solid, as the pattern defines them.
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    let r = open(&drawing(&[], &tables, &[], &pattern_hatch("DASHED", &[])), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [lines] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &lines.kind else { panic!("{:?}", lines.kind) };
+    // Ten lines; the four that cross the hole (y 35 to 65) are cut in two.
+    assert_eq!(children.len(), 14);
+    assert_eq!(stroke_rgb(lines), [255, 0, 0, 255]);
+    assert!(lines.appearance.fill().is_none_or(|f| f.paint.is_none()), "the lines are not filled");
+    assert!(lines.appearance.stroke().is_some_and(|s| s.dash.is_none()), "no linetype dashes on pattern lines");
+    let h = height(&r.document);
+    for c in children {
+        let pts = path_points(c);
+        let (a, b) = (pts[0], *pts.last().unwrap());
+        let y = h - a.y;
+        assert!((a.y - b.y).abs() < 1e-9 && (y - 5.0).rem_euclid(10.0) < 1e-9, "level lines through y 5, 15 …: {a:?} {b:?}");
+        assert!(a.x.min(b.x) >= -1e-9 && a.x.max(b.x) <= 100.0 + 1e-9, "inside the square: {a:?} {b:?}");
+        let mid = Point::new((a.x + b.x) / 2.0, y);
+        assert!(mid.distance(Point::new(50.0, 50.0)) > 20.0, "outside the hole: {a:?} {b:?}");
+    }
+    assert!(lines.appearance.stroke().is_some_and(|s| s.cap != LineCap::Round));
+    // A pattern of dots (no length) shows them with round caps.
+    let r = open(&entities(&pattern_hatch("CONTINUOUS", &[(79, "2"), (49, "0"), (49, "-5")])), &points());
+    let [dots] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    assert!(dots.appearance.stroke().is_some_and(|s| s.cap == LineCap::Round), "{:?}", r.warnings);
+    // Dashes and dots together: the dots take round caps on a path of their own, and the dashes
+    // keep butt caps, so they do not grow into their gaps.
+    let mixed = [(79, "4"), (49, "3"), (49, "-2"), (49, "0"), (49, "-5")];
+    let r = open(&entities(&pattern_hatch("CONTINUOUS", &mixed)), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [hatch_art] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let [dashes, dots] = &hatch_art.children().unwrap()[..] else { panic!("dashes and dots: {:?}", hatch_art.kind) };
+    assert!(dashes.appearance.stroke().is_some_and(|s| s.cap != LineCap::Round));
+    assert!(dots.appearance.stroke().is_some_and(|s| s.cap == LineCap::Round));
+    let length = |n: &Node| {
+        let pts = path_points(n);
+        pts[0].distance(*pts.last().unwrap())
+    };
+    let pieces = |n: &Node| match &n.kind {
+        NodeKind::Compound { children, .. } => children.iter().map(|c| (**c).clone()).collect(),
+        _ => vec![n.clone()],
+    };
+    assert!(pieces(dashes).iter().all(|c| length(c) > 1e-9), "no dots among the dashes");
+    assert!(pieces(dots).iter().all(|c| length(c) < 1e-9), "only dots");
+    // Without its pattern lines a pattern hatch still comes in as its boundary, with a note.
+    let r = open(&entities(&hatch("0")), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("without usable pattern lines")), "{:?}", r.warnings);
+}
+
+#[test]
+fn user_defined_double_hatches_draw_level_and_vertical_lines() {
+    for double in ["1", "0"] {
+        let mut e = pattern_hatch("CONTINUOUS", &[]);
+        let kind = e.iter().position(|p| *p == (76, "1")).unwrap();
+        e[kind] = (76, "0");
+        e.insert(kind + 1, (77, double));
+        let r = open(&entities(&e), &points());
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let [lines] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+        let NodeKind::Compound { children, .. } = &lines.kind else { panic!("{:?}", lines.kind) };
+        let (mut level, mut vertical) = (0, 0);
+        for c in children {
+            let pts = path_points(c);
+            let (a, b) = (pts[0], *pts.last().unwrap());
+            if (a.y - b.y).abs() < 1e-9 && (a.x - b.x).abs() > 1e-9 {
+                level += 1;
+            } else if (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() > 1e-9 {
+                vertical += 1;
+            } else {
+                panic!("level or vertical piece: {a:?} {b:?}");
+            }
+        }
+        assert!(level > 0, "level pieces with double = {double}");
+        assert_eq!(vertical > 0, double == "1", "vertical pieces with double = {double}");
+    }
+}
+
+#[test]
+fn pattern_hatches_share_the_drawings_budget() {
+    // Keep the fixture's square alone so every fallback is one closed path.
+    let mut hatch = pattern_hatch("CONTINUOUS", &[]);
+    let hole = hatch.iter().position(|p| *p == (92, "0")).unwrap();
+    let end = hatch.iter().position(|p| p.0 == 75).unwrap();
+    hatch.drain(hole..end);
+    *hatch.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "1");
+    let limit = super::hatch::MAX_TOTAL_PIECES;
+    let count = limit / 10 + 5;
+    let e = hatch.repeat(count);
+    let r = open(&entities(&e), &points());
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings[0].contains("2,000,000 dashes in all"), "{:?}", r.warnings);
+    let art = r.document.layers[0].children().unwrap();
+    assert_eq!(art.len(), count, "each hatch keeps its place");
+    let mut pieces = 0;
+    let mut boundaries = 0;
+    for n in art {
+        if let NodeKind::Compound { children, .. } = &n.kind {
+            assert_eq!(boundaries, 0, "all hatches after exhaustion keep their boundaries");
+            pieces += children.len();
+            assert!(children.iter().all(|c| c.path_data().is_some_and(|p| p.subpaths.iter().all(|s| !s.closed))));
+        } else {
+            let path = n.path_data().unwrap();
+            assert_eq!(path.subpaths.len(), 1);
+            assert!(path.subpaths[0].closed);
+            boundaries += 1;
+        }
+    }
+    assert!(pieces > 0 && pieces <= limit, "{pieces} pieces against {limit}");
+    assert!(boundaries >= 5, "hatches past the budget keep their boundaries");
+}
+
+/// [`hatch`]'s square with a round hole, filled with gradient `name` at `angle` (radians) from
+/// a true color (red) to color 5 (blue), or from red alone with `tint`.
+fn gradient_hatch(name: &'static str, angle: &'static str, tint: Option<&'static str>) -> Vec<(i32, &'static str)> {
+    let mut e = hatch("1");
+    e.extend([(450, "1"), (451, "0"), (452, if tint.is_some() { "1" } else { "0" }), (453, "2"), (460, angle), (461, "0")]);
+    e.extend([(462, tint.unwrap_or("0")), (463, "0"), (63, "1"), (421, "16711680"), (463, "1"), (63, "5"), (470, name)]);
+    e
+}
+
+fn gradient_of(n: &Node) -> vectorcraft_color::GradientPaint {
+    match n.appearance.fill().map(|f| &f.paint) {
+        Some(Paint::Gradient(g)) => (**g).clone(),
+        other => panic!("not a gradient: {other:?}"),
+    }
+}
+
+#[test]
+fn gradient_hatches_keep_their_gradient() {
+    let r = open(&entities(&gradient_hatch("LINEAR", "0", None)), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let g = gradient_of(area);
+    let colors: Vec<[u8; 4]> = g.gradient.stops.iter().map(|s| s.color.to_rgba8(1.0)).collect();
+    assert_eq!(g.gradient.kind, vectorcraft_color::GradientKind::Linear);
+    assert_eq!(colors, [[255, 0, 0, 255], [0, 0, 255, 255]], "the true color, then color 5");
+    // Level, across the square from left to right through its middle.
+    let (h, geom) = (height(&r.document), g.geom.unwrap());
+    assert!(geom.start.distance(Point::new(0.0, h - 50.0)) < 1e-9 && geom.end.distance(Point::new(100.0, h - 50.0)) < 1e-9, "{geom:?}");
+    // A quarter turn runs it up the square: from the bottom (larger y in the document) to the top.
+    let r = open(&entities(&gradient_hatch("LINEAR", "1.5707963267948966", None)), &points());
+    let geom = gradient_of(&r.document.layers[0].children().unwrap()[0]).geom.unwrap();
+    assert!(geom.start.distance(Point::new(50.0, h)) < 1e-6 && geom.end.distance(Point::new(50.0, h - 100.0)) < 1e-6, "{geom:?}");
+    // A one-color sphere tinted to white: white in the center, red at the edge.
+    let r = open(&entities(&gradient_hatch("SPHERICAL", "0", Some("1"))), &points());
+    let g = gradient_of(&r.document.layers[0].children().unwrap()[0]);
+    let colors: Vec<[u8; 4]> = g.gradient.stops.iter().map(|s| s.color.to_rgba8(1.0)).collect();
+    assert_eq!((g.gradient.kind, colors), (vectorcraft_color::GradientKind::Radial, vec![[255; 4], [255, 0, 0, 255]]));
+    assert!(g.geom.unwrap().start.distance(Point::new(50.0, h - 50.0)) < 1e-9);
+}
+
+#[test]
+fn block_gradient_stops_keep_the_inserts_color() {
+    for (color, layer) in [("0", "Doors"), ("256", "0")] {
+        for (second, tint) in [(false, None), (true, None), (false, Some("1"))] {
+            let mut hatch = gradient_hatch("LINEAR", "0", tint);
+            // The hatch's explicit color and other properties do not need insert inheritance.
+            hatch.splice(1..1, [(8, layer), (6, "CONTINUOUS"), (370, "25")]);
+            hatch.retain(|p| p.0 != 421);
+            let stop = hatch.iter_mut().filter(|p| p.0 == 63).nth(usize::from(second)).unwrap();
+            *stop = (63, color);
+            let inserts = [(0, "INSERT"), (8, "Doors"), (2, "Door"), (62, "3"), (10, "0"), (20, "0")];
+            let r = open(&with_door(&hatch, &inserts), &points());
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            let [symbol] = &r.document.symbols[..] else { panic!("one symbol") };
+            let g = gradient_of(&symbol.art);
+            let stop = &g.gradient.stops[usize::from(second)];
+            let expected = if color == "0" { [0, 255, 0, 255] } else { [0, 0, 255, 255] };
+            assert_eq!(stop.color.to_rgba8(1.0), expected, "color {color}, second {second}, tint {tint:?}");
+        }
+    }
+}
+
+#[test]
+fn gradient_hatches_far_out_keep_their_fill() {
+    // A sphere hatch on a strip 10 wide ending 1e12 out: its circle reaches past 1e12, and the
+    // strip still comes in, centered on the artboard.
+    let mut e = vec![(0, "HATCH"), (62, "1"), (10, "0"), (20, "0"), (30, "0"), (2, "SOLID"), (70, "1"), (71, "0"), (91, "1")];
+    e.extend([(92, "3"), (72, "0"), (73, "1"), (93, "4")]);
+    for (x, y) in [("999999999990", "0"), ("1000000000000", "0"), ("1000000000000", "100"), ("999999999990", "100")] {
+        e.extend([(10, x), (20, y)]);
+    }
+    e.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+    e.extend([(450, "1"), (451, "0"), (452, "0"), (453, "2"), (460, "0"), (461, "0")]);
+    e.extend([(462, "0"), (463, "0"), (63, "1"), (463, "1"), (63, "5"), (470, "SPHERICAL")]);
+    let r = open(&entities(&e), &ImportOptions { center: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    assert_eq!(gradient_of(area).gradient.kind, vectorcraft_color::GradientKind::Radial);
+    assert_eq!(bounds(area).width().round(), 10.0);
+}
+
+/// [`with_door`] with a dashed linetype `DASHED` in the drawing.
+fn with_dashed_door(block_art: &[(i32, &'static str)], inserts: &[(i32, &'static str)]) -> Vec<u8> {
+    let mut blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Door"), (70, "0"), (10, "5"), (20, "5"), (3, "Door")];
+    blocks.extend_from_slice(block_art);
+    blocks.push((0, "ENDBLK"));
+    let tables = [
+        (0, "TABLE"),
+        (2, "LTYPE"),
+        (0, "LTYPE"),
+        (2, "DASHED"),
+        (73, "2"),
+        (40, "15"),
+        (49, "10"),
+        (49, "-5"),
+        (0, "ENDTAB"),
+        (0, "TABLE"),
+        (2, "LAYER"),
+        (0, "LAYER"),
+        (2, "Doors"),
+        (70, "0"),
+        (62, "5"),
+        (6, "CONTINUOUS"),
+        (0, "ENDTAB"),
+    ];
+    drawing(&[], &tables, &blocks, inserts)
+}
+
+/// Whether `n` or any object inside it has a dashed stroke.
+fn dashed(n: &Node) -> bool {
+    n.appearance.stroke().is_some_and(|s| s.dash.is_some()) || n.children().is_some_and(|c| c.iter().any(|c| dashed(c)))
+}
+
+#[test]
+fn block_pattern_hatches_ignore_the_inserts_linetype() {
+    let inserts = [(0, "INSERT"), (2, "Door"), (62, "1"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Door"), (62, "3"), (10, "200"), (20, "0")];
+    // Pattern lines draw without a linetype: inserts of other colors share one symbol.
+    let mut lines = pattern_hatch("BYBLOCK", &[]);
+    lines.splice(1..1, [(8, "Doors"), (370, "25")]);
+    let r = open(&with_door(&lines, &inserts), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.document.symbols.len(), 1);
+    // A pattern hatch drawn as its boundary strokes it in the insert's linetype.
+    let mut boundary = hatch("0");
+    boundary.splice(1..1, [(8, "Doors"), (370, "25"), (6, "BYBLOCK")]);
+    let r = open(&with_door(&boundary, &inserts), &points());
+    assert_eq!(r.document.symbols.len(), 2, "{:?}", r.warnings);
+
+    // Inserts of one color, one dashed and one continuous.
+    let inserts =
+        [(0, "INSERT"), (2, "Door"), (6, "DASHED"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Door"), (6, "CONTINUOUS"), (10, "200"), (20, "0")];
+    let r = open(&with_dashed_door(&lines, &inserts), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [symbol] = &r.document.symbols[..] else { panic!("one symbol for both linetypes") };
+    assert!(!dashed(&symbol.art), "pattern lines carry no linetype dashes");
+    // The boundary drawn for each insert takes that insert's linetype.
+    let r = open(&with_dashed_door(&boundary, &inserts), &points());
+    assert_eq!(r.document.symbols.len(), 2, "{:?}", r.warnings);
+    let looks: Vec<bool> = leaves(&r.document)
+        .iter()
+        .map(|n| {
+            let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { panic!("{:?}", n.kind) };
+            dashed(&r.document.symbols.iter().find(|s| s.name == *symbol).unwrap().art)
+        })
+        .collect();
+    assert_eq!(looks, [true, false], "the dashed insert's boundary is dashed, the continuous one's is not");
+}
+
+#[test]
+fn hatch_declaring_many_absent_source_handles_reads_only_those_present() {
     let base = hatch("1");
     let at = |code: i32, from: usize| from + base[from..].iter().position(|p| p.0 == code).unwrap();
     let first = at(92, 0);
     let end = at(97, first) + 1;
-    let mut boundary = base[first..end].to_vec();
-    *boundary.last_mut().unwrap() = (97, "10000000");
-    let n = 300;
-    let mut e: Vec<(i32, &'static str)> = base[..first].to_vec();
-    e[at(91, 0)] = (91, "300");
-    for _ in 0..n {
-        e.extend_from_slice(&boundary);
-    }
-    e.extend_from_slice(&base[end..]);
-    let start = std::time::Instant::now();
-    let r = open(&entities(&e), &points());
-    assert!(start.elapsed() < std::time::Duration::from_millis(400), "took {:?}", start.elapsed());
+    // A hatch of `loops` copies of its first loop, each declaring 4,294,967,295 source handles
+    // (the largest count a 32-bit 97 group holds) and carrying `present` of them.
+    let declaring = |loops: &'static str, present: &[&'static str]| {
+        let mut boundary = base[first..end].to_vec();
+        *boundary.last_mut().unwrap() = (97, "4294967295");
+        boundary.extend(present.iter().map(|h| (330, *h)));
+        let mut e: Vec<(i32, &'static str)> = base[..first].to_vec();
+        e[at(91, 0)] = (91, loops);
+        for _ in 0..loops.parse::<usize>().unwrap() {
+            e.extend_from_slice(&boundary);
+        }
+        e.extend_from_slice(&base[end..]);
+        entities(&e)
+    };
+    let read = |loops: &'static str, present: &[&'static str]| {
+        let tags = craft_dxf::parse(&declaring(loops, present)).unwrap();
+        let doc = craft_dxf::model::Document::read(&tags);
+        let craft_dxf::model::EntityKind::Hatch(h) = craft_dxf::model::Entity::read(&doc.entities[0]).kind else { panic!("a hatch") };
+        h
+    };
+    // The handles that are there are read.
+    assert_eq!(read("1", &["2A", "2B"]).loops[0].sources, [0x2A, 0x2B]);
+    // Reading a loop's handles stops at the first one missing. A reader that stepped through the
+    // declared count would take 20,000 × 4,294,967,295 steps here, and a list sized for one loop's
+    // count would need 32 GiB, so this read does not return unless reading stops.
+    let h = read("20000", &[]);
+    assert_eq!(h.loops.len(), 20_000);
+    assert!(h.loops.iter().all(|l| l.sources.is_empty()));
+    // The import reads such a hatch too.
+    let r = open(&declaring("300", &[]), &points());
     assert_eq!(r.document.layers[0].children().unwrap().len(), 1, "{:?}", r.warnings);
 }
 
@@ -733,6 +1463,1222 @@ fn by_block_colours_make_a_symbol_per_look() {
     assert_eq!(doc.symbols.len(), 1);
 }
 
+/// The dash pattern and weight of the stroke of `n` (a path) or its first loop (a compound path).
+fn dash_and_weight(n: &Node) -> (Vec<f64>, f64) {
+    let n = match &n.kind {
+        NodeKind::Path { .. } => n,
+        _ => n.children().and_then(|c| c.first()).map(|c| &**c).unwrap_or_else(|| panic!("no path: {:?}", n.kind)),
+    };
+    let s = n.appearance.stroke().unwrap_or_else(|| panic!("no stroke: {:?}", n.appearance));
+    (s.dash.as_ref().map(|d| d.pattern.clone()).unwrap_or_default(), s.width)
+}
+
+/// The strokes of `inst`'s symbol's art (and of the symbols it places): each path's dash
+/// pattern and weight, in paint order.
+fn instance_strokes(doc: &Document, inst: &Node) -> Vec<(Vec<f64>, f64)> {
+    let NodeKind::SymbolInstance { symbol, .. } = &inst.kind else { panic!("{:?}", inst.kind) };
+    let art = &doc.symbols.iter().find(|s| &s.name == symbol).unwrap().art;
+    let mut out = vec![];
+    let mut walk = vec![art.clone()];
+    while let Some(n) = walk.pop() {
+        match &n.kind {
+            NodeKind::Path { .. } => out.push(dash_and_weight(&n)),
+            NodeKind::SymbolInstance { .. } => out.extend(instance_strokes(doc, &n)),
+            _ => walk.extend(n.children().into_iter().flatten().rev().cloned()),
+        }
+    }
+    out
+}
+
+#[test]
+fn scaled_inserts_scale_their_blocks_dashes_and_polyline_widths() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "Mark": a dashed line with a 0.5 mm lineweight and a polyline 2 units wide. "Pair" places
+    // "Mark" at scale 1, so the scale of an insert of "Pair" reaches it.
+    let blocks = [
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Mark"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (6, "DASHED"),
+        (370, "50"),
+        (10, "0"),
+        (20, "0"),
+        (11, "100"),
+        (21, "0"),
+        (0, "LWPOLYLINE"),
+        (8, "0"),
+        (90, "2"),
+        (70, "0"),
+        (43, "2"),
+        (10, "0"),
+        (20, "10"),
+        (10, "100"),
+        (20, "10"),
+        (0, "ENDBLK"),
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Pair"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (8, "0"),
+        (2, "Mark"),
+        (10, "0"),
+        (20, "0"),
+        (0, "ENDBLK"),
+    ];
+    let inserts = [
+        (0, "INSERT"),
+        (2, "Mark"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (2, "Mark"),
+        (10, "0"),
+        (20, "100"),
+        (41, "10"),
+        (42, "10"),
+        (0, "INSERT"),
+        (2, "Pair"),
+        (10, "0"),
+        (20, "300"),
+        (41, "10"),
+        (42, "10"),
+        (0, "INSERT"),
+        (2, "Mark"),
+        (10, "0"),
+        (20, "500"),
+        (41, "10"),
+        (42, "10"),
+    ];
+    let doc = open(&drawing(&[], &tables, &blocks, &inserts), &points()).document;
+    let insts = leaves(&doc);
+    let [one, ten, nested, ten_again] = &insts[..] else { panic!("{insts:?}") };
+    let at_one = instance_strokes(&doc, one);
+    let [(dash, lw), (no_dash, width)] = &at_one[..] else { panic!("{at_one:?}") };
+    assert!(dash.len() >= 2 && no_dash.is_empty() && *width > 0.0, "{at_one:?}");
+    // Instances leave the strokes in their art as they are, so the art carries the insert's scale.
+    let tenfold: Vec<f64> = dash.iter().map(|v| v * 10.0).collect();
+    for inst in [ten, nested] {
+        let got = instance_strokes(&doc, inst);
+        let [(d, w_lw), (_, w)] = &got[..] else { panic!("{got:?}") };
+        assert_eq!(d.len(), tenfold.len());
+        assert!(d.iter().zip(&tenfold).all(|(a, b)| (a - b).abs() < 1e-9), "dashes {d:?}, want {tenfold:?}");
+        assert!((w - width * 10.0).abs() < 1e-9, "polyline width {w}, want {}", width * 10.0);
+        assert!((w_lw - lw).abs() < 1e-12, "a lineweight is a physical width: {w_lw}, want {lw}");
+    }
+    // The copies still land where their inserts put them.
+    let NodeKind::SymbolInstance { symbol, xf } = &ten.kind else { panic!() };
+    let art = &doc.symbols.iter().find(|s| &s.name == symbol).unwrap().art;
+    let line = art.children().and_then(|c| c.first()).unwrap();
+    let end = *xf * *path_points(line).last().unwrap();
+    assert!(end.distance(Point::new(1000.0, height(&doc) - 100.0)) < 1e-6, "{end:?}");
+    // Inserts at one scale share a symbol.
+    let symbol_of = |n: &Node| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { symbol.clone() } else { panic!() };
+    assert_eq!(symbol_of(ten), symbol_of(ten_again));
+    assert_ne!(symbol_of(one), symbol_of(ten));
+}
+
+#[test]
+fn dashes_on_a_hidden_layer_leave_a_block_one_symbol_for_every_scale() {
+    let tables = [
+        (0, "TABLE"),
+        (2, "LTYPE"),
+        (0, "LTYPE"),
+        (2, "DASHED"),
+        (73, "2"),
+        (40, "15"),
+        (49, "10"),
+        (49, "-5"),
+        (0, "ENDTAB"),
+        (0, "TABLE"),
+        (2, "LAYER"),
+        (0, "LAYER"),
+        (2, "Off"),
+        (70, "0"),
+        (62, "-1"),
+        (0, "ENDTAB"),
+    ];
+    // "Mark": a solid line, and a dashed line on a hidden layer, which is not drawn.
+    let blocks = [
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Mark"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (10, "0"),
+        (20, "0"),
+        (11, "100"),
+        (21, "0"),
+        (0, "LINE"),
+        (8, "Off"),
+        (6, "DASHED"),
+        (10, "0"),
+        (20, "10"),
+        (11, "100"),
+        (21, "10"),
+        (0, "ENDBLK"),
+    ];
+    let inserts = [(0, "INSERT"), (2, "Mark"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Mark"), (10, "0"), (20, "100"), (41, "10"), (42, "10")];
+    let doc = open(&drawing(&[], &tables, &blocks, &inserts), &points()).document;
+    assert_eq!(leaves(&doc).len(), 2);
+    assert_eq!(doc.symbols.len(), 1, "{:?}", doc.symbols.iter().map(|s| &s.name).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_dashed_pattern_hatch_leaves_a_block_one_symbol_for_every_scale() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "Mark": a pattern hatch in a dashed linetype, whose lines are drawn without it.
+    let mut blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Mark"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([
+        (0, "HATCH"),
+        (8, "0"),
+        (6, "DASHED"),
+        (10, "0"),
+        (20, "0"),
+        (30, "0"),
+        (2, "ANSI31"),
+        (70, "0"),
+        (71, "0"),
+        (91, "1"),
+        (92, "2"),
+        (72, "0"),
+        (73, "1"),
+        (93, "4"),
+        (10, "0"),
+        (20, "0"),
+        (10, "100"),
+        (20, "0"),
+        (10, "100"),
+        (20, "50"),
+        (10, "0"),
+        (20, "50"),
+        (97, "0"),
+        (75, "0"),
+        (76, "1"),
+        (78, "1"),
+        (53, "0"),
+        (43, "0"),
+        (44, "5"),
+        (45, "0"),
+        (46, "10"),
+        (79, "0"),
+        (98, "0"),
+        (0, "ENDBLK"),
+    ]);
+    let inserts = [(0, "INSERT"), (2, "Mark"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Mark"), (10, "0"), (20, "100"), (41, "10"), (42, "10")];
+    let doc = open(&drawing(&[], &tables, &blocks, &inserts), &points()).document;
+    assert_eq!(leaves(&doc).len(), 2);
+    assert_eq!(doc.symbols.len(), 1, "{:?}", doc.symbols.iter().map(|s| &s.name).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_block_first_seen_at_the_nesting_limit_still_scales_its_dashes_when_placed_shallow() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "Root" first places the anonymous block "*P" through a chain of anonymous blocks
+    // *C1 > *C2 > ... deep enough that the scale check reaches "*P" but not "*D" inside it, then
+    // places "*P" directly. "*P" has a solid line and places "*D", a dashed line. Anonymous
+    // blocks are drawn as groups, so the direct placement draws "*D".
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "*D"), (70, "1"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "*P"), (70, "1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*D"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let chain = 6;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*C{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "*P" } else { Box::leak(format!("*C{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "Root"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*C1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*P"), (10, "0"), (20, "200"), (0, "ENDBLK")]);
+    let dashes = |scale: &'static str| {
+        let top = [(0, "INSERT"), (2, "Root"), (10, "0"), (20, "0"), (41, scale), (42, scale)];
+        let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+        let [root] = &leaves(&doc)[..] else { panic!("{:?}", leaves(&doc)) };
+        instance_strokes(&doc, root).into_iter().map(|(d, _)| d).filter(|d| !d.is_empty()).collect::<Vec<_>>()
+    };
+    let (at_one, at_ten) = (dashes("1"), dashes("10"));
+    assert!(!at_one.is_empty(), "the direct placement of Inner draws Dash");
+    assert_eq!(at_one.len(), at_ten.len());
+    for (one, ten) in at_one.iter().zip(&at_ten) {
+        let want: Vec<f64> = one.iter().map(|v| v * 10.0).collect();
+        assert_eq!(ten.len(), want.len());
+        assert!(ten.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-9), "dashes {ten:?}, want {want:?}");
+    }
+}
+
+#[test]
+fn repeated_inserts_of_a_block_past_the_nesting_limit_are_scale_checked_once() {
+    // "Deep" nests a solid line ten blocks down, past the nesting limit, and the drawing places
+    // it 1,000 times at one scale.
+    let mut blocks: Vec<(i32, &'static str)> = vec![];
+    for i in 1..=10 {
+        let name: &'static str = Box::leak(format!("N{i}").into_boxed_str());
+        let next: &'static str = Box::leak(format!("N{}", i + 1).into_boxed_str());
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "N11"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0"), (0, "ENDBLK")]);
+    let mut top: Vec<(i32, &'static str)> = vec![];
+    for _ in 0..1000 {
+        top.extend([(0, "INSERT"), (2, "N1"), (10, "0"), (20, "0"), (41, "2"), (42, "2")]);
+    }
+    build::SCALED_LOOK_ITEMS.with(|n| n.set(0));
+    let r = open(&drawing(&[], &[], &blocks, &top), &points());
+    let looked = build::SCALED_LOOK_ITEMS.with(std::cell::Cell::get);
+    assert_eq!(leaves(&r.document).len(), 1000);
+    assert!(looked < 100, "{looked} items looked at");
+}
+
+#[test]
+fn a_block_placed_too_deep_to_draw_its_dashes_shares_one_symbol_across_scales() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "Mark" has a solid line and places a dashed line four blocks down (D1 > D2 > D3 > Dash).
+    // The drawing places "Mark" directly at scale 2, where its dashes are drawn, then through
+    // W1 > W2 > W3 > W4 at scales 2 and 3, where the dashes are past the nesting limit, then
+    // directly again at scale 1.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Dash"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0"), (0, "ENDBLK")]);
+    let mut chain = |names: &[&'static str], last: &'static str| {
+        for (i, name) in names.iter().enumerate() {
+            let next = names.get(i + 1).copied().unwrap_or(last);
+            blocks.extend([(0, "BLOCK"), (8, "0"), (2, *name), (70, "0"), (10, "0"), (20, "0")]);
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+        }
+    };
+    chain(&["D1", "D2", "D3"], "Dash");
+    chain(&["W1", "W2", "W3", "W4"], "Mark");
+    // Anonymous blocks are drawn into whatever places them, so each placement of "*A1" looks
+    // "Mark" up again at depth 4.
+    chain(&["*A1", "*A2", "*A3", "*A4"], "Mark");
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "Mark"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "D1"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let insert = |block: &'static str, scale: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0"), (41, scale), (42, scale)];
+    let top: Vec<(i32, &str)> = [insert("Mark", "2"), insert("W1", "2"), insert("W1", "3"), insert("Mark", "1")].concat();
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    // The deep placements share one "W4" and one "Mark" whatever their scale; the direct ones
+    // have a "Mark" each, drawn at their scale.
+    assert_eq!(names.iter().filter(|n| n.starts_with("W4")).count(), 1, "{names:?}");
+    assert_eq!(names.iter().filter(|n| n.starts_with("Mark")).count(), 3, "{names:?}");
+    let insts = leaves(&doc);
+    let [at_two, _, _, at_one] = &insts[..] else { panic!("{insts:?}") };
+    for (inst, scale) in [(at_two, 2.0), (at_one, 1.0)] {
+        let dashes: Vec<Vec<f64>> = instance_strokes(&doc, inst).into_iter().map(|(d, _)| d).filter(|d| !d.is_empty()).collect();
+        assert_eq!(dashes.len(), 1, "the direct placement at scale {scale} draws its dashed line: {dashes:?}");
+    }
+    // Placements that alternate between the two depths look at the blocks once per depth.
+    let top: Vec<(i32, &str)> = (0..500).flat_map(|_| [insert("Mark", "1"), insert("*A1", "2")]).flatten().collect();
+    build::SCALED_LOOK_ITEMS.with(|n| n.set(0));
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let looked = build::SCALED_LOOK_ITEMS.with(std::cell::Cell::get);
+    assert_eq!(leaves(&doc).len(), 1000);
+    assert!(looked < 100, "{looked} items looked at");
+}
+
+#[test]
+fn a_block_cut_off_by_the_nesting_limit_keeps_the_art_a_shallower_placement_draws() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "S" has a solid line and places "D1", which has a solid line and places a dashed line. The
+    // anonymous chain *B2 > ... > *B8 places "S" one level deeper than *B3 > ... > *B8 does: too
+    // deep to draw "D1", where the shallower placement draws "D1" but not its dashed line.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Dash"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "D1"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "20"), (11, "100"), (21, "20")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "Dash"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "S"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "D1"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let chain = 8;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*B{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "S" } else { Box::leak(format!("*B{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let insert = |block: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0")];
+    let top: Vec<(i32, &str)> = [insert("*B2"), insert("*B3")].concat();
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    let insts = leaves(&doc);
+    let [deep, shallow] = &insts[..] else { panic!("{names:?}: {insts:?}") };
+    assert_eq!(instance_strokes(&doc, deep).len(), 1, "{names:?}: the deeper placement draws only the line of S");
+    let strokes = instance_strokes(&doc, shallow);
+    assert_eq!(strokes.len(), 2, "{names:?}: the shallower placement draws the lines of S and D1: {strokes:?}");
+}
+
+#[test]
+fn a_dashed_block_cut_off_by_the_nesting_limit_keeps_its_art_for_a_shallow_placement_at_the_same_scale() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "P" has a dashed line and places "C", which has a solid line. The anonymous chain
+    // *B1 > ... > *B7 places "P" at scale 10 too deep to draw "C"; the drawing places "P" at
+    // scale 1, the chain, then "P" at scale 10.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "C"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "C"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let chain = 7;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*B{i}").into_boxed_str());
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        if i == chain {
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (41, "10"), (42, "10"), (0, "ENDBLK")]);
+        } else {
+            let next: &'static str = Box::leak(format!("*B{}", i + 1).into_boxed_str());
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+        }
+    }
+    let top = [
+        (0, "INSERT"),
+        (2, "P"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (2, "*B1"),
+        (10, "0"),
+        (20, "200"),
+        (0, "INSERT"),
+        (2, "P"),
+        (10, "0"),
+        (20, "400"),
+        (41, "10"),
+        (42, "10"),
+    ];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    let insts = leaves(&doc);
+    let [first, deep, last] = &insts[..] else { panic!("{names:?}: {insts:?}") };
+    assert_eq!(instance_strokes(&doc, first).len(), 2, "{names:?}");
+    assert_eq!(instance_strokes(&doc, deep).len(), 1, "{names:?}: the deep placement draws only the dashed line");
+    assert_eq!(instance_strokes(&doc, last).len(), 2, "{names:?}: the shallow placement at scale 10 draws the line of C");
+}
+
+#[test]
+fn a_dashed_block_placed_inside_its_own_child_keeps_its_art_for_a_direct_placement_at_the_same_scale() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "P" has a dashed line and places *A, which has a solid line and places "P". The drawing
+    // places "P" at scale 1, *A at scale 10, then "P" at scale 10.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*A"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "*A"), (70, "1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let top = [
+        (0, "INSERT"),
+        (2, "P"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (2, "*A"),
+        (10, "0"),
+        (20, "200"),
+        (41, "10"),
+        (42, "10"),
+        (0, "INSERT"),
+        (2, "P"),
+        (10, "0"),
+        (20, "400"),
+        (41, "10"),
+        (42, "10"),
+    ];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    let insts = leaves(&doc);
+    let last = insts.last().unwrap_or_else(|| panic!("{names:?}"));
+    assert_eq!(instance_strokes(&doc, last).len(), 2, "{names:?}: the direct placement at scale 10 draws the line of *A");
+}
+
+#[test]
+fn a_block_whose_dashes_are_in_an_ancestor_shares_one_symbol_across_its_scales() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "P" has a solid line and places "D"; "D" has a dashed line and places "P". The drawing
+    // places "P", then "D" at scales 2 and 3, inside which "P" leaves out "D" and its dashes.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "D"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "D"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let top = [
+        (0, "INSERT"),
+        (2, "P"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (2, "D"),
+        (10, "0"),
+        (20, "200"),
+        (41, "2"),
+        (42, "2"),
+        (0, "INSERT"),
+        (2, "D"),
+        (10, "0"),
+        (20, "400"),
+        (41, "3"),
+        (42, "3"),
+    ];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    // One "P" placed directly, and one for its solid art inside "D" at either scale.
+    assert_eq!(names.iter().filter(|n| n.starts_with('P')).count(), 2, "{names:?}");
+}
+
+#[test]
+fn a_block_reaching_dashes_by_two_ancestors_in_turn_is_scale_checked_once_for_each() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "P" has a solid line and places *A1 and *A2, each with a dashed line and an insert of "P".
+    // Inside *A1, "P" reaches dashes only through *A2, and inside *A2 only through *A1. The drawing
+    // places *A1 and *A2 in turn.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*A1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*A2"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    for a in ["*A1", "*A2"] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, a), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let insert = |block: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0")];
+    let top: Vec<(i32, &str)> = (0..500).flat_map(|_| [insert("*A1"), insert("*A2")]).flatten().collect();
+    build::SCALED_LOOK_ITEMS.with(|n| n.set(0));
+    let r = open(&drawing(&[], &tables, &blocks, &top), &points());
+    let looked = build::SCALED_LOOK_ITEMS.with(std::cell::Cell::get);
+    assert!(looked < 100, "{looked} items looked at");
+    assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn blocks_placing_each_other_share_one_symbol_shallow_and_near_the_nesting_limit() {
+    // "A" and "B" each have a solid line and place each other. The drawing places "B", then "A",
+    // then the anonymous chain *C1 > ... > *C6, which places "A" six levels deep: "A" and "B"
+    // still draw there, and the copy of "A" inside "B" is left out in both placements.
+    let mut blocks: Vec<(i32, &'static str)> = vec![];
+    for (name, other) in [("A", "B"), ("B", "A")] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, other), (10, "0"), (20, "10"), (0, "ENDBLK")]);
+    }
+    let chain = 6;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*C{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "A" } else { Box::leak(format!("*C{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let insert = |block: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0")];
+    let top: Vec<(i32, &str)> = [insert("B"), insert("A"), insert("*C1")].concat();
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    // One "A" inside "B", which leaves out "B", and one for both placements of "A" itself.
+    assert_eq!(names.iter().filter(|n| n.starts_with('A')).count(), 2, "{names:?}");
+}
+
+#[test]
+fn a_block_placed_at_the_nesting_limit_first_leaves_its_partner_one_symbol() {
+    // "A" and "B" each have a solid line and place each other. The anonymous chain *D1 > ... > *D7
+    // places "A" seven levels deep, where it draws only its line; *C1 > ... > *C6 places "B" six
+    // levels deep, where "B" draws "A", which leaves out "B". The drawing places the two chains,
+    // then "B", which draws the same art.
+    let mut blocks: Vec<(i32, &'static str)> = vec![];
+    for (name, other) in [("A", "B"), ("B", "A")] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, other), (10, "0"), (20, "10"), (0, "ENDBLK")]);
+    }
+    for (prefix, chain, target) in [("D", 7, "A"), ("C", 6, "B")] {
+        for i in 1..=chain {
+            let name: &'static str = Box::leak(format!("*{prefix}{i}").into_boxed_str());
+            let next: &'static str = if i == chain { target } else { Box::leak(format!("*{prefix}{}", i + 1).into_boxed_str()) };
+            blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+        }
+    }
+    let insert = |block: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0")];
+    let top: Vec<(i32, &str)> = [insert("*D1"), insert("*C1"), insert("B")].concat();
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.iter().filter(|n| n.starts_with('B')).count(), 1, "{names:?}");
+}
+
+#[test]
+fn a_block_placing_its_anonymous_parent_shares_one_symbol_at_the_nesting_limit() {
+    // "P" has a solid line and places *A; *A places "P". Inside *A, "P" leaves out *A at any
+    // depth. The drawing places *A, then the chain *C1 > ... > *C6, which places *A six levels
+    // deep, so "P" is seven levels deep there.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*A"), (10, "0"), (20, "10"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "*A"), (70, "1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let chain = 6;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*C{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "*A" } else { Box::leak(format!("*C{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let insert = |block: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0")];
+    let top: Vec<(i32, &str)> = [insert("*A"), insert("*C1")].concat();
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(leaves(&doc).len(), 2, "{names:?}");
+    assert_eq!(names, ["P"]);
+}
+
+#[test]
+fn a_block_reaching_other_ancestors_only_through_a_left_out_one_shares_one_symbol() {
+    // "O" places "W1" and "W2", each of which places "P"; "P" has a solid line and places "O".
+    // Inside either wrapper, "P" leaves out "O", and with it the other wrapper.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "O"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "W1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "W2"), (10, "0"), (20, "100"), (0, "ENDBLK")]);
+    for w in ["W1", "W2"] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, w), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "O"), (10, "0"), (20, "10"), (0, "ENDBLK")]);
+    let top = [(0, "INSERT"), (2, "O"), (10, "0"), (20, "0")];
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.iter().filter(|n| n.starts_with('P')).count(), 1, "{names:?}");
+}
+
+#[test]
+fn a_block_placing_its_ancestors_only_on_a_hidden_layer_shares_one_symbol_under_each() {
+    let tables = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (0, "ENDTAB")];
+    // "P" has a solid line and places "W1" and "W2" on a hidden layer; "W1" and "W2" each place
+    // "P". The drawing places "W1" and "W2".
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "Off"), (2, "W1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "Off"), (2, "W2"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    for w in ["W1", "W2"] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, w), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let top = [(0, "INSERT"), (2, "W1"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "W2"), (10, "0"), (20, "200")];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.iter().filter(|n| n.starts_with('P')).count(), 1, "{names:?}");
+}
+
+#[test]
+fn an_anonymous_block_is_scale_checked_with_the_layer_it_is_drawn_on() {
+    let tables = [
+        (0, "TABLE"),
+        (2, "LTYPE"),
+        (0, "LTYPE"),
+        (2, "DASHED"),
+        (73, "2"),
+        (40, "15"),
+        (49, "10"),
+        (49, "-5"),
+        (0, "ENDTAB"),
+        (0, "TABLE"),
+        (2, "LAYER"),
+        (0, "LAYER"),
+        (2, "Dashy"),
+        (70, "0"),
+        (62, "7"),
+        (6, "DASHED"),
+        (0, "ENDTAB"),
+    ];
+    // *D has a line on layer 0 in the layer's linetype. *P places *D on layer 0 with its own
+    // color, lineweight and linetype, so *P alone does not look like it follows its insert.
+    // "N" places *P on "Dashy", whose linetype *D's line takes. "M" places *P too, and the chain
+    // *B1 > ... > *B6 places "M" where *D is past the nesting limit. The drawing places the
+    // chain, then "N" at scales 1 and 10.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "*D"), (70, "1"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "*P"), (70, "1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (6, "CONTINUOUS"), (62, "1"), (370, "25"), (2, "*D"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "N"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "Dashy"), (2, "*P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "M"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let chain = 6;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*B{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "M" } else { Box::leak(format!("*B{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let top = [
+        (0, "INSERT"),
+        (2, "*B1"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (2, "N"),
+        (10, "0"),
+        (20, "200"),
+        (0, "INSERT"),
+        (2, "N"),
+        (10, "0"),
+        (20, "400"),
+        (41, "10"),
+        (42, "10"),
+    ];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    let insts = leaves(&doc);
+    let [.., one, ten] = &insts[..] else { panic!("{names:?}: {insts:?}") };
+    let dashes = |n: &Node| instance_strokes(&doc, n).first().map(|s| s.0.clone()).unwrap_or_default();
+    let (a, b) = (dashes(one), dashes(ten));
+    assert!(!a.is_empty(), "{names:?}: N draws *D's line dashed");
+    assert_eq!(b, a.iter().map(|v| v * 10.0).collect::<Vec<_>>(), "{names:?}: N at scale 10 scales its dashes");
+}
+
+#[test]
+fn a_block_left_out_inside_itself_does_not_fix_the_scale_of_another_placement() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "D" places "P" and has a dashed line; "P" has a solid line and places "D". Placed from "D",
+    // the scan of "P" leaves "D" out; placed from "W", "P" draws "D" and its dashes.
+    let blocks = [
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "D"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (8, "0"),
+        (2, "P"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (6, "DASHED"),
+        (10, "0"),
+        (20, "0"),
+        (11, "100"),
+        (21, "0"),
+        (0, "ENDBLK"),
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "P"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (10, "0"),
+        (20, "10"),
+        (11, "100"),
+        (21, "10"),
+        (0, "INSERT"),
+        (8, "0"),
+        (2, "D"),
+        (10, "0"),
+        (20, "0"),
+        (0, "ENDBLK"),
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "W"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (8, "0"),
+        (2, "P"),
+        (10, "0"),
+        (20, "0"),
+        (0, "ENDBLK"),
+    ];
+    let dashes = |top: &[(i32, &'static str)]| {
+        let doc = open(&drawing(&[], &tables, &blocks, top), &points()).document;
+        let insts = leaves(&doc);
+        let last = insts.last().unwrap_or_else(|| panic!("nothing placed"));
+        instance_strokes(&doc, last).into_iter().map(|(d, _)| d).filter(|d| !d.is_empty()).collect::<Vec<_>>()
+    };
+    let w = |scale: &'static str| [(0, "INSERT"), (2, "W"), (10, "0"), (20, "0"), (41, scale), (42, scale)];
+    let d_first = [(0, "INSERT"), (2, "D"), (10, "0"), (20, "500")];
+    let at_one = dashes(&w("1"));
+    let at_ten = dashes(&[&d_first[..], &w("10")[..]].concat());
+    assert!(!at_one.is_empty() && at_one.len() == at_ten.len(), "{at_one:?} and {at_ten:?}");
+    for (one, ten) in at_one.iter().zip(&at_ten) {
+        let want: Vec<f64> = one.iter().map(|v| v * 10.0).collect();
+        assert!(ten.len() == want.len() && ten.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-9), "dashes {ten:?}, want {want:?}");
+    }
+}
+
+#[test]
+fn repeated_inserts_of_a_block_inside_itself_are_scale_checked_once() {
+    // "Loop" has 1,000 solid lines and places itself; the drawing places it 1,000 times.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Loop"), (70, "0"), (10, "0"), (20, "0")];
+    for _ in 0..1000 {
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+    }
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "Loop"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let top: Vec<(i32, &str)> = (0..1000).flat_map(|_| [(0, "INSERT"), (2, "Loop"), (10, "0"), (20, "0")]).collect();
+    build::SCALED_LOOK_ITEMS.with(|n| n.set(0));
+    let r = open(&drawing(&[], &[], &blocks, &top), &points());
+    let looked = build::SCALED_LOOK_ITEMS.with(std::cell::Cell::get);
+    assert!(looked < 10_000, "{looked} items looked at");
+    assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_block_inside_itself_placed_by_many_anonymous_blocks_is_scale_checked_once() {
+    // "Loop" has 1,000 solid lines and places itself; 1,000 anonymous blocks each place "Loop",
+    // and the drawing places each of them.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Loop"), (70, "0"), (10, "0"), (20, "0")];
+    for _ in 0..1000 {
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+    }
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "Loop"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let mut top: Vec<(i32, &'static str)> = vec![];
+    for i in 0..1000 {
+        let name: &'static str = Box::leak(format!("*H{i}").into_boxed_str());
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "Loop"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+        top.extend([(0, "INSERT"), (2, name), (10, "0"), (20, "0")]);
+    }
+    build::SCALED_LOOK_ITEMS.with(|n| n.set(0));
+    let r = open(&drawing(&[], &[], &blocks, &top), &points());
+    let looked = build::SCALED_LOOK_ITEMS.with(std::cell::Cell::get);
+    assert!(looked < 10_000, "{looked} items looked at");
+    assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn reusing_the_scale_check_of_a_block_inside_itself_again_and_again_stays_within_the_work_budget() {
+    // C0 places C1 to C99, and each of them places C0; "P" places C0 20,000 times. Only the first
+    // reuse of C0's check passes on the 100 blocks it went into.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "C0"), (70, "0"), (10, "0"), (20, "0")];
+    let names: Vec<&'static str> = (1..100).map(|i| &*Box::leak(format!("C{i}").into_boxed_str())).collect();
+    for name in &names {
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, *name), (10, "0"), (20, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    for name in &names {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, *name), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "C0"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")]);
+    for _ in 0..20_000 {
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "C0"), (10, "0"), (20, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    let r = open(&drawing(&[], &[], &blocks, &[(0, "INSERT"), (2, "P"), (10, "0"), (20, "0")]), &points());
+    assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn reusing_two_scale_checks_in_turn_stays_within_the_work_budget() {
+    // A0 places A1 to A99 and B0 places B1 to B99, and each of those places its own 0 block.
+    // "P" places A0 and B0 in turn, 10,000 times each.
+    let mut blocks: Vec<(i32, &'static str)> = vec![];
+    for family in ["A", "B"] {
+        let head: &'static str = Box::leak(format!("{family}0").into_boxed_str());
+        let names: Vec<&'static str> = (1..100).map(|i| &*Box::leak(format!("{family}{i}").into_boxed_str())).collect();
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, head), (70, "0"), (10, "0"), (20, "0")]);
+        for name in &names {
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, *name), (10, "0"), (20, "0")]);
+        }
+        blocks.push((0, "ENDBLK"));
+        for name in &names {
+            blocks.extend([(0, "BLOCK"), (8, "0"), (2, *name), (70, "0"), (10, "0"), (20, "0")]);
+            blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, head), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+        }
+    }
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")]);
+    for _ in 0..10_000 {
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "A0"), (10, "0"), (20, "0"), (0, "INSERT"), (8, "0"), (2, "B0"), (10, "0"), (20, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    build::SCAN_TRAIL_MOST.with(|n| n.set(0));
+    let r = open(&drawing(&[], &[], &blocks, &[(0, "INSERT"), (2, "P"), (10, "0"), (20, "0")]), &points());
+    let most = build::SCAN_TRAIL_MOST.with(std::cell::Cell::get);
+    assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+    assert!(most < 1000, "the scan trail held {most} steps");
+}
+
+#[test]
+fn a_block_inside_itself_at_the_nesting_limit_shares_its_symbol() {
+    // "Loop" has a solid line and places itself. The anonymous chain *Y1 > ... > *Y7 places it
+    // where its copy inside itself would also be past the nesting limit; the drawing places the
+    // chain and "Loop" directly.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Loop"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "Loop"), (10, "20"), (20, "0"), (0, "ENDBLK")]);
+    let chain = 7;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*Y{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "Loop" } else { Box::leak(format!("*Y{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let top = [(0, "INSERT"), (2, "*Y1"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Loop"), (10, "0"), (20, "100")];
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(leaves(&doc).len(), 2, "{names:?}");
+    assert_eq!(names, ["Loop"]);
+}
+
+#[test]
+fn reusing_the_scale_check_of_a_block_inside_itself_keeps_one_reference_to_it() {
+    // C0 places C1 to C99, and each of them places C0; "P" places C0 2,000 times.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "C0"), (70, "0"), (10, "0"), (20, "0")];
+    let names: Vec<&'static str> = (1..100).map(|i| &*Box::leak(format!("C{i}").into_boxed_str())).collect();
+    for name in &names {
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, *name), (10, "0"), (20, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    for name in &names {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, *name), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "C0"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")]);
+    for _ in 0..2000 {
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "C0"), (10, "0"), (20, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    build::SCAN_TRAIL_MOST.with(|n| n.set(0));
+    open(&drawing(&[], &[], &blocks, &[(0, "INSERT"), (2, "P"), (10, "0"), (20, "0")]), &points());
+    let most = build::SCAN_TRAIL_MOST.with(std::cell::Cell::get);
+    assert!(most < 1000, "the scan trail held {most} steps");
+}
+
+#[test]
+fn placing_a_block_inside_itself_many_times_stays_within_the_work_budget() {
+    // C0 places C1 to C99, and each of them places C0; the drawing places C0 20,000 times.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "C0"), (70, "0"), (10, "0"), (20, "0")];
+    let names: Vec<&'static str> = (1..100).map(|i| &*Box::leak(format!("C{i}").into_boxed_str())).collect();
+    for name in &names {
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, *name), (10, "0"), (20, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    for name in &names {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, *name), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "C0"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let top: Vec<(i32, &str)> = (0..20_000).flat_map(|_| [(0, "INSERT"), (2, "C0"), (10, "0"), (20, "0")]).collect();
+    let r = open(&drawing(&[], &[], &blocks, &top), &points());
+    assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+    let c0 = r.document.symbols.iter().filter(|s| s.name.starts_with("C0")).count();
+    assert_eq!(c0, 1, "every placement of C0 shares one symbol");
+}
+
+#[test]
+fn few_scale_checks_are_kept_for_a_block_inside_itself_under_many_ancestors() {
+    // "Loop" places K1 to K20, and each of them places "Loop"; the drawing places each K. Under
+    // each K, the check of "Loop" leaves out a different ancestor.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Loop"), (70, "0"), (10, "0"), (20, "0")];
+    let names: Vec<&'static str> = (1..=20).map(|i| &*Box::leak(format!("K{i}").into_boxed_str())).collect();
+    for name in &names {
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, *name), (10, "0"), (20, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    let mut top: Vec<(i32, &'static str)> = vec![];
+    for name in &names {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, *name), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "Loop"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+        top.extend([(0, "INSERT"), (2, *name), (10, "0"), (20, "0")]);
+    }
+    build::SCANS_HERE_MOST.with(|n| n.set(0));
+    open(&drawing(&[], &[], &blocks, &top), &points());
+    let most = build::SCANS_HERE_MOST.with(std::cell::Cell::get);
+    assert!((1..=16).contains(&most), "{most} checks kept for one block and depth");
+}
+
+#[test]
+fn a_block_past_the_nesting_limit_stays_out_after_a_direct_placement() {
+    // The anonymous chain *Z1 > ... > *Z8 places "S" past the nesting limit. The drawing places
+    // the chain, then "S" directly, then the chain again.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "S"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "0"), (0, "ENDBLK")]);
+    let chain = 8;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*Z{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "S" } else { Box::leak(format!("*Z{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let insert = |block: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0")];
+    let top: Vec<(i32, &str)> = [insert("*Z1"), insert("S"), insert("*Z1")].concat();
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    assert_eq!(leaves(&doc).len(), 1, "only the direct placement draws S: {:?}", leaves(&doc));
+}
+
+#[test]
+fn a_block_inside_itself_placed_again_after_many_others_is_scale_checked_once() {
+    // "Loop" places the anonymous blocks *W1 to *W20, and each of them places "Loop". The
+    // drawing places each *W, then *W20 1,000 more times.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Loop"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+    let names: Vec<&'static str> = (1..=20).map(|i| &*Box::leak(format!("*W{i}").into_boxed_str())).collect();
+    for name in &names {
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, *name), (10, "0"), (20, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    let mut top: Vec<(i32, &'static str)> = vec![];
+    for name in &names {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, *name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "Loop"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+        top.extend([(0, "INSERT"), (2, *name), (10, "0"), (20, "0")]);
+    }
+    let first = top.len();
+    for _ in 0..1000 {
+        top.extend([(0, "INSERT"), (2, "*W20"), (10, "0"), (20, "0")]);
+    }
+    build::SCALED_LOOK_ITEMS.with(|n| n.set(0));
+    open(&drawing(&[], &[], &blocks, &top[..first]), &points());
+    let once = build::SCALED_LOOK_ITEMS.with(std::cell::Cell::get);
+    build::SCALED_LOOK_ITEMS.with(|n| n.set(0));
+    open(&drawing(&[], &[], &blocks, &top), &points());
+    let again = build::SCALED_LOOK_ITEMS.with(std::cell::Cell::get);
+    assert!(again < once + 1000, "{again} items looked at, {once} without the repeats");
+}
+
+#[test]
+fn a_block_inside_itself_keeps_its_art_where_another_block_places_it() {
+    // "Loop" has a solid line and places itself; "W" places "Loop". The drawing places "Loop",
+    // then "W".
+    let blocks = [
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Loop"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (10, "0"),
+        (20, "0"),
+        (11, "10"),
+        (21, "0"),
+        (0, "INSERT"),
+        (8, "0"),
+        (2, "Loop"),
+        (10, "20"),
+        (20, "0"),
+        (0, "ENDBLK"),
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "W"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (8, "0"),
+        (2, "Loop"),
+        (10, "0"),
+        (20, "0"),
+        (0, "ENDBLK"),
+    ];
+    let top = [(0, "INSERT"), (2, "Loop"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "W"), (10, "0"), (20, "100")];
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let insts = leaves(&doc);
+    let [_, w] = &insts[..] else { panic!("{insts:?}") };
+    assert!(!instance_strokes(&doc, w).is_empty(), "W draws the line of Loop");
+    // Leaving out the copy of "Loop" inside itself cuts off nothing else, so both placements
+    // share one symbol.
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.iter().filter(|n| n.starts_with("Loop")).count(), 1, "{names:?}");
+}
+
+#[test]
+fn a_missing_block_past_the_nesting_limit_leaves_one_symbol_for_every_depth() {
+    // "Big" has a solid line and places "Ghost", which the drawing does not define. The
+    // anonymous chain *G1 > ... > *G7 places "Big" so that "Ghost" is past the nesting limit; the
+    // drawing places the chain, then "Big" directly.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Big"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "Ghost"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let chain = 7;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*G{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "Big" } else { Box::leak(format!("*G{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let top = [(0, "INSERT"), (2, "*G1"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Big"), (10, "0"), (20, "100")];
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(leaves(&doc).len(), 2, "{names:?}");
+    assert_eq!(names, ["Big"]);
+}
+
+#[test]
+fn repeated_inserts_of_a_large_block_past_the_nesting_limit_stay_within_the_work_budget() {
+    // "Big" has 2,000 solid lines; the anonymous chain *E1 > ... > *E8 places it past the nesting
+    // limit, and the drawing places the chain 1,000 times.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Big"), (70, "0"), (10, "0"), (20, "0")];
+    for _ in 0..2000 {
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    let chain = 8;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*E{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "Big" } else { Box::leak(format!("*E{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let top: Vec<(i32, &str)> = (0..1000).flat_map(|_| [(0, "INSERT"), (2, "*E1"), (10, "0"), (20, "0")]).collect();
+    let r = open(&drawing(&[], &[], &blocks, &top), &points());
+    assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn the_scale_check_of_blocks_stops_at_the_work_budget() {
+    // "Outer" places "Leaf" 1,100 times, each in its own color, and "Leaf" has 1,000 solid
+    // lines that take their insert's color: 1,100,000 items to look at, past the 1,000,000
+    // tests import with.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Leaf"), (70, "0"), (10, "0"), (20, "0")];
+    for _ in 0..1000 {
+        blocks.extend([(0, "LINE"), (8, "0"), (62, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+    }
+    blocks.extend([(0, "ENDBLK"), (0, "BLOCK"), (8, "0"), (2, "Outer"), (70, "0"), (10, "0"), (20, "0")]);
+    for i in 0..1100 {
+        let color: &'static str = Box::leak((i + 1).to_string().into_boxed_str());
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "Leaf"), (420, color), (10, "0"), (20, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    let top = [(0, "INSERT"), (2, "Outer"), (10, "0"), (20, "0")];
+    build::SCALED_LOOK_ITEMS.with(|n| n.set(0));
+    let r = open(&drawing(&[], &[], &blocks, &top), &points());
+    let looked = build::SCALED_LOOK_ITEMS.with(std::cell::Cell::get);
+    assert!(looked <= 1_000_000, "{looked} items looked at");
+    assert!(r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn text_in_a_dashed_block_inserted_at_a_tiny_scale_is_kept() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "Inner" draws a dashed line and a label; "Outer" places it at 1e-7, and the drawing places
+    // "Outer" at 1e-7, so "Inner"'s symbol is drawn at 1e-14.
+    let blocks = [
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Inner"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (6, "DASHED"),
+        (10, "0"),
+        (20, "0"),
+        (11, "100"),
+        (21, "0"),
+        (0, "TEXT"),
+        (8, "0"),
+        (10, "0"),
+        (20, "10"),
+        (40, "5"),
+        (1, "Label"),
+        (0, "ENDBLK"),
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Outer"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (8, "0"),
+        (2, "Inner"),
+        (10, "0"),
+        (20, "0"),
+        (41, "1e-7"),
+        (42, "1e-7"),
+        (0, "ENDBLK"),
+    ];
+    let top = [(0, "INSERT"), (2, "Outer"), (10, "0"), (20, "0"), (41, "1e-7"), (42, "1e-7")];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let mut texts = vec![];
+    for s in &doc.symbols {
+        s.art.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                texts.push(t.plain_text());
+            }
+        });
+    }
+    assert_eq!(texts, ["Label"]);
+}
+
+#[test]
+fn a_dashed_block_at_a_tiny_scale_in_a_huge_fitted_drawing_keeps_a_finite_instance() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "G0" draws a line 1e12 long and "G1" to "G6" each place the one before at 1e12, so the
+    // drawing spans about 1e96 and fits at about 6e-94 points per unit. "D0" draws a dashed line,
+    // "D1" places it at 1e-4 and "D2" to "D5" each place the one before at 1e-12, so "D0" is drawn
+    // at about 6e-158 points per unit: the square of that is below the smallest normal number.
+    let mut blocks: Vec<(i32, &'static str)> = vec![];
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "G0"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1e12"), (21, "1e12"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "D0"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0"), (0, "ENDBLK")]);
+    let names = |p: &str, i: usize| -> &'static str { Box::leak(format!("{p}{i}").into_boxed_str()) };
+    for (p, from, to) in [("G", 1, 6), ("D", 1, 5)] {
+        for i in from..=to {
+            let scale = match (p, i) {
+                ("G", _) => "1e12",
+                (_, 1) => "1e-4",
+                _ => "1e-12",
+            };
+            blocks.extend([(0, "BLOCK"), (8, "0"), (2, names(p, i)), (70, "0"), (10, "0"), (20, "0")]);
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, names(p, i - 1)), (10, "0"), (20, "0"), (41, scale), (42, scale), (0, "ENDBLK")]);
+        }
+    }
+    let top = [
+        (0, "INSERT"),
+        (2, "G6"),
+        (10, "0"),
+        (20, "0"),
+        (41, "1e12"),
+        (42, "1e12"),
+        (0, "INSERT"),
+        (2, "D5"),
+        (10, "0"),
+        (20, "0"),
+        (41, "1e-12"),
+        (42, "1e-12"),
+    ];
+    let o = ImportOptions { fit: true, center: false, ..ImportOptions::default() };
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &o).document;
+    let mut instances = vec![];
+    let mut collect = |n: &Node| {
+        if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+            instances.push((symbol.clone(), *xf));
+        }
+    };
+    doc.walk(&mut collect);
+    for s in &doc.symbols {
+        s.art.walk(&mut collect);
+    }
+    assert!(instances.iter().any(|(symbol, _)| symbol == "D0"), "{instances:?}");
+    for (symbol, xf) in &instances {
+        assert!(xf.is_finite(), "{symbol}: {xf:?}");
+    }
+}
+
 #[test]
 fn many_by_block_looks_import_in_linear_time() {
     let by_block: &[(i32, &str)] = &[(0, "LINE"), (8, "0"), (62, "0"), (10, "5"), (20, "5"), (11, "15"), (21, "5")];
@@ -743,15 +2689,16 @@ fn many_by_block_looks_import_in_linear_time() {
         inserts.extend([(0, "INSERT"), (2, "Door"), (420, colour), (10, "0"), (20, "0")]);
     }
     let text = with_door(by_block, &inserts);
-    let start = std::time::Instant::now();
+    build::SYMBOL_NAMES_TRIED.with(|t| t.set(0));
     let doc = open(&text, &points()).document;
-    let took = start.elapsed();
+    let tried = build::SYMBOL_NAMES_TRIED.with(std::cell::Cell::get);
     let mut names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names.len(), n);
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), n, "names stay unique");
-    assert!(took < std::time::Duration::from_secs(4), "import took {took:?}");
+    // Each symbol after the first tries its label and then the next free suffix.
+    assert!(tried < 2 * n, "{tried} names tried for {n} symbols");
 }
 
 #[test]
@@ -997,7 +2944,12 @@ fn binary_dwg_damaged_and_foreign_files() {
     binary.extend([0u8; 40]);
     assert!(is_dxf(&binary));
     let e = import(&binary, &ImportOptions::default()).unwrap_err();
-    assert!(e.contains("binary DXF") && e.contains("ASCII"), "{e}");
+    assert!(e.contains("binary DXF") && e.contains("damaged"), "{e}");
+    // A binary DXF opens as its ASCII form does.
+    let ascii = entities(LINE);
+    let tags = craft_dxf::parse(&ascii).unwrap();
+    let r = open(&craft_dxf::write_binary(&tags, true).unwrap(), &points());
+    assert_eq!(leaves(&r.document).len(), 1);
     let e = import(b"AC1032\x00\x00\x00", &ImportOptions::default()).unwrap_err();
     assert!(e.contains("DWG"), "{e}");
     for junk in [&b""[..], b"hello", b"<svg/>", b"999\nnote\n"] {
@@ -1058,7 +3010,7 @@ fn a_lone_segment_reads_back_from_the_line_the_export_writes() {
     b.line_to((120.0, 70.0));
     let id = doc.alloc_id();
     let black = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 0)), 1.0);
-    doc.insert(Some(layer), 0, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&b), black)).unwrap();
+    doc.insert(Some(layer), 0, Node::path(id, craft_geom::PathData::from_bezpath(&b), black)).unwrap();
     for version in crate::DxfVersion::ALL.into_iter().filter(|v| v.r2000()) {
         let opts = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
         let out = crate::export(&doc, &opts).unwrap();
@@ -1095,7 +3047,7 @@ fn closed_control_point_splines_stay_closed_through_export_and_import() {
         }
         let id = doc.alloc_id();
         let black = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 0)), 1.0);
-        doc.insert(Some(layer), i, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&b), black)).unwrap();
+        doc.insert(Some(layer), i, Node::path(id, craft_geom::PathData::from_bezpath(&b), black)).unwrap();
     }
     for version in crate::DxfVersion::ALL.into_iter().filter(|v| *v >= crate::DxfVersion::R13) {
         let opts = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
@@ -1146,12 +3098,13 @@ fn with_layouts(names: &[String]) -> Vec<u8> {
 
 #[test]
 fn many_paper_layouts_are_read_in_linear_time() {
-    let names: Vec<String> = (0..100_000).map(|i| format!("L{i}")).collect();
+    let names: Vec<String> = (0..10_000).map(|i| format!("L{i}")).collect();
     let bytes = with_layouts(&names);
-    let t = std::time::Instant::now();
+    reader::LAYOUT_NAME_COMPARISONS.with(|c| c.set(0));
     let info = info(&bytes).unwrap();
+    let compared = reader::LAYOUT_NAME_COMPARISONS.with(std::cell::Cell::get);
     assert_eq!(info.layouts.len(), names.len() + 1);
-    assert!(t.elapsed() < std::time::Duration::from_secs(5), "layout de-duplication is quadratic: {:?}", t.elapsed());
+    assert!(compared <= names.len(), "layout de-duplication compared {compared} names for {} layouts", names.len());
 }
 
 #[test]
@@ -1166,9 +3119,8 @@ fn many_array_inserts_of_a_missing_block_stay_bounded() {
     let one = [(0, "INSERT"), (8, "0"), (2, "NOPE"), (10, "0"), (20, "0"), (70, "100"), (71, "100"), (44, "1"), (45, "1")];
     let e: Vec<(i32, &str)> = (0..3000).flat_map(|_| one).collect();
     let bytes = entities(&e);
-    let text = reader::decode(&bytes);
-    let (pairs, _) = reader::pairs(&text).unwrap();
-    let d = reader::Drawing::read(&pairs);
+    let tags = craft_dxf::parse(&bytes).unwrap();
+    let d = reader::Drawing::read(craft_dxf::model::Document::read(&tags));
     let model = d.layout("Model").or(d.layouts.first()).unwrap();
     let mut conv = entity::Converter::default();
     let items = conv.items(&d.layout_records(model));

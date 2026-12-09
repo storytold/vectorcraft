@@ -5,23 +5,26 @@
 //! (<https://helpx.adobe.com/illustrator/using/formatting-type.html>). Release Type on a Path
 //! splits type on a path into point type holding the same text and the plain path it was set on
 //! (#5532). The reference app has no command for it, so it goes beyond parity and changes no
-//! parity score. Its submenu (Object › Plug-ins › Type Tools) and dialogs are the UI's.
+//! parity score. Create Font Sheet ([`font_sheet`]) sets a line of sample text in every font. Its
+//! submenu (Object › Plug-ins › Type Tools) and dialogs are the UI's.
 
+pub mod font_sheet;
+pub mod numbers;
 #[cfg(test)]
 mod tests;
 
+use craft_geom::{Affine, ArcPath, Point};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_color::recolor::Rng;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, ArcPath, Point};
 use vectorcraft_text::edit;
 
 use super::super::menucmds::whole_or;
 use super::super::object::choice;
 use super::super::textedit::{CharChange, text_mut, text_ref, type_ranges};
-use super::super::typecmd::refresh_bounds;
-use super::super::typemenu::text_ids;
+use super::super::typecmd::{refresh_bounds, refresh_with_given_leading};
+use super::super::typemenu::{bake_dynamic_text, text_ids};
 use super::super::{CommandSpec, bad, cmd, has_selection, number_or, switch_or, targets};
 use crate::{EngineError, Result, Session};
 
@@ -61,11 +64,23 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Type on a Path…",
             ["Object", "Plug-ins", "Type Tools"],
             None,
-            "{mode?: \"both\" (point type and the path) | \"path\" (the path only) | \"text\" (point type only) (\"both\"), keepOriginal?: false (true: the type on a path stays and the released objects go just above it), ids?: [id…], id? (instead of ids; neither: the selection)} split each type on a path among the objects (inside groups too) into point type and the path it was set on. The point type holds the same text with the same character and paragraph attributes, on one straight line whose baseline starts where the first character sat on the path; Type on a Path Options (effect, align to path, spacing, flip, brackets) don't apply to point type and are dropped. The path keeps its exact shape (open or closed, anchors and handles, the object's transform) and comes out with no fill and no stroke, in the type's layer and place in the stacking order. Other objects are left alone, and with no type on a path among them nothing changes and no undo step is made. One undo step; the released objects are selected → {ids (released, bottom to top), paths, texts}",
+            "{mode?: \"both\" (point type and the path) | \"path\" (the path only) | \"text\" (point type only) (\"both\"), keepOriginal?: false (true: the type on a path stays and the released objects go just above it), ids?: [id…], id? (instead of ids; neither: the selection)} split each type on a path among the objects (inside groups too) into point type and the path it was set on. The point type holds the same text with the same character and paragraph attributes, on one straight line whose baseline starts where the first character sat on the path (when the type starts before an open path's start, the first character drawn on the path stays where it was drawn and the characters that were not drawn come before it); Type on a Path Options (effect, align to path, spacing, flip, brackets) don't apply to point type and are dropped; type with Dynamic Text on (type.dynamicText) comes out with it off, at the sizes it was drawn at. The path keeps its exact shape (open or closed, anchors and handles, the object's transform) and comes out with no fill and no stroke, in the type's layer and place in the stacking order. Other objects are left alone, and with no type on a path among them nothing changes and no undo step is made. One undo step; the released objects are selected → {ids (released, bottom to top), paths, texts}",
             has_selection,
             release_path
         ),
+        cmd!(
+            "addon.type.numbers",
+            "Make Numbers Sequence…",
+            ["Object", "Plug-ins", "Type Tools"],
+            None,
+            "{start?: number (1), step?: number (1; its sign is set to run toward `end`; 0: every object gets `start`), end?: number (omitted: the numbers run to the last type object; given: they stop past `end`, and the objects after the last number keep their text), order?: \"stacking\" (stacking order, from the back) | \"rows\" (top to bottom, each row left to right) | \"columns\" (left to right, each column top to bottom) (\"stacking\"; rows and columns group objects whose centers are within half the median height or width), replace?: \"all\" (the whole text) | \"numbers\" (every number in the text: digits, with any `.` or `,` between digits and a `-` before them that does not follow a letter or digit) | \"placeholder\" (every {%n}, in any case) (\"all\"; with numbers or placeholder, objects that hold none are skipped, get no number and order leaves them out; the remaining objects are ordered before end limits the sequence, so objects past end still count for rows and columns; at most 10000 numbers or placeholders are replaced in one run (matches that already read their number do not count); more is an error), shuffle?: false (true: the numbers go to the objects in random order, and order is not used), seed?: whole number (0; the same seed gives the same order; checked even with shuffle off), leadingZeros?: true (non-negative numbers are padded with zeros to the whole digits of the widest of start and end, or of the last number), digits?: 1..30 (with leadingZeros, at least this many whole digits), trailingZeros?: false (true: every number gets as many decimal places as the one with the most), removeUnused?: false (true, with end: the objects left without a number are deleted, except a clipping mask), ids?: [id…], id? (instead of ids; neither: the selection)} number the type objects among the objects (inside groups too), as one undo step. Locked or hidden type is left alone. A frame of threaded type among them is an error, unless replace skips it because its story holds no number or placeholder. Values are -1e12..1e12, rounded to the most decimal places among start, step and end (at most 6). Replaced text takes the style of the text it replaces, and a match that already reads its number keeps its style. Objects that already read so are left as they are, and when nothing changes no undo step is made → {count (objects changed), ids (numbered, in order), removed}",
+            has_selection,
+            numbers::make_numbers
+        ),
     ]
+    .into_iter()
+    .chain(font_sheet::specs())
+    .collect()
 }
 
 /// Release Type on a Path's command (the id in [`specs`]).
@@ -139,7 +154,8 @@ fn text_tweaker(s: &mut Session, p: &Value) -> Result<Value> {
         let mut run = 0;
         for (i, at) in chars.into_iter().enumerate() {
             let random = if shape == "random" { unit(&mut rng) } else { 0.0 };
-            let value = from + (to - from) * amount(shape, i, n, random);
+            // Rounding can carry a value a hair past the range's ends.
+            let value = (from + (to - from) * amount(shape, i, n, random)).clamp(lo, hi);
             let mut change = CharChange::parse(&json!({ key: value }), C, &setup)?;
             change.localize(&t, C)?;
             while ends.get(run).is_some_and(|&e| e <= at) {
@@ -169,7 +185,11 @@ fn text_tweaker(s: &mut Session, p: &Value) -> Result<Value> {
         for (id, changes) in &plans {
             let t = text_mut(d, *id).ok_or(EngineError::NoNode(*id))?;
             t.runs = tweak(std::mem::take(&mut t.runs), changes);
-            refresh_bounds(t);
+            // With Block on, the first changed character's leading goes to the frame's line gap.
+            match changes.first().filter(|_| key == "leading") {
+                Some(&(at, _)) => refresh_with_given_leading(t, at),
+                None => refresh_bounds(t),
+            }
         }
         Ok(())
     })?;
@@ -228,31 +248,58 @@ fn first_pen(lay: &vectorcraft_text::TextLayout) -> Option<Point> {
     lay.glyphs.iter().filter(|g| g.origin.x.is_finite() && g.origin.y.is_finite()).min_by_key(|g| (g.byte, g.len != 0)).map(|g| g.origin)
 }
 
+/// A glyph of a character: its byte, whether it stands for characters (a list marker does not),
+/// and its place among the glyphs of that byte and kind (an All Caps ß is two glyphs).
+type GlyphKey = (usize, bool, usize);
+
+/// The key and pen position of the first glyph drawn in `lay`, in text order: characters before an
+/// open path's start are not drawn ([`vectorcraft_text::PositionedGlyph::off_path`]). None without
+/// a drawn glyph.
+fn first_drawn_pen(lay: &vectorcraft_text::TextLayout) -> Option<(GlyphKey, Point)> {
+    let (gi, g) = (lay.glyphs.iter().enumerate())
+        .filter(|(_, g)| !g.off_path && g.origin.x.is_finite() && g.origin.y.is_finite())
+        .min_by_key(|(gi, g)| (g.byte, g.len != 0, *gi))?;
+    let kind = g.len != 0;
+    let nth = lay.glyphs.iter().take(gi).filter(|h| h.byte == g.byte && (h.len != 0) == kind).count();
+    Some(((g.byte, kind, nth), g.origin))
+}
+
+/// The pen position of the glyph `key` names in `lay`. None without one.
+fn pen_at(lay: &vectorcraft_text::TextLayout, (byte, kind, nth): GlyphKey) -> Option<Point> {
+    let g = lay.glyphs.iter().filter(|g| g.byte == byte && (g.len != 0) == kind).nth(nth)?;
+    (g.origin.x.is_finite() && g.origin.y.is_finite()).then_some(g.origin)
+}
+
 /// `t`, type on a path, as point type on one straight line: the same runs and character and
 /// paragraph attributes, its baseline starting where its first character sat on the path (in the
-/// object's own text space, so its transform stays). Type on a Path Options are dropped. None for
-/// other type, or when it can't be placed.
+/// object's own text space, so its transform stays). Type on a Path Options are dropped, and
+/// Dynamic Text is turned off at the sizes it draws the text at. None for other type, or when it
+/// can't be placed.
 fn released_text(t: &TextObject) -> Option<TextObject> {
     let TextKind::OnPath { path, .. } = &t.kind else { return None };
     let db = vectorcraft_text::FontDb::global();
-    // Where the first character sat. Text that didn't fit on the path has no glyph there: it
-    // starts at the start bracket.
-    let at = first_pen(&vectorcraft_text::layout(db, t)).or_else(|| {
+    // Where the first drawn character sat; characters before an open path's start come before it
+    // on the line. Text that didn't fit on the path has no glyph there: it starts at the start
+    // bracket.
+    let (key, at) = first_drawn_pen(&vectorcraft_text::layout(db, t)).map(|(b, p)| (Some(b), p)).or_else(|| {
         let ap = ArcPath::new(path);
         let (from, _) = t.kind.path_span()?;
         let (p, _) = ap.at(from * ap.len());
-        (p.x.is_finite() && p.y.is_finite()).then_some(p)
+        (p.x.is_finite() && p.y.is_finite()).then_some((None, p))
     })?;
     let mut out = t.clone();
+    // Point type has no brackets to fit: it keeps the sizes the path drew it at.
+    bake_dynamic_text(&mut out);
     out.kind = TextKind::Point;
     out.path_effect = Default::default();
     out.path_align = Default::default();
     out.path_spacing = 0.0;
     // Point type is in no thread: its first paragraph starts in it.
     out.first_para_continues = false;
-    // Where the point type puts its own first character; the origin moves so it lands at `at`,
-    // whatever the paragraph's alignment and direction.
-    let own = first_pen(&vectorcraft_text::layout(db, &out)).unwrap_or(Point::ZERO);
+    // Where the point type puts that glyph; the origin moves so it lands at `at`, whatever the
+    // paragraph's alignment and direction.
+    let own_lay = vectorcraft_text::layout(db, &out);
+    let own = key.and_then(|k| pen_at(&own_lay, k)).or_else(|| first_pen(&own_lay)).unwrap_or(Point::ZERO);
     let shift = at - own;
     if !(shift.x.is_finite() && shift.y.is_finite()) {
         return None;

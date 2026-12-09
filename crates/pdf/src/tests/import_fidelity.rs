@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_geom::{Rect, shapes};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use crate::*;
@@ -112,7 +112,24 @@ fn mask_image_pixels(s: &str) -> [[u8; 4]; 2] {
         }
     });
     let [key] = keys.as_slice() else { panic!("one image in the mask art: {keys:?}") };
-    let px = image::load_from_memory(&d.images[key].bytes).unwrap().to_rgba8();
+    let px = craft_image_codecs::decode(&d.images[key].bytes)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
     [px.get_pixel(0, 0).0, px.get_pixel(1, 0).0]
 }
 
@@ -128,6 +145,56 @@ fn an_alpha_soft_mask_of_an_image_uses_the_images_alpha() {
 #[test]
 fn a_luminosity_soft_mask_of_an_image_keeps_the_images_colour() {
     assert_eq!(mask_image_pixels("Luminosity"), [[0, 0, 0, 255], [0, 0, 0, 0]]);
+}
+
+/// Whether PNG `png` stores its pixels at the fastest level a zlib header names (RFC 1950 §2.2,
+/// FLEVEL 0).
+fn fastest_png(png: &[u8]) -> bool {
+    let mut at = 8;
+    while let (Some(len), Some(kind)) = (png.get(at..at + 4), png.get(at + 4..at + 8)) {
+        if kind == b"IDAT" {
+            return png.get(at + 9).is_some_and(|flg| flg >> 6 == 0);
+        }
+        at += 12 + u32::from_be_bytes(len.try_into().unwrap()) as usize;
+    }
+    panic!("a PNG with image data: {png:?}");
+}
+
+/// Images come in as PNGs written with fast compression, which keeps a file with large images
+/// quick to open: an RGB image with a soft mask, the soft mask of a CMYK image as its opacity
+/// mask, a gray image and an image mask painted in a color.
+#[test]
+fn imported_images_are_stored_with_fast_compression() {
+    let g = first_extra(1);
+    let image = |space: &str, data: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /{space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /SMask {} 0 R",
+                g + 4
+            ),
+            data,
+        )
+    };
+    let rgb = image("DeviceRGB", "FF000000FF00>");
+    let cmyk = image("DeviceCMYK", "0A141E28 00667F08>");
+    let gray =
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode", "2080>");
+    let stencil = stream("/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode", "F0>");
+    let smask =
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode", "FF40>");
+    let bytes = one_page(
+        "q 40 0 0 40 0 0 cm /Im0 Do Q q 40 0 0 40 50 0 cm /Im1 Do Q q 40 0 0 40 0 50 cm /Im2 Do Q 0 0 1 rg q 40 0 0 40 50 50 cm /Im3 Do Q",
+        &format!("/XObject << /Im0 {g} 0 R /Im1 {} 0 R /Im2 {} 0 R /Im3 {} 0 R >>", g + 1, g + 2, g + 3),
+        &[&rgb, &cmyk, &gray, &stencil, &smask],
+    );
+    let d = open(&bytes);
+    let masks = all(&d).iter().filter(|n| n.extras().mask.is_some()).count();
+    assert_eq!(masks, 1, "the CMYK image's soft mask as an opacity mask");
+    let pngs: Vec<&ImageBlob> = d.images.values().filter(|b| b.mime == "image/png").collect();
+    assert_eq!(pngs.len(), 4, "the RGB image, the CMYK image's mask, the gray image and the image mask: {:?}", d.images.keys());
+    for b in pngs {
+        assert!(fastest_png(&b.bytes), "{:?}", &b.bytes[..b.bytes.len().min(48)]);
+    }
 }
 
 #[test]
@@ -303,6 +370,53 @@ fn tiling_patterns_become_pattern_swatches() {
     assert_eq!(colors, vec![Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)]);
 }
 
+/// Links in the chains of nested patterns and soft masks below: more than are read.
+const CHAIN: usize = 12;
+
+/// The warnings of opening a page drawing `content` with `resources`, plus `objects`.
+fn warnings_of(objects: &[String], resources: &str, content: &str) -> Vec<String> {
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    open_with(&one_page(content, resources, &extra), |_| {}).warnings
+}
+
+/// Tiling patterns whose cells fill with the next pattern are read only so many levels deep: a
+/// chain of them opens, with a warning.
+#[test]
+fn patterns_nested_too_deeply_stop_with_a_warning() {
+    let first = first_extra(1);
+    let cells: Vec<String> = (0..CHAIN)
+        .map(|i| {
+            let (resources, content) = if i + 1 < CHAIN {
+                (format!("/Pattern << /P0 {} 0 R >>", first + i + 1), "/Pattern cs /P0 scn 0 0 5 5 re f")
+            } else {
+                (String::new(), "1 0 0 rg 0 0 5 5 re f")
+            };
+            let cell = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10";
+            stream(&format!("{cell} /Resources << {resources} >>"), content)
+        })
+        .collect();
+    let w = warnings_of(&cells, &format!("/Pattern << /P0 {first} 0 R >>"), "/Pattern cs /P0 scn 0 0 100 100 re f");
+    assert!(w.iter().any(|w| w.contains("tiling patterns nested too deeply")), "{w:?}");
+}
+
+/// Soft masks whose groups draw through the next mask are read only so many levels deep: a chain
+/// of them opens, with a warning.
+#[test]
+fn soft_masks_nested_too_deeply_stop_with_a_warning() {
+    let first = first_extra(1);
+    let mask = |i: usize| format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {} 0 R >> >> >>", first + i);
+    let groups: Vec<String> = (0..CHAIN)
+        .map(|i| {
+            let (resources, content) =
+                if i + 1 < CHAIN { (mask(i + 1), "/GS0 gs 1 1 1 rg 0 0 100 100 re f") } else { (String::new(), "1 1 1 rg 0 0 100 100 re f") };
+            let group = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+            stream(&format!("{group} /Resources << {resources} >>"), content)
+        })
+        .collect();
+    let w = warnings_of(&groups, &mask(0), "/GS0 gs 1 0 0 rg 0 0 100 100 re f");
+    assert!(w.iter().any(|w| w.contains("soft masks nested too deeply")), "{w:?}");
+}
+
 // ---------- text ----------
 
 const HELVETICA: &str =
@@ -454,7 +568,7 @@ fn a_composite_font_is_noted_by_its_cid_font_name() {
     let noted = |font: &str| {
         let resources = format!("/Font << /F1 {font} >>");
         let bytes = one_page("BT /F1 24 Tf 10 30 Td <0001> Tj ET", &resources, &[]);
-        let pdf = craft_pdf::syntax::Pdf::new(bytes).unwrap();
+        let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
         let mut fonts = crate::import_scan::FontNames::new();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
         crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
@@ -474,6 +588,105 @@ fn a_composite_font_is_noted_by_its_cid_font_name() {
     assert_eq!(noted("<< /Type /Font /Subtype /Type1 /BaseFont /Vctest-Identity-H >>"), ["Vctest-Identity-H"]);
 }
 
+/// A form drawn again and again without resources of its own reads the page's font dictionary once,
+/// not at every drawing; the fonts are noted all the same.
+#[test]
+fn a_form_drawn_many_times_reads_its_font_resources_once() {
+    let form_no = first_extra(1);
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "0 0 1 rg 50 50 30 30 re f");
+    let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /XObject << /X0 {form_no} 0 R >>");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, &format!("BT /F1 24 Tf 10 30 Td (Hi) Tj ET {}", "/X0 Do ".repeat(500))) };
+    let pdf = craft::pdf::syntax::Pdf::new(pdf_with(&[page], &[&form], None)).unwrap();
+    let mut fonts = crate::import_scan::FontNames::new();
+    let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
+    let walk = crate::import_scan::walk_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream());
+    assert_eq!(walk.font_dicts.len(), 1);
+    assert_eq!(walk.fonts.len(), 1);
+}
+
+/// Inline images with the same dictionary but other samples come in with their own pixels: the
+/// stencil glyphs of a Type 3 font (#9247) and raster images on the page.
+#[test]
+fn inline_images_with_the_same_dictionary_keep_their_own_pixels() {
+    let n = first_extra(1);
+    let glyph = |hex: &str| {
+        stream("", &format!("1000 0 0 0 1000 1000 d1 q 1000 0 0 1000 0 0 cm BI /IM true /W 8 /H 8 /BPC 1 /D [1 0] /F /AHx ID\n{hex}>\nEI Q"))
+    };
+    let objects = [
+        format!(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [1000 1000] /Resources << >> >>",
+            n + 1,
+            n + 2
+        ),
+        glyph("1818181818181818"),
+        glyph("000000FFFF000000"),
+    ];
+    let raster = |hex: &str| format!("q 10 0 0 10 0 0 cm BI /W 2 /H 1 /CS /RGB /BPC 8 /F /AHx ID\n{hex}>\nEI Q ");
+    let content = format!("BT /T3 24 Tf 10 30 Td (ab) Tj ET {}{}", raster("FF000000FF00"), raster("0000FFFFFFFF"));
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let d = open(&one_page(&content, &format!("/Font << /T3 {n} 0 R >>"), &extra));
+    let blobs: Vec<Arc<Vec<u8>>> = all(&d)
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Image(im) => Some(d.images[&im.key].bytes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blobs.len(), 4, "two glyphs and two raster images");
+    let distinct: std::collections::HashSet<&Arc<Vec<u8>>> = blobs.iter().collect();
+    assert_eq!(distinct.len(), blobs.len(), "each image has its own pixels");
+}
+
+/// A Type 3 font that every page lists in a font dictionary of its own, and a form lists in its
+/// resources, has its glyph procedures read once for the document. Each page still maps the font's
+/// glyphs, and the font whose glyphs set their own color (`d0`) is told from the one whose glyphs
+/// don't (`d1`).
+#[test]
+fn a_type3_font_on_every_page_has_its_glyph_procedures_read_once() {
+    const PAGES: usize = 6;
+    let n = first_extra(PAGES);
+    let (shape, color, shape_a, shape_b, color_a, form) = (n, n + 1, n + 2, n + 3, n + 4, n + 5);
+    let font = |name: &str, procs: &str| {
+        format!(
+            "<< /Type /Font /Subtype /Type3 /Name /{name} /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {procs} >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [1000 1000] /Resources << >> >>"
+        )
+    };
+    let objects = [
+        font("Vcshape", &format!("/a {shape_a} 0 R /b {shape_b} 0 R")),
+        font("Vccolor", &format!("/a {color_a} 0 R /b {color_a} 0 R")),
+        stream("", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"),
+        stream("", "1000 0 0 0 1000 1000 d1 0 0 500 500 re f"),
+        stream("", "1000 0 d0 1 0 0 rg 0 0 1000 1000 re f"),
+        stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /C {color} 0 R /S {shape} 0 R >> >>"),
+            "BT /S 12 Tf (ab) Tj /C 12 Tf (ab) Tj ET",
+        ),
+    ];
+    let pages: Vec<PdfPage> = (0..PAGES)
+        .map(|_| PdfPage {
+            resources: format!("/Font << /S {shape} 0 R /C {color} 0 R >> /XObject << /X0 {form} 0 R >>"),
+            ..PdfPage::new(100.0, 100.0, "BT /S 24 Tf 10 30 Td (ab) Tj /C 24 Tf (ab) Tj ET /X0 Do")
+        })
+        .collect();
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let pdf = craft::pdf::syntax::Pdf::new(pdf_with(&pages, &extra, None)).unwrap();
+    let mut fonts = crate::import_scan::FontNames::new();
+    let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
+    crate::import_scan::TEST_CHARPROC_DECODES.with(|d| d.set(0));
+    for page in pdf.pages().iter() {
+        let scan = crate::import_scan::scan_page(page, &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
+        let mapped: std::collections::HashSet<(u128, bool)> = scan.type3_cache_map.values().copied().collect();
+        let noted: std::collections::HashSet<(u128, bool)> = fonts.keys().map(|k| (*k, false)).collect();
+        assert_eq!(scan.type3_cache_map.len(), 2 * 257);
+        assert_eq!(mapped, noted);
+        let mut colors: Vec<(String, bool)> = fonts.values().map(|f| (f.name.clone(), f.is_colour)).collect();
+        colors.sort();
+        assert_eq!(colors, [("Vccolor".to_string(), true), ("Vcshape".to_string(), false)]);
+    }
+    // The `d1` font's two procedures and the `d0` font's one.
+    assert_eq!(crate::import_scan::TEST_CHARPROC_DECODES.with(std::cell::Cell::get), 3);
+}
+
 /// A value of the page's font dictionary that the reader can't parse (a name with a broken `#`
 /// escape, a number with a stray `-`) is left out when the page's fonts are noted, and the fonts
 /// after it are noted.
@@ -483,7 +696,7 @@ fn fonts_are_noted_past_font_resources_the_reader_cannot_parse() {
         let resources = format!("/Font << /A {junk} /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>");
         let bytes = one_page("BT /F1 24 Tf 10 30 Td (Hello) Tj ET", &resources, &[]);
         // Opened by the reader alone, without the checks of `pages::open`.
-        let pdf = craft_pdf::syntax::Pdf::new(bytes).unwrap();
+        let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
         let mut fonts = crate::import_scan::FontNames::new();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
         crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
@@ -544,6 +757,85 @@ fn a_mesh_shading_of_thousands_of_patches_becomes_gradient_meshes() {
     let r = open_with(&one_page("/Sh0 sh", &format!("/Shading << /Sh0 {s} 0 R >>"), &[&sh]), |_| {});
     assert!(!r.warnings.iter().any(|w| w.contains("flat grey")), "{:?}", r.warnings);
     assert_eq!(all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Mesh(_))).count(), 5000);
+}
+
+/// The gradient meshes a page drawing shading `sh` (`/Sh0 sh`) comes in as, with the import's
+/// warnings.
+fn meshes_of(sh: &str) -> (Vec<vectorcraft_doc::live::GradientMesh>, Vec<String>) {
+    let s = first_extra(1);
+    let r = open_with(&one_page("/Sh0 sh", &format!("/Shading << /Sh0 {s} 0 R >>"), &[sh]), |_| {});
+    let meshes = all(&r.document).into_iter().filter_map(|n| if let NodeKind::Mesh(m) = n.kind { Some(m) } else { None }).collect();
+    (meshes, r.warnings)
+}
+
+/// A tensor-product patch mesh shading's dictionary for [`tensor_patch`] data.
+const TENSOR_MESH: &str = "/ShadingType 7 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1] /Filter /ASCIIHexDecode";
+
+/// One tensor patch over the same boundary as [`coons_patch`], with its four inner points far
+/// outside it at (250, 250).
+fn tensor_patch() -> Vec<u8> {
+    let mut data = coons_patch();
+    let colors = data.split_off(1 + 24);
+    data.extend([250; 8]);
+    data.extend(colors);
+    data
+}
+
+/// A triangle mesh shading's dictionary (types 4 and 5 share their vertex layout).
+const TRIANGLE_MESH: &str = "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1] /Filter /ASCIIHexDecode";
+
+/// One triangle: red at (10, 10), green at (90, 10), blue at (50, 90), each vertex with flag 0.
+fn triangle() -> Vec<u8> {
+    [[0, 10, 10, 255, 0, 0], [0, 90, 10, 0, 255, 0], [0, 50, 90, 0, 0, 255]].concat()
+}
+
+/// A tensor-product patch mesh (type 7) comes in as the gradient mesh of its boundary, the same
+/// mesh a Coons patch over that boundary gives: its inner points do not move it.
+#[test]
+fn a_tensor_patch_mesh_becomes_the_gradient_mesh_of_its_boundary() {
+    let (tensor, warnings) = meshes_of(&stream(TENSOR_MESH, &hex(&tensor_patch())));
+    let [m] = tensor.as_slice() else { panic!("one mesh: {tensor:?} {warnings:?}") };
+    assert_eq!((m.rows, m.cols), (1, 1));
+    let at = |r, c| &m.points[m.idx(r, c)];
+    assert!((at(0, 0).p - kurbo::Point::new(10.0, 90.0)).hypot() < 0.01, "{:?}", at(0, 0).p);
+    assert!((at(1, 1).p - kurbo::Point::new(90.0, 10.0)).hypot() < 0.01, "{:?}", at(1, 1).p);
+    assert_eq!(at(0, 0).color.to_rgb(), [1.0, 0.0, 0.0]);
+    assert_eq!(at(1, 0).color.to_rgb(), [0.0, 1.0, 0.0]);
+    assert_eq!(at(1, 1).color.to_rgb(), [0.0, 0.0, 1.0]);
+    assert_eq!(at(0, 1).color.to_rgb(), [1.0, 1.0, 1.0]);
+    let (coons, _) = meshes_of(&stream(COONS_MESH, &hex(&coons_patch())));
+    assert_eq!(Some(m), coons.first(), "the mesh of a Coons patch over the same boundary");
+}
+
+/// A triangle mesh (types 4 and 5) comes in as one gradient mesh per triangle, a patch whose last
+/// two corners are the triangle's third vertex, each corner in its vertex's color.
+#[test]
+fn a_triangle_mesh_becomes_a_gradient_mesh() {
+    let (meshes, warnings) = meshes_of(&stream(TRIANGLE_MESH, &hex(&triangle())));
+    let [m] = meshes.as_slice() else { panic!("one mesh: {meshes:?} {warnings:?}") };
+    assert_eq!((m.rows, m.cols), (1, 1));
+    let at = |r, c| &m.points[m.idx(r, c)];
+    // PDF y 10 is page y 90.
+    let want = [((0, 0), (10.0, 90.0), [1.0, 0.0, 0.0]), ((1, 0), (90.0, 90.0), [0.0, 1.0, 0.0]), ((1, 1), (50.0, 10.0), [0.0, 0.0, 1.0])];
+    for ((r, c), (x, y), color) in want {
+        assert!((at(r, c).p - kurbo::Point::new(x, y)).hypot() < 0.01, "({r}, {c}): {:?}", at(r, c).p);
+        assert_eq!(at(r, c).color.to_rgb(), color, "({r}, {c})");
+    }
+    assert_eq!(at(0, 1).p, at(1, 1).p, "the third vertex closes the patch");
+}
+
+/// A tensor patch or triangle mesh of more patches than the importer reads is not a gradient mesh:
+/// it comes in as a flat gray, with a warning.
+#[test]
+fn a_tensor_or_triangle_mesh_over_the_patch_limit_is_a_flat_gray() {
+    let over = 16_385;
+    let tensor: Vec<u8> = std::iter::repeat_n(tensor_patch(), over).flatten().collect();
+    let triangles: Vec<u8> = std::iter::repeat_n(triangle(), over).flatten().collect();
+    for (name, sh) in [("tensor", stream(TENSOR_MESH, &hex(&tensor))), ("triangle", stream(TRIANGLE_MESH, &hex(&triangles)))] {
+        let (meshes, warnings) = meshes_of(&sh);
+        assert!(meshes.is_empty(), "{name}: {} meshes", meshes.len());
+        assert!(warnings.iter().any(|w| w.contains("flat grey")), "{name}: {warnings:?}");
+    }
 }
 
 /// A stroke painted with a mesh shading (how Illustrator writes a freeform gradient on a stroke)
@@ -685,6 +977,115 @@ fn a_function_based_shading_along_one_axis_becomes_a_linear_gradient() {
     }
 }
 
+/// A function-based shading whose calculator function turns the angle about the origin into a gray
+/// ramp (`atan` gives the angle of `y` over `x` in degrees, 0 to 360, ISO 32000-1 7.10.5) comes in
+/// as a conic gradient about the origin's place on the page, turning the way the page shows it.
+#[test]
+fn a_function_based_shading_around_the_origin_becomes_a_conic_gradient() {
+    use craft_geom::Point;
+    let _held = shadings();
+    // The origin at the square's center, a unit 50 pt.
+    let r = function_shading("-1 1 -1 1", "50 0 0 50 50 50", "{ exch atan 360 div dup dup }");
+    assert!(!r.warnings.iter().any(|w| w.contains("flat")), "{:?}", r.warnings);
+    let g = all(&r.document)
+        .into_iter()
+        .find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
+            Some(Paint::Gradient(g)) => Some(g.clone()),
+            _ => None,
+        })
+        .expect("a gradient fill");
+    assert_eq!(g.gradient.kind, GradientKind::Conic);
+    let geom = g.geom.unwrap();
+    assert!(geom.start.distance(Point::new(50.0, 50.0)) < 0.01, "{geom:?}");
+    // The page's y runs up, the document's down: the sweep turns counterclockwise on the page,
+    // through the top of the square a quarter turn on.
+    assert!(geom.is_mirrored(), "{geom:?}");
+    for (x, y, want) in [(90.0, 48.0, 0.0), (50.0, 10.0, 0.25), (10.0, 50.0, 0.5), (50.0, 90.0, 0.75), (90.0, 52.0, 1.0)] {
+        let gray = g.gradient.sample(geom.param_at(GradientKind::Conic, Point::new(x, y)) as f32).0.to_rgb()[0];
+        assert!((gray - want).abs() < 0.03, "({x}, {y}): {gray} vs {want}");
+    }
+}
+
+/// The same shading over a domain that leaves the origin out (the conic's center lies off the
+/// painted area) comes in as a conic gradient too, with the colors the domain shows, whether or not
+/// the seam (angle 0) runs through it.
+#[test]
+fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
+    use craft_geom::Point;
+    let _held = shadings();
+    // The shading's x and y from a point of the 100 pt page (its y up, the document's down).
+    let turn = |x: f64, y: f64| {
+        let (sx, sy) = ((x - 50.0) / 50.0, (50.0 - y) / 50.0);
+        sy.atan2(sx).to_degrees().rem_euclid(360.0) / 360.0
+    };
+    for (domain, points) in [
+        // Right of the origin, across the seam.
+        ("0.2 1 -0.6 0.6", [(70.0, 30.0), (70.0, 70.0), (90.0, 45.0), (90.0, 55.0), (65.0, 25.0)]),
+        // Above it.
+        ("-1 1 0.2 1", [(50.0, 20.0), (20.0, 30.0), (80.0, 30.0), (5.0, 35.0), (95.0, 5.0)]),
+        // The origin on its left edge: the rays it shows run from straight down to straight up.
+        ("0 1 -1 1", [(52.0, 5.0), (52.0, 95.0), (90.0, 40.0), (90.0, 60.0), (75.0, 20.0)]),
+    ] {
+        let r = function_shading(domain, "50 0 0 50 50 50", "{ exch atan 360 div dup dup }");
+        let g = all(&r.document)
+            .into_iter()
+            .find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
+                Some(Paint::Gradient(g)) => Some(g.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{domain}: a gradient fill, {:?}", r.warnings));
+        assert_eq!(g.gradient.kind, GradientKind::Conic, "{domain}");
+        let geom = g.geom.unwrap();
+        assert!(geom.start.distance(Point::new(50.0, 50.0)) < 0.01, "{domain}: {geom:?}");
+        for (x, y) in points {
+            let gray = g.gradient.sample(geom.param_at(GradientKind::Conic, Point::new(x, y)) as f32).0.to_rgb()[0];
+            let want = turn(x, y) as f32;
+            assert!((gray - want).abs() < 0.03, "{domain} ({x}, {y}): {gray} vs {want}");
+        }
+    }
+}
+
+/// A function-based shading whose calculator function turns `abs(x) + abs(y)` into a gray ramp
+/// (ISO 32000-1 7.10.5; the ramp clipped to 1 past the square with corners at the domain's edges)
+/// comes in as a diamond gradient about the origin's place on the page. A ramp along a circle
+/// about the origin does not.
+#[test]
+fn a_function_based_shading_of_squares_about_the_origin_becomes_a_diamond_gradient() {
+    use craft_geom::Point;
+    let _held = shadings();
+    let fill = |r: &ImportReport| {
+        all(&r.document).into_iter().find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
+            Some(Paint::Gradient(g)) => Some(g.clone()),
+            _ => None,
+        })
+    };
+    // The origin at the square's center, a unit 50 pt.
+    let r = function_shading("-1 1 -1 1", "50 0 0 50 50 50", "{ abs exch abs add dup dup }");
+    let g = fill(&r).unwrap_or_else(|| panic!("a gradient fill, {:?}", r.warnings));
+    assert_eq!(g.gradient.kind, GradientKind::Diamond);
+    let geom = g.geom.unwrap();
+    assert!(geom.start.distance(Point::new(50.0, 50.0)) < 0.01, "{geom:?}");
+    for (x, y) in [(50.0, 50.0), (75.0, 50.0), (50.0, 20.0), (70.0, 70.0), (35.0, 60.0), (95.0, 95.0), (10.0, 80.0)] {
+        let gray = g.gradient.sample(geom.param_at(GradientKind::Diamond, Point::new(x, y)) as f32).0.to_rgb()[0];
+        let want = (((x - 50.0) as f32).abs() / 50.0 + ((y - 50.0) as f32).abs() / 50.0).min(1.0);
+        assert!((gray - want).abs() < 0.03, "({x}, {y}): {gray} vs {want}");
+    }
+    // A radial ramp (the distance from the origin) is not one.
+    let r = function_shading("-1 1 -1 1", "50 0 0 50 50 50", "{ dup mul exch dup mul add sqrt dup dup }");
+    assert!(fill(&r).is_none_or(|g| g.gradient.kind != GradientKind::Diamond));
+    // A domain wider than it is tall: the ramp keeps changing out to its far corners, past the
+    // largest square the domain holds whole.
+    let r = function_shading("-2 2 -1 1", "50 0 0 50 50 50", "{ abs exch abs add 3 div dup dup }");
+    let g = fill(&r).unwrap_or_else(|| panic!("a gradient fill, {:?}", r.warnings));
+    assert_eq!(g.gradient.kind, GradientKind::Diamond);
+    let geom = g.geom.unwrap();
+    for (x, y) in [(50.0, 50.0), (125.0, 90.0), (-20.0, 10.0), (140.0, 50.0), (60.0, 95.0), (0.0, 30.0)] {
+        let gray = g.gradient.sample(geom.param_at(GradientKind::Diamond, Point::new(x, y)) as f32).0.to_rgb()[0];
+        let want = (((x - 50.0) as f32).abs() / 50.0 + ((y - 50.0) as f32).abs() / 50.0) / 3.0;
+        assert!((gray - want).abs() < 0.03, "({x}, {y}): {gray} vs {want}");
+    }
+}
+
 /// A function-based shading paints only over its domain: a square filled with one whose domain
 /// covers its left half is clipped to that half; one whose domain covers it all isn't clipped.
 #[test]
@@ -763,6 +1164,29 @@ fn function_based_shadings_share_one_budget_per_import() {
     let gradients = all(&r.document).iter().filter(|n| matches!(n.appearance.fill().map(|f| &f.paint), Some(Paint::Gradient(_)))).count();
     assert!(gradients > 0 && gradients < n, "{gradients} of {n} read as gradients");
     assert!(r.warnings.iter().any(|w| w.contains("too many to read")), "{:?}", r.warnings);
+}
+
+/// An import that stops on a later page still counts the evaluations the shadings of the pages
+/// before it took, once each.
+#[test]
+fn an_import_that_stops_on_a_later_page_counts_its_function_evaluations() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _held = shadings();
+    let resources = format!(
+        "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 4 0 1] /Matrix [25 0 0 100 0 0] /Function {} 0 R >> >> >>",
+        first_extra(2)
+    );
+    let function = stream("/FunctionType 4 /Domain [0 4 0 1] /Range [0 1 0 1 0 1]", STRIPES);
+    let shaded = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "/Pattern cs /P0 scn 0 0 100 100 re f") };
+    // The second page's content ends inside a string, so the import stops there.
+    let cut = PdfPage::new(100.0, 100.0, "0 0 5 5 re f (unterminated");
+    let bytes = pdf_with(&[shaded, cut], &[&function], None);
+    crate::import_shading::EVALUATIONS.store(0, Relaxed);
+    let before = function_evaluations_of(&bytes);
+    assert!(import(&bytes).is_err());
+    let used = crate::import_shading::EVALUATIONS.load(Relaxed);
+    assert!(used > 0, "the first page's shading is read");
+    assert_eq!(function_evaluations_of(&bytes) - before, used);
 }
 
 /// A page drawing one small form over and over makes objects only up to the import's limit, then

@@ -5,20 +5,48 @@
 //! `doc.read`, `doc.write`, `state` and `progress` are the names of the plug-in capability model in
 //! storytold/photocraft#662; the other names are VectorCraft's own. A manifest without
 //! `permissions` gets the ones its kind implies ([`Permission::implied`]): what every plug-in of
-//! that kind could do before manifests listed them. `progress`, which lets a plug-in use the host
-//! imports of API level 2 ([`crate::host`]), is never implied: a manifest lists it.
+//! that kind could do before manifests listed them. `progress`, `settings`, `cache` and `commands`,
+//! which let a plug-in use the host imports of API level 2 ([`crate::host`]), are never implied: a
+//! manifest lists them. Nor is `events`, which lets a plug-in of any kind react to the events its
+//! manifest names ([`crate::events`]). A panel's manifest always lists its permissions, `ui.panel`
+//! among them, so installing a panel always asks the user ([`crate::panel`]).
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Kind, Result};
 
 /// The plug-in API level this host implements. A manifest's `api` (1 when left out) may be at most
-/// this.
-pub const API_LEVEL: u32 = 2;
+/// this. Level 2 adds the host imports ([`PROGRESS_API`]) and a live effect's `paintOutput`
+/// ([`crate::painted`]); level 3 adds a filter's `writes` ([`WRITES_API`]), a live effect's
+/// `appearanceOutput` ([`APPEARANCE_API`]) and a manifest's `context` ([`CONTEXT_API`]). Level 4
+/// adds an importer's `outputKinds` ([`OUTPUT_KINDS_API`]).
+pub const API_LEVEL: u32 = 4;
 
-/// The API level that adds the host imports ([`crate::host::IMPORTS`]) and the `progress`
-/// permission they need.
+/// The API level that adds an importer's `outputKinds` ([`crate::OutputKind`]): type, embedded
+/// images, layers and artboards in what it returns ([`crate::import`]).
+pub const OUTPUT_KINDS_API: u32 = 4;
+
+/// The API level that adds a painted live effect's `appearanceOutput`: opacity, a blending mode
+/// and effects on the pieces it returns and on their fills and strokes ([`crate::painted`]).
+pub const APPEARANCE_API: u32 = 3;
+
+/// The API level that adds the host imports ([`crate::host::IMPORTS`]) and the `progress`,
+/// `settings`, `cache` and `commands` permissions they need.
 pub const PROGRESS_API: u32 = 2;
+
+/// The API level that adds a filter's `inputs` ([`crate::InputKind`]).
+pub const INPUTS_API: u32 = 2;
+
+/// The API level that adds a filter's `writes`: the kinds among its `inputs` it may change.
+pub const WRITES_API: u32 = 3;
+
+/// The API level that reads a command's `menu` ([`crate::manifest::MenuPlace`]); below it the key
+/// is ignored.
+pub const MENU_API: u32 = 2;
+
+/// The API level that adds a manifest's `context` ([`crate::ContextSection`]): the document's
+/// settings, artboards, layers and swatches, given to a run with or without a selection.
+pub const CONTEXT_API: u32 = 3;
 
 /// Most permissions a manifest may list.
 pub const MAX_PERMISSIONS: usize = 16;
@@ -31,13 +59,14 @@ pub const MAX_SHOWN_FIELD: usize = 64;
 
 /// Names kept for host calls a later plug-in API adds. This host grants none of them, so a
 /// manifest that lists one is refused when it is installed.
-pub const RESERVED: &[&str] = &["ui.panel", "ui.tool"];
+pub const RESERVED: &[&str] = &["ui.tool"];
 
 /// One thing a plug-in may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Permission {
     /// Read the objects the host hands it: a filter's selected paths, the object a live effect is
-    /// on, the document an exporter writes.
+    /// on, the document an exporter writes; and the document information a manifest's `context`
+    /// asks for ([`crate::ContextSection`]).
     #[serde(rename = "doc.read")]
     DocRead,
     /// Change, add and delete objects (a filter's output), as one undo step.
@@ -52,15 +81,53 @@ pub enum Permission {
     /// Write the document as a file in its own format (an exporter).
     #[serde(rename = "export.write")]
     ExportWrite,
+    /// Read a file the user opens and make a new document from it (an importer).
+    #[serde(rename = "import.read")]
+    ImportRead,
     /// Report how far a run has got, see that the user asked it to stop and write log lines: the
     /// host imports of API level 2 ([`crate::host::IMPORTS`]).
     #[serde(rename = "progress")]
     Progress,
+    /// Keep settings of its own between runs and sessions ([`crate::storage`]).
+    #[serde(rename = "settings")]
+    Settings,
+    /// Keep a cache of its own, which the user can clear ([`crate::storage`]).
+    #[serde(rename = "cache")]
+    Cache,
+    /// Run the VectorCraft commands its manifest's `commandAllowlist` names, with `vc_call`
+    /// ([`crate::host::IMPORTS`]): a filter; or have them run as a panel's answer ([`crate::panel`]).
+    #[serde(rename = "commands")]
+    Commands,
+    /// Run on its own after the changes its manifest's `events` names ([`crate::events`]), with
+    /// `vc_event`: any kind.
+    #[serde(rename = "events")]
+    Events,
+    /// Show a panel of its own in Window › Plug-ins, and answer its events with the commands its
+    /// manifest's `commandAllowlist` names ([`crate::panel`]): a panel only, which always lists it.
+    #[serde(rename = "ui.panel")]
+    UiPanel,
 }
 
 /// Every permission this host grants, in the order prompts list them.
-pub const ALL: [Permission; 6] =
-    [Permission::DocRead, Permission::DocWrite, Permission::State, Permission::EffectRender, Permission::ExportWrite, Permission::Progress];
+pub const ALL: [Permission; 12] = [
+    Permission::DocRead,
+    Permission::DocWrite,
+    Permission::State,
+    Permission::EffectRender,
+    Permission::ExportWrite,
+    Permission::ImportRead,
+    Permission::Progress,
+    Permission::Settings,
+    Permission::Cache,
+    Permission::Commands,
+    Permission::Events,
+    Permission::UiPanel,
+];
+
+/// The permissions of the host imports, which any kind may list and none implies; each needs plug-in
+/// API level [`PROGRESS_API`]. Only a filter or a panel with a `commandAllowlist` may list `commands`
+/// ([`crate::manifest::Manifest::command_allowlist`]).
+pub const HOST: [Permission; 4] = [Permission::Progress, Permission::Settings, Permission::Cache, Permission::Commands];
 
 impl Permission {
     /// Its name in a manifest and in `plugin.install`'s `grant`.
@@ -71,7 +138,13 @@ impl Permission {
             Permission::State => "state",
             Permission::EffectRender => "effect.render",
             Permission::ExportWrite => "export.write",
+            Permission::ImportRead => "import.read",
             Permission::Progress => "progress",
+            Permission::Settings => "settings",
+            Permission::Cache => "cache",
+            Permission::Commands => "commands",
+            Permission::Events => "events",
+            Permission::UiPanel => "ui.panel",
         }
     }
 
@@ -88,41 +161,64 @@ impl Permission {
             Permission::State => "Keep data of its own with the document",
             Permission::EffectRender => "Change how the objects its effect is applied to are drawn",
             Permission::ExportWrite => "Write the document as a file in its own format",
+            Permission::ImportRead => "Read files you open in its format and make documents from them",
             Permission::Progress => "Show its progress, see Cancel and write log lines",
+            Permission::Settings => "Keep settings of its own",
+            Permission::Cache => "Keep a cache of its own, which you can clear",
+            Permission::Commands => "Run these commands",
+            Permission::Events => "Run on its own when the selection, a document or a layer changes",
+            Permission::UiPanel => "Show a panel of its own in Window › Plug-ins",
         }
     }
 
-    /// May a plug-in of `kind` list it: one its kind implies, or `progress`, which any kind may
-    /// list.
-    pub fn applies(self, kind: Kind) -> bool {
-        self == Permission::Progress || Permission::implied(kind).contains(&self)
+    /// May a plug-in of `kind` that declares `commands` or not list it: one [`Permission::allowed`]
+    /// gives it, one of the host imports' ([`HOST`]) or `events`, which any kind may list.
+    pub fn applies(self, kind: Kind, commands: bool) -> bool {
+        self == Permission::Events || HOST.contains(&self) || Permission::allowed(kind, commands).contains(&self)
     }
 
     /// The permissions a manifest of `kind` without `permissions` gets. A manifest may also list
-    /// `progress` ([`Permission::applies`]).
+    /// the host imports' ([`HOST`], [`Permission::applies`]).
     pub fn implied(kind: Kind) -> &'static [Permission] {
         match kind {
             Kind::Filter => &[Permission::DocRead, Permission::DocWrite, Permission::State],
             Kind::Effect => &[Permission::DocRead, Permission::EffectRender],
             Kind::Exporter => &[Permission::DocRead, Permission::ExportWrite],
+            Kind::Importer => &[Permission::ImportRead],
+            Kind::Generator => &[Permission::DocWrite],
+            Kind::Panel => &[Permission::DocRead, Permission::State, Permission::UiPanel],
+        }
+    }
+
+    /// The permissions a plug-in of `kind` that declares `commands` or not may list besides
+    /// `progress`, which are also the ones its manifest gets without `permissions`: those `kind`
+    /// implies, and for a live effect with commands also `doc.write` and `state`, which only its
+    /// commands use (drawing the effect changes no object and keeps no data).
+    pub fn allowed(kind: Kind, commands: bool) -> &'static [Permission] {
+        match kind {
+            Kind::Effect if commands => &[Permission::DocRead, Permission::DocWrite, Permission::State, Permission::EffectRender],
+            _ => Permission::implied(kind),
         }
     }
 
     /// The permissions a plug-in of `kind` can't work without, which its list must hold: a live
-    /// effect and an exporter are always handed objects, and only draw or write. A filter may
-    /// leave any of its permissions out.
+    /// effect and an exporter are always handed objects, and only draw or write; an importer is
+    /// always handed the file being opened; a generator always adds its art to the document; a
+    /// panel always shows its panel. A filter may leave any of its permissions out.
     fn required(kind: Kind) -> &'static [Permission] {
         match kind {
             Kind::Filter => &[],
-            Kind::Effect | Kind::Exporter => Permission::implied(kind),
+            Kind::Panel => &[Permission::UiPanel],
+            Kind::Effect | Kind::Exporter | Kind::Importer | Kind::Generator => Permission::implied(kind),
         }
     }
 }
 
-/// Checks the `permissions` a manifest of `kind` lists → them, in the order [`ALL`] has. A name
-/// that is not a permission, a reserved one, one that doesn't apply to the kind, one listed twice
-/// and a list without what the kind needs are errors that name it.
-pub(crate) fn validate(kind: Kind, names: &[String]) -> Result<Vec<Permission>> {
+/// Checks the `permissions` a manifest of `kind` lists → them, in the order [`ALL`] has; `commands`
+/// is whether it declares commands ([`Permission::allowed`]). A name that is not a permission, a
+/// reserved one, one that doesn't apply to the kind, one listed twice and a list without what the
+/// kind needs are errors that name it.
+pub(crate) fn validate(kind: Kind, commands: bool, names: &[String]) -> Result<Vec<Permission>> {
     if names.len() > MAX_PERMISSIONS {
         return Err(Error::Manifest(format!("at most {MAX_PERMISSIONS} `permissions`")));
     }
@@ -135,7 +231,7 @@ pub(crate) fn validate(kind: Kind, names: &[String]) -> Result<Vec<Permission>> 
             }
             return Err(Error::Manifest(format!("unknown permission `{shown}`")));
         };
-        if !p.applies(kind) {
+        if !p.applies(kind, commands) {
             return Err(Error::Manifest(format!("permission `{shown}` doesn't apply to a plug-in of kind `{}`", kind.name())));
         }
         if out.contains(&p) {
@@ -157,7 +253,7 @@ pub fn names(permissions: &[Permission]) -> Vec<&'static str> {
 
 /// Is `c` a character that changes the direction text is laid out in, or a line or paragraph
 /// separator, which a prompt must not let a manifest string use to disguise itself?
-fn is_bidi_or_separator(c: char) -> bool {
+pub(crate) fn is_bidi_or_separator(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
@@ -199,6 +295,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Is `s` a SHA-256 as [`sha256_hex`] writes it: 64 lower-case hexadecimal digits?
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// What the user approved for a plug-in: its id, the SHA-256 of the module they approved
 /// ([`sha256_hex`]) and the permissions it was granted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,9 +310,36 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// Does it grant every one of `wanted`?
-    pub fn covers(&self, wanted: &[Permission]) -> bool {
-        wanted.iter().all(|w| self.permissions.contains(w))
+    /// Does it grant every one of `wanted` to the module with this `id` and SHA-256 `hash`? A grant
+    /// whose own hash is not a valid SHA-256 ([`sha256_hex`]) covers nothing.
+    pub fn covers(&self, id: &str, hash: &str, wanted: &[Permission]) -> bool {
+        self.id == id && is_sha256_hex(&self.hash) && self.hash == hash && wanted.iter().all(|w| self.permissions.contains(w))
+    }
+}
+
+/// A [`Grant`] that [`crate::registry::grant`] records. The engine makes one where it records what
+/// a person approved and where it loads the grants kept in its plug-in folder; tests that set up a
+/// grant use the same constructors. `cargo xtask grant-sites` fails when other shipped code makes one.
+/// Native code linked into the app can still call these constructors, so the token does not
+/// protect against such code.
+#[derive(Debug)]
+pub struct GrantToken(Grant);
+
+impl GrantToken {
+    /// The grant the engine records after a person approved the module it covers, or in a session
+    /// whose starter allowed requests to grant permissions (`--allow-plugin-grants`).
+    pub fn after_engine_approval(grant: Grant) -> Self {
+        Self(grant)
+    }
+
+    /// A grant the engine read from the grants file of its plug-in folder, for a module it loads.
+    pub fn from_engine_grants_file(grant: Grant) -> Self {
+        Self(grant)
+    }
+
+    /// The grant it holds.
+    pub fn grant(&self) -> &Grant {
+        &self.0
     }
 }
 
@@ -220,41 +348,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_round_trip_and_serialize_as_names() {
-        for p in ALL {
-            assert_eq!(Permission::parse(p.name()), Some(p));
-            assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!(p.name()));
-        }
+    fn names_parse_and_serialize_as_names() {
+        assert_eq!(serde_json::to_value(ALL).unwrap(), serde_json::json!(names(&ALL)), "saved names are the names");
+        assert_eq!(Permission::parse("doc.write"), Some(Permission::DocWrite));
         assert_eq!(Permission::parse("document.read"), None);
-        assert!(RESERVED.iter().all(|r| Permission::parse(r).is_none()), "reserved names are not granted");
+        assert!(!RESERVED.is_empty() && RESERVED.iter().all(|r| Permission::parse(r).is_none()), "reserved names are not granted");
     }
 
     #[test]
     fn lists_are_checked_against_the_kind() {
         let list = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(validate(Kind::Filter, &list(&["doc.write", "doc.read"])).unwrap(), [Permission::DocRead, Permission::DocWrite]);
-        assert_eq!(validate(Kind::Filter, &[]).unwrap(), []);
-        assert!(validate(Kind::Effect, &list(&["doc.read", "effect.render"])).is_ok());
-        assert!(validate(Kind::Exporter, &list(&["export.write", "doc.read"])).is_ok());
+        assert_eq!(validate(Kind::Filter, false, &list(&["doc.write", "doc.read"])).unwrap(), [Permission::DocRead, Permission::DocWrite]);
+        assert_eq!(validate(Kind::Filter, false, &[]).unwrap(), []);
+        assert!(validate(Kind::Effect, false, &list(&["doc.read", "effect.render"])).is_ok());
+        assert!(validate(Kind::Exporter, false, &list(&["export.write", "doc.read"])).is_ok());
+        assert_eq!(validate(Kind::Importer, false, &list(&["import.read"])).unwrap(), [Permission::ImportRead]);
+        // A panel shows its panel, may read what it is given and keep data with the document, and
+        // runs commands only with `commands`.
+        assert_eq!(
+            validate(Kind::Panel, false, &list(&["commands", "ui.panel", "doc.read"])).unwrap(),
+            [Permission::DocRead, Permission::Commands, Permission::UiPanel]
+        );
         // Any kind may list `progress`, which no kind implies.
-        assert_eq!(validate(Kind::Filter, &list(&["progress", "doc.read"])).unwrap(), [Permission::DocRead, Permission::Progress]);
-        assert!(validate(Kind::Effect, &list(&["doc.read", "effect.render", "progress"])).is_ok());
-        assert!(validate(Kind::Exporter, &list(&["progress", "export.write", "doc.read"])).is_ok());
-        assert!([Kind::Filter, Kind::Effect, Kind::Exporter].iter().all(|k| !Permission::implied(*k).contains(&Permission::Progress)));
-        for (kind, names, says) in [
-            (Kind::Filter, &["doc.read", "clipboard"][..], "unknown permission `clipboard`"),
-            (Kind::Filter, &["ui.panel"], "`ui.panel` is reserved"),
-            (Kind::Filter, &["progress", "progress"], "`progress` is listed twice"),
-            (Kind::Filter, &["export.write"], "doesn't apply to a plug-in of kind `filter`"),
-            (Kind::Exporter, &["doc.read", "export.write", "doc.read"], "`doc.read` is listed twice"),
-            (Kind::Effect, &["doc.read"], "needs the permission `effect.render`"),
-            (Kind::Exporter, &["export.write"], "needs the permission `doc.read`"),
+        assert_eq!(validate(Kind::Filter, false, &list(&["progress", "doc.read"])).unwrap(), [Permission::DocRead, Permission::Progress]);
+        assert!(validate(Kind::Effect, false, &list(&["doc.read", "effect.render", "progress"])).is_ok());
+        assert!(validate(Kind::Effect, true, &list(&["doc.read", "effect.render", "progress"])).is_ok());
+        assert!(validate(Kind::Exporter, false, &list(&["progress", "export.write", "doc.read"])).is_ok());
+        assert_eq!(validate(Kind::Importer, false, &list(&["progress", "import.read"])).unwrap(), [Permission::ImportRead, Permission::Progress]);
+        assert!(
+            [Kind::Filter, Kind::Effect, Kind::Exporter, Kind::Importer].iter().all(|k| !Permission::implied(*k).contains(&Permission::Progress))
+        );
+        // So may `settings` and `cache`, which no kind implies either.
+        assert_eq!(
+            validate(Kind::Effect, false, &list(&["cache", "settings", "doc.read", "effect.render"])).unwrap(),
+            [Permission::DocRead, Permission::EffectRender, Permission::Settings, Permission::Cache]
+        );
+        assert!(validate(Kind::Exporter, false, &list(&["settings", "export.write", "doc.read"])).is_ok());
+        assert_eq!(validate(Kind::Filter, false, &list(&["cache"])).unwrap(), [Permission::Cache]);
+        for kind in [Kind::Filter, Kind::Effect, Kind::Exporter, Kind::Importer] {
+            for commands in [false, true] {
+                assert!(HOST.iter().all(|p| p.applies(kind, commands) && !Permission::implied(kind).contains(p)));
+            }
+        }
+        // A live effect with commands may also change the document and keep data with it.
+        assert_eq!(
+            validate(Kind::Effect, true, &list(&["state", "effect.render", "doc.write", "doc.read"])).unwrap(),
+            [Permission::DocRead, Permission::DocWrite, Permission::State, Permission::EffectRender]
+        );
+        assert_eq!(Permission::allowed(Kind::Effect, false), Permission::implied(Kind::Effect));
+        assert_eq!(Permission::allowed(Kind::Filter, true), Permission::implied(Kind::Filter));
+        for (kind, commands, names, says) in [
+            (Kind::Filter, false, &["doc.read", "clipboard"][..], "unknown permission `clipboard`"),
+            (Kind::Filter, false, &["ui.tool"], "`ui.tool` is reserved"),
+            (Kind::Filter, false, &["ui.panel"], "`ui.panel` doesn't apply to a plug-in of kind `filter`"),
+            (Kind::Panel, false, &["doc.read"], "needs the permission `ui.panel`"),
+            (Kind::Panel, false, &["ui.panel", "doc.write"], "`doc.write` doesn't apply to a plug-in of kind `panel`"),
+            (Kind::Filter, false, &["progress", "progress"], "`progress` is listed twice"),
+            (Kind::Filter, false, &["export.write"], "doesn't apply to a plug-in of kind `filter`"),
+            (Kind::Exporter, false, &["doc.read", "export.write", "doc.read"], "`doc.read` is listed twice"),
+            (Kind::Effect, false, &["doc.read"], "needs the permission `effect.render`"),
+            (Kind::Effect, false, &["doc.read", "effect.render", "doc.write"], "`doc.write` doesn't apply to a plug-in of kind `effect`"),
+            (Kind::Effect, true, &["doc.read", "doc.write"], "needs the permission `effect.render`"),
+            (Kind::Effect, true, &["doc.read", "effect.render", "export.write"], "`export.write` doesn't apply"),
+            (Kind::Exporter, true, &["doc.read", "export.write", "doc.write"], "`doc.write` doesn't apply"),
+            (Kind::Exporter, false, &["export.write"], "needs the permission `doc.read`"),
+            (Kind::Filter, false, &["cache", "cache"], "`cache` is listed twice"),
+            (Kind::Filter, false, &["storage"], "unknown permission `storage`"),
+            (Kind::Importer, false, &["import.read", "doc.read"], "`doc.read` doesn't apply to a plug-in of kind `importer`"),
+            (Kind::Importer, true, &["import.read", "doc.write"], "`doc.write` doesn't apply to a plug-in of kind `importer`"),
+            (Kind::Importer, false, &[], "needs the permission `import.read`"),
+            (Kind::Exporter, false, &["export.write", "doc.read", "import.read"], "`import.read` doesn't apply to a plug-in of kind `exporter`"),
         ] {
-            let e = validate(kind, &list(names)).unwrap_err().to_string();
+            let e = validate(kind, commands, &list(names)).unwrap_err().to_string();
             assert!(e.contains(says), "{names:?}: {e}");
         }
         let many = list(&["doc.read"; MAX_PERMISSIONS + 1]);
-        assert!(validate(Kind::Filter, &many).unwrap_err().to_string().contains("at most"));
+        assert!(validate(Kind::Filter, false, &many).unwrap_err().to_string().contains("at most"));
     }
 
     /// Control, bidirectional override and separator characters show as escapes, so a name can't
@@ -281,10 +450,37 @@ mod tests {
 
     #[test]
     fn a_grant_covers_its_permissions_and_no_more() {
-        let g = Grant { id: "a".into(), hash: String::new(), permissions: vec![Permission::DocRead, Permission::DocWrite] };
-        assert!(g.covers(&[Permission::DocRead]));
-        assert!(g.covers(&[]));
-        assert!(!g.covers(&[Permission::State]));
-        assert!(!g.covers(&[Permission::DocRead, Permission::State]));
+        let hash = sha256_hex(b"module");
+        let g = Grant { id: "a".into(), hash: hash.clone(), permissions: vec![Permission::DocRead, Permission::DocWrite] };
+        assert!(g.covers("a", &hash, &[Permission::DocRead]));
+        assert!(g.covers("a", &hash, &[]));
+        assert!(!g.covers("a", &hash, &[Permission::State]));
+        assert!(!g.covers("a", &hash, &[Permission::DocRead, Permission::State]));
+    }
+
+    #[test]
+    fn a_grant_covers_only_the_module_that_was_approved() {
+        let hash = sha256_hex(b"module");
+        let wanted = [Permission::DocRead];
+        let g = Grant { id: "a".into(), hash: hash.clone(), permissions: vec![Permission::DocRead] };
+        assert!(g.covers("a", &hash, &wanted));
+        assert!(!g.covers("b", &hash, &wanted), "another id");
+        assert!(!g.covers("a", &sha256_hex(b"other"), &wanted), "other bytes");
+        assert!(!g.covers("a", &sha256_hex(b"other"), &[]), "other bytes, even when nothing is wanted");
+    }
+
+    /// Damaged data can't stand for every module, even when the hash asked about is just as damaged.
+    #[test]
+    fn a_grant_with_an_invalid_hash_covers_nothing() {
+        let upper = sha256_hex(b"module").to_uppercase();
+        let short = "ab".repeat(31);
+        let long = "ab".repeat(33);
+        let not_hex = "g".repeat(64);
+        let wide = "é".repeat(32);
+        for hash in ["", "00", upper.as_str(), short.as_str(), long.as_str(), not_hex.as_str(), wide.as_str()] {
+            let g = Grant { id: "a".into(), hash: hash.into(), permissions: vec![Permission::DocRead] };
+            assert!(!g.covers("a", hash, &[Permission::DocRead]), "{hash:?}");
+            assert!(!g.covers("a", hash, &[]), "{hash:?}");
+        }
     }
 }

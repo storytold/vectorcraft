@@ -10,7 +10,9 @@ workspace = true
 
 [dependencies]
 vectorcraft-doc = { workspace = true }
+vectorcraft-brush = { workspace = true }
 craft-vectorcraft-format = { workspace = true }
+craft-gzip = { workspace = true }
 serde ={ workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -20,9 +22,9 @@ flate2 = { workspace = true }
 # file's access ACL on Linux (`keep_permissions`). Already in Cargo.lock (tempfile), so this adds
 # no new crate.
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["std", "fs"] }
+rustix = { workspace = true, features = ["std", "fs", "process"] }
 
 [dev-dependencies]
 vectorcraft-testkit = { workspace = true }
 proptest = { workspace = true }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }

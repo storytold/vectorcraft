@@ -1,14 +1,15 @@
 //! Where each printed page's art goes: the artboards (or all the art) that print, the paper's
-//! orientation, the scale, the placement on the imageable area or the tiles, and the turns and
-//! mirroring of the page (flipped orientation, emulsion down, transverse).
+//! orientation, the scale, the placement on the imageable area (of one copy, or of a grid of
+//! copies per sheet) or the tiles, and the turns and mirroring of the page (flipped orientation,
+//! emulsion down, transverse).
 //!
 //! The art is placed in a drawing space: the paper (y down from its top-left corner), or, when
 //! tiling, the whole printed area (the artboard grown by its bleed and marks) from its top-left
 //! corner, of which each page shows one tile.
 
-use kurbo::{Affine, Rect};
+use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
-use vectorcraft_doc::marks::outset;
+use vectorcraft_doc::marks::{PrinterMarks, outset};
 use vectorcraft_doc::range::parse_range;
 use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
 
@@ -17,6 +18,9 @@ use crate::PdfError;
 
 /// Most tiles of one artboard.
 pub const MAX_TILES: usize = 1000;
+
+/// Most copies of one artboard on a sheet ([`PrintSettings::copies_per_sheet`]).
+pub const MAX_COPIES_PER_SHEET: usize = 1000;
 
 /// One page of the job, before copies and inks.
 #[derive(Clone, Debug)]
@@ -43,9 +47,12 @@ pub(crate) struct Layout {
     /// the marks go.
     pub trim: Rect,
     pub bleed: [f64; 4],
-    /// The TrimBox and BleedBox in page space.
+    /// The TrimBox and BleedBox in page space (around every copy with copies per sheet).
     pub page_trim: Rect,
     pub page_bleed: Rect,
+    /// With copies per sheet, where each copy goes: its move in drawing space from where
+    /// [`Self::place`] puts the art, across then down (the first is zero). Empty: one copy.
+    pub copies: Vec<Vec2>,
 }
 
 /// The tiles of one artboard (`print.preview`).
@@ -64,7 +71,9 @@ pub struct TileGrid {
 
 /// Calls `f` with the bounds of each object of `n` that prints: visible, not on a template
 /// layer and not a guide (layers are already picked by the Print Layers option). Symbol
-/// instances are measured by their art from `symbols`.
+/// instances are measured by their art from `symbols`. A box grows by the room brush art can
+/// paint past the brushed strokes of the object and of the objects in it
+/// ([`vectorcraft_brush::reach_within`]).
 fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
     if !n.visible {
         return;
@@ -78,7 +87,8 @@ fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
         }
         _ => {
             if let Some(b) = n.visual_bounds_with(symbols) {
-                f(b);
+                let reach = vectorcraft_brush::reach_within(n);
+                f(if reach > 0.0 { b.inflate(reach, reach) } else { b });
             }
         }
     }
@@ -86,7 +96,7 @@ fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
 
 /// Is there art that prints in `r`? The box of a symbol instance whose art holds brushed strokes
 /// grows by as far as their brush art can paint ([`SymbolBoxes::with_brush_art`]).
-fn has_art(doc: &Document, r: Rect) -> bool {
+pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
     let symbols = doc.symbol_boxes().with_brush_art();
     let mut any = false;
     for l in &doc.layers {
@@ -95,9 +105,10 @@ fn has_art(doc: &Document, r: Rect) -> bool {
     any
 }
 
-/// The bounds of all the art that prints.
+/// The bounds of all the art that prints, with the brush art it paints. The box of a symbol
+/// instance whose art holds brushed strokes grows as in [`has_art`].
 fn art_bounds(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
+    let symbols = doc.symbol_boxes().with_brush_art();
     let mut all: Option<Rect> = None;
     for l in &doc.layers {
         printed(l, &symbols, &mut |b| all = Some(all.map_or(b, |a| a.union(b))));
@@ -148,6 +159,13 @@ fn span(start: Option<f64>, extent: f64, tile: f64, step: f64, overlap: f64) -> 
     }
 }
 
+/// How many printed areas `extent` long fit in `room`, `gutter` apart (whole copies only).
+fn fitting(room: f64, extent: f64, gutter: f64) -> f64 {
+    // Copies that fill the room exactly fit.
+    const EPS: f64 = 1e-6;
+    ((room + gutter) / (extent + gutter) + EPS).floor().max(0.0)
+}
+
 /// The page turns of a `w` × `h` paper (flipped, emulsion down, transverse) as one transform from
 /// the paper onto the page, and the page's size.
 fn turns(set: &PrintSettings, (w, h): (f64, f64), flipped: bool) -> (Affine, (f64, f64)) {
@@ -165,15 +183,71 @@ fn turns(set: &PrintSettings, (w, h): (f64, f64), flipped: bool) -> (Affine, (f6
     (v, (w, h))
 }
 
+/// The bleed at scale `s` and how far it and the marks reach around the artboard,
+/// `[top, bottom, left, right]` each.
+fn reach_around(marks: &PrinterMarks, bleed: [f64; 4], s: (f64, f64)) -> ([f64; 4], [f64; 4]) {
+    let b = scaled(bleed, s);
+    let reach = marks.reach(b);
+    (b, std::array::from_fn::<f64, 4, _>(|i| b[i].max(reach[i])))
+}
+
+/// The horizontal and vertical scale `set` prints the artboard `r` at on `imageable` (1 = 100%);
+/// `None` when Fit to Page finds no scale at which it fits with its bleed and marks.
+fn print_scale(set: &PrintSettings, marks: &PrinterMarks, bleed: [f64; 4], imageable: Rect, r: Rect) -> Option<(f64, f64)> {
+    match set.scaling {
+        PrintScaling::None => Some((1.0, 1.0)),
+        PrintScaling::Fit => {
+            // The largest scale whose artboard with its bleed and marks fits: the marks reach
+            // further when a larger scale grows the bleed.
+            let fit = |s: f64| {
+                let (_, most) = reach_around(marks, bleed, (s, s));
+                ((imageable.width() - most[2] - most[3]) / r.width()).min((imageable.height() - most[0] - most[1]) / r.height())
+            };
+            let first = fit(1.0);
+            let s = if first <= 1.0 { first } else { fit(first) };
+            (s.is_finite() && s > 0.0).then_some((s, s))
+        }
+        _ => Some((set.scale.width / 100.0, set.scale.height / 100.0)),
+    }
+}
+
+/// The scale `set` prints the region `r` of `doc` at (1 = 100%), as [`layout`] works it out,
+/// without laying out its pages: the horizontal and vertical scales. `None` for a
+/// region with no area, a margin that leaves no imageable area, or art that doesn't fit.
+pub(crate) fn region_scale(doc: &Document, set: &PrintSettings, r: Rect) -> Option<(f64, f64)> {
+    if !(r.width() > 0.0 && r.height() > 0.0) {
+        return None;
+    }
+    let (pw, ph) = set.paper();
+    let landscape = match set.auto_rotate {
+        true => (r.width() > r.height()) != (pw > ph),
+        false => set.orientation.landscape(),
+    };
+    let paper = if landscape { (ph, pw) } else { (pw, ph) };
+    let m = set.margin;
+    let imageable = Rect::new(m, m, paper.0 - m, paper.1 - m);
+    if imageable.width() < 1.0 || imageable.height() < 1.0 {
+        return None;
+    }
+    let marks = crate::printer_marks(&set.marks);
+    print_scale(set, &marks, crate::page_bleed(&set.bleed, doc), imageable, r)
+}
+
 fn too_many_pages() -> PdfError {
     PdfError::BadSetting(format!("the job would print more than {} pages", super::MAX_PAGES))
 }
 
 /// The pages of `doc` (whose layers are those that print) as `set` lays them out, the tiles of
-/// each artboard when tiling, and warnings (art that doesn't fit the imageable area).
-pub(crate) fn layout(doc: &Document, set: &PrintSettings, warnings: &mut Vec<String>) -> Result<(Vec<Layout>, Vec<TileGrid>), PdfError> {
-    let marks = set.marks.printer_marks();
-    let bleed = set.bleed.of(doc);
+/// each artboard when tiling. `warnings` gets what doesn't print (art outside the imageable area,
+/// an artboard with no area), and `setting_notes` the copies per sheet that don't fit.
+pub(crate) fn layout(
+    doc: &Document,
+    set: &PrintSettings,
+    warnings: &mut Vec<String>,
+    setting_notes: &mut Vec<String>,
+) -> Result<(Vec<Layout>, Vec<TileGrid>), PdfError> {
+    let marks = crate::printer_marks(&set.marks);
+    let bleed = crate::page_bleed(&set.bleed, doc);
     let (pw, ph) = set.paper();
     let origin = set.tile_origin.placed.then_some((set.tile_origin.x, set.tile_origin.y));
     let (mut pages, mut grids) = (vec![], vec![]);
@@ -198,31 +272,10 @@ pub(crate) fn layout(doc: &Document, set: &PrintSettings, warnings: &mut Vec<Str
         if imageable.width() < 1.0 || imageable.height() < 1.0 {
             return Err(PdfError::BadSetting(format!("margin: a {m} pt margin leaves no imageable area on the paper")));
         }
-        // How far the bleed and marks reach around the artboard at scale `s`, `[top, bottom, left, right]`.
-        let around = |s: (f64, f64)| {
-            let b = scaled(bleed, s);
-            let reach = marks.reach(b);
-            (b, std::array::from_fn::<f64, 4, _>(|i| b[i].max(reach[i])))
+        let Some(scale) = print_scale(set, &marks, bleed, imageable, r) else {
+            return Err(PdfError::BadSetting(format!("{what} doesn't fit the paper with its bleed and marks")));
         };
-        let scale = match set.scaling {
-            PrintScaling::None => (1.0, 1.0),
-            PrintScaling::Fit => {
-                // The largest scale whose artboard with its bleed and marks fits: the marks reach
-                // further when a larger scale grows the bleed.
-                let fit = |s: f64| {
-                    let (_, most) = around((s, s));
-                    ((imageable.width() - most[2] - most[3]) / r.width()).min((imageable.height() - most[0] - most[1]) / r.height())
-                };
-                let first = fit(1.0);
-                let s = if first <= 1.0 { first } else { fit(first) };
-                if !(s.is_finite() && s > 0.0) {
-                    return Err(PdfError::BadSetting(format!("{what} doesn't fit the paper with its bleed and marks")));
-                }
-                (s, s)
-            }
-            _ => (set.scale.width / 100.0, set.scale.height / 100.0),
-        };
-        let (bleed_s, most) = around(scale);
+        let (bleed_s, most) = reach_around(&marks, bleed, scale);
         let size = (r.width() * scale.0, r.height() * scale.1);
         let extent = (most[2] + size.0 + most[3], most[0] + size.1 + most[1]);
         let flipped = !set.auto_rotate && orientation.flipped();
@@ -232,13 +285,15 @@ pub(crate) fn layout(doc: &Document, set: &PrintSettings, warnings: &mut Vec<Str
         let place_at = |trim: Rect| {
             Affine::translate(trim.origin().to_vec2()) * Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate(-r.origin().to_vec2())
         };
-        // The page's boxes: the trim box within the bleed box within the page.
-        let boxes = |view: Affine, trim: Rect| {
+        // The page's boxes: the trim box within the bleed box within the page; `None` when none of
+        // the trim box is on the page.
+        let visible = |view: Affine, trim: Rect| {
             let b = view.transform_rect_bbox(outset(trim, bleed_s)).intersect(page);
             let t = view.transform_rect_bbox(trim).intersect(b);
-            if t.area() > 0.0 { (t, b) } else { (page, page) }
+            (t.area() > 0.0).then_some((t, b))
         };
-        let base = |view, window, place, area, trim, (page_trim, page_bleed), tile| Layout {
+        let boxes = |view: Affine, trim: Rect| visible(view, trim).unwrap_or((page, page));
+        let base = |view, window, place, area, trim, (page_trim, page_bleed), tile, copies| Layout {
             artboard,
             tile,
             size: page_size,
@@ -252,24 +307,52 @@ pub(crate) fn layout(doc: &Document, set: &PrintSettings, warnings: &mut Vec<Str
             bleed: bleed_s,
             page_trim,
             page_bleed,
+            copies,
         };
         if !set.scaling.tiles() {
-            // The printed area's top-left corner: where the tile origin puts it, else the placement.
+            // With copies per sheet, the grid holds as many printed areas as fit the imageable
+            // area, `gutter` apart, and is placed as one; when not even one fits, the artboard
+            // prints alone.
+            let gutter = set.gutter;
+            let fit = set.copies_per_sheet.then(|| (fitting(imageable.width(), extent.0, gutter), fitting(imageable.height(), extent.1, gutter)));
+            let grid = match fit {
+                Some((cols, rows)) if cols < 1.0 || rows < 1.0 => {
+                    setting_notes.push(format!("{what} with its bleed and marks doesn't fit the imageable area: it prints one copy per sheet"));
+                    None
+                }
+                Some((cols, rows)) if cols * rows > MAX_COPIES_PER_SHEET as f64 => {
+                    return Err(PdfError::BadSetting(format!("{what} would print more than {MAX_COPIES_PER_SHEET} copies on a sheet: scale it up")));
+                }
+                fit => fit.map(|(cols, rows)| (cols as usize, rows as usize)),
+            };
+            let step = (extent.0 + gutter, extent.1 + gutter);
+            let all = grid.map_or(extent, |(cols, rows)| (cols as f64 * step.0 - gutter, rows as f64 * step.1 - gutter));
+            // The printed area's (or the grid's) top-left corner: where the tile origin puts it,
+            // else the placement.
             let (x, y) = match origin {
                 Some((ox, oy)) => (imageable.x0 - ox * scale.0 - most[2], imageable.y0 - oy * scale.1 - most[0]),
                 None => {
                     let (fx, fy) = set.placement.origin.factors();
                     (
-                        imageable.x0 + (imageable.width() - extent.0) * fx + set.placement.x,
-                        imageable.y0 + (imageable.height() - extent.1) * fy + set.placement.y,
+                        imageable.x0 + (imageable.width() - all.0) * fx + set.placement.x,
+                        imageable.y0 + (imageable.height() - all.1) * fy + set.placement.y,
                     )
                 }
             };
             let trim = Rect::new(x + most[2], y + most[0], x + most[2] + size.0, y + most[0] + size.1);
-            if !imageable.inflate(0.01, 0.01).contains_rect(Rect::new(x, y, x + extent.0, y + extent.1)) {
+            if !imageable.inflate(0.01, 0.01).contains_rect(Rect::new(x, y, x + all.0, y + all.1)) {
                 warnings.push(format!("{what} with its bleed and marks is larger than the imageable area: part of it doesn't print"));
             }
-            pages.push(base(turn, None, place_at(trim), bleed_box, trim, boxes(turn, trim), None));
+            let copies: Vec<Vec2> = grid.map_or_else(Vec::new, |(cols, rows)| {
+                (0..rows).flat_map(|j| (0..cols).map(move |i| Vec2::new(i as f64 * step.0, j as f64 * step.1))).collect()
+            });
+            // The boxes hold the copies on the page; copies off it are left out.
+            let page_boxes = copies
+                .iter()
+                .filter_map(|m| visible(turn, trim + *m))
+                .reduce(|a, b| (a.0.union(b.0), a.1.union(b.1)))
+                .unwrap_or_else(|| boxes(turn, trim));
+            pages.push(base(turn, None, place_at(trim), bleed_box, trim, page_boxes, None, copies));
             continue;
         }
         // Tiles across then down over the printed area, overlapping by `overlap`.
@@ -312,7 +395,7 @@ pub(crate) fn layout(doc: &Document, set: &PrintSettings, warnings: &mut Vec<Str
             let w = window(t);
             let view = turn * Affine::translate((at.0 - w.x0, at.1 - w.y0));
             let area = from_doc.transform_rect_bbox(w).intersect(bleed_box);
-            pages.push(base(view, Some(w), place, area, trim, boxes(view, trim), Some((t, count))));
+            pages.push(base(view, Some(w), place, area, trim, boxes(view, trim), Some((t, count)), vec![]));
         }
         let tiles = (0..count).map(|t| from_doc.transform_rect_bbox(window(t))).map(|b| [b.x0, b.y0, b.x1, b.y1]).collect();
         grids.push(TileGrid { artboard, columns: cols, rows, printed: pick.iter().map(|t| t + 1).collect(), tiles });

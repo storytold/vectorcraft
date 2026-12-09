@@ -4,10 +4,10 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::{ColorProfiles, Composer, Document, ImageBlob, ImageObject, Node, NodeKind, OpacityMask, Symbol};
 use vectorcraft_format::{FormatError, SaveOptions, VERSION, is_compressed, load, preview, save, save_with, sniff};
-use vectorcraft_geom::Affine;
 use vectorcraft_testkit::fixtures;
 use vectorcraft_testkit::invariants::{check_native_roundtrip, doc_json, json_approx_eq};
 
@@ -17,6 +17,20 @@ fn rich_doc() -> Document {
 
 fn json_of(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).unwrap()
+}
+
+/// `v` (a document's JSON) with every live star's `live` taken off its path.
+fn without_live_stars(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            if o.get("live").and_then(|l| l.get("shape")).and_then(Value::as_str) == Some("star") {
+                o.remove("live");
+            }
+            o.values_mut().for_each(without_live_stars);
+        }
+        Value::Array(a) => a.iter_mut().for_each(without_live_stars),
+        _ => {}
+    }
 }
 
 fn gzip(bytes: &[u8]) -> Vec<u8> {
@@ -212,6 +226,44 @@ fn text_composer_round_trips() {
     assert!(!String::from_utf8_lossy(&save(&d2, false)).contains("composer"));
 }
 
+/// Every composer reads back as it was saved (the two Standard ones as their own values), and the
+/// ME&SA names are the ones files have always used: `everyLine` stays the unwritten default and
+/// `singleLine` keeps its spelling, so a document that never picks a Standard composer is unchanged.
+#[test]
+fn all_four_composers_round_trip() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let one = |c: Composer| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "ક\u{ACD}ક", Default::default());
+        t.para.composer = c;
+        t.kind = TextKind::Point;
+        let id = d.alloc_id();
+        d.insert(None, usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        d
+    };
+    for (c, written) in [
+        (Composer::SingleLine, Some("singleLine")),
+        (Composer::EveryLine, None),
+        (Composer::StandardSingleLine, Some("standardSingleLine")),
+        (Composer::StandardEveryLine, Some("standardEveryLine")),
+    ] {
+        let bytes = save(&one(c), false);
+        let text = String::from_utf8_lossy(&bytes);
+        match written {
+            Some(w) => assert!(text.contains(&format!("\"composer\":\"{w}\"")), "{c:?}"),
+            None => assert!(!text.contains("\"composer\""), "{c:?}"),
+        }
+        let back = load(&bytes).unwrap();
+        let mut got = None;
+        back.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                got = Some(t.para.composer);
+            }
+        });
+        assert_eq!(got, Some(c));
+    }
+}
+
 /// A document as the first version wrote it (format name `drawcraft`, anchors as maps).
 const V1_FILE: &str = r#"{"format":"drawcraft","version":1,"generator":"DrawCraft 0.1.0","document":{"version":1,"title":"Old","artboards":[{"id":1,"name":"Artboard 1","rect":{"x0":0.0,"y0":0.0,"x1":100.0,"y1":80.0}}],
 "layers":[{"id":1,"name":"Layer 1","visible":true,"locked":false,"opacity":1.0,"kind":{"type":"layer","children":[
@@ -236,7 +288,9 @@ fn version_1_files_load() {
 fn saves_down_to_older_versions() {
     let mut d = rich_doc();
     d.color_profiles = ColorProfiles { rgb: None, cmyk: Some("Coated".into()) };
-    let current = doc_json(&load(&save(&d, false)).unwrap());
+    let mut current = doc_json(&load(&save(&d, false)).unwrap());
+    // Older versions get live stars as plain paths.
+    without_live_stars(&mut current);
     for version in [1, 2] {
         let bytes = save_with(&d, &opts(version, false)).unwrap();
         let v = json_of(&bytes);
@@ -259,6 +313,47 @@ fn saves_down_to_older_versions() {
     assert!(matches!(save_with(&d, &opts(0, false)), Err(FormatError::BadVersion(0))));
     assert!(matches!(save_with(&d, &opts(VERSION + 1, false)), Err(FormatError::BadVersion(_))));
     assert!(matches!(save_with(&d, &opts(2, true)), Err(FormatError::CompressedTooOld(2))));
+}
+
+/// Versions before [`VERSION`] don't know live stars: a save for them writes the star's outline as
+/// a plain path, which those versions read; the current version keeps the star live.
+#[test]
+fn older_versions_get_a_live_star_as_its_path() {
+    let mut d = Document::new(100.0, 100.0);
+    let star = vectorcraft_doc::LiveShape::Star {
+        r1: 40.0,
+        r2: 20.0,
+        points: 5,
+        xf: Affine::translate((50.0, 50.0)),
+        radii: vec![],
+        kinds: vec![],
+        radii_relative: false,
+    };
+    let id = d.alloc_id();
+    let mut node = Node::path(id, star.to_path(), Default::default());
+    if let NodeKind::Path { live, .. } = &mut node.kind {
+        *live = Some(Box::new(star.clone()));
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, node).unwrap();
+    for version in 1..VERSION {
+        let bytes = save_with(&d, &opts(version, false)).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("\"star\""), "v{version} writes no live star");
+        let back = load(&bytes).unwrap();
+        let mut anchors = None;
+        back.walk(|n| {
+            if let NodeKind::Path { path, live, .. } = &n.kind {
+                assert!(live.is_none(), "v{version}");
+                anchors = Some(path.anchor_count());
+            }
+        });
+        assert_eq!(anchors, Some(10), "v{version} keeps the star's outline");
+    }
+    let back = load(&save(&d, false)).unwrap();
+    let mut live = None;
+    back.walk(|n| live = live.clone().or(n.live_shape().cloned()));
+    assert_eq!(live, Some(star));
 }
 
 #[test]
@@ -293,13 +388,21 @@ fn artboard_guides_round_trip_and_canvas_guides_save_as_before() {
     use vectorcraft_doc::Guide;
     let mut d = Document::new(100.0, 100.0);
     let id = d.artboards[0].id;
-    d.guides = vec![Guide::new(true, 10.0), Guide { artboard: Some(id), ..Guide::new(false, 20.0) }];
+    d.add_ruler_guide(&Guide::new(true, 10.0));
+    d.add_ruler_guide(&Guide { artboard: Some(id), ..Guide::new(false, 20.0) });
     let mut v = json_of(&save(&d, false));
-    assert_eq!(v["document"]["guides"], json!([{"vertical": true, "pos": 10.0}, {"vertical": false, "pos": 20.0, "artboard": id}]));
-    assert_eq!(load(&save(&d, false)).unwrap().guides, d.guides);
+    let lines: Vec<_> = v["document"]["guides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| json!({"vertical": g["vertical"], "pos": g["pos"], "artboard": g.get("artboard")}))
+        .collect();
+    assert_eq!(lines, [json!({"vertical": true, "pos": 10.0, "artboard": null}), json!({"vertical": false, "pos": 20.0, "artboard": id})]);
+    assert_eq!(load(&save(&d, false)).unwrap().ruler_guides(), d.ruler_guides());
     v["document"]["guides"] = json!([{"vertical": false, "pos": 20.0}]);
     let old = load(&serde_json::to_vec(&v).unwrap()).unwrap();
-    assert_eq!(old.guides, [Guide::new(false, 20.0)]);
+    let old_lines: Vec<_> = old.ruler_guides().into_iter().map(|g| (g.vertical, g.pos, g.artboard)).collect();
+    assert_eq!(old_lines, [(false, 20.0, None)]);
 }
 
 #[test]

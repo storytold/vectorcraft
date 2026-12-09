@@ -14,7 +14,7 @@ use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{ImageBlob, Node, NodeKind};
 
 use super::import;
-use super::tests::{all, eps, read};
+use super::tests::{all, eps, fastest_png, read};
 use super::tests_generators::pixel;
 
 /// Each pixel of the first image, row by row.
@@ -106,6 +106,23 @@ fn image_data_comes_from_the_file_being_run() {
     );
 }
 
+/// An image whose procedure reads its rows with `readhexstring` comes out with the same pixels as
+/// the same samples given as one hexadecimal string, with the digits broken by CR LF, LF, tabs,
+/// spaces and characters that are not digits, read from the program's own file and from a file
+/// being run.
+#[test]
+fn hex_rows_read_by_a_procedure_match_a_hexadecimal_string() {
+    let rgb: Vec<u8> = (0..36u32).map(|i| (i * 37 % 256) as u8).collect();
+    let digits = hex(&rgb);
+    let breaks = ["\r\n", "\n", "\t", " z", "%"];
+    let broken: String = digits.as_bytes().chunks(5).zip(breaks.iter().cycle()).map(|(d, b)| format!("{}{b}", String::from_utf8_lossy(d))).collect();
+    let want = pixels(&read(&format!("10 10 scale 4 3 8 [4 0 0 -3 0 3] <{digits}> false 3 colorimage")), 4, 3);
+    assert_eq!(want, rgb.chunks(3).map(|p| [p[0], p[1], p[2], 255]).collect::<Vec<_>>());
+    let image = "10 10 scale 4 3 8 [4 0 0 -3 0 3] {currentfile 12 string readhexstring pop} false 3 colorimage";
+    assert_eq!(pixels(&read(&format!("{image}\r\n{broken}\n")), 4, 3), want);
+    assert_eq!(pixels(&read(&format!("currentfile 0 (endstream) /SubFileDecode filter cvx exec\n{image}\n{broken}\nendstream\n")), 4, 3), want);
+}
+
 /// A filter waits until it is first read, then reads the file it was made over, wherever the
 /// program runs by then: one over the program's own file, read in a file being run, and one over
 /// a file being run, read in a file that one runs.
@@ -129,6 +146,35 @@ fn filters_read_the_file_they_were_made_over() {
          endstream\n\
          t (xyz) eq",
     );
+}
+
+/// LZW data (`LZWDecode`, `EarlyChange` 1, PDF 32000 §7.4.4.2) decodes: the specification's
+/// example, whose third code is the entry that code adds; data long enough that the table grows
+/// past 511, 1023 and 2047 entries (9-, 10-, 11- and 12-bit codes) and is cleared and grown again;
+/// and a code past the end of the table is an `ioerror`, the art after it left out.
+#[test]
+fn lzw_data_decodes_at_every_code_width() {
+    super::tests::check("<800B6050220C0C8501> /LZWDecode filter 20 string readstring pop (-----A---B) eq");
+    let mut x = 0x2545_F491_u32;
+    let data: Vec<u8> = (0..12_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 24) as u8
+        })
+        .collect();
+    let lzw = craft_stream_codecs::lzw::encode(&data, true);
+    super::tests::check(&format!(
+        "/f <{}> /LZWDecode filter def f {} string readstring exch <{}> eq and f read {{ pop false }} {{ true }} ifelse and",
+        hex(&lzw),
+        data.len(),
+        hex(&data)
+    ));
+    // A clear-table code, then code 300 while the table ends at 257.
+    let r = read("0 0 10 10 rectfill <804B00> /LZWDecode filter 4 string readstring 20 20 10 10 rectfill");
+    assert_eq!(super::tests::objects(&r.document).len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("ioerror") && w.contains("LZWDecode")), "{:?}", r.warnings);
 }
 
 /// CMYK samples keep their ink amounts in a CMYK TIFF: in the operand and dictionary forms, from
@@ -181,12 +227,47 @@ fn masked_cmyk_images_keep_their_inks_and_carry_the_mask_as_an_opacity_mask() {
         assert_eq!(inks(&r).data, [10, 20, 30, 40, 0, 102, 127, 8], "the inks as they were: {program}");
         let n = first_image(&r);
         let mask = n.extras().mask.as_ref().expect("an opacity mask");
-        let gray = image::load_from_memory(&blob(&r, &mask.art).bytes).unwrap().to_luma8();
+        let gray = craft_image_codecs::decode(&blob(&r, &mask.art).bytes)
+            .map(|__cimg| {
+                let (__w, __h) = __cimg.dimensions();
+                match (__cimg.layout(), __cimg.sample_type()) {
+                    (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                }
+            })
+            .unwrap()
+            .to_luma8();
         assert_eq!(gray.into_raw(), alpha, "the mask's values: {program}");
         assert_eq!(n.geometric_bounds(), mask.art.geometric_bounds(), "the mask covers the image");
     }
     let r = read(&keyed.replace("[10 20 30 40]", "[1 2 3 4]"));
     assert!(first_image(&r).extras().mask.is_none());
+}
+
+/// Images come in as PNGs written with fast compression, which keeps a file with large images
+/// quick to open: an RGB image, and the opacity mask of a masked CMYK image.
+#[test]
+fn images_and_their_masks_are_stored_with_fast_compression() {
+    let r = read("30 20 scale 3 2 8 [3 0 0 -2 0 2] <ff0000102030> <00ff00405060> <0000ff708090> true 3 colorimage");
+    let b = blob(&r, &first_image(&r));
+    assert_eq!(b.mime, "image/png");
+    assert!(fastest_png(&b.bytes), "the RGB image");
+    let r = read(
+        "/DeviceCMYK setcolorspace 30 20 scale << /ImageType 4 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [0 1 0 1 0 1 0 1] \
+         /ImageMatrix [2 0 0 -1 0 1] /DataSource <0a141e28 00667f08> /MaskColor [10 20 30 40] >> image",
+    );
+    let n = first_image(&r);
+    let mask = blob(&r, &n.extras().mask.as_ref().expect("an opacity mask").art);
+    assert_eq!(mask.mime, "image/png");
+    assert!(fastest_png(&mask.bytes), "the opacity mask");
 }
 
 /// A CMYK JPEG gives its samples as stored, for the Decode array to read: Adobe's inverted
@@ -207,6 +288,7 @@ fn cmyk_jpegs_keep_their_ink_amounts() {
              /ImageMatrix [2 0 0 -2 0 2] /DataSource currentfile /ASCIIHexDecode filter /DCTDecode filter >> image\n{data}>"
         ));
         let got = inks(&r).data;
+        assert_eq!(got.len(), want.len(), "{decode}: {got:?}");
         assert!(got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 3), "{decode}: {got:?}");
     }
 }
@@ -342,6 +424,7 @@ fn ccitt_fax_data_in_the_program_ends_at_its_end_of_block() {
     for (k, eol, aligned, params) in [
         (-1, false, false, "/K -1 /Columns 70"),
         (0, true, false, "/Columns 70 /EndOfLine true"),
+        (0, true, true, "/Columns 70 /EndOfLine true /EncodedByteAlign true"),
         (2, true, false, "/K 2 /Columns 70 /Rows 7 /EndOfLine true"),
         (3, true, true, "/K 3 /Columns 70 /EndOfLine true /EncodedByteAlign true"),
     ] {
@@ -517,29 +600,187 @@ fn tiff_predicted_rows_at_every_depth() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// An image too large to read is left out, and its data is skipped, as reading it would leave
-/// the program: the art after it is read, not the data as PostScript. Here the data ends at its
-/// `~>` (an inline image of a content stream run as a file, as PDF-reading prologs write it), at
-/// a `SubFileDecode` end string, and at the end of compressed data that is read whole.
+/// An image over the reader's pixel cap is read at a lower resolution, or when its data is too
+/// large to hold left out with its data skipped; either way the program goes on after the data,
+/// as reading the whole image would leave it: the art after it is read, not the data as
+/// PostScript. Here the data ends at its `~>` (an inline image of a content stream run as a file,
+/// as PDF-reading prologs write it), at a `SubFileDecode` end string, and at the end of
+/// compressed data that is read whole.
 #[test]
 fn the_data_of_an_image_too_large_to_read_is_skipped() {
     let after = "0 0 1 setrgbcolor 10 10 80 80 rectfill";
+    let packed = crate::ps::ascii85(&crate::ps::deflate(&[0u8; 64]));
     for program in [
         format!(
             "/ID {{ << /ImageType 1 /Width 10000 /Height 10000 /BitsPerComponent 8 /Decode [0 1 0 1 0 1] /ImageMatrix [1 0 0 1 0 0] \
-             /DataSource currentfile 0 (~>) /SubFileDecode filter /ASCII85Decode filter /LZWDecode filter >> \
+             /DataSource currentfile 0 (~>) /SubFileDecode filter /ASCII85Decode filter /FlateDecode filter >> \
              /DeviceRGB setcolorspace image }} def\n\
-             currentfile 0 (endstream) /SubFileDecode filter cvx exec\nID\nJ1_V7fG\"r'\"b]2#:hXAd)~>\n{after}\nendstream\n"
+             currentfile 0 (endstream) /SubFileDecode filter cvx exec\nID\n{packed}\n{after}\nendstream\n"
         ),
         format!("10000 10000 8 [1 0 0 1 0 0] currentfile /ASCIIHexDecode filter false 3 colorimage\n0a1b 2c3d 4e5f>\n{after}"),
         format!(
-            "10000 10000 8 [1 0 0 1 0 0] currentfile 0 (%%EndData) /SubFileDecode filter /FlateDecode filter image\n\
-             x\u{9c}garbage\n%%EndData\n{after}"
+            "10000 10000 8 [1 0 0 1 0 0] currentfile 0 (%%EndData) /SubFileDecode filter /ASCII85Decode filter /FlateDecode filter image\n\
+             {packed}\n%%EndData\n{after}"
         ),
+        format!("10000 10000 true [1 0 0 1 0 0] currentfile /ASCII85Decode filter imagemask\n{packed}\n{after}"),
+    ] {
+        let r = read(&program);
+        assert!(r.warnings.iter().any(|w| w.contains("too large to read") || w.contains("lower resolution")), "{program}: {:?}", r.warnings);
+        let o = super::tests::objects(&r.document);
+        let last = o.last().expect("the art after the image");
+        assert_eq!(super::tests::fill(last), Some(&vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0))), "{program}");
+    }
+}
+
+/// An image of more pixels than the reader's cap (2^26) is read at a lower resolution, every
+/// second sample of every second row here, over the same area, with a note; not left out.
+#[test]
+fn an_image_over_the_pixel_cap_is_read_at_a_lower_resolution() {
+    // 9000 × 8000 one-bit samples, every row the same: its left half ones, painted.
+    let row = format!("{}{}", "ff".repeat(563), "00".repeat(562));
+    let r = read(&format!("0 0 1 setrgbcolor 90 80 scale 9000 8000 true [9000 0 0 -8000 0 8000] <{row}> imagemask"));
+    assert!(r.warnings.iter().any(|w| w.contains("lower resolution")), "{:?}", r.warnings);
+    let NodeKind::Image(im) = &all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image").kind else {
+        panic!("an image")
+    };
+    assert_eq!((im.width, im.height), (4500, 4000));
+    // Its 4500 × 4000 pixels cover the 90 × 80 points the image does.
+    let corner = im.xf * kurbo::Point::new(4500.0, 4000.0);
+    let origin = im.xf * kurbo::Point::ZERO;
+    assert!(((corner - origin).x.abs() - 90.0).abs() < 1e-6 && ((corner - origin).y.abs() - 80.0).abs() < 1e-6, "{:?}", im.xf);
+    // Left half painted, right half clear.
+    assert_eq!(pixel(&r.document, 100, 2000)[3], 255);
+    assert_eq!(pixel(&r.document, 4400, 2000)[3], 0);
+}
+
+/// An image over the pixel cap whose samples are more data than the reader holds (9500 × 9500
+/// RGB is 270 MB) is read at a lower resolution too when Flate or LZW compresses it last: only
+/// the rows it reads are kept as they are decoded.
+#[test]
+fn an_image_of_more_data_than_the_reader_holds_keeps_only_the_rows_it_reads() {
+    let (w, h) = (9500usize, 9500usize);
+    let mut samples = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let px: [u8; 3] = if y < h / 2 { [255, 0, 0] } else { [0, 0, 255] };
+        samples.extend(std::iter::repeat_n(px, w).flatten());
+    }
+    let data = crate::ps::ascii85(&crate::ps::deflate(&samples));
+    drop(samples);
+    let r = read(&format!(
+        "95 95 scale {w} {h} 8 [{w} 0 0 -{h} 0 {h}] currentfile /ASCII85Decode filter /FlateDecode filter false 3 colorimage\n{data}\n\
+         0 1 0 setrgbcolor 0 0 0.1 0.1 rectfill"
+    ));
+    assert!(r.warnings.iter().any(|w| w.contains("lower resolution")), "{:?}", r.warnings);
+    let NodeKind::Image(im) = &all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image").kind else {
+        panic!("an image")
+    };
+    assert_eq!((im.width, im.height), (4750, 4750));
+    // The rows read from the top half are red, from the bottom half blue.
+    assert_eq!(pixel(&r.document, 10, 10), [255, 0, 0, 255]);
+    assert_eq!(pixel(&r.document, 10, 4740), [0, 0, 255, 255]);
+    // The art after the data is read.
+    assert_eq!(super::tests::objects(&r.document).len(), 2);
+}
+
+/// An image too large to read even at a lower resolution (its samples are more data than the
+/// reader holds) is left out, and its data is skipped: when a procedure reads it, the procedure
+/// is called until the data ends; when its first filter decompresses to more than the reader
+/// holds (and can't be read a row at a time), the compressed data (Flate, LZW or run-length) is
+/// measured without keeping it. The reader holds 1 MiB here, and each filter's data decompresses
+/// to 2 MiB: Flate and LZW data is measured in full (run-length data is measured by its run
+/// lengths, without decoding it).
+#[test]
+fn the_data_of_an_image_too_large_to_hold_is_skipped() {
+    const LIMIT: usize = 1 << 20;
+    const DECODED: usize = 2 * LIMIT;
+    let after = "0 0 1 setrgbcolor 10 10 80 80 rectfill";
+    let zeros = crate::ps::deflate(&vec![0u8; DECODED]);
+    // Predicted rows aren't decoded a row at a time: such an image is left out.
+    let mut flate =
+        b"10000 10000 8 [1 0 0 1 0 0] currentfile << /Predictor 15 /Colors 3 /Columns 10000 >> /FlateDecode filter false 3 colorimage\n".to_vec();
+    flate.extend(&zeros);
+    flate.extend(format!("\n{after}").as_bytes());
+    // The same through LZW, which counts the codes up to its end-of-data code.
+    let mut lzw =
+        b"10000 10000 8 [1 0 0 1 0 0] currentfile << /Predictor 15 /Colors 3 /Columns 10000 >> /LZWDecode filter false 3 colorimage\n".to_vec();
+    lzw.extend(craft_stream_codecs::lzw::encode(&vec![0u8; DECODED], true));
+    lzw.extend(format!("\n{after}").as_bytes());
+    // Run-length data isn't decoded a row at a time either: a literal run of three bytes, runs of
+    // 128 bytes, and the end-of-data byte (128) after which the art follows. The literal ends in
+    // 200 and every run repeats 200, so a count that lands on a wrong byte reads each 200 as a
+    // run's length and stays off by one.
+    let mut run_length = b"10000 10000 8 [1 0 0 1 0 0] currentfile /RunLengthDecode filter false 3 colorimage\n".to_vec();
+    run_length.extend([2, 200, 200, 200]);
+    run_length.extend([129u8, 200].repeat(DECODED / 128));
+    run_length.push(128);
+    run_length.extend(format!("\n{after}").as_bytes());
+    for (program, measured) in [
+        (
+            format!(
+                "/F currentfile 0 (%%EndData) /SubFileDecode filter def \
+                 10000 10000 8 [1 0 0 1 0 0] {{ F 4096 string readstring pop }} false 3 colorimage\n@@@@ not PostScript @@@@\n%%EndData\n{after}"
+            )
+            .into_bytes(),
+            0,
+        ),
+        (flate, DECODED as u64),
+        (lzw, DECODED as u64),
+        (run_length, 0),
+    ] {
+        let text = String::from_utf8_lossy(program.get(..120).unwrap_or(&program)).into_owned();
+        let mut file = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n".to_vec();
+        file.extend(&program);
+        file.extend(b"\nshowpage\n%%EOF\n");
+        let before = crate::import::data::measured();
+        let r = crate::import::data::with_data_limit(LIMIT, || import(&file)).unwrap();
+        assert_eq!(crate::import::data::measured() - before, measured, "{text}");
+        assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{text}: {:?}", r.warnings);
+        let o = super::tests::objects(&r.document);
+        assert_eq!(o.len(), 1, "{text}: {:?}", r.warnings);
+        assert_eq!(super::tests::fill(&o[0]), Some(&vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0))), "{text}");
+    }
+}
+
+/// Measuring the data of an image too large to hold decompresses it, and that is charged to the
+/// operation budget: a program kept in a reusable stream, whose image over compressed zeros is
+/// left out and measured again each time a loop runs the stream from its start, runs out of the
+/// budget after it measured the data in full more than once and at most five times. The reader
+/// holds 1 MiB here, the zeros decompress to 4 MiB, and the budget a file has whatever its length
+/// pays for measuring them twice.
+#[test]
+fn measuring_data_too_large_to_hold_in_a_loop_runs_out_of_the_budget() {
+    const LIMIT: usize = 1 << 20;
+    const DECODED: usize = 4 * LIMIT;
+    let mut program =
+        b"10000 10000 8 [1 0 0 1 0 0] currentfile << /Predictor 15 /Colors 3 /Columns 10000 >> /FlateDecode filter false 3 colorimage\n".to_vec();
+    program.extend(crate::ps::deflate(&vec![0u8; DECODED]));
+    let hex: String = program.iter().map(|b| format!("{b:02x}")).collect();
+    let body = format!("/P <{hex}> /ReusableStreamDecode filter def {{ P 0 setfileposition P cvx exec }} loop");
+    let measured = super::interp::with_ops_limit(DECODED as u64 / 8, || {
+        crate::import::data::with_data_limit(LIMIT, || super::tests::runs_out_of_budget_measuring(&body))
+    });
+    assert!((DECODED as u64 + 1..=5 * DECODED as u64).contains(&measured), "{measured} bytes measured");
+}
+
+/// When an image too large to read is left out, the data of its mask (`InterleaveType` 3) is
+/// skipped too: unfiltered from the program's own file by its byte count, and through a filter
+/// shared with later reads, which then find the file past the data (here the second filter fails
+/// on what the first decoded) rather than decoding the program after it.
+#[test]
+fn the_mask_data_of_an_image_left_out_is_skipped() {
+    let after = "0 0 1 setrgbcolor 10 10 80 80 rectfill";
+    let masked = |source: &str| {
         format!(
-            "10000 10000 true [1 0 0 1 0 0] currentfile /ASCII85Decode filter imagemask\n{}\n{after}",
-            crate::ps::ascii85(&crate::ps::deflate(&[0u8; 64]))
-        ),
+            "<< /ImageType 3 /InterleaveType 3 /DataDict << /ImageType 1 /Width 10000 /Height 10000 /BitsPerComponent 8 \
+             /Decode [0 1 0 1 0 1] /ImageMatrix [1 0 0 1 0 0] /DataSource (x) >> \
+             /MaskDict << /ImageType 1 /Width 10 /Height 10 /BitsPerComponent 1 /Decode [0 1] /ImageMatrix [1 0 0 1 0 0] \
+             /DataSource {source} >> >> /DeviceRGB setcolorspace image"
+        )
+    };
+    for program in [
+        // 10 rows of 2 bytes, not PostScript.
+        format!("{}\n{}\n{after}", masked("currentfile"), "@".repeat(20)),
+        format!("/F currentfile /ASCIIHexDecode filter /ASCII85Decode filter def {}\n7676>\nF read {{ pop }} if {after}", masked("F")),
     ] {
         let r = read(&program);
         assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{program}: {:?}", r.warnings);
@@ -547,4 +788,23 @@ fn the_data_of_an_image_too_large_to_read_is_skipped() {
         assert_eq!(o.len(), 1, "{program}: {:?}", r.warnings);
         assert_eq!(super::tests::fill(&o[0]), Some(&vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0))), "{program}");
     }
+}
+
+/// A JPEG whose header claims far more pixels than an image may have is refused before the decoder
+/// allocates for them.
+#[test]
+fn a_jpeg_with_a_huge_header_is_refused_before_it_is_decoded() {
+    let cimg = craft_image_codecs::Image::from_raw(8, 8, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, vec![128; 64])
+        .unwrap();
+    let mut jpeg = craft_image_codecs::encode(&cimg, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    // The frame header (marker, length, precision, height, width) now says 65535 × 65535.
+    let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+    jpeg[sof + 5..sof + 9].fill(0xFF);
+    let jpeg: String = jpeg.iter().map(|b| format!("{b:02x}")).collect();
+    let e = import(&eps(&format!(
+        "/DeviceGray setcolorspace << /ImageType 1 /Width 1 /Height 1 /BitsPerComponent 8 /ImageMatrix [1 0 0 1 0 0] \
+         /DataSource currentfile /ASCIIHexDecode filter /DCTDecode filter >> image\n{jpeg}>"
+    )))
+    .unwrap_err();
+    assert!(e.contains("too large"), "{e}");
 }

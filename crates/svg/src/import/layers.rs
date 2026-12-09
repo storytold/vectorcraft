@@ -1,6 +1,8 @@
 use super::convert::made_up;
 use super::importer::{CSS_PX_PER_IN, PT_PER_IN};
 use super::{Affine, Arc, FromStr, HashSet, Node, NodeId, NodeKind, Rect, Unit, XNode, roxmltree};
+use craft_svg::tree::usvg;
+use std::collections::HashMap;
 
 /// What marks a nested `<g>` as a sublayer rather than a group: our export writes it on the layers
 /// it writes inside layers. (Inkscape's `inkscape:groupmode="layer"` counts too.)
@@ -14,6 +16,16 @@ pub(super) const INKSCAPE: &str = "http://www.inkscape.org/namespaces/inkscape";
 pub(super) fn root_layer_name(root: XNode) -> Option<String> {
     let id = root.attribute("id").filter(|_| root.attribute((INKSCAPE, "version")).is_none());
     root.attribute("data-name").or(id).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
+/// The title the file gives root element `root`: the text of its first `<title>` child (the one
+/// SVG 1.1 §5.4 and SVG 2 §5.4 give a document or element; a `<title>` inside a shape or group is
+/// that element's tooltip, not the document's), its runs of white space made single spaces. `None`
+/// without one, or when it is blank.
+pub(super) fn root_title(root: XNode) -> Option<String> {
+    let title = root.children().find(|c| c.is_element() && c.tag_name().name() == "title" && c.tag_name().namespace() == Some(super::SVG_NS))?;
+    let text: Vec<&str> = title.descendants().filter_map(|n| n.text().filter(|_| n.is_text())).flat_map(str::split_whitespace).collect();
+    (!text.is_empty()).then(|| text.join(" "))
 }
 
 /// Is element `g` a `<g>` marked as a layer ([`SUBLAYER`])? Only one with an id counts: the id (or
@@ -84,7 +96,7 @@ impl RootUnits {
 
 /// `'id' (feA, feB)` for each filter: its id and the primitives it uses, for warnings.
 pub(super) fn filter_names(filters: &[Arc<usvg::filter::Filter>]) -> String {
-    use usvg::filter::Kind as K;
+    use craft_svg::tree::usvg::filter::Kind as K;
     let names: Vec<String> = filters
         .iter()
         .map(|f| {
@@ -146,6 +158,7 @@ pub(super) fn inkscape_pages(xml: &roxmltree::Document, user: Affine) -> Option<
             show_video_safe_areas: false,
             video_ruler_pixel_aspect_ratio: 1.0,
             color: None,
+            guide_label: None,
         })
         .collect();
     (!pages.is_empty()).then_some(pages)
@@ -161,35 +174,41 @@ pub(super) struct SavedGuide {
     pos: f64,
     artboard: bool,
     layer: Option<String>,
+    name: Option<String>,
+    hidden: bool,
+    locked: bool,
 }
 
 /// The document units and ruler guides our Save kept in `<vectorcraft:settings>`
 /// (`ExportOptions::guides_and_units`), the guides' positions taken through `user` (user units →
-/// document points). `None` when the file has no such element.
-pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine) -> Option<(Option<Unit>, Vec<SavedGuide>)> {
+/// document points). `None` when the file has no such element. Reports valid guides beyond
+/// [`MAX_GUIDES`] through `warnings` rather than silently discarding them.
+pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: &mut Vec<String>) -> Option<(Option<Unit>, Vec<SavedGuide>)> {
     let el = xml.descendants().find(|n| n.tag_name().namespace() == Some(crate::EDITING_NS) && n.tag_name().name() == "settings")?;
     let units = el.attribute("units").and_then(Unit::named);
-    let guides = el
-        .children()
-        .filter(|n| n.tag_name().namespace() == Some(crate::EDITING_NS) && n.tag_name().name() == "guide")
-        .filter_map(|g| {
-            let vertical = match g.attribute("orientation")? {
-                "vertical" => true,
-                "horizontal" => false,
-                _ => return None,
-            };
-            let at = g.attribute("position")?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
-            let p = user * vectorcraft_geom::Point::new(at, at);
-            let pos = if vertical { p.x } else { p.y };
-            pos.is_finite().then(|| SavedGuide {
-                vertical,
-                pos,
-                artboard: g.attribute("artboard") == Some("true"),
-                layer: g.attribute("layer").map(str::to_string),
-            })
+    let mut valid = el.children().filter(|n| n.tag_name().namespace() == Some(crate::EDITING_NS) && n.tag_name().name() == "guide").filter_map(|g| {
+        let vertical = match g.attribute("orientation")? {
+            "vertical" => true,
+            "horizontal" => false,
+            _ => return None,
+        };
+        let at = g.attribute("position")?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+        let p = user * vectorcraft_geom::Point::new(at, at);
+        let pos = if vertical { p.x } else { p.y };
+        pos.is_finite().then(|| SavedGuide {
+            vertical,
+            pos,
+            artboard: g.attribute("artboard") == Some("true"),
+            layer: g.attribute("layer").map(str::to_string),
+            name: g.attribute("name").map(str::to_string),
+            hidden: g.attribute("hidden") == Some("true"),
+            locked: g.attribute("locked") == Some("true"),
         })
-        .take(MAX_GUIDES)
-        .collect();
+    });
+    let guides = valid.by_ref().take(MAX_GUIDES).collect();
+    if valid.next().is_some() {
+        warnings.push(format!("Only the first {MAX_GUIDES} valid ruler guides in the SVG settings were imported; additional guides were left out."));
+    }
     Some((units, guides))
 }
 
@@ -199,17 +218,47 @@ pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides
     if let Some(u) = units {
         doc.units = u;
     }
+    if guides.is_empty() {
+        return;
+    }
     let board = doc.artboards.first().map(|a| a.id);
+    let mut layers = HashMap::new();
+    index_layer_names(&doc.layers, &mut layers);
+    let home = doc.default_layer().unwrap_or_else(|| doc.add_layer(None));
+    let mut by_layer: HashMap<NodeId, Vec<Arc<Node>>> = HashMap::new();
     for g in guides {
-        let layer = g.layer.as_deref().and_then(|name| layer_named(&doc.layers, name));
-        doc.guides.push(vectorcraft_doc::Guide { vertical: g.vertical, pos: g.pos, artboard: board.filter(|_| g.artboard), layer });
+        let layer = g.layer.as_deref().and_then(|name| layers.get(name).copied()).unwrap_or(home);
+        let mut node = Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: board.filter(|_| g.artboard) });
+        node.name = g.name;
+        node.visible = !g.hidden;
+        node.locked = g.locked;
+        by_layer.entry(layer).or_default().push(Arc::new(node));
+    }
+    // Batch insertion also avoids a full layer lookup for every guide.
+    attach_guides(&mut doc.layers, &mut by_layer);
+}
+
+fn attach_guides(layers: &mut [Arc<Node>], by_layer: &mut HashMap<NodeId, Vec<Arc<Node>>>) {
+    for layer in layers {
+        if !layer.is_layer() {
+            continue;
+        }
+        let layer = Arc::make_mut(layer);
+        let NodeKind::Layer { children, .. } = &mut layer.kind else { continue };
+        if let Some(guides) = by_layer.remove(&layer.id) {
+            children.extend(guides);
+        }
+        attach_guides(children, by_layer);
     }
 }
 
-/// The first layer or sublayer named `name`, depth first.
-fn layer_named(layers: &[Arc<Node>], name: &str) -> Option<NodeId> {
-    layers.iter().find_map(|l| {
-        let NodeKind::Layer { children, .. } = &l.kind else { return None };
-        if l.name.as_deref() == Some(name) { Some(l.id) } else { layer_named(children, name) }
-    })
+/// Index layers once, retaining the first depth-first match for duplicate names.
+fn index_layer_names(layers: &[Arc<Node>], ids: &mut HashMap<String, NodeId>) {
+    for layer in layers {
+        let NodeKind::Layer { children, .. } = &layer.kind else { continue };
+        if let Some(name) = &layer.name {
+            ids.entry(name.clone()).or_insert(layer.id);
+        }
+        index_layer_names(children, ids);
+    }
 }

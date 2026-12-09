@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
+use craft_geom::{ParamCurve, PathData};
 use vectorcraft_doc::{Appearance, Document, Node, Selection};
-use vectorcraft_geom::{ParamCurve, PathData};
 
 /// The Curvature tool has its own cursor, not the Pen's start-a-path one.
 #[test]
@@ -137,6 +137,98 @@ fn moving_a_corner_without_handles_keeps_its_sides_straight() {
     assert!(curvature_move(&mut sp, 0, pt(80.0, 70.0)));
     assert!((0..sp.segment_count()).all(|i| sp.segment_is_line(i)));
     assert_eq!(sp.anchors[0], Anchor::corner(pt(80.0, 70.0)));
+}
+
+/// A circle's top point dragged far up stretches it into a shape that narrows from its sides
+/// toward the point (#6192), instead of swinging out wider than the circle first. The moved point
+/// stays smooth, and its segments meet the neighbors' unchanged tangents.
+#[test]
+fn stretching_a_circle_narrows_toward_the_dragged_point() {
+    let k = 100.0 * 0.552_284_749_830_793_4;
+    let circle = SubPath::new(
+        vec![
+            Anchor::with_handles(pt(0.0, -100.0), pt(-k, -100.0), pt(k, -100.0)),
+            Anchor::with_handles(pt(100.0, 0.0), pt(100.0, -k), pt(100.0, k)),
+            Anchor::with_handles(pt(0.0, 100.0), pt(k, 100.0), pt(-k, 100.0)),
+            Anchor::with_handles(pt(-100.0, 0.0), pt(-100.0, k), pt(-100.0, -k)),
+        ],
+        true,
+    );
+    // On the circle, the neighbors' tangents match it, and the point keeps the circle's handles.
+    let mut near = circle.clone();
+    assert!(curvature_move(&mut near, 0, pt(0.0, -100.0)));
+    for (a, b) in near.anchors.iter().zip(&circle.anchors) {
+        assert!(a.h_in.distance(b.h_in) < 1e-6 && a.h_out.distance(b.h_out) < 1e-6, "{a:?} != {b:?}");
+    }
+    for top in [-150.0, -250.0, -400.0, -800.0] {
+        let mut sp = circle.clone();
+        assert!(curvature_move(&mut sp, 0, pt(0.0, top)));
+        let a = sp.anchors[0];
+        assert_eq!(a.kind, AnchorKind::Smooth);
+        assert!(collinear(a.h_in - a.p, a.h_out - a.p) && (a.h_in - a.p).dot(a.h_out - a.p) < 0.0);
+        // Segment 0 runs from the top to the right point, segment 3 from the left point to the top.
+        for (seg, side) in [(0, 1.0), (3, -1.0)] {
+            let c = sp.segment(seg);
+            let mut last: Option<f64> = None;
+            for j in 0..=200 {
+                let t = j as f64 / 200.0;
+                let p = c.eval(if side > 0.0 { t } else { 1.0 - t });
+                assert!(p.x.abs() <= 100.0 + 1e-9, "top {top}: segment {seg} swings out to x = {}", p.x);
+                // From the top down to the side the width only grows.
+                if let Some(l) = last {
+                    assert!(p.x.abs() >= l - 1e-9, "top {top}: segment {seg} narrows again at t = {t}");
+                }
+                last = Some(p.x.abs());
+            }
+        }
+    }
+}
+
+/// The moved point's handles change continuously while it crosses a neighbor's tangent line, while
+/// the line its own handle runs along passes through the neighbor, and while the two lines turn
+/// parallel.
+#[test]
+fn a_moved_point_s_handles_change_continuously() {
+    let handles = |sp: &SubPath, q: Point| -> (Vec2, Vec2) {
+        let mut sp = sp.clone();
+        assert!(curvature_move(&mut sp, 1, q));
+        (sp.anchors[1].h_in - q, sp.anchors[1].h_out - q)
+    };
+    let near = |a: (Vec2, Vec2), b: (Vec2, Vec2)| (a.0 - b.0).hypot() < 0.05 && (a.1 - b.1).hypot() < 0.05;
+    // The neighbor's handle points away from the moved point: its line passes through it at y = 0.
+    let away = SubPath::new(
+        vec![
+            Anchor::corner(pt(-100.0, 0.0)),
+            Anchor::with_handles(pt(0.0, -20.0), pt(-30.0, -20.0), pt(30.0, -20.0)),
+            Anchor::with_handles(pt(100.0, 0.0), pt(200.0, 10.0), pt(0.0, -10.0)),
+        ],
+        false,
+    );
+    assert!(near(handles(&away, pt(0.0, -0.001)), handles(&away, pt(0.0, 0.001))));
+    // The neighbor's handle runs the same way as the moved point's: their lines are parallel at x = 0.
+    let parallel = SubPath::new(
+        vec![
+            Anchor::corner(pt(-100.0, 0.0)),
+            Anchor::with_handles(pt(0.0, -50.0), pt(-30.0, -50.0), pt(30.0, -50.0)),
+            Anchor::with_handles(pt(100.0, 0.0), pt(150.0, 0.0), pt(50.0, 0.0)),
+        ],
+        false,
+    );
+    assert!(near(handles(&parallel, pt(-0.001, -50.0)), handles(&parallel, pt(0.001, -50.0))));
+    // A circle's top dragged across the right point's tangent line, x = 100.
+    let k = 100.0 * 0.552_284_749_830_793_4;
+    let circle = SubPath::new(
+        vec![
+            Anchor::with_handles(pt(-100.0, 0.0), pt(-100.0, k), pt(-100.0, -k)),
+            Anchor::with_handles(pt(0.0, -100.0), pt(-k, -100.0), pt(k, -100.0)),
+            Anchor::with_handles(pt(100.0, 0.0), pt(100.0, -k), pt(100.0, k)),
+            Anchor::with_handles(pt(0.0, 100.0), pt(k, 100.0), pt(-k, 100.0)),
+        ],
+        true,
+    );
+    for y in [-150.0, -300.0] {
+        assert!(near(handles(&circle, pt(99.999, y)), handles(&circle, pt(100.001, y))), "y {y}");
+    }
 }
 
 #[test]
@@ -300,15 +392,67 @@ fn curvature_remove_keeps_a_corner_neighbors_handle_direction() {
     assert_eq!((sp.anchors[1].h_in, sp.anchors[1].h_out), (corner.h_in, corner.p));
 }
 
-/// A curved end counts as smooth for the toggle: Alt-click turns it into a corner.
+/// A curved end counts as smooth for the toggle: a double-click turns it into a corner.
 #[test]
-fn alt_click_on_a_curved_end_makes_it_a_corner() {
+fn double_click_on_a_curved_end_makes_it_a_corner() {
     let sp = curvature_spline(&[(pt(100.0, 300.0), false), (pt(200.0, 200.0), false), (pt(300.0, 300.0), false)], false);
     let (d, id) = doc_with(sp);
     let (s, p) = (selected(id, None), paint());
     let cx = quiet(&d, &s, &p);
-    let a = press(&mut CurvatureTool::default(), &cx, 100.0, 300.0, true);
+    let a = CurvatureTool::default().pointer(&cx, &PointerEvent::new(PointerKind::DoubleClick, 100.0, 300.0));
     assert!(a.iter().any(|a| matches!(a, Action::Exec(c, v) if c == "path.convertAnchor" && v["anchor"] == 0 && v["to"] == "corner")), "{a:?}");
+}
+
+/// An Alt-click on either end of a selected open path makes it the current point without
+/// converting it, and the next click goes on from it.
+#[test]
+fn alt_click_on_an_open_end_goes_on_from_it() {
+    let (d, id) = doc_with(wave());
+    let (s, p) = (selected(id, None), paint());
+    let cx = quiet(&d, &s, &p);
+    let mut t = CurvatureTool::default();
+    let alt = Mods { alt: true, ..Mods::default() };
+    for (x, y, ai) in [(450.0, 60.0, 4), (0.0, 100.0, 0)] {
+        assert_eq!(t.cursor(&cx, pt(x, y), alt), Cursor::PenContinue);
+        let a = press(&mut t, &cx, x, y, true);
+        assert_eq!(a, vec![select_point((id, 0, ai))]);
+        assert!(!t.busy(), "an Alt-click does not grab the point");
+    }
+    // As the engine does it: the Alt-clicked end is current, and the next click goes on from it.
+    let s = selected(id, Some(0));
+    let a = press(&mut t, &quiet(&d, &s, &p), -50.0, 150.0, false);
+    assert!(matches!(edit_op(&a[0]), Some(("extend", v)) if v["end"] == "start" && v["from"] == "keep"), "{a:?}");
+    // With the start current, an Alt-click on the other end makes that end current; a plain click
+    // there closes the path.
+    let cx = quiet(&d, &s, &p);
+    assert_eq!(t.cursor(&cx, pt(450.0, 60.0), alt), Cursor::PenContinue);
+    assert_eq!(press(&mut t, &cx, 450.0, 60.0, true), vec![select_point((id, 0, 4))]);
+    assert_eq!(t.cursor(&cx, pt(450.0, 60.0), Mods::default()), Cursor::PenClose);
+    assert!(matches!(edit_op(&press(&mut t, &cx, 450.0, 60.0, false)[0]), Some(("close", v)) if v["end"] == "start"));
+    // A closed path has no ends: an Alt-click on its first point converts it.
+    let mut closed = wave();
+    closed.closed = true;
+    let (d, id) = doc_with(closed);
+    let s = selected(id, None);
+    let cx = quiet(&d, &s, &p);
+    assert_eq!(t.cursor(&cx, pt(0.0, 100.0), alt), Cursor::PenConvert);
+    let a = press(&mut t, &cx, 0.0, 100.0, true);
+    assert!(a.iter().any(|a| matches!(a, Action::Exec(c, v) if c == "path.convertAnchor" && v["anchor"] == 0)), "{a:?}");
+}
+
+/// An Alt-click that starts a path places a corner point, as later Alt-clicks do; a plain click
+/// places a smooth one.
+#[test]
+fn alt_click_starts_a_path_with_a_corner() {
+    let d = Document::new(800.0, 600.0);
+    let (s, p) = (Selection::default(), paint());
+    let cx = quiet(&d, &s, &p);
+    for alt in [true, false] {
+        let mut t = CurvatureTool::default();
+        let a = press(&mut t, &cx, 100.0, 120.0, alt);
+        assert!(matches!(&a[0], Action::Exec(c, v) if c == "path.curvature" && v["points"][0]["corner"] == alt), "{a:?}");
+        assert_eq!(t.pts, vec![(pt(100.0, 120.0), alt)]);
+    }
 }
 
 /// A document with one path, `sp`.
@@ -486,4 +630,52 @@ fn clicks_go_on_from_a_current_end_and_the_other_end_closes() {
     let s = selected(id, Some(0));
     let a = press(&mut t, &quiet(&d, &s, &p), -50.0, 150.0, false);
     assert!(matches!(edit_op(&a[0]), Some(("extend", v)) if v["end"] == "start" && v["from"] == "keep"), "{a:?}");
+}
+
+/// With Enable Rubber Band for the Curvature tool off, the preview curve is hidden but
+/// Measurement Labels still shows the readout, both while drawing a path and going on from the
+/// current end of a selected one.
+#[test]
+fn the_measurement_label_shows_with_the_rubber_band_off() {
+    let p = paint();
+    let measure =
+        |o: &[Overlay]| o.iter().filter_map(|o| if let Overlay::Measure { text, .. } = o { Some(text.clone()) } else { None }).collect::<Vec<_>>();
+    let band = |o: &[Overlay]| o.iter().any(|o| matches!(o, Overlay::Path { .. }));
+    let to = pt(650.0, 60.0);
+    // Going on from the current end of a selected path.
+    let (d, id) = doc_with(wave());
+    let s = selected(id, Some(4));
+    let on = quiet(&d, &s, &p);
+    let off = ToolContext { curvature_rubber_band: false, ..quiet(&d, &s, &p) };
+    let mut t = CurvatureTool::default();
+    t.pointer(&off, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+    let from = pt(450.0, 60.0);
+    let o = t.overlays(&off);
+    assert_eq!(measure(&o), vec![off.segment_measure_label(from, to)], "{o:?}");
+    assert!(!band(&o), "{o:?}");
+    let o = t.overlays(&on);
+    assert_eq!(measure(&o), vec![on.segment_measure_label(from, to)], "{o:?}");
+    assert!(band(&o), "{o:?}");
+    // A path being drawn.
+    let (d, id) = doc_with(SubPath::polyline(&[pt(100.0, 100.0), pt(200.0, 150.0)], false));
+    let s = selected(id, None);
+    let on = quiet(&d, &s, &p);
+    let off = ToolContext { curvature_rubber_band: false, ..quiet(&d, &s, &p) };
+    let mut t = CurvatureTool { id: Some(id), pts: vec![(pt(100.0, 100.0), false), (pt(200.0, 150.0), false)], ..CurvatureTool::default() };
+    assert!(t.active(&off).is_some());
+    t.pointer(&off, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+    let from = pt(200.0, 150.0);
+    let o = t.overlays(&off);
+    assert_eq!(measure(&o), vec![off.segment_measure_label(from, to)], "{o:?}");
+    assert!(!band(&o), "{o:?}");
+    let o = t.overlays(&on);
+    assert_eq!(measure(&o), vec![on.segment_measure_label(from, to)], "{o:?}");
+    assert!(band(&o), "{o:?}");
+    for rubber in [true, false] {
+        let unlabeled = ToolContext { curvature_rubber_band: rubber, measurement_labels: false, ..quiet(&d, &s, &p) };
+        assert!(measure(&t.overlays(&unlabeled)).is_empty());
+    }
+    // Hovering exactly on the last point measures no segment.
+    t.pointer(&off, &PointerEvent::new(PointerKind::Move, from.x, from.y));
+    assert!(measure(&t.overlays(&off)).is_empty());
 }

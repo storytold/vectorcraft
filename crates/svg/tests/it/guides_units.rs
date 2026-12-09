@@ -15,12 +15,14 @@ fn doc() -> Document {
     let l = d.layers[0].id;
     let r = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(110.0, 60.0, 150.0, 90.0)), Appearance::default());
     d.insert(Some(l), usize::MAX, r).unwrap();
-    d.guides = vec![
+    for guide in [
         Guide { layer: Some(l), ..Guide::new(true, 130.0) },
         Guide { artboard: Some(1), ..Guide::new(false, 70.0) },
         Guide { artboard: Some(2), ..Guide::new(true, 450.0) },
         Guide::new(false, 120.0),
-    ];
+    ] {
+        d.add_ruler_guide(&guide);
+    }
     d
 }
 
@@ -36,10 +38,10 @@ fn units_and_guides_reopen_where_the_art_is() {
     // The file's user space starts at the artboard's corner, as the art does.
     let layer = back.layers[0].id;
     let board = back.artboards[0].id;
-    let guides: Vec<_> = back.guides.iter().map(|g| (g.vertical, (g.pos * 1000.0).round() / 1000.0, g.artboard, g.layer)).collect();
+    let guides: Vec<_> = back.ruler_guides().iter().map(|g| (g.vertical, (g.pos * 1000.0).round() / 1000.0, g.artboard, g.layer)).collect();
     assert_eq!(
         guides,
-        vec![(true, 30.0, None, Some(layer)), (false, 20.0, Some(board), None), (false, 70.0, None, None)],
+        vec![(true, 30.0, None, Some(layer)), (false, 20.0, Some(board), Some(layer)), (false, 70.0, None, Some(layer))],
         "the second artboard's guide stays with its artboard, which the file doesn't hold"
     );
 }
@@ -66,6 +68,21 @@ fn nothing_to_keep_writes_nothing() {
 }
 
 #[test]
+fn pixel_settings_are_omitted_only_when_the_root_reopens_in_pixels() {
+    use vectorcraft_svg::SizeUnit;
+    let mut d = Document::new(144.0, 72.0);
+    d.units = Unit::Pixels;
+    for units in [None, Some(SizeUnit::Px), Some(SizeUnit::Pt), Some(SizeUnit::Mm), Some(SizeUnit::Cm), Some(SizeUnit::In)] {
+        for responsive in [false, true] {
+            let svg = export(&d, &ExportOptions { units, responsive, ..on() });
+            let needs_settings = !responsive && units.is_some_and(|u| u != SizeUnit::Px);
+            assert_eq!(svg.contains("vectorcraft:settings"), needs_settings, "{units:?}, responsive={responsive}: {svg}");
+            assert_eq!(import(&svg).unwrap().units, Unit::Pixels);
+        }
+    }
+}
+
+#[test]
 fn damaged_settings_are_skipped() {
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
   <metadata>
@@ -82,6 +99,70 @@ fn damaged_settings_are_skipped() {
     let d = import(svg).unwrap();
     // Unknown units keep the root's (pixels); only the one readable guide comes in.
     assert_eq!(d.units, Unit::Pixels);
-    let guides: Vec<_> = d.guides.iter().map(|g| (g.vertical, g.pos, g.artboard, g.layer)).collect();
-    assert_eq!(guides, vec![(true, 12.0, Some(d.artboards[0].id), None)]);
+    let guides: Vec<_> = d.ruler_guides().iter().map(|g| (g.vertical, g.pos, g.artboard, g.layer)).collect();
+    assert_eq!(guides, vec![(true, 12.0, Some(d.artboards[0].id), Some(d.layers[0].id))]);
+}
+
+#[test]
+fn named_hidden_locked_guides_keep_their_state_and_use_the_first_duplicate_layer() {
+    let mut d = doc();
+    std::sync::Arc::make_mut(&mut d.layers[0]).name = Some("Duplicate".into());
+    let later = d.add_layer(Some("Duplicate"));
+    let path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(160.0, 60.0, 180.0, 90.0)), Appearance::default());
+    d.insert(Some(later), usize::MAX, path).unwrap();
+    d.add_ruler_guide(&Guide { layer: Some(later), name: Some("Trim & \"safe\"".into()), hidden: true, locked: true, ..Guide::new(true, 142.0) });
+    let svg = export(&d, &on());
+    let back = import(&svg).unwrap();
+    let guides = back.ruler_guides();
+    let guide = guides.iter().find(|g| g.name.as_deref() == Some("Trim & \"safe\"")).expect("named guide retained");
+    assert_eq!((guide.vertical, guide.pos, guide.hidden, guide.locked), (true, 42.0, true, true));
+    assert_eq!(guide.layer, Some(back.layers[0].id), "duplicate names choose the first depth-first layer");
+    assert_eq!(guides.len(), 4, "only the guide on the other artboard is omitted");
+}
+
+#[test]
+fn settings_guides_share_the_import_node_budget() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+        <vc:guide orientation="vertical" position="12"/>
+      </vc:settings></metadata>
+      <rect width="10" height="10"/>
+    </svg>"#;
+    let options = vectorcraft_svg::ImportOptions::default();
+    assert!(matches!(vectorcraft_svg::import_within(svg, &options, 2), Err(vectorcraft_svg::SvgError::TooLarge(2))));
+    let (doc, _) = vectorcraft_svg::import_within(svg, &options, 3).unwrap();
+    assert_eq!(doc.ruler_guides().len(), 1);
+}
+
+#[test]
+fn settings_guide_cap_reports_only_actual_truncation_and_keeps_the_node_budget() {
+    for count in [9_999, 10_000, 10_001] {
+        let mut svg = String::from(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">"#,
+        );
+        for i in 0..count {
+            // Invalid entries must neither consume the valid-guide allowance nor trigger a warning.
+            svg.push_str(r#"<vc:guide orientation="vertical" position="NaN"/>"#);
+            svg.push_str(&format!(r#"<vc:guide orientation="vertical" position="{i}"/>"#));
+        }
+        svg.push_str(r#"<vc:guide orientation="diagonal" position="1"/></vc:settings></metadata></svg>"#);
+        let (doc, warnings) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        let retained = count.min(10_000);
+        let guides = doc.ruler_guides();
+        assert_eq!(guides.len(), retained);
+        assert_eq!(guides.first().unwrap().pos, 0.0);
+        assert_eq!(guides.last().unwrap().pos, (retained - 1) as f64, "the first valid guides are retained in order");
+        assert_eq!(doc.layers.len(), 1, "guides share the default layer");
+        assert!(guides.iter().all(|g| g.layer == Some(doc.layers[0].id)));
+        if count > retained {
+            assert_eq!(warnings, ["Only the first 10000 valid ruler guides in the SVG settings were imported; additional guides were left out."]);
+            let opts = vectorcraft_svg::ImportOptions::default();
+            assert!(matches!(vectorcraft_svg::import_within(&svg, &opts, retained), Err(vectorcraft_svg::SvgError::TooLarge(n)) if n == retained));
+            let (bounded, bounded_warnings) = vectorcraft_svg::import_within(&svg, &opts, retained + 1).unwrap();
+            assert_eq!(bounded.ruler_guides().len(), retained);
+            assert_eq!(bounded_warnings, warnings);
+        } else {
+            assert!(warnings.is_empty(), "no valid guides were discarded: {warnings:?}");
+        }
+    }
 }

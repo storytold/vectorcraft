@@ -114,6 +114,30 @@ fn save_keeps_hidden_layers_and_export_leaves_them_out() {
 }
 
 #[test]
+fn save_and_export_keep_pixel_document_units_with_physical_root_dimensions() {
+    for command in ["document.save", "document.export"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 144, "height": 72})).unwrap();
+        s.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
+        let mut options = json!({"format": "svg", "svg": {"responsive": false, "units": "in"}});
+        if command == "document.export" {
+            options["svg"]["guidesAndUnits"] = json!(true);
+        }
+        // Exercise Save's default and Export's explicit option through their real encoders.
+        let result = s.execute(command, &options).unwrap();
+        let bytes = vectorcraft_format::base64_decode(result["dataBase64"].as_str().unwrap()).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("width=\"2in\" height=\"1in\"") && text.contains("viewBox=\"0 0 144 72\""), "{command}: {text}");
+        assert!(text.contains("units=\"pixels\""), "document units differ from root size units: {text}");
+        let result = open(&mut s, "pixels.svg", &text);
+        assert_eq!(result["warnings"], json!([]), "{result}");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.units, vectorcraft_doc::Unit::Pixels, "{command}");
+        assert!((d.artboards[0].rect.width() - 144.0).abs() < 1e-6 && (d.artboards[0].rect.height() - 72.0).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn link_mode_writes_no_data_uri() {
     let mut s = image_session();
     // An image placed linked: it has both its bytes and its file.

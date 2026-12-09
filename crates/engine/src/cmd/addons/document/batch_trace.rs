@@ -21,8 +21,8 @@ pub(super) fn batch_trace_folder(_: &mut Session, _: &Value) -> Result<Value> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// The image files a batch traces, by extension.
-const IMAGE_EXTS: [&str; 10] = ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "webp", "psd", "psb"];
+/// The image files a batch traces, by extension (JPEG by every name File › Open reads it by).
+const IMAGE_EXTS: [&str; 14] = ["png", "jpg", "jpeg", "jpe", "jfif", "jfi", "jif", "tif", "tiff", "bmp", "gif", "webp", "psd", "psb"];
 #[cfg(not(target_arch = "wasm32"))]
 /// Caps on a batch (folders and MCP payloads are untrusted).
 pub(super) const MAX_FILES: usize = 500;
@@ -113,7 +113,8 @@ pub(super) fn batch_trace_folder(s: &mut Session, p: &Value) -> Result<Value> {
     for path in &files {
         let opened_before = s.documents().len();
         let one = |s: &mut Session| -> Result<String> {
-            s.execute("document.open", &json!({ "path": path }))?;
+            // A PSD or PSB is traced as its merged image, not as the first of its layers.
+            s.execute("document.open", &json!({ "path": path, "layers": false }))?;
             s.execute("select.all", &json!({}))?;
             s.execute(trace, &json!({ "preset": preset }))?;
             let stem = fileio::file_stem(path);
