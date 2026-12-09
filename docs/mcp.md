@@ -9070,8 +9070,9 @@ and `layerRows`, the rows highlighted in the panel.
   the selected items and their artwork?"; OK deletes the rows it asked about in that document, one undo step, and
   Cancel keeps them; an empty layer, a layer with only guides, and groups or objects alone are deleted at once; in
   isolation mode, with no row highlighted, a current layer outside the isolated art is an error and nothing is deleted;
-  with no row given or highlighted, selected ruler guides or blends make it run `edit.clear`, as the trash does, rather
-  than delete the current layer,
+  with no row given or highlighted, selected blends, or selected ruler guides outside isolation mode, make it run
+  `edit.clear`, as the trash does, rather than delete the current layer (in isolation mode selected guides are not
+  deleted),
   and so is a row outside it, given as `ids` or `id`, dropped on the trash or asked about before isolation mode
   started),
   `layer.locate {id?, layersOnly?}` (highlights the selected object's row, or with several selected the row of the
