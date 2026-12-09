@@ -891,22 +891,31 @@ struct CommandRun {
 /// or only `ids` (a context menu's objects), when it has parameters and a document is open: its
 /// rows at their defaults with a live Preview, and OK keeps the run on those objects as one undo
 /// step. The dialog runs only on the document that was active when it opened. False for any other
-/// command or params, which then run as they were given.
+/// command or params, which then run as they were given. A dialog that fails to open says why in
+/// the status bar.
 pub fn open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
+    match try_open_command(app, id, p) {
+        Some(Err(e)) => app.status(e),
+        Some(Ok(())) => {}
+        None => return false,
+    }
+    true
+}
+
+/// [`open_command`] for the control protocol (`ui.paramDialog`, `ui.menu.invoke`): `None` for a
+/// command or params that open no dialog, else whether the dialog opened.
+pub fn try_open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<(), String>> {
     let only_ids = (p.is_null() || p.as_object().is_some_and(|o| o.keys().all(|k| k == "ids"))) && p.get("ids").is_none_or(Value::is_array);
     if !only_ids {
-        return false;
+        return None;
     }
-    let Some((plugin, c)) = vectorcraft_engine::cmd::plugin::command_of(id) else { return false };
-    let Some(doc) = app.session.active().map(|st| st.uid).filter(|_| !c.params.is_empty()) else { return false };
+    let (plugin, c) = vectorcraft_engine::cmd::plugin::command_of(id)?;
+    let doc = app.session.active().map(|st| st.uid).filter(|_| !c.params.is_empty())?;
     let ids = p.get("ids").cloned();
     let m = plugin.manifest().for_command(&c);
     let defaults = m.defaults();
     let run = CommandRun { id: id.to_string(), ids, doc };
-    if let Err(e) = open_filter(app, &plugin, m, Some(run), c.shown_label().to_string(), defaults) {
-        app.status(e);
-    }
-    true
+    Some(open_filter(app, &plugin, m, Some(run), c.shown_label().to_string(), defaults))
 }
 
 /// The command a filter dialog runs and its params: `plugin.run` for the filter's own dialog, else

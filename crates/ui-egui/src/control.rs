@@ -1478,6 +1478,15 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
                 return err(e);
             }
+            // A plug-in command's menu item with parameters opens its dialog, as a click on it does.
+            if method == "ui.menu.invoke" && vectorcraft_engine::cmd::plugin::is_command_id(id) {
+                if app.session.plugins_loading() {
+                    app.session.finish_plugin_loads();
+                }
+                if let Some(opened) = crate::dialogs::plugin::try_open_command(app, id, &params) {
+                    return wrap(opened.map(|()| Value::Null));
+                }
+            }
             wrap(app.run(id, params))
         }
         "engine.commands" => ok(all_commands(app)),
