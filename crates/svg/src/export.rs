@@ -343,9 +343,10 @@ struct Writer<'a> {
     /// Images written once in the defs and drawn with `<use>`, by key and size: the pieces an
     /// envelope cuts a distorted image into share its pixels.
     shared_images: HashMap<(String, u32, u32), String>,
-    /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB.
+    /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB, each
+    /// href with whether its coverage is black and white ([`vectorcraft_doc::bilevel_coverage`]).
     colorized_counts: HashMap<ColorizedKey, usize>,
-    colorized_hrefs: HashMap<ColorizedKey, String>,
+    colorized_hrefs: HashMap<ColorizedKey, (String, bool)>,
     shared_colorized: HashMap<ColorizedKey, String>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,
