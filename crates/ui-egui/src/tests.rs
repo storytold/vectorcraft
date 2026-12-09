@@ -30,6 +30,7 @@ mod pathtype;
 mod pdfoutput;
 pub(super) mod picks;
 mod place;
+mod plugin_overlays;
 mod plugin_runs;
 mod plugins;
 mod preview_canvas;
