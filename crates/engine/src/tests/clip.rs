@@ -76,6 +76,9 @@ fn compound_clip_keeps_its_hole_and_release_gives_the_compound_back() {
     let (art, donut) = art_and_donut(&mut s);
     select(&mut s, &[art, donut]);
     let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    let wire = s.execute("document.node", &json!({"id": g.0})).unwrap();
+    let decoded: vectorcraft_doc::Node = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded.clipping_path().map(|c| c.id), Some(donut), "the full node round-trips its compound mask");
     let d = &s.doc().unwrap().doc;
     let NodeKind::Group { children, clip: true } = &d.node(g).unwrap().kind else { panic!("a clip group") };
     assert_eq!(children[1].id, donut, "on top");

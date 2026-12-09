@@ -141,8 +141,8 @@ fn placed(n: &Arc<Node>, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Mo
 }
 
 /// `n` with its own clipping path at `at` (and marked, for [`ClippingPathAt::Top`]), with the index
-/// it moved from and to, when `n` is a clip whose clipping path is elsewhere or (for `Top`)
-/// unmarked.
+/// it moved from and to. Clearing other marks before moving the chosen path preserves which
+/// member clips, even if a caller supplies a clip whose members carry conflicting marks.
 fn own(n: &Node, at: ClippingPathAt) -> Option<(Node, usize, usize)> {
     let from = n.clipping_path_index()?;
     let children = n.children()?;
@@ -152,11 +152,17 @@ fn own(n: &Node, at: ClippingPathAt) -> Option<(Node, usize, usize)> {
         ClippingPathAt::Top => Node::guide_run_start(children).checked_sub(1)?,
     };
     let mark = at == ClippingPathAt::Top && !path.is_clipping_path();
-    if from == to && !mark {
+    let other_marked = |(i, c): (usize, &Arc<Node>)| i != from && c.is_clipping_path();
+    if from == to && !mark && !children.iter().enumerate().any(other_marked) {
         return None;
     }
     let mut m = n.clone();
     let children = m.children_mut()?;
+    for (i, child) in children.iter_mut().enumerate() {
+        if other_marked((i, child)) {
+            Arc::make_mut(child).set_clipping_path(false);
+        }
+    }
     let mut path = children.remove(from);
     if mark {
         Arc::make_mut(&mut path).set_clipping_path(true);
@@ -281,6 +287,12 @@ mod tests {
         Arc::new(Node::path(NodeId(id), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default_art()))
     }
 
+    fn marked(id: u64) -> Arc<Node> {
+        let mut n = rect(id);
+        Arc::make_mut(&mut n).set_clipping_path(true);
+        n
+    }
+
     fn ids(n: &Node) -> Vec<u64> {
         n.children().unwrap().iter().map(|c| c.id.0).collect()
     }
@@ -290,11 +302,6 @@ mod tests {
     /// layer) come off, in symbol art too, and the first member of each clip is its clipping path.
     #[test]
     fn marks_off_a_clips_first_member_come_off_a_file() {
-        let marked = |id: u64| {
-            let mut n = (*rect(id)).clone();
-            n.set_clipping_path(true);
-            Arc::new(n)
-        };
         let mut d = Document::new(100.0, 100.0);
         let layer = d.layers[0].id;
         let moved_up = Node::new(NodeId(101), NodeKind::Group { children: vec![rect(102), marked(103)], clip: true });
@@ -334,6 +341,15 @@ mod tests {
         assert_eq!((0..4).map(|i| moved_index(i, 1, 3)).collect::<Vec<_>>(), [0, 3, 1, 2]);
         assert_eq!((0..4).map(|i| moved_index(i, 3, 0)).collect::<Vec<_>>(), [1, 2, 3, 0]);
         assert_eq!((0..3).map(|i| moved_index(i, 1, 1)).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn moving_a_clip_with_two_marks_retains_the_original_mask() {
+        let mut clip = Node::new(NodeId(1), NodeKind::Group { children: vec![marked(2), marked(3)], clip: true });
+        clip.put_clipping_paths(ClippingPathAt::Top);
+        assert_eq!(ids(&clip), [3, 2]);
+        assert_eq!(clip.clipping_path().map(|c| c.id), Some(NodeId(2)));
+        assert!(!clip.children().unwrap()[0].is_clipping_path());
     }
 
     /// A clip group's first member, unmarked, goes on top marked, and back first; a layer's

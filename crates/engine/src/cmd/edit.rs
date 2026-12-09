@@ -291,7 +291,13 @@ fn doc_node(s: &mut Session, p: &Value) -> Result<Value> {
     let parent = doc.parent_of(id).and_then(|p| doc.node(p));
     opts.compound_member = parent.is_some_and(|p| matches!(p.kind, vectorcraft_doc::NodeKind::Compound { .. }));
     opts.clipping_path = parent.and_then(vectorcraft_doc::Node::clipping_path).is_some_and(|c| c.id == id);
-    if summary { Ok(inspect::node_summary_opts(n, opts, &doc.symbol_boxes())) } else { Ok(serde_json::to_value(n).unwrap_or(Value::Null)) }
+    if summary {
+        return Ok(inspect::node_summary_opts(n, opts, &doc.symbol_boxes()));
+    }
+    // The wire format encodes non-path clipping masks by child order.
+    let mut wire = n.clone();
+    wire.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    Ok(serde_json::to_value(wire).unwrap_or(Value::Null))
 }
 
 /// Most node ids `document.inspect {ids}` takes.

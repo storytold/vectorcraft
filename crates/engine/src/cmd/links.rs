@@ -895,6 +895,8 @@ impl Nested<'_> {
             (!Arc::ptr_eq(&art, &m.art)).then_some(art)
         });
         let mut slots: Vec<(usize, Arc<Node>)> = vec![];
+        // Apply geometry after the clipping path's recursive edits, including its opacity mask.
+        let mut clip_geometry = None;
         // The object a clip group that loses its clipping path holds alone.
         let mut declipped = None;
         // The clipping path and object of a plain group holding just the object, which becomes a
@@ -915,7 +917,10 @@ impl Nested<'_> {
                     match (self.update(&mut new, nested), clip_path) {
                         (None, _) if Arc::ptr_eq(&new, c) => {}
                         (None, _) => slots.push((i, new)),
-                        (Some(placement), Some((k, path))) if i != k => slots.extend([(k, with_clip(path, placement, None)), (i, new)]),
+                        (Some(placement), Some((k, _))) if i != k => {
+                            clip_geometry = Some((k, placement, None));
+                            slots.push((i, new));
+                        }
                         (Some(placement), _) => slots.push((i, Arc::new(self.clip_group(new, (placement, FillRule::NonZero))))),
                     }
                     continue;
@@ -929,8 +934,14 @@ impl Nested<'_> {
                 let _ = self.update(&mut new, true);
                 match (clip, clip_path) {
                     (ClipTo::Keep, _) => slots.push((i, new)),
-                    (ClipTo::Path(clip), Some((k, path))) if i != k => slots.extend([(k, with_clip(path, clip, None)), (i, new)]),
-                    (ClipTo::File((clip, rule)), Some((k, path))) if i != k => slots.extend([(k, with_clip(path, clip, Some(rule))), (i, new)]),
+                    (ClipTo::Path(clip), Some((k, _))) if i != k => {
+                        clip_geometry = Some((k, clip, None));
+                        slots.push((i, new));
+                    }
+                    (ClipTo::File((clip, rule)), Some((k, _))) if i != k => {
+                        clip_geometry = Some((k, clip, Some(rule)));
+                        slots.push((i, new));
+                    }
                     (ClipTo::File(clip), None) if plain => reclipped = Some((clip, new)),
                     (ClipTo::Path(clip), _) => {
                         let group = self.clip_group(new, (clip, FillRule::NonZero));
@@ -943,8 +954,9 @@ impl Nested<'_> {
                     (ClipTo::Off, Some((k, _))) if i != k => declipped = Some(new),
                     (ClipTo::Off, _) => slots.push((i, new)),
                     // The file's clip group stays `n`, and the placement's clip goes around it.
-                    (ClipTo::Both { file: Some((file, rule)), placement }, Some((k, path))) if i != k => {
-                        slots.extend([(k, with_clip(path, file, Some(rule))), (i, new)]);
+                    (ClipTo::Both { file: Some((file, rule)), placement }, Some((k, _))) if i != k => {
+                        clip_geometry = Some((k, file, Some(rule)));
+                        slots.push((i, new));
                         around = Some(placement);
                     }
                     (ClipTo::Both { file: Some(file), placement }, None) if plain => {
@@ -955,9 +967,10 @@ impl Nested<'_> {
                         declipped = Some(new);
                         around = Some(placement);
                     }
-                    (ClipTo::BothInside { file, placement }, Some((k, path))) if i != k => {
+                    (ClipTo::BothInside { file, placement }, Some((k, _))) if i != k => {
                         let group = self.clip_group(new, file);
-                        slots.extend([(k, with_clip(path, placement, None)), (i, Arc::new(group))]);
+                        clip_geometry = Some((k, placement, None));
+                        slots.push((i, Arc::new(group)));
                     }
                     (ClipTo::Both { file, placement }, _) => slots.push((i, self.clip_both(new, file, placement))),
                     (ClipTo::BothInside { file, placement }, _) => slots.push((i, self.clip_both(new, Some(file), placement))),
@@ -991,6 +1004,11 @@ impl Nested<'_> {
                 if let Some(slot) = children.get_mut(i) {
                     *slot = c;
                 }
+            }
+            if let Some((k, geometry, rule)) = clip_geometry
+                && let Some(path) = children.get_mut(k)
+            {
+                *path = with_clip(path, geometry, rule);
             }
         }
         around
@@ -3062,6 +3080,31 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, write};
+
+    #[test]
+    fn nested_relink_preserves_both_clip_geometry_and_opacity_mask_edits() {
+        let rect = |width| shapes::rectangle(Rect::new(0.0, 0.0, width, 20.0));
+        let path = |id, width| Node::path(NodeId(id), rect(width), Appearance::default_art());
+        let mut clip = clipping_path(NodeId(2), rect(20.0), FillRule::NonZero);
+        clip.extras_mut().mask = Some(vectorcraft_doc::OpacityMask::new(path(3, 10.0), false));
+        for mask_first in [false, true] {
+            let mut children = vec![Arc::new(path(1, 20.0)), Arc::new(clip.clone())];
+            if mask_first {
+                children.reverse();
+            }
+            let mut group = Arc::new(Node::new(NodeId(4), NodeKind::Group { children, clip: true }));
+            let pick = |n: &Node| matches!(n.id.0, 1 | 3);
+            let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| match n.id.0 {
+                1 => (n.clone(), ClipTo::File((rect(30.0), FillRule::EvenOdd))),
+                _ => (path(3, 15.0), ClipTo::Keep),
+            };
+            Nested { pick: &pick, make: &mut make, next: 5 }.root(&mut group);
+            let clip = group.clipping_path().unwrap();
+            assert_eq!(clip.path_data(), Some(&rect(30.0)));
+            let mask = clip.extras().mask.as_ref().unwrap();
+            assert_eq!(mask.art.path_data(), Some(&rect(15.0)));
+        }
+    }
 
     #[test]
     fn groups_of_one_file_share_one_decoded_image() {
