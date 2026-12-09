@@ -720,6 +720,26 @@ impl TypeTool {
         self.known = Some((id, text));
     }
 
+    /// The edited text was laid out again in the fonts now, which is no undo step (a threaded story
+    /// flowed again between its frames): the caret and the selection stay within the text, and the
+    /// tool takes the text as it is now without noting a step (`take_text`). Within a `command.batch`,
+    /// or after a command, it takes nothing: what the batch or command changed in the text is noted
+    /// when it ends.
+    fn after_relayout(&mut self, cx: &ToolContext, take_text: bool) {
+        let Some(id) = self.editing else { return };
+        let Some(text) = Self::text(cx, id).map(TextObject::plain_text) else { return };
+        // Select All's whole story stays selected, however its frames' text flowed.
+        let story = !self.story_others(cx).is_empty();
+        let selected = (self.caret, self.anchor);
+        self.caret = edit::floor_char(&text, self.caret);
+        self.anchor = edit::floor_char(&text, self.anchor);
+        self.keep_story_offsets(story, selected);
+        self.goal_x = None;
+        if take_text && self.batches.is_empty() {
+            self.known = Some((id, text));
+        }
+    }
+
     /// A `command.batch` began (`batch.begin`), ended (`batch.end`), or failed and was rolled back
     /// (`batch.rollBack`). After a rollback, what the batch's Undo and Redo steps changed in the tool
     /// is as it was at the batch's start, when the tool still edits the same object.
