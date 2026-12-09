@@ -1090,9 +1090,12 @@ fn open_loaded(
             if restored {
                 // An SVG reopened as the full document keeps Preserve Editing (#3867).
                 st.save_options.insert("preserveEditing".into(), json!(true));
-            } else if opts.svg_sizing == vectorcraft_svg::ImportSizing::Standard && st.doc.units.svg_unit().is_none() {
-                // Write an explicit physical size so Standard does not scale these points again.
-                st.save_options.insert("units".into(), json!("pt"));
+            } else if opts.svg_sizing == vectorcraft_svg::ImportSizing::Standard {
+                // Give the Save Options dialog a physical size even if the last export used Responsive.
+                st.save_options.insert("responsive".into(), json!(false));
+                if st.doc.units.svg_unit().is_none() {
+                    st.save_options.insert("units".into(), json!("pt"));
+                }
             }
         }
     }

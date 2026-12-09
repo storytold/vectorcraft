@@ -300,13 +300,11 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     // With no options given, use the ones the document was last saved with in this format if requested.
     let from_memory = use_remembered && given.is_empty() && format.id == st.format;
     let mut options = if from_memory { remembered_save_options(st) } else { given };
-    // Plain Standard-open SVGs need a physical size even when another Save option is given.
-    // Keep restored editing documents and explicit sizing choices on their existing contracts.
-    if use_remembered
-        && mode == SaveMode::Save
-        && st.path.is_some()
+    // A plain Standard-open document defaults to physical sizing even when remembered
+    // presentation options are reset. Explicit sizing choices override that default.
+    if st.path.is_some()
         && is_svg(format)
-        && format.id == st.format
+        && matches!(st.format, "svg" | "svgz")
         && st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
         && st.doc.units.svg_unit().is_none()
         && !options.contains_key("units")

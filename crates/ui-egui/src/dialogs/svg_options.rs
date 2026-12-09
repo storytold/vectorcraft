@@ -720,6 +720,32 @@ mod tests {
     }
 
     #[test]
+    fn standard_open_svg_save_options_keep_physical_size_after_a_responsive_export() {
+        for mode in [Mode::Save, Mode::SaveCopy] {
+            let (mut app, written) = app();
+            let source = std::env::temp_dir().join("vc-standard-source.svg").to_string_lossy().replace('\\', "/");
+            let path = std::env::temp_dir().join("vc-standard-saved.svg").to_string_lossy().replace('\\', "/");
+            let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+            vectorcraft_engine::cmd::fileio::open_bytes_with(&mut app.session, &source, svg, Some(source.clone()), &json!({"svgSizing": "standard"}))
+                .unwrap();
+            app.ui.svg_options = json!({"responsive": true, "units": "px"});
+            start(&mut app, mode, &path, false);
+            assert_eq!(fields(&app).bool("responsive"), Some(false));
+            assert_eq!(fields(&app).text("units"), Some("pt"));
+            confirm(&mut app);
+            let bytes = text(&written, 0);
+            let (doc, _, _) = vectorcraft_svg::import_finding_with_sizing(
+                &bytes,
+                &Default::default(),
+                &Default::default(),
+                vectorcraft_svg::ImportSizing::Standard,
+            )
+            .unwrap();
+            assert_eq!(doc.artboards[0].rect.width(), 72.0);
+        }
+    }
+
+    #[test]
     fn svg_saves_keep_explicit_units_and_allow_pixel_overrides() {
         for mode in [Mode::Save, Mode::SaveCopy] {
             let (mut app, written) = app();

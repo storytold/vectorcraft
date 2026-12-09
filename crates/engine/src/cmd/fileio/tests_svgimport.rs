@@ -91,6 +91,28 @@ fn svg_open_revert_and_ordinary_save_keep_the_chosen_sizing() {
     }
 }
 
+#[test]
+fn standard_svg_save_copy_and_save_as_keep_geometry_on_reopen() {
+    let folder = Folder::new("save-variants-sizing");
+    let source = folder.file("source.svg");
+    std::fs::write(&source, r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#).unwrap();
+    let mut session = Session::new();
+    let result = session.execute("document.open", &json!({"path": source, "svgSizing": "standard"})).unwrap();
+    assert_eq!(result["restored"], false, "{result}");
+    let rect = session.doc().unwrap().doc.artboards[0].rect;
+    assert_eq!(rect.width(), 72.0);
+    for (command, name) in [("file.saveCopy", "copy.svgz"), ("file.saveAs", "renamed.svg")] {
+        let path = folder.file(name);
+        session.execute(command, &json!({"path": path, "svg": {"decimals": 2}, "useRememberedOptions": false})).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(vectorcraft_svg::is_svgz(&bytes), name.ends_with(".svgz"));
+        let mut reopened = Session::new();
+        let result = reopened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+        assert_eq!(result["restored"], false, "{result}");
+        assert_eq!(reopened.doc().unwrap().doc.artboards[0].rect, rect);
+    }
+}
+
 /// A fresh folder for one test (removed when dropped).
 struct Folder(PathBuf);
 
