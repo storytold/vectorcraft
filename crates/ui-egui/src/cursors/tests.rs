@@ -152,6 +152,49 @@ fn the_painted_pen_nibs_keep_their_breather_holes() {
         .clear();
 }
 
+/// The Width tool's arrow-plus-mark cursors render their badge with both light and dark pixels
+/// (ink plus contrasting halo) clear of the arrow, so each mark stays visible over light and dark
+/// art without embedding a white stroke that the alpha mask would flatten into solid ink.
+#[test]
+fn width_cursor_marks_render_with_contrasting_halo() {
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::{FrameInput, set_input};
+
+    register_app_icons(&crate::icons::APP_ICONS);
+    register_app_icons(&CURSOR_ICONS);
+    let ctx = crate::testing::ui_context();
+    let prefs = vectorcraft_engine::Prefs::default();
+    set_input(&ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, None)));
+    ctx.run_ui(Default::default(), |ui| {
+        let env = Env::of(ui);
+        let scale = 2.0;
+        for c in [Cursor::Width, Cursor::WidthAdd, Cursor::WidthPoint] {
+            let cb::Cursor::Painted(painted @ PaintedCursor::PointerTool { .. }) = tool_cursor(c) else {
+                panic!("{c:?} must use a painted pointer-tool cursor");
+            };
+            let image = painted_image(&env, &painted, scale).unwrap_or_else(|| panic!("{c:?} has no image"));
+            let w = usize::from(image.size[0]);
+            // The arrow ends at x = 11.5 pt; x >= 13 pt inspects only the badge and its halo.
+            let min_x = usize::from(image.hotspot[0]) + (13.0 * scale) as usize;
+            let badge_pixels = image.rgba.as_chunks::<4>().0.iter().enumerate().filter(|(i, px)| i % w >= min_x && px[3] >= 240);
+            let mut has_light = false;
+            let mut has_dark = false;
+            for (_, px) in badge_pixels {
+                if px[..3].iter().all(|&v| v >= 240) {
+                    has_light = true;
+                }
+                if px[..3].iter().all(|&v| v <= 15) {
+                    has_dark = true;
+                }
+            }
+            assert!(has_light && has_dark, "{c:?}: badge must have both light and dark pixels (light={has_light}, dark={has_dark})");
+        }
+    })
+    .textures_delta
+    .clear();
+}
+
 /// The pixels of `image` with any alpha, as (x, y, rgba) from its hotspot.
 fn drawn_pixels(image: &egui::CustomCursorImage) -> Vec<(isize, isize, [u8; 4])> {
     let w = usize::from(image.size[0]);
