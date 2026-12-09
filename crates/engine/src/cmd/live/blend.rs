@@ -453,6 +453,7 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => selected_spec(s),
     };
+    let starts = key_starts_param(s, p, id)?;
     let Some((_, cur, _)) = target else {
         if ["easingType", "ramp", "colorShift"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null())) {
             return Err(bad(C, "select a blend to set easing or color shift"));
@@ -497,6 +498,14 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         if has_shift {
             spec.color_shift = color_shift;
         }
+        if starts.iter().any(Option::is_some) {
+            spec.starts.resize(spec.starts.len().max(starts.len()), None);
+            for (i, a) in starts.iter().enumerate() {
+                if let Some(a) = a {
+                    spec.starts[i] = Some(*a);
+                }
+            }
+        }
     };
     let targets = match id {
         Some(id) => vec![id],
@@ -526,6 +535,32 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => edit_blends(s, "Blend Options", |_, spec| set(spec)),
     }
+}
+
+/// `object.blend.options`'s `starts`: per key object of the blend `id`, the anchor the blend
+/// starts from on it (counted as `object.blend.make`'s `starts` counts), or null to keep its own.
+fn key_starts_param(s: &Session, p: &Value, id: Option<NodeId>) -> Result<Vec<Option<u32>>> {
+    const C: &str = "object.blend.options";
+    let Some(v) = p.get("starts").filter(|v| !v.is_null()) else { return Ok(vec![]) };
+    let Some(id) = id else { return Err(bad(C, "`starts` needs the blend's `id`")) };
+    let list = v.as_array().ok_or_else(|| bad(C, "`starts` must be an array of anchor indices (or nulls)"))?;
+    let Some(NodeKind::Blend { children, .. }) = s.doc()?.doc.node(id).map(|n| &n.kind) else { return Err(bad(C, "not a blend")) };
+    if list.len() > children.len() {
+        return Err(bad(C, format!("`starts` has {} entries and the blend has {} key objects", list.len(), children.len())));
+    }
+    list.iter()
+        .zip(children)
+        .map(|(a, key)| {
+            if a.is_null() {
+                return Ok(None);
+            }
+            let i = a.as_u64().and_then(|i| u32::try_from(i).ok()).ok_or_else(|| bad(C, "a start must be an anchor index ≥ 0 or null"))?;
+            if i as usize >= vectorcraft_doc::blend::start_anchor_count(key) {
+                return Err(bad(C, format!("start {i} is past the last anchor of object {}", key.id.0)));
+            }
+            Ok(Some(i))
+        })
+        .collect()
 }
 
 pub(super) fn blend_set_easing(s: &mut Session, p: &Value) -> Result<Value> {

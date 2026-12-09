@@ -3,7 +3,9 @@
 //! - Blend: click object A, then object B → `object.blend.make {ids: [A, B]}`; clicking an anchor
 //!   point blends from that point (`starts`), on any subpath of a path, a compound path's member
 //!   or a path in a group. Each further click adds the object as one
-//!   more key of the new blend (as does clicking a blend first). Double-click or Alt-click opens
+//!   more key of the new blend (as does clicking a blend first). Clicking an anchor of one of a
+//!   blend's key objects and then an anchor of another of its keys makes the blend start from
+//!   those two anchors (`object.blend.options {id, starts}`). Double-click or Alt-click opens
 //!   Blend Options (dialog `blendOptions`). Clicking empty canvas or pressing Escape starts over.
 //!   A press on a widget of the selected blend drags it ([`crate::blendwidget`]).
 //! - Mesh: click inside a filled path → `object.mesh.create {ids, at}` (1×1 mesh plus lines through
@@ -43,9 +45,28 @@ fn hit_top(cx: &ToolContext, p: Point) -> Option<(NodeId, NodeId)> {
 /// The dialog the Blend tool's double-click, Alt-click and toolbar button open.
 const BLEND_OPTIONS: &str = "blendOptions";
 
-/// What the Blend tool picks: an object and the anchor clicked, if any, counted through the
-/// object's paths and subpaths ([`vectorcraft_doc::blend::start_paths`]).
-type Pick = (NodeId, Option<usize>);
+/// What the Blend tool picks: an object and the anchor clicked, if any.
+type Pick = (NodeId, Option<Start>);
+
+/// The anchor a Blend tool click picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// An anchor of the object, counted through its paths and subpaths
+    /// ([`vectorcraft_doc::blend::start_paths`]).
+    Object(usize),
+    /// An anchor of a blend's key object: the key's index and the anchor counted through that key.
+    Key(usize, usize),
+}
+
+impl Start {
+    /// The start `object.blend.make` takes for the picked object: a blend's keys keep their own.
+    fn make_start(self) -> Option<usize> {
+        match self {
+            Start::Object(i) => Some(i),
+            Start::Key(..) => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct BlendTool {
@@ -62,20 +83,39 @@ pub struct BlendTool {
 /// The anchor of object `id` nearest `p`, within the click tolerance: on any of its paths (a
 /// path, a compound path's members, the paths in a group) and any of their subpaths, counted as
 /// [`vectorcraft_doc::blend::start_paths`] counts them. Hidden paths are not picked.
-fn anchor_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<usize> {
+/// On a blend, the anchors are those of its key objects ([`Start::Key`]).
+fn anchor_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<Start> {
     let n = cx.doc.node(id)?;
     let tol = cx.tol(5.0);
-    let anchors = vectorcraft_doc::blend::start_paths(n)
-        .into_iter()
-        .flat_map(|(path, shown)| path.subpaths.iter().flat_map(|s| &s.anchors).map(move |a| (a.p, shown)));
-    let (i, d) = anchors.enumerate().filter(|(_, (_, shown))| *shown).map(|(i, (a, _))| (i, a.distance(p))).min_by(|x, y| x.1.total_cmp(&y.1))?;
-    (d <= tol).then_some(i)
+    // The anchor of `n` nearest `p` and its distance, counted as `start_paths` counts them.
+    let nearest = |n: &vectorcraft_doc::Node| {
+        let anchors = vectorcraft_doc::blend::start_paths(n)
+            .into_iter()
+            .flat_map(|(path, shown)| path.subpaths.iter().flat_map(|s| &s.anchors).map(move |a| (a.p, shown)));
+        anchors.enumerate().filter(|(_, (_, shown))| *shown).map(|(i, (a, _))| (i, a.distance(p))).min_by(|x, y| x.1.total_cmp(&y.1))
+    };
+    let (start, d) = match &n.kind {
+        NodeKind::Blend { children, .. } => {
+            children.iter().enumerate().filter_map(|(k, key)| nearest(key).map(|(i, d)| (Start::Key(k, i), d))).min_by(|x, y| x.1.total_cmp(&y.1))?
+        }
+        _ => nearest(n).map(|(i, d)| (Start::Object(i), d))?,
+    };
+    (d <= tol).then_some(start)
 }
 
 /// The object the Blend tool picks at `p` (the top object hit) and the anchor clicked.
 fn pick(cx: &ToolContext, p: Point) -> Option<Pick> {
     let (top, _) = hit_top(cx, p)?;
     Some((top, anchor_at(cx, top, p)))
+}
+
+/// Where the anchor `start` of object `n` is.
+fn start_point(n: &vectorcraft_doc::Node, start: Start) -> Option<Point> {
+    match (start, &n.kind) {
+        (Start::Object(i), _) => vectorcraft_doc::blend::start_point(n, i),
+        (Start::Key(k, i), NodeKind::Blend { children, .. }) => vectorcraft_doc::blend::start_point(children.get(k)?, i),
+        (Start::Key(..), _) => None,
+    }
 }
 
 impl BlendTool {
@@ -132,10 +172,23 @@ impl Tool for BlendTool {
                     (Some((a, sa)), Some((b, sb))) if a != b && cx.doc.node(a).is_some() => {
                         (self.first, self.chained, self.before_press) = (None, true, None);
                         let mut p = json!({"ids": [a.0, b.0]});
+                        let (sa, sb) = (sa.and_then(Start::make_start), sb.and_then(Start::make_start));
                         if sa.is_some() || sb.is_some() {
                             p["starts"] = json!([sa, sb]);
                         }
                         vec![Action::Exec("object.blend.make".into(), p)]
+                    }
+                    // Anchors on two key objects of one blend: the blend starts from them.
+                    (Some((a, Some(Start::Key(ka, sa)))), Some((b, Some(Start::Key(kb, sb))))) if a == b && ka != kb => {
+                        (self.first, self.chained, self.before_press) = (None, true, None);
+                        let mut starts = vec![None; ka.max(kb) + 1];
+                        (starts[ka], starts[kb]) = (Some(sa), Some(sb));
+                        vec![Action::Exec("object.blend.options".into(), json!({"id": a.0, "starts": starts}))]
+                    }
+                    // An anchor of one of the blend's key objects is picked in place of the blend.
+                    (Some(_), Some(b @ (_, Some(Start::Key(..))))) => {
+                        (self.first, self.before_press) = (Some(b), None);
+                        vec![]
                     }
                     (Some(_), Some(_)) => vec![],
                 }
@@ -153,7 +206,7 @@ impl Tool for BlendTool {
         }
         let Some((id, start)) = self.first(cx) else { return vec![] };
         let Some(n) = cx.doc.node(id) else { return vec![] };
-        let at = start.and_then(|i| vectorcraft_doc::blend::start_point(n, i));
+        let at = start.and_then(|s| start_point(n, s));
         let Some(p) = at.or_else(|| n.geometric_bounds().map(|b| b.center())) else { return vec![] };
         vec![Overlay::Anchor { p, color: FEEDBACK, filled: true, size: 6.0 }]
     }
@@ -555,14 +608,54 @@ mod tests {
             let acts = t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 200.0));
             assert_eq!(acts, vec![Action::Exec("object.blend.make".into(), json!({"ids": [k.0, a.0], "starts": [4, 2]}))]);
         }
-        // A blend's keys are not picked by their anchors.
-        let (mut d, _) = doc_with_rect();
+    }
+
+    /// Anchors on two key objects of a blend set where that blend starts on each; a key's anchor
+    /// followed by another object adds the object, and the keys keep their own starts.
+    #[test]
+    fn blend_tool_anchor_clicks_on_a_blends_keys_set_its_starts() {
+        use craft_geom::{Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node};
+        let leaf = |id: NodeId, x: f64| Arc::new(Node::path(id, rectangle(Rect::new(x, 300.0, x + 50.0, 350.0)), Appearance::default_art()));
+        let (mut d, a) = doc_with_rect();
         let l = d.layers[0].id;
         let (g, k1, k2) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
-        let blend = Node::new(g, NodeKind::Blend { children: vec![leaf(k1, 0.0), leaf(k2, 100.0)], spec: Default::default() });
+        let blend = Node::new(g, NodeKind::Blend { children: vec![leaf(k1, 0.0), leaf(k2, 300.0)], spec: Default::default() });
         d.insert(Some(l), 1, blend).unwrap();
         let (s, p) = (Selection::default(), paint());
-        assert_ne!(BlendTool::default().cursor(&cx(&d, &s, &p), Point::new(100.0, 300.0), Mods::default()), Cursor::BlendAnchor);
+        let c = cx(&d, &s, &p);
+        let down = |x: f64, y: f64| PointerEvent::new(PointerKind::Down, x, y);
+        let marker = |t: &BlendTool| match t.overlays(&c).as_slice() {
+            [Overlay::Anchor { p, .. }] => Some(*p),
+            _ => None,
+        };
+        // The second key's top left shows the anchor pointer; the blend's middle does not.
+        assert_eq!(BlendTool::default().cursor(&c, Point::new(300.0, 300.0), Mods::default()), Cursor::BlendAnchor);
+        let mut t = BlendTool::default();
+        assert_eq!(t.pointer(&c, &down(1.0, 301.0)), vec![Action::Exec("select.set".into(), json!({"ids": [g.0]}))]);
+        assert_eq!(marker(&t), Some(Point::new(0.0, 300.0)), "the marker sits on the first key's top left");
+        // Another anchor of the same key picks that one instead.
+        assert!(t.pointer(&c, &down(50.0, 350.0)).is_empty());
+        assert_eq!(marker(&t), Some(Point::new(50.0, 350.0)));
+        // The second key's top left: the blend starts from the two anchors.
+        let acts = t.pointer(&c, &down(300.0, 300.0));
+        assert_eq!(acts, vec![Action::Exec("object.blend.options".into(), json!({"id": g.0, "starts": [2, 0]}))]);
+        assert!(t.first.is_none() && t.chained);
+        // A key's anchor and then another object: the object joins the blend, without the key's anchor.
+        let mut t = BlendTool::default();
+        t.pointer(&c, &down(300.0, 300.0));
+        let acts = t.pointer(&c, &down(200.0, 200.0));
+        assert_eq!(acts, vec![Action::Exec("object.blend.make".into(), json!({"ids": [g.0, a.0], "starts": [null, 2]}))]);
+        // An object's anchor and then a key's anchor: the blend is added with its keys' own starts.
+        let mut t = BlendTool::default();
+        t.pointer(&c, &down(100.0, 100.0));
+        let acts = t.pointer(&c, &down(300.0, 300.0));
+        assert_eq!(acts, vec![Action::Exec("object.blend.make".into(), json!({"ids": [a.0, g.0], "starts": [0, null]}))]);
+        // Inside a key, away from its anchors, the blend is picked as before.
+        let mut t = BlendTool::default();
+        t.pointer(&c, &down(25.0, 325.0));
+        assert_eq!(t.first, Some((g, None)));
     }
 
     #[test]

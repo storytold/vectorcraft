@@ -243,6 +243,68 @@ fn the_blend_tool_blends_from_clicked_anchors_and_keeps_adding() {
     assert!(matches!(r.unwrap().as_slice(), [UiRequest::Dialog(k, _)] if k == "blendOptions"));
 }
 
+/// Blend tool clicks on anchors of two of a blend's key objects make the blend start from them,
+/// as one undo step, and the same clicks again record none.
+#[test]
+fn the_blend_tool_sets_an_existing_blends_starts_from_its_keys_anchors() {
+    let mut s = session();
+    let (a, b, c) = (rect(&mut s, 0.0, 0.0, 40.0), rect(&mut s, 200.0, 0.0, 40.0), rect(&mut s, 400.0, 0.0, 40.0));
+    s.select_tool("blend", ViewInfo::default()).unwrap();
+    let click = |s: &mut Session, x: f64, y: f64| s.pointer(&PointerEvent::new(PointerKind::Down, x, y), ViewInfo::default()).unwrap();
+    click(&mut s, 20.0, 20.0);
+    click(&mut s, 220.0, 20.0);
+    let g = s.doc().unwrap().selection.objects[0];
+    assert!(spec(&s, g).1.starts.is_empty());
+    let before = vectorcraft_doc::live::expand_live(&node(&s, g));
+    let undo = s.doc().unwrap().history.undo.len();
+    // a's top left, then b's bottom right.
+    click(&mut s, 0.0, 0.0);
+    click(&mut s, 240.0, 40.0);
+    let (keys, sp) = spec(&s, g);
+    assert_eq!(keys, vec![a, b]);
+    assert_eq!(sp.starts, vec![Some(0), Some(2)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    assert_ne!(vectorcraft_doc::live::expand_live(&node(&s, g)), before, "the steps follow the new starts");
+    // The same anchors again change nothing.
+    click(&mut s, 0.0, 0.0);
+    click(&mut s, 240.0, 40.0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "no undo step when nothing changes");
+    // The next object still joins the blend, and the keys keep their starts.
+    click(&mut s, 420.0, 20.0);
+    let g2 = s.doc().unwrap().selection.objects[0];
+    let (keys, sp) = spec(&s, g2);
+    assert_eq!(keys, vec![a, b, c]);
+    assert_eq!(sp.starts, vec![Some(0), Some(2), None]);
+}
+
+#[test]
+fn blend_options_starts_set_one_blends_key_starts() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0));
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "starts": [1, null]})).unwrap());
+    let undo = s.doc().unwrap().history.undo.len();
+    // null keeps a key's own start.
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, 3]})).unwrap();
+    assert_eq!(spec(&s, g).1.starts, vec![Some(1), Some(3)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, null]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "all nulls change nothing");
+    for (p, msg) in [
+        (json!({"starts": [0, 0]}), "needs the blend's `id`"),
+        (json!({"id": g.0, "starts": [0, 4]}), "past the last anchor"),
+        (json!({"id": g.0, "starts": [0, 0, 0]}), "3 entries"),
+        (json!({"id": g.0, "starts": [-1]}), "anchor index"),
+        (json!({"id": g.0, "starts": "x"}), "array"),
+        (json!({"id": a.0, "starts": [0]}), "not a blend"),
+    ] {
+        sel(&mut s, &[g]);
+        let err = s.execute("object.blend.options", &p).unwrap_err().to_string();
+        assert!(err.contains(msg), "{p}: {err}");
+    }
+    assert_eq!(spec(&s, g).1.starts, vec![Some(1), Some(3)], "errors change nothing");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
 #[test]
 fn escape_drops_the_blend_tools_first_pick() {
     let mut s = session();
