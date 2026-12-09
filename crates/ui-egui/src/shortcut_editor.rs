@@ -291,6 +291,14 @@ fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
             shows_key: false,
             english: None,
         }));
+        v.extend((10..=100).step_by(10).map(|percent| Entry {
+            key: craft::keymap::CommandRef::with_params("transparency.set", json!({"opacity": percent})).key(),
+            label: format!("Set Opacity to {percent}%"),
+            group: "Object › Opacity".into(),
+            is_tool: false,
+            shows_key: false,
+            english: None,
+        }));
         // Each effect of the Effect menu comes next, by its own key (#3296): see [`snapshot`].
         let mut tail = vec![];
         for (id, label, sc, params) in menus::UI_COMMANDS {
@@ -1246,7 +1254,11 @@ fn options() -> Options {
     Options::default().with(|o| {
         o.area_tabs = true;
         o.own_areas = true;
-        o.areas = vec![Area::new("tools", "Tools", is_app_tool), Area::new("menu", MENU_COMMANDS, |def| !is_tool(def))];
+        o.areas = vec![
+            Area::new("tools", "Tools", is_app_tool),
+            // VectorCraft has no painting-tool opacity commands. Leave their saved bindings in the set.
+            Area::new("menu", MENU_COMMANDS, |def| !is_tool(def) && !def.command.id.starts_with("toolOpacity.opacity_")),
+        ];
         o.summary = false;
         o.accept = Some(Box::new(accept));
         o.import_formats = vec![Format::new("kys", "Shortcut set", &["kys"]), Format::new("json", "VectorCraft shortcut set", &["json"])];
@@ -2418,6 +2430,26 @@ mod tests {
         let want: Vec<String> = entries().iter().filter(|e| e.is_tool).map(|e| command_of(&e.key).key()).collect();
         assert_eq!(listed.iter().collect::<HashSet<_>>(), want.iter().collect::<HashSet<_>>());
         assert_eq!(listed.len(), want.len(), "each tool is listed once");
+    }
+
+    #[test]
+    fn the_menu_shortcut_area_lists_object_opacity_instead_of_painting_opacity() {
+        let (mut app, ctx) = app();
+        open(&mut app);
+        dialog_pass(&mut app, &ctx);
+        dialog_pass(&mut app, &ctx);
+        let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
+        let options = options();
+        let menu = options.areas.iter().find(|area| area.id == "menu").expect("the Menu Commands area");
+        let visible: Vec<_> = keymap.catalog().iter().filter(|def| (menu.rows)(def)).collect();
+        assert!(visible.iter().all(|def| !def.command.id.starts_with("toolOpacity.opacity_")));
+        let opacity: Vec<_> =
+            visible.into_iter().filter(|def| def.command.id == "transparency.set" && def.command.params.get("opacity").is_some()).collect();
+        assert_eq!(opacity.len(), 10);
+        for (def, percent) in opacity.into_iter().zip((10..=100).step_by(10)) {
+            assert_eq!(def.command.params, json!({"opacity": percent}));
+            assert!(keymap.default_bindings(&def.command).is_empty(), "{} is opt-in", def.label);
+        }
     }
 
     /// An open dialog lists a live-effect plug-in installed while it is open, with the shortcut its

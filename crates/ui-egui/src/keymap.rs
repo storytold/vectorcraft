@@ -64,6 +64,16 @@ fn command_in(key: &str, effects: &[EffectItem]) -> CommandRef {
     if let Some(id) = key.strip_prefix("plugin:") {
         return CommandRef::with_params("plugin.dialog", json!({ "id": id }));
     }
+    // Opacity entries use the parameterized engine command as their stored key, so each has its own binding.
+    if key.starts_with("transparency.set ")
+        && let Some(command) = CommandRef::parse_key(key)
+        && let Some(percent) = command.params.get("opacity").and_then(Value::as_u64)
+        && (10..=100).contains(&percent)
+        && percent.is_multiple_of(10)
+        && command.params.as_object().is_some_and(|params| params.len() == 1)
+    {
+        return command;
+    }
     // Tab's and Shift+Tab's panels toggles are the framework's chrome commands: only their chords toggle the panels
     // instead of moving focus.
     if let Some((_, chrome)) = CHROME.iter().find(|(entry, _)| *entry == key) {
