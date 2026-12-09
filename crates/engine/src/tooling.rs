@@ -1558,6 +1558,11 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
     }
 
+    /// Area-frame corner picks held by Direct Selection, for the canvas widget display.
+    pub fn frame_corner_picks(&self) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        self.active().map_or_else(Vec::new, |st| self.tool.frame_corner_picks((st.uid, st.revision)))
+    }
+
     pub fn overlays(&mut self, view: ViewInfo) -> Vec<Overlay> {
         // The Blend tool's first pick is not marked after an edit that dropped it.
         self.tell_tool_history_moved();

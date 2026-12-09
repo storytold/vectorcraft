@@ -17,7 +17,7 @@ use craft_geom::corners::{Corner, cut_corners};
 use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, BezPath, PathData, Point, Vec2};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use vectorcraft_doc::{Document, LiveCorners, LiveShape, NodeId, NodeKind, Selection};
 
 use crate::{Action, Overlay, PointerEvent, ToolContext};
@@ -54,6 +54,7 @@ struct Widget {
 #[derive(Clone, Debug, PartialEq)]
 struct PathWidgets {
     id: NodeId,
+    radius_scale: f64,
     /// Maps the corners' space into the document (a live rectangle's own; else none).
     xf: Affine,
     /// The widgets that show, picked or not, in anchor order.
@@ -75,6 +76,10 @@ impl PathWidgets {
             return None;
         }
         let node = doc.node(id)?;
+        let radius_scale = match &node.kind {
+            NodeKind::Text(t) => t.xf.determinant().abs().sqrt(),
+            _ => 1.0,
+        };
         let live = match &node.kind {
             NodeKind::Path { live, .. } => live.as_deref(),
             _ => None,
@@ -109,7 +114,7 @@ impl PathWidgets {
                 Widget { corner: *c, radius, drawn, kind: lc.kind(c.index), angle: angle_in(lc.xf, c), at, picked: picked.contains(&c.index) }
             })
             .collect();
-        Some(Self { id, xf: lc.xf, widgets, total: lc.corners.len(), whole })
+        Some(Self { id, radius_scale, xf: lc.xf, widgets, total: lc.corners.len(), whole })
     }
 
     /// The corners whose widgets show: anchor indices of the path's uncut outline.
@@ -144,7 +149,7 @@ pub struct CornerWidgets {
 }
 
 impl CornerWidgets {
-    fn with_frame_picks(mut self, doc: &Document, frames: &[(NodeId, Vec<(usize, usize)>)]) -> Self {
+    pub fn with_frame_picks(mut self, doc: &Document, frames: &[(NodeId, Vec<(usize, usize)>)]) -> Self {
         for path in &mut self.paths {
             let Some((_, refs)) = frames.iter().find(|(id, _)| *id == path.id) else { continue };
             let Some(lc) = doc.node(path.id).filter(|n| crate::select::is_area_type(n)).and_then(LiveCorners::of) else { continue };
@@ -384,7 +389,9 @@ pub struct CornerDrag {
     at: Point,
     /// Direct Selection: what a click (no drag) on the pressed widget selects.
     click: Option<CornerClick>,
-    frame_click: Option<(NodeId, BTreeSet<usize>)>,
+    frame_click: Option<(NodeId, BTreeSet<(usize, usize)>)>,
+    frame_initial: BTreeMap<NodeId, BTreeSet<(usize, usize)>>,
+    frame_sources: BTreeMap<NodeId, BTreeSet<usize>>,
     /// The pressed widget's corner was not picked: the press adds it to the edit.
     unpicked: bool,
     /// The corner kind the Up and Down arrows picked during the drag, which it sets with the
@@ -415,6 +422,15 @@ enum ClickMode {
     ToggleWhole,
 }
 
+fn selected_frame_refs(cx: &ToolContext, frames: &[(NodeId, Vec<(usize, usize)>)], id: NodeId, lc: &LiveCorners<'_>) -> BTreeSet<(usize, usize)> {
+    frames
+        .iter()
+        .find(|(frame_id, _)| *frame_id == id)
+        .map(|(_, refs)| refs.iter().copied().collect())
+        .or_else(|| cx.selection.partial(id).cloned())
+        .unwrap_or_else(|| lc.sources().iter().enumerate().flat_map(|(si, refs)| (0..refs.len()).map(move |ai| (si, ai))).collect())
+}
+
 impl CornerDrag {
     /// The drag has left the click: the corner radius is changing.
     pub fn adjusting(&self) -> bool {
@@ -442,25 +458,20 @@ impl CornerDrag {
         let (mut widgets, p) = (CornerWidgets::for_tool(cx, any_path)?.with_frame_picks(cx.doc, frames), ev.pos);
         let widget = widgets.hit(p, cx.tol(5.0))?;
         let (radius, unpicked) = widgets.widget(widget.0, widget.1).map(|w| (w.radius, !w.picked))?;
-        let radius_scale = widgets
-            .paths
-            .get(widget.0)
-            .and_then(|path| cx.doc.node(path.id))
-            .and_then(|node| match &node.kind {
-                NodeKind::Text(t) => Some(t.xf.determinant().abs().sqrt()),
-                _ => None,
-            })
-            .unwrap_or(1.0);
+        let radius_scale = widgets.paths.get(widget.0)?.radius_scale;
         let frame_click = widgets.paths.get(widget.0).and_then(|path| {
-            cx.doc.node(path.id).filter(|n| crate::select::is_area_type(n))?;
+            let lc = cx.doc.node(path.id).filter(|n| crate::select::is_area_type(n)).and_then(LiveCorners::of)?;
             let corner = path.widgets.get(widget.1)?.corner.index;
-            let mut picked: BTreeSet<_> = path.edited().into_iter().collect();
+            let mut picked = selected_frame_refs(cx, frames, path.id, &lc);
+            let corner_refs = lc.anchors_of(&[corner].into());
             if ev.mods.shift {
-                if !picked.insert(corner) {
-                    picked.remove(&corner);
+                if corner_refs.is_subset(&picked) {
+                    picked.retain(|r| !corner_refs.contains(r));
+                } else {
+                    picked.extend(corner_refs);
                 }
             } else if path.whole || unpicked {
-                picked = [corner].into();
+                picked = corner_refs;
             }
             Some((path.id, picked))
         });
@@ -505,6 +516,16 @@ impl CornerDrag {
         if let Some(w) = widgets.paths.get_mut(widget.0).and_then(|path| path.widgets.get_mut(widget.1)) {
             w.picked = true;
         }
+        let mut frame_initial = BTreeMap::new();
+        let mut frame_sources = BTreeMap::new();
+        for path in &widgets.paths {
+            let Some(lc) = cx.doc.node(path.id).filter(|n| crate::select::is_area_type(n)).and_then(LiveCorners::of) else { continue };
+            let refs = selected_frame_refs(cx, frames, path.id, &lc);
+            let mut sources: BTreeSet<_> = refs.iter().filter_map(|(si, ai)| lc.sources().get(*si)?.get(*ai).copied()).collect();
+            sources.extend(path.edited());
+            frame_initial.insert(path.id, refs);
+            frame_sources.insert(path.id, sources);
+        }
         let outlines = widgets
             .paths
             .iter()
@@ -529,6 +550,8 @@ impl CornerDrag {
             at: p,
             click,
             frame_click,
+            frame_initial,
+            frame_sources,
             unpicked,
             kind: None,
         })
@@ -560,14 +583,15 @@ impl CornerDrag {
     fn corners_at_limit(&self) -> BezPath {
         let mut out = BezPath::new();
         for (n, (shown, o)) in self.widgets.paths.iter().zip(&self.outlines).enumerate() {
+            let radius = self.radius * self.radius_scale / shown.radius_scale;
             let shown: Vec<&Widget> = shown.widgets.iter().filter(|w| w.picked).collect();
             let mut radii = o.radii.clone();
             for w in &shown {
                 if let Some(r) = radii.get_mut(w.corner.index) {
-                    *r = self.radius;
+                    *r = radius;
                 }
             }
-            let full = |k: &usize| shown.iter().any(|w| w.corner.index == *k && self.radius >= self.max_radius(n, &w.corner) - 1e-9);
+            let full = |k: &usize| shown.iter().any(|w| w.corner.index == *k && radius >= self.max_radius(n, &w.corner) - 1e-9);
             let (path, sources) = cut_corners(&o.base, &radii, &o.kinds);
             for (sp, from) in path.transformed(o.xf).subpaths.iter().zip(&sources) {
                 // A corner's cut is the segment between its two anchors (the last one, for a
@@ -647,13 +671,29 @@ impl CornerDrag {
             .filter_map(|path| {
                 let node = doc.node(path.id).filter(|n| crate::select::is_area_type(n))?;
                 let lc = LiveCorners::of(node)?;
-                let picked = if !self.began && !self.alt {
-                    self.frame_click.as_ref().filter(|(id, _)| *id == path.id).map(|(_, picked)| picked.clone())
+                let refs = if !self.began && !self.alt {
+                    self.frame_click
+                        .as_ref()
+                        .filter(|(id, _)| *id == path.id)
+                        .map(|(_, refs)| refs.clone())
+                        .or_else(|| self.frame_initial.get(&path.id).cloned())
                 } else {
                     None
                 }
-                .unwrap_or_else(|| path.edited().into_iter().collect());
-                Some((path.id, lc.anchors_of(&picked).into_iter().collect()))
+                .unwrap_or_else(|| {
+                    let sources = self.frame_sources.get(&path.id);
+                    lc.sources()
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(si, refs)| {
+                            refs.iter()
+                                .enumerate()
+                                .filter(move |(_, source)| sources.is_some_and(|s| s.contains(source)))
+                                .map(move |(ai, _)| (si, ai))
+                        })
+                        .collect()
+                });
+                Some((path.id, refs.into_iter().collect()))
             })
             .collect()
     }

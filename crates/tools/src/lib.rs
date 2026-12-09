@@ -145,6 +145,10 @@ pub trait Tool: Send {
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
     }
+    /// Area-frame anchors selected inside the tool, for the canvas's corner widgets.
+    fn frame_corner_picks(&self, _revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        vec![]
+    }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
     /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
     /// zoom change)? The host then draws again on the next frame, even when the pointer holds still.

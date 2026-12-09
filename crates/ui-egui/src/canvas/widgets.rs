@@ -129,7 +129,9 @@ fn shown_corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Option<vectorcr
     }
     let st = app.session.active()?;
     let on = app.ui.view.corner_widgets && (direct || app.ui.view.shape_widgets);
-    vectorcraft_tools::corners::CornerWidgets::showing(&st.doc, &st.selection, zoom, direct, on, app.session.prefs.hide_corner_widget_above)
+    let shown =
+        vectorcraft_tools::corners::CornerWidgets::showing(&st.doc, &st.selection, zoom, direct, on, app.session.prefs.hide_corner_widget_above)?;
+    Some(if direct { shown.with_frame_picks(&st.doc, &app.session.frame_corner_picks()) } else { shown })
 }
 
 /// The Live Corners widgets of the picked corners on show, one group per layer color so each draws in its

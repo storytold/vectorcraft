@@ -1439,6 +1439,15 @@ impl Tool for DirectSelectionTool {
             _ => vec![],
         }
     }
+    fn frame_corner_picks(&self, revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        let dragging = matches!(self.state, State::TypeArea { began: true, .. })
+            || matches!(self.state, State::Handle { id, .. } if self.frame.contains_key(&id));
+        if self.group || (!dragging && revision != self.frame_revision) {
+            return vec![];
+        }
+        self.frame.iter().map(|(id, refs)| (*id, refs.iter().copied().collect())).collect()
+    }
+
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         match &self.state {
             State::Marquee { start, cur, .. } => vec![Overlay::Marquee(Rect::from_points(*start, *cur))],
