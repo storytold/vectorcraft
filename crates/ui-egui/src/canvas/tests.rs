@@ -2556,7 +2556,17 @@ fn cached_frames_keep_their_scale() {
         let img = app.canvas.renderer.render_words(&job.doc, job.w, job.h, job.view, &job.opts);
         let expected = job.key.clone();
         completed
-            .send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 1.0, moved: 0, reused: false, view_sized: false })
+            .send(crate::render_worker::Done {
+                key: job.key,
+                doc: job.doc,
+                opts: job.opts,
+                img,
+                ms: 1.0,
+                moved: 0,
+                reused: false,
+                view_sized: false,
+                deferred: false,
+            })
             .unwrap();
         frame(&mut app, size, new_ppp);
         assert_eq!(app.canvas.key.as_ref(), Some(&expected), "the worker's frame arrived");
@@ -2698,7 +2708,7 @@ fn a_pan_fills_the_area() {
     let img = app.canvas.renderer.render_words(&fill_job.doc, fill_job.w, fill_job.h, fill_job.view, &fill_job.opts);
     let (doc, opts) = (fill_job.doc, fill_job.opts);
     fill_completed
-        .send(crate::render_worker::Done { key: fill_job.key, doc, opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false })
+        .send(crate::render_worker::Done { key: fill_job.key, doc, opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false, deferred: false })
         .unwrap();
     let (meshes, pixels) = frame(&mut app);
     assert!(fill_jobs.try_recv().is_err(), "the fill covers the canvas");
@@ -2745,13 +2755,33 @@ fn a_pan_fills_the_area() {
     // That fill finishes after the worker's frame: it is taken and not kept.
     let img = app.canvas.renderer.render_words(&next.doc, next.w, next.h, next.view, &next.opts);
     fill_completed
-        .send(crate::render_worker::Done { key: next.key, doc: next.doc, opts: next.opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false })
+        .send(crate::render_worker::Done {
+            key: next.key,
+            doc: next.doc,
+            opts: next.opts,
+            img,
+            ms: 5.0,
+            moved: 0,
+            reused: false,
+            view_sized: false,
+            deferred: false,
+        })
         .unwrap();
     // The worker's frame arrives: it covers the canvas, and the fill is no longer drawn or kept.
     let img = app.canvas.renderer.render_words(&job.doc, job.w, job.h, job.view, &job.opts);
     let expected = job.key.clone();
     completed
-        .send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 50.0, moved: 0, reused: false, view_sized: false })
+        .send(crate::render_worker::Done {
+            key: job.key,
+            doc: job.doc,
+            opts: job.opts,
+            img,
+            ms: 50.0,
+            moved: 0,
+            reused: false,
+            view_sized: false,
+            deferred: false,
+        })
         .unwrap();
     let (meshes, _) = frame(&mut app);
     assert_eq!(app.canvas.key.as_ref(), Some(&expected), "the worker's frame is shown");
@@ -6325,6 +6355,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            deferred: false,
         })
         .unwrap();
 
@@ -6349,6 +6380,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            deferred: false,
         })
         .unwrap();
 
@@ -6372,6 +6404,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            deferred: false,
         })
         .unwrap();
 
@@ -6395,6 +6428,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            deferred: false,
         })
         .unwrap();
 
@@ -6464,6 +6498,7 @@ fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
         moved: 0,
         reused: false,
         view_sized: false,
+        deferred: false,
     }
 }
 
@@ -6588,9 +6623,19 @@ fn wheel_steps_of_part_of_a_pixel(rulers: bool, scaling: f64) {
             if may {
                 assert!(frame.reused, "each new frame of the pan copies the kept frame's pixels, rulers: {rulers}, UI scaling: {scaling}");
             }
-            let (img, reused) = (frame.img, frame.reused);
-            done.send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 50.0, moved: 0, reused, view_sized: false })
-                .unwrap();
+            let (img, reused, deferred) = (frame.img, frame.reused, frame.deferred);
+            done.send(crate::render_worker::Done {
+                key: job.key,
+                doc: job.doc,
+                opts: job.opts,
+                img,
+                ms: 50.0,
+                moved: 0,
+                reused,
+                view_sized: false,
+                deferred,
+            })
+            .unwrap();
         }
     }
     assert_ne!(app.canvas_view().unwrap().center, start, "the wheel pans the view");
@@ -7385,7 +7430,17 @@ fn a_pan_after_the_settling_frame() {
         let f = render_job(&mut r, &mut kept, &job);
         assert_eq!(f.reused, copies, "{name}");
         let (key, doc, opts, img) = (job.key, job.doc, job.opts, f.img);
-        let done = crate::render_worker::Done { key, doc, opts, img, ms: 40.0, moved: f.moved, reused: f.reused, view_sized: f.view_sized };
+        let done = crate::render_worker::Done {
+            key,
+            doc,
+            opts,
+            img,
+            ms: 40.0,
+            moved: f.moved,
+            reused: f.reused,
+            view_sized: f.view_sized,
+            deferred: f.deferred,
+        };
         done_tx.send(done).unwrap();
     };
     frame(&mut app, 1.0);
@@ -7774,6 +7829,57 @@ fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
     assert!(asks() > before, "once the view is still, the tool gives the cursor again");
 }
 
+/// A worker frame that left stacks of colorized images for a later frame (past its budget for
+/// making their pixels) is not kept for a pan to copy from, and the canvas renders it whole again
+/// once the view is still; that frame makes them.
+#[test]
+fn a_frame_that_left_stacks_for_later_renders_again() {
+    keeping_color_settings(a_frame_that_left_stacks_renders_again);
+}
+
+fn a_frame_that_left_stacks_renders_again() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(crate::testing::two_stacks(), None);
+    app.canvas.worker_started = true;
+    let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp, t: f64| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(t), ..Default::default() };
+        ctx.run_ui(raw, |ui| show(app, ui)).textures_delta.clear();
+    };
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    // Room for the lower stack's pixels (two 400-pixel squares) a frame, not for both stacks'.
+    super::raster::TEST_STACK_BUDGET.with(|b| b.set(400 * 400 * 2));
+    frame(&mut app, 1.0);
+    let job = jobs.try_recv().expect("the canvas asks for a frame");
+    let f = render_job(&mut r, &mut kept, &job);
+    assert!(f.deferred && !f.reused, "room for one stack: the other is left for later");
+    assert!(kept.is_none(), "a frame that left a stack for later is not kept");
+    let done = crate::render_worker::Done {
+        key: job.key,
+        doc: job.doc,
+        opts: job.opts,
+        img: f.img,
+        ms: 40.0,
+        moved: f.moved,
+        reused: f.reused,
+        view_sized: f.view_sized,
+        deferred: f.deferred,
+    };
+    done_tx.send(done).unwrap();
+    frame(&mut app, 1.0);
+    assert!(jobs.try_recv().is_err(), "shown, not asked for again yet");
+    frame(&mut app, 1.0 + STILL_SECS + 0.1);
+    let job = jobs.try_recv().expect("still: the canvas asks for the frame again");
+    let f = render_job(&mut r, &mut kept, &job);
+    super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
+    assert!(!f.reused, "rendered whole");
+    assert!(!f.deferred, "it makes the stack left for later");
+}
+
 /// A physical wheel over the pasteboard uses the point under the cursor. Ctrl instead
 /// scrolls sideways when Zoom with Mouse Wheel is off and the Ctrl-wheel preference is on.
 #[test]
@@ -8015,4 +8121,29 @@ fn a_3d_panel_drag_draws_rendered_3d_at_draft_quality() {
     three_d::send(&mut app, serde_json::Map::new(), Live::Released);
     assert_eq!(drawn(&mut app), (false, false), "after the release");
     assert_eq!(undo_len(&app), history + 1, "the drag is one undo step");
+}
+
+/// With no worker, a frame that left stacks for a later frame renders whole once the view has been
+/// still, though the document didn't change: it is not taken as drawn already.
+#[test]
+fn a_ui_thread_frame_that_left_stacks_for_later_renders_again() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(crate::testing::two_stacks(), None);
+    // No worker: the canvas draws on this thread, with room for the lower stack's pixels (two
+    // 400-pixel squares) a frame, not for both stacks'.
+    app.canvas.worker_started = true;
+    super::raster::TEST_STACK_BUDGET.with(|b| b.set(400 * 400 * 2));
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp, t: f64| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(t), ..Default::default() };
+        ctx.run_ui(raw, |ui| show(app, ui)).textures_delta.clear();
+    };
+    frame(&mut app, 1.0);
+    assert!(app.canvas.renderer.stats.stacks_deferred > 0, "the first frame leaves a stack for later");
+    frame(&mut app, 1.0);
+    frame(&mut app, 1.0 + STILL_SECS + 0.1);
+    frame(&mut app, 1.0 + STILL_SECS + 0.2);
+    super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
+    assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "still: the frame rendered whole made the stack");
 }
