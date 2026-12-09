@@ -11923,6 +11923,65 @@ mod tests {
     }
 
     #[test]
+    fn wall_clock_ignores_stringified_tokens_and_discarded_block_values() {
+        let path = "crates/x/src/tests.rs";
+        let src = concat!(
+            "#[test]\nfn t() {\n",
+            "    let took = start.elapsed();\n",
+            "    let label = stringify!(took);\n",
+            "    assert_eq!(label, expected);\n",
+            "    assert_eq!(stringify!(std::time::Instant::now()), expected);\n",
+            "    let answer = { let _ = std::time::Instant::now(); compute() };\n",
+            "    assert_eq!(answer, 42);\n",
+            "    let value = { let elapsed = start.elapsed(); elapsed };\n",
+            "    assert!(value < LIMIT);\n",
+            "    assert!(start.elapsed() < LIMIT);\n",
+            "}\n",
+        );
+        assert_eq!(wall_clock_lines(path, src), [10, 11]);
+    }
+
+    #[test]
+    fn wall_clock_resolves_imports_in_the_callers_module_and_gates_import_edits() {
+        let path = "crates/x/src/tests.rs";
+        let src = concat!(
+            "use tokio::time;\n",
+            "#[test]\nfn root() { assert_eq!(time::Instant::now(), expected); }\n",
+            "mod nested {\n",
+            "    mod time { pub use std::time::Instant; }\n",
+            "    #[test]\n    fn child() { assert_eq!(time::Instant::now(), expected); }\n",
+            "}\n",
+            "mod alias {\n",
+            "    use std::time as clock;\n",
+            "    #[test]\n    fn child() { assert_eq!(clock::Instant::now(), expected); }\n",
+            "}\n",
+        );
+        assert_eq!(wall_clock_lines(path, src), [6, 10]);
+        let hits = lint_file(path, src, &ctx());
+        let alias = hits.iter().find(|h| h.rule == Rule::WallClock && h.first == 10).unwrap();
+        assert!(touches(alias, Some(&BTreeSet::from([9]))));
+        assert!(!touches(alias, Some(&BTreeSet::from([1]))));
+    }
+
+    #[test]
+    fn wall_clock_recognizes_imported_timeout_aliases_and_wildcard_errors() {
+        let path = "crates/x/src/tests.rs";
+        let src = concat!(
+            "use tokio::time as clock;\n",
+            "#[tokio::test]\nasync fn t() {\n",
+            "    assert!(clock::timeout(D, work()).await.is_err());\n",
+            "    assert!(matches!(rx.recv_timeout(D), Err(_)));\n",
+            "    assert!(matches!(rx.recv_timeout(D), Err(..)));\n",
+            "    assert!(matches!(rx.recv_timeout(D), Err(RecvTimeoutError::Disconnected)));\n",
+            "}\n",
+            "#[tokio::test(start_paused = true)]\nasync fn paused() {\n",
+            "    assert!(clock::timeout(D, work()).await.is_err());\n",
+            "}\n",
+        );
+        assert_eq!(wall_clock_lines(path, src), [4, 5, 6]);
+    }
+
+    #[test]
     fn a_struct_field_label_does_not_read_a_clock_local() {
         let path = "crates/x/src/tests.rs";
         let labeled = concat!(
