@@ -248,12 +248,9 @@ fn group_navigation_leaves_protected_container_members_alone() {
     let layer = layer_node(&mut d, vec![clip, compound]);
     d.layers = vec![Arc::new(layer)];
 
-    for (command, id) in [
-        ("select.insideGroup", clip_id),
-        ("select.insideGroup", compound_id),
-        ("select.parentGroup", masked_id),
-        ("select.parentGroup", part_id),
-    ] {
+    for (command, id) in
+        [("select.insideGroup", clip_id), ("select.insideGroup", compound_id), ("select.parentGroup", masked_id), ("select.parentGroup", part_id)]
+    {
         let mut s = session(d.clone(), None, id);
         s.execute(command, &json!({})).unwrap();
         assert_eq!(selected(&s), [id], "{command}");
