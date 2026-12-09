@@ -10418,7 +10418,8 @@ objects that reach the trim edge (within 0.5 pt) on a side whose bleed is more t
 edge, for example `3 objects reach the trim edge but stop short of the bleed`. The check measures each object on the
 visible layers (a group counts as one) by its visual bounds, strokes included. It measures a clip group or a clipping
 layer by the art inside the clipping path's geometric bounds and by the fill and stroke the clipping path paints
-itself. It leaves out hidden objects, guides, objects at 0% opacity and paths with no fill or stroke. It does not
+itself. It leaves out hidden objects, guides, objects at 0% opacity, paths with no fill or stroke, and fold lines
+that paint no fill (a path whose top stroke has a Packaging Tools role, such as a cut line on the trim edge). It does not
 measure objects with brushed strokes or an opacity mask, area type, type on a path, or groups that hold one of them.
 It leaves out template layers, layers with an opacity mask, and layers that don't print unless `includeNonPrinting` is
 on. The export writes the art and the page boxes unchanged. A page of the

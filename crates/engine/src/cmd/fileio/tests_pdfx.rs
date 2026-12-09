@@ -280,6 +280,23 @@ fn art_that_reaches_the_trim_edge_but_stops_short_of_the_bleed_warns() {
     assert_eq!(short_of_bleed(&mut s), ["1 object reaches the trim edge but stops short of the bleed"]);
 }
 
+/// A cut line on the trim edge shows where the die cuts the page, so the bleed check leaves out a
+/// path whose top stroke carries a fold line role and that paints no fill: a background that fills
+/// the bleed and its cut line don't warn. The same line without the role, or with a fill, counts.
+#[test]
+fn a_fold_line_on_the_trim_edge_is_not_art_short_of_the_bleed() {
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let line = plain_rect(&mut s, [0.0, 0.0, 200.0, 100.0]);
+    s.execute("paint.setFill", &json!({"ids": [line], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [line], "color": "#ff00ff"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1, "a stroke without a role is art");
+    s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    s.execute("paint.setFill", &json!({"ids": [line], "color": "#ff0000"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1, "a fold line that fills is art");
+}
+
 /// No warning for art that already fills the bleed, art inside the trim, a document without a
 /// bleed, art on hidden, non-printing or template layers, a side without a bleed, area type, a
 /// masked object, or a `.ai` save.
