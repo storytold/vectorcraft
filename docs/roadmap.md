@@ -514,3 +514,5 @@ Ordinary Save and Save As keep EPS as EPS, with the chosen page frame, transpare
 > **Text styles status (2026-11-19):** Character Styles and Paragraph Styles panels item context menus (Options…, Duplicate, Delete, Redefine, Clear Overrides) are implemented and covered by headless tests; parity scores and estimates are unchanged.
 
 > **History status (2026-11-20, G12/M14):** History row context menus are implemented with headless snapshot, pending-edit, typing, stepping, clear-history, keyboard menu and document-switch regressions in `panels::history::tests` (#8845). Other G12 work, scores and estimates are unchanged.
+
+**2026-12-09 · macOS Quick Look** — Finder uses the embedded PNG for `.vectorcraft` and legacy `.drawcraft` thumbnails and Space-bar previews when the file has a valid preview (#663). [Packaging and verification](../packaging/macos/quicklook/README.md).

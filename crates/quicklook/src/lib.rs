@@ -1,0 +1,159 @@
+//! Bounded, read-only extraction of embedded previews for Finder's Quick Look extensions.
+//! Both providers use the save's PNG without loading the document.
+
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
+
+use std::io::Read as _;
+use std::path::Path;
+use vectorcraft_format::{FormatError, ReadCaps};
+
+/// Largest file the extensions read (bytes on disk); a larger one keeps the document icon.
+pub const MAX_FILE: u64 = 512 << 20;
+/// Largest side of a thumbnail in pixels, whatever Finder asks for.
+pub const MAX_THUMBNAIL_SIDE: u32 = 2048;
+/// Largest side of an embedded preview the extensions decode (VectorCraft writes at most
+/// [`vectorcraft_format::PREVIEW_MAX`]; other writers may differ).
+pub const MAX_EMBEDDED_SIDE: u32 = 4096;
+/// Most bytes decoding an embedded preview may allocate.
+const MAX_DECODE_ALLOC: u64 = 64 << 20;
+/// What reading a compressed file for its embedded preview may unpack: the JSON, where VectorCraft
+/// keeps the preview, and the data after it when another writer keeps the preview there. Finder
+/// asks for thumbnails of every file it shows, unasked, so these are a quarter of what opening
+/// the document may unpack (`vectorcraft_format::MAX_JSON`, 1 GiB); a file past them keeps its
+/// icon.
+pub const PREVIEW_CAPS: ReadCaps = ReadCaps { json: 256 << 20, blobs: 256 << 20 };
+
+/// Why the extensions have nothing to show for a file (Quick Look then shows its icon).
+#[derive(Debug, thiserror::Error)]
+pub enum QuickLookError {
+    #[error("can't read the file: {0}")]
+    Read(String),
+    #[error("the file is {} MB; Quick Look reads at most {} MB", .0 >> 20, MAX_FILE >> 20)]
+    TooLarge(u64),
+    #[error(transparent)]
+    Format(#[from] FormatError),
+    #[error("the file has no preview")]
+    NoPreview,
+    #[error("the embedded preview can't be read: {0}")]
+    BadPreview(String),
+    #[error("the document shows nothing")]
+    Empty,
+    #[error("internal Quick Look error")]
+    Internal,
+}
+pub type Result<T> = std::result::Result<T, QuickLookError>;
+
+/// Error codes the extensions report to Quick Look (`NSError` codes in their own domain).
+impl QuickLookError {
+    pub fn code(&self) -> isize {
+        match self {
+            Self::Read(_) => 1,
+            Self::TooLarge(_) => 2,
+            Self::Format(FormatError::TooNew(_)) => 3,
+            Self::Format(FormatError::TooBig) => 4,
+            Self::Format(_) => 5,
+            Self::NoPreview => 6,
+            Self::BadPreview(_) => 7,
+            Self::Empty => 8,
+            Self::Internal => 10,
+        }
+    }
+}
+
+/// The file at `path`, refused past `max` bytes (checked on the open file and while reading, so a
+/// file that grows meanwhile is still capped).
+pub fn read_file(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let read_err = |e: std::io::Error| QuickLookError::Read(e.to_string());
+    let f = std::fs::File::open(path).map_err(read_err)?;
+    let metadata = f.metadata().map_err(read_err)?;
+    if !metadata.is_file() {
+        return Err(QuickLookError::Read("not a regular file".into()));
+    }
+    let len = metadata.len();
+    if len > max {
+        return Err(QuickLookError::TooLarge(len));
+    }
+    let capacity = usize::try_from(len).map_err(|_| QuickLookError::TooLarge(len))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).map_err(|e| QuickLookError::Read(e.to_string()))?;
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(read_err)?;
+    let read = bytes.len() as u64;
+    if read > max {
+        return Err(QuickLookError::TooLarge(read));
+    }
+    Ok(bytes)
+}
+
+/// Straight-alpha RGBA8 pixels, row by row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// `width` × `height` fitted into `max_w` × `max_h` (each capped at [`MAX_THUMBNAIL_SIDE`]),
+/// keeping its proportions, at least 1 pixel a side; `None` for an empty size or a bound that
+/// isn't a positive number.
+pub fn fit(width: u32, height: u32, max_w: f64, max_h: f64) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || !(max_w.is_finite() && max_h.is_finite() && max_w >= 1.0 && max_h >= 1.0) {
+        return None;
+    }
+    let cap = f64::from(MAX_THUMBNAIL_SIDE);
+    let (mw, mh) = (max_w.min(cap), max_h.min(cap));
+    let k = (mw / f64::from(width)).min(mh / f64::from(height));
+    let side = |v: u32, m: f64| (f64::from(v) * k).round().clamp(1.0, m) as u32;
+    Some((side(width, mw), side(height, mh)))
+}
+
+/// Finder's thumbnail of a native file: its embedded preview scaled to fit `max_w` × `max_h`
+/// pixels. The document isn't read.
+pub fn thumbnail(bytes: &[u8], max_w: f64, max_h: f64) -> Result<Picture> {
+    let (_, img) = embedded_preview(bytes)?;
+    let (w, h) = fit(img.width(), img.height(), max_w, max_h).ok_or(QuickLookError::Empty)?;
+    let img = if (w, h) == img.dimensions() { img } else { image::imageops::resize(&img, w, h, image::imageops::FilterType::CatmullRom) };
+    Ok(Picture { width: w, height: h, rgba: img.into_raw() })
+}
+
+/// An embedded preview, decoded within [`MAX_EMBEDDED_SIDE`] and a memory cap.
+fn decode_png(png: &[u8]) -> Result<image::RgbaImage> {
+    let bad = |e: image::ImageError| QuickLookError::BadPreview(e.to_string());
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_EMBEDDED_SIDE);
+    limits.max_image_height = Some(MAX_EMBEDDED_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().map_err(bad)?.into_rgba8();
+    if img.width() == 0 || img.height() == 0 {
+        return Err(QuickLookError::Empty);
+    }
+    Ok(img)
+}
+
+/// The saved PNG and its dimensions in pixels, after bounded validation.
+pub struct Preview {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The Space-bar preview of a native file.
+pub fn preview(bytes: &[u8]) -> Result<Preview> {
+    let (png, image) = embedded_preview(bytes)?;
+    let (width, height) = image.dimensions();
+    Ok(Preview { png, width, height })
+}
+
+fn embedded_preview(bytes: &[u8]) -> Result<(Vec<u8>, image::RgbaImage)> {
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(QuickLookError::TooLarge(bytes.len() as u64));
+    }
+    let png = vectorcraft_format::preview_checked_within(bytes, PREVIEW_CAPS)?.ok_or(QuickLookError::NoPreview)?;
+    let image = decode_png(&png)?;
+    Ok((png, image))
+}
+
+#[cfg(test)]
+mod tests;

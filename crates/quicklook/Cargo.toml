@@ -1,0 +1,19 @@
+[package]
+name = "vectorcraft-quicklook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The read path of VectorCraft's macOS Quick Look extensions (apps/vectorcraft-ql): Finder thumbnails and Space-bar previews of .vectorcraft files"
+
+[lints]
+workspace = true
+
+[dependencies]
+vectorcraft-format = { workspace = true }
+image = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+vectorcraft-doc = { workspace = true }
+craft-geom = { workspace = true }
