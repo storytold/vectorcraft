@@ -62,6 +62,31 @@ fn open(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() {
+    let (mut app, log) = app(2, true);
+    for (index, name) in ["Cover", "Inside"].into_iter().enumerate() {
+        app.run("artboard.rename", json!({"index": index, "name": name})).unwrap();
+    }
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "");
+    set(&mut app, "prefix", json!("proof-"));
+    set(&mut app, "name", json!("<name>-####"));
+    set(&mut app, "subfolders", json!(false));
+    try_confirm(&mut app).unwrap();
+    {
+        let log = log.borrow();
+        let [(_, bytes)] = log.as_slice() else { panic!("one download with both artboards") };
+        assert_eq!(zip_names(bytes), ["proof-Cover-0001.png", "proof-Inside-0002.png"]);
+    }
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "<name>-####");
+    set(&mut app, "name", json!(""));
+    try_confirm(&mut app).unwrap();
+    let log = log.borrow();
+    assert_eq!(zip_names(&log.last().unwrap().1), ["proof-Cover.png", "proof-Inside.png"]);
+}
+
+#[test]
 fn the_first_artboard_is_clickable_on_open_in_a_short_web_viewport() {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 

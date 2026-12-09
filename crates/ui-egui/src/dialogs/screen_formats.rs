@@ -30,7 +30,7 @@ use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
 
-use super::export_for_screens::{drop_unread_screen_settings, editable_row, folders};
+use super::export_for_screens::{NAMING_KEYS, drop_unread_screen_settings, editable_row, folders};
 use super::{form, png_options, svg_options};
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
@@ -286,6 +286,14 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
             settings.insert("formats".into(), fields.get("formats").cloned().unwrap_or(json!([])));
             settings.insert("settings".into(), fields.get("settings").cloned().unwrap_or(json!({})));
             settings.insert("prefix".into(), json!(text(fields, "prefix")));
+            if fields.contains_key("name") {
+                for key in NAMING_KEYS {
+                    match fields.get(key) {
+                        Some(value) => _ = settings.insert(key.into(), value.clone()),
+                        None => _ = settings.remove(key),
+                    }
+                }
+            }
             settings.insert("folders".into(), json!(folders(fields)));
             for key in ["includeBleed", "includeArtboardFill"] {
                 settings.insert(key.into(), json!(flag(fields, key)));
@@ -344,6 +352,13 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) {
     }
     if let Some(prefix) = st["prefix"].as_str() {
         fields.insert("prefix".into(), json!(prefix));
+    }
+    if fields.contains_key("name") {
+        for key in NAMING_KEYS {
+            if let Some(value) = st.get(key) {
+                fields.insert(key.into(), value.clone());
+            }
+        }
     }
     for key in ["includeBleed", "includeArtboardFill"] {
         if let Some(b) = st[key].as_bool() {
