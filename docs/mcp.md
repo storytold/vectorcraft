@@ -11867,7 +11867,9 @@ selected the key clears the selected objects as usual (`edit.clear`). The Puppet
 same way. With the Width tool, `press_key` Escape deselects the selected width points (`handledBy: "tool"`) and
 leaves the document and its undo history as they were.
 A compound path's stroke is the compound's: width point commands given one of its members edit the compound's
-profile, which runs along every subpath (the Width tool shows each subpath's points).
+profile, which runs along every subpath (the Width tool shows each subpath's points). An Alt+Shift-click
+(`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
+stroke's current width in one undo step without opening Width Point Edit.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn
@@ -17990,6 +17992,15 @@ outline.
 ```json
 {"name":"run_command","arguments":{"command":"shapeBuilder.copyRegion","params":{"point":[50,70],"gap":3}}}
 ```
+
+The Select by Path tool (`selectByPath`, in the Lasso tool's group) selects objects crossed by a freehand trail: a drag
+selects every object it touches (`select.set`), a click selects the front-most object under the pointer, `mods.shift`
+toggles (`select.toggle`), `mods.alt` removes (`select.remove`), `mods.alt` with `mods.shift` adds (`select.add`), and
+Escape cancels the drag. Select by Path Tool Options (`tool.options {tool: "selectByPath"}`, double-clicking the tool,
+or pressing Enter while it is active; dialog `selectByPathOptions`), `tool.setOption {tool: "selectByPath", values}` and
+the Control bar's Ignore Fill Areas checkbox set `ignoreFillAreas` (off by default, saved with the preferences): when on,
+drags and clicks hit outlines and painted strokes and ignore filled interiors (non-boolean values return an error and
+change nothing).
 
 ## Perspective grid
 
