@@ -2051,6 +2051,36 @@ fn a_file_picked_in_a_dialog_automation_opened_stays_automations() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Files picked together in the File › Open dialog automation opened stay automation's while they
+/// wait their turn: the second plug-in, opened after the first one's question is answered, asks a
+/// question that can't be approved either (#11373).
+#[test]
+fn files_picked_together_in_a_dialog_automation_opened_stay_automations() {
+    use super::plugins::waiting;
+    let base = std::env::temp_dir().join(format!("vc-ui-approval-picked-many-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let (first, second) = ("test.ui.approval.many.first", "test.ui.approval.many.second");
+    let (one, two) = (base.join("first.wasm"), base.join("second.wasm"));
+    std::fs::write(&one, approval_module(first).0).unwrap();
+    std::fs::write(&two, approval_module(second).0).unwrap();
+    let services = Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), services).with_control(rx);
+    let picker = super::picks::scripted(&mut app);
+    let ctx = app.ui_ctx.clone().expect("the picker's window");
+    let r = request(&mut app, &tx, "ui.menu.invoke", json!({"command": "file.open", "params": {}}));
+    assert!(app.file_dialog_open(), "{r}");
+    picker.answer(&[&s(one.clone()), &s(two.clone())]);
+    super::picks::poll(&mut app, &ctx);
+    assert!(waiting(&app, first) && !waiting(&app, second), "the second file waits for the first one's question");
+    assert_eq!(app.opening.queued.len(), 1);
+    assert_eq!(request(&mut app, &tx, "ui.dialog.cancel", json!({}))["ok"], true);
+    crate::opening::poll(&mut app);
+    assert!(waiting(&app, second), "{:?}", app.ui.status);
+    assert_eq!(install_origin(&app), Some(InstallOrigin::Automation), "the file that waited is still automation's");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A `.wasm` that a control request opens by path (`app.open`) asks a question that can't be
 /// approved; one the person opens can be.
 #[test]

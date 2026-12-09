@@ -145,6 +145,25 @@ pub(crate) fn open_ready(app: &mut VectorcraftApp) {
     poll(app);
 }
 
+/// Files picked together and read off the UI thread are read one at a time, the next once the one
+/// before it has opened, so they open in the order picked (#11373).
+#[test]
+fn files_picked_together_are_read_and_opened_in_turn() {
+    with_threads(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let bytes = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+        app.services.read = Some(Box::new(move |_: &str| Ok(bytes.clone())));
+        queue(&mut app, [("/art/first.vectorcraft".to_string(), None), ("/art/second.vectorcraft".to_string(), None)]);
+        assert_eq!(app.opening.pending.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/art/first.vectorcraft"]);
+        assert_eq!(app.opening.queued.len(), 1, "the second file waits while the first is read");
+        open_ready(&mut app);
+        assert_eq!(app.opening.pending.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/art/second.vectorcraft"]);
+        open_ready(&mut app);
+        let paths: Vec<Option<String>> = app.session.documents().iter().map(|d| d.path.clone()).collect();
+        assert_eq!(paths, [Some("/art/first.vectorcraft".to_string()), Some("/art/second.vectorcraft".to_string())]);
+    });
+}
+
 fn install_importer(app: &mut VectorcraftApp, src: &str) {
     let wasm = wat::parse_str(src).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();

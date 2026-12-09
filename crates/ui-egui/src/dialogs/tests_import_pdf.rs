@@ -781,3 +781,24 @@ fn a_page_the_field_refuses_on_tab_places_the_page_it_restores() {
     let (_, bounds) = placed(&panel.app());
     assert_eq!((bounds.width(), bounds.height()), (100.0, 100.0), "the first page is placed");
 }
+
+/// Two multi-page PDFs picked together in File › Open ask for their pages one at a time: the second
+/// file's Import PDF dialog opens once the first one's OK has opened it, and both files open (#11373).
+#[test]
+fn pdfs_picked_together_ask_for_their_pages_in_turn() {
+    let mut app = app();
+    app.services.read = Some(Box::new(|_: &str| Ok(three_pages())));
+    let picker = crate::tests::picks::scripted(&mut app);
+    crate::tests::picks::asks(&mut app, "file.open");
+    picker.answer(&["/art/one.pdf", "/art/two.pdf"]);
+    let ui = ctx(&app);
+    crate::tests::picks::poll(&mut app, &ui);
+    assert!(is_open(&app), "the first file asks for its pages");
+    assert_eq!(app.opening.queued.len(), 1, "the second file waits for the first one's answer");
+    confirm(&mut app).unwrap();
+    crate::opening::poll(&mut app);
+    assert!(is_open(&app), "the second file asks once the first opened");
+    confirm(&mut app).unwrap();
+    let paths: Vec<Option<String>> = app.session.documents().iter().map(|d| d.path.clone()).collect();
+    assert_eq!(paths[1..], [Some("/art/one.pdf".to_string()), Some("/art/two.pdf".to_string())]);
+}

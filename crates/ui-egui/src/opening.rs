@@ -103,6 +103,49 @@ pub struct Opening {
     /// Open documents asked for again while the active one couldn't change: their tabs come to
     /// the front once it can ([`may_switch`]), each in the file access scope it was asked in.
     pub activate: Vec<(String, ScopeHandle)>,
+    /// Files picked together, waiting to open one at a time ([`open_queued`]).
+    pub queued: Vec<Queued>,
+}
+
+/// A file picked with others that waits for the one before it ([`open_queued`]).
+pub struct Queued {
+    /// The file's path, or its name when `bytes` holds its contents.
+    name: String,
+    /// The contents the browser's picker read, else `None`: the file is read from `name`.
+    bytes: Option<Vec<u8>>,
+    /// The automation roots in force where the pick was asked.
+    scope: ScopeHandle,
+    /// Automation asked for the pick ([`VectorcraftApp::automation_asked`]): the file opens as
+    /// automation's, so a plug-in among the files asks a question no one can approve.
+    automated: bool,
+}
+
+/// Queues `files` (paths, or names with the contents the browser read) to open in order
+/// ([`open_queued`]), in the caller's file access scope and as the caller's request (a person's or
+/// automation's), and opens those that may open now.
+pub(crate) fn queue(app: &mut VectorcraftApp, files: impl IntoIterator<Item = (String, Option<Vec<u8>>)>) {
+    let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
+    app.opening.queued.extend(files.into_iter().map(|(name, bytes)| Queued { name, bytes, scope: scope.clone(), automated }));
+    open_queued(app);
+}
+
+/// Opens the queued files in order, each once the file before it has opened: no file is being
+/// read or converted, and no dialog asks anything ([`may_switch`]). A question an open asks
+/// (Import PDF, an importer's options, missing fonts) is answered or cancelled before the next
+/// file opens, since a second question of the same kind would replace it. A failure is reported
+/// for its own file, and the rest still open.
+pub(crate) fn open_queued(app: &mut VectorcraftApp) {
+    while !app.opening.queued.is_empty() && app.opening.pending.is_empty() && app.opening.converting.is_empty() && may_switch(app) {
+        let Queued { name, bytes, scope, automated } = app.opening.queued.remove(0);
+        scope.run(|| {
+            crate::file_asks::as_automated(app, automated, |app| match bytes {
+                Some(bytes) => crate::io::open_bytes_reporting(app, &name, &bytes),
+                None => {
+                    let _ = crate::io::open_reporting(app, &name);
+                }
+            })
+        });
+    }
 }
 
 /// Is a long operation running that should show the busy cursor and status spinner (background
@@ -341,14 +384,18 @@ pub fn poll(app: &mut VectorcraftApp) {
             return;
         }
     }
+    // The next of the files picked together, once the one before it has opened.
+    open_queued(app);
 }
 
-/// The progress window's Cancel: the files being read don't open, and the DWG drawings being
-/// converted don't open or place. An importer plug-in stops between two slices of its budget; a
-/// built-in reader or a conversion finishes and the result is dropped → `{cancelled: n}`.
+/// The progress window's Cancel: the files being read, and the files picked with them that wait
+/// their turn ([`queue`]), don't open, and the DWG drawings being converted don't open or place.
+/// An importer plug-in stops between two slices of its budget; a built-in reader or a conversion
+/// finishes and the result is dropped → `{cancelled: n}`.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let cancelled = std::mem::take(&mut app.opening.pending);
     let converting = std::mem::take(&mut app.opening.converting);
+    let queued = std::mem::take(&mut app.opening.queued).len();
     for p in &cancelled {
         p.token.cancel();
     }
@@ -358,7 +405,7 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
             app.ui.status.clear();
         }
     }
-    json!({ "cancelled": cancelled.len() + converting.len() })
+    json!({ "cancelled": cancelled.len() + converting.len() + queued })
 }
 
 /// Can a file being read, or a DWG drawing being converted, be cancelled?
@@ -391,7 +438,8 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
     let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started));
     let waiting: Vec<(&String, f64)> = pending.chain(converting).collect();
     let &(label, started) = waiting.first()?;
-    let more = waiting.len() - 1;
+    // The files picked with it that wait their turn are counted too.
+    let more = waiting.len() - 1 + app.opening.queued.len();
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(label)),
         step: tl!("Reading the file…").to_string(),

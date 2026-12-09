@@ -3,7 +3,7 @@ use vectorcraft_plugins::permissions;
 
 use std::path::Path;
 
-use craft::host::{PickRequest, Picked};
+use craft::host::{PickKind, PickRequest, Picked};
 use craft::platform::open::same_file;
 
 use super::save::{notes_of, show_with_notes, suggested};
@@ -246,21 +246,33 @@ fn ask_open(
     owner: Owner,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    ask_open_many(app, request, owner, move |app, mut paths| then(app, paths.swap_remove(0)))
+}
+
+/// [`ask_open`] for a picker that may answer several files: `then` gets every picked path, at
+/// least one, in the order the picker gave them.
+fn ask_open_many(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Vec<String>) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
     if app.file_dialog_open() {
         return Err(file_asks::busy().into());
     }
     Ok(file_asks::ask(app, request, owner, move |app, picked| match picked {
         Picked::Contents(files) => {
-            for (name, bytes) in &files {
-                open_bytes_reporting(app, name, bytes);
+            match files.as_slice() {
+                [(name, bytes)] => open_bytes_reporting(app, name, bytes),
+                _ => crate::opening::queue(app, files.into_iter().map(|(name, bytes)| (name, Some(bytes)))),
             }
             Ok(Value::Null)
         }
         Picked::Failed(error) => Err(error),
-        picked => match picked.first_path() {
-            Some(path) => then(app, path.to_string_lossy().into_owned()),
-            None => Err("cancelled".into()),
-        },
+        picked => {
+            let paths: Vec<String> = picked.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            if paths.is_empty() { Err("cancelled".into()) } else { then(app, paths) }
+        }
     }))
 }
 
@@ -439,12 +451,24 @@ fn open_dialog_folder(app: &VectorcraftApp) -> Option<String> {
     app.ui.recent_files.iter().find_map(|p| fileio::dialog_folder(p)).or_else(|| suggested(app, "").1)
 }
 
-/// File → Open…: `{pending: "fileDialog"}` while its picker is open.
+/// File → Open…: `{pending: "fileDialog"}` while its picker is open. The picker takes several
+/// files at once (#11373), and each opens in its own tab, in the order picked; a file that can't
+/// be opened is reported and the others still open.
 pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     // The picker lists the extensions of the importer plug-ins the launch is still loading too.
     app.session.finish_plugin_loads();
-    let request = open_request("document", open_dialog_folder(app), fileio::open_filters());
-    ask_open(app, request, Owner::Free, |app, path| open_reporting(app, &path))
+    let request = PickRequest { kind: PickKind::OpenMany, ..open_request("document", open_dialog_folder(app), fileio::open_filters()) };
+    ask_open_many(app, request, Owner::Free, open_each_reporting)
+}
+
+/// [`open_reporting`] for the one file of `paths` → its result; several are queued to open in
+/// turn ([`crate::opening::queue`]) → null, each failure reported for its own file.
+fn open_each_reporting(app: &mut VectorcraftApp, paths: Vec<String>) -> Result<Value, String> {
+    if let [path] = paths.as_slice() {
+        return open_reporting(app, path);
+    }
+    crate::opening::queue(app, paths.into_iter().map(|path| (path, None)));
+    Ok(Value::Null)
 }
 
 /// File › Open With: opens the file `p` names (`path`), else one picked among the files with the
