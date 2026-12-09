@@ -947,6 +947,41 @@ mod tests {
     }
 
     #[test]
+    fn failed_document_assignment_recovers_at_a_frame_boundary() {
+        const CHILD: &str = "VC_COLOR_DOCUMENT_RECOVERY_CHILD";
+        const TEST: &str = "cms::installed::tests::failed_document_assignment_recovers_at_a_frame_boundary";
+        if std::env::var_os(CHILD).is_none() {
+            // The active color context is process-wide, including outside the installed tests.
+            let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", TEST]).env(CHILD, "1").output().unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        let f = Folders::new("document-recovery");
+        let name = "Test Front Document RGB";
+        let path = f.dir.join("screen.icc");
+        let bytes = described(cms::DISPLAY_P3, name);
+        std::fs::write(&path, &bytes).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        assert_eq!(names(&rescan()), [(name, ProfileKind::Rgb)]);
+        std::fs::remove_file(&path).unwrap();
+
+        let working = cms::working_settings();
+        cms::use_document_profiles(Some(name), None);
+        let before = cms::active();
+        assert_eq!(before.settings(), &working);
+
+        std::fs::write(&path, bytes).unwrap();
+        set_listing_age(FRESH);
+        refresh_failed();
+        let after = cms::active();
+        cms::use_document_profiles(None, None);
+        assert_eq!(after.settings().rgb, name);
+        assert_eq!(after.settings().cmyk, working.cmyk);
+        assert_ne!(before.rgb_to_srgb([0.6, 0.3, 0.2]), after.rgb_to_srgb([0.6, 0.3, 0.2]));
+    }
+
+    #[test]
     fn failed_proof_recovers_at_a_frame_boundary_without_an_explicit_scan() {
         let f = Folders::new("proof-redraw");
         let name = "Test Redraw CMYK";

@@ -1365,7 +1365,14 @@ impl CmykLut {
 
 // ---------- the active (process-wide) settings ----------
 
-static ACTIVE: RwLock<Option<Arc<Cms>>> = RwLock::new(None);
+#[derive(Clone)]
+struct ActiveCms {
+    cms: Arc<Cms>,
+    /// The front document's assignments, including profiles currently using a fallback.
+    requested: [Option<String>; 2],
+}
+
+static ACTIVE: RwLock<Option<ActiveCms>> = RwLock::new(None);
 static WORKING: RwLock<Option<Arc<Cms>>> = RwLock::new(None);
 static RGB_IS_SRGB: AtomicBool = AtomicBool::new(true);
 static CMYK_IS_DEVICE: AtomicBool = AtomicBool::new(false);
@@ -1396,13 +1403,26 @@ pub fn active() -> Arc<Cms> {
 /// The active settings of the process, as [`use_document_profiles`] or [`set_active`] last put them
 /// in place.
 fn installed() -> Arc<Cms> {
-    let previous = { ACTIVE.read().unwrap_or_else(|e| e.into_inner()).clone() };
-    let old = previous.unwrap_or_else(|| ACTIVE.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| Arc::new(Cms::default())).clone());
-    if old.generation == profiles_generation() {
-        return old;
+    let previous = {
+        let active = ACTIVE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = active.as_ref().filter(|current| current.cms.generation == profiles_generation()) {
+            return current.cms.clone();
+        }
+        active.clone()
+    };
+    let old = previous.unwrap_or_else(|| {
+        ACTIVE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(|| ActiveCms { cms: Arc::new(Cms::default()), requested: [None, None] })
+            .clone()
+    });
+    if old.cms.generation == profiles_generation() {
+        return old.cms;
     }
     let working = installed_working();
-    let settings = document_settings(&working.settings, Some(&old.settings.rgb), Some(&old.settings.cmyk));
+    let [rgb, cmyk] = old.requested.each_ref().map(|name| name.as_deref());
+    let settings = document_settings(&working.settings, rgb, cmyk);
     let next = if settings == working.settings {
         working
     } else {
@@ -1415,12 +1435,12 @@ fn installed() -> Arc<Cms> {
         }
     };
     let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
-    if active.as_ref().is_some_and(|c| Arc::ptr_eq(c, &old)) {
+    if let Some(current) = active.as_mut().filter(|current| Arc::ptr_eq(&current.cms, &old.cms) && current.requested == old.requested) {
         RGB_IS_SRGB.store(next.rgb_is_srgb(), Ordering::Relaxed);
         CMYK_IS_DEVICE.store(matches!(next.cmyk, CmykSpace::Device), Ordering::Relaxed);
-        *active = Some(next.clone());
+        current.cms = next.clone();
     }
-    active.as_ref().cloned().unwrap_or(next)
+    active.as_ref().map(|current| current.cms.clone()).unwrap_or(next)
 }
 
 pub fn active_settings() -> ColorSettings {
@@ -1484,7 +1504,7 @@ pub fn set_active(settings: &ColorSettings) -> Result<(), CmsError> {
     }
     let cms = Arc::new(Cms::new(settings)?);
     *WORKING.write().unwrap_or_else(|e| e.into_inner()) = Some(cms.clone());
-    install(cms);
+    install(cms, [None, None]);
     Ok(())
 }
 
@@ -1495,18 +1515,24 @@ pub fn set_active(settings: &ColorSettings) -> Result<(), CmsError> {
 pub fn use_document_profiles(rgb: Option<&str>, cmyk: Option<&str>) -> bool {
     let working = installed_working();
     let st = document_settings(&working.settings, rgb, cmyk);
-    if st == installed().settings {
+    let old = installed();
+    let requested = [rgb.map(str::to_owned), cmyk.map(str::to_owned)];
+    if st == old.settings {
+        let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = active.as_mut().filter(|current| Arc::ptr_eq(&current.cms, &old)) {
+            current.requested = requested;
+        }
         return false;
     }
     if st == working.settings {
-        install(working);
+        install(working, requested);
         return true;
     }
     // The working settings were checked when they were set; a working profile removed since then
     // leaves the active settings as they are.
     let Ok(mut cms) = Cms::new(&st) else { return false };
     cms.working = Some(working);
-    install(Arc::new(cms));
+    install(Arc::new(cms), requested);
     true
 }
 
@@ -1579,10 +1605,11 @@ pub fn with_active<R>(cms: Arc<Cms>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn install(cms: Arc<Cms>) {
+fn install(cms: Arc<Cms>, requested: [Option<String>; 2]) {
+    let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
     RGB_IS_SRGB.store(cms.rgb_is_srgb(), Ordering::Relaxed);
     CMYK_IS_DEVICE.store(matches!(cms.cmyk, CmykSpace::Device), Ordering::Relaxed);
-    *ACTIVE.write().unwrap_or_else(|e| e.into_inner()) = Some(cms);
+    *active = Some(ActiveCms { cms, requested });
 }
 
 /// Fast path for [`Color::to_rgb`]: RGB colours need no conversion while the working space is sRGB.
