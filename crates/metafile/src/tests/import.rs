@@ -1,9 +1,9 @@
 //! Metafiles read back: VectorCraft's own EMF and WMF round-trip, hand-built records of other
 //! writers play as they draw, and damaged files fail or import partly without a panic.
 
+use craft_geom::{Affine, Rect, shapes};
 use vectorcraft_color::{Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, Dash, Document, Node, NodeKind, TextObject};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use crate::bytes::Out;
 use crate::tests::*;
@@ -274,7 +274,9 @@ fn hand_built_emf_plays_like_gdi() {
     let lines = &children[1];
     assert_eq!(lines.appearance.items.len(), 1);
     assert!(near(lines.geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 5.0 * mm, 5.0 * mm), 0.01));
-    let NodeKind::Text(t) = &children[2].kind else { panic!("text") };
+    // The background mode starts opaque: the text's cells are filled white behind it.
+    assert_eq!(fill_rgb(&children[2]), Some([255, 255, 255]));
+    let NodeKind::Text(t) = &children[3].kind else { panic!("text") };
     assert_eq!(t.plain_text(), "Hi");
     let st = &t.runs[0].style;
     assert_eq!((st.font_family.as_str(), st.font_style.as_str()), ("Arial", "Bold"));
@@ -312,7 +314,7 @@ fn hand_wmf(w: i16, h: i16, records: &[(u16, Vec<u8>)]) -> Vec<u8> {
     }
     o.u16(1440);
     o.u32(0);
-    let sum = crate::wmf::checksum(&o.0);
+    let sum = o.0.as_chunks::<2>().0.iter().fold(0, |acc, pair| acc ^ u16::from_le_bytes(*pair));
     o.u16(sum);
     o.bytes(&[1, 0, 9, 0, 0, 3]);
     o.bytes(&[0; 12]);
@@ -729,7 +731,8 @@ fn hatched_brushes_fill_with_their_average_color() {
     let p = paths(&back.document);
     assert_eq!(p.len(), 1);
     let [r, g, b] = fill_rgb(&p[0]).unwrap();
-    assert!(b == 255 && r == g && r > 0 && r < 255, "{:?}", [r, g, b]);
+    // The horizontal hatch covers one row in eight of its 8 × 8 tile: 8 blue and 56 white pixels.
+    assert_eq!([r, g, b], [223, 223, 255]);
     // With a transparent background (SETBKMODE 1) the hatch is blue with gaps: a translucent fill.
     let mut records = records;
     records.insert(0, (18, le(&[1])));
@@ -737,7 +740,8 @@ fn hatched_brushes_fill_with_their_average_color() {
     let p = paths(&back.document);
     assert_eq!(fill_rgb(&p[0]), Some([0, 0, 255]));
     let AppearanceItem::Fill(f) = &p[0].appearance.items[0] else { panic!("a fill") };
-    assert!(f.opacity > 0.0 && f.opacity < 1.0, "{}", f.opacity);
+    // One eighth of 255, truncated to 31.
+    assert!((f.opacity - 31.0 / 255.0).abs() < 1e-6, "{}", f.opacity);
 }
 
 #[test]
@@ -885,6 +889,38 @@ fn wmf_font_width_becomes_horizontal_scale() {
 }
 
 #[test]
+fn wmf_text_fills_its_cells_in_the_opaque_background_mode() {
+    // CREATEFONTINDIRECT and SELECTOBJECT: a 0.1 inch em; SETBKCOLOR green; SETBKMODE `mode`
+    // (none when 0); TEXTOUT "Hi" at (720, 360), top aligned.
+    let backgrounds = |mode: i16| {
+        let mut font = le16(&[-144, 0, 0, 0, 400]);
+        font.extend([0u8; 8]);
+        font.extend(b"Source Sans 3".iter().copied().chain(std::iter::repeat_n(0, 19)));
+        let mut text = le16(&[2]);
+        text.extend(b"Hi");
+        text.extend(le16(&[360, 720]));
+        let mut records = vec![(0x02FB, font), (0x012D, le16(&[0])), (0x0201, 0x0000_ff00u32.to_le_bytes().to_vec())];
+        if mode != 0 {
+            records.push((0x0102, le16(&[mode, 0])));
+        }
+        records.push((0x0521, text));
+        paths(&import(&hand_wmf(1440, 1440, &records)).unwrap().document)
+    };
+    let mm = 72.0 / 25.4;
+    // A file that never sets the mode, and one that sets OPAQUE: one green rectangle whose top
+    // is at the reference point and whose left edge is at the start of the text.
+    for mode in [0, 2] {
+        let p = backgrounds(mode);
+        assert_eq!(p.len(), 1, "{mode}");
+        assert_eq!(fill_rgb(&p[0]), Some([0, 255, 0]), "{mode}");
+        let b = p[0].geometric_bounds().unwrap();
+        assert!((b.x0 - 12.7 * mm).abs() < 0.01 && (b.y0 - 6.35 * mm).abs() < 0.01 && b.x1 > b.x0 && b.y1 > b.y0, "{mode}: {b:?}");
+    }
+    // TRANSPARENT: no background.
+    assert!(backgrounds(1).is_empty());
+}
+
+#[test]
 fn a_clip_whose_box_holds_the_picture_still_clips() {
     // A diamond around the middle of the picture, whose box holds the whole frame but which cuts
     // off its corners: BEGINPATH, POLYGON, ENDPATH, SELECTCLIPPATH (RGN_COPY), then a rectangle.
@@ -1001,7 +1037,8 @@ fn clipped_text_is_clipped_to_its_rectangle() {
     let mut font = le(&[2, -1000, 0, 0, 0, 400]);
     font.extend([0, 1, 1, 0, 0, 0, 0, 0]);
     font.extend("Arial".encode_utf16().chain(std::iter::repeat_n(0, 27)).flat_map(u16::to_le_bytes));
-    let mut records = vec![(82, font), (37, le(&[2])), (84, text)];
+    // SETBKMODE TRANSPARENT: no background behind the text.
+    let mut records = vec![(18, le(&[1])), (82, font), (37, le(&[2])), (84, text)];
     let back = import(&hand_emf(5000, 3000, &records)).unwrap();
     let layer = back.document.layers[0].children().unwrap();
     assert_eq!(layer.len(), 1);
@@ -1030,6 +1067,156 @@ fn clipped_text_is_clipped_to_its_rectangle() {
     assert!(matches!(children[1].kind, NodeKind::Text(_)));
 }
 
+/// The layer of an EMF that sets the background color green, the background mode `mode` (none
+/// when 0) and the text alignment `align`, then draws `s` at (`x`, 1500) in `font` with the
+/// advances `dx`.
+fn on_background(mode: i32, align: i32, x: i32, font: Vec<u8>, s: &str, dx: &[i32]) -> Vec<std::sync::Arc<Node>> {
+    let mut records = vec![(25, le(&[0x0000_ff00])), (22, le(&[align])), (82, font), (37, le(&[2])), (84, text_out(x, s, dx))];
+    if mode > 0 {
+        records.insert(0, (18, le(&[mode])));
+    }
+    import(&hand_emf(5000, 3000, &records)).unwrap().document.layers[0].children().unwrap().clone()
+}
+
+#[test]
+fn opaque_backgrounds_fill_behind_the_character_cells() {
+    let mm = 72.0 / 25.4;
+    let aligned = on_background;
+    // TA_BASELINE: the baseline at (10, 15) mm.
+    let drawn = |mode: i32, font: Vec<u8>, s: &str, dx: &[i32]| aligned(mode, 24, 1000, font, s, dx);
+    let opaque = |font: Vec<u8>, s: &str, dx: &[i32]| drawn(2, font, s, dx);
+    // "Hi" with advances of 20 and 10 mm in a 10 mm em: the cells run across the advances, from
+    // the face's usWinAscent above the baseline to its usWinDescent below it, behind the type.
+    let layer = opaque(arial(), "Hi", &[2000, 1000]);
+    assert_eq!(layer.len(), 2);
+    assert_eq!(fill_rgb(&layer[0]), Some([0, 255, 0]));
+    let NodeKind::Text(t) = &layer[1].kind else { panic!("text") };
+    let face = vectorcraft_text::FontDb::global().style_face(&t.runs[0].style).unwrap();
+    let (a, d) = face.win_ascent_descent().unwrap();
+    let em = face.units_per_em();
+    let b = layer[0].geometric_bounds().unwrap();
+    assert!(near(b, Rect::new(10.0 * mm, (15.0 - 10.0 * a / em) * mm, 40.0 * mm, (15.0 + 10.0 * d / em) * mm), 0.01), "{b:?}");
+    // TA_TOP and TA_BOTTOM put the top and the bottom of the cell at the reference point: the
+    // baseline is usWinAscent below it, or usWinDescent above it.
+    for (align, top) in [(0, 15.0), (8, 15.0 - 10.0 * (a + d) / em)] {
+        let layer = aligned(2, align, 1000, arial(), "Hi", &[2000, 1000]);
+        let b = layer[0].geometric_bounds().unwrap();
+        assert!((b.y0 - top * mm).abs() < 0.01 && (b.height() - 10.0 * (a + d) / em * mm).abs() < 0.01, "{align}: {b:?}");
+        let NodeKind::Text(t) = &layer[1].kind else { panic!("text") };
+        let baseline = (t.xf * craft_geom::Point::ZERO).y;
+        assert!((baseline - (top + 10.0 * a / em) * mm).abs() < 0.01, "{align}: {baseline}");
+    }
+    // A leading NUL's advance is filled too: right aligned at 50 mm, "\0Hi" fills from 10 mm.
+    let b = aligned(2, 26, 5000, arial(), "\0Hi", &[1000, 2000, 1000])[0].geometric_bounds().unwrap();
+    assert!((b.x0 - 10.0 * mm).abs() < 0.01 && (b.x1 - 50.0 * mm).abs() < 0.01, "{b:?}");
+    // A positive height is the cell: 10 mm from top to bottom.
+    let mut font = le(&[2, 1000, 0, 0, 0, 400]);
+    font.extend([0; 8]);
+    font.extend("Arial".encode_utf16().chain(std::iter::repeat_n(0, 27)).flat_map(u16::to_le_bytes));
+    let b = opaque(font, "Hi", &[2000, 1000])[0].geometric_bounds().unwrap();
+    assert!((b.height() - 10.0 * mm).abs() < 0.01, "{b:?}");
+    // Without advances the cells run across the glyphs' own advances.
+    let layer = opaque(arial(), "Hi", &[]);
+    let NodeKind::Text(t) = &layer[1].kind else { panic!("text") };
+    let (xs, end) = glyph_xs(t);
+    let b = layer[0].geometric_bounds().unwrap();
+    assert!((b.x0 - xs[0]).abs() < 0.01 && (b.x1 - end).abs() < 0.01, "{b:?} {xs:?} {end}");
+    // Type split where an advance is further than tracking reaches: one background across the
+    // whole line's advances comes before both pieces of type.
+    let layer = opaque(arial(), "Hiy", &[12000, 500, 1000]);
+    let kinds: Vec<bool> = layer.iter().map(|n| matches!(n.kind, NodeKind::Text(_))).collect();
+    assert_eq!(kinds, [false, true, true]);
+    let b = layer[0].geometric_bounds().unwrap();
+    assert!((b.x0 - 10.0 * mm).abs() < 0.01 && (b.x1 - 145.0 * mm).abs() < 0.01, "{b:?}");
+}
+
+#[test]
+fn opaque_backgrounds_reach_as_far_as_the_advances() {
+    let mm = 72.0 / 25.4;
+    let aligned = on_background;
+    // TA_BASELINE: the baseline at (10, 15) mm.
+    let drawn = |mode: i32, font: Vec<u8>, s: &str, dx: &[i32]| aligned(mode, 24, 1000, font, s, dx);
+    let opaque = |font: Vec<u8>, s: &str, dx: &[i32]| drawn(2, font, s, dx);
+    // Two lines: a rectangle behind each, not one block over the space between them.
+    let layer = opaque(arial(), "Hi\nHi", &[]);
+    let NodeKind::Path { path, .. } = &layer[0].kind else { panic!("a path") };
+    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
+    assert_eq!(rects, 2);
+    // Without advances, one line's cells run across its glyphs' advances, trailing spaces
+    // included: right aligned, they run from the "H" to the end of the space after the "i".
+    let layer = aligned(2, 26, 4000, arial(), "Hi ", &[]);
+    let NodeKind::Text(t) = &layer[1].kind else { panic!("text") };
+    let (xs, end) = glyph_xs(t);
+    let b = layer[0].geometric_bounds().unwrap();
+    assert!(xs.len() == 3, "{xs:?} {end}");
+    assert!((b.x0 - xs[0]).abs() < 0.01 && (b.x1 - end).abs() < 0.01, "{b:?} {xs:?} {end}");
+    // Layout aligns a line without its trailing spaces: right aligned at 40 mm, the space after
+    // the "i" runs on past it. On more than one line, the cells also run across the trailing
+    // spaces, as far as on one line.
+    assert!(end > 41.0 * mm, "{end}");
+    let b = aligned(2, 26, 4000, arial(), "Hi \nHi", &[])[0].geometric_bounds().unwrap();
+    assert!((b.x1 - end).abs() < 0.01, "{b:?} {end}");
+    // Leading NULs on a line of their own fill their cells across their advances, before the
+    // next line: from 10 to 30 mm.
+    let layer = opaque(arial(), "\0\nA", &[2000, 0, 1000]);
+    let first = layer[0].geometric_bounds().unwrap();
+    assert!((first.x0 - 10.0 * mm).abs() < 0.01 && (first.x1 - 30.0 * mm).abs() < 0.01, "{first:?}");
+    assert!(matches!(layer[1].kind, NodeKind::Path { .. }) && matches!(layer[2].kind, NodeKind::Text(_)), "{layer:?}");
+    // An underlined line of blanks between two others draws its bar across its glyphs, and its
+    // cells run across the same glyphs.
+    let layer = opaque(font_of("Arial", true), "A\n   \nB", &[]);
+    let (NodeKind::Path { path, .. }, NodeKind::Text(t)) = (&layer[0].kind, &layer[1].kind) else { panic!("a path and type") };
+    let mut rects: Vec<(f64, f64, f64)> = Vec::new();
+    for el in path.to_bezpath().elements() {
+        let p = match el {
+            craft_geom::PathEl::MoveTo(p) => {
+                rects.push((p.x, p.x, p.y));
+                *p
+            }
+            craft_geom::PathEl::LineTo(p) => *p,
+            _ => continue,
+        };
+        if let Some(r) = rects.last_mut() {
+            *r = (r.0.min(p.x), r.1.max(p.x), r.2.min(p.y));
+        }
+    }
+    rects.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let spaces: Vec<(f64, f64)> =
+        laid.glyphs.iter().filter(|g| g.line == 1).map(|g| ((t.xf * g.origin).x, (t.xf * g.origin).x + g.advance)).collect();
+    let (from, to) = spaces.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (x0, x1)| (a.min(*x0), b.max(*x1)));
+    assert!(rects.len() == 3 && (rects[1].0 - from).abs() < 0.01 && (rects[1].1 - to).abs() < 0.01, "{rects:?} {spaces:?}");
+    // NULs whose advances go forward and back again still fill as far as they reach.
+    let layer = opaque(arial(), "\0\0", &[1000, -1000]);
+    assert_eq!(layer.len(), 1);
+    let b = layer[0].geometric_bounds().unwrap();
+    assert!((b.x0 - 10.0 * mm).abs() < 0.01 && (b.x1 - 20.0 * mm).abs() < 0.01, "{b:?}");
+    let b = opaque(arial(), "H\0i", &[3000, -2000, 1000])[0].geometric_bounds().unwrap();
+    assert!((b.x0 - 10.0 * mm).abs() < 0.01 && (b.x1 - 40.0 * mm).abs() < 0.01, "{b:?}");
+    // An advance that goes back: the cells reach as far as the advances go, here to 30 mm.
+    let b = opaque(arial(), "Hi", &[2000, -1000])[0].geometric_bounds().unwrap();
+    assert!((b.x0 - 10.0 * mm).abs() < 0.01 && (b.x1 - 30.0 * mm).abs() < 0.01, "{b:?}");
+    // NULs alone fill across their advances.
+    let layer = opaque(arial(), "\0", &[2000]);
+    assert_eq!(layer.len(), 1);
+    let b = layer[0].geometric_bounds().unwrap();
+    assert!((b.x0 - 10.0 * mm).abs() < 0.01 && (b.x1 - 30.0 * mm).abs() < 0.01, "{b:?}");
+    // Blanks on an opaque background still fill their cells, from the reference point on; on a
+    // transparent one nothing is left.
+    let layer = opaque(arial(), " \t", &[]);
+    assert_eq!(layer.len(), 1);
+    let b = layer[0].geometric_bounds().unwrap();
+    assert!((b.x0 - 10.0 * mm).abs() < 0.01 && b.x1 > 10.0 * mm, "{b:?}");
+    assert!(drawn(1, arial(), " \t", &[]).is_empty());
+    // NULs alone in an underlined font fill their cells and add no type.
+    let layer = opaque(font_of("Arial", true), "\0", &[2000]);
+    assert!(layer.len() == 1 && matches!(layer[0].kind, NodeKind::Path { .. }), "{layer:?}");
+    // A file that never sets the mode draws in the opaque mode a playback starts in.
+    let layer = drawn(0, arial(), "Hi", &[]);
+    assert_eq!(fill_rgb(&layer[0]), Some([0, 255, 0]));
+    assert!(drawn(1, arial(), "Hi", &[]).iter().all(|n| matches!(n.kind, NodeKind::Text(_))));
+}
+
 /// The first text object of `d`.
 fn first_text(d: &Document) -> TextObject {
     all(d)
@@ -1045,7 +1232,7 @@ fn first_text(d: &Document) -> TextObject {
 fn glyph_xs(t: &TextObject) -> (Vec<f64>, f64) {
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     let xs = laid.glyphs.iter().map(|g| (t.xf * g.origin).x).collect();
-    let end = laid.glyphs.last().map_or(0.0, |g| (t.xf * (g.origin + vectorcraft_geom::Vec2::new(g.advance, 0.0))).x);
+    let end = laid.glyphs.last().map_or(0.0, |g| (t.xf * (g.origin + craft_geom::Vec2::new(g.advance, 0.0))).x);
     (xs, end)
 }
 
@@ -1195,8 +1382,8 @@ fn multiline_text_with_advances_aligns_each_line() {
     }
     assert!(drops.iter().all(|d| (d - drops[0]).abs() < 0.01), "{drops:?}");
     // Underlined and left aligned, each line's underline ends with its own advances: no bar runs on
-    // past either line.
-    let records = vec![(82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(1000, "Hi\nHi", &[2000, 1000, 0, 2000, 1000]))];
+    // past either line (on a transparent background, SETBKMODE).
+    let records = vec![(18, le(&[1])), (82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(1000, "Hi\nHi", &[2000, 1000, 0, 2000, 1000]))];
     let back = import(&hand_emf(5000, 3000, &records)).unwrap();
     assert!(all(&back.document).iter().all(|n| !matches!(n.kind, NodeKind::Path { .. })));
     for (align, x, second) in [(6, 2500, [15.0, 30.0]), (2, 4000, [20.0, 35.0])] {
@@ -1254,8 +1441,9 @@ fn wmf_text_is_spaced_by_its_advances() {
 fn split_type_keeps_its_underline_and_right_to_left_order() {
     let mm = 72.0 / 25.4;
     // Underlined "Hiy" with an advance further than tracking reaches after the "H": the bar runs on
-    // from the end of the "H"'s underline to where "iy" starts, at 130 mm.
-    let records = vec![(82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(1000, "Hiy", &[12000, 500, 1000]))];
+    // from the end of the "H"'s underline to where "iy" starts, at 130 mm. The background is
+    // transparent (SETBKMODE) throughout.
+    let records = vec![(18, le(&[1])), (82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(1000, "Hiy", &[12000, 500, 1000]))];
     let back = import(&hand_emf(20000, 3000, &records)).unwrap();
     assert_eq!(texts_at(&back.document), vec![("H".to_string(), vec![10.0]), ("iy".to_string(), vec![130.0, 135.0])]);
     let bars: Vec<Rect> =
@@ -1265,23 +1453,23 @@ fn split_type_keeps_its_underline_and_right_to_left_order() {
     assert!(b.x0 > 10.0 * mm && b.x0 < 130.0 * mm && (b.x1 - 130.0 * mm).abs() < 0.01 && b.height() < 2.0 * mm, "{b:?}");
     // The "H" and the "i" before the split are tracked apart and draw a bar each: only the bar that
     // ends the piece runs on, from the end of the "i" to 130 mm.
-    let records = vec![(82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(1000, "Hiy", &[1000, 12000, 1000]))];
+    let records = vec![(18, le(&[1])), (82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(1000, "Hiy", &[1000, 12000, 1000]))];
     let back = import(&hand_emf(20000, 3000, &records)).unwrap();
     assert_eq!(texts_at(&back.document), vec![("Hi".to_string(), vec![10.0, 20.0]), ("y".to_string(), vec![140.0])]);
     let gaps: Vec<Node> = all(&back.document).into_iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
     assert_eq!(gaps.len(), 1);
     let NodeKind::Path { path, .. } = &gaps[0].kind else { panic!("a path") };
-    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, vectorcraft_geom::PathEl::MoveTo(_))).count();
+    let rects = path.to_bezpath().elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
     assert_eq!(rects, 1);
     let b = gaps[0].geometric_bounds().unwrap();
     assert!(b.x0 > 20.0 * mm && (b.x1 - 140.0 * mm).abs() < 0.01, "{b:?}");
     // Without an underline, nothing but the type.
-    let records = vec![(82, arial()), (37, le(&[2])), (84, text_out(1000, "Hiy", &[12000, 500, 1000]))];
+    let records = vec![(18, le(&[1])), (82, arial()), (37, le(&[2])), (84, text_out(1000, "Hiy", &[12000, 500, 1000]))];
     let back = import(&hand_emf(20000, 3000, &records)).unwrap();
     assert!(all(&back.document).iter().all(|n| !matches!(n.kind, NodeKind::Path { .. })));
     // A last advance further than tracking reaches, right aligned at 140 mm: the "H" and the "i"
     // start at 10 and 20 mm, and the underline runs on from the "i" to 140 mm.
-    let records = vec![(22, le(&[2])), (82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(14000, "Hi", &[1000, 12000]))];
+    let records = vec![(18, le(&[1])), (22, le(&[2])), (82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(14000, "Hi", &[1000, 12000]))];
     let back = import(&hand_emf(20000, 3000, &records)).unwrap();
     assert_eq!(texts_at(&back.document), vec![("Hi".to_string(), vec![10.0, 20.0])]);
     let bars: Vec<Rect> =
@@ -1371,4 +1559,52 @@ fn emf_without_a_frame_is_read_at_its_device_resolution() {
     assert!(near(back.document.artboards[0].rect, Rect::new(0.0, 0.0, 50.0 * mm, 15.0 * mm), 0.01), "{:?}", back.document.artboards[0].rect);
     let p = paths(&back.document);
     assert!(near(p[0].geometric_bounds().unwrap(), Rect::new(10.0 * mm, 5.0 * mm, 20.0 * mm, 7.5 * mm), 0.01), "{:?}", p[0].geometric_bounds());
+}
+
+/// Whether each subpath of each path in `bytes` is closed, in order.
+fn closed_subpaths(bytes: &[u8]) -> Vec<Vec<bool>> {
+    paths(&import(bytes).unwrap().document)
+        .iter()
+        .map(|n| match &n.kind {
+            NodeKind::Path { path, .. } => path.subpaths.iter().map(|s| s.closed).collect(),
+            _ => panic!("a path"),
+        })
+        .collect()
+}
+
+#[test]
+fn filled_ellipses_and_filled_path_figures_come_in_closed() {
+    // A green brush in slot 1, selected; a null pen.
+    let brush = vec![(39, le(&[1, 0, 0x00_ff_00, 0])), (37, le(&[1])), (37, le(&[0x8000_0008u32 as i32]))];
+    // EMR_ELLIPSE.
+    let ellipse = [brush.clone(), vec![(42, le(&[1000, 1000, 2000, 1500]))]].concat();
+    assert_eq!(closed_subpaths(&hand_emf(5000, 3000, &ellipse)), vec![vec![true]]);
+    // EmfPlusFillEllipse with an inline green color, in a dual file.
+    let header = le(&[0xDBC0_1002u32 as i32, 0, 96, 96]);
+    let fill = [le(&[0xFF00_FF00u32 as i32]), le_f32(&[1000.0, 1000.0, 1000.0, 500.0])].concat();
+    let comment = emf_plus(&[(0x4001, 1, header), (0x400E, 0x8000, fill), (0x4002, 0, vec![])]);
+    assert_eq!(closed_subpaths(&hand_emf(5000, 3000, &[(70, comment)])), vec![vec![true]]);
+    // BEGINPATH, two figures of MOVETOEX and POLYBEZIERTO16 (half an ellipse each) without
+    // CLOSEFIGURE, ENDPATH, then `paint`.
+    let bracket = |paint: u32, pen: bool| {
+        let mut r = brush.clone();
+        if pen {
+            r.push((37, le(&[0x8000_0007u32 as i32])));
+        }
+        r.push((59, vec![]));
+        for x in [1000, 3000] {
+            let half: [i16; 12] = [x + 1000, 1500, x + 200, 1500, x, 1400, x, 1250, x, 1100, x + 200, 1000];
+            r.push((27, le(&[i32::from(x) + 1000, 1250])));
+            let mut body = le(&[0, 0, 0, 0, 6]);
+            body.extend(half.iter().flat_map(|v| v.to_le_bytes()));
+            r.push((88, body));
+        }
+        r.push((60, vec![]));
+        r.push((paint, le(&[0, 0, 0, 0])));
+        closed_subpaths(&hand_emf(5000, 3000, &r))
+    };
+    // FILLPATH: a fill closes every open figure.
+    assert_eq!(bracket(62, false), vec![vec![true, true]]);
+    // STROKEPATH: a stroke leaves them open.
+    assert_eq!(bracket(64, true), vec![vec![false, false]]);
 }

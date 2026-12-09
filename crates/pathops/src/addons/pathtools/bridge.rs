@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
+use craft_geom::{Anchor, AnchorKind, FillRule, PathData, SubPath, shapes};
 use kurbo::{CubicBez, ParamCurve, Point, Shape, Vec2};
-use vectorcraft_geom::{Anchor, AnchorKind, FillRule, PathData, SubPath, shapes};
 
 use crate::boolean::{DEFAULT_PRECISION, try_unite_all_with};
 
@@ -217,7 +217,9 @@ pub struct Bridged {
 pub enum ManyError {
     /// More than [`MAX_BRIDGED_CIRCLES`] circles.
     TooManyCircles,
-    /// More than [`MAX_BRIDGES`] pairs of circles within reach that the arcs can bridge.
+    /// More than [`MAX_BRIDGES`] pairs of circles to bridge: within reach, near enough for the
+    /// arcs and with a neck wide enough for the shape's precision. Also more than nine times as many
+    /// pairs within reach to check.
     TooManyBridges,
     /// No two circles are within reach of each other.
     NoneInReach,
@@ -324,6 +326,9 @@ fn bridgeable(circles: &[Circle], arc: ArcRadius, reach: f64) -> Result<Bridgeab
         }
         pairs.retain(|p| !thin(p));
     };
+    if pairs.len() > MAX_BRIDGES {
+        return Err(ManyError::TooManyBridges);
+    }
     Ok((pairs, too_far, roots, precision))
 }
 
@@ -377,16 +382,15 @@ fn pairs_within(circles: &[Circle], reach: f64, arc: ArcRadius) -> Result<Within
                 }
             }
         }
-        // Saturated cells can list a pair twice, so the count is checked again after `dedup`.
+        // A bound on the work before thin necks are dropped; [`bridgeable`] holds the pairs left
+        // to [`MAX_BRIDGES`].
         if pairs.len() > 9 * MAX_BRIDGES {
             return Err(ManyError::TooManyBridges);
         }
     }
+    // Saturated cells can list a pair twice.
     pairs.sort_unstable_by_key(|&(pair, _)| pair);
     pairs.dedup_by_key(|&mut (pair, _)| pair);
-    if pairs.len() > MAX_BRIDGES {
-        return Err(ManyError::TooManyBridges);
-    }
     Ok((pairs, too_far))
 }
 
@@ -420,7 +424,7 @@ fn arc(out: &mut Vec<CubicBez>, center: Point, r: f64, from: Point, to: Point, t
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     use super::*;
 
@@ -794,15 +798,32 @@ mod tests {
     }
 
     #[test]
+    fn the_bridge_limit_counts_the_necks_left_after_thin_ones_are_dropped() {
+        // Two columns of 65 nearly coincident circles: 8,385 pairs within reach that the arcs can
+        // bridge, but the 4,225 between the columns are thinner than the precision allows.
+        let column = |x: f64| (0..65).map(move |k| circle(x, 0.001 * k as f64, 10.0));
+        let circles: Vec<Circle> = column(0.0).chain(column(34.6409)).collect();
+        let (pairs, too_far) = pairs_within(&circles, 15.0, ArcRadius::Share(1.0)).unwrap();
+        assert_eq!((pairs.len(), too_far), (8385, None));
+        let (pairs, ..) = bridgeable(&circles, ArcRadius::Share(1.0), 15.0).unwrap();
+        assert_eq!(pairs.len(), 4160);
+        assert!(pairs.iter().all(|&((i, j), _)| (i < 65) == (j < 65)));
+        assert!(bridges_any(&circles, ArcRadius::Share(1.0), 15.0));
+    }
+
+    #[test]
     fn huge_circles_bridge_with_finite_anchors_or_are_refused() {
         // Squaring these lengths overflows f64.
         let (a, b) = (circle(0.0, 0.0, 5e153), circle(1.5e154, 0.0, 5e153));
         let sp = smooth_bridge(a, b, 5e153).unwrap();
+        // At least one anchor for each of the two circles and the two arcs.
+        assert!(sp.closed && sp.anchors.len() >= 4, "{}", sp.anchors.len());
         assert!(sp.anchors.iter().all(|q| [q.p, q.h_in, q.h_out].iter().all(|p| p.x.is_finite() && p.y.is_finite())));
         assert_smooth(&sp);
         // The two radius sums fit in f64, but not their total.
         let (a, b) = (circle(-5e307, 0.0, 1e307), circle(5e307, 0.0, 1e307));
         let sp = smooth_bridge(a, b, 1.5e308).unwrap();
+        assert!(sp.closed && sp.anchors.len() >= 4, "{}", sp.anchors.len());
         assert!(sp.anchors.iter().all(|q| [q.p, q.h_in, q.h_out].iter().all(|p| p.x.is_finite() && p.y.is_finite())));
         // The arcs' centers would lie beyond the largest f64.
         let (a, b) = (circle(0.0, 0.0, 1e308), circle(1.5e308, 0.0, 1e308));

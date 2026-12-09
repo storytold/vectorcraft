@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use craft_geom::shapes::KAPPA;
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject,
 };
 use vectorcraft_doc::{CharStyle, ImageBlob, Justify};
 use vectorcraft_effects::stroke::{self, Written, WrittenShape};
-use vectorcraft_geom::shapes::KAPPA;
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath};
 
 use vectorcraft_text::{FontDb, FontFace};
 
@@ -76,6 +76,17 @@ fn update_editing_hash(svg: &mut String) {
     if new_h != old_h {
         *svg = svg.replacen(&format!("hash=\"{old_h}\""), &format!("hash=\"{new_h}\""), 1);
     }
+}
+
+/// Format physical dimensions (inches, mm, cm) with enough precision and significant digits
+/// that small nonzero sizes do not round to zero or distort relative aspect ratio.
+fn physical_num(v: f64) -> String {
+    if !v.is_finite() || v <= 0.0 {
+        return "0".into();
+    }
+    let leading_zeros = (-v.log10().floor() as i32).max(0);
+    let decimals = (leading_zeros + 3).max(3);
+    if decimals > 14 { format!("{v:e}") } else { fmt_num(v, decimals as u8) }
 }
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
@@ -174,7 +185,9 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
             .join(nl);
         svg.doctype_internal("svg", &entities, nl);
     }
-    let (ww, hh) = (w.num(rect.width()), w.num(rect.height()));
+    // A positive pixel size that the chosen decimals round to 0 is written with enough digits to stay positive.
+    let nonzero = |v: f64, s: String| if v > 0.0 && s == "0" { physical_num(v) } else { s };
+    let (ww, hh) = (nonzero(rect.width(), w.num(rect.width())), nonzero(rect.height(), w.num(rect.height())));
     let mut root = svg.root().attr("xmlns:xlink", "http://www.w3.org/1999/xlink");
     for (ns, prefix) in &w.foreign_ns {
         root = root.attr(&format!("xmlns:{prefix}"), ns);
@@ -183,8 +196,19 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         root = root.attr("version", "1.2").attr("baseProfile", "tiny");
     }
     if !opts.responsive {
-        // Unitless width/height stay in this one branch so #7105 (physical unit suffixes) can rebase here.
-        root = root.attr("width", &ww).attr("height", &hh);
+        // Explicit SVG Options override the document unit; absence keeps its native save behavior.
+        if let Some(unit) = opts.units {
+            // Pixels are written bare at one per point.
+            let (width, height) =
+                (nonzero(rect.width(), unit.length(rect.width(), opts.decimals)), nonzero(rect.height(), unit.length(rect.height(), opts.decimals)));
+            root = root.attr("width", &width).attr("height", &height);
+        } else if let Some((unit, suffix)) = doc.units.svg_unit().and_then(|u| Some((u, u.svg_suffix()?))) {
+            let w_val = physical_num(unit.from_pt(rect.width()));
+            let h_val = physical_num(unit.from_pt(rect.height()));
+            root = root.attr("width", format_args!("{w_val}{suffix}")).attr("height", format_args!("{h_val}{suffix}"));
+        } else {
+            root = root.attr("width", &ww).attr("height", &hh);
+        }
     }
     root.attr("viewBox", format_args!("0 0 {ww} {hh}")).open();
     let mut out = svg.as_str().to_string();

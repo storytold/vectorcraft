@@ -4,8 +4,10 @@
 //! [`Document::node_mut`], which clones only the nodes on the path from the root to the edited node.
 //! Keeping the previous `Document` value around is therefore a cheap undo snapshot.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod appearance;
+pub mod arrow;
 pub mod assets;
 pub mod blend;
 pub mod cancel;
@@ -18,11 +20,13 @@ pub mod decode;
 pub mod depth;
 pub mod dimension;
 pub mod flare;
+pub mod generated;
 pub mod graph;
 mod halftone_radii;
 pub mod hit;
 mod id_index;
-pub use id_index::{path_lookups, tree_walks};
+pub mod image_quad;
+pub use id_index::{path_copies, path_lookups, tree_walks};
 pub mod inks;
 mod inline;
 pub mod intertwine;
@@ -100,7 +104,8 @@ pub use appearance::{
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
-pub use corners::LiveCorners;
+pub use corners::{LiveCorners, edit_corner_anchors, insert_corner_anchor, rebase_relative_radii, remove_corner_anchors};
+pub use craft_geom as geom;
 pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
@@ -114,9 +119,10 @@ pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
 pub use node::Scaling;
+pub use node::changed_nodes;
 pub use node::{Clipped, clipping_path_in, split_clipping_path};
 pub use node::{Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask};
-pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, ObjectAttributes, SVG_EVENTS};
+pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
 pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType};
 pub use perspective::PerspectiveAttachment;
@@ -134,20 +140,19 @@ pub use text::GlyphForm;
 pub use text::PATH_LEAD_MAX;
 pub use text::WarichuAlign;
 pub use text::{
-    AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FirstBaseline, HyphenationOptions, InlineArt,
-    JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection, ParaStyle, PathAlign, PathEffect, RubyAlign,
-    RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, TabAlign, TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap,
-    VerticalAlign, WrapShape,
+    AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FILE_FONT_MIME, FileFont, FileFontFace, FileFonts,
+    FirstBaseline, HyphenationOptions, InlineArt, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection,
+    ParaStyle, PathAlign, PathEffect, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, TabAlign, TabStop, TextFlow, TextKind,
+    TextObject, TextRun, TextStyleDef, TextWrap, VerticalAlign, WrapShape,
 };
-pub use text::{CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet};
-pub use trace::TraceView;
+pub use text::{CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet};
+pub use trace::{TraceMade, TraceView};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
-pub use vectorcraft_geom as geom;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{Swatch, SwatchGroup};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 mod artboard;
 mod canvas_range;
@@ -162,19 +167,23 @@ mod records;
 mod stored_art;
 mod units;
 
+#[cfg(any(test, feature = "locked-artboard-count"))]
+#[doc(hidden)]
+pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
 pub use canvas_range::BeyondCanvas;
 pub use clipping_paths::ClippingPathAt;
 #[cfg(test)]
 use document_ext::free_id;
+pub use document_guides::GuideTransform;
 pub use graphic_style::{DEFAULT_GRAPHIC_STYLE, GraphicStyle};
 pub use guides::{GridPrefs, Guide, RulerMode};
 #[cfg(test)]
 use limits::MAX_NEXT_ID;
 pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
-pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit};
+pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
 pub use stored_art::{StoredPlace, StoredRoot};
-pub use units::{ColorMode, Unit, arithmetic_signs, decimal_point, finite_in_every_unit, parse_number};
+pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
@@ -221,6 +230,10 @@ pub struct Document {
     /// Type › Composite Fonts…: the composite fonts defined in the document, by name.
     #[serde(default, skip_serializing_if = "skip::is_empty_vec")]
     pub composite_fonts: Shared<Vec<CompositeFont>>,
+    /// Type › Kinsoku Shori Settings…: the custom Kinsoku Shori sets defined in the document, by
+    /// name. A paragraph using one holds a copy of it ([`ParaStyle::kinsoku_set`]).
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "text::read_kinsoku_sets")]
+    pub kinsoku_sets: Shared<Vec<KinsokuSet>>,
     /// Threaded text: area-type frames one story flows through, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_threads: Vec<Vec<NodeId>>,
@@ -360,6 +373,11 @@ pub struct Document {
     /// Never saved.
     #[serde(skip)]
     pub retired_artboard_id: RetiredArtboardId,
+    /// When the document's type was last measured as a whole, in the fonts available then
+    /// ([`TypeMeasured`]). Copies of the document carry it, the undo history's included. Never
+    /// saved.
+    #[serde(skip)]
+    pub type_measured: TypeMeasured,
     /// The id of the artboard an imported file names as its active one (a `.ai` file's
     /// `CropAreaActive`): the document opens with that artboard active. A `.ai` save or export
     /// names it as the file's active artboard. `None`: the first. Native files do not keep it.

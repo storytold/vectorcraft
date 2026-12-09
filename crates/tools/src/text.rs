@@ -34,14 +34,14 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use craft_geom::{BezPath, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{BezPath, Point, Rect, Shape};
 use vectorcraft_text::{FontDb, TextLayout, edit};
 
 use crate::guides::DrawSnap;
-use crate::{Action, Cursor, ImeSurrounding, Mods, Overlay, PointerEvent, PointerKind, SurroundingUnit, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, SurroundingUnit, Tool, ToolContext, ToolKey};
 
 mod missing;
 mod plain;
@@ -199,10 +199,7 @@ pub struct TypeTool {
     goal_x: Option<f64>,
     typing: Option<Typing>,
     preedit: Option<Preedit>,
-    /// A command from outside the tool (`settle_interaction`, an external edit while typing) ended
-    /// the typing session, while the text stays open for editing. A commit over that edit is
-    /// application-origin unless an IME deletion has already begun a fresh typing session.
-    typing_ended: bool,
+
     /// Where the button went down, and where new type goes from there (snapped to Smart Guides).
     press: Option<(Point, Point)>,
     /// The other corner of an area dragged out (snapped).
@@ -362,8 +359,7 @@ impl TypeTool {
 
     /// The exact text [`Tool::text_input`] would insert for `s`: control characters removed, `\r`
     /// normalized to `\n`, and Typographer's Quotes applied to a straight quote. `None` when
-    /// nothing would be inserted. Shared with [`Tool::text_input_is_verbatim`] so the IME receipt
-    /// and the insertion cannot disagree about what was transformed.
+    /// nothing would be inserted.
     fn input_text(&self, cx: &ToolContext, s: &str) -> Option<String> {
         let s: String = s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).map(|c| if c == '\r' { '\n' } else { c }).collect();
         if s.is_empty() {
@@ -494,7 +490,6 @@ impl TypeTool {
         let fresh = self.typing.is_none();
         if fresh {
             out.push(Action::Begin("Typing".into()));
-            self.typing_ended = false;
         }
         let ty = self.typing.get_or_insert_with(|| Typing { base: t.runs.clone(), cur: t.runs.clone(), lo: usize::MAX, clear: others });
         let len = edit::runs_len(&ty.cur);
@@ -609,7 +604,6 @@ impl TypeTool {
         self.goal_x = None;
         self.typing = None;
         self.preedit = None;
-        self.typing_ended = false;
     }
 
     /// Typed list detection, after a space typed on its own at the caret: when the characters
@@ -726,6 +720,26 @@ impl TypeTool {
         self.known = Some((id, text));
     }
 
+    /// The edited text was laid out again in the fonts now, which is no undo step (a threaded story
+    /// flowed again between its frames): the caret and the selection stay within the text, and the
+    /// tool takes the text as it is now without noting a step (`take_text`). Within a `command.batch`,
+    /// or after a command, it takes nothing: what the batch or command changed in the text is noted
+    /// when it ends.
+    fn after_relayout(&mut self, cx: &ToolContext, take_text: bool) {
+        let Some(id) = self.editing else { return };
+        let Some(text) = Self::text(cx, id).map(TextObject::plain_text) else { return };
+        // Select All's whole story stays selected, however its frames' text flowed.
+        let story = !self.story_others(cx).is_empty();
+        let selected = (self.caret, self.anchor);
+        self.caret = edit::floor_char(&text, self.caret);
+        self.anchor = edit::floor_char(&text, self.anchor);
+        self.keep_story_offsets(story, selected);
+        self.goal_x = None;
+        if take_text && self.batches.is_empty() {
+            self.known = Some((id, text));
+        }
+    }
+
     /// A `command.batch` began (`batch.begin`), ended (`batch.end`), or failed and was rolled back
     /// (`batch.rollBack`). After a rollback, what the batch's Undo and Redo steps changed in the tool
     /// is as it was at the batch's start, when the tool still edits the same object.
@@ -820,13 +834,14 @@ impl TypeTool {
 
     /// Start editing the type under `p` with the caret there → the actions (ending the previous
     /// edit, selecting the type); None when no type is under `p`. A click among the characters
-    /// edits them, whatever Type Object Selection by Path Only says. When the story of that type is
-    /// drawn in a font that isn't available as named and is not the story being edited, nothing
-    /// starts yet: the action asks the UI to open the [`MISSING_FONT_EDIT`] question, and OK starts
-    /// the edit ([`Self::resume_edit`]).
+    /// edits them, whatever Type Object Selection by Path Only says, and so does a click anywhere
+    /// inside area type's frame. When the story of that type is drawn in a font that isn't
+    /// available as named and is not the story being edited, nothing starts yet: the action asks the
+    /// UI to open the [`MISSING_FONT_EDIT`] question, and OK starts the edit ([`Self::resume_edit`]).
     fn edit_at(&mut self, cx: &ToolContext, p: Point) -> Option<Vec<Action>> {
         self.pending_edit = None;
-        let h = hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { type_path_only: false, ..cx.hit_options() })?;
+        let opt = vectorcraft_doc::hit::HitOptions { type_path_only: false, area_type_interior: true, ..cx.hit_options() };
+        let h = hit_test(cx.doc, p, opt)?;
         let Some(NodeKind::Text(t)) = cx.doc.node(h.leaf).map(|n| &n.kind) else { return None };
         let lay = self.layout(t);
         let byte = vectorcraft_text::hit_byte(&lay, t.xf.inverse() * p);
@@ -899,7 +914,7 @@ impl TypeTool {
         // New type is set along General › Constrain Angle's axes (none at 0° or a whole turn): an
         // area's box measured along them, turned about its top-left corner, point type about its
         // first baseline's start.
-        let axes = vectorcraft_geom::constrain_axes(cx.constrain_angle);
+        let axes = craft_geom::constrain_axes(cx.constrain_angle);
         let back = axes.map(|a| a.inverse());
         let area = drag
             .map(|d| match back {
@@ -929,7 +944,7 @@ impl TypeTool {
             }
             None => json!({"x": at.x, "y": at.y, "text": ""}),
         };
-        if let Some(rotation) = vectorcraft_geom::constrain_rotation(cx.constrain_angle) {
+        if let Some(rotation) = craft_geom::constrain_rotation(cx.constrain_angle) {
             params["rotation"] = json!(rotation);
         }
         params["vertical"] = json!(vertical);
@@ -959,7 +974,6 @@ impl TypeTool {
         let fresh = self.typing.is_none();
         if fresh {
             out.push(Action::Begin("Typing".into()));
-            self.typing_ended = false;
         }
         let len = match &self.typing {
             Some(ty) => edit::runs_len(&ty.cur),

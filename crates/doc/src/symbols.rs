@@ -6,7 +6,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect};
 
 use crate::symbol_nine_slice::transformed;
 use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, SYMBOL_HALF, Symbol};
@@ -780,7 +780,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
                 NodeKind::SymbolInstance { symbol, .. } if symbols.art(symbol).is_some_and(|a| a.reshaped.is_some()) => n.reach(Some(symbols)),
                 _ => n.clipping_path().and_then(|c| crate::hit::reshaped_clip_box(c)),
             };
-            reshaped = vectorcraft_geom::union_opt(reshaped, b.filter(finite));
+            reshaped = craft_geom::union_opt(reshaped, b.filter(finite));
         });
     }
     Some(ArtBox { geometric, visual, reach, effects, brush, sliced, reshaped })
@@ -788,8 +788,8 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Point, shapes};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_geom::{Point, shapes};
 
     use super::*;
     use crate::{Appearance, NodeId, Symbol};

@@ -45,6 +45,80 @@ fn remove_all_does_what_removing_each_does() {
     assert_eq!(none, s);
 }
 
+/// `expand_to` selects a member of a selected group in the group's place, beside the group's other
+/// objects at each level down to it, and leaves a selection it cannot open alone.
+#[test]
+fn expand_to_selects_a_member_in_place_of_its_selected_group() {
+    let rect = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let [x, g, e, h, b, c, dd] = [(); 7].map(|_| d.alloc_id());
+    let path = |id| Arc::new(Node::path(id, rect(), crate::Appearance::default_art()));
+    let inner = Node::group(h, vec![path(b), path(c)]);
+    let group = Node::group(g, vec![path(e), Arc::new(inner), path(dd)]);
+    d.insert(Some(l), 0, Node::path(x, rect(), crate::Appearance::default_art())).unwrap();
+    d.insert(Some(l), 1, group).unwrap();
+    let mut s = Selection::default();
+    s.set([x, g]);
+    s.key = Some(g);
+    assert!(s.expand_to(&d, b));
+    assert_eq!(s.objects, [x, e, dd, b, c], "the group's objects beside the inner group, then the inner group's");
+    assert_eq!(s.key, None, "the group leaves the selection with its key");
+    assert!(!s.expand_to(&d, b), "a member selected itself with nothing selected around it");
+    assert!(!s.expand_to(&d, x), "an object inside nothing selected");
+    // A member selected beside the group around it keeps its place.
+    let mut with_member = Selection::default();
+    with_member.set([b, g]);
+    assert!(with_member.expand_to(&d, b));
+    assert_eq!(with_member.objects, [b, e, dd, c]);
+    // An inner group selected beside the group leaves the selection too.
+    let mut both = Selection::default();
+    both.set([h, g]);
+    assert!(both.expand_to(&d, b));
+    assert_eq!(both.objects, [e, dd, b, c]);
+    // A group with anchors recorded for it is left as it is.
+    let mut partly = Selection::default();
+    partly.set([g]);
+    partly.anchors.insert(g, BTreeSet::from([(0, 0)]));
+    let before = partly.clone();
+    assert!(!partly.expand_to(&d, b));
+    assert_eq!(partly, before);
+    // A Shaper Group opens to its faces and never to its original shapes.
+    let [shaper, sources, o1, o2, face] = [(); 5].map(|_| d.alloc_id());
+    let mut sources_group = Node::group(sources, vec![path(o1), path(o2)]);
+    sources_group.name = Some(crate::shaper::SOURCES.into());
+    let mut shaper_group = Node::group(shaper, vec![Arc::new(sources_group), path(face)]);
+    shaper_group.extras_mut().shaper = Some(Box::default());
+    d.insert(Some(l), 2, shaper_group).unwrap();
+    let mut shaped = Selection::default();
+    shaped.set([shaper]);
+    let before = shaped.clone();
+    assert!(!shaped.expand_to(&d, o1), "an original shape");
+    assert_eq!(shaped, before);
+    assert!(shaped.expand_to(&d, face));
+    assert_eq!(shaped.objects, [face]);
+    // Hidden and locked objects beside the member stay out of the selection.
+    let [k, shown, hidden, locked, last] = [(); 5].map(|_| d.alloc_id());
+    let mut hidden_path = Node::path(hidden, rect(), crate::Appearance::default_art());
+    hidden_path.visible = false;
+    let mut locked_path = Node::path(locked, rect(), crate::Appearance::default_art());
+    locked_path.locked = true;
+    let kept = Node::group(k, vec![path(shown), Arc::new(hidden_path), Arc::new(locked_path), path(last)]);
+    d.insert(Some(l), 3, kept).unwrap();
+    let mut with_locked = Selection::default();
+    with_locked.set([k]);
+    assert!(with_locked.expand_to(&d, last));
+    assert_eq!(with_locked.objects, [shown, last]);
+    // A locked or hidden member itself does not open the group.
+    for target in [locked, hidden] {
+        let mut s = Selection::default();
+        s.set([k]);
+        let before = s.clone();
+        assert!(!s.expand_to(&d, target), "{target:?}");
+        assert_eq!(s, before);
+    }
+}
+
 /// A selection with every field set: objects 1 to 6 with 3 listed twice, anchors, segments, a key,
 /// a key anchor, a target, slices, guides, a key guide, new art, a symbol part and an on-path member.
 fn seeded() -> Selection {
@@ -147,7 +221,7 @@ fn set_slices_and_set_guides_keep_the_first_of_each_id() {
 /// for a layer with art, an empty layer and an object.
 #[test]
 fn toggle_target_does_what_toggling_its_art_one_by_one_does() {
-    let rect = || vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rect = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let art: Vec<NodeId> = (0..4).map(|_| d.alloc_id()).collect();
@@ -248,7 +322,7 @@ fn guides_are_selected_on_their_own() {
 /// or locks it, or one around it, or makes a layer around it a template, drops the pick.
 #[test]
 fn a_picked_symbol_part_is_dropped_once_it_cannot_be_edited() {
-    let rect = || vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rect = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let leaf = Node::path(d.alloc_id(), rect(), crate::Appearance::default_art());
@@ -257,7 +331,7 @@ fn a_picked_symbol_part_is_dropped_once_it_cannot_be_edited() {
     let root = Node::group(d.alloc_id(), vec![Arc::new(group), Arc::new(layer)]);
     d.symbols.push(crate::Symbol { dynamic: true, name: "Parts".into(), art: Arc::new(root.clone()) });
     let inst = d.alloc_id();
-    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Parts".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Parts".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     // The layer in the art holds a path too.
     let in_layer = Node::path(d.alloc_id(), rect(), crate::Appearance::default_art());
     let mut art = root;
@@ -378,7 +452,7 @@ fn selection_changes_clear_the_target() {
 
 #[test]
 fn a_chosen_object_on_a_path_needs_its_group_selected_alone() {
-    use vectorcraft_geom::{Point, Rect, shapes};
+    use craft_geom::{Point, Rect, shapes};
     let mut d = Document::new(200.0, 200.0);
     let l = d.layers[0].id;
     let (line, a, b, g, other) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());

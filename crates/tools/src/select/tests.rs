@@ -17,7 +17,7 @@ fn a_press_on_a_selected_shaper_source_moves_it_while_a_mask_is_edited() {
     let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
     for x in [75.0, 125.0] {
         let mut t = SelectionTool::default();
-        assert_eq!(t.cursor(&c, Point::new(x, 350.0), Mods::default()), Cursor::Move, "at {x}");
+        assert_eq!(t.cursor(&c, Point::new(x, 350.0), Mods::default()), Cursor::SelectionMove, "at {x}");
         let down = t.pointer(&c, &ev(PointerKind::Down, x, 350.0));
         assert!(!down.iter().any(|a| matches!(a, Action::Exec(c, _) if c == "select.set")), "at {x}: {down:?}");
         let drag = t.pointer(&c, &ev(PointerKind::Drag, x + 20.0, 350.0));
@@ -45,17 +45,17 @@ fn a_selected_shaper_source_moves_after_other_objects_and_behind_front_art() {
     s.set([rect, ids[1]]);
     let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::Move);
+    assert_eq!(t.cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::SelectionMove);
     let down = t.pointer(&c, &ev(PointerKind::Down, 125.0, 350.0));
     assert!(!down.iter().any(|a| matches!(a, Action::Exec(c, _) if c == "select.set")), "{down:?}");
     let drag = t.pointer(&c, &ev(PointerKind::Drag, 145.0, 350.0));
     assert!(drag.iter().any(|a| matches!(a, Action::Preview(c, _) if c == "object.transform")), "{drag:?}");
     let front = d.alloc_id();
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(110.0, 340.0, 140.0, 360.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(110.0, 340.0, 140.0, 360.0));
     d.insert(Some(layer), 2, Node::path(front, square, Appearance::default_art())).unwrap();
     s.set([ids[1]]);
     let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
-    assert_ne!(SelectionTool::default().cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::Move);
+    assert_ne!(SelectionTool::default().cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::SelectionMove);
     let down = SelectionTool::default().pointer(&c, &ev(PointerKind::Down, 125.0, 350.0));
     assert!(down.iter().any(|a| matches!(a, Action::Exec(c, v) if c == "select.set" && v["ids"] == json!([front.0]))), "{down:?}");
 }
@@ -140,7 +140,7 @@ fn a_press_where_a_mask_hides_a_selected_object_drags_it() {
     // An object a click hits there wins: a press on a square over that point selects it.
     let mut d = d;
     let (front, l) = (d.alloc_id(), d.layers[0].id);
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(350.0, 430.0, 390.0, 470.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(350.0, 430.0, 390.0, 470.0));
     d.insert(Some(l), 2, vectorcraft_doc::Node::path(front, square, vectorcraft_doc::Appearance::default_art())).unwrap();
     let a = SelectionTool::default().pointer(&cx(&d, &picked, &p), &ev(PointerKind::Down, 370.0, 450.0));
     assert!(a.iter().any(|a| matches!(a, Action::Exec(c, v) if c == "select.set" && v["ids"] == json!([front.0]))), "{a:?}");
@@ -156,7 +156,7 @@ fn a_marquee_over_a_locked_guide_in_a_group_selects_nothing() {
     let (gid, guide_id, art_id) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
     let mut guide = vectorcraft_doc::Node::path(
         guide_id,
-        vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 120.0, 120.0)),
+        craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 120.0, 120.0)),
         vectorcraft_doc::Appearance::default_art(),
     );
     if let NodeKind::Path { guide, .. } = &mut guide.kind {
@@ -164,7 +164,7 @@ fn a_marquee_over_a_locked_guide_in_a_group_selects_nothing() {
     }
     let art = vectorcraft_doc::Node::path(
         art_id,
-        vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 320.0, 120.0)),
+        craft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 320.0, 120.0)),
         vectorcraft_doc::Appearance::default_art(),
     );
     d.insert(Some(l), 0, vectorcraft_doc::Node::group(gid, vec![std::sync::Arc::new(guide), std::sync::Arc::new(art)])).unwrap();
@@ -193,7 +193,7 @@ fn an_enclosing_marquee_measures_a_group_without_its_locked_guides() {
     let mut d = Document::new(800.0, 600.0);
     let l = d.layers[0].id;
     let (gid, guide_id, art_id) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
-    let square = |id, r| vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
+    let square = |id, r| vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
     let mut guide = square(guide_id, Rect::new(500.0, 100.0, 520.0, 120.0));
     if let NodeKind::Path { guide, .. } = &mut guide.kind {
         *guide = true;
@@ -214,7 +214,7 @@ fn a_move_grabbed_by_an_anchor_lands_it_on_another_anchor() {
     let l = d.layers[0].id;
     let tri = d.alloc_id();
     let pts = [Point::new(350.3, 250.0), Point::new(300.0, 320.0), Point::new(420.0, 330.0)];
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(tri, path, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (none, mut picked) = (Selection::default(), Selection::default());
     picked.add(id);
@@ -231,6 +231,110 @@ fn a_move_grabbed_by_an_anchor_lands_it_on_another_anchor() {
     assert!((200.0 + x - 350.3).abs() < 1e-9 && (200.0 + y - 250.0).abs() < 1e-9, "the corner lands at ({}, {})", 200.0 + x, 200.0 + y);
 }
 
+/// #11235: a group or a compound path grabbed by the anchor of a path inside it, and dropped near
+/// another object's anchor, lands that anchor exactly on it, as a single path does (#955). The
+/// anchor grabbed, (200, 200), is not a corner of the container's bounds.
+#[test]
+fn a_group_or_compound_grabbed_by_a_members_anchor_lands_it_on_another_anchor() {
+    use vectorcraft_doc::{Appearance, Node};
+    for compound in [false, true] {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let (whole, a, b, tri) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let square = |id, r| std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art()));
+        let members = vec![square(a, Rect::new(100.0, 100.0, 200.0, 200.0)), square(b, Rect::new(150.0, 50.0, 260.0, 120.0))];
+        let mut container =
+            if compound { Node::new(whole, NodeKind::Compound { children: members, rule: Default::default() }) } else { Node::group(whole, members) };
+        container.appearance = Appearance::default_art().into();
+        d.insert(Some(l), 0, container).unwrap();
+        let pts = [Point::new(350.3, 250.0), Point::new(300.0, 320.0), Point::new(420.0, 330.0)];
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
+        d.insert(Some(l), 1, Node::path(tri, path, Appearance::default_art())).unwrap();
+        let (none, mut picked, p) = (Selection::default(), Selection::default(), paint());
+        picked.add(whole);
+        let before = cx(&d, &none, &p);
+        assert_eq!(SelectionTool::hover_point(&before, Point::new(199.0, 199.0)), Some((Point::new(200.0, 200.0), "anchor")), "compound {compound}");
+        let mut t = SelectionTool::default();
+        t.pointer(&before, &ev(PointerKind::Move, 199.0, 199.0));
+        t.pointer(&before, &ev(PointerKind::Down, 199.0, 199.0));
+        let acts = t.pointer(&cx(&d, &picked, &p), &ev(PointerKind::Drag, 350.0, 249.8));
+        let Some(Action::Preview(_, v)) = acts.iter().find(|a| matches!(a, Action::Preview(..))) else { panic!("compound {compound}: {acts:?}") };
+        let (x, y) = (v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap());
+        let corner = Point::new(200.0 + x, 200.0 + y);
+        assert!(corner.distance(Point::new(350.3, 250.0)) < 1e-9, "compound {compound}: the anchor lands at {corner:?}");
+    }
+}
+
+/// #11235: the anchor nearest the pointer is found in a path nested in groups, but not in a hidden
+/// path or a guide, and the search looks at no more anchors than its budget allows.
+#[test]
+fn the_anchor_near_a_press_comes_from_nested_visible_paths_within_a_budget() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let square = |d: &mut Document, r| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+    let mut hidden = square(&mut d, Rect::new(299.0, 299.0, 310.0, 310.0));
+    hidden.visible = false;
+    let mut guide = square(&mut d, Rect::new(299.5, 299.5, 310.0, 310.0));
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let far = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let near = square(&mut d, Rect::new(298.0, 298.0, 400.0, 400.0));
+    let inner = Node::group(d.alloc_id(), vec![Arc::new(near)]);
+    let g = Node::group(d.alloc_id(), vec![Arc::new(far), Arc::new(hidden), Arc::new(guide), Arc::new(inner)]);
+    let p = Point::new(300.0, 300.0);
+    let mut budget = 100;
+    assert_eq!(anchor_near(&g, p, 5.0, &mut budget, None), Some(Point::new(298.0, 298.0)));
+    // The two visible rectangles' 8 anchors; the hidden one and the guide are not looked at.
+    assert_eq!(budget, 92);
+    // With room for the first rectangle's anchors only, the nested one is not reached.
+    let mut budget = 4;
+    assert_eq!(anchor_near(&g, p, 5.0, &mut budget, None), None);
+    assert_eq!(budget, 0);
+}
+
+/// #11235: a press on a group's path that has more anchors than half the search budget, all far
+/// from the press, still finds the anchor of a later path in the group: the path hit is searched
+/// once, not again with the rest of the group.
+#[test]
+fn the_anchor_search_does_not_search_the_hit_path_twice() {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(600.0, 600.0);
+    let l = d.layers[0].id;
+    let c = Point::new(300.0, 300.0);
+    let n = ANCHOR_BUDGET * 3 / 4;
+    let ring: Vec<Point> = (0..n)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / n as f64;
+            Point::new(c.x + 100.0 * a.cos(), c.y + 100.0 * a.sin())
+        })
+        .collect();
+    let many = Node::path(d.alloc_id(), craft_geom::PathData::single(craft_geom::SubPath::polyline(&ring, true)), Appearance::default_art());
+    let near = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(304.0, 304.0, 380.0, 380.0)), Appearance::default_art());
+    let g = Node::group(d.alloc_id(), vec![std::sync::Arc::new(many), std::sync::Arc::new(near)]);
+    d.insert(Some(l), 0, g).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    assert_eq!(SelectionTool::hover_point(&cx(&d, &s, &p), c), Some((Point::new(304.0, 304.0), "anchor")));
+}
+
+/// #11235: while a mask is edited, a press on a selected Shaper original shape over the art the
+/// group shows grabs that shape by its own anchor, not by an anchor of the art shown.
+#[test]
+fn a_selected_shaper_source_is_grabbed_by_its_own_anchor() {
+    let (mut d, _, sources, _) = doc_with_shaper_group();
+    let rect = d.layers[0].children().unwrap()[0].id;
+    let layer = d.layers[0].id;
+    d.mask_edit = Some(vectorcraft_doc::MaskEdit { object: rect, layer });
+    let ids: Vec<NodeId> = d.node(sources).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([ids[1]]);
+    let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
+    // (100, 300) is a corner of the art shown; the selected shape's corners are at x 50 and 150.
+    assert_eq!(SelectionTool::hover_point(&c, Point::new(99.0, 301.0)), None);
+    assert_eq!(SelectionTool::hover_point(&c, Point::new(149.0, 301.0)), Some((Point::new(150.0, 300.0), "anchor")));
+}
+
 /// A document with the rectangle of [`doc_with_rect`] (100..200 square) and a straight path from
 /// `a` to `b` for each pair, and the rectangle's id.
 fn doc_with_rect_and_lines(lines: &[(Point, Point)]) -> (vectorcraft_doc::Document, NodeId) {
@@ -238,7 +342,7 @@ fn doc_with_rect_and_lines(lines: &[(Point, Point)]) -> (vectorcraft_doc::Docume
     let l = d.layers[0].id;
     for &(a, b) in lines {
         let n = d.alloc_id();
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[a, b], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
         d.insert(Some(l), 1, vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art())).unwrap();
     }
     (d, id)
@@ -247,10 +351,23 @@ fn doc_with_rect_and_lines(lines: &[(Point, Point)]) -> (vectorcraft_doc::Docume
 /// The rectangle of `d` grabbed at `(gx, gy)` (hovered first, so a press near an anchor grabs it)
 /// and dragged to `to`, with Smart Guides on or off (`smart`): the point it was grabbed at after the
 /// move, and the label shown.
-fn grabbed_and_dragged(d: &vectorcraft_doc::Document, id: NodeId, smart: bool, (gx, gy): (f64, f64), to: (f64, f64)) -> (Point, Option<String>) {
+fn grabbed_and_dragged(d: &vectorcraft_doc::Document, id: NodeId, smart: bool, grab: (f64, f64), to: (f64, f64)) -> (Point, Option<String>) {
+    grabbed_and_dragged_in(d, id, smart, false, grab, to)
+}
+
+/// [`grabbed_and_dragged`] in Preview or, with `outline`, in Outline view.
+fn grabbed_and_dragged_in(
+    d: &vectorcraft_doc::Document,
+    id: NodeId,
+    smart: bool,
+    outline: bool,
+    (gx, gy): (f64, f64),
+    to: (f64, f64),
+) -> (Point, Option<String>) {
     let (none, mut picked, p) = (Selection::default(), Selection::default(), paint());
     picked.add(id);
-    let (before, after) = (ToolContext { smart_guides: smart, ..cx(d, &none, &p) }, ToolContext { smart_guides: smart, ..cx(d, &picked, &p) });
+    let (before, after) =
+        (ToolContext { smart_guides: smart, outline, ..cx(d, &none, &p) }, ToolContext { smart_guides: smart, outline, ..cx(d, &picked, &p) });
     let mut t = SelectionTool::default();
     t.pointer(&before, &ev(PointerKind::Move, gx, gy));
     t.pointer(&before, &ev(PointerKind::Down, gx, gy));
@@ -284,6 +401,199 @@ fn a_move_grabbed_by_an_anchor_lands_it_on_another_path() {
     // With Smart Guides off, the corner stays where it was dragged.
     let (corner, _) = grabbed_and_dragged(&d, id, false, (201.0, 201.0), (430.0, 335.5));
     assert!(off_line(corner) > 0.4, "the corner lands at {corner:?}");
+}
+
+/// #8568: a selection held by a point of its path's edge (pressed on the edge, or on the fill just
+/// beside it) lands that point on another path ("path") with Smart Guides, in Preview and in
+/// Outline view.
+#[test]
+fn a_move_held_by_a_paths_edge_lands_it_on_another_path() {
+    let (a, b) = (Point::new(300.0, 400.0), Point::new(500.0, 300.0));
+    let (d, id) = doc_with_rect_and_lines(&[(a, b)]);
+    let off_line = |q: Point| ((b - a).cross(q - a) / (b - a).hypot()).abs();
+    for outline in [false, true] {
+        // Hold the rectangle by its bottom edge at (150, 200), away from its corners and center,
+        // and drop that point half a point beside the line.
+        let (edge, label) = grabbed_and_dragged_in(&d, id, true, outline, (150.0, 200.0), (430.0, 335.5));
+        assert!(off_line(edge) < 1e-9, "outline {outline}: the edge lands at {edge:?}, {} off the line", off_line(edge));
+        assert!((edge.x - 430.0).abs() < 0.5, "outline {outline}: {edge:?}");
+        assert_eq!(label.as_deref(), Some("path"), "outline {outline}");
+        // With Smart Guides off, the edge stays where it was dragged.
+        let (edge, _) = grabbed_and_dragged_in(&d, id, false, outline, (150.0, 200.0), (430.0, 335.5));
+        assert!(off_line(edge) > 0.4, "outline {outline}: the edge lands at {edge:?}");
+    }
+    // Pressed on the fill 3 points inside the bottom edge, the press holds the edge at
+    // (150, 200), and that point lands on the line.
+    let (edge, label) = pressed_and_dragged(&d, id, (150.0, 197.0), Point::new(150.0, 200.0), (430.0, 332.5), false);
+    assert!(off_line(edge) < 1e-9, "the edge lands at {edge:?}, {} off the line", off_line(edge));
+    assert_eq!(label.as_deref(), Some("path"));
+}
+
+/// The rectangle of `d` pressed at `press` (not hovered first) and dragged to `to`, Alt held for a
+/// copy with `alt`: where its point `at` goes, and the label shown.
+fn pressed_and_dragged(
+    d: &vectorcraft_doc::Document,
+    id: NodeId,
+    press: (f64, f64),
+    at: Point,
+    to: (f64, f64),
+    alt: bool,
+) -> (Point, Option<String>) {
+    pressed_and_dragged_with(d, id, press, at, to, alt, true)
+}
+
+/// [`pressed_and_dragged`] with Smart Guides › Alignment Guides on or off (`lines`).
+fn pressed_and_dragged_with(
+    d: &vectorcraft_doc::Document,
+    id: NodeId,
+    press: (f64, f64),
+    at: Point,
+    to: (f64, f64),
+    alt: bool,
+    lines: bool,
+) -> (Point, Option<String>) {
+    let (none, mut picked, p) = (Selection::default(), Selection::default(), paint());
+    picked.add(id);
+    let (before, after) =
+        (ToolContext { alignment_guides: lines, ..cx(d, &none, &p) }, ToolContext { alignment_guides: lines, ..cx(d, &picked, &p) });
+    let mut t = SelectionTool::default();
+    t.pointer(&before, &ev(PointerKind::Down, press.0, press.1));
+    let a = t.pointer(&after, &ev(PointerKind::Drag, to.0, to.1).with_mods(Mods { alt, ..Mods::default() }));
+    let Some(Action::Preview(_, v)) = a.iter().find(|a| matches!(a, Action::Preview(..))) else { panic!("{a:?}") };
+    let label = t.overlays(&after).iter().find_map(|o| match o {
+        Overlay::Label { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    (at + Vec2::new(v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap()), label)
+}
+
+/// #8568: a selection held by its edge that lands on a straight path still lines its bounds up
+/// along that path: on a level path the held point keeps the path's y, and the bounds line up on
+/// x with the other art, else with a ruler guide. A press on the fill farther inside than 6 points
+/// holds no edge and lines the bounds up as before, and so does an edge hold with no path in reach.
+#[test]
+fn a_move_held_by_an_edge_on_a_straight_path_still_lines_its_bounds_up_along_it() {
+    let (mut d, id) = doc_with_rect_and_lines(&[(Point::new(300.0, 300.0), Point::new(500.0, 300.0))]);
+    // Held by the top edge at (130, 100) and dropped at (331, 300.5): the point lands on the path,
+    // and the left side (at 301) lines up with the path's start at x 300.
+    let top = Point::new(130.0, 100.0);
+    let (edge, label) = pressed_and_dragged(&d, id, (130.0, 100.0), top, (331.0, 300.5), false);
+    assert!(edge.distance(Point::new(330.0, 300.0)) < 1e-9, "the edge lands at {edge:?}");
+    assert_eq!(label.as_deref(), Some("path"));
+    // With Alignment Guides off, no line shows, and the bounds still line up.
+    let (edge, _) = pressed_and_dragged_with(&d, id, (130.0, 100.0), top, (331.0, 300.5), false, false);
+    assert!(edge.distance(Point::new(330.0, 300.0)) < 1e-9, "the edge lands at {edge:?}");
+    // A fill press 3 points inside the edge holds it the same way.
+    let (edge, _) = pressed_and_dragged(&d, id, (130.0, 103.0), top, (331.0, 303.5), false);
+    assert!(edge.distance(Point::new(330.0, 300.0)) < 1e-9, "the edge lands at {edge:?}");
+    // A fill press 10 points inside holds no edge: the bounds line up on x, and the pressed point
+    // does not land on the path.
+    let (grip, _) = pressed_and_dragged(&d, id, (130.0, 110.0), Point::new(130.0, 110.0), (331.0, 300.5), false);
+    assert!(grip.distance(Point::new(330.0, 300.5)) < 1e-9, "the grip lands at {grip:?}");
+    // Held by the edge with no path in reach, the bounds line up on x.
+    let (edge, _) = pressed_and_dragged(&d, id, (130.0, 100.0), top, (331.0, 280.0), false);
+    assert!(edge.distance(Point::new(330.0, 280.0)) < 1e-9, "the edge lands at {edge:?}");
+    // With a ruler guide at x 320 and nothing else in line, the left side (at 321) goes onto it
+    // while the point stays on the path.
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 320.0));
+    let (edge, label) = pressed_and_dragged(&d, id, (130.0, 100.0), top, (351.0, 300.5), false);
+    assert!(edge.distance(Point::new(350.0, 300.0)) < 1e-9, "the edge lands at {edge:?}");
+    assert_eq!(label.as_deref(), Some("path"));
+}
+
+/// #8568: near the end of a steep straight path, the bounds of a selection held by its edge line
+/// up by the shortest slide that keeps the held point on the path, not by a shorter one that
+/// would take it past the path's end.
+#[test]
+fn a_move_held_by_an_edge_slides_only_within_the_path() {
+    let (a, b) = (Point::new(300.0, 300.0), Point::new(310.0, 400.0));
+    // Two upright paths far below: lining the left side up with the one at 269.95 slides the
+    // held point 6.5 back along the path, past its start, and with the one at 271.343 slides it
+    // 7.5 on.
+    let (d, id) = doc_with_rect_and_lines(&[
+        (a, b),
+        (Point::new(269.95, 440.0), Point::new(269.95, 490.0)),
+        (Point::new(271.343, 440.0), Point::new(271.343, 490.0)),
+    ]);
+    let u = (b - a) / (b - a).hypot();
+    // Dropped on the path 6 points from its start, the top edge's point at (130, 100) leaves the
+    // left side at 30 points before it.
+    let q = a + u * 6.0;
+    let (edge, label) = pressed_and_dragged(&d, id, (130.0, 100.0), Point::new(130.0, 100.0), (q.x, q.y), false);
+    let off_line = (b - a).cross(edge - a) / (b - a).hypot();
+    assert!(off_line.abs() < 1e-9, "the edge lands at {edge:?}, {off_line} off the path");
+    assert!((edge.x - 30.0 - 271.343).abs() < 1e-9, "the left side lands at {}", edge.x - 30.0);
+    assert_eq!(label.as_deref(), Some("path"));
+}
+
+/// #8568: a straight path drawn with its handles pulled out along it counts as straight, also
+/// with a handle reaching past the far end while the curve stays between its ends: a selection
+/// held by its edge slides along it to line its bounds up, as along a plain line.
+#[test]
+fn a_move_held_by_an_edge_slides_along_a_straight_path_with_handles() {
+    use craft_geom::{Anchor, AnchorKind, PathData, SubPath};
+    let (a, b) = (Point::new(300.0, 300.0), Point::new(500.0, 300.0));
+    for (out, into) in [(350.0, 450.0), (520.0, 480.0)] {
+        let (mut d, id) = doc_with_rect();
+        let l = d.layers[0].id;
+        let n = d.alloc_id();
+        let anchors = vec![
+            Anchor { p: a, h_in: a, h_out: Point::new(out, 300.0), kind: AnchorKind::Corner },
+            Anchor { p: b, h_in: Point::new(into, 300.0), h_out: b, kind: AnchorKind::Corner },
+        ];
+        let path = PathData::single(SubPath::new(anchors, false));
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let (edge, label) = pressed_and_dragged(&d, id, (130.0, 100.0), Point::new(130.0, 100.0), (331.0, 300.5), false);
+        assert!(edge.distance(Point::new(330.0, 300.0)) < 1e-9, "handles at {out} and {into}: the edge lands at {edge:?}");
+        assert_eq!(label.as_deref(), Some("path"));
+    }
+}
+
+/// #8568: an artboard's ruler guide ends at the artboard's edge. A selection held by its edge
+/// slides along a shallow path onto such a guide when the slide brings its bounds within reach of
+/// the guide's end, even though they start out beyond it.
+#[test]
+fn a_move_held_by_an_edge_slides_onto_an_artboard_guide_it_reaches() {
+    let (a, b) = (Point::new(640.0, 300.0), Point::new(440.0, 310.0));
+    let (mut d, id) = doc_with_rect_and_lines(&[(a, b)]);
+    let u = (b - a) / (b - a).hypot();
+    // Held by the left edge at (100, 130) and dropped on the path where x is 507: the top is 30
+    // above the point, and the middle at x 557 is beyond the guide's end at 500 by more than half
+    // the width and the Snapping Tolerance. A slide of 6 along the path puts the top on the guide.
+    let q = a + u * ((a.x - 507.0) / -u.x);
+    let guide = q.y - 30.0 + u.y * 6.0;
+    let board = d.artboards[0].id;
+    d.add_ruler_guide(&vectorcraft_doc::Guide { artboard: Some(board), ..vectorcraft_doc::Guide::new(false, guide) });
+    let (edge, label) = pressed_and_dragged(&d, id, (100.0, 130.0), Point::new(100.0, 130.0), (q.x, q.y), false);
+    assert!(edge.distance(q + u * 6.0) < 1e-9, "the edge lands at {edge:?}, not {:?}", q + u * 6.0);
+    assert_eq!(label.as_deref(), Some("path"));
+}
+
+/// #8568: a selection held by its edge lands that point where two other paths cross, and where a
+/// path crosses a ruler guide ("intersect"), as an anchor does.
+#[test]
+fn a_move_held_by_an_edge_lands_it_where_paths_cross() {
+    let bottom = Point::new(150.0, 200.0);
+    let (mut d, id) =
+        doc_with_rect_and_lines(&[(Point::new(300.0, 400.0), Point::new(500.0, 300.0)), (Point::new(460.0, 250.0), Point::new(460.0, 420.0))]);
+    let (edge, label) = pressed_and_dragged(&d, id, (150.0, 200.0), bottom, (460.4, 320.5), false);
+    assert!(edge.distance(Point::new(460.0, 320.0)) < 1e-9, "the edge lands at {edge:?}");
+    assert_eq!(label.as_deref(), Some("intersect"));
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 440.0));
+    let (edge, label) = pressed_and_dragged(&d, id, (150.0, 200.0), bottom, (440.5, 330.5), false);
+    assert!(edge.distance(Point::new(440.0, 330.0)) < 1e-9, "the edge lands at {edge:?}");
+    assert_eq!(label.as_deref(), Some("intersect"));
+}
+
+/// #8568: an Alt copy held by its edge snaps to the original too: dragged along the original's
+/// top edge, the held point stays on that edge and the copy's right side lines up with another
+/// path.
+#[test]
+fn a_copy_held_by_an_edge_slides_along_the_originals_edge() {
+    let (d, id) = doc_with_rect_and_lines(&[(Point::new(230.0, 300.0), Point::new(230.0, 400.0))]);
+    let (edge, label) = pressed_and_dragged(&d, id, (130.0, 100.0), Point::new(130.0, 100.0), (161.0, 100.5), true);
+    assert!(edge.distance(Point::new(160.0, 100.0)) < 1e-9, "the edge lands at {edge:?}");
+    assert_eq!(label.as_deref(), Some("path"));
 }
 
 /// #7411: a selection grabbed by an anchor lands it where two other paths cross ("intersect"), and
@@ -354,7 +664,7 @@ fn a_corner_drag_counts_as_transforming_once_it_moves() {
         radii: [0.0; 4],
         kinds: Default::default(),
         radii_relative: false,
-        xf: vectorcraft_geom::Affine::translate((100.0, 100.0)),
+        xf: craft_geom::Affine::translate((100.0, 100.0)),
     };
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let id = d.alloc_id();
@@ -386,7 +696,7 @@ fn escape_cancels_a_corner_widget_drag() {
         radii: [0.0; 4],
         kinds: Default::default(),
         radii_relative: false,
-        xf: vectorcraft_geom::Affine::translate((100.0, 100.0)),
+        xf: craft_geom::Affine::translate((100.0, 100.0)),
     };
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let id = d.alloc_id();
@@ -448,6 +758,28 @@ fn escape_cancels_a_bracket_drag() {
     assert!(t.pointer(&cx, &ev(PointerKind::Up, 330.0, 290.0)).is_empty(), "the release commits nothing");
 }
 
+/// A bracket drag of type on a path reads where it is released, and a tool switch cancels it.
+#[test]
+fn a_bracket_drag_reads_its_release_and_a_tool_switch_cancels_it() {
+    let (d, id) = crate::testutil::doc_with_path_type();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    check_widget_release_and_tool_switch(&cx, Point::new(280.0, 290.0), Point::new(320.0, 290.0), Point::new(340.0, 290.0));
+}
+
+/// A corner widget drag reads where it is released, and a tool switch cancels it.
+#[test]
+fn a_corner_widget_drag_reads_its_release_and_a_tool_switch_cancels_it() {
+    let (d, id) = doc_with_live_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    check_widget_release_and_tool_switch(&cx, Point::new(190.0, 191.0), Point::new(175.0, 176.0), Point::new(165.0, 166.0));
+}
+
 /// #812: with Smart Guides on, hovering near an object's centre or an anchor labels it, and a
 /// press there grabs the object by that point.
 #[test]
@@ -486,7 +818,7 @@ fn two_rects(other: Rect) -> (vectorcraft_doc::Document, NodeId, NodeId) {
     let (mut d, a) = doc_with_rect();
     let l = d.layers[0].id;
     let b = d.alloc_id();
-    let path = vectorcraft_geom::shapes::rectangle(other);
+    let path = craft_geom::shapes::rectangle(other);
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(b, path, vectorcraft_doc::Appearance::default_art())).unwrap();
     (d, a, b)
 }
@@ -715,8 +1047,8 @@ fn the_rotate_cursor_wraps_the_corner_it_is_at() {
 
 #[test]
 fn a_rotated_large_selection_keeps_handles_outside_its_axis_aligned_bounds() {
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::shapes;
 
     let mut d = vectorcraft_doc::Document::new(4000.0, 500.0);
     let layer = d.layers[0].id;
@@ -746,8 +1078,8 @@ fn a_rotated_large_selection_keeps_handles_outside_its_axis_aligned_bounds() {
 
 #[test]
 fn a_large_selection_keeps_a_pie_widget_just_outside_the_art() {
+    use craft_geom::{Affine, shapes};
     use vectorcraft_doc::{Appearance, LiveShape, Node, NodeKind};
-    use vectorcraft_geom::{Affine, shapes};
 
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let layer = d.layers[0].id;
@@ -814,7 +1146,7 @@ fn hidden_box_handles_take_no_press_while_anchors_are_selected() {
     s.anchors.entry(id).or_default().insert((0, 1));
     let c = cx(&d, &s, &p);
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, top_middle, Mods::default()), Cursor::Move);
+    assert_eq!(t.cursor(&c, top_middle, Mods::default()), Cursor::SelectionMove);
     let down = t.pointer(&c, &ev(PointerKind::Down, 150.0, 100.0));
     assert!(!down.contains(&Action::Begin("Scale".into())), "{down:?}");
     assert!(!crate::select::bbox_handle_at(&c, top_middle));
@@ -945,6 +1277,23 @@ fn a_shift_move_lands_the_edges_on_a_ruler_guide() {
     assert!(moved_by(m, (231.0, 0.0)), "{m:?}");
 }
 
+/// #4312: a diagonal Shift move reaches an artboard guide only where the move puts the bounds
+/// within the guide's run: the middle at x 556 is beyond the guide's end at 500 by more than half
+/// the width and the Snapping Tolerance, so the top (506) does not slide onto the guide at 503.
+#[test]
+fn a_diagonal_shift_move_reaches_an_artboard_guide_where_the_move_puts_it() {
+    let (mut d, id) = doc_with_rect();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 500.0, 1600.0);
+    let board = d.artboards[0].id;
+    d.add_ruler_guide(&vectorcraft_doc::Guide { artboard: Some(board), ..vectorcraft_doc::Guide::new(false, 503.0) });
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let (m, _) = shift_moved(&c, (556.0, 556.0));
+    assert!(moved_by(m, (406.0, 406.0)), "{m:?}");
+}
+
 /// With Smart Guides on, a moved selection reaches a ruler guide within the Snapping Tolerance
 /// (4 px), as drawing and handle drags do; with Smart Guides off, Snap to Point reaches it within
 /// its own distance (2 px).
@@ -1000,7 +1349,7 @@ fn an_alt_copy_snaps_to_the_original_left_behind() {
     let mut moved = d.clone();
     let l = moved.layers[0].id;
     moved.remove(id).unwrap();
-    let r = vectorcraft_geom::shapes::rectangle(Rect::new(150.0, 100.0, 250.0, 200.0));
+    let r = craft_geom::shapes::rectangle(Rect::new(150.0, 100.0, 250.0, 200.0));
     moved.insert(Some(l), 0, Node::path(id, r, Appearance::default_art())).unwrap();
     let c = cx(&moved, &s, &p);
     let alt = Mods { alt: true, ..Mods::default() };
@@ -1008,6 +1357,84 @@ fn an_alt_copy_snaps_to_the_original_left_behind() {
     assert_eq!(dx(&t.pointer(&c, &ev(PointerKind::Drag, 253.0, 150.0).with_mods(alt))), 100.0);
     // Without Alt nothing stays behind there.
     assert_eq!(dx(&t.pointer(&c, &ev(PointerKind::Drag, 253.0, 150.0))), 103.0);
+}
+
+/// With Use Preview Bounds on, Smart Guides line up the moved selection's geometric bounds with
+/// the other art's, as they do with it off: an edge lands exactly on the other path's edge, and the
+/// edge of a stroke does not pull it there (#6436).
+#[test]
+fn a_move_lines_up_geometric_edges_with_use_preview_bounds_on() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+    // An artboard whose edges and center are out of reach, and two rectangles stroked 20 pt.
+    let mut d = Document::new(1000.0, 1000.0);
+    let l = d.layers[0].id;
+    let mut add = |r: Rect| {
+        let id = d.alloc_id();
+        let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), wide)).unwrap();
+        id
+    };
+    let a = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+    add(Rect::new(300.0, 100.0, 400.0, 200.0));
+    let s = Selection { objects: vec![a], ..Default::default() };
+    let p = paint();
+    for preview in [false, true] {
+        let c = ToolContext { preview_bounds: preview, ..cx(&d, &s, &p) };
+        let dragged = |to: f64| {
+            let mut t = SelectionTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+            let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            (v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap())
+        };
+        // The right edge, 1 pt short of the other rectangle's left edge (x = 300), lands on it.
+        assert_eq!(dragged(249.0), (100.0, 0.0), "preview {preview}");
+        // 9 pt short, it stays where it is dragged, though the edge of its stroke is 1 pt past there.
+        assert_eq!(dragged(241.0), (91.0, 0.0), "preview {preview}");
+    }
+}
+
+/// With Use Preview Bounds on, a scale handle drags the visual box, and Smart Guides line up the
+/// selection's geometric edge with the other art's geometric edge, as a move does.
+#[test]
+fn a_scale_lines_up_geometric_edges_with_use_preview_bounds_on() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+    // An artboard whose edges and center are out of reach, and two rectangles stroked 20 pt.
+    let mut d = Document::new(1000.0, 1000.0);
+    let l = d.layers[0].id;
+    let mut add = |r: Rect| {
+        let id = d.alloc_id();
+        let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), wide)).unwrap();
+        id
+    };
+    let a = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+    add(Rect::new(300.0, 100.0, 400.0, 200.0));
+    let s = Selection { objects: vec![a], ..Default::default() };
+    let p = paint();
+    // The right edge of the box the right-middle handle leaves: the geometric edge with the option
+    // off, the visual edge 10 pt outside it with the option on.
+    let right = |preview: bool, from: f64, to: f64| {
+        let c = ToolContext { preview_bounds: preview, ..cx(&d, &s, &p) };
+        let mut t = SelectionTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, from, 150.0));
+        let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+        match a.last() {
+            Some(Action::Preview(cmd, v)) if cmd == "object.setBounds" => 90.0 + v["width"].as_f64().unwrap(),
+            Some(Action::Preview(_, v)) => v["matrix"][0].as_f64().unwrap() * 200.0 + v["matrix"][4].as_f64().unwrap(),
+            _ => panic!("{a:?}"),
+        }
+    };
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-9;
+    // Option off: the edge 1 pt short of the other rectangle's left edge (x = 300) lands on it.
+    assert!(near(right(false, 200.0, 299.0), 300.0), "{}", right(false, 200.0, 299.0));
+    assert!(near(right(false, 200.0, 291.0), 291.0), "{}", right(false, 200.0, 291.0));
+    // Option on: the geometric edge 1 pt short lands on it, which leaves the visual edge at 310.
+    assert!(near(right(true, 210.0, 309.0), 310.0), "{}", right(true, 210.0, 309.0));
+    // The visual edge 1 pt past it does not pull the box there: the geometric edge is 9 pt short.
+    assert!(near(right(true, 210.0, 301.0), 301.0), "{}", right(true, 210.0, 301.0));
 }
 
 /// Smart Guides › Snap to Last Location: a move that comes within Snapping Tolerance of where it
@@ -1060,7 +1487,7 @@ fn snap_to_pixel_wins_over_snap_to_last_location() {
     d.artboards[0].rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(100.3, 100.4, 200.3, 200.4));
+    let square = craft_geom::shapes::rectangle(Rect::new(100.3, 100.4, 200.3, 200.4));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, square, vectorcraft_doc::Appearance::default_art())).unwrap();
     let mut s = Selection::default();
     s.add(id);
@@ -1093,7 +1520,7 @@ fn a_move_shows_the_filled_arrow_hollow_on_a_snap_and_alt_the_copy_cursor() {
     d.artboards[0].rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
     let l = d.layers[0].id;
     let b = d.alloc_id();
-    let sq = vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0));
+    let sq = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0));
     d.insert(Some(l), 1, Node::path(b, sq, Appearance::default_art())).unwrap();
     let mut s = Selection::default();
     s.add(b);
@@ -1215,7 +1642,7 @@ fn a_shift_move_snapped_to_pixels_stays_on_its_line() {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(100.3, 100.4, 200.3, 200.4));
+    let square = craft_geom::shapes::rectangle(Rect::new(100.3, 100.4, 200.3, 200.4));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, square, vectorcraft_doc::Appearance::default_art())).unwrap();
     let mut s = Selection::default();
     s.add(id);
@@ -1241,7 +1668,7 @@ fn a_shift_move_lined_up_by_smart_guides_stays_on_its_line() {
         let (mut d, id) = doc_with_rect();
         let l = d.layers[0].id;
         let other = d.alloc_id();
-        d.insert(Some(l), 1, vectorcraft_doc::Node::path(other, vectorcraft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art()))
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(other, craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art()))
             .unwrap();
         (d, id)
     };
@@ -1280,7 +1707,7 @@ fn a_shift_move_spaced_by_smart_guides_stays_on_its_line() {
     let l = d.layers[0].id;
     for x in [330.0, 440.0] {
         let other = d.alloc_id();
-        let sq = vectorcraft_geom::shapes::rectangle(Rect::new(x, 102.0, x + 50.0, 202.0));
+        let sq = craft_geom::shapes::rectangle(Rect::new(x, 102.0, x + 50.0, 202.0));
         d.insert(Some(l), 1, vectorcraft_doc::Node::path(other, sq, vectorcraft_doc::Appearance::default_art())).unwrap();
     }
     let mut s = Selection::default();
@@ -1300,7 +1727,7 @@ fn a_shift_move_snapped_by_its_grabbed_point_stays_on_its_line() {
     let (mut d, id) = doc_with_rect();
     let l = d.layers[0].id;
     let other = d.alloc_id();
-    let sq = vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 151.5, 350.0, 201.5));
+    let sq = craft_geom::shapes::rectangle(Rect::new(300.0, 151.5, 350.0, 201.5));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(other, sq, vectorcraft_doc::Appearance::default_art())).unwrap();
     d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 420.5));
     let mut s = Selection::default();
@@ -1453,8 +1880,8 @@ fn a_click_on_a_selected_object_makes_it_the_key() {
 /// click inside an isolated compound path picks a member.
 #[test]
 fn a_click_makes_only_a_selected_top_level_object_the_key() {
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
-    use vectorcraft_geom::shapes;
     let p = paint();
     let click = |d: &Document, s: &Selection, isolation: NodeId| {
         let c = ToolContext { isolation: Some(isolation), ..cx(d, s, &p) };
@@ -1564,7 +1991,7 @@ fn e_during_a_marquee_takes_only_the_objects_inside() {
     use vectorcraft_doc::{Appearance, Node};
     let (mut d, inside) = doc_with_rect();
     let l = d.layers[0].id;
-    let rect = |id, r| Node::path(id, vectorcraft_geom::shapes::rectangle(r), Appearance::default_art());
+    let rect = |id, r| Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art());
     let (touched, g, a, b) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
     d.insert(Some(l), 1, rect(touched, Rect::new(250.0, 100.0, 350.0, 200.0))).unwrap();
     // A group with one member inside the marquee and one outside it.
@@ -1744,7 +2171,7 @@ fn marquee_passes_through_locked_guide_objects() {
     let l = d.layers[0].id;
     let g = d.alloc_id();
     let pts = [Point::new(20.0, 20.0), Point::new(400.0, 20.0), Point::new(400.0, 400.0), Point::new(20.0, 400.0)];
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     let mut guide = vectorcraft_doc::Node::path(g, path, vectorcraft_doc::Appearance::default_art());
     let vectorcraft_doc::NodeKind::Path { guide: flag, .. } = &mut guide.kind else { panic!("a path") };
     *flag = true;
@@ -1863,7 +2290,7 @@ fn handle_drag_snaps_to_the_other_objects_with_smart_guides() {
     let l = d.layers[0].id;
     let id = d.alloc_id();
     let r = Rect::new(250.0, 100.0, 300.0, 150.0);
-    d.insert(Some(l), 1, Node::path(id, vectorcraft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    d.insert(Some(l), 1, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
     let mut s = Selection::default();
     s.add(id);
     let p = paint();
@@ -1920,8 +2347,9 @@ fn handle_drag_lands_what_it_moves_on_the_grid() {
     // The bottom-right corner, dragged to (213, 204), lands on (216, 207).
     let r = drag((200.0, 200.0), (213.0, 204.0), none);
     assert!(near(r, Rect::new(100.0, 100.0, 216.0, 207.0)), "{r:?}");
-    // Shift: the corner, at (213, 213) in proportion, lands on (216, 216), still square.
-    let r = drag((200.0, 200.0), (213.0, 204.0), Mods { shift: true, ..none });
+    // Shift: the corner, at (212, 212) on its diagonal nearest the pointer, lands on (216, 216),
+    // still square.
+    let r = drag((200.0, 200.0), (213.0, 211.0), Mods { shift: true, ..none });
     assert!(near(r, Rect::new(100.0, 100.0, 216.0, 216.0)), "{r:?}");
     // Alt: the right side lands on 216 and the left side mirrors it about the center.
     let r = drag((200.0, 150.0), (213.0, 150.0), Mods { alt: true, ..none });
@@ -1975,7 +2403,7 @@ fn move_follows_the_while_moving_option() {
     let p = paint();
     let pixel_snap = PixelSnap { moving: false, ..PixelSnap::default() };
     let c = ToolContext { snap_to_pixel: true, pixel_snap, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
-    let snap = MoveSnap::new(&c);
+    let mut snap = MoveSnap::new(&c);
     let (dv, _) = snap.snap(&c, Point::new(150.0, 150.0), Vec2::new(3.3, 4.6), false);
     assert!((dv - Vec2::new(3.3, 4.6)).hypot() < 1e-9, "{dv:?}");
     let on = ToolContext { pixel_snap: PixelSnap::default(), ..c };
@@ -1996,7 +2424,7 @@ fn handle_drag_snaps_to_anchors_and_ruler_guides_with_snap_to_point() {
     let (mut d, id) = doc_with_rect();
     let l = d.layers[0].id;
     let other = d.alloc_id();
-    let sq = vectorcraft_geom::shapes::rectangle(Rect::new(250.0, 250.0, 300.0, 300.0));
+    let sq = craft_geom::shapes::rectangle(Rect::new(250.0, 250.0, 300.0, 300.0));
     d.insert(Some(l), 1, Node::path(other, sq, Appearance::default_art())).unwrap();
     d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 230.5));
     let mut s = Selection::default();
@@ -2032,8 +2460,7 @@ fn smart_guide_display_preferences_drive_the_readouts_and_the_pull() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    d.insert(Some(l), 1, Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(250.0, 100.0, 300.0, 150.0)), Appearance::default_art()))
-        .unwrap();
+    d.insert(Some(l), 1, Node::path(id, craft_geom::shapes::rectangle(Rect::new(250.0, 100.0, 300.0, 150.0)), Appearance::default_art())).unwrap();
     let mut s = Selection::default();
     s.add(id);
     let p = paint();
@@ -2085,7 +2512,7 @@ fn handle_drag_of_a_turned_box_snaps_on_the_page() {
         let l = d.layers[0].id;
         let id = d.alloc_id();
         let r = Rect::new(250.0, 100.0, 300.0, 150.0);
-        d.insert(Some(l), 1, Node::path(id, vectorcraft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+        d.insert(Some(l), 1, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
         let c = Point::new(275.0, 125.0);
         d.node_mut(id)
             .unwrap()
@@ -2198,13 +2625,13 @@ fn overflowing_area_type() -> (vectorcraft_doc::Document, NodeId, NodeId, Point)
 fn the_out_port_of_type_on_a_path_loads_its_text() {
     let (mut d, id) = doc_with_area_type();
     let Some(vectorcraft_doc::NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
-    let line = vectorcraft_geom::kurbo::Line::new((0.0, 200.0), (100.0, 200.0));
+    let line = craft_geom::kurbo::Line::new((0.0, 200.0), (100.0, 200.0));
     t.kind = vectorcraft_doc::TextKind::OnPath {
-        path: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::kurbo::Shape::to_path(&line, 0.1)),
+        path: craft_geom::PathData::from_bezpath(&craft_geom::kurbo::Shape::to_path(&line, 0.1)),
         start: 0.0,
         end: Some(0.8),
     };
-    t.xf = vectorcraft_geom::Affine::IDENTITY;
+    t.xf = craft_geom::Affine::IDENTITY;
     t.runs = vec![vectorcraft_doc::TextRun::new("Words that run past the end of the path. ".repeat(5), vectorcraft_doc::CharStyle::default())];
     let mut s = Selection::default();
     s.set([id]);
@@ -2264,8 +2691,8 @@ fn a_click_on_the_out_port_loads_the_text_and_the_next_click_or_drag_threads_it(
 /// placing the text or Escape ends both.
 #[test]
 fn loaded_text_shows_the_link_cursor_where_a_click_threads_it_into_the_object() {
+    use craft_geom::shapes;
     use vectorcraft_doc::{Node, NodeKind, TextKind, TextObject};
-    use vectorcraft_geom::shapes;
     let (mut d, id, rect, port) = overflowing_area_type();
     let l = d.layers[0].id;
     let add = |d: &mut vectorcraft_doc::Document, n: NodeKind| {
@@ -2282,10 +2709,10 @@ fn loaded_text_shows_the_link_cursor_where_a_click_threads_it_into_the_object() 
     let threaded = add(&mut d, area(100.0, 380.0));
     let next = add(&mut d, area(250.0, 440.0));
     d.text_threads.push(vec![threaded, next]);
-    let line = vectorcraft_geom::kurbo::Line::new((50.0, 250.0), (250.0, 250.0));
+    let line = craft_geom::kurbo::Line::new((50.0, 250.0), (250.0, 250.0));
     let open = Node::path(
         d.alloc_id(),
-        vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::kurbo::Shape::to_path(&line, 0.1)),
+        craft_geom::PathData::from_bezpath(&craft_geom::kurbo::Shape::to_path(&line, 0.1)),
         vectorcraft_doc::Appearance::default_art(),
     );
     d.insert(Some(l), 0, open).unwrap();
@@ -2342,7 +2769,7 @@ fn loaded_text_shows_no_link_cursor_over_a_compound_paths_member() {
     let (mut d, id, _, port) = overflowing_area_type();
     let l = d.layers[0].id;
     let (c, member) = (d.alloc_id(), d.alloc_id());
-    let path = Node::path(member, vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 400.0, 200.0)), Appearance::default_art());
+    let path = Node::path(member, craft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 400.0, 200.0)), Appearance::default_art());
     let mut compound = Node::new(c, NodeKind::Compound { children: vec![std::sync::Arc::new(path)], rule: Default::default() });
     compound.appearance = Appearance::default_art().into();
     d.insert(Some(l), 0, compound).unwrap();
@@ -2370,7 +2797,7 @@ fn loaded_text_threads_into_the_art_on_a_layer_masks_edge() {
     let art = d.alloc_id();
     let picture = vectorcraft_doc::Node::path(
         art,
-        vectorcraft_geom::shapes::rectangle(Rect::new(350.0, 350.0, 550.0, 550.0)),
+        craft_geom::shapes::rectangle(Rect::new(350.0, 350.0, 550.0, 550.0)),
         vectorcraft_doc::Appearance::default_art(),
     );
     add_masked_layer(&mut d, Rect::new(400.0, 400.0, 500.0, 500.0), picture);
@@ -2403,8 +2830,7 @@ fn a_double_click_on_type_at_a_layer_masks_edge_edits_it() {
 fn a_guide_on_a_layer_masks_edge_is_released() {
     let (mut d, _) = doc_with_rect();
     let id = d.alloc_id();
-    let mut guide_path =
-        vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(450.0, 350.0, 550.0, 550.0)), Default::default());
+    let mut guide_path = vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(Rect::new(450.0, 350.0, 550.0, 550.0)), Default::default());
     let vectorcraft_doc::NodeKind::Path { guide, .. } = &mut guide_path.kind else { panic!("a path") };
     *guide = true;
     add_masked_layer(&mut d, Rect::new(400.0, 400.0, 500.0, 500.0), guide_path);
@@ -2643,7 +3069,7 @@ fn the_bounding_box_of_point_type_follows_measure_type_by_glyph_bounds() {
 fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
     use vectorcraft_doc::{Appearance, Node, NodeKind, Symbol, SymbolEdit};
     let (mut d, rect) = doc_with_rect();
-    let art = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::default_art());
+    let art = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::default_art());
     d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: std::sync::Arc::new(art) });
     let (l, id) = (d.layers[0].id, d.alloc_id());
     let xf = Affine::translate((300.0, 300.0)) * Affine::scale(2.0);
@@ -2672,19 +3098,20 @@ fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
 
 /// #4891 for the Selection tool: a press on a selected object's centre point (Attributes › Show
 /// Center) moves the selection, also where no art is painted (an unfilled shape), which the press
-/// would otherwise take for a marquee; anywhere else a press still starts one.
+/// would otherwise take for a marquee; anywhere else a press still starts one. With Object
+/// Selection by Path Only, so that the inside of the unfilled shape takes no press of its own.
 #[test]
 fn a_press_on_the_centre_point_moves_an_unfilled_shape() {
     let (d, id) = doc_with_live_rect();
     let mut s = Selection::default();
     s.add(id);
     let p = paint();
-    let c = cx(&d, &s, &p);
+    let c = ToolContext { path_only: true, ..cx(&d, &s, &p) };
     let centre = Point::new(150.0, 150.0);
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, centre, Mods::default()), Cursor::Move);
+    assert_eq!(t.cursor(&c, centre, Mods::default()), Cursor::SelectionMove);
     // Cmd/Ctrl selects the object behind, not the centre point, so the pointer says neither.
-    assert_ne!(t.cursor(&c, centre, Mods { cmd: true, ..Mods::default() }), Cursor::Move);
+    assert_ne!(t.cursor(&c, centre, Mods { cmd: true, ..Mods::default() }), Cursor::SelectionMove);
     assert!(t.pointer(&c, &ev(PointerKind::Down, centre.x, centre.y)).is_empty());
     let a = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 160.0));
     assert_eq!(a.first(), Some(&Action::Begin("Move".into())), "{a:?}");
@@ -2700,6 +3127,30 @@ fn a_press_on_the_centre_point_moves_an_unfilled_shape() {
     let a = t.pointer(&c, &ev(PointerKind::Drag, 450.0, 450.0));
     assert!(a.is_empty(), "{a:?}");
     assert!(matches!(t.overlays(&c).first(), Some(Overlay::SelectionMarquee { .. })), "a marquee");
+}
+
+/// A drag inside an unselected unfilled shape, away from its path, makes a marquee and leaves the
+/// shape where it is by default; with Select Inside Unfilled Shapes on, the press selects the shape
+/// and the drag moves it (#9175).
+#[test]
+fn a_drag_inside_an_unfilled_shape_makes_a_marquee_unless_asked() {
+    let (d, id) = doc_with_live_rect();
+    let none = Selection::default();
+    let p = paint();
+    let inside = Point::new(130.0, 130.0);
+    let c = cx(&d, &none, &p);
+    let mut t = SelectionTool::default();
+    assert!(t.pointer(&c, &ev(PointerKind::Down, inside.x, inside.y)).is_empty(), "nothing is selected");
+    let a = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 160.0));
+    assert!(a.is_empty(), "nothing moves: {a:?}");
+    assert!(matches!(t.overlays(&c).first(), Some(Overlay::SelectionMarquee { .. })), "a marquee");
+    let c = ToolContext { unfilled_interiors: true, ..cx(&d, &none, &p) };
+    let mut t = SelectionTool::default();
+    let a = t.pointer(&c, &ev(PointerKind::Down, inside.x, inside.y));
+    assert_eq!(a, vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
+    let a = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 160.0));
+    assert!(a.iter().any(|a| *a == Action::Begin("Move".into())), "the shape moves: {a:?}");
+    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::SelectionMarquee { .. })), "no marquee");
 }
 
 /// A Shift-press on a selected object's centre point moves the selection too, held to 45° steps,
@@ -2744,7 +3195,7 @@ fn a_thin_shapes_centre_point_gives_the_handles_the_pointer() {
         radii: [0.0; 4],
         kinds: Default::default(),
         radii_relative: false,
-        xf: vectorcraft_geom::Affine::translate((100.0, 100.0)),
+        xf: craft_geom::Affine::translate((100.0, 100.0)),
     };
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let (layer, id) = (d.layers[0].id, d.alloc_id());
@@ -2778,7 +3229,7 @@ fn a_ruler_guide_under_the_centre_point_keeps_the_pointer() {
     assert!(hit_center(&c, centre, c.point_tol()).is_some());
     let mut t = SelectionTool::default();
     let cursor = t.cursor(&c, centre, Mods::default());
-    assert_ne!(cursor, Cursor::Move, "the guide's cursor, not the move arrow");
+    assert_ne!(cursor, Cursor::SelectionMove, "the guide's cursor, not the move arrow");
     let down = t.pointer(&c, &ev(PointerKind::Down, centre.x, centre.y));
     let drag = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 150.0));
     assert!(drag.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "guide.move")), "the guide drags: {down:?} {drag:?}");
@@ -2793,9 +3244,9 @@ fn outline_view_click_through_an_image_selects_the_path_behind() {
     let mut d = Document::new(500.0, 500.0);
     let layer = d.layers[0].id;
     let (back, image) = (d.alloc_id(), d.alloc_id());
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
     d.insert(Some(layer), 0, Node::path(back, square, Appearance::default_art())).unwrap();
-    let xf = vectorcraft_geom::Affine::translate((150.0, 150.0));
+    let xf = craft_geom::Affine::translate((150.0, 150.0));
     let im = ImageObject { key: "k".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
     d.insert(Some(layer), 1, Node::new(image, NodeKind::Image(Box::new(im)))).unwrap();
     let selects = |a: &[Action], id: NodeId| a.iter().any(|a| matches!(a, Action::Exec(c, v) if c == "select.set" && v["ids"] == json!([id.0])));
@@ -2835,8 +3286,8 @@ fn outline_view_marquees_measure_a_clip_group_by_its_plain_clipping_path() {
 /// the group around them. A press on a member that is not selected still selects the whole group.
 #[test]
 fn a_press_on_a_selected_member_of_a_group_moves_the_selected_members() {
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::shapes;
     let mut d = Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     let (outer, inner, a, b, c) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
@@ -2853,7 +3304,7 @@ fn a_press_on_a_selected_member_of_a_group_moves_the_selected_members() {
         s.set(picked.iter().copied());
         let c = cx(&d, &s, &p);
         let mut t = SelectionTool::default();
-        assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::Move, "{picked:?}");
+        assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::SelectionMove, "{picked:?}");
         let down = t.pointer(&c, &ev(PointerKind::Down, 125.0, 125.0));
         assert!(!is_select(&down), "{picked:?}: {down:?}");
         let drag = t.pointer(&c, &ev(PointerKind::Drag, 145.0, 125.0));
@@ -2894,7 +3345,44 @@ fn a_press_on_a_selected_member_of_a_group_moves_the_selected_members() {
     s.anchors.insert(a, [(0, 0), (0, 1), (0, 2), (0, 3)].into_iter().collect());
     let c = cx(&d, &s, &p);
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::Move, "every anchor");
+    assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::SelectionMove, "every anchor");
     let down = t.pointer(&c, &ev(PointerKind::Down, 125.0, 125.0));
     assert!(!is_select(&down), "every anchor: {down:?}");
+}
+
+/// A press near an anchor of a member selected inside a group grabs the member by that anchor,
+/// so with Smart Guides or Snap to Point on that anchor is the point that snaps during the move.
+#[test]
+fn a_press_near_an_anchor_of_a_selected_group_member_grabs_it_by_that_anchor() {
+    use craft_geom::shapes;
+    use vectorcraft_doc::{Appearance, Document, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let (outer, inner, a, b) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let path = |id: NodeId, x: f64| Node::path(id, shapes::rectangle(Rect::new(x, 100.0, x + 50.0, 150.0)), Appearance::default_art());
+    d.insert(Some(l), 0, Node::group(outer, vec![])).unwrap();
+    d.insert(Some(outer), 0, Node::group(inner, vec![])).unwrap();
+    d.insert(Some(inner), 0, path(a, 100.0)).unwrap();
+    d.insert(Some(outer), 1, path(b, 300.0)).unwrap();
+    let mut s = Selection::default();
+    s.set([a]);
+    let p = paint();
+    for (smart_guides, snap_to_point) in [(true, true), (true, false), (false, true)] {
+        // The bounding box hidden: its corner handle sits on the anchor and would take the press.
+        let c = ToolContext { smart_guides, snap_to_point, show_bbox: false, ..cx(&d, &s, &p) };
+        let mut t = SelectionTool::default();
+        let down = t.pointer(&c, &ev(PointerKind::Down, 103.0, 103.0));
+        assert!(down.is_empty(), "smart guides {smart_guides}, snap to point {snap_to_point}: {down:?}");
+        assert!(
+            matches!(t.state, State::Moving { hold, grip: Grip::Anchor, .. } if hold == Point::new(100.0, 100.0)),
+            "smart guides {smart_guides}, snap to point {snap_to_point}: {:?}",
+            t.state
+        );
+        // The grabbed anchor follows the pointer: dragged to (301.5, 101), the anchor at (100, 100)
+        // lands on the other member's anchor at (300, 100).
+        let a = t.pointer(&c, &ev(PointerKind::Drag, 301.5, 101.0));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("smart guides {smart_guides}, snap to point {snap_to_point}: {a:?}") };
+        let moved = (v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap());
+        assert!((moved.0 - 200.0).abs() < 1e-9 && moved.1.abs() < 1e-9, "smart guides {smart_guides}, snap to point {snap_to_point}: {moved:?}");
+    }
 }

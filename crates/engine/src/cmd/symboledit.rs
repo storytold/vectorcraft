@@ -14,10 +14,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration};
-use vectorcraft_geom::{Affine, Point};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
 use super::{EngineError, Result, Session, bad, number_or, object_param, ok, str_param};
@@ -231,6 +231,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         st.selection.prune(&st.doc);
         st.history.redo = Arc::unwrap_or_clone(redo);
         st.revision += 1;
+        st.rollbacks += 1;
     } else {
         s.edit("Exit Symbol Editing Mode", |d, sel| {
             finish(d, sel);
@@ -422,6 +423,19 @@ fn each_changed_instance(n: &mut Node, name: &str, f: &mut dyn FnMut(&mut Vec<Sy
             each_changed_instance(Arc::make_mut(c), name, f);
         }
     }
+}
+
+/// Each instance's appearance changes to objects of symbol `name`'s art follow those objects after
+/// its art changed from `old` outside symbol editing (a graph in it drawn again): a change to an
+/// object that is no longer there is dropped ([`follow_objects`]).
+pub(crate) fn follow_art_change(d: &mut Document, name: &str, old: &Arc<Node>) {
+    let Some(new) = d.symbols.iter().find(|s| s.name == name).map(|s| s.art.clone()) else { return };
+    let parts = |art: &Arc<Node>| match (&art.kind, art.children()) {
+        (NodeKind::Group { .. }, Some(ch)) => (ch.to_vec(), true),
+        _ => (vec![art.clone()], false),
+    };
+    let (old, new) = (parts(old), parts(&new));
+    follow_objects(d, name, (&old.0, old.1), (&new.0, new.1));
 }
 
 /// Each instance's appearance changes to objects of symbol `name`'s art follow those objects

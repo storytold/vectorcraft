@@ -3,10 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::{PathData, Point, Rect};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
-use vectorcraft_geom::{PathData, Point, Rect};
 use vectorcraft_pathops::addons as po;
 
 use super::super::super::edit::outermost;

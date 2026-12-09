@@ -31,22 +31,25 @@ pub(super) fn arrange(s: &mut Session, how: Arrange) -> Result<Value> {
                 None => by_parent.push((par, vec![*id])),
             }
         }
-        // In a clip group or a clipping layer the clipping path and the art go anywhere among
-        // its members: the clip keeps its clipping path wherever it is (`refresh_clips`).
-        for (par, group) in by_parent {
+        for (par, mut group) in by_parent {
+            // Keep a Shaper group's source shapes at the bottom.
+            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(|n| n.extras().shaper.is_some()));
+            if floor > 0 {
+                group.retain(|id| d.position(*id).is_some_and(|(_, idx, _)| idx >= floor));
+            }
             for (k, id) in group.iter().enumerate() {
                 let Some((_, idx, _)) = d.position(*id) else { continue };
                 // The parent's art, without the ruler guides that stay above it.
                 let len = d.children(par).map_or(0, |ch| Node::guide_run_start(ch));
-                if len == 0 {
+                if len <= floor {
                     continue;
                 }
                 let last = len - 1;
                 let to = match how {
-                    Arrange::Front => last.saturating_sub(k),
-                    Arrange::Back => k.min(last),
+                    Arrange::Front => last.saturating_sub(k).max(floor),
+                    Arrange::Back => (floor + k).min(last),
                     Arrange::Forward => (idx + 1).min(last.saturating_sub(k)).max(idx),
-                    Arrange::Backward => idx.saturating_sub(1).max(k.min(idx)),
+                    Arrange::Backward => idx.saturating_sub(1).max(floor + k.min(idx.saturating_sub(floor))),
                 };
                 if to != idx {
                     d.move_node(*id, par, to)?;
@@ -96,6 +99,57 @@ pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {
     let gid = s.edit("Group", |d, sel| {
         let gid = group_nodes(d, &ids)?;
         sel.set([gid]);
+        Ok(gid)
+    })?;
+    Ok(json!({ "id": gid.0 }))
+}
+
+/// `object.newGroup`: an empty group, or with `compound` an empty compound path, in a layer or a
+/// group (default: the current layer), on top of its contents or at `index` (0 = bottom; refused
+/// in an Image Trace object, whose source image stays at the bottom). The selection stays as it is.
+pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.newGroup";
+    // Only an omitted key takes its default; `null` is refused like any other bad value.
+    let compound = match p.get("compound") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(C, "compound must be true or false"))?,
+    };
+    let st = s.doc()?;
+    let parent = match p.get("parent") {
+        None => st.current_layer().or_else(|| st.doc.default_layer()).ok_or_else(|| bad(C, "the document has no layer"))?,
+        Some(v) => NodeId(v.as_u64().ok_or_else(|| bad(C, "parent must be a layer or group id"))?),
+    };
+    let index = match p.get("index") {
+        None => usize::MAX,
+        Some(v) => v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "index must be a whole number"))?,
+    };
+    let d = &st.doc;
+    let Some(n) = d.node(parent) else { return Err(bad(C, format!("no layer or group {}", parent.0))) };
+    if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.extras().graph.is_some() {
+        return Err(bad(C, format!("{} is not a layer or group", parent.0)));
+    }
+    // A Shaper group rebuilds its contents from the source art it holds first.
+    if n.extras().shaper.is_some() {
+        return Err(bad(C, format!("{} is a Shaper group, whose contents are made from its source art", parent.0)));
+    }
+    if !d.is_editable(parent) {
+        return Err(bad(C, "the layer or group is hidden or locked"));
+    }
+    // An Image Trace object keeps its source image first; a group below it would end the tracing.
+    if index == 0 && crate::cmd::is_trace_group(n) {
+        return Err(bad(C, "index 0 of an Image Trace object is its source image; use index 1 or more"));
+    }
+    let label = if compound { "Compound Path" } else { "Group" };
+    let gid = s.edit(label, |d, _| {
+        let gid = d.alloc_id();
+        let clips = d.node(parent).is_some_and(Node::clips);
+        let index = if clips { index.max(1) } else { index };
+        let node = if compound {
+            Node::new(gid, NodeKind::Compound { children: Vec::new(), rule: craft_geom::FillRule::NonZero })
+        } else {
+            Node::group(gid, Vec::new())
+        };
+        d.insert(Some(parent), index, node)?;
         Ok(gid)
     })?;
     Ok(json!({ "id": gid.0 }))
@@ -328,6 +382,9 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
         if matches!(st.doc.node(id).ok_or(EngineError::NoNode(id))?.kind, NodeKind::Text(_)) {
             return Err(bad("object.isolate", "type objects can't be isolated"));
         }
+        if st.doc.node(id).is_some_and(|n| n.is_ruler_guide()) {
+            return Err(bad("object.isolate", "ruler guides can't be isolated"));
+        }
         let isolation =
             st.doc.node(id).filter(|n| n.extras().shaper.is_some()).and_then(|n| n.children()).and_then(|c| c.first()).map_or(id, |n| n.id);
         // A hidden or locked object, one in a hidden or locked group or layer, and a guide path while
@@ -401,6 +458,7 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::distortcmds::finish_edit_text(st, inner);
         st.isolation = Some(layer);
         st.selection.set([left]);
+        st.selections = st.selections.wrapping_add(1);
         st.revision += 1;
         return ok();
     }
@@ -438,6 +496,7 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::distortcmds::finish_edit_text(st, i);
         let target = st.doc.parent_of(left).filter(|p| st.doc.node(*p).is_some_and(|n| n.extras().shaper.is_some())).unwrap_or(left);
         st.selection.set([target]);
+        st.selections = st.selections.wrapping_add(1);
         // A guide path isolated while Lock Guides is on isn't selected (#1534).
         crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
         // The art on a locked artboard can't be selected.

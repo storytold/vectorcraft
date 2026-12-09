@@ -54,6 +54,27 @@ fn a_pdf_saved_with_preserve_editing_reopens_as_the_same_document() {
 }
 
 #[test]
+fn opening_a_preserve_editing_pdf_without_editing_data_imports_its_pages() {
+    let mut s = rich();
+    assert!(!s.doc().unwrap().doc.symbols.is_empty());
+    let exported = s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap();
+    let reopened = s
+        .execute(
+            "document.open",
+            &json!({
+                "name": "rich.pdf",
+                "dataBase64": exported["dataBase64"],
+                "cropTo": "media",
+                "editingData": false,
+            }),
+        )
+        .unwrap();
+
+    assert_eq!(reopened["restored"], false, "{reopened}");
+    assert!(s.doc().unwrap().doc.symbols.is_empty(), "the PDF page has no native symbol definitions");
+}
+
+#[test]
 fn pages_changed_elsewhere_open_as_artwork_with_a_warning() {
     let mut s = rich();
     let pdf = b64(&s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap());
@@ -726,7 +747,7 @@ fn paint_outline(doc: &vectorcraft_doc::Document) -> Vec<String> {
         Some(sw) if matches!(sw.paint, Paint::Gradient(_)) => sw.name.clone(),
         _ => "-".into(),
     };
-    let drawn = |p: &Paint, b: vectorcraft_geom::Rect| match p {
+    let drawn = |p: &Paint, b: craft_geom::Rect| match p {
         Paint::Gradient(g) => {
             let geom = g.resolve(b);
             let at: Vec<f64> = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1), (b.center().x, b.center().y)]
@@ -790,7 +811,7 @@ fn paint_outline(doc: &vectorcraft_doc::Document) -> Vec<String> {
             // A gradient swatch reads back linked to itself.
             Paint::Gradient(g) => {
                 let own = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(g.gradient.clone())));
-                out.push(format!("swatch {} {}", sw.name, drawn(&own, vectorcraft_geom::Rect::ZERO)));
+                out.push(format!("swatch {} {}", sw.name, drawn(&own, craft_geom::Rect::ZERO)));
             }
             Paint::Pattern { pattern, .. } => out.push(format!("swatch {} pattern {pattern}", sw.name)),
             _ => {}
@@ -806,9 +827,9 @@ fn image_outline(doc: &vectorcraft_doc::Document) -> Vec<String> {
     let mut out = vec![];
     doc.walk(|n| {
         if let NodeKind::Image(im) = &n.kind {
-            let r = vectorcraft_geom::Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
+            let r = craft_geom::Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
             let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1)].map(|(x, y)| {
-                let p = im.xf * vectorcraft_geom::Point::new(x, y);
+                let p = im.xf * craft_geom::Point::new(x, y);
                 ((p.x * 100.0).round() / 100.0, (p.y * 100.0).round() / 100.0)
             });
             let link = im.link.as_ref().map(|l| (l.path.clone(), l.relative.clone()));

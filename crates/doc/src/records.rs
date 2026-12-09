@@ -37,6 +37,47 @@ impl std::fmt::Debug for NewArtIds {
     }
 }
 
+/// When a document's type was last measured as a whole ([`Document::type_measured`]): the value
+/// a count of font changes had then (the app moves it each time the fonts every document may draw
+/// in change), or 0 when not yet. A document whose value is not the count's now has type laid out
+/// in other fonts. Measuring that finds nothing to change sets it in place ([`TypeMeasured::set`]),
+/// so the document, and every copy that shares it (an undo step), stays the same document. A cache
+/// key, not document content: two documents are equal whatever it holds.
+///
+/// [`Document::type_measured`]: crate::Document::type_measured
+#[derive(Default)]
+pub struct TypeMeasured(std::sync::atomic::AtomicU64);
+
+impl TypeMeasured {
+    /// The count's value when the type was last measured; 0: not yet.
+    pub fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// The type was measured when the count was `generation`.
+    pub fn set(&self, generation: u64) {
+        self.0.store(generation, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Clone for TypeMeasured {
+    fn clone(&self) -> Self {
+        TypeMeasured(std::sync::atomic::AtomicU64::new(self.get()))
+    }
+}
+
+/// A cache key, not document content.
+impl PartialEq for TypeMeasured {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for TypeMeasured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TypeMeasured").field(&self.get()).finish()
+    }
+}
+
 /// Opacity-mask editing mode: `object`'s mask art lives on the temporary `layer` while editing.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MaskEdit {
@@ -154,8 +195,9 @@ pub struct Symbol {
     pub dynamic: bool,
 }
 
-/// Encoded image bytes (PNG/JPEG/WebP…) shared by image objects.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Encoded image bytes (PNG/JPEG/WebP…) shared by image objects, and the fonts files carried for
+/// type ([`crate::FileFonts`], MIME [`crate::FILE_FONT_MIME`]), which save and travel the same way.
+#[derive(Serialize, Deserialize)]
 pub struct ImageBlob {
     pub mime: String,
     #[serde(skip)]
@@ -164,4 +206,32 @@ pub struct ImageBlob {
     /// linked images show this blob, and what `bytes` hold while the linked file can't be read.
     #[serde(skip)]
     pub proxy: Option<Arc<Vec<u8>>>,
+    /// Runtime ownership of an admitted font face. Image resources (including undo and clipboard
+    /// copies) own it; cached text nodes carry only weak references.
+    #[serde(skip)]
+    pub file_font: std::sync::Mutex<Option<Arc<dyn crate::FileFontFace>>>,
+}
+
+impl std::fmt::Debug for ImageBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageBlob").field("mime", &self.mime).field("bytes", &self.bytes).field("proxy", &self.proxy).finish()
+    }
+}
+
+impl Clone for ImageBlob {
+    fn clone(&self) -> Self {
+        let mut owner = self.file_font.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owner.as_ref().is_some_and(|face| {
+            self.mime != crate::FILE_FONT_MIME || (!std::ptr::eq(face.bytes(), self.bytes.as_slice()) && face.bytes() != self.bytes.as_slice())
+        }) {
+            *owner = None;
+        }
+        Self { mime: self.mime.clone(), bytes: self.bytes.clone(), proxy: self.proxy.clone(), file_font: std::sync::Mutex::new(owner.clone()) }
+    }
+}
+
+impl PartialEq for ImageBlob {
+    fn eq(&self, other: &Self) -> bool {
+        self.mime == other.mime && self.bytes == other.bytes && self.proxy == other.proxy
+    }
 }

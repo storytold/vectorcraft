@@ -3,9 +3,9 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::shapes::CornerKind;
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveCorners, NodeId, NodeKind};
-use vectorcraft_geom::shapes::CornerKind;
 use vectorcraft_tools::addons::corner_tool::MAX_RADIUS;
 
 use super::super::super::object::recut;

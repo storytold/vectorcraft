@@ -4,15 +4,17 @@
 //! ([`corners`]), the Parametric Shape Tool's shapes ([`shape`]), the Shared Edge Merge Tool's
 //! merges with Keep Shared Points Together ([`shared_edge`]), Divide into Dashes, Expand Dashes
 //! into Paths, Trim at Crossings ([`trim`]), Smooth Bridge ([`bridge`]), Common Tangents
-//! ([`tangents`]) and Tangent Circle
-//! ([`tangent_circle`]).
+//! ([`tangents`]), Tangent Circle ([`tangent_circle`]), Add Bounding Rectangle and Add
+//! Bounding Circle ([`bounding`]) and Add Inscribed Circle ([`inscribed`]).
 //! Its tools, panels and submenu (Object › Plug-ins › Path Precision Tools) are the tools crate's
 //! and the UI's.
 
+mod bounding;
 mod bridge;
 mod corners;
 #[cfg(test)]
 mod effect_tests;
+mod inscribed;
 mod shape;
 mod shared_edge;
 mod tangent_circle;
@@ -23,9 +25,9 @@ mod trim;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::{PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, NodeId, NodeKind};
-use vectorcraft_geom::{PathData, Point, SubPath};
 use vectorcraft_pathops::addons::{self as po, pathtools as pt};
 
 use super::super::draw2::{replace_with_pieces, usize_opt};
@@ -188,6 +190,8 @@ pub fn specs() -> Vec<CommandSpec> {
     v.extend(bridge::specs());
     v.extend(tangent_circle::specs());
     v.extend(tangents::specs());
+    v.extend(bounding::specs());
+    v.extend(inscribed::specs());
     v
 }
 

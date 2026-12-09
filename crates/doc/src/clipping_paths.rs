@@ -277,14 +277,14 @@ fn moved_index(i: usize, from: usize, to: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::Rect;
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_geom::Rect;
 
     use super::*;
     use crate::{NodeId, Symbol, SymbolOverride};
 
     fn rect(id: u64) -> Arc<Node> {
-        Arc::new(Node::path(NodeId(id), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default_art()))
+        Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default_art()))
     }
 
     fn marked(id: u64) -> Arc<Node> {

@@ -21,8 +21,8 @@ fn basic_appearance() {
 
 #[test]
 fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
+    use craft_geom::{Point, Rect};
     use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
-    use vectorcraft_geom::{Point, Rect};
     let placed = |x: f64| {
         let mut g = GradientPaint::new(Gradient::default());
         g.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 10.0, 0.0), aspect: 1.0, focal: None });
@@ -188,7 +188,7 @@ fn angle_profiles_join_samples_the_shorter_way_round() {
 #[test]
 fn strokes_without_pressure_round_trip_unchanged() {
     let json = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
-    for key in ["pressure", "tilt", "bearing", "rotation"] {
+    for key in ["pressure", "tilt", "bearing", "rotation", "wheel"] {
         assert!(json.get(key).is_none(), "{key}");
     }
     let st: StrokeLayer = serde_json::from_value(json).unwrap();
@@ -199,19 +199,21 @@ fn strokes_without_pressure_round_trip_unchanged() {
     let mut ap = Appearance::basic(Paint::None, Paint::None, 1.0);
     ap.stroke_mut().unwrap().pressure = Some(PressureProfile::sample());
     assert_eq!(ap.without_pressure().stroke().unwrap().pressure, None);
-    // The pen's tilt, bearing and rotation load, save and stay behind the same way.
+    // The pen's tilt, bearing, rotation and wheel load, save and stay behind the same way.
     let posed = StrokeLayer {
         tilt: Some(PressureProfile::sample()),
         bearing: Some(AngleProfile::sample()),
         rotation: Some(AngleProfile { points: vec![(0.0, -45.0)] }),
+        wheel: Some(PressureProfile { points: vec![(0.0, 0.25), (1.0, 0.75)] }),
         ..back
     };
+    assert_eq!(serde_json::to_value(&posed).unwrap()["wheel"], serde_json::json!({"points": [[0.0, 0.25], [1.0, 0.75]]}));
     let again: StrokeLayer = serde_json::from_value(serde_json::to_value(&posed).unwrap()).unwrap();
     assert_eq!(again, posed);
     let mut ap = Appearance::basic(Paint::None, Paint::None, 1.0);
     *ap.stroke_mut().unwrap() = posed;
     let st = ap.without_pressure().stroke().cloned().unwrap();
-    assert_eq!((st.pressure, st.tilt, st.bearing, st.rotation), (None, None, None, None));
+    assert_eq!((st.pressure, st.tilt, st.bearing, st.rotation, st.wheel), (None, None, None, None, None));
 }
 
 /// The Lens profile's widths at its middle, a quarter of the way along and past its end.
@@ -219,9 +221,9 @@ fn strokes_without_pressure_round_trip_unchanged() {
 fn profile_interp() {
     let p = WidthProfile::lens();
     assert_eq!(p.at(0.5), (1.0, 1.0));
-    // The lens is a parabola between its ends, so a quarter of the way along is 0.75: above the
-    // 0.5 a straight taper would give.
-    assert_eq!(p.at(0.25), (0.75, 0.75));
+    // Half way up the lens the width curves above the straight ramp (0.5), flattening into its
+    // widest point.
+    assert_eq!(p.at(0.25), (0.625, 0.625));
     assert_eq!(p.at(2.0), (0.0, 0.0));
 }
 
@@ -257,13 +259,13 @@ fn profile_two_point_runs_are_linear() {
     }
 }
 
-/// The lens's one-sided end slopes make it a parabola: at a quarter of the way it is 0.75,
-/// above the 0.5 a straight line between its points would give.
+/// The lens swells above a straight line between its points: a quarter of the way along it is
+/// 0.625, easing flat into its widest point rather than rising at a constant rate.
 #[test]
 fn profile_lens_is_convex() {
     let p = WidthProfile::lens();
-    assert!((p.at(0.25).0 - 0.75).abs() < 1e-12);
-    assert!((p.at(0.75).0 - 0.75).abs() < 1e-12);
+    assert!((p.at(0.25).0 - 0.625).abs() < 1e-12);
+    assert!((p.at(0.75).0 - 0.625).abs() < 1e-12);
     for k in 1..25 {
         let t = k as f64 / 100.0;
         assert!(p.at(t).0 > 2.0 * t, "{} at {t}", p.at(t).0);
@@ -314,7 +316,7 @@ fn profile_presets_round_trip_their_ids() {
 #[test]
 fn arrowhead_names_are_stable_and_every_one_is_listed_once() {
     // Saved files store these names: they may only ever be appended to.
-    const SAVED: [&str; 41] = [
+    const SAVED: [&str; 42] = [
         "Triangle",
         "TriangleOpen",
         "Circle",
@@ -356,6 +358,7 @@ fn arrowhead_names_are_stable_and_every_one_is_listed_once() {
         "TriangleBar",
         "Oval",
         "LineArrow",
+        "NotchedArrow",
     ];
     for name in SAVED {
         let a: Arrowhead = serde_json::from_value(serde_json::json!(name)).unwrap();
@@ -368,7 +371,7 @@ fn arrowhead_names_are_stable_and_every_one_is_listed_once() {
 
 /// A custom head: a triangle from its tip back 3 units, 2 units right and 1 left of its line.
 fn custom_head() -> Arrowhead {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
     Arrowhead::Custom(std::sync::Arc::new(CustomArrowhead::new("Wedge".into(), path)))
 }
@@ -381,6 +384,15 @@ fn custom_arrowheads_carry_their_art_and_measure_it() {
     assert_eq!(head.half_width(), 2.0);
     let Arrowhead::Custom(c) = &head else { panic!("custom") };
     assert_eq!(c.stop(), 1.5, "the line stops halfway along the head");
+    // A head with a stop of its own (an Illustrator file's arrowhead) keeps it, saved and read back.
+    let stopped = (**c).clone().with_stop(0.5);
+    assert_eq!(stopped.stop(), 0.5);
+    let back: CustomArrowhead = serde_json::from_value(serde_json::to_value(&stopped).unwrap()).unwrap();
+    assert_eq!(back, stopped);
+    assert!(!serde_json::to_string(&**c).unwrap().contains("stop"), "a head without one writes none");
+    for odd in [f64::NAN, -0.5, CustomArrowhead::MAX_UNITS + 1.0] {
+        assert_eq!((**c).clone().with_stop(odd).stop(), 1.5, "{odd} is left out");
+    }
     // Saved with the stroke, art and all, beside the built-in heads' names.
     let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
     (st.start_arrow, st.end_arrow) = (Some(Arrowhead::Triangle), Some(head.clone()));
@@ -400,20 +412,20 @@ fn custom_arrowheads_carry_their_art_and_measure_it() {
 fn custom_arrowheads_out_of_bounds_draw_nothing() {
     let Arrowhead::Custom(c) = custom_head() else { panic!("custom") };
     let mut path = c.path.clone();
-    path.subpaths[0].anchors[1] = vectorcraft_geom::Anchor::corner(vectorcraft_geom::Point::new(1e9, 0.0));
+    path.subpaths[0].anchors[1] = craft_geom::Anchor::corner(craft_geom::Point::new(1e9, 0.0));
     // A file can hold what `new` drops: reading it drops it too.
-    let json = serde_json::to_value(CustomArrowhead { name: "Wedge".into(), path }).unwrap();
+    let json = serde_json::to_value(CustomArrowhead { name: "Wedge".into(), path, stop: None }).unwrap();
     let far: CustomArrowhead = serde_json::from_value(json).unwrap();
     assert_eq!((far.name.as_str(), far.path.subpaths.len()), ("Wedge", 0));
     assert_eq!((far.reach(), far.half_width(), far.stop()), (0.0, 0.0, 0.0));
-    let anchors = vec![vectorcraft_geom::Anchor::corner(vectorcraft_geom::Point::new(1.0, 0.0)); CustomArrowhead::MAX_ANCHORS + 1];
-    let many = CustomArrowhead::new("Many".into(), vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::new(anchors, true)));
+    let anchors = vec![craft_geom::Anchor::corner(craft_geom::Point::new(1.0, 0.0)); CustomArrowhead::MAX_ANCHORS + 1];
+    let many = CustomArrowhead::new("Many".into(), craft_geom::PathData::single(craft_geom::SubPath::new(anchors, true)));
     assert!(many.path.subpaths.is_empty(), "too many anchors");
     // Empty subpaths add no anchors, and still count.
     let mut hollow = c.path.clone();
-    hollow.subpaths.extend(std::iter::repeat_n(vectorcraft_geom::SubPath::new(vec![], false), CustomArrowhead::MAX_ANCHORS));
+    hollow.subpaths.extend(std::iter::repeat_n(craft_geom::SubPath::new(vec![], false), CustomArrowhead::MAX_ANCHORS));
     assert!(!CustomArrowhead::fits(&hollow), "too many subpaths");
-    let json = serde_json::to_value(CustomArrowhead { name: "Hollow".into(), path: hollow }).unwrap();
+    let json = serde_json::to_value(CustomArrowhead { name: "Hollow".into(), path: hollow, stop: None }).unwrap();
     let hollow: CustomArrowhead = serde_json::from_value(json).unwrap();
     assert!(hollow.path.subpaths.is_empty(), "too many subpaths, read back");
 }

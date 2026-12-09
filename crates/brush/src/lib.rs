@@ -9,6 +9,7 @@
 //! [`stroke_pieces`] is the single source of brush geometry: the renderer paints the pieces it
 //! returns (caching them per node) and `object.expandBrush` inserts them as real objects.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod calli;
 mod colorize;
@@ -20,10 +21,10 @@ mod warp;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, ClippingPathAt, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{BezPath, Rect};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -160,7 +161,7 @@ impl Calligraphic {
     pub fn uses_pressure(&self) -> bool {
         self.modes().contains(&Variation::Pressure)
     }
-    /// Does the pen (its pressure, tilt, bearing or rotation) change the nib?
+    /// Does the pen (its pressure, tilt, bearing, rotation or wheel) change the nib?
     pub fn uses_pen(&self) -> bool {
         self.modes().iter().any(|m| m.follows_pen())
     }
@@ -173,7 +174,7 @@ impl Calligraphic {
         if !x.is_finite() {
             value.clamp(lo, hi)
         } else if i == 0 {
-            vectorcraft_geom::normalize_deg(x)
+            craft_geom::normalize_deg(x)
         } else {
             x.clamp(lo, hi)
         }
@@ -202,11 +203,25 @@ pub enum Variation {
     /// The value plus the variation times the pen barrel's rotation over 180°, counter-clockwise
     /// from where the pen reports 0° round to ±180°.
     Rotation,
+    /// From the value less the variation with an airbrush pen's finger wheel at one end of its
+    /// travel to the value plus the variation at the other (the value itself half way).
+    StylusWheel,
 }
 
 impl Variation {
-    pub const ALL: [Variation; 6] =
+    pub const ALL: [Variation; 7] =
+        [Variation::Fixed, Variation::Random, Variation::Pressure, Variation::Tilt, Variation::Bearing, Variation::Rotation, Variation::StylusWheel];
+    /// The modes Brush Options offers for a value other than a size (a Calligraphic brush's Angle
+    /// and Roundness, a Scatter brush's Spacing, Scatter and Rotation): all but
+    /// [`Variation::StylusWheel`], which drives a Calligraphic or Scatter brush's Size and an Art
+    /// brush's Width.
+    pub const OTHER: [Variation; 6] =
         [Variation::Fixed, Variation::Random, Variation::Pressure, Variation::Tilt, Variation::Bearing, Variation::Rotation];
+    /// The modes Brush Options offers for a size (`true`: [`Self::ALL`]) or another value
+    /// ([`Self::OTHER`]).
+    pub fn offered(size: bool) -> &'static [Variation] {
+        if size { &Self::ALL } else { &Self::OTHER }
+    }
     /// The name brush definitions use.
     pub fn id(self) -> &'static str {
         match self {
@@ -216,6 +231,7 @@ impl Variation {
             Variation::Tilt => "tilt",
             Variation::Bearing => "bearing",
             Variation::Rotation => "rotation",
+            Variation::StylusWheel => "stylusWheel",
         }
     }
     pub fn label(self) -> &'static str {
@@ -226,15 +242,16 @@ impl Variation {
             Variation::Tilt => "Tilt",
             Variation::Bearing => "Bearing",
             Variation::Rotation => "Rotation",
+            Variation::StylusWheel => "Stylus Wheel",
         }
     }
     pub fn parse(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|v| v.id() == id)
     }
     /// Does the value follow something the pen records along a stroke (Pressure, Tilt, Bearing,
-    /// Rotation)?
+    /// Rotation, Stylus Wheel)?
     pub fn follows_pen(self) -> bool {
-        matches!(self, Variation::Pressure | Variation::Tilt | Variation::Bearing | Variation::Rotation)
+        matches!(self, Variation::Pressure | Variation::Tilt | Variation::Bearing | Variation::Rotation | Variation::StylusWheel)
     }
 }
 
@@ -251,12 +268,14 @@ pub(crate) struct PenAt {
     bearing: f64,
     /// ½ plus the counter-clockwise barrel rotation over 360°.
     rotation: f64,
+    /// Where the airbrush finger wheel was set, 0 at one end of its travel to 1 at the other.
+    wheel: f64,
 }
 
 impl PenAt {
     /// Every input at `c`.
     pub(crate) fn uniform(c: f64) -> Self {
-        Self { pressure: c, tilt: c, bearing: c, rotation: c }
+        Self { pressure: c, tilt: c, bearing: c, rotation: c, wheel: c }
     }
     /// What `stroke` recorded at `f` (the fraction of its path's length).
     pub(crate) fn of(stroke: &StrokeLayer, f: f64) -> Self {
@@ -267,6 +286,7 @@ impl PenAt {
             tilt: 1.0 - stroke.tilt.as_ref().map_or(mid, |p| p.at(f)),
             bearing: turn(stroke.bearing.as_ref()),
             rotation: turn(stroke.rotation.as_ref()),
+            wheel: stroke.wheel.as_ref().map_or(mid, |p| p.at(f)),
         }
     }
     /// The 0..1 a value on `mode` takes, or `None` for a mode that doesn't follow the pen.
@@ -277,6 +297,7 @@ impl PenAt {
             Variation::Tilt => self.tilt,
             Variation::Bearing => self.bearing,
             Variation::Rotation => self.rotation,
+            Variation::StylusWheel => self.wheel,
         };
         Some(if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
     }
@@ -289,7 +310,7 @@ pub struct Scatter {
     pub art: Node,
     /// Size range in percent of the art.
     pub size: (f64, f64),
-    /// Spacing range in percent of the (scaled) art width.
+    /// Spacing range in percent of the (scaled) art width, its strokes included.
     pub spacing: (f64, f64),
     /// Perpendicular offset range in percent of the (scaled) art height.
     pub scatter: (f64, f64),
@@ -304,12 +325,29 @@ pub struct Scatter {
     /// 0 (brushes saved before there was hue jitter) leaves the colors as they are.
     #[serde(skip_serializing_if = "is_zero")]
     pub hue_jitter: f64,
+    /// Saturation jitter in percent, 0 to 100: each copy moves the saturation of the solid colors it
+    /// draws, after the colorization and the hue jitter, by its own amount between
+    /// −`saturation_jitter` and `saturation_jitter` percentage points, keeping their hue and
+    /// brightness. The stroke's path and the brush name fix the amounts, so a stroke draws the same
+    /// colors every time. 0 (brushes saved before there was saturation jitter) leaves the colors as
+    /// they are.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub saturation_jitter: f64,
+    /// Brightness jitter in percent, 0 to 100: each copy moves the brightness of the solid colors
+    /// it draws, after the colorization and the hue and saturation jitter, by its own amount
+    /// between −`brightness_jitter` and `brightness_jitter` percentage points, keeping their hue
+    /// and saturation. White, black and grays move too. The stroke's path and the brush name fix
+    /// the amounts, so a stroke draws the same colors every time. 0 (brushes saved before there
+    /// was brightness jitter) leaves the colors as they are.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub brightness_jitter: f64,
     /// How size, spacing, scatter and rotation vary between their two values: Fixed takes the
     /// first, Random any value between them, Pressure the first at the lightest pen pressure and
     /// the second at the heaviest, Tilt the first with the pen lying flat and the second upright,
-    /// Bearing and Rotation the first at −180° and the second at 180° (half way at 0°). `None`
-    /// (brushes saved before there were modes): Random where the two differ, else Fixed (see
-    /// [`Scatter::modes`]).
+    /// Bearing and Rotation the first at −180° and the second at 180° (half way at 0°), and Stylus
+    /// Wheel (the size's only) the first at one end of an airbrush pen's finger wheel and the
+    /// second at the other. `None` (brushes saved before there were modes): Random where the two
+    /// differ, else Fixed (see [`Scatter::modes`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modes: Option<[Variation; 4]>,
 }
@@ -325,6 +363,8 @@ impl Default for Scatter {
             rotation_relative_to_path: false,
             colorization: Colorization::None,
             hue_jitter: 0.0,
+            saturation_jitter: 0.0,
+            brightness_jitter: 0.0,
             modes: None,
         }
     }
@@ -335,6 +375,10 @@ impl Scatter {
     pub const RANGES: [(f64, f64); 4] = [(1.0, 10000.0), (1.0, 10000.0), (-1000.0, 1000.0), (-180.0, 180.0)];
     /// The range of [`Scatter::hue_jitter`] (°).
     pub const HUE_JITTER_RANGE: (f64, f64) = (0.0, 180.0);
+    /// The range of [`Scatter::saturation_jitter`] (%).
+    pub const SATURATION_JITTER_RANGE: (f64, f64) = (0.0, 100.0);
+    /// The range of [`Scatter::brightness_jitter`] (%).
+    pub const BRIGHTNESS_JITTER_RANGE: (f64, f64) = (0.0, 100.0);
 
     /// Size, spacing, scatter and rotation, each as its (first, second) values.
     pub fn values(&self) -> [(f64, f64); 4] {
@@ -384,11 +428,12 @@ pub struct ArtBrush {
     /// How the width varies along a stroke: `None` (Fixed) always `width`; a mode that follows the
     /// pen goes from `width` to [`Self::width_max`] over the ranges [`Variation`] gives: Pressure
     /// from the lightest pressure to the heaviest, Tilt from the pen lying flat to upright, Bearing
-    /// and Rotation from −180° to 180° (half way at 0°).
+    /// and Rotation from −180° to 180° (half way at 0°), Stylus Wheel from one end of an airbrush
+    /// pen's finger wheel to the other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width_mode: Option<Variation>,
-    /// The second width (%) of a mode that follows the pen: at the heaviest pressure, upright, or
-    /// at 180° (`width` without one).
+    /// The second width (%) of a mode that follows the pen: at the heaviest pressure, upright, at
+    /// 180° or at the wheel's far end (`width` without one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width_max: Option<f64>,
     pub flip_along: bool,
@@ -527,6 +572,15 @@ pub struct PatternBrush {
     pub end_swatch: Option<String>,
     /// Scale in percent.
     pub scale: f64,
+    /// How the scale varies along a stroke: `None` (Fixed) always `scale`; a mode that follows the
+    /// pen goes from `scale` to [`Self::scale_max`] over the ranges [`Variation`] gives, as an Art
+    /// brush's width does ([`ArtBrush::width_mode`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_mode: Option<Variation>,
+    /// The second scale (%) of a mode that follows the pen: at the heaviest pressure, upright, at
+    /// 180° or at the wheel's far end (`scale` without one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_max: Option<f64>,
     /// Space between tiles in percent of the tile width.
     pub spacing: f64,
     pub fit: PatternFit,
@@ -539,6 +593,15 @@ impl PatternBrush {
     /// The ranges of the scale and of the spacing (%).
     pub const SCALE_RANGE: (f64, f64) = (1.0, 10000.0);
     pub const SPACING_RANGE: (f64, f64) = (0.0, 10000.0);
+
+    /// The scales (%) where the pen reads 0 and 1 for the scale's mode (the lightest and the
+    /// heaviest pressure, for Pressure): `scale` for both unless the scale follows the pen.
+    pub fn scale_range(&self) -> (f64, f64) {
+        match self.scale_mode {
+            Some(m) if m.follows_pen() => (self.scale, self.scale_max.unwrap_or(self.scale)),
+            _ => (self.scale, self.scale),
+        }
+    }
 }
 
 impl Default for PatternBrush {
@@ -562,6 +625,8 @@ impl Default for PatternBrush {
             end_frame: None,
             end_swatch: None,
             scale: 100.0,
+            scale_mode: None,
+            scale_max: None,
             spacing: 0.0,
             fit: PatternFit::Stretch,
             flip_along: false,
@@ -728,11 +793,13 @@ impl Brush {
                 s.scatter = within_pair(s.scatter, scatter, 0.0);
                 s.rotation = within_pair(s.rotation, rotation, 0.0);
                 s.hue_jitter = within(s.hue_jitter, Scatter::HUE_JITTER_RANGE, 0.0);
+                s.saturation_jitter = within(s.saturation_jitter, Scatter::SATURATION_JITTER_RANGE, 0.0);
+                s.brightness_jitter = within(s.brightness_jitter, Scatter::BRIGHTNESS_JITTER_RANGE, 0.0);
                 s.colorization.sanitize();
             }
             BrushKind::Art(a) => {
                 a.width = within(a.width, ArtBrush::WIDTH_RANGE, 100.0);
-                // The width follows the pen (its pressure, tilt, bearing or rotation) or stays fixed.
+                // The width follows the pen (its pressure, tilt, bearing, rotation or wheel) or stays fixed.
                 if !a.width_mode.is_some_and(Variation::follows_pen) {
                     a.width_mode = None;
                 }
@@ -745,6 +812,11 @@ impl Brush {
             }
             BrushKind::Pattern(p) => {
                 p.scale = within(p.scale, PatternBrush::SCALE_RANGE, 100.0);
+                // The scale follows the pen (its pressure, tilt, bearing, rotation or wheel) or stays fixed.
+                if !p.scale_mode.is_some_and(Variation::follows_pen) {
+                    p.scale_mode = None;
+                }
+                p.scale_max = p.scale_max.map(|s| within(s, PatternBrush::SCALE_RANGE, p.scale));
                 p.spacing = within(p.spacing, PatternBrush::SPACING_RANGE, 0.0);
                 for frame in [&mut p.side_frame, &mut p.outer_corner_frame, &mut p.inner_corner_frame, &mut p.start_frame, &mut p.end_frame] {
                     if frame.is_some_and(|f| !valid_tile_frame(f)) {
@@ -779,6 +851,9 @@ struct ScatterOptions {
     modes: Option<[Variation; 4]>,
     rotation_relative_to_path: bool,
     colorization: Colorization,
+    hue_jitter: f64,
+    saturation_jitter: f64,
+    brightness_jitter: f64,
 }
 
 /// The Art brush fields a stroke can set for itself.
@@ -797,6 +872,8 @@ struct ArtOptions {
 #[derive(Serialize, Deserialize)]
 struct PatternOptions {
     scale: f64,
+    scale_mode: Option<Variation>,
+    scale_max: Option<f64>,
     spacing: f64,
     fit: PatternFit,
     flip_along: bool,
@@ -811,9 +888,20 @@ impl BrushKind {
     pub fn stroke_option_keys(&self) -> &'static [&'static str] {
         match self {
             BrushKind::Calligraphic(_) => &["angle", "roundness", "size", "variation", "modes"],
-            BrushKind::Scatter(_) => &["size", "spacing", "scatter", "rotation", "modes", "rotation_relative_to_path", "colorization"],
+            BrushKind::Scatter(_) => &[
+                "size",
+                "spacing",
+                "scatter",
+                "rotation",
+                "modes",
+                "rotation_relative_to_path",
+                "colorization",
+                "hue_jitter",
+                "saturation_jitter",
+                "brightness_jitter",
+            ],
             BrushKind::Art(_) => &["width", "width_mode", "width_max", "flip_along", "flip_across", "overlap", "colorization"],
-            BrushKind::Pattern(_) => &["scale", "spacing", "fit", "flip_along", "flip_across", "colorization"],
+            BrushKind::Pattern(_) => &["scale", "scale_mode", "scale_max", "spacing", "fit", "flip_along", "flip_across", "colorization"],
             BrushKind::Bristle(_) => &[],
         }
     }
@@ -836,6 +924,9 @@ impl BrushKind {
                 modes: s.modes,
                 rotation_relative_to_path: s.rotation_relative_to_path,
                 colorization: s.colorization,
+                hue_jitter: s.hue_jitter,
+                saturation_jitter: s.saturation_jitter,
+                brightness_jitter: s.brightness_jitter,
             }),
             BrushKind::Art(a) => serde_json::to_value(ArtOptions {
                 width: a.width,
@@ -848,6 +939,8 @@ impl BrushKind {
             }),
             BrushKind::Pattern(p) => serde_json::to_value(PatternOptions {
                 scale: p.scale,
+                scale_mode: p.scale_mode,
+                scale_max: p.scale_max,
                 spacing: p.spacing,
                 fit: p.fit,
                 flip_along: p.flip_along,
@@ -868,6 +961,7 @@ impl BrushKind {
                 let o: ScatterOptions = serde_json::from_value(v)?;
                 (s.size, s.spacing, s.scatter, s.rotation, s.modes) = (o.size, o.spacing, o.scatter, o.rotation, o.modes);
                 (s.rotation_relative_to_path, s.colorization) = (o.rotation_relative_to_path, o.colorization);
+                (s.hue_jitter, s.saturation_jitter, s.brightness_jitter) = (o.hue_jitter, o.saturation_jitter, o.brightness_jitter);
             }
             BrushKind::Art(a) => {
                 let o: ArtOptions = serde_json::from_value(v)?;
@@ -876,8 +970,8 @@ impl BrushKind {
             }
             BrushKind::Pattern(p) => {
                 let o: PatternOptions = serde_json::from_value(v)?;
-                (p.scale, p.spacing, p.fit, p.flip_along, p.flip_across, p.colorization) =
-                    (o.scale, o.spacing, o.fit, o.flip_along, o.flip_across, o.colorization);
+                (p.scale, p.scale_mode, p.scale_max, p.spacing) = (o.scale, o.scale_mode, o.scale_max, o.spacing);
+                (p.fit, p.flip_along, p.flip_across, p.colorization) = (o.fit, o.flip_along, o.flip_across, o.colorization);
             }
             BrushKind::Bristle(_) => {}
         }
@@ -1115,17 +1209,23 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
         BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, &brush.name),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, &brush.name),
-        BrushKind::Pattern(p) => warp::pattern(p, bp, w),
+        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke),
     };
     let colorization = brush.kind.colorization();
     for n in &mut out {
         colorize(n, colorization, &stroke.paint);
     }
     // One piece per copy, in the order the copies run along the path.
-    if let BrushKind::Scatter(s) = &brush.kind
-        && s.hue_jitter > 0.0
-    {
-        colorize::jitter_hues(&mut out, s.hue_jitter, track::seed_of(bp, &brush.name));
+    if let BrushKind::Scatter(s) = &brush.kind {
+        if s.hue_jitter > 0.0 {
+            colorize::jitter_hues(&mut out, s.hue_jitter, track::seed_of(bp, &brush.name));
+        }
+        if s.saturation_jitter > 0.0 {
+            colorize::jitter_saturations(&mut out, s.saturation_jitter, track::seed_of(bp, &brush.name));
+        }
+        if s.brightness_jitter > 0.0 {
+            colorize::jitter_brightnesses(&mut out, s.brightness_jitter, track::seed_of(bp, &brush.name));
+        }
     }
     leave_out_brushed(doc, &mut out, &mut Known::new());
     // As art in a document: each clip's clipping path on top, marked, wherever the brush keeps it.
@@ -1344,7 +1444,7 @@ pub fn expand(doc: &Document, n: &Node) -> Option<Node> {
 }
 
 /// A filled path node painted with `paint` (brush output).
-pub(crate) fn filled(path: vectorcraft_geom::PathData, paint: &Paint) -> Node {
+pub(crate) fn filled(path: craft_geom::PathData, paint: &Paint) -> Node {
     Node::path(NodeId(0), path, Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(paint.clone()))], ..Default::default() })
 }
 
@@ -1359,7 +1459,7 @@ pub fn preview_path(w: f64, h: f64) -> BezPath {
 
 /// Union of the geometric bounds of `nodes`.
 pub fn pieces_bounds(nodes: &[Node]) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.visual_bounds()))
+    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds()))
 }
 
 #[cfg(test)]

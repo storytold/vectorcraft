@@ -49,7 +49,7 @@ fn extend_spine(spec: &mut BlendSpec, old: &[Arc<Node>], old_spec: &BlendSpec, k
     let Some((mut path, anchors)) = live::pin_spine(old, old_spec) else { return };
     let Some(first) = old.first().and_then(|f| keys.iter().position(|k| k.id == f.id)) else { return };
     let Some(sp) = path.subpaths.first_mut().filter(|sp| !sp.closed) else { return };
-    let center = |k: &Arc<Node>| vectorcraft_geom::Anchor::corner(k.geometric_bounds().map(|b| b.center()).unwrap_or_default());
+    let center = |k: &Arc<Node>| craft_geom::Anchor::corner(k.geometric_bounds().map(|b| b.center()).unwrap_or_default());
     let before: Vec<_> = keys.iter().take(first).map(center).collect();
     let after: Vec<_> = keys.iter().skip(first + old.len()).map(center).collect();
     let shift = before.len();
@@ -83,7 +83,12 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select at least two objects"));
     }
     let starts = starts_param(p, &roots)?;
-    let base = first_blend(&s.doc()?.doc, &roots);
+    let doc = &s.doc()?.doc;
+    // A start names one of the object's anchors, counted through its paths and subpaths.
+    if let Some((id, i)) = starts.iter().find(|(id, i)| doc.node(*id).is_some_and(|n| *i as usize >= vectorcraft_doc::blend::start_anchor_count(n))) {
+        return Err(bad(C, format!("start {i} is past the last anchor of object {}", id.0)));
+    }
+    let base = first_blend(doc, &roots);
     let defaults = s.prefs.blend_options.unwrap_or_default();
     // Create Spine applies to a new blend; one taking more keys keeps whether it has a spine.
     let create_spine = spine_mode_param(p, C, "createSpine", defaults.create_spine)?;
@@ -179,7 +184,7 @@ fn edit_spine<T>(
     p: &Value,
     cmd: &str,
     label: &str,
-    f: impl FnOnce(&mut vectorcraft_geom::SubPath, &mut Vec<usize>, &mut [Arc<Node>]) -> Result<T>,
+    f: impl FnOnce(&mut craft_geom::SubPath, &mut Vec<usize>, &mut [Arc<Node>]) -> Result<T>,
 ) -> Result<T> {
     let id = match crate::cmd::object_param(p, "id", cmd)? {
         Some(id) => id,
@@ -244,11 +249,21 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(C, "handle must be in or out")),
     };
     let independent = switch_or(p, "independent", false, C)?;
+    let symmetric = switch_or(p, "symmetric", false, C)?;
     let link = switch_or(p, "link", false, C)?;
     let with = spine_points_param(p, C)?;
     // Any `with`, even an empty list, asks to move points, which a handle drag doesn't.
     if handle.is_some() && p.get("with").is_some_and(|v| !v.is_null()) {
         return Err(bad(C, "`with` moves points, not a handle"));
+    }
+    if symmetric && independent {
+        return Err(bad(C, "`independent` and `symmetric` cannot both be true"));
+    }
+    if symmetric && handle.is_none() {
+        return Err(bad(C, "`symmetric` places a handle: give `handle`"));
+    }
+    if link && symmetric {
+        return Err(bad(C, "`link` and `symmetric` cannot both be true"));
     }
     if link && independent {
         return Err(bad(C, "`link` and `independent` cannot both be true"));
@@ -264,12 +279,18 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     }
     edit_spine(s, p, C, "Reshape Spine", |sp, anchors, keys| {
         let pull_out = handle.is_some_and(|out| sp.has_segment(index, !out));
+        // At an open end of the spine the handle moves as it would without `symmetric`.
+        let symmetric = symmetric && pull_out;
         let a = sp.anchors.get_mut(index).ok_or_else(|| bad(C, "no such spine point"))?;
         if let Some(out) = handle {
             if link {
                 a.link_handle(out, q, pull_out);
             } else {
                 a.set_handle(out, q, independent);
+            }
+            if symmetric {
+                let opposite = a.p - (q - a.p);
+                if out { a.h_in = opposite } else { a.h_out = opposite }
             }
             return Ok(());
         }
@@ -390,6 +411,20 @@ fn edit_blends(s: &mut Session, label: &str, f: impl Fn(&mut Vec<Arc<Node>>, &mu
     ok()
 }
 
+impl Session {
+    /// Whether Blend Options would operate on selected artwork rather than new-blend defaults.
+    pub fn has_selected_blend(&self) -> bool {
+        super::common::any_selected_of(self, is_blend, |_| true)
+    }
+
+    /// The blends Blend Options edits, in ID order regardless of their selection order.
+    pub fn selected_blend_ids(&self) -> Vec<NodeId> {
+        let mut ids = selected_of(self, is_blend);
+        ids.sort_unstable();
+        ids
+    }
+}
+
 /// The first selected blend: its id, spec and key ids.
 fn selected_spec(s: &Session) -> Option<(NodeId, BlendSpec, Vec<NodeId>)> {
     let b = *selected_of(s, is_blend).first()?;
@@ -402,7 +437,12 @@ fn selected_spec(s: &Session) -> Option<(NodeId, BlendSpec, Vec<NodeId>)> {
 pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.options";
     let id = crate::cmd::object_param(p, "id", C)?;
+    let defaults = switch_or(p, "defaults", false, C)?;
+    if defaults && id.is_some() {
+        return Err(bad(C, "`defaults` sets the options new blends start with and takes no `id`"));
+    }
     let target = match id {
+        _ if defaults => None,
         Some(id) => {
             let doc = &s.doc()?.doc;
             match doc.node(id).map(|n| &n.kind) {

@@ -15,9 +15,9 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
+use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
-use vectorcraft_geom::{BezPath, PathEl, Point, Rect};
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
@@ -61,6 +61,11 @@ pub(crate) struct BrushCache {
     /// (frame stamp, document address) the library was last validated for.
     checked: (u64, usize),
     lib: HashMap<String, Arc<Brush>>,
+    /// Whether brush art or an opacity mask there has a visible plug-in effect.
+    plugins: bool,
+    /// Whether brush art or an opacity mask there holds a placed document, whose art can have
+    /// plug-in effects.
+    placed: bool,
     /// The names and art of the document's patterns and symbols ([`definitions`]) when the library
     /// was last validated, the art held weakly as the pattern tiles hold theirs.
     definitions: Vec<(String, Weak<Node>)>,
@@ -78,6 +83,8 @@ impl Default for BrushCache {
             key: 0,
             checked: (0, 0),
             lib: HashMap::new(),
+            plugins: false,
+            placed: false,
             definitions: Vec::new(),
             entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
             #[cfg(test)]
@@ -113,12 +120,24 @@ impl BrushCache {
         for b in vectorcraft_brush::library(doc) {
             self.lib.entry(b.name.clone()).or_insert_with(|| Arc::new(b));
         }
+        self.plugins = self.lib.values().any(|b| b.art().into_iter().any(crate::holds_plugin_effect));
+        self.placed = self.lib.values().any(|b| b.art().into_iter().any(crate::holds_placed_document));
     }
 
     /// [`Self::key`] for the brush library `doc` holds (checked once a frame, `stamp`).
     pub(crate) fn library_key(&mut self, doc: &Document, stamp: u64) -> u64 {
         self.library(doc, stamp);
         self.key
+    }
+
+    /// Whether brush art has a visible plug-in effect, valid after [`Self::library_key`] for the frame.
+    pub(crate) fn has_plugins(&self) -> bool {
+        self.plugins
+    }
+
+    /// Whether brush art holds a placed document, valid after [`Self::library_key`] for the frame.
+    pub(crate) fn has_placed_documents(&self) -> bool {
+        self.placed
     }
 
     /// [`Self::library_key`] checked now, between frames: `doc` may be the document of the last
@@ -252,9 +271,9 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::{Affine, Rect, shapes};
 
     use crate::{RenderOptions, Rendered, Renderer};
 
@@ -319,6 +338,64 @@ mod tests {
             let img = render(&mut renderer, &d);
             assert_eq!(img.pixel(100, 50), [255, 255, 255, 255]);
         }
+    }
+
+    /// A proof that preserves the colors' numbers proofs an art brush's own colors, as it proofs
+    /// the document's: the brush's blue shows as the simulated device shows that color's numbers.
+    #[test]
+    fn a_proof_that_preserves_numbers_proofs_brush_art() {
+        use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization};
+        use vectorcraft_color::cms;
+
+        let mut d = doc_with_line(Some("Blue art"), 1.0);
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let art =
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, -10.0, 10.0, 10.0)), Appearance::basic(Paint::solid(blue), Paint::None, 0.0));
+        let brush = Brush {
+            name: "Blue art".into(),
+            kind: BrushKind::Art(ArtBrush { art, scale: ArtScale::Stretch, colorization: Colorization::None, ..Default::default() }),
+        };
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let proof = cms::ProofSetup { target: cms::ProofTarget::Cmyk(cms::DEVICE_CMYK.into()), preserve_numbers: true, ..Default::default() };
+        let want = cms::active().proof_color(&blue, &proof).map(|v| (v * 255.0).round() as i32);
+        let opts = RenderOptions { proof: Some(proof), background: Some([255, 255, 255, 255]), ..Default::default() };
+        let mut r = Renderer::new();
+        for _ in 0..2 {
+            let px = r.render(&d, 200, 100, Affine::IDENTITY, &opts).pixel(100, 50);
+            assert!(want != [0, 0, 255], "{want:?}");
+            assert!(px.iter().zip(want).all(|(p, w)| (i32::from(*p) - w).abs() <= 2), "{px:?} vs {want:?}");
+        }
+    }
+
+    /// A proof that preserves the colors' numbers keeps the channels a CMYK document's filters run
+    /// on: an art brush's Color Halftone screens ink channels with the proof on, as with it off.
+    #[test]
+    fn a_proof_that_preserves_numbers_keeps_cmyk_filter_channels() {
+        use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization};
+        use vectorcraft_color::cms;
+
+        let mut d = doc_with_line(Some("Halftone art"), 40.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let grey = Color::cmyk(0.3, 0.3, 0.3, 0.2);
+        let mut art =
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, -10.0, 10.0, 10.0)), Appearance::basic(Paint::solid(grey), Paint::None, 0.0));
+        art.appearance.effects =
+            vec![vectorcraft_doc::Effect { id: "pixelate.colorHalftone".into(), params: serde_json::json!({"maxRadius": 4}), visible: true }];
+        let brush = Brush {
+            name: "Halftone art".into(),
+            kind: BrushKind::Art(ArtBrush { art, scale: ArtScale::Stretch, colorization: Colorization::None, ..Default::default() }),
+        };
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let shown = |proof: Option<cms::ProofSetup>| {
+            let opts = RenderOptions { proof, background: Some([255, 255, 255, 255]), ..Default::default() };
+            Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &opts).pixels
+        };
+        let plain = shown(None);
+        assert!(plain.chunks(4).any(|p| p[..3] != [255, 255, 255]), "the brush draws");
+        // The working CMYK space proofed from its own numbers shows the colors as they are shown.
+        let proofed = shown(Some(cms::ProofSetup { target: cms::ProofTarget::WorkingCmyk, preserve_numbers: true, ..Default::default() }));
+        let differ = plain.chunks(4).zip(proofed.chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 8)).count();
+        assert!(differ * 100 < plain.len() / 4, "{differ} of {} pixels differ", plain.len() / 4);
     }
 
     /// Object opacity fades a brushed stroke's art as a whole, with or without a dash and a fill:

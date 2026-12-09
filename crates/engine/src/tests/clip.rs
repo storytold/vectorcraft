@@ -55,7 +55,7 @@ pub(crate) fn assert_outputs_agree(s: &mut Session, probes: &[(u32, u32)]) {
 
 /// The leaf a click at (`x`, `y`) hits.
 pub(crate) fn hit(s: &Session, x: f64, y: f64) -> Option<NodeId> {
-    vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, vectorcraft_geom::Point::new(x, y), Default::default()).map(|h| h.leaf)
+    vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(x, y), Default::default()).map(|h| h.leaf)
 }
 
 /// Art under the whole artboard, then a donut (compound path with a real hole) on top.
@@ -151,7 +151,7 @@ fn a_hidden_member_of_a_clipping_group_leaves_clicks_on_the_type_frame() {
     let text = d.remove(t).unwrap();
     let group = vectorcraft_doc::Node::group(d.alloc_id(), vec![text, Arc::new(rect)]);
     d.insert(Some(g), 0, group).unwrap();
-    let leaf = |x: f64, y: f64| vectorcraft_doc::hit::hit_test(&d, vectorcraft_geom::Point::new(x, y), Default::default()).map(|h| h.leaf);
+    let leaf = |x: f64, y: f64| vectorcraft_doc::hit::hit_test(&d, craft_geom::Point::new(x, y), Default::default()).map(|h| h.leaf);
     let middle = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
     assert_eq!(leaf(middle.0, middle.1), Some(art), "in the counter, inside the frame");
     assert_eq!(leaf(b.x1 + 3.0, middle.1), None, "beside the text");
@@ -172,11 +172,11 @@ fn clicks_follow_the_region_a_clipping_paths_effects_give_it() {
     assert_eq!(hit(&s, 75.0, 50.0), Some(art), "where the effect moved the clipping path");
     assert_eq!(hit(&s, 25.0, 50.0), None, "the clipping path's own place");
     let d = &s.doc().unwrap().doc;
-    let at = |x: f64| vectorcraft_doc::hit::objects_at(d, vectorcraft_geom::Point::new(x, 50.0), Default::default(), None);
+    let at = |x: f64| vectorcraft_doc::hit::objects_at(d, craft_geom::Point::new(x, 50.0), Default::default(), None);
     assert_eq!(at(75.0), [g]);
     assert!(at(25.0).is_empty());
     // A marquee across the art's edge reaches it within the moved region only.
-    let marquee = |x0: f64, x1: f64| vectorcraft_doc::hit::marquee(d, vectorcraft_geom::Rect::new(x0, 40.0, x1, 60.0), None, true);
+    let marquee = |x0: f64, x1: f64| vectorcraft_doc::hit::marquee(d, craft_geom::Rect::new(x0, 40.0, x1, 60.0), None, true);
     assert_eq!(marquee(85.0, 95.0), [art], "the right edge, in the moved region");
     assert!(marquee(5.0, 15.0).is_empty(), "the left edge, in the clipping path's own place");
 
@@ -191,7 +191,7 @@ fn clicks_follow_the_region_a_clipping_paths_effects_give_it() {
         (*children, *clip) = (members, true);
     }
     d.insert(Some(top), 0, sublayer).unwrap();
-    let leaf = |x: f64| vectorcraft_doc::hit::hit_test(&d, vectorcraft_geom::Point::new(x, 50.0), Default::default()).map(|h| h.leaf);
+    let leaf = |x: f64| vectorcraft_doc::hit::hit_test(&d, craft_geom::Point::new(x, 50.0), Default::default()).map(|h| h.leaf);
     assert_eq!(leaf(75.0), Some(art));
     assert_eq!(leaf(25.0), None);
 }
@@ -926,24 +926,23 @@ fn a_brush_made_from_a_clip_with_a_compound_clipping_path_clips_by_it() {
     clips_by_the_compound(&clip_in(s.doc().unwrap().doc.node(NodeId(expanded)).unwrap()).unwrap());
 }
 
-/// Draw Inside a clip group's clipping path: the object goes into the new clip group as art, under
-/// its unpainted copy, which alone is marked and clips.
+/// Drawing into a clip group's clipping path reuses the group and its existing painted mask.
 #[test]
-fn drawing_inside_a_clipping_path_leaves_its_copy_the_one_clipping_path() {
+fn drawing_inside_a_clipping_path_keeps_the_one_existing_mask() {
     let mut s = session();
     let (art, donut) = art_and_donut(&mut s);
     select(&mut s, &[art, donut]);
-    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
     select(&mut s, &[donut]);
     s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
     let drawn = id_of(&s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap());
     let d = &s.doc().unwrap().doc;
-    let inner = d.parent_of(drawn).unwrap();
-    let members = child_ids(&s, inner);
-    assert_eq!(members[0], donut, "the object, as art");
+    assert_eq!(d.parent_of(drawn), Some(group));
+    let members = child_ids(&s, group);
+    assert_eq!(members, [art, donut, drawn]);
     let marked: Vec<NodeId> = members.iter().copied().filter(|id| d.node(*id).unwrap().is_clipping_path()).collect();
-    assert_eq!(marked, [members[1]], "its copy over it, alone");
-    assert_eq!(clips_by(&s, inner), Some(members[1]));
+    assert_eq!(marked, [donut]);
+    assert_eq!(clips_by(&s, group), Some(donut));
 }
 
 /// A compound clipping path released with another compound path of its clip in one command: the
