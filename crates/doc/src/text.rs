@@ -54,6 +54,10 @@ pub use wrap::{resolve_wrap, wrap_copy_units, wrap_outline, wrap_source_objects,
 /// least two different styles. Readers that only know `para` see the first paragraph's style.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextObject {
+    /// Editable corner radii and the original outline of an area frame, in text space.
+    #[serde(default, rename = "frameCorners", skip_serializing_if = "Option::is_none")]
+    pub frame_corners: Option<Box<crate::LiveShape>>,
+
     /// Top-to-bottom, right-to-left writing. Defaults to horizontal for old documents.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub vertical: bool,

@@ -333,6 +333,16 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let has_values = |id: &NodeId| {
+        if let Some(n) = st.doc.node(*id).filter(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })))
+        {
+            let Some(c) = LiveCorners::of(n) else { return true };
+            let picked = corners_of(*id).unwrap_or_else(|| c.all());
+            return picked.iter().all(|k| {
+                *k < c.base.anchor_count()
+                    && radius.is_none_or(|r| (c.radius(*k) - r.max(0.0)).abs() < 1e-9)
+                    && kind.is_none_or(|kd| c.kind(*k) == kd)
+            });
+        }
         let Some(NodeKind::Path { path, live, .. }) = st.doc.node(*id).map(|n| &n.kind) else { return true };
         if lines.contains_key(id) {
             return false;
@@ -498,6 +508,19 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         for id in &ids {
+            if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
+                if let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind {
+                    let lc = LiveCorners::new(frame, t.frame_corners.as_deref())
+                        .ok_or_else(|| bad("object.setLiveShape", "the text frame has no corners"))?;
+                    let picked = corners_of(*id).unwrap_or_else(|| lc.all());
+                    if picked.iter().any(|k| *k >= lc.base.anchor_count()) {
+                        return Err(bad("object.setLiveShape", "no such frame corner"));
+                    }
+                    vectorcraft_doc::corners::set_corners(frame, &mut t.frame_corners, &picked, radius, kind);
+                    crate::cmd::typecmd::refresh_bounds(t);
+                }
+                continue;
+            }
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             if let Some(on) = relative_radii
                 && let Some(l) = live.as_deref_mut()

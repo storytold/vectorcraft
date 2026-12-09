@@ -531,3 +531,163 @@ fn unchanged_area_type_options_add_no_undo_step() {
     s.execute("text.areaOptions", &json!({"verticalAlign": "center", "width": 180})).unwrap();
     assert_eq!(undo_len(&s), n + 1);
 }
+
+#[test]
+fn pen_edits_area_frame_and_direct_selection_reflows_it() {
+    use vectorcraft_tools::Cursor;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[id]);
+    let view = ViewInfo::default();
+    let left = Point::new(40.0, 90.0);
+    s.select_tool("pen", view).unwrap();
+    assert_eq!(s.cursor(left, Mods::default(), view), Cursor::PenAdd);
+    let n = undo_len(&s);
+    drag(&mut s, "pen", left, left);
+    assert_eq!(corners(&s, id).len(), 5);
+    assert_eq!(undo_len(&s), n + 1);
+    assert_eq!(s.cursor(left, Mods::default(), view), Cursor::PenDelete);
+
+    let glyphs = |s: &Session| layout(s, id).glyphs.iter().map(|g| g.origin).collect::<Vec<_>>();
+    let before = glyphs(&s);
+    let inset = Point::new(125.0, 90.0);
+    s.select_tool("directSelection", view).unwrap();
+    for (kind, p) in [(PointerKind::Down, left), (PointerKind::Drag, inset)] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), view).unwrap();
+    }
+    assert_ne!(glyphs(&s), before, "text reflows during the drag");
+    s.pointer(&PointerEvent::new(PointerKind::Up, inset.x, inset.y), view).unwrap();
+    assert_eq!(undo_len(&s), n + 2);
+    let reshaped = corners(&s, id);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(glyphs(&s), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(corners(&s, id), reshaped);
+
+    drag(&mut s, "pen", inset, inset);
+    let corner = Point::new(40.0, 40.0);
+    drag(&mut s, "pen", corner, corner);
+    let triangle = corners(&s, id);
+    assert_eq!(triangle.len(), 3);
+    let remaining = text(&s, id).xf * triangle[0];
+    assert_eq!(s.cursor(remaining, Mods::default(), view), Cursor::NotAllowed);
+    let n = undo_len(&s);
+    drag(&mut s, "pen", remaining, remaining);
+    assert!(s.execute("path.removeAnchor", &json!({"id":id.0, "anchor":0})).is_err());
+    assert_eq!(corners(&s, id), triangle);
+    assert_eq!(undo_len(&s), n);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(corners(&s, id).len(), 4);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(corners(&s, id), triangle);
+}
+
+#[test]
+fn pen_edits_area_frame_curve_with_direct_selection_handles() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[id]);
+    let p = Point::new(40.0, 90.0);
+    drag(&mut s, "pen", p, p);
+    let h = Point::new(60.0, 112.0);
+    let view = ViewInfo::default();
+    for (kind, at) in [(PointerKind::Down, p), (PointerKind::Drag, h), (PointerKind::Up, h)] {
+        s.pointer(&PointerEvent::new(kind, at.x, at.y).with_mods(Mods { alt: true, ..Mods::default() }), view).unwrap();
+    }
+    let anchor = |s: &Session| text(s, id).area_frame().unwrap().anchors().find(|(_, _, a)| near(a.p, p)).map(|(_, _, a)| *a).unwrap();
+    assert!(near(anchor(&s).h_out, h));
+    let next = Point::new(75.0, 115.0);
+    let n = undo_len(&s);
+    drag(&mut s, "directSelection", h, next);
+    assert!(near(anchor(&s).h_out, next));
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(anchor(&s).h_out, h));
+}
+
+#[test]
+fn text_frame_corner_widget_rounds_reflows_and_undoes() {
+    use vectorcraft_tools::corners::CornerWidgets;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[id]);
+    let widgets = |s: &Session| {
+        let st = s.doc().unwrap();
+        CornerWidgets::of(&st.doc, &st.selection, 1.0, true).unwrap()
+    };
+    let start = widgets(&s).visible().next().unwrap();
+    let before = text(&s, id);
+    let n = undo_len(&s);
+    drag(&mut s, "directSelection", start, start + vectorcraft_geom::Vec2::new(20.0, 20.0));
+    let rounded = text(&s, id);
+    assert!(rounded.frame_corners.is_some());
+    assert!(rounded.area_frame().unwrap().anchors().any(|(_, _, a)| a.has_in() || a.has_out()));
+    assert_ne!(widgets(&s).visible().next().unwrap(), start);
+    assert_eq!(undo_len(&s), n + 1);
+    assert_eq!(rounded.plain_text(), before.plain_text());
+    let saved = serde_json::to_value(&rounded).unwrap();
+    let loaded: TextObject = serde_json::from_value(saved).unwrap();
+    assert_eq!(loaded.frame_corners, rounded.frame_corners);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(text(&s, id), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(text(&s, id), rounded);
+    let at = widgets(&s).visible().next().unwrap();
+    drag(&mut s, "directSelection", at, at - vectorcraft_geom::Vec2::new(15.0, 15.0));
+    assert_ne!(text(&s, id).area_frame(), rounded.area_frame());
+}
+
+#[test]
+fn text_frame_radius_can_target_one_corner_and_be_removed() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 25})).unwrap();
+    let rounded = text(&s, id);
+    assert!(rounded.frame_corners.is_some());
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 0})).unwrap();
+    assert_eq!(text(&s, id).area_frame().unwrap().anchor_count(), 4);
+}
+
+#[test]
+fn direct_selection_rounds_only_picked_text_frame_corners() {
+    use vectorcraft_doc::LiveCorners;
+    use vectorcraft_tools::corners::CornerWidgets;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[id]);
+    drag(&mut s, "directSelection", Point::new(40.0, 40.0), Point::new(40.0, 40.0));
+    let widget = |s: &Session| {
+        let st = s.doc().unwrap();
+        CornerWidgets::of(&st.doc, &st.selection, 1.0, true).unwrap().visible().next().unwrap()
+    };
+    let at = widget(&s);
+    drag(&mut s, "directSelection", at, at + vectorcraft_geom::Vec2::new(20.0, 20.0));
+    let radii = |s: &Session| {
+        let st = s.doc().unwrap();
+        let lc = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+        (0..4).map(|i| lc.radius(i)).collect::<Vec<_>>()
+    };
+    let single = radii(&s);
+    assert!(single[0] > 0.0);
+    assert!(single[1..].iter().all(|r| *r == 0.0));
+    let at = widget(&s);
+    drag(&mut s, "directSelection", at, at + vectorcraft_geom::Vec2::new(5.0, 5.0));
+    assert!(radii(&s)[0] > single[0], "a second drag retains the individual corner pick");
+    assert!(radii(&s)[1..].iter().all(|r| *r == 0.0));
+
+    let view = ViewInfo::default();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 200.0, 40.0).with_mods(Mods { shift: true, ..Mods::default() }), view).unwrap();
+    }
+    let at = widget(&s);
+    let n = undo_len(&s);
+    drag(&mut s, "directSelection", at, at + vectorcraft_geom::Vec2::new(5.0, 5.0));
+    let several = radii(&s);
+    assert!(several[0] > 0.0 && several[1] > 0.0);
+    assert_eq!(&several[2..], &[0.0, 0.0]);
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(radii(&s)[1], 0.0);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(radii(&s), several);
+}

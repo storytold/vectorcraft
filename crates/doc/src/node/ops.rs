@@ -227,12 +227,12 @@ impl Node {
         }
     }
 
-    /// The path whose anchors the anchor tools edit, in document space: a path's, or the path of
+    /// The path whose anchors the anchor tools edit, in document space: a path's, an area text frame's, or the path of
     /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt).
     pub fn anchor_path(&self) -> Option<std::borrow::Cow<'_, PathData>> {
         match &self.kind {
             NodeKind::Path { path, .. } => Some(std::borrow::Cow::Borrowed(path)),
-            NodeKind::Text(t) if self.extras().perspective.is_none() => t.type_path().map(std::borrow::Cow::Owned),
+            NodeKind::Text(t) if self.extras().perspective.is_none() => t.area_frame().or_else(|| t.type_path()).map(std::borrow::Cow::Owned),
             _ => None,
         }
     }

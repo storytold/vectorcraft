@@ -1,0 +1,1 @@
+Area text frames accept Pen anchor insertion and removal and Direct Selection edits to anchors, handles, and individual live corners. The text follows the edited contour during the change; at least three anchors remain in each closed contour. These edits use the document command history for Undo and Redo. See #1903.

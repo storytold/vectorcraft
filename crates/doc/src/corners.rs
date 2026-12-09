@@ -136,8 +136,16 @@ impl<'a> LiveCorners<'a> {
 
     /// The Live Corners of a path object.
     pub fn of(node: &'a Node) -> Option<Self> {
-        let NodeKind::Path { path, live, .. } = &node.kind else { return None };
-        Self::new(path, live.as_deref())
+        match &node.kind {
+            NodeKind::Path { path, live, .. } => Self::new(path, live.as_deref()),
+            NodeKind::Text(t) if node.extras().perspective.is_none() => {
+                let crate::TextKind::Area { frame } = &t.kind else { return None };
+                let mut corners = Self::new(frame, t.frame_corners.as_deref())?;
+                corners.xf = t.xf * corners.xf;
+                Some(corners)
+            }
+            _ => None,
+        }
     }
 
     /// The corner at anchor `index` of `base`.

@@ -107,6 +107,7 @@ impl TextObject {
 
     pub fn point(origin: Point, text: &str, style: CharStyle) -> Self {
         Self {
+            frame_corners: None,
             vertical: false,
             kind: TextKind::Point,
             xf: Affine::translate(origin.to_vec2()),
@@ -487,15 +488,18 @@ impl TextObject {
                 true
             })
     }
-    /// Replace type on a path's path with `path`, given in document space; the brackets keep their
+    /// Replace a text baseline in document space while preserving its bracket fractions.
+    pub fn set_type_path(&mut self, path: &PathData) -> bool {
+        matches!(self.kind, TextKind::OnPath { .. }) && self.set_anchor_path(path)
+    }
+    /// Replace an area frame or text baseline with `path` in document space. Path type keeps its brackets'
     /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
     /// that would not be finite.
-    pub fn set_type_path(&mut self, path: &PathData) -> bool {
-        matches!(self.kind, TextKind::OnPath { .. })
-            && self.reshape_local(|frame, to_text| {
-                *frame = path.transformed(to_text);
-                true
-            })
+    pub fn set_anchor_path(&mut self, path: &PathData) -> bool {
+        self.reshape_local(|frame, to_text| {
+            *frame = path.transformed(to_text);
+            true
+        })
     }
     /// Edit a copy of the area frame with `f` (given the document → text space map) and keep it
     /// when `f` succeeds and the result is finite.
@@ -515,6 +519,7 @@ impl TextObject {
             return false;
         }
         *frame = next;
+        self.frame_corners = None;
         true
     }
     /// Scale the character strokes' weights and dashes by `s` (they are drawn in text space, so

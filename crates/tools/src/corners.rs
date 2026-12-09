@@ -73,15 +73,19 @@ impl PathWidgets {
         if selection.segments.contains_key(&id) {
             return None;
         }
-        let NodeKind::Path { path, live, .. } = &doc.node(id)?.kind else { return None };
-        if !any_path && !matches!(live.as_deref(), Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. })) {
+        let node = doc.node(id)?;
+        let live = match &node.kind {
+            NodeKind::Path { live, .. } => live.as_deref(),
+            _ => None,
+        };
+        if !any_path && !matches!(live, Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. })) {
             return None;
         }
         // After the kind: on a locked artboard it measures the art of the layer object holding `id`.
         if !editable(id) {
             return None;
         }
-        let lc = LiveCorners::new(path, live.as_deref())?;
+        let lc = LiveCorners::of(node)?;
         let det = lc.xf.determinant().abs();
         if det < 1e-12 {
             return None;
@@ -253,7 +257,7 @@ impl CornerWidgets {
         let (i, k) = self.hit(p, tol)?;
         let (id, w) = (self.paths.get(i)?.id, self.widget(i, k)?);
         let node = doc.node(id)?;
-        let NodeKind::Path { path, .. } = &node.kind else { return None };
+        let path = node.anchor_path()?;
         let lc = LiveCorners::of(node)?;
         let mut out = BezPath::new();
         for (sp, from) in path.subpaths.iter().zip(lc.sources()) {
@@ -402,10 +406,27 @@ impl CornerDrag {
     /// Start a drag when the press `ev` is on a widget of the selection (Direct Selection:
     /// `any_path`).
     pub fn hit(cx: &ToolContext, ev: &PointerEvent, any_path: bool) -> Option<Self> {
+        Self::hit_frames(cx, ev, any_path, &[])
+    }
+
+    /// Text frames keep their Direct Selection picks in the tool. Use those picks for radius edits.
+    pub(crate) fn hit_frames(cx: &ToolContext, ev: &PointerEvent, any_path: bool, frames: &[(NodeId, Vec<(usize, usize)>)]) -> Option<Self> {
         let (mut widgets, p) = (CornerWidgets::for_tool(cx, any_path)?, ev.pos);
+        if !frames.is_empty() {
+            for path in &mut widgets.paths {
+                let refs = frames.iter().find(|(id, _)| *id == path.id).map(|(_, refs)| refs.iter().copied().collect());
+                let lc = cx.doc.node(path.id).and_then(LiveCorners::of)?;
+                let picked = refs.as_ref().map(|refs| lc.corners_of(refs)).unwrap_or_default();
+                path.whole = lc.all().is_subset(&picked);
+                for widget in &mut path.widgets {
+                    widget.picked = picked.contains(&widget.corner.index);
+                }
+            }
+            widgets.every = widgets.paths.iter().all(|path| path.whole);
+        }
         let widget = widgets.hit(p, cx.tol(5.0))?;
         let (radius, unpicked) = widgets.widget(widget.0, widget.1).map(|w| (w.radius, !w.picked))?;
-        let click = any_path
+        let click = (any_path && !cx.doc.node(widgets.paths.get(widget.0)?.id).is_some_and(crate::select::is_area_type))
             .then(|| {
                 let path = widgets.paths.get(widget.0)?;
                 let corner = path.widgets.get(widget.1)?.corner.index;
@@ -575,6 +596,20 @@ impl CornerDrag {
         }
         out.push(self.preview());
         out
+    }
+
+    /// Selected text-frame corners mapped to their anchors after the radius preview.
+    pub(crate) fn frame_anchors(&self, doc: &Document) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        self.widgets
+            .paths
+            .iter()
+            .filter_map(|path| {
+                let node = doc.node(path.id).filter(|n| crate::select::is_area_type(n))?;
+                let lc = LiveCorners::of(node)?;
+                let picked = path.edited().into_iter().collect();
+                Some((path.id, lc.anchors_of(&picked).into_iter().collect()))
+            })
+            .collect()
     }
 
     pub fn finish(self) -> Vec<Action> {

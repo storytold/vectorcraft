@@ -785,7 +785,7 @@ fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<A
 fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
     let mut v = vec![];
     for &id in &cx.selection.objects {
-        let Some(pd) = cx.doc.node(id).and_then(handle_path) else { continue };
+        let Some(pd) = cx.doc.node(id).and_then(Node::anchor_path) else { continue };
         let shown = cx.selection.partial(id);
         v.extend(pd.anchors().filter(|(si, ai, _)| shown.is_none_or(|set| set.contains(&(*si, *ai)))).map(|(si, ai, a)| {
             let mut a = *a;
@@ -807,22 +807,12 @@ fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
     v
 }
 
-/// The path whose direction handles Direct Selection shows and drags on `n` once it is selected:
-/// a path's, or type on a path's path (#3565), in document space.
-fn handle_path(n: &Node) -> Option<Cow<'_, PathData>> {
-    match &n.kind {
-        NodeKind::Path { path, .. } => Some(Cow::Borrowed(path)),
-        NodeKind::Text(t) if is_path_type(n) => t.type_path().map(Cow::Owned),
-        _ => None,
-    }
-}
-
-/// The direction handles of selected type on a path ([`handle_anchors`]), drawn by the tool:
+/// The direction handles of selected area text and type on a path ([`handle_anchors`]), drawn by the tool:
 /// the canvas draws only a path's own (#3565).
 fn type_path_handles(cx: &ToolContext) -> Vec<Overlay> {
     let mut out = vec![];
     for (id, _, _, a) in handle_anchors(cx) {
-        if !cx.doc.node(id).is_some_and(is_path_type) {
+        if !cx.doc.node(id).is_some_and(crate::select::is_threadable) {
             continue;
         }
         let color = cx.doc.layer_color(id);
@@ -834,14 +824,14 @@ fn type_path_handles(cx: &ToolContext) -> Vec<Overlay> {
     out
 }
 
-/// The anchors and direction handles of selected, editable type on a path's path, for the tools
+/// The anchors and direction handles of selected, editable text paths and frames, for the tools
 /// that edit them besides Direct Selection (the Anchor Point, Add and Delete Anchor Point tools and
 /// the Pen, #10862): the canvas draws only a path's own.
 pub(crate) fn type_path_overlays(cx: &ToolContext) -> Vec<Overlay> {
     let editable = cx.doc.editable();
     let mut out = vec![];
     for &id in &cx.selection.objects {
-        let Some(path) = cx.doc.node(id).filter(|n| is_path_type(n) && editable(id)).and_then(editable_path) else { continue };
+        let Some(path) = cx.doc.node(id).filter(|n| crate::select::is_threadable(n) && editable(id)).and_then(editable_path) else { continue };
         let color = cx.doc.layer_color(id);
         out.extend(path.anchors().map(|(_, _, a)| Overlay::Anchor { p: a.p, color, filled: false, size: 5.0 }));
     }
@@ -1191,7 +1181,7 @@ impl Tool for DirectSelectionTool {
                 self.click_segment = None;
                 self.click_group = None;
                 self.frame_click = None;
-                if let Some(c) = CornerDrag::hit(cx, ev, true)
+                if let Some(c) = CornerDrag::hit_frames(cx, ev, true, &self.frame_anchors(cx))
                     && !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w)))
                 {
                     self.state = State::Corner(c);
@@ -1383,7 +1373,11 @@ impl Tool for DirectSelectionTool {
             }
             (PointerKind::Up, State::Corner(c)) => {
                 self.state = State::Idle;
-                c.finish()
+                let frames = c.frame_anchors(cx.doc);
+                let mut out = c.finish();
+                self.frame = frames.into_iter().map(|(id, refs)| (id, refs.into_iter().collect())).collect();
+                out.push(Action::Notify(FRAME_PICKED.into()));
+                out
             }
             (PointerKind::Drag, State::Bracket(mut b)) => {
                 let out = b.drag(cx, p, ev.mods.cmd);

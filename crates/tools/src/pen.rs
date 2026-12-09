@@ -19,7 +19,7 @@
 //! Enter/Esc (or switching tools) ends the path. Clicking an end of an open path continues it
 //! (selecting it); while drawing, clicking an end of another open path joins the two into one
 //! (#776). The rubber-band preview shows the next segment (Enable Rubber Band for Pen Tool). Auto Add/Delete: between paths, a click on a
-//! segment of a selected path adds an anchor there and a click on one of its anchors deletes it
+//! segment of a selected path or area text frame adds an anchor there and a click on one of its anchors deletes it
 //! (Shift held or General → Disable Auto Add/Delete starts a new path instead). On a selected
 //! blend's spine a click adds a point (on a point no key object sits on: deletes it).
 //! The pointer shows the new-path asterisk where a click starts a new path. While a path is being
@@ -526,7 +526,7 @@ impl Tool for PenTool {
         if let Some(t) = &self.convert {
             return t.overlays(cx);
         }
-        // Pen + Alt and Auto Add/Delete edit selected type on a path's path, so its anchors show.
+        // Pen + Alt and Auto Add/Delete edit selected text paths and area frames.
         let mut o = crate::direct::type_path_overlays(cx);
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.drag.is_none()
@@ -594,6 +594,7 @@ impl Tool for PenTool {
             }
             match auto_add_delete(cx, p, m, tol) {
                 Some(Action::Exec(c, _)) if c == "path.removeAnchor" => return Cursor::PenDelete,
+                Some(Action::Status(_)) => return Cursor::NotAllowed,
                 Some(_) => return Cursor::PenAdd,
                 None => {}
             }
@@ -761,7 +762,15 @@ fn auto_add_delete(cx: &ToolContext, p: Point, m: Mods, tol: f64) -> Option<Acti
     if !cx.auto_add_delete || m.shift {
         return None;
     }
-    let anchor = crate::draw2::anchor_in(cx, editable_anchor_owners(cx), p, tol).map(crate::draw2::remove_anchor);
+    let anchor = crate::draw2::anchor_in(cx, editable_anchor_owners(cx), p, tol).map(|hit @ (id, si, _)| {
+        if let Some(NodeKind::Text(text)) = cx.doc.node(id).map(|n| &n.kind)
+            && let vectorcraft_doc::TextKind::Area { frame } = &text.kind
+            && frame.subpaths.get(si).is_some_and(|sp| sp.anchors.len() <= 3)
+        {
+            return Action::Status("An area text frame needs at least three anchors per closed contour.".into());
+        }
+        crate::draw2::remove_anchor(hit)
+    });
     anchor.or_else(|| crate::draw2::segment_in(cx, editable_anchor_owners(cx), p, tol).map(crate::draw2::insert_anchor))
 }
 
