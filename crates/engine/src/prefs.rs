@@ -426,8 +426,8 @@ pub struct Prefs {
     pub web_export_presets: Vec<cmd::webexport::WebPreset>,
     /// The VectorCraft Options a native Save or Save As used last (Preview, Embed ICC Profiles,
     /// Create PDF-Compatible File…; not the artboards it picked, nor Use Compression, which its
-    /// preference decides): `file.formatOptions` offers them for a document not yet saved as a
-    /// native file. Not a Preferences dialog field.
+    /// preference decides, nor the format version): `file.formatOptions` offers them for a
+    /// document not yet saved as a native file. Not a Preferences dialog field.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub native_save_options: serde_json::Map<String, serde_json::Value>,
     /// Save for Web: the settings the dialog opens on (`webExport.settings`); none until set.
