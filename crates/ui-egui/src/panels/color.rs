@@ -165,6 +165,16 @@ fn picked_color(p: &PickedColor) -> Color {
     }
 }
 
+/// The color a framework pick gives while the panel shows `mode`: a pick without model values (the spectrum, the
+/// Black and White chips) takes the model of the shown CMYK, Grayscale or Lab rows, so the rows stay in that mode.
+fn picked_in(mode: Option<ColorPanelMode>, p: &PickedColor) -> Color {
+    let c = picked_color(p);
+    match mode {
+        Some(m) if p.model.is_none() && m != ColorPanelMode::WebColorSliders => convert_to(m, &c),
+        _ => c,
+    }
+}
+
 /// The app's printable test: maps a colour to its reproduction in the active CMYK space (the
 /// document's assigned profile or else the working one) and back, when it is out of that gamut.
 /// It reads the active colour management when called, so a settings or profile change follows.
@@ -474,10 +484,14 @@ pub(crate) fn target_now(app: &VectorcraftApp) -> Target {
 }
 
 fn apply_with(app: &mut VectorcraftApp, tgt: &Target, active: PanelTarget, out: &ColorPanelOutput) {
+    let mode = match shown(app, tgt) {
+        ColorPanelShown::Mode(m) => Some(m),
+        _ => None,
+    };
     for (which, event) in &out.edits {
         let behind = *which != active;
         apply_event(app, event, &EditPath::Preview, &mut |app, picked: &PickedColor, phase| {
-            choose(app, tgt, picked_color(picked), phase, behind);
+            choose(app, tgt, picked_in(mode, picked), phase, behind);
         });
     }
     if let (Some(event), Some(tint)) = (&out.tint, tgt.tint()) {
@@ -585,6 +599,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
+    // A click on a chip reports the recent color's own model, so it is not taken for a model-less spectrum pick.
+    let chip_models: Vec<Option<ModelValues>> = stored.iter().map(|c| Some(model_values(c))).collect();
     let before = app.ui.color_panel;
     let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), [fill_color, stroke_color])
         .layout(LAYOUT)
@@ -592,12 +608,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .edited(edited)
         .shown(rows)
         .recent(&chips)
+        .recent_models(&chip_models)
         // The drag keeps a recent colour's own model for the Swatches panel.
         .recent_payload(move |i| stored.get(i).copied())
         .gamut(printable)
         .working_rgb(&WorkingRgb)
         .show(ui);
-    // PLAN: a click on a recent chip reports only its sRGB, so a CMYK recent colour paints as RGB; co.K18 needs the edit to name the chip.
     apply_with(app, &tgt, active_target, &out);
     let now = app.ui.color_panel.mode;
     // Shift-click on the spectrum cycles the mode inside the panel; the colour follows it here.

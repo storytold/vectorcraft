@@ -541,6 +541,49 @@ fn the_color_panel_edits_the_selected_stroke_well_without_changing_fill() {
     assert_eq!(paints_hex(&panel.app()), ("#000000".into(), String::new()));
 }
 
+/// #11407: in a CMYK document with the CMYK sliders shown, a click on the spectrum gives the selected object a CMYK
+/// fill and the sliders stay CMYK; with nothing selected, the default fill for new art takes CMYK too.
+#[test]
+fn a_spectrum_pick_keeps_the_cmyk_sliders() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 10, "m": 20, "y": 30, "k": 0}})).unwrap();
+    app.session.fill_active = true;
+    app.ui.color_panel.mode = ColorPanelMode::CmykSliders;
+    let mut panel = Panel::new(app, show);
+    let spectrum = panel.rect("Color Ramp");
+    let before = crate::panels::current_paints(&panel.app()).0.color();
+    panel.click_at(spectrum.center());
+    let fill = crate::panels::current_paints(&panel.app()).0.color();
+    assert_ne!(fill, before, "the click picks a new color");
+    assert!(matches!(fill, Some(Color::Cmyk { .. })), "the selected object's fill stays CMYK: {fill:?}");
+    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::CmykSliders), "the sliders stay CMYK");
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.click_at(spectrum.left_center() + egui::vec2(spectrum.width() / 4.0, 0.0));
+    let fill = crate::panels::current_paints(&panel.app()).0.color();
+    assert!(matches!(fill, Some(Color::Cmyk { .. })), "the default fill for new art is CMYK: {fill:?}");
+}
+
+/// With the CMYK sliders shown, a click on an RGB recent color still applies that RGB color: only the spectrum's
+/// model-less picks take the shown CMYK model.
+#[test]
+fn a_recent_rgb_pick_with_the_cmyk_sliders_stays_rgb() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.session.fill_active = true;
+    app.run("paint.setFill", json!({"color": "#235bb0", "keepModel": true})).unwrap();
+    let rgb = target_now(&app).color().unwrap();
+    assert!(matches!(rgb, Color::Rgb { .. }));
+    app.run("paint.setFill", json!({"color": {"c": 10, "m": 20, "y": 30, "k": 0}})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::CmykSliders;
+    let mut panel = Panel::new(app, show);
+    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::CmykSliders));
+    panel.click(&srgba(&rgb).to_hex());
+    assert_eq!(target_now(&panel.app()).color(), Some(rgb));
+}
+
 /// A Color drag of the stop a preview shows moved past its neighbor keeps recoloring that stop on every update,
 /// not the stop at index 0 once the first update changed the previewed stops.
 #[test]
