@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
@@ -157,16 +157,26 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
 }
 
-/// Waits for each trace running to end and leaves what it handed back for [`poll`] to apply.
-#[cfg(test)]
-pub(crate) fn wait_until_done(app: &mut VectorcraftApp) {
+/// Waits for each trace running to end, for at most `limit` each, and leaves what it handed back for [`poll`] to
+/// apply → whether every one ended.
+pub fn wait_until_done(app: &mut VectorcraftApp, limit: std::time::Duration) -> bool {
+    let mut all = true;
     for r in &mut app.trace_runs.running {
         let (tx, done) = channel();
-        if let Ok(handed) = r.done.recv() {
-            let _ = tx.send(handed);
+        match r.done.recv_timeout(limit) {
+            Ok(handed) => {
+                let _ = tx.send(handed);
+            }
+            // Its thread ended without a result: the new channel's sender is dropped too.
+            Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                all = false;
+                continue;
+            }
         }
         r.done = done;
     }
+    all
 }
 
 /// Waits for each trace running to end, in the order they were started, and applies it as
