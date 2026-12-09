@@ -12352,7 +12352,7 @@ fn a_static_font_named_like_a_variable_instance_names_the_instance() {
     assert_eq!(regular.postscript_name(), "ShadowtestSans-Regular");
     let mut doc = Document::new(300.0, 200.0);
     let st = CharStyle { font_family: SHADOWED_FAMILY.into(), font_style: "Regular".into(), ..style_of(12.0) };
-    let n = text_node(&mut doc, TextObject::point(vectorcraft_geom::Point::new(10.0, 20.0), "Regular", st));
+    let n = text_node(&mut doc, TextObject::point(craft_geom::Point::new(10.0, 20.0), "Regular", st));
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), usize::MAX, n).unwrap();
 
