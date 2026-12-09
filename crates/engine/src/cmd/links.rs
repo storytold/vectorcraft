@@ -3559,7 +3559,7 @@ mod tests {
         let rect = |width| shapes::rectangle(Rect::new(0.0, 0.0, width, 20.0));
         let path = |id, width| Node::path(NodeId(id), rect(width), Appearance::default_art());
         let mut clip = clipping_path(NodeId(2), rect(20.0), FillRule::NonZero);
-        clip.extras_mut().mask = Some(vectorcraft_doc::OpacityMask::new(path(3, 10.0), false));
+        clip.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(path(3, 10.0), false)));
         for mask_first in [false, true] {
             let mut children = vec![Arc::new(path(1, 20.0)), Arc::new(clip.clone())];
             if mask_first {
