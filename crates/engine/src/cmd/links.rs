@@ -482,25 +482,62 @@ fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = St
 /// The most folders of a link's stored path that [`path_tails`] keeps with its file name.
 const TAIL_FOLDERS: usize = 3;
 
-/// URL schemes a colon-separated path (`Disk:Work:Links:a.png`) is told from: its first name is a
-/// volume, unless it is one of these (compared ignoring ASCII case, `ms-…` too).
-const URL_SCHEMES: &[&str] = &["about", "blob", "data", "file", "ftp", "ftps", "http", "https", "javascript", "mailto", "sftp", "smb", "ssh"];
+/// The URL schemes `craft_docpath` refuses on every system even when the rest of the path does not
+/// look like a URL (its `URL_SCHEMES`, pinned with the dependency's `rev`), compared ignoring ASCII
+/// case. `ms-…` is refused too. A colon-separated path is told from them here, as `craft_docpath`
+/// only does it off Windows.
+const URL_SCHEMES: &[&str] = &[
+    "about",
+    "blob",
+    "data",
+    "file",
+    "ftp",
+    "ftps",
+    "http",
+    "https",
+    "jar",
+    "javascript",
+    "mailto",
+    "news",
+    "nntp",
+    "search-ms",
+    "sftp",
+    "shell",
+    "smb",
+    "sms",
+    "ssh",
+    "tel",
+    "vbscript",
+    "view-source",
+    "webdav",
+    "ws",
+    "wss",
+];
+
+/// Whether the first name of a colon-separated path (`Disk:Work:a.png`) is a URL scheme as
+/// `craft_docpath` reads one: the whole name or one of its `+`-separated parts is in
+/// [`URL_SCHEMES`] or starts with `ms-`, or the path ends in its first colon (`shell:`).
+fn names_url_scheme(p: &str) -> bool {
+    let Some((scheme, rest)) = p.split_once(':') else { return false };
+    rest.is_empty()
+        || scheme.split('+').any(|part| {
+            let part = part.to_ascii_lowercase();
+            part.starts_with("ms-") || URL_SCHEMES.contains(&part.as_str())
+        })
+}
 
 /// Whether the stored path of a link may have its last folders looked for: not a network path, a
 /// device or a URL (`data:` too, without `//`) of another computer. `craft_docpath` follows a local
 /// `file:` URL, so that is ruled out by name. A colon-separated path (a classic Mac one, no slash in
-/// it) is decided by its first name, never by [`craft_docpath::classify`], which on Windows calls
-/// every `name:…` a URL, so it is searched on every system.
+/// it) is decided by its first name ([`names_url_scheme`]), never by [`craft_docpath::classify`],
+/// which on Windows calls every `name:…` a URL, so it is searched on every system.
 fn tail_candidate(p: &str) -> bool {
     if p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
         return false;
     }
     match craft_docpath::classify(p) {
         PathKind::Network | PathKind::Device => false,
-        PathKind::Url if path_separators(p) == [':'] => {
-            let first = p.split(':').next().unwrap_or_default().to_ascii_lowercase();
-            !(first.starts_with("ms-") || URL_SCHEMES.contains(&first.as_str()))
-        }
+        PathKind::Url if path_separators(p) == [':'] => !names_url_scheme(p),
         PathKind::Url => false,
         _ => true,
     }

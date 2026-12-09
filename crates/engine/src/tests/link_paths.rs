@@ -341,6 +341,8 @@ fn links_stored_as_absolute_paths_are_found_in_the_documents_links_folder() {
         // Nor is a URL without `//` a path, with slashes or with colons.
         "data:,old/Links/packaged.png",
         "data:Work:Links:packaged.png",
+        "webdav:Work:Links:packaged.png",
+        "tel+data:Work:Links:packaged.png",
     ];
     let packaged = dir.file("Links/packaged.png");
     // A script's image capture reads the places of the document as saved, before `document.open`
