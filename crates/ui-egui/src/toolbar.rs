@@ -15,7 +15,7 @@ use craft::behavior::{EditEvent, IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
 use craft::theme::ControlSize;
-use craft::ui::buttons::{ActiveLook, Button, IconButton};
+use craft::ui::buttons::{ActiveLook, Button, ControlPlace, IconButton, RibbonLook};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, BodyCx, Entry, Gap, Props as _, Show as _, ShowContainer as _, Tracked};
 use craft::ui::display::Divider;
@@ -25,6 +25,7 @@ use craft::ui::layout_components::Row;
 use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
 use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::{self, CommandRef};
+use craft::ui::runtime::env::{Env, with_env};
 use craft::ui::text::NumberField;
 use craft_geom::Point;
 use egui::{Pos2, Ui, Vec2};
@@ -280,6 +281,40 @@ fn rail_density(app: &VectorcraftApp, owner: &Owner) -> RailDensity {
     if matches!(owner, Owner::Tools) && app.ui.toolbar_compact { RailDensity::Dense } else { RailDensity::Regular }
 }
 
+/// The side of a tool button's glyph in `ui`'s scope: two points under `size.icon.lg` (18 in the compact set, 20 in the
+/// comfortable set), whole pixels at 1x, 1.5x and 2x.
+fn rail_glyph(ui: &Ui) -> u8 {
+    let lg = Env::of(ui).tokens.tokens().size.icon.lg;
+    (lg - 2.0).round().clamp(1.0, f32::from(u8::MAX)) as u8
+}
+
+/// Runs `body`, a rail's tools, with its icon buttons drawing [`rail_glyph`] glyphs. The side goes through a ribbon
+/// place's small icon side (`RibbonLook::small`), the one glyph side an icon button reads per scope, so `size.icon.lg`
+/// stays the side of the Fill and Stroke wells and of the icon column's glyphs.
+fn with_rail_glyph<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let glyph = rail_glyph(ui);
+    with_env(
+        ui,
+        |env| {
+            env.values.set(ControlPlace::Ribbon);
+            env.values.set(RibbonLook::new(0, glyph));
+        },
+        body,
+    )
+}
+
+/// Runs `body`, the controls under a rail's tools, in the standard place and look that [`with_rail_glyph`] changed.
+fn with_standard_place<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    with_env(
+        ui,
+        |env| {
+            env.values.set(ControlPlace::Standard);
+            env.values.set(RibbonLook::default());
+        },
+        body,
+    )
+}
+
 /// The groups of several tools of the Tools panel's toolbar (`toolbar` none) or of the toolbar made
 /// with New Toolbar called `toolbar` that float as their own panel.
 pub(crate) fn strips(app: &VectorcraftApp, toolbar: Option<&str>) -> Vec<Vec<&'static str>> {
@@ -483,18 +518,20 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     let measured = matches!(at, GroupAt::Measure(_));
     let mut tools_edit = None;
     let footer = |ui: &mut Ui, footer: RailFooter| {
-        if tools_panel {
-            bottom_controls(app, ui, footer);
-            tools_edit = search_and_edit_buttons(app, ui, footer);
-        } else if let Some(id) = bar {
-            crate::custom_toolbars::add_menu(app, ui, id, footer, measured);
-        }
+        with_standard_place(ui, |ui| {
+            if tools_panel {
+                bottom_controls(app, ui, footer);
+                tools_edit = search_and_edit_buttons(app, ui, footer);
+            } else if let Some(id) = bar {
+                crate::custom_toolbars::add_menu(app, ui, id, footer, measured);
+            }
+        });
     };
     let rect = match at {
-        GroupAt::Measure(width) => return rail.measure_rail(ui, width, footer).y,
+        GroupAt::Measure(width) => return with_rail_glyph(ui, |ui| rail.measure_rail(ui, width, footer)).y,
         GroupAt::Show(rect) => rect,
     };
-    let mut out = rail.show_rail(ui, footer);
+    let mut out = with_rail_glyph(ui, |ui| rail.show_rail(ui, footer));
     if tools_panel {
         // The native footer opener follows the same drawer, focus and customization path.
         out.edit_toolbar = tools_edit;
@@ -644,7 +681,8 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
 }
 
 /// The active tool's options in the Control bar: Mirror & Cut's axis and the side it keeps, Puppet
-/// Warp's mesh and pins, the Circle tool's From Center (set through `tool.setOption`). The Artboard
+/// Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join (set
+/// through `tool.setOption`). The Artboard
 /// tool's options are drawn by [`crate::panels::artboards::control_bar`]. The bar's rows drop the
 /// controls that do not fit.
 pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -671,6 +709,9 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.tool_id() == vectorcraft_tools::circle::ID {
         return circle_options(app, ui);
     }
+    if app.session.tool_id() == vectorcraft_tools::addons::trim::ID {
+        return trim_options(app, ui);
+    }
     if app.session.tool_id() != "mirrorCut" {
         return;
     }
@@ -687,6 +728,16 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(value) = picked {
             app.run("tool.setOption", json!({ "key": key, "value": value })).ok();
         }
+    }
+}
+
+/// The Trim at Crossings Tool's Control bar: Join (the stretches a trimmed path keeps side by side
+/// stay one path), set through `tool.setOption`.
+fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let on = app.session.tool_options()["join"].as_bool().unwrap_or(true);
+    let picked = Checkbox::new(Bind::given(on)).label(tl!("Join")).id_salt("trimJoin").show(ui).value().copied();
+    if let Some(value) = picked.filter(|value| *value != on) {
+        app.run("tool.setOption", json!({ "key": "join", "value": value })).ok();
     }
 }
 

@@ -1,10 +1,24 @@
 # Control protocol
 
-> **Last updated:** 2026-12-03 · **Change:** the window serves agents while the ArtCraft Launcher's AI agents switch names VectorCraft ([Agents in the open window](#agents-in-the-open-window)); previously: #5804 native-picked raster editor merged with main; scores and estimates unchanged; previously: completed the `ui.resize` and `ui.focus` entries and removed a duplicate `ui.render` row; previously: text style commands take a feature with a value (`"features": ["salt=2"]`), the font's alternate number, and shape runs that differ only in features as one piece of text; previously: Confining file access refuses a `:` in a name after the drive on Windows, an NTFS alternate data stream such as `x.svg:evil` (#3604); previously: Object → Expand… dimmed while the selection has an appearance Expand Appearance expands (`object.expand.info`'s `appearance`, #3089); previously: brush library panels (`window.brushLibrary`, `window.brushLibrary.other`, `ui.saveBrushLibrary`); previously: Transform Each opens on the values it was last confirmed with; its Copy button confirms with `copy: true` (#1732); previously: panel docking on craft-ui's layout: `ui.docking`, the parameters of `window.panel.float` and `window.panel.dock`; previously: `ui.screenshot`'s 64 MiB inline-PNG cap and its path-plus-data downgrade; symbol library panels (`window.symbolLibrary`, `window.symbolLibrary.other`, `ui.saveSymbolLibrary`); synthetic input budgets (#1709); bounded transport waits (#1726).
+> **Last updated:** 2026-12-06 · **Change:** without the suite's `AI-MCP` flag the window serves agents while *Let AI agents use this window* and Allow Agent Control are on in Preferences › AI Integrations ([Agents in the open window](#agents-in-the-open-window)); previously: the window serves agents while the ArtCraft Launcher's AI agents switch names VectorCraft ([Agents in the open window](#agents-in-the-open-window)); previously: #5804 native-picked raster editor merged with main; scores and estimates unchanged; previously: completed the `ui.resize` and `ui.focus` entries and removed a duplicate `ui.render` row; previously: text style commands take a feature with a value (`"features": ["salt=2"]`), the font's alternate number, and shape runs that differ only in features as one piece of text; previously: Confining file access refuses a `:` in a name after the drive on Windows, an NTFS alternate data stream such as `x.svg:evil` (#3604); previously: Object → Expand… dimmed while the selection has an appearance Expand Appearance expands (`object.expand.info`'s `appearance`, #3089); previously: brush library panels (`window.brushLibrary`, `window.brushLibrary.other`, `ui.saveBrushLibrary`); previously: Transform Each opens on the values it was last confirmed with; its Copy button confirms with `copy: true` (#1732); previously: panel docking on craft-ui's layout: `ui.docking`, the parameters of `window.panel.float` and `window.panel.dock`; previously: `ui.screenshot`'s 64 MiB inline-PNG cap and its path-plus-data downgrade; symbol library panels (`window.symbolLibrary`, `window.symbolLibrary.other`, `ui.saveSymbolLibrary`); synthetic input budgets (#1709); bounded transport waits (#1726).
 
-`vectorcraft --control <port>` listens on `127.0.0.1:<port>` (loopback only). The port must be a number
-from 1 to 65535 (`--control=<port>` works too), given once; otherwise the app prints an error and exits
-before it starts. One JSON request per line:
+`vectorcraft --control <port>` starts the loopback-only control server. For an explicit connection,
+choose a fixed port from 1 to 65535 and connect to `127.0.0.1:<port>`. Each connection must authenticate
+with the app's control token before it can send commands. See the
+[MCP setup guide](mcp.md#explicit-loopback-connection-deprecated) to share a token file between the app and the CLI.
+
+The CLI handles authentication. A direct loopback client can send this JSON line first, with the
+app's 64-digit hexadecimal control token in `params.token`:
+
+```json
+{"id":"auth","method":"auth","params":{"token":"<control token>"}}
+```
+
+With the correct token, the app replies `{"id":"auth","ok":true,"result":{"authenticated":true}}`.
+With an incorrect token, it replies `{"id":"auth","ok":false,"error":"authentication required"}`
+and closes the connection. Authenticate once on each new connection.
+
+After authentication, send one JSON request per line:
 `{"id": 1, "method": "ui.inspect", "params": {}}` → `{"id": 1, "ok": true, "result": {...}}` or `{"id":1,"ok":false,"error":"..."}`.
 
 Set `VECTORCRAFT_CONFIG_DIR` to a dedicated directory for an isolated native test profile. Preferences,
@@ -23,22 +37,21 @@ nothing sent after it on that connection runs. That covers text that isn't JSON,
 an object without `method`, invalid UTF-8, and a line longer than 4 MiB. An HTTP request (for example a
 web page's cross-origin `fetch` to `127.0.0.1:<port>`) therefore can't smuggle a command in its body:
 its request line is rejected first. At most 16 connections are served at once; further ones get an error
-line and are closed. Clients that get an error reply should reconnect. The port has no authentication,
-so only enable it while you use it. Idle clients have 5 minutes to start their next line; once the
-first byte arrives, the complete line must arrive within an absolute 30 seconds (trickled bytes do not
-renew it). A reply has 60 seconds to be written. Expiration closes the connection and returns its slot
-(an idle connection is closed without a line, so nothing waits where the next reply would be; a line
-that stalls gets the usual error line first);
-persistent clients can send further requests within these bounds, or reconnect after idle expiration.
-These transport budgets are separate from the existing 60-second command-processing wait.
-Transport: `apps/vectorcraft/src/control_server.rs`.
+line and are closed. Clients that get an error reply should reconnect and authenticate again. Keep
+the control token private and enable the port only while you use it. Authenticate within 10 seconds
+of connecting. After authentication, each socket read or write has a 30-second timeout. A timeout
+closes the connection and frees its slot. Clients can reuse a live connection. After a socket timeout,
+reconnect and authenticate again before sending another request. The app has a separate 60-second wait
+for command processing.
+Transport: the `craft-automation` server in Craft Libs.
 
 ## Agents in the open window
 
-While the ArtCraft Launcher's *Settings › AI agents* switch names VectorCraft, the window serves this protocol
-without `--control`, on a loopback port of its own (*Edit › Preferences › AI Integrations › Control Port*; 0
-picks a free one), and publishes the port, its process id and the token file in `agent-connection.json` in
-the settings folder. It stops and removes the file when the switch turns off. Each connection must
+While the person lets agents use VectorCraft, the window serves this protocol without `--control`, on a
+loopback port of its own, and publishes the port, its process id and the token file in
+`agent-connection.json` in the settings folder. Agents may use it while *Edit › Preferences › AI Integrations*
+has **Let AI agents use this window** and **Allow Agent Control** on; it listens on **Control Port** (0 picks a free port).
+With the suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch decides instead. The window stops and removes the file when agents may no longer use it. Each connection must
 authenticate before anything else is answered, with the token in `agent-control.token` there (readable by
 the user only): `auth.challenge {clientNonce}` and then `auth {proof}`, which `vectorcraft-cli mcp` uses so the
 token never crosses the wire, or `auth {token}`. Every request on it runs inside the agent folders of
@@ -1320,7 +1333,7 @@ main window's shortcuts; modal dialogs block them.
 
 ## Transport hardening checklist
 
-- [x] Bound idle, partial-line and reply-write waits without renewing a partial-line deadline per byte.
+- [x] Bound the explicit loopback authentication deadline and socket read and write waits.
 - [x] Release connection slots on worker exit, including timeout and failed worker creation.
 - [x] Preserve correlated replies and persistent connections within the transport budgets.
 

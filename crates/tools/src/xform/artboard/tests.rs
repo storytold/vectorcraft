@@ -33,6 +33,51 @@ fn drag_board2(cx: &ToolContext, t: &mut ArtboardTool, dx: f64, dy: f64) -> Valu
 }
 
 #[test]
+fn proportional_corner_resize_snaps_the_projected_handle_to_pixels() {
+    let mut d = two_boards();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    for snap_to_pixel in [false, true] {
+        let mut c = cx(&d, &s, &p);
+        c.smart_guides = false;
+        c.snap_to_pixel = snap_to_pixel;
+        c.pixel_snap.scaling = true;
+        let mut t = ArtboardTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 100.0, 100.0));
+        let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 200.0, 151.0).with_mods(shift)));
+        let width = v["width"].as_f64().unwrap();
+        let height = v["height"].as_f64().unwrap();
+        assert!((width - height).abs() < 1e-9, "{v}");
+        if snap_to_pixel {
+            assert!((width - width.round()).abs() < 1e-9 && (width - 175.5).abs() <= 0.5 + 1e-9, "{v}");
+        } else {
+            assert!((width - 175.5).abs() < 1e-9, "{v}");
+        }
+    }
+}
+
+#[test]
+fn proportional_corner_resize_aligns_the_artboard_and_bleed_with_smart_guides() {
+    let (mut d, object) = doc_with_rect();
+    d.remove(object).unwrap();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut target = d.artboards[0].clone();
+    target.rect = Rect::new(200.0, 300.0, 300.0, 400.0);
+    d.artboards.push(target);
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    for (bleed, x, y, expected) in [(0.0, 240.0, 156.0, 200.0), (10.0, 225.0, 131.0, 180.0)] {
+        d.setup.bleed = [bleed; 4];
+        let c = cx(&d, &s, &p);
+        let mut t = ArtboardTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 100.0, 100.0));
+        let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, x, y).with_mods(shift)));
+        assert_eq!((v["width"].as_f64(), v["height"].as_f64()), (Some(expected), Some(expected)), "{v}");
+    }
+}
+
+#[test]
 fn artboard_resize_readout_honors_transform_tools_guides() {
     let d = two_boards();
     let (s, p) = (Selection::default(), paint());

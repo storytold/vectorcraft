@@ -34,11 +34,11 @@
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::ArtboardSide;
+use vectorcraft_doc::{ArtboardSide, OrientedBox};
 
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag, slide_along};
-use crate::guides::{DrawSnap, Leave, Targets};
+use crate::guides::{DrawSnap, Leave, PointSnap, Targets};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug)]
@@ -484,9 +484,34 @@ impl Tool for ArtboardTool {
                     self.begin_snapping(cx, index, self.scale_art);
                 }
                 self.drag = Some(Drag::Resize { index, handle, rect, grab, began: true });
-                let h = self.snap_handle(cx, p + grab, bleed_offset(cx, rect, handle));
                 let proportional = m.shift || self.scale_art;
-                let mut nr = scale_for_drag(rect, handle, h, proportional, m.alt).transform_rect_bbox(rect);
+                let scale = if proportional && handle.is_corner() {
+                    let scale = scale_for_drag(rect, handle, p + grab, proportional, m.alt);
+                    let bounds = OrientedBox { rect, angle: 0.0 };
+                    self.guides.clear();
+                    if cx.snaps_to_pixel(PixelOp::Scaling) || cx.snap_to_grid {
+                        let (scale, guides) = PointSnap::scaling(cx, Targets::default).snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
+                        self.guides = guides;
+                        scale
+                    } else if let Some(t) = &self.targets {
+                        let tol = cx.snap_tol();
+                        let (snapped, guides) = t.snap_scale(&bounds, handle, scale, proportional, m.alt, tol);
+                        let (snapped, guides) = if guides.is_empty() && snapped == scale && cx.doc.setup.has_bleed() {
+                            let bleed = Some((cx.doc.setup.bleed_rect(rect), true));
+                            t.snap_scale_edges(&bounds, bleed, handle, scale, proportional, m.alt, tol)
+                        } else {
+                            (snapped, guides)
+                        };
+                        self.guides = guides;
+                        snapped
+                    } else {
+                        scale
+                    }
+                } else {
+                    let h = self.snap_handle(cx, p + grab, bleed_offset(cx, rect, handle));
+                    scale_for_drag(rect, handle, h, proportional, m.alt)
+                };
+                let mut nr = scale.transform_rect_bbox(rect);
                 if proportional {
                     nr = keep_min_side(nr, if m.alt { rect.center() } else { handle.opposite().pos(rect) });
                 }

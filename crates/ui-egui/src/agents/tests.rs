@@ -44,7 +44,7 @@ fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mut
     settings.write_root = s(base.join("out"));
     let saved = Arc::new(Mutex::new(Vec::new()));
     let into = saved.clone();
-    let save: super::SaveFn = Box::new(move |settings| {
+    let save: super::SaveFn = Box::new(move |settings, _| {
         into.lock().unwrap().push(settings.clone());
         Ok(())
     });
@@ -116,6 +116,78 @@ fn with_the_switch_off_nothing_listens() {
     assert!(app.channel.is_none());
     assert_eq!(app.agents.as_ref().and_then(|a| a.status().port), None);
     assert!(!base.join("settings").join(CONNECTION_FILE).exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// Without the suite's `AI-MCP` flag the launcher's switch means nothing, and VectorCraft's own
+// consent lets agents in: “Let AI agents use this window” starts the link (on any free port for Control Port 0) and
+// publishes it for plain `vectorcraft-cli mcp`; Allow Agent Control off stops it again.
+#[test]
+fn without_the_flag_connect_agents_lets_agents_into_the_window() {
+    let base = folders("no-flag");
+    let (mut app, saved) = app_with_agents(&base, AgentSwitch::fixed(false, true));
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    super::sync(&mut app, &ctx);
+    assert_eq!(app.agents.as_ref().and_then(|a| a.status().port), None, "the launcher's switch needs the flag");
+    let r = app.run("prefs.agents", json!({"connectAgents": true})).unwrap();
+    assert_eq!(r["settings"]["connectAgents"], true);
+    assert_eq!(saved.lock().unwrap().len(), 1);
+    super::sync(&mut app, &ctx);
+    let port = app.agents.as_ref().and_then(|a| a.status().port).expect("Let AI agents use this window starts the link");
+    assert!(app.channel.is_some());
+    let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
+    assert_eq!(connection.port, port);
+    assert!(app.run("prefs.agents", json!({"connectAgents": "yes"})).is_err());
+    app.run("prefs.agents", json!({"allowAgentControl": false})).unwrap();
+    super::sync(&mut app, &ctx);
+    assert!(app.channel.is_none());
+    assert_eq!(app.agents.as_ref().and_then(|a| a.status().port), None);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// Turning agents off in another window on the same settings folder stops this window's link on its
+// next pass, before it serves another request.
+#[test]
+fn a_revoke_saved_by_another_window_stops_the_link() {
+    let base = folders("revoked-elsewhere");
+    let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(false, true));
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    app.run("prefs.agents", json!({"connectAgents": true})).unwrap();
+    super::sync(&mut app, &ctx);
+    assert!(app.agents.as_ref().and_then(|a| a.status().port).is_some(), "the link starts");
+    let Some(agents) = app.agents.as_mut() else { panic!("the app has its agents link") };
+    let saved_elsewhere = std::cell::Cell::new(Some((agents.settings().clone(), false)));
+    agents.reload = Some(Box::new(move || saved_elsewhere.take()));
+    super::sync(&mut app, &ctx);
+    assert!(app.channel.is_none());
+    assert_eq!(app.agents.as_ref().and_then(|a| a.status().port), None, "the revoke stops the link");
+    let now = app.run("prefs.agents", json!({})).unwrap();
+    assert_eq!(now["settings"]["connectAgents"], false);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// An agent can't grant or keep its own access: a request over the agent link that sets “Let AI
+// agents use this window”, Allow Agent Control or Control Port is refused, and nothing is saved or changed.
+#[test]
+fn an_agent_cannot_set_its_own_consent() {
+    let base = folders("own-consent");
+    let (mut app, saved) = app_with_agents(&base, AgentSwitch::fixed(true, true));
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    super::sync(&mut app, &ctx);
+    let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
+    let token = std::fs::read_to_string(&connection.token_file).unwrap();
+    let mut client = Some(ControlClient::connect(([127, 0, 0, 1], connection.port).into(), token.trim()).unwrap());
+    for params in [json!({"connectAgents": true}), json!({"allowAgentControl": true}), json!({"controlPort": 7979})] {
+        let r = agent_request(&mut app, &mut client, "engine.execute", json!({"command": "prefs.agents", "params": params}));
+        let refused = match &r {
+            Err(e) => e.contains("can't change the agent settings"),
+            Ok(v) => v["ok"] == false && v["error"].as_str().is_some_and(|e| e.contains("can't change the agent settings")),
+        };
+        assert!(refused, "{params}: {r:?}");
+    }
+    assert!(saved.lock().unwrap().is_empty(), "nothing was saved");
+    let now = app.run("prefs.agents", json!({})).unwrap();
+    assert_eq!((&now["settings"]["connectAgents"], &now["settings"]["controlPort"]), (&json!(false), &json!(0)));
     let _ = std::fs::remove_dir_all(&base);
 }
 
