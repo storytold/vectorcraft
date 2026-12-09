@@ -303,3 +303,43 @@ fn format_area_formats_and_trims_cleanly() {
     assert_eq!(Unit::Points.format_area(f64::NAN), "0 pt²");
     assert_eq!(Unit::Points.format_area(f64::INFINITY), "0 pt²");
 }
+
+/// Typed in Devanagari or Gujarati digits, a field value reads as its ASCII spelling does:
+/// plain numbers, units, picas, arithmetic, percentages and a decimal comma.
+#[test]
+fn hindi_and_gujarati_digits_read_as_ascii_digits_do() {
+    let ascii = ["12", "12.5 mm", "-3in", "2p6", "45*2", "10x2 mm", "100pt+25%", "1080/2 px", "13q"];
+    let hindi = ["१२", "१२.५ mm", "-३in", "२p६", "४५*२", "१०x२ mm", "१००pt+२५%", "१०८०/२ px", "१३q"];
+    let gujarati = ["૧૨", "૧૨.૫ mm", "-૩in", "૨p૬", "૪૫*૨", "૧૦x૨ mm", "૧૦૦pt+૨૫%", "૧૦૮૦/૨ px", "૧૩q"];
+    for ((a, h), g) in ascii.iter().zip(hindi).zip(gujarati) {
+        let want = Unit::Millimeters.parse(a);
+        assert!(want.is_some(), "`{a}` should read");
+        assert_eq!(Unit::Millimeters.parse(h), want, "`{h}` vs `{a}`");
+        assert_eq!(Unit::Millimeters.parse(g), want, "`{g}` vs `{a}`");
+    }
+    assert_eq!(crate::parse_number("४५*२"), crate::parse_number("45*2"));
+    assert_eq!(crate::parse_number("૪૫x૨"), crate::parse_number("45x2"));
+    assert_eq!(Unit::Millimeters.parse_with_decimal_comma("०,५ mm"), Unit::Millimeters.parse("0.5 mm"));
+    assert_eq!(Unit::Millimeters.parse_with_decimal_comma("૦,૫"), Unit::Millimeters.parse("0.5"));
+}
+
+/// A grouped thousand is refused in any digits, as `1,000` is, rather than read as 1.
+#[test]
+fn a_native_digit_thousand_is_refused_like_an_ascii_one() {
+    assert_eq!(Unit::Millimeters.parse_with_decimal_comma("1,000 mm"), None);
+    assert_eq!(Unit::Millimeters.parse_with_decimal_comma("१,००० mm"), None);
+    assert_eq!(Unit::Millimeters.parse_with_decimal_comma("૧,૦૦૦"), None);
+    assert_eq!(crate::decimal_point("१,०००"), crate::decimal_point("1,000"));
+}
+
+/// One number mixing digit sets is refused, as craft-i18n's `parse_number` refuses it; separate
+/// numbers of a sum may each use their own.
+#[test]
+fn a_number_mixing_digit_sets_reads_as_nothing() {
+    for text in ["1२", "૧२", "१.5", "૧२.૫ mm", "1,२"] {
+        assert_eq!(Unit::Points.parse(text), None, "`{text}`");
+        assert_eq!(Unit::Points.parse_with_decimal_comma(text), None, "`{text}`");
+        assert_eq!(crate::parse_number(text), None, "`{text}`");
+    }
+    assert_eq!(Unit::Points.parse("१२+3"), Unit::Points.parse("12+3"));
+}

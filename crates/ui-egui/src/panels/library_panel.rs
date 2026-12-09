@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use craft::behavior::{IconId, Selection, SelectionModel};
-use craft::host::PickRequest;
+use craft::host::{PickKind, PickRequest};
 use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Entry, MemoKey, MemoProps, SelectMode, Show as _, ShowContainer as _, Trigger};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
@@ -32,6 +32,7 @@ use craft::ui::primitives::{ContentPainterCx, IconSpec};
 use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::sections::{FooterAction, FooterBar, FooterOutput, Panel};
+use craft::ui::tile_grid::TileZoom;
 use egui::{Rect, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -736,6 +737,7 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         .footer(|ui, _| *footer_out.borrow_mut() = Some(footer_bar::<K>(any).show_footer(ui)))
         .show(ui, |ui, _| {
             PresetBrowser::new(title.clone(), Bind::bound(&mut state), &source)
+                .thumb_range(TileZoom::bounded(View::SmallThumb.preset().1, 5.0, 1.0 / 12.0, 1.0))
                 .toolbar(true)
                 .search(!hide_find)
                 .select(SelectMode::Multi)
@@ -805,12 +807,12 @@ fn footer<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, names
 }
 
 /// The body of the panel of library `id` when the library is missing ([`missing_file`]): its file,
-/// and Locate Library….
+/// and Locate Library…, dimmed where the app has no open dialog.
 fn missing<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     let Some(file) = missing_file(app, kind_of::<K>(), id) else { return };
     let text = crate::i18n::fmt(tl!("Missing: {path}"), &[("path", &file)]);
-    // PLAN: `NoticeAction` has no disabled state; where the app has no picker, Locate reports it in the status bar.
-    let out = Notice::new(Tone::Neutral, text).layout(NoticeLayout::Centred).action(NoticeAction::new(tl!("Locate Library…"))).show(ui);
+    let locate = NoticeAction::new(tl!("Locate Library…")).enabled(file_asks::can(app, PickKind::Open));
+    let out = Notice::new(Tone::Neutral, text).layout(NoticeLayout::Centred).action(locate).show(ui);
     if out.action == Some(0)
         && let Err(e) = app.run("ui.libraryPanel.locate", json!({ "panel": panel_id(K::KIND, id) }))
     {

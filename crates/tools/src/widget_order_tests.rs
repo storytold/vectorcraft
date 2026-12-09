@@ -4,13 +4,13 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_doc::objects_on_path::{CENTER, ObjectsOnPath, place};
 use vectorcraft_doc::pattern::RepeatSpec;
 use vectorcraft_doc::{
     Appearance, Document, ImageObject, LiveShape, Node, NodeId, NodeKind, OrientedBox, Selection, TextKind, TextObject, locked_artboard_measures,
 };
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 
 use crate::corners::CornerWidgets;
 use crate::mirror::MirrorAxis;

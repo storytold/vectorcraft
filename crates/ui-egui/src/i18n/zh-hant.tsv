@@ -2831,6 +2831,7 @@ file-filter	Templates	範本
 @msg	a drag or an undo group is open; finish it before running a script	拖曳或還原群組尚未結束；請在執行指令碼前完成
 @msg	the script left a document that cannot be kept	指令碼留下了無法保留的文件
 @msg	the script is no longer in the Scripts folder	指令碼已不在 Scripts 資料夾中
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	指令碼要求關閉在執行透過 檔案 › 指令碼 › 其他指令碼… 選擇的指令碼前顯示的警告。關閉後，之後選擇的指令碼將在沒有警告的情況下執行。要關閉警告嗎？
 	Some scripts were not listed	部分指令碼未列出
 	The Scripts folder cannot be read	無法讀取 Scripts 資料夾
 	Loading scripts…	正在載入指令碼…
@@ -3922,6 +3923,9 @@ liquify-list-end	{0}, {1}	{0}和{1}
 	No document open	沒有開啟的文件
 	No document open.	沒有開啟的文件。
 	No filter plug-ins installed	未安裝濾鏡增效模組
+	No panel plug-ins installed	未安裝面板增效模組
+	This plug-in is no longer installed.	此增效模組已不再安裝。
+	The file is larger than 4 MiB, the most a plug-in panel is given.	檔案大於 4 MiB，這是增效模組面板可接收的上限。
 	No fonts are available.	沒有可用的字體。
 	No gradient swatches	沒有漸層色票
 	No graphic styles	沒有繪圖樣式
@@ -4250,6 +4254,8 @@ diagnostics	ui	介面
 	Append adds the default set after the current sets instead.	「附加」會改為將預設動作組加到目前動作組之後。
 	Append	附加
 	Plug-in Info	增效模組資訊
+	Plug-in Panel	增效模組面板
+	Plug-in Panel Event	增效模組面板事件
 	Plug-ins	增效模組
 	Plug-in…	增效模組…
 	Point Sample	單點取樣
@@ -8779,6 +8785,8 @@ breakText	Glyphs	字符
 @msg	`align` must be a string	`align` 必須是字串
 @msg	`answer` for this {kind} dialog must be one of: {_1}	此 {kind} 對話框的 `answer` 必須是下列其中之一：{_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` 的答案超過 {MAX_ANSWERS} 個
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	已有 {MAX_WAITING} 個指令碼面板事件在等待；此事件未保留
+@msg	The list's items changed before the choice was taken	在採用選擇之前，清單的項目已變更
 @msg	`answers` is larger than 1 MiB	`answers` 大於 1 MiB
 @msg	`answers` must be a list of answers	`answers` 必須是答案清單
 @msg	`artboard` must be the index of an artboard of the document	`artboard` 必須是文件中某個工作區域的索引

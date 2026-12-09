@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, CharStyle, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeId, NodeKind, TextObject,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
 
 use crate::*;
 
@@ -580,7 +580,7 @@ fn roundtrip_stroke_params_merge_fill_and_stroke() {
 #[test]
 fn roundtrip_open_path_and_even_odd() {
     let mut d = doc(200.0, 200.0);
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((10.0, 10.0));
     bp.curve_to((50.0, 0.0), (80.0, 100.0), (150.0, 60.0));
     add(&mut d, Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0)));
@@ -604,7 +604,7 @@ fn roundtrip_open_path_and_even_odd() {
 trait Exact {
     fn bounding_box_exact(&self) -> Rect;
 }
-impl Exact for vectorcraft_geom::BezPath {
+impl Exact for craft_geom::BezPath {
     fn bounding_box_exact(&self) -> Rect {
         kurbo::Shape::bounding_box(self)
     }
@@ -642,7 +642,7 @@ fn gradients_exported_as_shadings_and_reimported() {
 #[test]
 fn smooth_revolve_exports_axial_vector_shading_without_images_and_keeps_the_source_live() {
     let mut d = doc(200.0, 200.0);
-    let bp = vectorcraft_geom::BezPath::from_svg("M100 30 C140 50 140 120 100 160").unwrap();
+    let bp = craft_geom::BezPath::from_svg("M100 30 C140 50 140 120 100 160").unwrap();
     let mut n = Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0));
     n.appearance.effects.push(vectorcraft_doc::Effect {
         id: "threeD.revolve".into(),
@@ -698,7 +698,7 @@ fn objects_outside_artboard_are_culled() {
 
 /// A line from (10, `y`) to (90, `y`).
 fn line(y: f64) -> PathData {
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((10.0, y));
     bp.line_to((90.0, y));
     PathData::from_bezpath(&bp)
@@ -854,7 +854,7 @@ fn text_exported_as_outlines() {
     let l = leaves(&r.document);
     assert!(!l.is_empty());
     assert!(l.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
-    let b = l.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.geometric_bounds())).unwrap();
+    let b = l.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds())).unwrap();
     assert!(b.x0 >= 9.0 && b.x1 < 120.0 && b.y1 <= 56.0 && b.y0 > 25.0, "{b:?}");
 }
 

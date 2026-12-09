@@ -1055,6 +1055,83 @@ fn opening_a_javascript_manifest_by_path_does_not_read_it_first() {
     app.run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// A selection made in the UI pass, after the frame's background work (as a click on the canvas or
+/// a panel makes it), reaches a plug-in that reacts to `selection.changed` before that pass ends:
+/// nothing is left for a later delivery.
+#[test]
+fn a_change_made_in_a_ui_pass_is_delivered_in_that_pass() {
+    let mut app = app();
+    app.session.allow_plugin_grants_from_requests();
+    let id = "test.UI.ui_pass_events";
+    let grant = json!(["progress", "events"]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Pass Events","kind":"filter","api":2,"permissions":{grant},"events":["selection.changed"]}}"#);
+    // The handler writes the event as an information line, which the status bar does not show, so
+    // the plug-in leaves the status bar of other tests' sessions alone.
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})).unwrap();
+    let r = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.none", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+    let pass = |app: &mut VectorcraftApp, select: bool| {
+        crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |app, ui| {
+            app.tick(ui.ctx());
+            if select {
+                app.session.execute("select.set", &json!({"ids": [r]})).unwrap();
+            }
+            app.ui(ui);
+        });
+    };
+    // The window lays itself out in the first two passes.
+    pass(&mut app, false);
+    pass(&mut app, false);
+    let _ = VectorcraftApp::take_event_notices_taken();
+    pass(&mut app, true);
+    let ran = VectorcraftApp::take_event_notices_taken().into_iter().filter(|n| n.plugin == id && n.event == "selection.changed").count();
+    assert_eq!(ran, 1, "the handler ran in the pass that made the change");
+    app.session.deliver_plugin_events();
+    let left: Vec<String> = app.session.take_plugin_event_notices().into_iter().filter(|n| n.plugin == id).map(|n| n.text).collect();
+    assert!(left.is_empty(), "delivered in the pass that made the change, not later: {left:?}");
+    assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1, "the selection was made");
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// Escape leaving isolation mode restores the selection from before entry after the window's
+/// panels and dialogs are drawn; the plug-in that reacts to `selection.changed` is still given the
+/// change in that pass.
+#[test]
+fn a_selection_a_window_key_changes_is_delivered_in_that_pass() {
+    let mut app = app();
+    app.session.allow_plugin_grants_from_requests();
+    let id = "test.UI.window_key_events";
+    let grant = json!(["progress", "events"]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Key Events","kind":"filter","api":2,"permissions":{grant},"events":["selection.changed"]}}"#);
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})).unwrap();
+    let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let b = app.run("shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let g = app.run("object.group", json!({})).unwrap()["id"].clone();
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    super::synthetic::key_frame(&mut app, &ctx, vec![]);
+    super::synthetic::key_frame(&mut app, &ctx, vec![]);
+    app.session.deliver_plugin_events();
+    let _ = app.session.take_plugin_event_notices();
+    let _ = VectorcraftApp::take_event_notices_taken();
+    let before = app.session.doc().unwrap().selection.objects.clone();
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    super::synthetic::key_frame(&mut app, &ctx, vec![esc]);
+    assert_ne!(app.session.doc().unwrap().selection.objects, before, "Escape left isolation and restored the selection");
+    let ran = VectorcraftApp::take_event_notices_taken().into_iter().filter(|n| n.plugin == id && n.event == "selection.changed").count();
+    assert_eq!(ran, 1, "the handler ran in the pass of the key");
+    app.session.deliver_plugin_events();
+    let left: Vec<String> = app.session.take_plugin_event_notices().into_iter().filter(|n| n.plugin == id).map(|n| n.text).collect();
+    assert!(left.is_empty(), "delivered in the pass of the key, not later: {left:?}");
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// The approval names a plug-in whose manifest translates its name in the UI language and also
 /// gives the manifest's own name, both escaped; a language without a translation shows the
 /// manifest's name alone. What OK installs stays bound to the id and hash shown.

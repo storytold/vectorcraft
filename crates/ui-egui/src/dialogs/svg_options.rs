@@ -134,7 +134,8 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>
         if fields.bool("__hasArtboards") != Some(count > 0) {
             fields.set("__hasArtboards", count > 0);
         }
-        let browser = FooterButton::new(tl!("Show in Browser"), DialogRole::Other).enabled(!web).disabled_reason(tl!("Needs the desktop app"));
+        let browser =
+            FooterButton::new(tl!("Show in Browser"), DialogRole::Other).enabled(!web).disabled_reason(tl!("Needs the desktop app")).stays_open(true);
         ParamDialog::new(KIND, tl!("SVG Options"), dialog_params(mode, selection, count, tiny))
             .values(Bind::bound(fields))
             .extra_buttons(vec![(BROWSER_ACTION.into(), browser)])

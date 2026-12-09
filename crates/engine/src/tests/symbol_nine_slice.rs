@@ -1,9 +1,9 @@
 //! Symbol Options › 9-slice guides: a scaled instance stays an instance and draws its corners at
 //! their size; Break Link to Symbol gives the art as it draws, in one step.
 
+use craft_geom::{Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::{EditedNineSlice, NineSliceGuide, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::*;
@@ -133,7 +133,7 @@ fn an_instance_that_slices_into_too_many_objects_stays_an_instance() {
     let mut kids = art.children().unwrap().to_vec();
     for _ in 0..36_000 {
         let look = vectorcraft_doc::Appearance::basic(gradient.clone(), vectorcraft_color::Paint::None, 0.0);
-        kids.push(std::sync::Arc::new(Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(frame), look)));
+        kids.push(std::sync::Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(frame), look)));
     }
     let big = Node::group(doc.alloc_id(), kids);
     doc.symbols.iter_mut().find(|s| s.name == "Panel").unwrap().art = std::sync::Arc::new(big);
@@ -154,7 +154,7 @@ fn break_link_counts_the_pieces_of_every_selected_instance_together() {
     let mut kids = art.children().unwrap().to_vec();
     for _ in 0..20_000 {
         let look = vectorcraft_doc::Appearance::basic(gradient.clone(), vectorcraft_color::Paint::None, 0.0);
-        kids.push(std::sync::Arc::new(Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(frame), look)));
+        kids.push(std::sync::Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(frame), look)));
     }
     let big = std::sync::Arc::new(Node::group(doc.alloc_id(), kids));
     doc.symbols.iter_mut().find(|s| s.name == "Panel").unwrap().art = big.clone();

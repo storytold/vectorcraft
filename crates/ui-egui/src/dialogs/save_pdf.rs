@@ -369,20 +369,22 @@ fn custom_ok(app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), Strin
 
 /// `ui.dialog.set` of a Custom… option, `flattener.<option>`, on Save PDF: its settings keep only the flattener
 /// preset's name, so the option goes to the job, over the options it flattens with now. `None` for another request.
-// shortcut: one `field` without `action`; a `fields` list goes to the framework, which refuses these names.
+// The shortcut takes one `field` with only `dialog`, `field` and `value` keys, and a `null` `fields`, which the
+// framework reads as omitted; other requests go to the framework.
 pub(crate) fn dialog_set(app: &mut VectorcraftApp, params: &Value) -> Option<Result<Value, String>> {
     let field = params.get("field")?.as_str()?;
     let key = field.strip_prefix("flattener.")?;
-    if params.get("action").is_some() {
+    let known = params.as_object()?.iter().all(|(k, v)| matches!(k.as_str(), "dialog" | "field" | "value") || (k == "fields" && v.is_null()));
+    if !known {
         return None;
     }
     let dialogs = app.dialogs()?;
     let saved = app.session.prefs.flattener_presets.clone();
     let open = app.save_pdf.as_mut()?;
     let id = open.id;
-    let (top, name) =
-        dialogs.with(|host| (host.open_dialogs().last().map(|d| d.id), host.get_by_id::<HostedPdfExport>(id).map(super::flatten::preset_name)));
-    let named = (params["dialog"] == "top" && top == Some(id)) || params["dialog"] == id.value();
+    let (named, name) = dialogs.with(|host| {
+        (craft::automation::dialogs::dialog_id(host, params) == Ok(id), host.get_by_id::<HostedPdfExport>(id).map(super::flatten::preset_name))
+    });
     let (true, Some(name), Some(job)) = (named, name, open.job.as_mut()) else { return None };
     let custom = job.flattener.as_ref().and_then(|f| serde_json::to_value(f).ok());
     let set = FlattenOptions::for_export(Some(&name), custom.as_ref(), &saved).and_then(|now| {
@@ -393,7 +395,11 @@ pub(crate) fn dialog_set(app: &mut VectorcraftApp, params: &Value) -> Option<Res
     Some(set.map(|options| {
         job.flattener = Some(options);
         let shown = dialogs.with(|host| craft::automation::dialogs::inspect(host));
-        shown.as_array().and_then(|list| list.iter().find(|d| d["id"] == id.value())).cloned().unwrap_or(Value::Null)
+        shown
+            .as_array()
+            .and_then(|list| list.iter().find(|d| d["id"].as_str() == Some(id.value().to_string().as_str())))
+            .cloned()
+            .unwrap_or(Value::Null)
     }))
 }
 
@@ -402,9 +408,7 @@ pub(crate) fn dialog_set(app: &mut VectorcraftApp, params: &Value) -> Option<Res
 /// value that isn't an object is refused there. The fields are set in order, all or none, as the framework sets a
 /// `fields` list. `None` for a request that sets no settings object on that dialog.
 pub(crate) fn set_settings_objects(host: &mut DialogHost, ctx: &egui::Context, id: DialogId, params: &Value) -> Option<Result<(), String>> {
-    let named = (params["dialog"] == "top" && host.open_dialogs().last().map(|d| d.id) == Some(id))
-        || params["dialog"] == id.value()
-        || params["dialog"].as_str() == Some(id.value().to_string().as_str());
+    let named = craft::automation::dialogs::dialog_id(host, params) == Ok(id);
     let known = params.as_object()?.keys().all(|k| matches!(k.as_str(), "dialog" | "field" | "value" | "fields"));
     if !named || !known {
         return None;
