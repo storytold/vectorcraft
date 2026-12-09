@@ -15,12 +15,22 @@
 //! in a browser the end changes when the pen presses: a press of the eraser end selects the Eraser
 //! before that press, and a press of the tip selects the tool used before.
 
+use craft::ui::InstallSpec;
 use craft::ui::runtime::pen::PenSource;
 
-use crate::VectorcraftApp;
+use crate::{Services, VectorcraftApp};
 
 /// The tool the pen's eraser end selects.
 const ERASER: &str = "eraser";
+
+/// Gives the host's pen reader to the framework's pointer feed (`spec`) and to the app's
+/// [`Services::pen`], which [`sync_eraser_tool`] reads, so both read the same source. With no
+/// reader (`None`), neither has a pen.
+pub fn share_pen(mut spec: InstallSpec, services: &mut Services, pen: Option<PenSource>) -> InstallSpec {
+    services.pen = pen.clone();
+    spec.pen = pen;
+    spec
+}
 
 /// What decides whether the active tool reads an airbrush pen's finger wheel ([`sync_wheel_use`]):
 /// the active document's uid and revision, its current brush, and the tool with its options.
@@ -158,6 +168,27 @@ mod tests {
         pen.set(reading(false));
         assert!(!sync_eraser_tool(&mut app));
         assert_eq!(app.session.tool_id(), "rectangle");
+    }
+
+    #[test]
+    fn the_pen_the_host_installs_turns_the_tool_to_the_eraser() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let spec = share_pen(craft::ui::testing::install_spec(), &mut app.services, Some(PenSource::default()));
+        let Some(installed) = spec.pen else { panic!("the pointer feed reads the host's pen") };
+        app.session.execute("file.new", &serde_json::json!({"width": 800, "height": 600})).unwrap();
+        app.select_tool("paintbrush");
+
+        installed.set(reading(true));
+        assert!(sync_eraser_tool(&mut app), "the eraser end the host reads reaches the canvas");
+        assert_eq!(app.session.tool_id(), ERASER);
+
+        let mut services = Services::default();
+        let spec = share_pen(craft::ui::testing::install_spec(), &mut services, None);
+        assert!(spec.pen.is_none() && services.pen.is_none(), "no reader, no pen");
+
+        let with_pen = craft::ui::testing::install_spec().pen(PenSource::default());
+        let spec = share_pen(with_pen, &mut services, None);
+        assert!(spec.pen.is_none() && services.pen.is_none(), "no reader clears a pen the spec already had");
     }
 
     #[test]

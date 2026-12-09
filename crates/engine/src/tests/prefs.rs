@@ -64,6 +64,49 @@ fn set_and_get_keyboard_increment_drives_nudge() {
     assert!((b.x0 - 15.0).abs() < 1e-9);
 }
 
+/// Ctrl/Cmd+arrow (`fine`) nudges by a tenth of the keyboard increment, and Shift+Ctrl+arrow
+/// (`big` and `fine`) by one increment: art, direct-selected anchors and ruler guides, one undo
+/// step per press, and repeated fine nudges add up to whole increments.
+#[test]
+fn fine_nudge_moves_a_tenth_of_the_keyboard_increment() {
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "keyboardIncrement", "value": 5})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let x0 = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0;
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let n = undo(&s);
+    s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "fine": true})).unwrap();
+    assert!((x0(&s) - 10.5).abs() < 1e-9, "{}", x0(&s));
+    assert_eq!(undo(&s), n + 1, "one undo step per press");
+    s.execute("object.nudge", &json!({"dx": -1, "dy": 0, "big": true, "fine": true})).unwrap();
+    assert!((x0(&s) - 5.5).abs() < 1e-9, "Shift+Ctrl: one increment, {}", x0(&s));
+    for _ in 0..10 {
+        s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "fine": true})).unwrap();
+    }
+    assert!((x0(&s) - 10.5).abs() < 1e-9, "ten fine nudges are one increment, {}", x0(&s));
+    assert_eq!(undo(&s), n + 12);
+
+    // Direct-selected anchors.
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]]})).unwrap();
+    let p0 = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    let before = p0(&s);
+    s.execute("object.nudge", &json!({"dx": 0, "dy": 1, "fine": true})).unwrap();
+    let d = p0(&s) - before;
+    assert!(d.x.abs() < 1e-9 && (d.y - 0.5).abs() < 1e-9, "{d:?}");
+
+    // Ruler guides.
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "fine": true})).unwrap();
+    let pos = s.doc().unwrap().doc.ruler_guides()[0].pos;
+    assert!((pos - 100.5).abs() < 1e-9, "{pos}");
+
+    assert!(s.execute("object.nudge", &json!({"dx": 1, "fine": "true"})).is_err());
+}
+
 #[test]
 fn set_rejects_out_of_range_and_wrong_types() {
     let mut s = Session::new();
@@ -727,7 +770,7 @@ fn use_precise_cursors_makes_drawing_cursors_crosshairs() {
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
     let cursor = |s: &mut Session, tool: &str| {
         s.select_tool(tool, ViewInfo::default()).unwrap();
-        s.cursor(vectorcraft_geom::Point::new(300.0, 300.0), Mods::default(), ViewInfo::default())
+        s.cursor(craft_geom::Point::new(300.0, 300.0), Mods::default(), ViewInfo::default())
     };
     assert_eq!(cursor(&mut s, "pen"), Cursor::Pen);
     assert_eq!(cursor(&mut s, "eyedropper"), Cursor::Eyedropper);
@@ -762,7 +805,7 @@ fn use_precise_cursors_swaps_the_tools_own_pointers_for_a_crosshair() {
     use vectorcraft_tools::{Cursor, Mods};
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    let at = vectorcraft_geom::Point::new(300.0, 300.0);
+    let at = craft_geom::Point::new(300.0, 300.0);
     let cursor = |s: &mut Session, tool: &str| {
         s.select_tool(tool, ViewInfo::default()).unwrap();
         s.cursor(at, Mods::default(), ViewInfo::default())
@@ -835,7 +878,7 @@ fn use_precise_cursors_keeps_the_smooth_tools_not_allowed_pointer() {
     use vectorcraft_tools::{Cursor, Mods};
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    let at = vectorcraft_geom::Point::new(300.0, 300.0);
+    let at = craft_geom::Point::new(300.0, 300.0);
     s.select_tool("smooth", ViewInfo::default()).unwrap();
     let shown = |c: Cursor, precise: bool| if precise { c.precise() } else { c };
     for precise in [false, true] {
@@ -857,7 +900,7 @@ fn alt_shows_the_pencil_and_paintbrush_closing_cursors() {
     use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind};
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    let at = vectorcraft_geom::Point::new(300.0, 300.0);
+    let at = craft_geom::Point::new(300.0, 300.0);
     let alt = Mods { alt: true, ..Default::default() };
     for precise in [false, true] {
         s.execute("prefs.set", &json!({"key": "usePreciseCursors", "value": precise})).unwrap();
@@ -2197,12 +2240,7 @@ fn real_time_drawing_off_still_shows_a_dragged_nine_slice_guide() {
     let left = |s: &Session| s.doc().unwrap().doc.symbol_nine_slice("Box").unwrap().left;
     assert_eq!(left(&s), 0.25);
     let steps = s.doc().unwrap().history.undo.len();
-    let drag = crate::tests::symbol_nine_slice::guide_drag(
-        &mut s,
-        v,
-        vectorcraft_geom::Point::new(125.0, 150.0),
-        vectorcraft_geom::Point::new(110.0, 150.0),
-    );
+    let drag = crate::tests::symbol_nine_slice::guide_drag(&mut s, v, craft_geom::Point::new(125.0, 150.0), craft_geom::Point::new(110.0, 150.0));
     assert!((left(&s) - 0.1).abs() < 1e-9, "the guide moves while dragged: {}", left(&s));
     s.apply_actions(drag.finish()).unwrap();
     let d = s.doc().unwrap();
@@ -2833,9 +2871,9 @@ fn snap_to_point_cues_anchors_and_lands_pen_clicks_on_them() {
     let on = ViewInfo { smart_guides: false, ..ViewInfo::default() };
     let off = ViewInfo { snap_to_point: false, ..on };
     s.select_tool("selection", on).unwrap();
-    let near = vectorcraft_geom::Point::new(302.0, 102.0);
+    let near = craft_geom::Point::new(302.0, 102.0);
     assert_eq!(s.cursor(near, Mods::default(), on), Cursor::ArrowHollow);
-    assert_eq!(s.cursor(vectorcraft_geom::Point::new(325.0, 125.0), Mods::default(), on), Cursor::Arrow, "away from the anchors");
+    assert_eq!(s.cursor(craft_geom::Point::new(325.0, 125.0), Mods::default(), on), Cursor::Arrow, "away from the anchors");
     assert_eq!(s.cursor(near, Mods::default(), off), Cursor::Arrow, "Snap to Point off");
     for (v, first) in [(on, (300.0, 100.0)), (off, (301.0, 101.0))] {
         s.select_tool("pen", v).unwrap();
@@ -3061,4 +3099,53 @@ fn pixel_snapping_options_read_set_and_reset() {
     assert_eq!(partial.pixel_snap, vectorcraft_tools::PixelSnap { drawing: false, moving: true, scaling: true });
     s.execute("prefs.reset", &json!({})).unwrap();
     assert_eq!(s.execute("view.snapToPixel.options", &json!({})).unwrap(), all);
+}
+
+/// User Interface › Tool Icons is Classic by default and in preferences saved before it existed. Current,
+/// once set, is saved and read back by a new session; a value that is neither is refused and changes nothing.
+#[test]
+fn tool_icons_default_to_classic_and_current_survives_a_restart() {
+    assert_eq!(Prefs::default().ui_tool_icons, "classic");
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert_eq!(older.ui_tool_icons, "classic");
+
+    let mut first = Session::new();
+    assert_eq!(first.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("classic"));
+    for bad in [json!("modern"), json!(""), json!(true), json!(1)] {
+        assert!(first.execute("prefs.set", &json!({"key": "uiToolIcons", "value": bad})).is_err(), "{bad}");
+        assert_eq!(first.prefs.ui_tool_icons, "classic", "{bad} left the preference as it was");
+    }
+    first.execute("prefs.set", &json!({"key": "uiToolIcons", "value": "current"})).unwrap();
+    let saved = first.prefs.to_json();
+    assert_eq!(saved["uiToolIcons"], "current");
+
+    let mut restarted = Session::new();
+    restarted.apply_prefs(serde_json::from_value(saved).unwrap());
+    assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("current"));
+    restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+    assert_eq!(restarted.prefs.ui_tool_icons, "classic");
+}
+
+/// User Interface › Direction is Language by default and in preferences saved before it existed. Right to Left, once
+/// set, is saved and read back by a new session; a value that is not one of the three is refused and changes nothing.
+#[test]
+fn direction_defaults_to_language_and_right_to_left_survives_a_restart() {
+    assert_eq!(Prefs::default().ui_direction, "language");
+    let older: Prefs = serde_json::from_value(json!({"interfaceLanguage": "ar"})).unwrap();
+    assert_eq!(older.ui_direction, "language");
+
+    let mut first = Session::new();
+    for bad in [json!("auto"), json!(""), json!("right"), json!(true), json!(1)] {
+        assert!(first.execute("prefs.set", &json!({"key": "uiDirection", "value": bad})).is_err(), "{bad}");
+        assert_eq!(first.prefs.ui_direction, "language", "{bad} left the preference as it was");
+    }
+    first.execute("prefs.set", &json!({"key": "uiDirection", "value": "rtl"})).unwrap();
+    let saved = first.prefs.to_json();
+    assert_eq!(saved["uiDirection"], "rtl");
+
+    let mut restarted = Session::new();
+    restarted.apply_prefs(serde_json::from_value(saved).unwrap());
+    assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiDirection"})).unwrap(), json!("rtl"));
+    restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+    assert_eq!(restarted.prefs.ui_direction, "language");
 }

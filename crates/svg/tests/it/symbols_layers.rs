@@ -7,10 +7,10 @@
 use craft_svg::tree::draw::resvg;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PatternDef, Symbol};
-use vectorcraft_geom::{Affine, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, editing, export, export_full, import};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
@@ -554,7 +554,10 @@ fn symbols_inside_themselves_end() {
     d.symbols.push(Symbol { dynamic: false, name: "Loop".into(), art: Arc::new(g) });
     instance(&mut d, "Loop", Affine::translate((20.0, 20.0)));
     let svg = export(&d, &ExportOptions::default());
-    assert!(import(&svg).is_ok(), "{svg}");
+    // The symbol that holds itself is not written into itself; the other one still comes back.
+    assert!(svg.matches("<use ").count() <= 3, "{svg}");
+    let back = import(&svg).unwrap_or_else(|e| panic!("{e}: {svg}"));
+    assert!(back.symbols.iter().any(|s| s.name == "My Mark"), "{svg}");
 }
 
 /// Two layers, the second hidden, each with a square.

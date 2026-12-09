@@ -422,6 +422,9 @@ digits	Malayalam	말라얄람어
 	As Multiple Assets	여러 에셋으로
 	Plug-ins	플러그인
 	No filter plug-ins installed	설치된 필터 플러그인 없음
+	No panel plug-ins installed	설치된 패널 플러그인 없음
+	This plug-in is no longer installed.	이 플러그인은 더 이상 설치되어 있지 않습니다.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	파일이 4 MiB보다 큽니다. 플러그인 패널에는 최대 4 MiB까지 전달됩니다.
 	Install Plug-in…	플러그인 설치…
 	Open this setting's help page	이 설정의 도움말 페이지 열기
 	Reload Plug-ins	플러그인 다시 불러오기
@@ -3005,6 +3008,8 @@ diagnostics	ui	UI
 	Append adds the default set after the current sets instead.	추가를 누르면 대신 기본 세트를 현재 세트 뒤에 추가합니다.
 	Append	추가
 	Plug-in Info	플러그인 정보
+	Plug-in Panel	플러그인 패널
+	Plug-in Panel Event	플러그인 패널 이벤트
 	Plug-in…	플러그인…
 	Points	포인트
 	Points: clicks add free points	포인트: 클릭하면 자유 포인트 추가
@@ -5763,6 +5768,7 @@ variable-list-end	{0}, {1}	{0} 및 {1}
 @msg	a drag or an undo group is open; finish it before running a script	드래그 또는 실행 취소 그룹이 열려 있습니다. 스크립트를 실행하기 전에 완료하세요
 @msg	the script left a document that cannot be kept	스크립트가 유지할 수 없는 문서를 남겼습니다
 @msg	the script is no longer in the Scripts folder	스크립트가 더 이상 Scripts 폴더에 없습니다
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	스크립트가 파일 › 스크립트 › 다른 스크립트…로 선택한 스크립트를 실행하기 전에 표시되는 경고를 끄려고 합니다. 그러면 이후에 선택한 스크립트는 경고 없이 실행됩니다. 경고를 끌까요?
 	Some scripts were not listed	일부 스크립트가 나열되지 않았습니다
 	The Scripts folder cannot be read	Scripts 폴더를 읽을 수 없습니다
 	Loading scripts…	스크립트 불러오는 중…
@@ -8783,6 +8789,8 @@ breakText	Glyphs	글리프
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors`에는 앵커 인덱스(0, 1, 2…)를 나열해야 합니다: {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	이 {kind} 대화 상자의 `answer`은(는) 다음 중 하나여야 합니다: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers`에 응답이 {MAX_ANSWERS}개보다 많습니다
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	스크립트 팔레트 이벤트가 이미 {MAX_WAITING}개 대기 중이므로 이 이벤트는 보관되지 않았습니다
+@msg	The list's items changed before the choice was taken	선택이 적용되기 전에 목록의 항목이 변경되었습니다
 @msg	`answers` is larger than 1 MiB	`answers`이(가) 1 MiB보다 큽니다
 @msg	`answers` must be a list of answers	`answers`은(는) 응답 목록이어야 합니다
 @msg	`artboard` must be the index of an artboard of the document	`artboard`은(는) 문서에 있는 아트보드의 인덱스여야 합니다

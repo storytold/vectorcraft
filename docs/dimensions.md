@@ -13,10 +13,11 @@ The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers
   the point keeps its distance along and across the path: a reflection moves it as a half turn
   does, and a scale that is not uniform changes its distance across the path in proportion to the
   path's length. A press on an anchor picks it when the pointer moves less than 8 pixels
-  before the release; a longer drag drags out the dimension of the segment under the pointer. A
-  curved segment is measured from end to end. With Smart Guides on, both points also snap into line with other objects'
-  anchors and centres. With Snap to Perpendicular or Snap to Tangent on, the second point also
-  snaps onto a segment where the line from the first meets it square or grazes a curve. When the
+  before the release; a longer drag drags out the dimension of the segment under the pointer.
+  The hover label shows the length along the segment. A placed linear dimension measures the
+  distance between its ends along the chosen orientation. With Smart Guides on, both points also
+  snap into line with other objects' anchors and centres. With Snap to Perpendicular or Snap to
+  Tangent on, the second point also snaps onto a segment where the line from the first meets it square or grazes a curve. When the
   first point was picked on an anchor, the second also snaps onto the construction guides through
   it; any other first point has no construction guides through it. The guides
   show while hovering, before each click. VectorCraft's own rules decide where a point lands: an
@@ -93,8 +94,8 @@ The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers
   The
   [linear dimensions help](https://helpx.adobe.com/illustrator/desktop/measure-and-align/plot-and-measure/plot-linear-dimensions-of-objects.html)
   describes plotting an object's horizontal and vertical dimensions by holding Alt
-  (Option on macOS) over its path. With Alt held, hovering a path shows a box through the path's
-  outermost points, as a Smart Guide when Smart Guides are on and in the tool's own color when
+  (Option on macOS) over its path. With Alt held, hovering a path shows the box the path's strokes
+  paint (described below), as a Smart Guide when Smart Guides are on and in the tool's own color when
   they are off, with its width and height beside the pointer when Measurement Labels are on.
   Clicking the path, then moving and clicking, places a dimension of the whole path; dragging out
   from the path places it on release. The rest is VectorCraft's own rule. With
@@ -105,12 +106,14 @@ The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers
   that starts no segment is left out. They are read again whenever the path changes, so a turned
   path shows its new overall width or height rather than that of its bounding box before the
   turn. The line keeps its distance from the whole path when the path changes or the dimension
-  changes orientation. With Use Preview Bounds on, the box and the dimension reach the outside of
-  the path's strokes, the width or height that W and H show: each outermost point moves out to the
-  edge of the box the strokes paint (a member of a compound path takes the compound path's
-  strokes, with an arrowhead only where the compound path draws one on that member), and a dimension placed that way measures to there again when the path or its strokes
-  change. Geometry effects are not included. Alt has this effect only before the first point is
-  clicked.
+  changes orientation. With Use Preview Bounds on or off, the box and the dimension reach the
+  outside of the path's strokes, the width or height that W and H show with Use Preview Bounds
+  on: each outermost point moves out to the edge of the box the strokes paint (a member of a
+  compound path takes the compound path's strokes, with an arrowhead only where the compound path
+  draws one on that member), and a dimension placed that way measures to there again when the
+  path or its strokes change. Geometry effects are not included. A dimension of a whole path saved
+  without `"preview":true` keeps measuring between the outermost points. Alt has this effect only
+  before the first point is clicked.
 - **Angular:** hover a corner where two straight segments meet and drag outwards. Or click two
   straight lines that meet (or would, extended), then click to place.
 - **Radial:** hover a circle, or a segment that is a perfect arc, and drag: outwards gives its
@@ -205,7 +208,7 @@ another document.
   `vertical`), offset and style; returns the group id and label. `{"kind":"extent","node":<id>}`
   measures a whole path, linear only: between its leftmost and rightmost points when horizontal
   or aligned, and its topmost and bottommost points when vertical. With `"preview":true` (what
-  the tool records with Use Preview Bounds on; `false` when omitted, and any value other than
+  the tool records for an Alt-placed dimension; `false` when omitted, and any value other than
   `true` or `false` is an error) those points move out to the outside of the path's strokes. A
   version without the extent source does not open a file that holds one, and a version without
   `preview` measures such a dimension between the points themselves. `offset` is the distance of

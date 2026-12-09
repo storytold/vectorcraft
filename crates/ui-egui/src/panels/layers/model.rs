@@ -202,6 +202,14 @@ pub(super) struct LayerRows {
     /// In isolation mode, the isolated node: the top row.
     #[plain_data(assume = "a node id is an integer")]
     root: Option<NodeId>,
+    /// What the display order is built from ([`LayerRows::order_of`]).
+    order: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`LayerRows::children`] was asked on this thread.
+    pub(super) static CHILDREN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`LayerRows`] with the editing state of their document, for the panel's host code in one pass.
@@ -243,7 +251,9 @@ impl LayerRows {
         let guide_rows = ruler.iter().enumerate().filter_map(|(i, g)| Some((g.id?, i))).collect();
         let blends = st.selection.objects.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. })));
         let selected: HashSet<NodeId> = st.selection.objects.iter().copied().collect();
+        let root = st.isolation.and_then(|i| isolated_root(doc, i)).map(|(n, ..)| n.id);
         Self {
+            order: Self::order_of(doc, &st.layers_open, app.ui.layers_panel.layers_only, root),
             doc: doc.clone(),
             opts: app.ui.layers_panel.clone(),
             xml_id: by_xml_id(app),
@@ -258,8 +268,18 @@ impl LayerRows {
             holding: super::rows::holding(doc, &selected),
             selected,
             blends: blends.collect(),
-            root: st.isolation.and_then(|i| isolated_root(doc, i)).map(|(n, ..)| n.id),
+            root,
         }
+    }
+
+    /// A hash of everything the display order reads ([`LayerTree::children`] and [`LayerTree::is_open`]): the
+    /// document, which an edit replaces and a selection change keeps (its ruler guides and an opacity mask being
+    /// edited are in it), the open rows, Show Layers Only and the isolated node. The selection, the highlighted rows,
+    /// the current layer, the names and the other Panel Options are not in it.
+    fn order_of(doc: &Arc<Document>, open: &OpenRows, layers_only: bool, root: Option<NodeId>) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (Arc::as_ptr(doc) as usize, open.generation(), layers_only, root).hash(&mut hasher);
+        hasher.finish()
     }
 
     /// What the rows of `st` are listed from: the document and its revision (which every edit and
@@ -347,12 +367,14 @@ impl LayerRows {
     }
 
     /// Whether rows `moving` (objects only when `objects`) may land inside `group`: never into one of
-    /// them or a row inside it, in isolation mode only inside the isolated art, and only where the
-    /// group takes them ([`super::rows::takes`]).
+    /// them or a row inside it, never into a locked layer or group or one inside a locked layer
+    /// (`layer.move` refuses it), in isolation mode only inside the isolated art, and only where
+    /// the group takes them ([`super::rows::takes`]).
     pub(super) fn lands_in(&self, group: NodeId, moving: &[NodeId], objects: bool) -> bool {
         let Some(g) = self.doc.node(group) else { return false };
         let around = self.doc.ancestry(group).unwrap_or_default();
         !moving.iter().any(|m| around.contains(m))
+            && !vectorcraft_engine::cmd::locked_within(&self.doc, group)
             && self.root.is_none_or(|r| around.contains(&r))
             && super::rows::takes(g, objects, moving, &self.doc)
     }
@@ -461,6 +483,8 @@ impl LayerTree for LayerRows {
     /// The top rows are the layers (only the opacity mask's while one is edited), or in isolation
     /// mode the isolated layer, sublayer, group or object.
     fn children(&self, parent: Option<&RowId>) -> Vec<RowId> {
+        #[cfg(test)]
+        CHILDREN_CALLS.with(|c| c.set(c.get() + 1));
         match parent {
             None => match self.root {
                 Some(root) => vec![RowId::Node(root)],
@@ -489,6 +513,11 @@ impl LayerTree for LayerRows {
 
     fn effects_open(&self, _: &RowId) -> bool {
         false
+    }
+
+    /// The display order changes only with what [`LayerRows::order_of`] hashes: a selection change keeps it.
+    fn order_revision(&self) -> Option<u64> {
+        Some(self.order)
     }
 
     fn info(&self, id: &RowId) -> LayerInfo {

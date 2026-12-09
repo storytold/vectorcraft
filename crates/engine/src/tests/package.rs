@@ -78,7 +78,9 @@ fn two_links_and_a_font_are_collected_and_relinked() {
         s.doc().unwrap().doc.visit_images(|_, im| paths.push(im.link.clone().unwrap()));
         paths
     };
-    assert!(link(&s).iter().all(|l| l.path.contains("art")));
+    let links = link(&s);
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert!(links.iter().all(|l| l.path.contains("art")), "{links:?}");
     // The packaged one opens with the copies, even with the originals gone.
     std::fs::remove_dir_all(dir.0.join("art")).unwrap();
     let r = open(&mut s, &root.join("poster.vectorcraft").to_string_lossy());
@@ -904,7 +906,7 @@ fn package_copies_a_linked_pdf_page_as_it_is() {
     let (layer, id) = (d.layers[0].id, d.alloc_id());
     let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(RED[0], RED[1], RED[2]));
     let look = vectorcraft_doc::Appearance::basic(red, vectorcraft_color::Paint::None, 0.0);
-    let page = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 50.0));
+    let page = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0));
     d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, page, look)).unwrap();
     let pdf = cmd::fileio::encode_all(&d, "pdf", &json!({"preserveEditing": false})).unwrap().files.remove(0).1;
     let src = dir.file("art/flyer.pdf");

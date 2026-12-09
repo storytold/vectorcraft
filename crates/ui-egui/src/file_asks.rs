@@ -111,9 +111,12 @@ pub(crate) fn as_automated<R>(app: &mut VectorcraftApp, automated: bool, f: impl
     r
 }
 
-/// Whether a dialog for `kind` can open: every kind on the desktop, only the opening ones on the web.
+/// Whether a dialog for `kind` can open: every kind on the desktop, only the opening ones on the web,
+/// and none when the file service ([`VectorcraftApp::files_host`]) has no picker (every pick answers Cancelled).
 pub(crate) fn can(app: &VectorcraftApp, kind: PickKind) -> bool {
-    matches!(kind, PickKind::Open | PickKind::OpenMany) || !crate::io::is_web(app)
+    let host = app.files_host();
+    let files = host.files();
+    (files.can_pick() || files.browser_saves()) && (matches!(kind, PickKind::Open | PickKind::OpenMany) || !crate::io::is_web(app))
 }
 
 /// Show `request` and run `then` with the answer. Returns `{pending: "fileDialog"}`, or `Null` when
@@ -376,16 +379,57 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     {
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
-        let ReplaceFiles { scope, automated, command, params, .. } = r;
-        let result = scope.run(|| as_automated(app, automated, |app| app.run(&command, params)));
+        let ReplaceFiles { scope, automated, then, .. } = r;
+        let result = scope.run(|| as_automated(app, automated, then));
         report(app, result);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use vectorcraft_engine::Session;
+
+    #[test]
+    fn no_dialog_can_open_where_the_file_service_has_no_picker() {
+        const KINDS: [PickKind; 4] = [PickKind::Open, PickKind::OpenMany, PickKind::Save, PickKind::Folder];
+        let can_each = |app: &VectorcraftApp| KINDS.map(|kind| can(app, kind));
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        assert!(!app.host.files().can_pick() && !app.host.files().browser_saves(), "the default service has no picker");
+        assert_eq!(can_each(&app), [false; 4], "every pick would answer Cancelled");
+        crate::tests::picks::scripted(&mut app);
+        assert_eq!(can_each(&app), [true; 4], "a desktop picker opens every kind");
+        let mut web = VectorcraftApp::new(Session::new(), Default::default());
+        web.services.download = Some(Box::new(|_, _| Ok(())));
+        crate::tests::picks::scripted_browser(&mut web);
+        assert_eq!(can_each(&web), [true, true, false, false], "a browser picker only opens files");
+    }
+
+    #[test]
+    fn the_web_shells_browser_picker_in_the_window_opens_files() {
+        let mut web = VectorcraftApp::new(Session::new(), Default::default());
+        web.services.download = Some(Box::new(|_, _| Ok(())));
+        crate::tests::picks::scripted_web(&mut web);
+        assert!(!web.host.files().can_pick() && !web.host.files().browser_saves(), "the app's own host keeps the default service");
+        assert_eq!([can(&web, PickKind::Open), can(&web, PickKind::OpenMany)], [true; 2], "the window's browser picker opens files");
+        assert_eq!([can(&web, PickKind::Save), can(&web, PickKind::Folder)], [false; 2], "the web opens no save or folder dialog");
+    }
+
+    #[test]
+    fn the_desktop_picker_opens_every_kind_before_and_after_the_window_installs_it() {
+        const KINDS: [PickKind; 4] = [PickKind::Open, PickKind::OpenMany, PickKind::Save, PickKind::Folder];
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let files: Arc<dyn Files> = Arc::new(craft::host::ScriptedFiles::held());
+        app.host = Arc::new(app.host.with_files(files));
+        let ctx = crate::testing::ui_context();
+        app.ui_ctx = Some(ctx.clone());
+        assert!(Host::try_of_ctx(&ctx).is_none(), "the window has no host yet");
+        assert_eq!(KINDS.map(|kind| can(&app, kind)), [true; 4], "the app's own host answers until the window has one");
+        Host::clone(&app.host).install(&ctx);
+        assert_eq!(KINDS.map(|kind| can(&app, kind)), [true; 4], "the window's host is the app's own on the desktop");
+    }
 
     #[test]
     fn an_svg_picker_returns_to_its_opening_tab_only_if_that_drawing_was_not_reverted() {

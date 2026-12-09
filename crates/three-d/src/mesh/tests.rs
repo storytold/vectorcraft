@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use vectorcraft_geom::{BezPath, FillRule, PathData, Rect};
+use craft_geom::{BezPath, FillRule, PathData, Rect};
 
 use super::*;
 use crate::{Bevel, BevelShape, Edge};
@@ -233,6 +233,136 @@ fn flat_triangles_stop_at_their_budget() {
     let mut work = 0;
     assert!(flat_triangles(&[outline, hole], &mut work, all - 1).is_none());
     assert!(work >= all, "{work} of {all}");
+}
+
+fn ring_of(points: &[(f64, f64)]) -> Vec<Corner> {
+    points.iter().map(|&(x, y)| Corner { x, y, v: V3(x, y, 0.0) }).collect()
+}
+
+/// `n` corners on a circle of radius `r` about (`x`, `y`), every other one pulled in to `inner`
+/// times the radius, counterclockwise, or clockwise when `back` is set.
+fn star_ring(n: usize, x: f64, y: f64, r: f64, inner: f64, back: bool) -> Vec<Corner> {
+    let mut points: Vec<(f64, f64)> = (0..n)
+        .map(|i| {
+            let (s, c) = (std::f64::consts::TAU * i as f64 / n as f64).sin_cos();
+            let r = if i % 2 == 1 { r * inner } else { r };
+            (x + r * c, y + r * s)
+        })
+        .collect();
+    if back {
+        points.reverse();
+    }
+    ring_of(&points)
+}
+
+/// `count` rings drawn from a fixed seed, each counterclockwise about its center: corners at random
+/// angles and distances, with every other corner pulled in close to the center in some (spikes),
+/// corners rounded to whole numbers and slanted in some (so that corners on other parts of the ring
+/// lie exactly on the line between two corners), corners midway along every edge in some, some
+/// stretched along one axis, some so small that a corner within the tolerance of an ear's new edge
+/// lies in another cell, and some far from the origin.
+fn random_rings(count: usize) -> Vec<Vec<Corner>> {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut unit = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    (0..count)
+        .map(|k| {
+            let n = 70 + (unit() * 200.0) as usize;
+            let mut angles: Vec<f64> = (0..n).map(|_| unit() * std::f64::consts::TAU).collect();
+            angles.sort_by(f64::total_cmp);
+            angles.dedup();
+            let spiky = k % 3 == 1;
+            let whole = k % 3 != 0;
+            let mut points: Vec<(f64, f64)> = angles
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let r = if spiky && i % 2 == 1 { 0.05 + 0.1 * unit() } else { 0.5 + 0.5 * unit() };
+                    let (x, y) = (r * a.cos(), r * a.sin());
+                    if whole {
+                        let (x, y) = ((40.0 * x).round(), (40.0 * y).round());
+                        (x + y, y)
+                    } else {
+                        (x, y)
+                    }
+                })
+                .collect();
+            points.dedup();
+            if points.first() == points.last() {
+                points.pop();
+            }
+            if k % 2 == 0 {
+                points = points.iter().zip(points.iter().cycle().skip(1)).flat_map(|(&p, &q)| [p, ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0)]).collect();
+            }
+            let (sx, sy) = [(1.0, 1.0), (1024.0, 1.0), (1.0, 1.0 / 1024.0), (32.0, 64.0), (1e-7, 1e-7)][k % 5];
+            let (ox, oy) = if k % 7 == 0 { ((1e6 * (unit() - 0.5)).round(), (1e6 * (unit() - 0.5)).round()) } else { (0.0, 0.0) };
+            ring_of(&points.iter().map(|&(x, y)| (ox + sx * x, oy + sy * y)).collect::<Vec<_>>())
+        })
+        .collect()
+}
+
+/// The triangles `ring` is cut into, with the ring's corners sorted into a grid as [`clip`] sorts
+/// them, or without one, and the number of corners tested against ears.
+fn cut_ring(ring: &[Corner], keep_straight: bool, grid: bool) -> (Vec<[[u64; 3]; 3]>, usize) {
+    let grid = if grid && ring.len() > GRID_CORNERS { Grid::new(ring) } else { None };
+    let (mut out, mut work) = (vec![], 0);
+    let tested = cut(ring, &mut out, &mut work, keep_straight, grid.as_ref()).unwrap();
+    (out.into_iter().map(|t| t.map(|v| [v.0.to_bits(), v.1.to_bits(), v.2.to_bits()])).collect(), tested)
+}
+
+#[test]
+fn a_large_cap_is_cut_testing_few_corners_per_ear() {
+    // Tested against every corner left, the ears of a ring of n corners test about n * n / 2.
+    let n = 4096;
+    let (triangles, tested) = cut_ring(&star_ring(n, 0.0, 0.0, 100.0, 1.0, false), false, true);
+    assert_eq!(triangles.len(), n - 2);
+    assert!(tested <= 64 * n, "a ring of {n} corners tested {tested} corners against its ears");
+    let (triangles, tested) = cut_ring(&star_ring(n, 0.0, 0.0, 100.0, 0.9, false), false, true);
+    assert_eq!(triangles.len(), n - 2);
+    assert!(tested <= 64 * n, "a star of {n} corners tested {tested} corners against its ears");
+}
+
+#[test]
+fn rings_cut_with_a_grid_give_the_triangles_cut_without_one() {
+    let mut rings = vec![
+        star_ring(500, 0.0, 0.0, 100.0, 1.0, false),
+        star_ring(1000, 3.0, -7.0, 50.0, 0.4, false),
+        star_ring(999, 0.0, 0.0, 1.0, 0.97, false),
+        // Far from the origin, where the rounding of the tests is largest.
+        star_ring(800, 1e7, -3e7, 20.0, 0.6, false),
+    ];
+    // Holes bridged to their outline, so that some corners appear twice.
+    let mut work = 0;
+    let mut outline = star_ring(600, 0.0, 0.0, 100.0, 0.8, false);
+    for (k, (x, y)) in [(30.0, 0.0), (-20.0, 25.0), (-10.0, -40.0)].into_iter().enumerate() {
+        let hole = star_ring(90 + 10 * k, x, y, 12.0, 0.5, true);
+        outline = bridge(outline, &hole, &[], &mut work).unwrap();
+    }
+    rings.push(outline);
+    // Edges carrying corners midway, as a cell shares with its finer neighbors.
+    let mut square = vec![];
+    for (from, to) in [((0.0, 0.0), (10.0, 0.0)), ((10.0, 0.0), (10.0, 10.0)), ((10.0, 10.0), (0.0, 10.0)), ((0.0, 10.0), (0.0, 0.0))] {
+        for i in 0..40 {
+            let t = i as f64 / 40.0;
+            square.push((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t));
+        }
+    }
+    let square = ring_of(&square);
+    let dent = ring_of(&[(4.0, 4.0), (4.0, 6.0), (6.0, 6.0), (6.0, 5.0), (6.0, 4.0), (5.0, 4.0)]);
+    rings.push(bridge(square.clone(), &dent, &[], &mut work).unwrap());
+    rings.push(square);
+    rings.extend(random_rings(1200));
+    for (k, ring) in rings.iter().enumerate() {
+        for keep_straight in [false, true] {
+            let (with, _) = cut_ring(ring, keep_straight, true);
+            let (without, _) = cut_ring(ring, keep_straight, false);
+            assert!(with == without, "ring {k} (keep_straight {keep_straight}) is cut into other triangles with a grid");
+        }
+    }
 }
 
 #[test]
@@ -671,13 +801,13 @@ fn inflated_solids_and_their_meshes_match_the_two_built_apart() {
     let mut b = BezPath::new();
     square(&mut b, 200.0, 20.0, 60.0, false);
     let (box_, _) = shape(&b);
-    let ring: Vec<vectorcraft_geom::Point> = (0..600)
+    let ring: Vec<craft_geom::Point> = (0..600)
         .map(|k| {
             let (s, c) = (k as f64 * std::f64::consts::TAU / 600.0).sin_cos();
-            vectorcraft_geom::Point::new(100.0 + 90.0 * c, 100.0 + 90.0 * s)
+            craft_geom::Point::new(100.0 + 90.0 * c, 100.0 + 90.0 * s)
         })
         .collect();
-    let ring = PathData::single(vectorcraft_geom::SubPath::polyline(&ring, true));
+    let ring = PathData::single(craft_geom::SubPath::polyline(&ring, true));
     let sets = [vec![(&star, FillRule::NonZero), (&box_, FillRule::NonZero), (&star, FillRule::EvenOdd)], vec![(&ring, FillRule::NonZero)]];
     let bounds = Rect::new(0.0, 0.0, 280.0, 200.0);
     let options = [

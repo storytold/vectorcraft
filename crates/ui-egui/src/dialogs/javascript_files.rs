@@ -111,6 +111,10 @@ impl StackDialog for JavaScriptFiles {
         dialog_id(KEY)
     }
 
+    fn key(&self) -> Option<&str> {
+        Some(KEY)
+    }
+
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
         let Self { open, files, form } = self;
         let shown = Dialog::new(tl!("JavaScript Files"))
@@ -417,5 +421,20 @@ mod tests {
         let add = fixture.by_label(tl!("Add")).expect("the Add button");
         fixture.click(&add);
         assert_eq!(form.borrow().pending, Some(Pending::Add));
+    }
+
+    /// `ui.javascriptFilesDialog` opens the dialog whose `key` its params text names, as `ui.inspect` lists it.
+    #[test]
+    fn params_text_names_the_dialog_key_ui_inspect_lists() {
+        const COMMAND: &str = "ui.javascriptFilesDialog";
+        let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run(COMMAND, json!({})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let ui = crate::control::inspect(&app, &ctx);
+        let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+        assert_eq!(key, KEY);
+        assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
     }
 }

@@ -115,6 +115,10 @@ fn junk_options_are_rejected() {
         json!({"svg": "css"}),
         json!({"images": "inline"}),
         json!({"useArtboards": "yes"}),
+        json!({"units": "furlong"}),
+        json!({"units": 7}),
+        json!({"units": null}),
+        json!({"svg": {"units": null}}),
     ] {
         let mut q = p.clone();
         q["format"] = json!("svg");
@@ -122,6 +126,39 @@ fn junk_options_are_rejected() {
     }
     // Other formats ignore the SVG options.
     assert!(s.execute("document.export", &json!({"format": "png", "styling": "fancy"})).is_ok());
+}
+
+/// #4462: width and height carry the chosen unit (the document is 200 × 100 pt, the viewBox stays
+/// in points), px is today's bare numbers, and Responsive leaves the size out whatever the unit.
+#[test]
+fn svg_export_writes_width_height_with_the_requested_unit() {
+    let mut s = session(1);
+    let plain = svg(&mut s, json!({}));
+    assert!(plain.contains(" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\""), "{plain}");
+    assert_eq!(svg(&mut s, json!({"units": "px"})), plain, "px keeps bare point coordinates");
+    for unit in ["mm", "cm", "in", "pt"] {
+        for decimals in [1, 3] {
+            for p in [json!({"units": unit, "decimals": decimals}), json!({"svg": {"units": unit, "decimals": decimals}})] {
+                let out = svg(&mut s, p);
+                assert!(out.contains(&format!("{unit}\"")) && out.contains("viewBox=\"0 0 200 100\""), "{unit}:\n{out}");
+                let back = vectorcraft_svg::import(&out).unwrap();
+                let rect = back.artboards[0].rect;
+                assert!((rect.width() - 200.0).abs() < 0.001 && (rect.height() - 100.0).abs() < 0.001, "{unit}: {rect:?}\n{out}");
+            }
+        }
+    }
+    let out = svg(&mut s, json!({"units": "mm", "responsive": true}));
+    assert!(!out.contains("mm\"") && !out.contains("height=\"100\" viewBox") && out.contains("viewBox=\"0 0 200 100\""), "{out}");
+    assert!(svg(&mut s, json!({"units": "mm", "decimals": 1})).contains("x=\"10.1\""), "coordinate precision is unchanged");
+    // Omitted units retain main's document-unit save behavior, including serialized defaults.
+    s.execute("document.setUnits", &json!({"units": "millimeters"})).unwrap();
+    let defaults = serde_json::to_value(vectorcraft_svg::ExportOptions::default()).unwrap();
+    assert!(svg(&mut s, json!({"svg": defaults})).contains("mm\""));
+    for p in [json!({"units": "px"}), json!({"svg": {"units": "px"}})] {
+        assert_eq!(svg(&mut s, p), plain, "explicit pixels override physical document units");
+    }
+    assert_eq!(svg(&mut s, json!({"units": "mm", "svg": {"units": "px"}})), plain, "nested units override flat units");
+    assert_eq!(svg(&mut s, json!({"units": null, "svg": {"units": "px"}})), plain, "nested units override flat null");
 }
 
 #[test]
@@ -355,9 +392,9 @@ fn svgz_opens_and_pastes_like_svg() {
 
 #[test]
 fn svg_darkness_preserves_source_model_and_gradient_appearance() {
+    use craft_geom::Rect;
     use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use vectorcraft_doc::{ColorMode, Effect};
-    use vectorcraft_geom::Rect;
     for kind in ["rgb", "cmykSource", "gradient", "cmykDocument"] {
         let mut s = session(1);
         s.edit("paint source", |d, _| {
@@ -396,7 +433,9 @@ fn svg_darkness_preserves_source_model_and_gradient_appearance() {
         let actual = vectorcraft_render::Renderer::new().render_region(&back, region, 1.0, true);
         for x in 80..115 {
             let (a, b) = (actual.pixel(x, 30), expected.pixel(x, 30));
-            assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8), "{kind} at {x}: {a:?} vs {b:?}");
+            let diffs: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).collect();
+            assert_eq!(diffs.len(), 4, "{kind} at {x}: {a:?} vs {b:?}");
+            assert!(diffs.iter().all(|&d| d <= 8), "{kind} at {x}: {a:?} vs {b:?}");
         }
     }
 }
@@ -425,7 +464,7 @@ fn svg_darkness_uses_rendered_shadow_in_non_srgb_working_space() {
         Ok(())
     })
     .unwrap();
-    let region = vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 100.0);
+    let region = craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0);
     let expected = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, true);
     let text = svg(&mut s, json!({}));
     assert!(text.contains("<image"), "a non-sRGB source must preserve its adjusted rendered colors");
@@ -434,7 +473,9 @@ fn svg_darkness_uses_rendered_shadow_in_non_srgb_working_space() {
     let actual = vectorcraft_render::Renderer::new().render_region(&back, region, 1.0, true);
     for x in 80..115 {
         let (a, b) = (actual.pixel(x, 30), expected.pixel(x, 30));
-        assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8), "at {x}: {a:?} vs {b:?}");
+        let diffs: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).collect();
+        assert_eq!(diffs.len(), 4, "at {x}: {a:?} vs {b:?}");
+        assert!(diffs.iter().all(|&d| d <= 8), "at {x}: {a:?} vs {b:?}");
     }
 }
 

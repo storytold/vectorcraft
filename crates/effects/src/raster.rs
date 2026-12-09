@@ -7,7 +7,7 @@ use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::{AppearanceItem, Effect, Node, RasterColorModel, RasterEffectsSettings};
 
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
+use craft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::merged_params;
 use crate::pixel::{self, PixelFx, PixelSpace};
@@ -668,7 +668,7 @@ pub fn staged_effects(effects: &[Effect], at: &[usize]) -> Vec<Effect> {
 /// the geometry pass makes, copy `k` through its map `k` times. The maps come in the order the
 /// images paint, the lowest first: the last copy lowest and the original on top, as copied objects
 /// stack. `None` when `staged` is empty or a map is not a number.
-pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &vectorcraft_geom::PathData) -> Option<Vec<Affine>> {
+pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathData) -> Option<Vec<Affine>> {
     let mut cur = staged.clone();
     let mut b = staged.bounds()?;
     // The original's map first, then each copy's.
