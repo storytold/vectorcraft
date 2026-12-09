@@ -621,6 +621,11 @@ impl Renderer {
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
+                let type_outer = self.outline_type_ids.len();
+                // In Outline view, a copy whose converted type is marked as such is made, and
+                // evaluated, again each frame.
+                let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
+                let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
                 let items = self.live_expanded(f.symbols, a, cache);
                 // An evaluation the cache did not keep is made again in the next frame.
                 let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
@@ -635,6 +640,7 @@ impl Renderer {
                     }
                 }
                 self.made_again = outer;
+                self.outline_type_ids.truncate(type_outer);
             }
             _ => {}
         }

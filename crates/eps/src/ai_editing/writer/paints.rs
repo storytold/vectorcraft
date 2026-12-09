@@ -1,7 +1,7 @@
 //! Gradients and patterns: their definitions in the setup, gradient instances on paths and the
 //! pattern operators (see [`crate::ai_editing`] for the form).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use craft_geom::{Affine, BezPath, Rect, Shape, Vec2};
@@ -39,12 +39,49 @@ pub(super) struct GradientDef {
     used: bool,
 }
 
-/// A pattern definition written: its name, its text (`%AI3_BeginPattern` to `%AI3_EndPattern`)
-/// and whether the art uses it.
+/// The longest name, in bytes, that a pattern definition is written under; a longer one is cut
+/// ([`written_name`]).
+pub(in crate::ai_editing) const MAX_NAME: usize = 31;
+
+/// A pattern definition written: the document's name for it, the name it is written under
+/// ([`written_name`]), its text (`%AI3_BeginPattern` to `%AI3_EndPattern`) and whether the art
+/// uses it.
 pub(super) struct PatternOut {
     name: String,
+    written: String,
     text: String,
     used: bool,
+}
+
+/// `name` cut to at most `max` bytes, at a character boundary.
+fn cut_name(name: &str, max: usize) -> &str {
+    let mut end = max.min(name.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
+/// The name a pattern definition named `name` is written under: `name` itself when it
+/// is no longer than [`MAX_NAME`] bytes, else its first bytes cut at a character boundary,
+/// numbered ` 2`, ` 3`, … within the limit while `taken` returns true for it.
+pub(in crate::ai_editing) fn written_name(name: &str, mut taken: impl FnMut(&str) -> bool) -> String {
+    if name.len() <= MAX_NAME {
+        return name.to_string();
+    }
+    let first = cut_name(name, MAX_NAME);
+    if !taken(first) {
+        return first.to_string();
+    }
+    let mut n: u64 = 2;
+    loop {
+        let suffix = format!(" {n}");
+        let candidate = format!("{}{suffix}", cut_name(name, MAX_NAME.saturating_sub(suffix.len())));
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
 }
 
 #[cfg(test)]
@@ -135,9 +172,21 @@ pub(super) struct PatternDefs {
     list: Vec<PatternOut>,
     /// Each definition's place in `list`, by its name (no two definitions share one).
     names: HashMap<String, usize>,
+    /// The names the definitions are written under (no two share one).
+    written: HashSet<String>,
 }
 
 impl PatternDefs {
+    /// Is `name` the name a definition is written under?
+    fn has_written(&self, name: &str) -> bool {
+        self.written.contains(name)
+    }
+
+    /// The name pattern `name`'s definition is written under.
+    fn written_name(&self, name: &str) -> Option<&str> {
+        self.find(name).and_then(|i| self.list.get(i)).map(|p| p.written.as_str())
+    }
+
     /// The place of pattern `name`'s definition.
     fn find(&self, name: &str) -> Option<usize> {
         #[cfg(test)]
@@ -150,6 +199,7 @@ impl PatternDefs {
     /// Add `p`, whose name no definition has.
     fn push(&mut self, p: PatternOut) {
         self.names.insert(p.name.clone(), self.list.len());
+        self.written.insert(p.written.clone());
         self.list.push(p);
     }
 }
@@ -236,7 +286,7 @@ impl Writer<'_> {
     /// The name of the definition of `g`: the swatch `swatch` names when it is a gradient swatch
     /// of the same gradient, else a definition of the same gradient that no swatch names, else a
     /// new one ([`free_gradient_name`]: `Gradient`, numbered when taken by another definition, a
-    /// swatch or a pattern).
+    /// swatch, a pattern or the name a pattern definition is written under).
     fn define_gradient(&mut self, g: &Gradient, swatch: Option<&str>) -> String {
         let used = !self.in_palette;
         let found = self.gradients.find(g, swatch);
@@ -244,9 +294,10 @@ impl Writer<'_> {
             d.used |= used;
             return d.name.clone();
         }
-        let (doc, gradients) = (self.doc, &self.gradients);
-        let name =
-            free_gradient_name(&mut self.next_gradient, |name| gradients.has_name(name) || doc.swatch(name).is_some() || doc.pattern(name).is_some());
+        let (doc, gradients, patterns) = (self.doc, &self.gradients, &self.patterns);
+        let name = free_gradient_name(&mut self.next_gradient, |name| {
+            gradients.has_name(name) || patterns.has_written(name) || doc.swatch(name).is_some() || doc.pattern(name).is_some()
+        });
         self.gradients.push(GradientDef { name: name.clone(), gradient: g.clone(), swatch: false, used });
         name
     }
@@ -592,9 +643,10 @@ impl Writer<'_> {
         self.doc.pattern(name).is_some_and(tile_holds_art)
     }
 
-    /// Write pattern `name`'s definition, once: `%AI3_BeginPattern: (name)`, `(name) llx lly urx
-    /// ury` (the tile, y up), the tile's box (an unpainted path whose dictionary marks it,
-    /// `AIPattern_Editor_Backing_Tile_Rect`) and the art on `%_` lines, `E`, `%AI3_EndPattern`.
+    /// Write pattern `name`'s definition, once, under its written name ([`written_name`]):
+    /// `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, y up), the tile's box (an
+    /// unpainted path whose dictionary marks it, `AIPattern_Editor_Backing_Tile_Rect`) and the art
+    /// on `%_` lines, `E`, `%AI3_EndPattern`.
     /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
     /// within the object limit ([`Self::take_objects`]).
     fn define_pattern(&mut self, name: &str) -> bool {
@@ -670,21 +722,25 @@ impl Writer<'_> {
         }
         self.keep_since(before);
         let tile = Affine::FLIP_Y.transform_rect_bbox(def.tile);
-        let quoted = ps::bytes(name.as_bytes());
+        // A long name is cut, and numbered when another pattern, a swatch or a gradient definition
+        // has the cut name; a name the document gives another pattern stays that pattern's.
+        let (patterns, gradients) = (&self.patterns, &self.gradients);
+        let written = written_name(name, |w| patterns.has_written(w) || gradients.has_name(w) || doc.pattern(w).is_some() || doc.swatch(w).is_some());
+        let quoted = ps::bytes(written.as_bytes());
         let mut text = format!("%AI3_BeginPattern: {quoted}\n{quoted} ");
         ps::push_nums(&mut text, &[tile.x0, tile.y0, tile.x1, tile.y1]);
         text.pop();
         text.push('\n');
         super::hide(&art, &mut text);
         text.push_str("E\n%AI3_EndPattern\n");
-        self.patterns.push(PatternOut { name: name.to_string(), text, used });
+        self.patterns.push(PatternOut { name: name.to_string(), written, text, used });
         true
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
-    /// space → the document): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke), the
-    /// matrix taking the pattern's space (y up, the tile's lower left corner its origin) to the
-    /// art's. A pattern that can't be defined paints mid gray.
+    /// space → the document): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke; the name
+    /// its definition is written under), the matrix taking the pattern's space (y up, the tile's
+    /// lower left corner its origin) to the art's. A pattern that can't be defined paints mid gray.
     pub(super) fn pattern_paint(&mut self, name: &str, xf: Affine, stroke: bool) {
         let height = self.doc.pattern(name).map(|d| d.tile.height());
         let Some(h) = height.filter(|_| self.define_pattern(name)) else {
@@ -702,8 +758,8 @@ impl Writer<'_> {
         // Indirect pattern paint (for example in brush art) also prevents a live symbol
         // instance: the canvas keeps its pattern phase fixed when placing that instance.
         self.wrote_pattern = true;
-        let _ =
-            writeln!(self.body, "{} 0 0 1 1 0 0 0 0 0 {} {}", ps::bytes(name.as_bytes()), super::images::matrix(m), if stroke { 'P' } else { 'p' });
+        let written = ps::bytes(self.patterns.written_name(name).unwrap_or(name).as_bytes());
+        let _ = writeln!(self.body, "{written} 0 0 1 1 0 0 0 0 0 {} {}", super::images::matrix(m), if stroke { 'P' } else { 'p' });
     }
 
     /// The definitions, in the setup before the palette: the gradients the art uses (`n Bn`, then
@@ -771,7 +827,8 @@ impl Writer<'_> {
                 if *xf != Affine::IDENTITY {
                     self.warn(SWATCH_PLACEMENT);
                 }
-                let _ = writeln!(s, "{} 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p", ps::bytes(pattern.as_bytes()));
+                let written = ps::bytes(self.patterns.written_name(pattern).unwrap_or(pattern).as_bytes());
+                let _ = writeln!(s, "{written} 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p");
                 true
             }
             _ => false,
@@ -945,7 +1002,7 @@ mod tests {
         let mut defs = PatternDefs::default();
         assert_eq!(defs.find("Dots"), None);
         for name in ["Dots", "Checks"] {
-            defs.push(PatternOut { name: name.into(), text: String::new(), used: false });
+            defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), used: false });
         }
         assert_eq!((defs.find("Dots"), defs.find("Checks"), defs.find("Stripes")), (Some(0), Some(1), None));
     }

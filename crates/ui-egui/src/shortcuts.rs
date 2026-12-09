@@ -122,11 +122,18 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
 
 /// A key bound only to commands that can't run now (`FrameOutput::dimmed`) does what production's key did, its menu
 /// item's action, which says why it can't run or does nothing; nothing while a dialog or a text field has the keys or the
-/// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode).
+/// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode). A focused control that types
+/// no text (a document tab, a button) and an icon column's flyout leave the key to the window, as nothing focused does.
 pub(crate) fn run_dimmed(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
-    if !app.any_dialog_open() && !ctx.egui_wants_keyboard_input() && crate::menus::model::gate_lets(app, &fired.command) {
+    if !app.dialog_has_keys() && !text_has_keys(app, ctx) && crate::menus::model::gate_lets(app, &fired.command) {
         run_fired(app, ctx, fired);
     }
+}
+
+/// Whether a text field of the key window or the Type tool has the keys. Focus on a control that types no text (a
+/// document tab, a button, a checkbox) does not count.
+pub(crate) fn text_has_keys(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    WindowHost::of(ctx).typing() || app.session.tool_wants_text()
 }
 
 /// The engine's id of a framework edit command that no focused part took: Select All and Delete. Cut, Copy, Paste,

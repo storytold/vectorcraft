@@ -123,12 +123,12 @@ pub struct Renderer {
     /// The key in `strokes` of the latest outline of each stroke of an object, under its
     /// [`frame::MovedKey`]: a moved copy of the object draws that outline moved ([`Self::moved_outline`]).
     moved_strokes: PtrMap<frame::MovedKey, StrokeKey>,
-    /// Expanded character stroke outlines, with the glyph geometry kept in `texts` they belong to,
+    /// Expanded character stroke outlines, with a weak reference to the charged glyph geometry,
     /// keyed by ([`Self::stroke_owner`] of that geometry, run, width bits, tolerance level): type
     /// that doesn't change draws them again instead of expanding its strokes in every frame. Within
     /// a byte budget, and swept by frame, so the outlines of type that changes in every frame go
     /// within a few frames.
-    char_strokes: FrameCache<StrokeKey, (Arc<TextGeom>, Arc<BezPath>)>,
+    char_strokes: FrameCache<StrokeKey, (std::sync::Weak<TextGeom>, Arc<BezPath>)>,
     /// The node being drawn on the plain-path fast path, or the path of brush art being drawn
     /// ([`Self::draw_brush_pieces`]): the owner of cached stroke outlines.
     cur: Option<Arc<Node>>,
@@ -294,6 +294,14 @@ pub struct Renderer {
     isolation: Option<(u64, usize, NodeId, Vec<NodeId>)>,
     /// Drawing inside the isolated container or a dimmed object: nothing further dims.
     isolation_settled: bool,
+    /// In Outline view, the ids of the live type in the objects whose effects' art or evaluated
+    /// art is being drawn ([`Self::draw_object_fx`], [`Self::draw_live_body`]): the glyph outlines
+    /// made of that type carry the type's id.
+    outline_type_ids: Vec<NodeId>,
+    /// Drawing, in Outline view, the glyphs of live type as paths (glyph outlines that effects or
+    /// live objects made of it, color glyph layers): their paths draw filled, as live type does
+    /// ([`Self::outline_shape`]), except clipping paths.
+    outline_type: bool,
     /// The art the last frame drew with Overprint Preview or Separations Preview: the next frame
     /// draws it again for the objects that have not changed ([`proof::prepare`]).
     proof_art: Option<proof::Prepared>,
