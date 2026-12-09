@@ -4635,8 +4635,8 @@ fn move_closure_copy_end(b: &[u8], from: usize, to: usize, start: usize, name: &
 
 /// Whether `start` lies in the block body of a closure bound with `let` in `b[from..to]`
 /// (`let run = || { … };`, also `move` or `async`) with no call that [`closure_calls`] finds that
-/// runs (or may run, when `may_run` is true), or of a closure that a `let` stores without a call
-/// ([`stored_closure`]).
+/// runs (or may run, when `may_run` is true), of a closure that a `let` stores without a call
+/// ([`stored_closure`]), or of a closure bound to `_`, which is dropped at once.
 fn in_uncalled_closure(b: &[u8], from: usize, to: usize, start: usize, active: &[usize], may_run: bool) -> bool {
     let mut depth = 0usize;
     for i in (from..start).rev() {
@@ -4662,7 +4662,8 @@ fn in_uncalled_closure(b: &[u8], from: usize, to: usize, start: usize, active: &
                 let head = parenthesized_closure_binding_head(b, from, start, head).filter(|h| h.ends_with('=')).unwrap_or(head);
                 let close = matching(b, i).unwrap_or(to);
                 let binding = head.strip_suffix('=').and_then(after_let);
-                let stored = binding.is_none() && stored_closure(b, head, close, to);
+                // `let _ = || { … };` drops the closure at once, so nothing can call it.
+                let stored = binding.is_some_and(|binding| binding.trim() == "_") || binding.is_none() && stored_closure(b, head, close, to);
                 let Some(name) = binding.and_then(|binding| pattern_names(binding).last()).or_else(|| stored.then(String::new)) else { continue };
                 let bound = words(b, b"let", from, from + pipe).last().copied().unwrap_or(from);
                 if stored
@@ -7726,7 +7727,9 @@ fn tuple_elements(m: &[u8], mut from: usize, mut to: usize) -> Vec<(usize, usize
 
 /// Declarations and assignments before `to`, in order of completion. A declaration without an
 /// initializer has an empty value span. An assignment ends at its `;` or at the end of its block,
-/// and an assignment that is a match arm's body without braces ends at the arm's `,`.
+/// and an assignment that is a match arm's body without braces ends at the arm's `,`. An assignment
+/// to a move closure's copy of a local, or in a closure that is never called, is left out when the
+/// assertion is outside that closure.
 fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBinding> {
     let body = &m[open..=close];
     let declarations = value_declarations(m, open, to);
@@ -7745,10 +7748,17 @@ fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBi
         }
         let name = String::from_utf8_lossy(&lhs[at..]);
         let target = declarations.iter().rev().find(|((_, names, _, end), close)| *end < at && at < *close && names.iter().any(|(n, _)| n == &*name));
-        if let Some(((decl, ..), close)) = target
+        if let Some(((decl, ..), scope_end)) = target
             && shadow_binding(body, &name, at - open).is_none_or(|inner| inner + open <= *decl)
         {
-            let conditional = !assignment_reaches(m, at, to.min(*close));
+            let conditional = !assignment_reaches(m, at, to.min(*scope_end));
+            // A move closure writes its own copy, and a closure that is never called writes nothing.
+            if conditional
+                && (move_closure_copy_end(m, *decl, close, at, &name).is_some_and(|until| until < to)
+                    || in_uncalled_closure(m, open, close, at, &[], true) && !in_uncalled_closure(m, open, close, to, &[], true))
+            {
+                continue;
+            }
             out.push(((at, vec![(name.into_owned(), None)], eq + 1, end), *decl, conditional));
         }
     }
@@ -12174,6 +12184,8 @@ mod tests {
             "#[test]\nfn t() {\n    let took; match state { State::Done => { took = start.elapsed(); } _ => { took = FIXED; } }\n    assert!(took < LIMIT);\n}\n",
             "#[test]\nfn t() {\n    let took; match state { State::Done => { took = FIXED; } _ => { took = start.elapsed(); } }\n    assert!(took < LIMIT);\n}\n",
             "#[test]\nfn t() {\n    let took; match state { State::Done => took = start.elapsed(), _ => took = FIXED, }\n    assert!(took < LIMIT);\n}\n",
+            // A closure that borrows the local and is called writes the outer value.
+            "#[test]\nfn t() {\n    let mut took = Duration::ZERO; let mut set = || { took = start.elapsed(); }; set();\n    assert!(took < LIMIT);\n}\n",
         ];
         for src in cases {
             assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [4], "{src}");
@@ -12253,6 +12265,10 @@ mod tests {
             "#[test]\nfn t() {\n    let mut took = start.elapsed(); if ready() { took = start.elapsed(); }\n    took = FIXED;\n    assert!(took < LIMIT);\n}\n",
             "#[test]\nfn t() {\n    let took; match state { State::Done => { took = FIXED; } _ => { took = Duration::ZERO; } }\n    assert!(took < LIMIT);\n}\n",
             "#[test]\nfn t() {\n    let took; match state { State::Done => took = FIXED, _ => took = Duration::ZERO, }\n    assert!(took < LIMIT);\n}\n",
+            // A move closure writes its own copy, and a closure that is never called writes nothing.
+            "#[test]\nfn t() {\n    let mut took = Duration::ZERO; let mut set = move || { took = start.elapsed(); }; set();\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let mut took = Duration::ZERO; let _ = || { took = start.elapsed(); };\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let mut took = Duration::ZERO; let set = || { took = start.elapsed(); };\n    assert!(took < LIMIT);\n}\n",
         ];
         for src in cases {
             assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), Vec::<usize>::new(), "{src}");
