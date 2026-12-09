@@ -502,6 +502,7 @@ mod tests {
             };
             match u.entries(&same) {
                 Ok(e) => {
+                    assert_eq!(e.len(), same.len(), "{kind}: one result per requested entry");
                     assert!(stored!(e) <= tail.len(), "{kind}: {} bytes held for {} of data", stored!(e), tail.len());
                     assert!(e.iter().all(|e| e.as_deref().map(|b| &b[..]) == Some(&tail[..])), "{kind}");
                 }
