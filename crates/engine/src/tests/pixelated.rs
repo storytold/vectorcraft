@@ -1,6 +1,6 @@
+use craft_geom::Affine;
 use serde_json::json;
 use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeId, NodeKind};
-use vectorcraft_geom::Affine;
 
 use crate::Session;
 

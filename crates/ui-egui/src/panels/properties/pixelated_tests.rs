@@ -1,8 +1,8 @@
 use super::*;
 use crate::tests::panel_harness::Panel;
+use craft_geom::Affine;
 use vectorcraft_doc::{ImageBlob, ImageObject, NodeId};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Affine;
 
 fn fixture() -> (VectorcraftApp, [NodeId; 2]) {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
