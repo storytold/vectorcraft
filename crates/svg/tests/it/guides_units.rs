@@ -1,8 +1,8 @@
 //! The document's units and ruler guides in an SVG's `<metadata>` (`guides_and_units`, which Save
 //! turns on): they reopen with the file (#4646), where the art is.
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_doc::{Appearance, Artboard, Document, Guide, Node, Unit};
-use vectorcraft_geom::{Rect, shapes};
 use vectorcraft_svg::{ExportOptions, export, export_full, import};
 
 /// Two artboards, the first away from the origin, in millimetres, with a canvas guide on the

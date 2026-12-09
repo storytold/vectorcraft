@@ -193,7 +193,7 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
             _ => return None,
         };
         let at = g.attribute("position")?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
-        let p = user * vectorcraft_geom::Point::new(at, at);
+        let p = user * craft_geom::Point::new(at, at);
         let pos = if vertical { p.x } else { p.y };
         pos.is_finite().then(|| SavedGuide {
             vertical,
