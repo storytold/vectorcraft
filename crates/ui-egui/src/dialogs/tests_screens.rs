@@ -87,6 +87,43 @@ fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() 
 }
 
 #[test]
+fn filename_pattern_reuses_the_documents_saved_date() {
+    let (mut app, log) = app(1, true);
+    let active = app.session.active_mut().unwrap();
+    Arc::make_mut(&mut active.doc).export_settings =
+        Map::from_iter([("name".into(), json!("<date>-<name>")), ("date".into(), json!("2022-04-09")), ("folders".into(), json!("none"))]);
+    open(&mut app);
+    try_confirm(&mut app).unwrap();
+    assert_eq!(log.borrow().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["20220409-Artboard-1.png"]);
+    assert_eq!(app.run("document.exportSettings", json!({})).unwrap()["settings"]["date"], "2022-04-09");
+}
+
+#[test]
+fn invalid_preset_counter_is_rejected_by_the_menu_and_dialog_set() {
+    use craft::automation::{ControlRequest, Reply};
+    let (mut app, _) = app(1, false);
+    let invalid = json!({"name": "Old counter", "settings": {"counterPer": "row", "name": "<name>-#"}});
+    assert!(app.run("document.exportPresets.save", invalid.clone()).unwrap_err().contains("counterPer"));
+    // An older copy may still exist in preferences.
+    app.session
+        .prefs
+        .screen_export_presets
+        .push(fileio::ScreenExportPreset { name: "Old counter".into(), settings: invalid["settings"].as_object().unwrap().clone() });
+    open(&mut app);
+    let initial = values(&app);
+    let mut menu_fields = initial.clone();
+    screen_formats::preset_pick(&mut app, &mut menu_fields, PresetPick::Apply(invalid));
+    assert_eq!(menu_fields, initial);
+    assert!(app.ui.status.contains("counterPer"));
+
+    let ctx = crate::testing::ui_context();
+    let (req, _rx) = ControlRequest::new("ui.dialog.set", json!({"field": "exportPreset", "value": "Old counter"}));
+    let Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &req) else { panic!("not done") };
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(values(&app), initial);
+}
+
+#[test]
 fn the_first_artboard_is_clickable_on_open_in_a_short_web_viewport() {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
@@ -1397,7 +1434,8 @@ fn a_preset_with_empty_folders_exports_into_the_folder() {
     let (mut app, _) = app(2, false);
     open(&mut app);
     let mut f = values(&app);
-    let apply = |f: &mut Map<String, Value>, settings: Value| screen_formats::apply_preset(f, &json!({"name": "Empty", "settings": settings}));
+    let apply =
+        |f: &mut Map<String, Value>, settings: Value| screen_formats::apply_preset(f, &json!({"name": "Empty", "settings": settings}));
     for settings in [json!({"folders": ""}), json!({"folders": "", "subfolders": true})] {
         f.insert("subfolders".into(), json!(true));
         apply(&mut f, settings.clone());
