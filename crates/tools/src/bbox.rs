@@ -96,7 +96,8 @@ pub fn scale_for_drag(r: Rect, handle: Handle, p: Point, proportional: bool, fro
             // a wide or tall box changes the size only a little, and both axes mirror together
             // once the pointer crosses the origin.
             let l2 = d0.hypot2();
-            let s = if l2 > 1e-18 { d1.dot(d0) / l2 } else { 1.0 };            sx = s;
+            let s = if l2 > 1e-18 { d1.dot(d0) / l2 } else { 1.0 };
+            sx = s;
             sy = s;
         } else if ax {
             sy = sx.abs();
