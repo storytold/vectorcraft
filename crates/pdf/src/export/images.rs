@@ -108,19 +108,8 @@ impl Exporter<'_> {
         // darkness and alpha ([`vectorcraft_doc::ImageBlob::darkness_and_alpha`]), which is `None`
         // when every pixel is opaque; another image's coverage, which is also its soft mask.
         let read = if opaque {
-            blob.and_then(vectorcraft_doc::ImageBlob::darkness_and_alpha).and_then(|(w, h, dark, alpha)| {
-                let (width, height, dark) = sized(w, h, dark)?;
-                // The alpha on the darkness's grid, whatever the Compression settings ask for a mask.
-                let alpha = match alpha {
-                    Some(a) if (width, height) == (w, h) => Some(a),
-                    Some(a) => Some(
-                        image::imageops::resize(&image::GrayImage::from_raw(w, h, a)?, width, height, image::imageops::FilterType::Triangle)
-                            .into_raw(),
-                    ),
-                    None => None,
-                };
-                Some((width, height, dark, alpha))
-            })
+            blob.and_then(vectorcraft_doc::ImageBlob::darkness_and_alpha)
+                .and_then(|(w, h, dark, alpha)| crate::images::darkness_sized(w, h, dark, alpha, size, compression))
         } else {
             blob.and_then(vectorcraft_doc::ImageBlob::coverage).and_then(|(w, h, cover)| sized(w, h, cover)).map(|(w, h, c)| (w, h, c, None))
         };

@@ -2089,18 +2089,10 @@ impl<'a> Scene<'a> {
             (None, Ink::Spot { .. }) => 1,
             (None, Ink::Process(space, ..)) => space.n(),
         };
-        let mut data = Vec::new();
-        if binary {
-            let stride = (w as usize).div_ceil(8);
-            data.resize(stride.saturating_mul(h as usize), 0);
-            for (i, &v) in coverage.iter().enumerate() {
-                if v == 255
-                    && let Some(byte) = data.get_mut((i / w as usize) * stride + (i % w as usize) / 8)
-                {
-                    *byte |= 0x80 >> (i % w as usize % 8);
-                }
-            }
+        let data = if binary {
+            stencil_bits(&coverage, w, h)
         } else {
+            let mut data = Vec::new();
             for (i, &v) in coverage.iter().enumerate() {
                 if keyed && is_clear(i) {
                     data.extend(key.iter().take(n));
@@ -2140,7 +2132,8 @@ impl<'a> Scene<'a> {
                     }
                 }
             }
-        }
+            data
+        };
         let (filter, encoded) = match self.o.level {
             Level::Three => ("/FlateDecode", ps::deflate(&data)),
             Level::Two => {
@@ -2344,6 +2337,21 @@ fn colorized_coverage(blob: &ImageBlob, opaque: bool) -> Option<vectorcraft_doc:
         None => dark,
     };
     Some((w, h, coverage, alpha))
+}
+
+/// Coverage `coverage` of a `w` by `h` image as `imagemask` samples: one bit a pixel, set where the
+/// pixel is covered, each row padded to a whole byte.
+fn stencil_bits(coverage: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let stride = (w as usize).div_ceil(8);
+    let mut data = vec![0; stride.saturating_mul(h as usize)];
+    for (i, &v) in coverage.iter().enumerate() {
+        if v == 255
+            && let Some(byte) = data.get_mut((i / w as usize) * stride + (i % w as usize) / 8)
+        {
+            *byte |= 0x80 >> (i % w as usize % 8);
+        }
+    }
+    data
 }
 
 /// Whether colorized image coverage `coverage` is a stencil (all covered or not, never for an

@@ -1183,6 +1183,23 @@ fn an_opaque_colorized_image_is_written_over_white() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }
 
+/// An opaque colorized image in a spot color is written in RGB, so the export warns that the
+/// spot color is left out.
+#[test]
+fn an_opaque_colorized_image_in_a_spot_color_warns_that_the_ink_is_left_out() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    let layer = doc.add_layer(Some("Art"));
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Spot Red".into(), paint: Paint::solid(red), global: true, spot: true });
+    let paint = Paint::Solid { color: red, swatch: Some("Spot Red".into()), tint: 1.0 };
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = write(&doc);
+    assert_eq!(out.warnings, [IMAGE_INK]);
+}
+
 #[test]
 fn a_gradient_fill_and_its_stroke_are_one_object() {
     let mut doc = Document::new(100.0, 100.0);

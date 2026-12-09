@@ -9,7 +9,7 @@ use super::{
     ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES, TextKind,
     TextObject, UNDECODED, Vec2, Write, ai_ops, latin, ps, stroke,
 };
-use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
+use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
 use crate::gradient_key::gradient_key;
 
 #[cfg(test)]
@@ -1135,7 +1135,8 @@ impl<'a> Writer<'a> {
     /// mask (ImageMask 1, §8.1): its color as the fill with its fill overprint, then 1-bit
     /// samples, a 0 bit for each black pixel, which takes the color, and a 1 bit for each white
     /// pixel, which is clear. Another colorized image is written with
-    /// its color in its pixels over white. In a clipping group, an image whose pixels were written whole
+    /// its color in its pixels over white, in RGB: a spot color or overprint it has is left out,
+    /// with a warning. In a clipping group, an image whose pixels were written whole
     /// already is written as the part of them the group shows ([`ai_ops::image_window`]).
     fn image(&mut self, blob: Option<&ImageBlob>, width: u32, height: u32, xf: Affine, colorize: Option<(&Paint, bool, bool)>) {
         let flip = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
@@ -1196,6 +1197,10 @@ impl<'a> Writer<'a> {
                 self.line(if overprint { "1 O" } else { "0 O" });
                 self.raster(m, &format!("0 0 {w} {h} {w} {h} 1 1 0 0 0 1"), &bits);
                 return;
+            }
+            // Raster pixels are RGB: a spot ink and overprinting have no place in them.
+            if overprint || matches!(self.ink(paint), Ink::Spot { .. }) {
+                self.warn(IMAGE_INK);
             }
             let rgb = paint.color().map_or([0; 3], |c| c.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
             let samples: Vec<u8> = coverage.iter().flat_map(|&a| rgb.map(|c| over(c, a))).collect();
