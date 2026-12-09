@@ -819,3 +819,32 @@ fn the_cmyk_document_warning_counts_only_rgb_images_that_are_written() {
     assert!(w.contains("1 RGB image") && w.contains("written in RGB"), "{w}");
     assert!(!w.contains("converted to CMYK"), "{w}");
 }
+
+/// Reusing an RGB mask as artwork still reports what happens to the visible image.
+#[test]
+fn the_cmyk_document_warning_counts_artwork_reusing_an_rgb_mask() {
+    let mut d = image_doc(png([200, 30, 30]));
+    d.color_mode = ColorMode::Cmyk;
+    let l = d.layers[0].id;
+    let mut ids = vec![];
+    d.visit_images(|n, _| ids.push(n.id));
+    let mask = d.node(ids[0]).unwrap().clone();
+    d.remove(ids[0]).unwrap();
+    let mut art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+    );
+    art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask.clone(), true)));
+    d.insert(Some(l), 0, art).unwrap();
+    for settings in [json!({}), json!({"output": {"conversion": "destination", "destination": GENERIC_CMYK}})] {
+        assert!(!pdf(&d, settings).warnings.iter().any(|w| w.contains("RGB image")));
+    }
+    d.insert(Some(l), 1, mask).unwrap();
+    for (settings, expected) in
+        [(json!({}), "written in RGB"), (json!({"output": {"conversion": "destination", "destination": GENERIC_CMYK}}), "converted to CMYK")]
+    {
+        let result = pdf(&d, settings);
+        assert!(result.warnings.iter().any(|w| w.contains("1 RGB image") && w.contains(expected)), "{:?}", result.warnings);
+    }
+}

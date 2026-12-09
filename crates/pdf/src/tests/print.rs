@@ -1179,6 +1179,62 @@ fn overprinting_type_in_an_opacity_mask_does_not_darken_on_separations() {
     assert!(!String::from_utf8_lossy(&bytes).contains("/Darken"), "the mask's character is drawn as it is");
 }
 
+#[test]
+fn a_spot_psd_masks_by_composite_luminance_on_a_printed_plate() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    d.swatches.push(Swatch { name: "Varnish".into(), paint: Paint::solid(Color::WHITE), global: true, spot: true });
+    let s = Separated::new(1, 1, vec![InkPlate { name: "Varnish".into(), cmyk: [0.0; 4], data: vec![255] }]).unwrap();
+    d.images.insert("spot".into(), vectorcraft_doc::ImageBlob::psd_separated_tiff(&s, None, None, None).unwrap());
+    let image = |id, x| {
+        Node::new(
+            id,
+            NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+                key: "spot".into(),
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::translate((x, 10.0)) * craft_geom::Affine::scale(20.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        )
+    };
+    let l = d.layers[0].id;
+    let art = image(d.alloc_id(), 10.0);
+    d.insert(Some(l), 0, art).unwrap();
+    let mask = vectorcraft_doc::OpacityMask::new(image(d.alloc_id(), 40.0), true);
+    let varnish = Paint::Solid { color: Color::WHITE, swatch: Some("Varnish".into()), tint: 1.0 };
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0)), Appearance::basic(varnish, Paint::None, 0.0))
+        .with_mask(Some(Box::new(mask)));
+    d.insert(Some(l), 1, art).unwrap();
+    let inks = ["Cyan", "Magenta", "Yellow", "Black"].map(|name| json!({"name": name, "print": false}));
+    let set = json!({
+        "placement": {"origin": "topLeft"}, "autoRotate": false,
+        "output": {"mode": "separations", "inks": inks}
+    });
+    let printed = job(&d, set);
+    assert_eq!(printed.pages, 1);
+    let back = import(&printed.bytes).unwrap();
+    let plate = render_region(&back, back.artboards[0].rect, 1.0);
+    assert_eq!(plate.over_white(20, 20), [0; 3], "the PSD's varnish plate prints");
+    assert_eq!(plate.over_white(50, 20), [0; 3], "the same PSD used as a white mask reveals the art");
+    assert_eq!(plate.over_white(75, 20), [255; 3], "the paper is white outside the art");
+}
+
+#[test]
+fn rgb_mask_art_does_not_count_as_rgb_ink_in_print_separations() {
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    let r = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let shape = |id, color| Node::path(id, shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    let mask = vectorcraft_doc::OpacityMask::new(shape(d.alloc_id(), Color::rgb(0.2, 0.4, 0.8)), true);
+    let art = shape(d.alloc_id(), Color::cmyk(0.0, 0.0, 0.0, 1.0)).with_mask(Some(Box::new(mask)));
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    let printed = job(&d, json!({"output": {"mode": "separations"}}));
+    assert!(printed.warnings.iter().all(|w| !w.contains("rich blacks")), "{:?}", printed.warnings);
+}
+
 /// A 100 pt CMYK document with spot swatch `Gold` and a square filled with gradient `g`.
 fn gold_gradient_doc(g: GradientPaint) -> Document {
     let mut d = doc(100.0, 100.0, &[(Rect::new(0.0, 0.0, 50.0, 50.0), Paint::Gradient(Box::new(g)))]);

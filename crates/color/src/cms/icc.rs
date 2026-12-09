@@ -131,6 +131,14 @@ impl IccProfile {
         Ok(Self { source: bytes.to_vec(), ..Self::from_profile(name, p)? })
     }
 
+    pub(super) fn cache_id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn has_bytes(&self, bytes: &[u8]) -> bool {
+        !self.source.is_empty() && self.source == bytes
+    }
+
     /// The profile as an ICC file: the bytes it was loaded from, else encoded.
     pub fn bytes(&self) -> Result<Vec<u8>, CmsError> {
         if self.source.is_empty() { encode(&self.profile) } else { Ok(self.source.clone()) }

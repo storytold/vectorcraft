@@ -637,7 +637,9 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
     let sep = Separator::new(&job.doc, set, opts.postscript);
-    let plates: Vec<Document> = (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).map(|i| sep.plate(&i.name)).collect();
+    let inks: Vec<_> = (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).collect();
+    let process_images = sep.psd_process_images(&inks);
+    let plates: Vec<_> = inks.iter().map(|ink| sep.plate(&ink.name, &process_images)).collect();
     let marks = crate::printer_marks(&set.marks);
     let sheets = job
         .sheets
@@ -716,6 +718,9 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.overprint = !separations && pdf.advanced.overprint == Overprint::Preserve;
         // A plate's overprinting characters darken, as its fills and strokes do.
         ex.darken_overprints = separations;
+        if separations {
+            ex.use_mask_source(doc);
+        }
         ex.left_out = left_out.clone();
     }
     for &i in &plan.order {

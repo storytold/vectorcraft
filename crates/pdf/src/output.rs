@@ -157,14 +157,14 @@ impl Default for ColorOut {
     }
 }
 
-/// The colour settings `doc`'s colours are in: the active ones, with the profiles assigned to the
+/// The colour settings `doc`'s colours are in: the working ones, with the profiles assigned to the
 /// document (Edit › Assign Profile) as its RGB and CMYK spaces. The document keeps them when it
 /// is saved and opened again, while the working spaces are the app's (a new session starts with
 /// the defaults), so the two can differ. An assigned profile that isn't available leaves its
 /// working space, with a warning in the second value.
 pub(crate) fn document_cms(doc: &Document) -> (Arc<Cms>, Vec<String>) {
-    let active = cms::active();
-    let mut settings = active.settings().clone();
+    let working = cms::working();
+    let mut settings = working.settings().clone();
     let mut notes = vec![];
     let assigned = [(&doc.color_profiles.rgb, ProfileKind::Rgb, "RGB"), (&doc.color_profiles.cmyk, ProfileKind::Cmyk, "CMYK")];
     for (name, kind, label) in assigned {
@@ -177,14 +177,14 @@ pub(crate) fn document_cms(doc: &Document) -> (Arc<Cms>, Vec<String>) {
             )),
         }
     }
-    if settings == *active.settings() {
-        return (active, notes);
+    if settings == *working.settings() {
+        return (working, notes);
     }
     match Cms::new(&settings) {
         Ok(own) => (Arc::new(own), notes),
         Err(e) => {
             notes.push(format!("the document's colour profiles can't be used ({e}): its colours are written in the working spaces"));
-            (active, notes)
+            (working, notes)
         }
     }
 }
@@ -371,8 +371,13 @@ impl ColorOut {
     pub(crate) fn cmyk(&self, c: &Color, intent: Intent) -> [f32; 4] {
         match &self.dest {
             Some(d) if d.model == Model::Cmyk => d.cms.to_cmyk(&d.convert(&self.source, c, intent), intent),
-            _ => self.source.to_cmyk(c, intent),
+            _ => self.source_cmyk(c, intent),
         }
+    }
+
+    /// Ink values in the document's CMYK space, before any Output conversion.
+    pub(crate) fn source_cmyk(&self, c: &Color, intent: Intent) -> [f32; 4] {
+        self.source.to_cmyk(c, intent)
     }
 
     /// How colour images' pixels are converted; `None` when they are written as they are.
@@ -490,6 +495,34 @@ impl ColorOut {
         } else {
             SourceProfiles::Keep
         }
+    }
+
+    /// The document context used for swatches and untagged CMYK pixels.
+    pub(crate) fn source(&self) -> &Cms {
+        &self.source
+    }
+
+    /// The mixed PSD samples use the image profile before the requested output conversion.
+    pub(crate) fn psd_cmyk_pixels(&self, source: &Cms, icc: &[u8]) -> Option<CmykPixels> {
+        let d = self.dest.as_ref()?;
+        let cmyk = d.model == Model::Cmyk;
+        if cmyk && (!d.destination || d.cms.has_cmyk_icc(icc)) {
+            return None;
+        }
+        let rgb_destination = (!cmyk).then(|| d.cms.with_embedded_cmyk(icc)).flatten();
+        let lut = CmykLut::build(|inks @ [c, m, y, k]| {
+            if let Some(space) = &rgb_destination {
+                let rgb = space.cmyk_to_rgb(inks, self.intent);
+                let [r, g, b] = if self.srgb_note.is_some() { space.rgb_to_srgb(rgb) } else { rgb };
+                [r, g, b, 0.0]
+            } else if cmyk {
+                source.inks_in(&d.cms, &Color::cmyk(c, m, y, k), self.intent)
+            } else {
+                let [r, g, b] = d.cms.srgb_to_rgb(source.cmyk_to_srgb(inks, self.intent == Intent::AbsoluteColorimetric));
+                [r, g, b, 0.0]
+            }
+        });
+        Some(CmykPixels { lut, cmyk })
     }
 
     /// How CMYK images' ink amounts are converted; `None` when they keep their numbers (no

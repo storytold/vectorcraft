@@ -34,6 +34,8 @@ impl<'a> Exporter<'a> {
             symbols: doc.symbol_boxes().quick().with_brush_art(),
             warnings: vec![],
             images: HashMap::new(),
+            mask_source: None,
+            mask_images: HashMap::new(),
             image_left_out: None,
             piece_image: None,
             warp_size: None,
@@ -71,6 +73,11 @@ impl<'a> Exporter<'a> {
             pattern_depth: 0,
             left_out: HashSet::new(),
         }
+    }
+
+    /// A separation draws its masks with the composite document's art and images.
+    pub(crate) fn use_mask_source(&mut self, doc: &'a Document) {
+        self.mask_source = Some((doc, doc.symbol_boxes().quick().with_brush_art()));
     }
 
     /// Whether a layer shows transparency, which CMYK pages put in a group of its own.

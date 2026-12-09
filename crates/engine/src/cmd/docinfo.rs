@@ -270,7 +270,7 @@ impl ImageRow {
 /// `None` when neither names a known format.
 fn image_format(d: &Document, im: &vectorcraft_doc::ImageObject) -> Option<&'static str> {
     use super::fileio;
-    if im.link.is_some() && d.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated) {
+    if im.link.is_some() && d.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) {
         return Some("DCS");
     }
     im.link

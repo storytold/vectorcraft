@@ -58,6 +58,10 @@ pub(crate) struct Exporter<'a> {
     symbols: SymbolBoxes<'a>,
     warnings: Vec<String>,
     images: HashMap<String, Option<Image>>,
+    /// On a printed separation, the original document and its image cache for mask art.
+    /// Mask art uses composite luminance, independent of the ink this page prints.
+    mask_source: Option<(&'a Document, SymbolBoxes<'a>)>,
+    mask_images: HashMap<String, Option<Image>>,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
     /// While the pieces of a distorted image whose opacity mask is its own pixel grid are written:

@@ -114,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. One undo step → {embedded: [ids], missing: [ids]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. One undo step → {embedded: [ids], missing: [ids], warnings?: [spot swatch conflicts and notes about content left out]}",
             has_doc,
             embed
         ),
@@ -843,10 +843,13 @@ type FileClip = (PathData, FillRule);
 /// file's ([`fileio::image_clip`]). While `blob` is a saved preview, the path is the one it keeps
 /// ([`fileio::preview_with_clip`]).
 fn file_clip(blob: &ImageBlob) -> Option<FileClip> {
+    if let Some(path) = fileio::image_clip(blob) {
+        return Some((path, FillRule::EvenOdd));
+    }
     if let Some(path) = blob.separated_clip().or_else(|| fileio::preview_dcs_clip(blob)) {
         return Some((path, FillRule::NonZero));
     }
-    fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd))
+    None
 }
 
 /// What happens to the clip of an object a link update remakes.
@@ -1758,6 +1761,8 @@ pub struct Resolved {
     pub modified: Vec<Value>,
     /// Modified files read again (Update Links: Automatically).
     pub updated: Vec<Value>,
+    /// Notes from a linked image read while opening.
+    pub warnings: Vec<String>,
 }
 
 impl Resolved {
@@ -1776,6 +1781,12 @@ impl Resolved {
 /// and that art keeps the ids they are listed by. Nothing here is an undo step.
 pub fn resolve(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool) -> Resolved {
     editing_brush_art(d, |d| resolve_links(d, base, update, low_res_proxy_eps))
+}
+
+/// Resolve links while opening a document. Place uses its receiving document's active context.
+pub(crate) fn resolve_in_document(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool) -> Resolved {
+    let cms = super::colormgmt::doc_cms(d);
+    vectorcraft_color::cms::with_active(cms, || resolve(d, base, update, low_res_proxy_eps))
 }
 
 /// [`resolve`] in the art `d` stores.
@@ -1801,7 +1812,20 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Missing, _) => out.missing.extend(row),
             (Status::Modified, Some(mut f)) if update || unread => {
                 let force = unread.then_some(Preserve::Bounds);
-                match read_for(&mut f, &g, "document.open", &mut image_reads).and_then(|read| install_read(d, &g.ids, read, force, Some(&g))) {
+                let installed = read_for(&mut f, &g, "document.open", &mut image_reads).and_then(|read| {
+                    let mut warnings = spot_swatch_notes(d, std::iter::once(&read));
+                    if let Read::Image((link, img)) = &read {
+                        add_image_note(&mut warnings, link, img);
+                    }
+                    install_read(d, &g.ids, read, force, Some(&g))?;
+                    for warning in warnings {
+                        if !out.warnings.contains(&warning) {
+                            out.warnings.push(warning);
+                        }
+                    }
+                    Ok(())
+                });
+                match installed {
                     Ok(()) if unread => {}
                     Ok(()) => out.updated.extend(row),
                     Err(_) => out.missing.extend(row),
@@ -1851,6 +1875,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                         out.missing.extend(row);
                         continue;
                     };
+                    add_image_note(&mut out.warnings, &g.link, &img);
                     let blob = img.blob;
                     read_images.insert(f.path.clone(), (blob.clone(), hash_bytes(b)));
                     store_image(d, &g.key, blob, true);
@@ -2233,14 +2258,18 @@ fn file_notes<'a>(reads: impl Iterator<Item = &'a Read>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for read in reads {
         let Read::Image((link, img)) = read else { continue };
-        let Some(note) = &img.note else { continue };
-        let name = Path::new(&link.path).file_name().map_or_else(|| link.path.clone(), |n| n.to_string_lossy().into_owned());
-        let note = format!("{name}: {note}");
-        if !out.contains(&note) {
-            out.push(note);
-        }
+        add_image_note(&mut out, link, img);
     }
     out
+}
+
+fn add_image_note(warnings: &mut Vec<String>, link: &LinkInfo, img: &RasterImage) {
+    let Some(note) = &img.note else { return };
+    let name = fileio::file_name(&link.path);
+    let note = format!("{name}: {note}");
+    if !warnings.contains(&note) {
+        warnings.push(note);
+    }
 }
 
 /// The warnings for the spot plates of the DCS files in `reads` whose ink a swatch of `d` already
@@ -2756,7 +2785,7 @@ fn clear_markers(s: &mut Session, repaired: &[u64]) -> Result<()> {
 
 /// The format of the file image `im` of `d` shows: its link's extension, else its pixels' type.
 fn format_label(d: &Document, im: &ImageObject) -> &'static str {
-    if im.link.is_some() && d.images.get(&im.key).is_some_and(ImageBlob::is_separated) {
+    if im.link.is_some() && d.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) {
         return "DCS";
     }
     im.link
@@ -2814,7 +2843,7 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
             None => Some(b),
         });
         match &n.kind {
-            NodeKind::Image(im) if d.images.get(&im.key).is_some_and(ImageBlob::is_separated) => {
+            NodeKind::Image(im) if d.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) => {
                 if let Some(b) = shown {
                     images.push((n.id, b, held || own));
                     // A transparent DCS image is an object with its own transparency for the
@@ -2990,7 +3019,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A DCS file's plates print from its file.
     let separated = |id: &NodeId| match kind(id) {
-        Some(NodeKind::Image(im)) => st.doc.images.get(&im.key).is_some_and(ImageBlob::is_separated),
+        Some(NodeKind::Image(im)) => st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()),
         _ => false,
     };
     if let Some(id) = ids.iter().find(|id| separated(id)) {
@@ -3015,24 +3044,26 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         match probe(&g, LinkBase::of(st)) {
             (Status::Ok | Status::Modified, Some(mut f)) => match read_image(&mut f, &g.link, &mut image_reads) {
                 // One showing its preview is a DCS file only its file tells.
-                Ok((_, img)) if img.blob.is_separated() => {
+                Ok((_, img)) if img.blob.is_separated() && !img.blob.is_psd_separated() => {
                     return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
                 }
                 Ok(read) => {
                     done.extend(&g.ids);
-                    reads.push((g.ids, read));
+                    reads.push((g.ids, Read::Image(read)));
                 }
                 Err(_) => missing.extend(g.ids),
             },
             _ => missing.extend(g.ids),
         }
     }
+    let mut warnings = spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read));
+    warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     drop(doc);
     if !done.is_empty() || !documents.is_empty() {
         s.edit("Embed", |d, _| {
             editing_brush_art(d, |d| {
                 for (ids, read) in reads {
-                    install(d, &ids, read, Some(Preserve::Bounds), None)?;
+                    install_read(d, &ids, read, Some(Preserve::Bounds), None)?;
                 }
                 for id in &done {
                     if let Some(Node { kind: NodeKind::Image(im), .. }) = d.stored_node_mut(*id) {
@@ -3044,7 +3075,11 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     done.extend(documents);
-    Ok(json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) }))
+    let mut out = json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 /// The raster formats Unembed writes, by extension.

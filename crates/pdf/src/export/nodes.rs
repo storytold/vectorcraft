@@ -77,7 +77,22 @@ impl Exporter<'_> {
         let overprint = std::mem::take(&mut self.overprint);
         let darken = std::mem::take(&mut self.darken_overprints);
         let image_left_out = self.image_left_out.replace(false);
+        // Use a separate cache because the same image key may have plate pixels in the art.
+        let plate = self.mask_source.take();
+        let plate = plate.map(|(doc, symbols)| {
+            std::mem::swap(&mut self.images, &mut self.mask_images);
+            let plate = (self.doc, std::mem::replace(&mut self.symbols, symbols));
+            self.doc = doc;
+            plate
+        });
+        let piece = self.piece_image.take();
         self.node(&mut ms, &m.art, page, true);
+        self.piece_image = piece;
+        if let Some((doc, symbols)) = plate {
+            let mask = (std::mem::replace(&mut self.doc, doc), std::mem::replace(&mut self.symbols, symbols));
+            self.mask_source = Some(mask);
+            std::mem::swap(&mut self.images, &mut self.mask_images);
+        }
         let incomplete = self.image_left_out.unwrap_or(false);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         (self.knockout, self.overprint, self.darken_overprints) = (knockout, overprint, darken);
@@ -409,8 +424,13 @@ impl Exporter<'_> {
         // A distorted image's art, when its masked image needs the size its pieces share.
         let mut expanded = None;
         let alpha = match (&n.kind, mask) {
-            // The mask's image shares the pixel grid only when it has the same corners (or none).
-            (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => self.node_masked_image(n, im, m, &mut expanded),
+            // Bake a same-grid mask into the pixels only when there are no PSD plates to keep.
+            // A separated PSD needs the mask around its entire group of process and spot images.
+            (NodeKind::Image(im), Some(m))
+                if n.image_quad() == m.art.image_quad() && !self.doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_psd_separated) =>
+            {
+                self.node_masked_image(n, im, m, &mut expanded)
+            }
             _ => None,
         };
         if let Some(m) = mask
@@ -476,7 +496,9 @@ impl Exporter<'_> {
                 (_, im) => {
                     // A piece of a distorted image draws the image its mask was written into.
                     let alpha = alpha.or_else(|| self.piece_image.as_ref().filter(|(key, _)| *key == im.key).map(|(_, i)| i.clone()));
-                    self.image(s, &im, alpha, n.extras().pixelated)
+                    if alpha.is_some() || !self.psd_plates(s, &im, n.extras().pixelated) {
+                        self.image(s, &im, alpha, n.extras().pixelated);
+                    }
                 }
             },
             NodeKind::SymbolInstance { symbol, xf } => {

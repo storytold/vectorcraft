@@ -461,6 +461,15 @@ impl Cms {
         let settings = ColorSettings { rgb: canonical_name(&settings.rgb).into(), cmyk: canonical_name(&settings.cmyk).into(), ..settings.clone() };
         Ok(Self { rgb: rgb_space(&settings.rgb)?, cmyk: cmyk_space(&settings.cmyk)?, settings, working: None })
     }
+    /// Use an image's embedded CMYK profile locally, without registering it as a working space.
+    pub fn with_embedded_cmyk(&self, bytes: &[u8]) -> Option<Self> {
+        let profile = IccProfile::from_bytes(None, bytes).ok()?;
+        if profile.kind != ProfileKind::Cmyk || !profile.usable() {
+            return None;
+        }
+        Some(Self { cmyk: CmykSpace::Icc(Arc::new(profile)), ..self.clone() })
+    }
+
     pub fn settings(&self) -> &ColorSettings {
         &self.settings
     }
@@ -683,6 +692,23 @@ impl Cms {
         }
     }
 
+    /// Whether the context's CMYK space has these ICC profile bytes.
+    pub fn has_cmyk_icc(&self, bytes: &[u8]) -> bool {
+        match &self.cmyk {
+            CmykSpace::Icc(profile) => profile.has_bytes(bytes),
+            _ => icc_bytes(&self.settings.cmyk).is_ok_and(|own| &*own == bytes),
+        }
+    }
+
+    /// Express a colour from this context in another CMYK space.
+    pub fn inks_in(&self, dest: &Cms, color: &Color, intent: Intent) -> [f32; 4] {
+        match color {
+            Color::Cmyk { .. } => dest.to_cmyk(&self.convert_into(dest, color, intent), intent),
+            Color::Rgb { .. } => dest.srgb_to_cmyk(self.display_rgb(color), intent),
+            _ => dest.to_cmyk(color, intent),
+        }
+    }
+
     /// How far (ΔE2000) the best CMYK reproduction of `c` is from `c` (0 for CMYK/grey colours).
     pub fn gamut_error(&self, c: &Color) -> f32 {
         match c {
@@ -827,9 +853,15 @@ impl Cms {
 
     /// A cached 3-D lookup table implementing [`Cms::proof_srgb`] for 8-bit pixels.
     pub fn proof_lut(&self, proof: &ProofSetup) -> Arc<ProofLut> {
+        let profile_id = |s: &Cms| match &s.cmyk {
+            CmykSpace::Icc(profile) => Some(profile.cache_id()),
+            _ => None,
+        };
+        let local_cmyk = profile_id(self);
+        let working_cmyk = profile_id(self.working_cms());
         let working = self.working.as_ref().map(|w| &w.settings);
         let key = format!(
-            "{:?}|{working:?}|{:?}|{:?}|{}|{}|{}",
+            "{:?}|{working:?}|{local_cmyk:?}|{working_cmyk:?}|{:?}|{:?}|{}|{}|{}",
             self.settings, proof.target, proof.intent, proof.simulate_paper, proof.preserve_numbers, proof.simulate_black
         );
         let mut cache = PROOF_CACHE.lock().unwrap_or_else(|e| e.into_inner());

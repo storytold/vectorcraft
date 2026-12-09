@@ -5,6 +5,20 @@ fn parse(bytes: &[u8]) -> moxcms::ColorProfile {
 }
 
 #[test]
+fn embedded_cmyk_proof_uses_its_own_cached_transform() {
+    let parent = Cms::new(&ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() }).unwrap();
+    let local = parent.with_embedded_cmyk(&icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    let proof = ProofSetup { target: ProofTarget::Cmyk(DEVICE_CMYK.into()), preserve_numbers: true, ..Default::default() };
+    let rgb = [0.25, 0.5, 0.75];
+    let expected = local.proof_srgb(rgb, &proof);
+    assert!(delta_e2000(lab::srgb_to_lab(expected), lab::srgb_to_lab(parent.proof_srgb(rgb, &proof))) > 2.0);
+    let parent_sample = parent.proof_lut(&proof).apply(rgb);
+    let got = local.proof_lut(&proof).apply(rgb);
+    assert_ne!(parent_sample, got);
+    assert!(delta_e2000(lab::srgb_to_lab(got), lab::srgb_to_lab(expected)) < 0.1, "{got:?} vs {expected:?}");
+}
+
+#[test]
 fn builtin_rgb_spaces_encode_under_their_names() {
     for name in BUILTIN_RGB {
         let p = IccProfile::from_bytes(None, &icc_bytes(name).unwrap()).unwrap();

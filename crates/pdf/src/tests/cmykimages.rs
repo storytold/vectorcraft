@@ -418,6 +418,117 @@ fn image_doc(blob: ImageBlob, w: u32, h: u32) -> Document {
     d
 }
 
+#[test]
+fn profiled_psd_print_separations_convert_process_inks_and_keep_named_spots() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, Intent, PROCESS_PLATES};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let fallback = [0.8, 0.6, 0.0, 0.1];
+    let plate = |name: &str, cmyk, data| InkPlate { name: name.into(), cmyk, data };
+    let s = Separated::new(
+        4,
+        1,
+        vec![
+            plate("Cyan", [0.0; 4], vec![255, 255, 0, 0]),
+            plate("Process Spot", [0.0; 4], vec![255, 0, 255, 0]),
+            plate("Named Ink", [0.0; 4], vec![0, 128, 0, 64]),
+        ],
+    )
+    .unwrap()
+    .with_psd_equivalents(vec![("Process Spot".into(), fallback), ("Named Ink".into(), [0.0; 4])]);
+    let profile = cms::icc_bytes(GENERIC_CMYK).unwrap();
+    let mut d = image_doc(ImageBlob::psd_separated_tiff(&s, None, None, Some(&profile)).unwrap(), 4, 1);
+    d.color_profiles.cmyk = Some(DEVICE_CMYK.into());
+    d.swatches.push(Swatch { name: "Named Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+    let source = Cms::new(&ColorSettings::default()).unwrap().with_embedded_cmyk(&profile).unwrap();
+    let dest = Cms::new(&ColorSettings { cmyk: cms::FOGRA52_CMYK.into(), ..Default::default() }).unwrap();
+    let samples = |d: &Document, profile: &str, preserve_numbers| {
+        let settings: PrintSettings =
+            serde_json::from_value(json!({"output":{"mode":"separations"},"color":{"profile":profile,"preserveNumbers":preserve_numbers}})).unwrap();
+        let plan = plan(d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        plan.sheets
+            .iter()
+            .map(|sheet| {
+                let name = &sheet.ink.as_ref().unwrap().name;
+                let image = plan.plates[sheet.plate.unwrap()].images["img"].coverage().unwrap();
+                (name.clone(), image.2)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let original = samples(&d, DEVICE_CMYK, true);
+    let equal_profile = samples(&d, GENERIC_CMYK, false);
+    let converted = samples(&d, cms::FOGRA52_CMYK, false);
+    let byte = |v: f32| (v * 255.0).round() as u8;
+    for (index, name) in PROCESS_PLATES.iter().enumerate() {
+        assert_eq!(original[*name], equal_profile[*name]);
+        // Process and converted-spot coverage overlap in the first pixel and appear alone in the
+        // next two. The last pixel has only the named spot and must stay clear on process plates.
+        let mixed = [[1.0, 0.6, 0.0, 0.1], [1.0, 0.0, 0.0, 0.0], fallback, [0.0; 4]];
+        for (pixel, [c, m, y, k]) in mixed.into_iter().enumerate() {
+            assert_eq!(original[*name][pixel], byte(mixed[pixel][index]));
+            let want = source.inks_in(&dest, &Color::cmyk(c, m, y, k), Intent::RelativeColorimetric);
+            assert!(converted[*name][pixel].abs_diff(byte(want[index])) <= 10, "{name}, pixel {pixel}: {converted:?}");
+        }
+    }
+    assert_ne!(converted, original);
+    for samples in [original, equal_profile, converted] {
+        assert_eq!(samples["Named Ink"], [0, 128, 0, 64]);
+    }
+
+    // When the PSD and document already share a profile, an RGB process swatch must still
+    // separate in that profile before its coverage is combined with the PSD's process planes.
+    d.color_profiles.cmyk = Some(GENERIC_CMYK.into());
+    let color = Color::rgb(0.25, 0.5, 0.75);
+    d.swatches.push(Swatch { name: "Process Spot".into(), paint: Paint::solid(color), global: false, spot: false });
+    let preserved = samples(&d, cms::FOGRA52_CMYK, true);
+    let document = Cms::new(&ColorSettings::default()).unwrap();
+    for (i, ink) in PROCESS_PLATES.iter().enumerate() {
+        assert_eq!(preserved[*ink][2], byte(document.to_cmyk(&color, Intent::RelativeColorimetric)[i]));
+    }
+}
+
+#[test]
+fn an_untagged_spot_psd_uses_the_print_destination_only_when_asked() {
+    use vectorcraft_color::cms::PROCESS_PLATES;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let s = Separated::new(
+        2,
+        1,
+        vec![
+            InkPlate { name: "Cyan".into(), cmyk: [0.0; 4], data: vec![255, 0] },
+            InkPlate { name: "Varnish".into(), cmyk: [0.0; 4], data: vec![140, 255] },
+        ],
+    )
+    .unwrap();
+    let mut d = image_doc(ImageBlob::psd_separated_tiff(&s, None, None, None).unwrap(), 2, 1);
+    d.color_profiles.cmyk = Some(GENERIC_CMYK.into());
+    d.swatches.push(Swatch { name: "Varnish".into(), paint: Paint::solid(Color::WHITE), global: true, spot: true });
+    let samples = |profile: &str, preserve_numbers| {
+        let settings = serde_json::from_value(json!({
+            "output": {"mode": "separations"}, "color": {"profile": profile, "preserveNumbers": preserve_numbers}
+        }))
+        .unwrap();
+        let p = plan(&d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        p.sheets
+            .iter()
+            .map(|sheet| {
+                let name = &sheet.ink.as_ref().unwrap().name;
+                let coverage = p.plates[sheet.plate.unwrap()].images["img"].coverage().unwrap().2;
+                (name.clone(), coverage)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let original = samples(GENERIC_CMYK, false);
+    assert_eq!(samples(DEVICE_CMYK, true), original);
+    let converted = samples(DEVICE_CMYK, false);
+    assert_ne!(converted, original);
+    assert_eq!(converted["Varnish"], [140, 255]);
+    for name in PROCESS_PLATES {
+        assert_eq!(converted[name][1], 0, "blank process pixel stays clear on {name}");
+    }
+}
+
 /// An image placed from a DCS file prints each of its plates on its own ink: a spot plate on its
 /// spot ink's plate, or as its process equivalent when spots print as process. Its composite, the
 /// CMYK samples every other reader sees, never prints on a separation.

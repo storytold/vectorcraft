@@ -1229,7 +1229,7 @@ impl LinkAction {
 pub(crate) fn is_dcs_image(app: &VectorcraftApp, id: u64) -> bool {
     let Some(st) = app.session.active() else { return false };
     let Some(NodeKind::Image(im)) = st.doc.node(vectorcraft_doc::NodeId(id)).map(|n| &n.kind) else { return false };
-    im.link.is_some() && st.doc.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated)
+    im.link.is_some() && st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated())
 }
 
 /// Several selected objects that are all images: the ids of the linked ones that can be embedded
@@ -1255,7 +1255,7 @@ impl SeveralImages {
             let NodeKind::Image(im) = &st.doc.node(*id)?.kind else { return None };
             match &im.link {
                 None => out.embedded.push(id.0),
-                Some(_) if st.doc.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated) => {}
+                Some(_) if st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) => {}
                 Some(_) => out.linked.push(id.0),
             }
         }

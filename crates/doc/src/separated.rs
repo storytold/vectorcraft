@@ -26,6 +26,8 @@ const MARK: &str = "VectorCraft plate ";
 
 /// How the composite's ImageDescription starts when plates were read from files of their own.
 const FILES_MARK: &str = "VectorCraft plate files";
+const PSD_MARK: &str = "VectorCraft PSD spot channels";
+const PSD_INK_MARK: &str = "VectorCraft PSD spot equivalents";
 
 /// A plate file of its own that a separated image was read from, as it was then: a change to it
 /// changes the image as a change to the DCS file does.
@@ -78,6 +80,8 @@ pub struct Separated {
     pub width: u32,
     pub height: u32,
     pub plates: Vec<InkPlate>,
+    /// Spot equivalents in the PSD's embedded CMYK profile, when it could be used.
+    psd_equivalents: Vec<(String, [f32; 4])>,
 }
 
 impl Separated {
@@ -107,7 +111,7 @@ impl Separated {
         if !plates.iter().all(|p| names.insert(p.name.as_str())) {
             return None;
         }
-        Some(Self { width, height, plates })
+        Some(Self { width, height, plates, psd_equivalents: vec![] })
     }
 
     /// May an image of `width` × `height` pixels hold `plates` plates? Not when it is empty, has
@@ -123,16 +127,37 @@ impl Separated {
         self.plates.iter().filter(|p| p.spot())
     }
 
+    /// Keep the PSD's profile-specific fallback equivalents alongside the display swatches.
+    pub fn with_psd_equivalents(mut self, equivalents: Vec<(String, [f32; 4])>) -> Self {
+        for (name, inks) in equivalents {
+            if inks.iter().all(|v| (0.0..=1.0).contains(v)) && self.spots().any(|p| p.name == name) && self.psd_equivalent(&name).is_none() {
+                self.psd_equivalents.push((name, inks));
+            }
+        }
+        self
+    }
+
+    /// Whether the importer recorded the equivalents in the image's embedded CMYK space.
+    pub fn has_psd_equivalents(&self) -> bool {
+        !self.psd_equivalents.is_empty()
+    }
+
+    /// The fallback process inks in the embedded PSD profile, when recorded by the importer.
+    pub fn psd_equivalent(&self, name: &str) -> Option<[f32; 4]> {
+        self.psd_equivalents.iter().find(|(n, _)| n == name).map(|(_, v)| *v)
+    }
+
     /// The plates mixed into process inks: each plate's ink amount times its equivalent, the
     /// plates over one another as inks print (`1 − (1 − a)(1 − b)` for each process ink).
     pub fn composite(&self) -> Inks {
         let n = self.data_len();
         let mut data = vec![0u8; n * 4];
+        let equivalents = self.plates.iter().map(|p| self.psd_equivalent(&p.name).unwrap_or(p.cmyk)).collect::<Vec<_>>();
         for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let mut clear = [1.0f32; 4];
-            for p in &self.plates {
+            for (p, inks) in self.plates.iter().zip(&equivalents) {
                 let t = f32::from(p.data[i]) / 255.0;
-                for (c, e) in clear.iter_mut().zip(p.cmyk) {
+                for (c, e) in clear.iter_mut().zip(inks) {
                     *c *= 1.0 - t * e;
                 }
             }
@@ -177,11 +202,30 @@ impl Separated {
         }
     }
 
+    /// Interleave the four process plates, including spots that are printed as process inks.
+    pub fn process_inks(&self, own: &dyn Fn(&str) -> bool, equivalent: &dyn Fn(&InkPlate) -> [f32; 4]) -> Inks {
+        let mut data = vec![0; self.data_len() * 4];
+        for (index, plate) in PROCESS_PLATES.into_iter().enumerate() {
+            let channel = self.coverage_as(plate, own, equivalent);
+            for (pixel, amount) in data.as_chunks_mut::<4>().0.iter_mut().zip(channel) {
+                pixel[index] = amount;
+            }
+        }
+        Inks { width: self.width, height: self.height, data }
+    }
+
     /// [`Self::coverage_as`] as a grayscale PNG, black for solid ink and white for none, as a plate
     /// prints; `None` when it can't be written.
     pub fn plate_png(&self, plate: &str, own: &dyn Fn(&str) -> bool, equivalent: &dyn Fn(&InkPlate) -> [f32; 4]) -> Option<ImageBlob> {
-        let gray: Vec<u8> = self.coverage_as(plate, own, equivalent).into_iter().map(|v| 255 - v).collect();
-        let img = image::GrayImage::from_raw(self.width, self.height, gray)?;
+        self.coverage_png(self.coverage_as(plate, own, equivalent))
+    }
+
+    /// Encode one plate's coverage as grayscale, with black for solid ink.
+    pub fn coverage_png(&self, mut coverage: Vec<u8>) -> Option<ImageBlob> {
+        for v in &mut coverage {
+            *v = 255 - *v;
+        }
+        let img = image::GrayImage::from_raw(self.width, self.height, coverage)?;
         let mut png = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(ImageBlob::png(png))
@@ -195,14 +239,20 @@ impl Separated {
 /// A plate's ImageDescription: the mark, its equivalent and its name in hexadecimal (TIFF text is
 /// ASCII).
 fn description(p: &InkPlate) -> String {
-    let [c, m, y, k] = p.cmyk;
-    format!("{MARK}{c} {m} {y} {k} {}", hex(&p.name))
+    format!("{MARK}{}", ink_description(&p.name, p.cmyk))
+}
+
+fn ink_description(name: &str, [c, m, y, k]: [f32; 4]) -> String {
+    format!("{c} {m} {y} {k} {}", hex(name))
 }
 
 /// A plate's name and equivalent from its ImageDescription; `None` when it isn't one.
 fn parse_description(s: &str) -> Option<(String, [f32; 4])> {
-    let rest = s.strip_prefix(MARK)?;
-    let mut words = rest.split(' ');
+    parse_ink(s.strip_prefix(MARK)?)
+}
+
+fn parse_ink(s: &str) -> Option<(String, [f32; 4])> {
+    let mut words = s.split(' ');
     let mut cmyk = [0.0f32; 4];
     for v in &mut cmyk {
         *v = words.next()?.parse().ok().filter(|v: &f32| v.is_finite())?;
@@ -229,6 +279,25 @@ const CLIP_MARK: &str = "VectorCraft clip ";
 
 /// Longest clipping path kept (bytes of its JSON).
 const MAX_CLIP: usize = 16 << 20;
+
+/// The maximum first-directory description, including the path, ink and linked plate metadata.
+pub(crate) const MAX_DESCRIPTION: usize = MAX_CLIP * 2 + MAX_PLATES * (MAX_FILE_NAME * 2 + 48) + 128 * 1024;
+
+fn composite_description(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<String> {
+    use tiff::tags::{Tag, Type};
+
+    let mut ifd = d.image_ifd();
+    let entry = ifd.find_entry(Tag::ImageDescription)?;
+    if entry.field_type() != Type::ASCII || entry.count() > MAX_DESCRIPTION as u64 {
+        return None;
+    }
+    let mut bytes = vec![0; entry.count() as usize];
+    ifd.find_tag_bytes(Tag::ImageDescription, &mut bytes, 0).ok()??;
+    if bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    String::from_utf8(bytes).ok()
+}
 
 /// The composite's ImageDescription line for clipping path `clip`: the mark, then the path's JSON
 /// in hexadecimal; `None` when it is longer than [`MAX_CLIP`].
@@ -258,6 +327,22 @@ impl ImageBlob {
     /// [`Self::separated_tiff`], noting `clip` too, the clipping path its file draws it through, in
     /// its pixel space ([`Self::separated_clip`]).
     pub fn separated_tiff_clipped(s: &Separated, ppi: Option<(f64, f64)>, files: &[PlateFile], clip: Option<&PathData>) -> Option<Self> {
+        Self::write_separated_tiff(s, ppi, files, clip, false, None)
+    }
+
+    /// A separated image read from a PSD, which can be embedded and whose clip uses even-odd fill.
+    pub fn psd_separated_tiff(s: &Separated, ppi: Option<(f64, f64)>, clip: Option<&PathData>, icc: Option<&[u8]>) -> Option<Self> {
+        Self::write_separated_tiff(s, ppi, &[], clip, true, icc)
+    }
+
+    fn write_separated_tiff(
+        s: &Separated,
+        ppi: Option<(f64, f64)>,
+        files: &[PlateFile],
+        clip: Option<&PathData>,
+        psd: bool,
+        icc: Option<&[u8]>,
+    ) -> Option<Self> {
         use tiff::encoder::{Compression, Rational, TiffEncoder, colortype, compression::DeflateLevel};
         use tiff::tags::{ResolutionUnit, Tag};
         let ppi = ppi.filter(|(x, y)| [x, y].iter().all(|v| v.is_finite() && **v > 0.0));
@@ -266,14 +351,21 @@ impl ImageBlob {
         let mut out = Cursor::new(Vec::new());
         let mut enc = TiffEncoder::new(&mut out).ok()?.with_compression(Compression::Deflate(DeflateLevel::Balanced));
         let mut img = enc.new_image::<colortype::CMYK8>(s.width, s.height).ok()?;
+        if let Some(icc) = icc {
+            img.encoder().write_tag(Tag::IccProfile, icc).ok()?;
+        }
         if let Some((x, y)) = ppi {
             img.encoder().write_tag(Tag::XResolution, r(x)).ok()?;
             img.encoder().write_tag(Tag::YResolution, r(y)).ok()?;
             img.encoder().write_tag(Tag::ResolutionUnit, ResolutionUnit::Inch).ok()?;
         }
-        // One line for the plate files, one for the clipping path.
+        // Put the PSD marker first so it can be read without loading the clipping path.
         let lines: Vec<String> =
-            [(!files.is_empty()).then(|| files_description(files)), clip.and_then(clip_description)].into_iter().flatten().collect();
+            [psd.then(|| PSD_MARK.to_string()), (!files.is_empty()).then(|| files_description(files)), clip.and_then(clip_description)]
+                .into_iter()
+                .flatten()
+                .chain(s.psd_equivalents.iter().map(|(name, inks)| format!("{PSD_INK_MARK} {}", ink_description(name, *inks))))
+                .collect();
         if !lines.is_empty() {
             img.encoder().write_tag(Tag::ImageDescription, lines.join("\n").as_str()).ok()?;
         }
@@ -286,6 +378,11 @@ impl ImageBlob {
             img.write_data(&inverted).ok()?;
         }
         Some(Self::new("image/tiff", out.into_inner()))
+    }
+
+    /// Whether the image stores named spot channels read from a PSD or PSB file.
+    pub fn is_psd_separated(&self) -> bool {
+        self.mime == "image/tiff" && is_psd_separated_tiff(&self.bytes)
     }
 
     /// Does the image hold plates ([`ImageBlob::separated_tiff`]), at most [`MAX_PLATES`] of them?
@@ -314,7 +411,7 @@ impl ImageBlob {
     /// other images. Reads only the TIFF's first directory.
     pub fn plate_files(&self) -> Vec<PlateFile> {
         let Some((_, mut d)) = crate::cmyk::tiff(&self.bytes) else { return vec![] };
-        d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().as_deref().map(parse_files).unwrap_or_default()
+        composite_description(&mut d).as_deref().map(parse_files).unwrap_or_default()
     }
 
     /// The clipping path a separated image's file draws it through, in its pixel space, as
@@ -322,7 +419,7 @@ impl ImageBlob {
     /// first directory.
     pub fn separated_clip(&self) -> Option<PathData> {
         let (_, mut d) = crate::cmyk::tiff(&self.bytes)?;
-        let text = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok()?;
+        let text = composite_description(&mut d)?;
         let json = unhex(text.lines().find_map(|l| l.strip_prefix(CLIP_MARK))?, MAX_CLIP)?;
         serde_json::from_str(&json).ok()
     }
@@ -367,10 +464,45 @@ impl ImageBlob {
     }
 }
 
+/// Whether these bytes of an ImageDescription contain the marker of a stored spot PSD.
+pub(crate) fn psd_description(bytes: &[u8]) -> bool {
+    let marker = PSD_MARK.as_bytes();
+    let mut lines = bytes.split(|&b| b == b'\n' || b == 0);
+    match lines.next() {
+        Some(line) if line == marker => true,
+        // Older PSDs with a clipping path put the marker after the path.
+        Some(line) if line.starts_with(CLIP_MARK.as_bytes()) => lines.any(|line| line == marker),
+        _ => false,
+    }
+}
+
+/// Whether the first directory identifies a TIFF as a stored PSD with spot channels.
+fn is_psd_separated_tiff(bytes: &[u8]) -> bool {
+    use tiff::tags::{Tag, Type};
+
+    let Some((_, mut d)) = crate::cmyk::tiff(bytes) else { return false };
+    let mut ifd = d.image_ifd();
+    let Some(entry) = ifd.find_entry(Tag::ImageDescription) else { return false };
+    if entry.field_type() != Type::ASCII || entry.count() > MAX_DESCRIPTION as u64 {
+        return false;
+    }
+    let mut head = [0; PSD_MARK.len() + 1];
+    let Ok(Some(n)) = ifd.find_tag_bytes(Tag::ImageDescription, &mut head, 0) else { return false };
+    let header = &head[..n];
+    if header.strip_prefix(PSD_MARK.as_bytes()).is_some_and(|ending| matches!(ending, b"\0" | b"\n")) {
+        return true;
+    }
+    // Older PSDs with a clipping path put the marker after the path.
+    header.starts_with(CLIP_MARK.as_bytes()) && composite_description(&mut d).is_some_and(|s| s.lines().any(|line| line == PSD_MARK))
+}
+
 /// The plates of TIFF `bytes`, each the size of its first image.
 fn read_plates(bytes: &[u8]) -> Option<Separated> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
+    let description = composite_description(&mut d).unwrap_or_default();
+    let equivalents =
+        description.lines().filter_map(|line| parse_ink(line.strip_prefix(PSD_INK_MARK)?.strip_prefix(' ')?)).take(MAX_PLATES).collect();
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
     let mut plates = vec![];
     // Every plate is read: a file with more than [`MAX_PLATES`] is refused ([`Separated::fits`]),
@@ -392,7 +524,7 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
         let data = crate::cmyk::read_samples(&mut d, n, 1)?.into_iter().map(|v| 255 - v).collect();
         plates.push(InkPlate { name, cmyk, data });
     }
-    Separated::new(w, h, plates)
+    Some(Separated::new(w, h, plates)?.with_psd_equivalents(equivalents))
 }
 
 #[cfg(test)]
