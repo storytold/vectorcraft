@@ -654,7 +654,7 @@ impl ExportForScreensDialog {
         });
         Row::new().show(ui, |ui, _| {
             let label = tl!("Filename Pattern");
-            Text::new(label.clone()).shade(Shade::Muted).show(ui);
+            Text::new(label).shade(Shade::Muted).show(ui);
             let pattern = text(fields, "name").to_owned();
             let edited = TextField::new(label, Bind::given(pattern.clone()))
                 .id_salt("efs-name")
