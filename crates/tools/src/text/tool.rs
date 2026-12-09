@@ -424,11 +424,17 @@ impl Tool for TypeTool {
         self.finish(cx)
     }
     /// After `text.create` / `text.createInPath` the engine selects the new object; edit it. After
-    /// `edit.undo` / `edit.redo` the caret goes to where the step changed the edited text. The
+    /// `edit.undo` / `edit.redo` the caret goes to where the step changed the edited text. After
+    /// `text.relayout` (type laid out again in other fonts), and `text.relayoutAfterCommand` (after
+    /// a command whose change the tool notes itself), the caret stays within the edited text. The
     /// `batch.*` notices keep what a failed `command.batch` changed from staying ([`TypeTool::batch_notice`]).
     fn notify(&mut self, cx: &ToolContext, what: &str) {
         if matches!(what, "edit.undo" | "edit.redo") {
             self.after_history_step(cx, what == "edit.undo");
+        } else if what == "text.relayout" {
+            self.after_relayout(cx, true);
+        } else if what == "text.relayoutAfterCommand" {
+            self.after_relayout(cx, false);
         } else if what.starts_with("batch.") {
             self.batch_notice(what);
         } else if what == "text.editNew"

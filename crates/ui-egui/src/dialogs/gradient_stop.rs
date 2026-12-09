@@ -614,22 +614,25 @@ fn selection_on_screen(app: &VectorcraftApp, quad: impl Fn(Rect) -> [Pos2; 4]) -
     Some(egui::Rect::from_points(&quad(b)))
 }
 
-/// Where the popover opened from a stop's chip at `chip` goes: beside the selected `art` on the
-/// first side of it with room for a popover of `size` in `room` (right, left, below, above), so
-/// the art it recolours stays in view (#862); else beside the chip.
-fn beside_art(chip: egui::Pos2, art: egui::Rect, size: egui::Vec2, room: egui::Rect) -> egui::Pos2 {
+/// Where the popover opened from a stop's chip at `chip` hangs: beside the selected `art` on the
+/// first side of it with room for a popover of `size` in `room` (the end side, the start side,
+/// below, above), so the art it recolors stays in view (#862); else beside the chip. The popover
+/// hangs from its top corner on the start side: the top left, or the top right when `rtl`.
+fn beside_art(chip: egui::Pos2, art: egui::Rect, size: egui::Vec2, room: egui::Rect, rtl: bool) -> egui::Pos2 {
     const GAP: f32 = 12.0;
     let x = (chip.x - size.x / 2.0).clamp(room.left(), (room.right() - size.x).max(room.left()));
     let y = (chip.y - size.y / 2.0).clamp(room.top(), (room.bottom() - size.y).max(room.top()));
-    [
-        egui::pos2(art.right() + GAP, y),
-        egui::pos2(art.left() - GAP - size.x, y),
-        egui::pos2(x, art.bottom() + GAP),
-        egui::pos2(x, art.top() - GAP - size.y),
-    ]
-    .into_iter()
-    .find(|p| room.contains_rect(egui::Rect::from_min_size(*p, size)))
-    .unwrap_or(chip + vec2(14.0, 14.0))
+    let (right, left) = (egui::pos2(art.right() + GAP, y), egui::pos2(art.left() - GAP - size.x, y));
+    let (end, start) = if rtl { (left, right) } else { (right, left) };
+    [end, start, egui::pos2(x, art.bottom() + GAP), egui::pos2(x, art.top() - GAP - size.y)]
+        .into_iter()
+        .find(|p| room.contains_rect(egui::Rect::from_min_size(*p, size)))
+        .map_or_else(|| beside_chip(chip, rtl), |p| if rtl { p + vec2(size.x, 0.0) } else { p })
+}
+
+/// Where the popover hangs from with no art to go beside: down and toward the end side of `chip`.
+fn beside_chip(chip: egui::Pos2, rtl: bool) -> egui::Pos2 {
+    chip + vec2(if rtl { -14.0 } else { 14.0 }, 14.0)
 }
 
 /// The screen rect the popover hangs from: its opener's rect, else an empty rect at the point beside the art.
@@ -640,7 +643,8 @@ fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> egui::Rec
         Anchor::Chip(chip) => match app.canvas_view() {
             Some(view) => {
                 let at = view.to_screen(chip);
-                selection_on_screen(app, |b| view.quad(b)).map_or(at + vec2(14.0, 14.0), |art| beside_art(at, art, POPOVER_SIZE, view.rect))
+                let rtl = app.ui_direction().is_rtl();
+                selection_on_screen(app, |b| view.quad(b)).map_or(beside_chip(at, rtl), |art| beside_art(at, art, POPOVER_SIZE, view.rect, rtl))
             }
             None => ctx.content_rect().center(),
         },
@@ -973,7 +977,7 @@ mod tests {
     fn the_popover_goes_beside_the_art_it_edits() {
         let room = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
         let size = egui::vec2(272.0, 360.0);
-        let place = |art: egui::Rect| egui::Rect::from_min_size(beside_art(art.center(), art, size, room), size);
+        let place = |art: egui::Rect| egui::Rect::from_min_size(beside_art(art.center(), art, size, room, false), size);
         // Room on the right.
         let art = egui::Rect::from_min_max(egui::pos2(300.0, 300.0), egui::pos2(500.0, 450.0));
         assert!(place(art).left() > art.right() && room.contains_rect(place(art)));
@@ -987,7 +991,45 @@ mod tests {
         assert!(place(art).bottom() < art.top());
         // Nowhere to go: beside the chip, as before.
         let art = room.shrink(10.0);
-        assert_eq!(beside_art(art.center(), art, size, room), art.center() + egui::vec2(14.0, 14.0));
+        assert_eq!(beside_art(art.center(), art, size, room, false), art.center() + egui::vec2(14.0, 14.0));
+    }
+
+    /// The popover opened from a stop's chip on the canvas, drawn in an interface laid out left to right and in one
+    /// laid out right to left: beside the art on the end side (right, then left), clear of the art it recolors.
+    #[test]
+    fn the_popover_from_a_chip_goes_beside_the_art_on_the_end_side() {
+        for rtl in [false, true] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            app.session.prefs.ui_direction = if rtl { "rtl" } else { "ltr" }.to_owned();
+            app.run("file.new", json!({"width": 1200, "height": 800})).unwrap();
+            app.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 100, "height": 100})).unwrap();
+            let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 1, "color": "#000000"}]);
+            app.run("paint.setFill", json!({"gradient": {"stops": stops, "start": [500, 350], "end": [600, 350]}})).unwrap();
+            app.select_tool("gradient");
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+                app.dialogs().unwrap().with(|host| host.run(ui));
+                host::pump(app, ui.ctx());
+            });
+            let window = vec2(2000.0, 900.0);
+            panel.room(window);
+            panel.app().view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, window);
+            let view = panel.app().canvas_view().expect("the canvas view");
+            let art = selection_on_screen(&panel.app(), |b| view.quad(b)).expect("the art on the screen");
+            // Room for the popover as drawn, which is wider than POPOVER_SIZE, on both sides.
+            let room = 2.0 * POPOVER_SIZE.x;
+            assert!(art.left() > room && art.right() + room < window.x, "the art {art:?} leaves room for the popover on both sides");
+            open_at(&mut panel.app(), 1, Anchor::Chip(Point::new(550.0, 350.0)));
+            panel.frame();
+            panel.frame();
+            let popover = panel.rect("Gradient stop");
+            assert!(!popover.intersects(art.shrink(1.0)), "rtl {rtl}: the popover {popover:?} is clear of the art {art:?}");
+            if rtl {
+                assert!(popover.right() <= art.left(), "rtl: the popover {popover:?} is left of the art {art:?}");
+            } else {
+                assert!(popover.left() >= art.right(), "ltr: the popover {popover:?} is right of the art {art:?}");
+            }
+        }
     }
 
     fn stops(app: &VectorcraftApp) -> Vec<GradientStop> {

@@ -87,14 +87,16 @@ USAGE:
 
   vectorcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--automation-read-root DIR]... [--automation-write-root DIR]... [--allow-plugin-grants]
       Run the MCP server on stdio. Every tool call goes to the open VectorCraft window while AI
-      agents may use it (ArtCraft Launcher › Settings › AI agents), found through the connection
-      file the window publishes in the settings folder: no port or token to configure, and an app
-      opened after the session started is found too. Otherwise the call runs in a session without
-      a window. While agents may use VectorCraft but it is closed, the choice in Preferences › AI
-      Integrations applies (open VectorCraft, a session without a window in the agent folders, or
+      agents may use it (Preferences › AI Integrations: \"Let AI agents use this window\" and Allow Agent Control on;
+      with the suite's AI-MCP flag, ArtCraft Launcher › Settings › AI agents), found
+      through the connection file the window publishes in the settings folder: no port or token to
+      configure in the MCP client, and an app opened after the session started is found too. Otherwise the call runs in a session without
+      a window. While agents may use VectorCraft but it is closed, the saved closed-app choice
+      applies (open VectorCraft, the default; a session without a window in the agent folders; or
       an error); --when-closed overrides it. Files of the open window's agent requests stay in the
-      agent folders set there (Documents/ArtCraft/Agents/VectorCraft when none is set); the
-      agent_folders tool names them. --headless always runs without a window.
+      saved agent folders (Documents/ArtCraft/Agents/VectorCraft when none is set); the
+      agent_folders tool names them. With the suite's AI-MCP flag, Preferences › AI Integrations
+      shows both; without it, they keep their saved values. --headless always runs without a window.
       --connect ADDR (deprecated, removed in a later release) drives an app started with
       vectorcraft --control PORT and its VECTORCRAFT_CONTROL_TOKEN.
       --automation-read-root / --automation-write-root confine the files the agent's commands read
@@ -305,7 +307,8 @@ fn with_stores(mut h: Headless) -> Headless {
 /// overrides the saved one), the desktop app beside this CLI to start, and headless sessions with
 /// the user's stores, or confined to the agent folders without them.
 fn live_config(dir: std::path::PathBuf, when_closed: Option<WhenAppClosed>) -> LiveConfig {
-    let mut cfg = LiveConfig::new(dir, agent_settings::read_settings);
+    let mut cfg = LiveConfig::new(dir, |dir| agent_settings::read_agents(dir).0);
+    cfg.read_agents = Some(agent_settings::read_agents);
     cfg.when_closed = when_closed;
     cfg.launch = std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher(&cli, vectorcraft_mcp::agents::APP_EXE));
     cfg.headless = Box::new(|roots| match roots {
@@ -324,10 +327,10 @@ fn accepting_grants(mut h: Headless, allow: bool) -> Headless {
 }
 
 /// The stderr line `mcp --connect` prints: the flag works for one more release.
-const CONNECT_DEPRECATED: &str = "vectorcraft-cli: --connect is deprecated and will be removed in a later release; plain `vectorcraft-cli mcp` finds the open VectorCraft window while AI agents are on in ArtCraft Launcher › Settings › AI agents";
+const CONNECT_DEPRECATED: &str = "vectorcraft-cli: --connect is deprecated and will be removed in a later release; plain `vectorcraft-cli mcp` finds the open VectorCraft window while agents may use it (Preferences › AI Integrations)";
 
-/// `mcp`: the open VectorCraft window while the person lets agents use it (the ArtCraft Launcher's
-/// switch), found through its connection file on every tool call, otherwise a headless session
+/// `mcp`: the open VectorCraft window while the person lets agents use it (its own “Let AI agents use this window”, or
+/// the ArtCraft Launcher's switch with the `AI-MCP` flag), found through its connection file on every tool call, otherwise a headless session
 /// (`vectorcraft_mcp::agents`). `--headless`, the automation roots, `--allow-plugin-grants` and
 /// `--safe-mode` (`safe_mode`: a running app loads its own plug-ins) always run headless.
 /// `--connect ADDR` drives an app started with `vectorcraft --control PORT` (deprecated).
@@ -987,6 +990,25 @@ fn bench(args: &[String]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod live_config_tests {
+    use super::*;
+
+    // Without the suite's AI-MCP flag, “Let AI agents use this window” saved in agents.json lets
+    // agents in: while the app is closed, plain `mcp` follows the saved closed-app choice instead of
+    // running a headless session.
+    #[test]
+    fn the_saved_consent_applies_the_closed_app_choice() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let saved = r#"{"connectAgents": true, "whenAppClosed": "error"}"#;
+        std::fs::write(dir.path().join(agent_settings::SETTINGS_FILE), saved).unwrap_or_else(|e| panic!("{e}"));
+        let mut cfg = live_config(dir.path().to_path_buf(), None);
+        cfg.allowed = |connect_agents| craft::automation::agents::agents_allowed(false, false, connect_agents);
+        let e = LiveBackend::new(cfg).call("document.inspect", json!({})).unwrap_err();
+        assert!(e.contains("isn't running"), "{e}");
+    }
 }
 
 #[cfg(test)]
