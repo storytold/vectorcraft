@@ -173,9 +173,9 @@ pub(crate) use access::{drive_share_path, share_path, touched};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{may_read, may_write};
 pub use commands::specs;
-pub use export_names::artboard_file_names;
+pub use export_names::{artboard_file_names, in_document_portal};
 pub(crate) use export_names::{
-    artboard_file_names_keeping_dots, default_name, merge, unique_file_names_keeping_dots, with_black_output, write_or_return,
+    artboard_file_names_keeping_dots, default_name, merge, portal_grants_only, unique_file_names_keeping_dots, with_black_output, write_or_return,
 };
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};

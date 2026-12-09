@@ -95,6 +95,7 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
                 }
             }
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
+            portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
         }
         for (p, bytes) in &files {
             write_file(p, bytes)?;
@@ -136,6 +137,41 @@ pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str
         }
     }
     Ok(())
+}
+
+/// Whether `path` is a file in a folder of the document portal (`/run/user/<uid>/doc/<id>/<name>`
+/// or `/run/flatpak/doc/<id>/<name>`), where the save panel's answers point in a Flatpak sandbox.
+/// The portal puts only the name the panel answered into the folder picked in it: a file written
+/// there under another name is written without an error, and the folder gets only a hidden
+/// `.xdp-` file in its place.
+pub fn in_document_portal(path: &str) -> bool {
+    let rest = path.strip_prefix("/run/flatpak/doc/").or_else(|| {
+        let (uid, rest) = path.strip_prefix("/run/user/")?.split_once('/')?;
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.strip_prefix("doc/")
+    });
+    rest.and_then(|r| r.split_once('/')).is_some_and(|(id, name)| !id.is_empty() && !name.is_empty() && !name.contains('/'))
+}
+
+/// An error when `path`, the file an export was asked to write, is in a folder of the document
+/// portal ([`in_document_portal`]) and `paths`, the files the export writes for it, name another
+/// file there: the portal keeps none of those. Checked before any file is written.
+pub(crate) fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    if !in_document_portal(path) {
+        return Ok(());
+    }
+    let others = paths.into_iter().filter(|p| *p != path).count();
+    if others == 0 {
+        return Ok(());
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    Err(EngineError::Other(format!(
+        "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other file{s} \
+         beside it: export one artboard, or use Export for Screens, which writes into a folder",
+        s = if others == 1 { "" } else { "s" }
+    )))
 }
 
 /// The file a write to `path` creates when `path` is a link (or a chain of at most 40 links) that
