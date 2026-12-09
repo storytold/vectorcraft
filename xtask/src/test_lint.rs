@@ -7725,7 +7725,8 @@ fn tuple_elements(m: &[u8], mut from: usize, mut to: usize) -> Vec<(usize, usize
 }
 
 /// Declarations and assignments before `to`, in order of completion. A declaration without an
-/// initializer has an empty value span. An assignment ends at its `;` or at the end of its block.
+/// initializer has an empty value span. An assignment ends at its `;` or at the end of its block,
+/// and an assignment that is a match arm's body without braces ends at the arm's `,`.
 fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBinding> {
     let body = &m[open..=close];
     let declarations = value_declarations(m, open, to);
@@ -7734,10 +7735,11 @@ fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBi
         let lhs = m[..eq].trim_ascii_end();
         let n = lhs.iter().rev().take_while(|&&c| is_ident(c)).count();
         let at = lhs.len() - n;
-        if n == 0 || lhs[at].is_ascii_digit() || !at_statement_start(m, at) {
+        let arm = m[..at].trim_ascii_end().ends_with(b"=>");
+        if n == 0 || lhs[at].is_ascii_digit() || !(arm || at_statement_start(m, at)) {
             continue;
         }
-        let end = statement_end(m, eq).min(block_close(m, at));
+        let end = if arm { arm_end(m, eq) } else { statement_end(m, eq) }.min(block_close(m, at));
         if end >= to {
             continue;
         }
@@ -7756,6 +7758,23 @@ fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBi
     }));
     out.sort_by_key(|&((_, _, _, end), _, _)| end);
     out
+}
+
+/// The index of the `,` or `;` that ends the match arm body starting at `from`, outside brackets,
+/// or the end of `m`.
+fn arm_end(m: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < m.len() {
+        match m[at] {
+            b',' | b';' => return at,
+            b'(' | b'[' | b'{' => match matching(m, at) {
+                Some(close) => at = close + 1,
+                None => return m.len(),
+            },
+            _ => at += 1,
+        }
+    }
+    m.len()
 }
 
 /// Whether a statement starts at this offset.
@@ -12151,6 +12170,10 @@ mod tests {
             "#[test]\nfn t() {\n    let mut took = Duration::ZERO; match state { State::Done => { took = start.elapsed(); } _ => {} }\n    assert!(took < LIMIT);\n}\n",
             "#[test]\nfn t() {\n    let mut took = Duration::ZERO; for _ in counts { took = start.elapsed(); }\n    assert!(took < LIMIT);\n}\n",
             "#[test]\nfn t() {\n    let mut took = start.elapsed(); if c { took = Duration::ZERO }\n    assert!(took < LIMIT);\n}\n",
+            // Sibling match arms are alternatives: a fixed value in a later arm does not hide a clock reading in an earlier one.
+            "#[test]\nfn t() {\n    let took; match state { State::Done => { took = start.elapsed(); } _ => { took = FIXED; } }\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let took; match state { State::Done => { took = FIXED; } _ => { took = start.elapsed(); } }\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let took; match state { State::Done => took = start.elapsed(), _ => took = FIXED, }\n    assert!(took < LIMIT);\n}\n",
         ];
         for src in cases {
             assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [4], "{src}");
@@ -12228,6 +12251,8 @@ mod tests {
             "#[test]\nfn t() {\n    let mut took = Duration::ZERO; if ready() { took = FIXED; }\n    assert!(took < LIMIT);\n}\n",
             "#[test]\nfn t() {\n    let took; if ready() { took = FIXED; } else { took = Duration::ZERO }\n    assert!(took < LIMIT);\n}\n",
             "#[test]\nfn t() {\n    let mut took = start.elapsed(); if ready() { took = start.elapsed(); }\n    took = FIXED;\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let took; match state { State::Done => { took = FIXED; } _ => { took = Duration::ZERO; } }\n    assert!(took < LIMIT);\n}\n",
+            "#[test]\nfn t() {\n    let took; match state { State::Done => took = FIXED, _ => took = Duration::ZERO, }\n    assert!(took < LIMIT);\n}\n",
         ];
         for src in cases {
             assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), Vec::<usize>::new(), "{src}");
