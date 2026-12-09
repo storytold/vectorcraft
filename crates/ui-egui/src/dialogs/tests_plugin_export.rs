@@ -68,7 +68,9 @@ fn an_exporter_with_parameters_asks_for_them_once_the_file_is_picked() {
     assert!(kind(&app).is_none());
     assert_eq!(names(&written), ["/out/Untitled-1.tup"]);
     let mut sent: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
-    assert!(sent["_context"].as_object_mut().unwrap().remove("fuel").is_some_and(|f| f.as_u64().is_some()), "{sent}");
+    for key in ["fuel", "timeMs"] {
+        assert!(sent["_context"].as_object_mut().unwrap().remove(key).is_some_and(|f| f.as_u64().is_some()), "{key}: {sent}");
+    }
     assert_eq!(sent, json!({"density": 7.0, "_context": {"mode": "export", "extension": "tup", "name": "Untitled-1"}}));
     app.run("plugin.remove", json!({"id": "test.ui.params"})).unwrap();
 }
@@ -185,7 +187,9 @@ fn an_exporter_is_told_its_file_whatever_the_options_are() {
     answer_saves(&mut app);
     assert_eq!(names(&written), ["/out/plotter-job.tnb"]);
     let mut sent: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
-    assert!(sent["_context"].as_object_mut().unwrap().remove("fuel").is_some_and(|f| f.as_u64().is_some()), "{sent}");
+    for key in ["fuel", "timeMs"] {
+        assert!(sent["_context"].as_object_mut().unwrap().remove(key).is_some_and(|f| f.as_u64().is_some()), "{key}: {sent}");
+    }
     assert_eq!(sent, json!({"_context": {"mode": "export", "extension": "tnb", "name": "plotter-job"}}));
     app.run("plugin.remove", json!({"id": "test.ui.nulloptions"})).unwrap();
 }

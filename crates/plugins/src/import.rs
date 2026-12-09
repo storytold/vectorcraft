@@ -227,7 +227,9 @@ pub fn limits(plugin: &Plugin) -> Limits {
 }
 
 /// Runs importer `plugin` on `file`, the bytes of the file being opened, with `params` (checked
-/// against its manifest: missing ones take their defaults) for the file `source`.
+/// against its manifest: missing ones take their defaults) for the file `source`. Its `_context`
+/// names the file, the instructions the run gets (`fuel`, [`Limits::run_fuel`]) and its time budget
+/// in milliseconds (`timeMs`), as an export's does.
 pub fn run(plugin: &Plugin, file: &[u8], params: &Value, source: Source) -> Result<Imported> {
     run_as(plugin, file, params, source, Mode::Import)
 }
@@ -246,9 +248,13 @@ pub fn run_as(plugin: &Plugin, file: &[u8], params: &Value, source: Source, mode
         return Err(too_large());
     }
     let mut params = Value::Object(m.resolve_params(params)?);
-    params["_context"] = json!({"mode": mode.name(), "extension": source.extension, "name": source.name});
+    let limits = limits(plugin);
+    params["_context"] = json!({
+        "mode": mode.name(), "extension": source.extension, "name": source.name,
+        "fuel": limits.run_fuel(file.len()), "timeMs": limits.wall_time_ms,
+    });
     let params = serde_json::to_vec(&params).map_err(|e| Error::Params(e.to_string()))?;
-    decode_with(&plugin.run_limited(file, &params, &limits(plugin))?, &m.output_kinds())
+    decode_with(&plugin.run_limited(file, &params, &limits)?, &m.output_kinds())
 }
 
 /// An importer's output: `{"objects": [...], "warnings"?: ["…"]}`, or `{"error": "…"}` to decline
