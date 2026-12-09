@@ -1026,7 +1026,7 @@ mod tests {
             items: vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))],
             ..Default::default()
         };
-        let node = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(rect), appearance);
+        let node = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(rect), appearance);
         let id = node.id;
         doc.insert(Some(layer), 0, node).unwrap();
         id

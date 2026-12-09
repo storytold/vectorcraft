@@ -35,13 +35,13 @@ use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::{NumberField, TextField};
+use craft_geom::{Point, Rect};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::{LAYER_COLORS, LayerColor, VIDEO_PIXEL_ASPECT_RANGE};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::newdoc::DocSettings;
-use vectorcraft_geom::{Point, Rect};
 
 use crate::VectorcraftApp;
 use crate::panels::artboards::{FILLS, fill_colors};
@@ -457,7 +457,7 @@ fn place_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue, s: &Setup, (was, w0, h0
         }
     });
     v.reference = refi;
-    let (r, at) = (v.placed(), vectorcraft_geom::reference_point(v.placed(), refi));
+    let (r, at) = (v.placed(), craft_geom::reference_point(v.placed(), refi));
     if let Some(typed) = length_row(ui, tl!("X:"), "x", at.x - s.origin.x, lengths) {
         v.x = artboard_rect(r, refi, Some(typed + s.origin.x), None, None, None, false).x0;
     }
@@ -825,7 +825,7 @@ mod tests {
             assert_eq!(pending.size_choice, Some(ArtboardSizeChoice::Orientation(true)));
             panel.click_role(label, Role::SPIN_BUTTON);
             panel.key(Key::A, Modifiers::COMMAND);
-            panel.type_text(typed);
+            panel.type_text(&crate::tests::regional_text(typed));
             assert_eq!(actual_value(&panel), pending, "typing must not discard the pending orientation or reference-point policy");
             panel.key(Key::Escape, Modifiers::NONE);
             assert!(!is_open(&panel.app()), "Escape discards the modal for {label}");
@@ -875,7 +875,7 @@ mod tests {
             panel.frame();
             panel.click_role(label, Role::SPIN_BUTTON);
             panel.key(Key::A, Modifiers::COMMAND);
-            panel.type_text(typed);
+            panel.type_text(&crate::tests::regional_text(typed));
             if blur {
                 panel.key(Key::Tab, Modifiers::NONE);
             }

@@ -272,7 +272,7 @@ fn a_password_protected_pdf_asks_for_its_password() {
 }
 
 /// The placed object: its kind (clip group or not) and bounds.
-fn placed(app: &VectorcraftApp) -> (bool, vectorcraft_geom::Rect) {
+fn placed(app: &VectorcraftApp) -> (bool, craft_geom::Rect) {
     let st = app.session.active().unwrap();
     let n = st.doc.node(st.selection.objects[0]).unwrap();
     let NodeKind::Group { clip, .. } = n.kind else { panic!("{:?}", n.kind) };
@@ -321,7 +321,7 @@ fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
     let (clip, b) = placed(&app);
     assert!(clip, "clipped to the art box");
     assert_eq!((b.width(), b.height()), (50.0, 60.0));
-    assert_eq!(b.center(), vectorcraft_geom::Point::new(100.0, 120.0), "where `at` asked");
+    assert_eq!(b.center(), craft_geom::Point::new(100.0, 120.0), "where `at` asked");
     assert_eq!(app.session.clipboard, clipboard, "the clipboard is untouched");
     assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
     // With a page, no dialog; Bounding Box places the art itself.
@@ -381,16 +381,22 @@ fn two_pages(editing_data: bool, password: Option<&str>) -> Vec<u8> {
 
 /// Two 100 pt pages and, on the first, editing data with two artboards to match and a layer of its
 /// own, which draws the square the first page draws.
-fn two_pages_with_a_layer_in_the_editing_data(layer: &str) -> Vec<u8> {
+fn two_pages_with_a_layer_in_the_editing_data(layer: &str, with_trim_box: bool) -> Vec<u8> {
     let point = |x: i32, y: i32, n: u8| format!("%_{x} {y} /RealPointRelToROrigin\n%_ (PositionPoint{n}) ,\n");
     let board = |top: i32| format!("%_/Dictionary :\n{}{}%_; ,\n", point(0, top, 1), point(100, top - 100, 2));
     let boards = format!("%_/Document :\n%_/Dictionary :\n%_/Array :\n{}{}%_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n", board(100), board(-50));
     let art = format!("0 0 0 1 k\n{}f\n", ai::rect(10.0, 10.0, 30.0, 30.0));
     let data = ai::editing_data(100.0, 100.0, &format!("{boards}{}", ai::layer(layer, &art)));
-    let mut first = PdfPage::new(100.0, 100.0, "0 0 0 1 k 10 10 20 20 re f");
+    let page = |content| {
+        let edge = if with_trim_box { 120.0 } else { 100.0 };
+        let mut page = PdfPage::new(edge, edge, content);
+        page.trim = with_trim_box.then_some([10.0, 10.0, 110.0, 110.0]);
+        page
+    };
+    let mut first = page("0 0 0 1 k 10 10 20 20 re f");
     first.entries = format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(2));
     let stream = format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
-    pdf_with(&[first, PdfPage::new(100.0, 100.0, "")], &[&stream], None)
+    pdf_with(&[first, page("")], &[&stream], None)
 }
 
 /// #6135: the editing data of a `.ai` holds every artboard, so opening one asks nothing, opens
@@ -398,7 +404,7 @@ fn two_pages_with_a_layer_in_the_editing_data(layer: &str) -> Vec<u8> {
 #[test]
 fn opening_an_ai_with_editing_data_reads_it_without_asking() {
     let mut app = app();
-    let bytes = two_pages_with_a_layer_in_the_editing_data("Only in the editing data");
+    let bytes = two_pages_with_a_layer_in_the_editing_data("Only in the editing data", false);
     io::open_bytes(&mut app, "two.ai", &bytes, Some("/tmp/two.ai".into())).unwrap();
     assert!(!is_open(&app), "no Import PDF dialog");
     assert_eq!(app.session.documents().len(), 2);
@@ -434,6 +440,17 @@ fn opening_a_pdf_with_editing_data_keeps_its_trim_boxes_unless_a_box_is_picked()
     set(&mut app, "cropTo", json!("crop"));
     confirm(&mut app).unwrap();
     assert_eq!(artboard_widths(&app), [100.0, 200.0], "an explicit crop box");
+
+    let bytes = two_pages_with_a_layer_in_the_editing_data("An editable layer", true);
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "readable.pdf", &bytes, None, None));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [100.0, 100.0], "the trim boxes match the artboards in the editing data");
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "readable.pdf", &bytes, None, None));
+    set(&mut app, "cropTo", json!("crop"));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [120.0, 120.0], "the crop boxes override the artboards in the editing data");
 
     let mut app = self::app();
     assert!(import_pdf::offer(&mut app, "locked.pdf", &trimmed(Some("pw")), None, None));
@@ -553,7 +570,7 @@ fn a_pdf_opened_without_the_dialog_takes_the_pdf_text_preference() {
     io::open_document(&mut app, "one.pdf", &one, None, &json!({"textAs": "text"})).unwrap();
     opened(&mut app);
     assert_eq!(type_objects(&app), 1, "an open that gives textAs keeps it");
-    let p = import_pdf::with_preferred_text_as(&app, "one.ai", &one, &serde_json::Value::Null);
+    let p = import_pdf::with_preferred_text_as(&app, "one.ai", &one, serde_json::Value::Null);
     assert!(p.is_null(), "a .ai file opens as it says: {p}");
     // In the dialog too, a .ai file starts from Editable, and its choice is not kept for PDFs.
     assert!(import_pdf::offer(&mut app, "two.ai", &two_pages(false, None), None, None));

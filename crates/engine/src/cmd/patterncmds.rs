@@ -12,12 +12,12 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
 use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
-use vectorcraft_geom::{Point, Rect};
 
 use super::brushsym::frame_marker;
 use super::edit::{outermost, selected_roots};
@@ -524,10 +524,10 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "no artwork"));
     }
     let unpainted = vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 1.0);
-    let marker = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(def.tile), unpainted);
+    let marker = Node::path(NodeId(0), craft_geom::shapes::rectangle(def.tile), unpainted);
     let mut art = Node::group(NodeId(0), std::iter::once(Arc::new(marker)).chain(def.art.iter().cloned()).collect());
     if let Some(r) = art.geometric_bounds_with(&d.symbol_boxes()) {
-        art.transform(vectorcraft_geom::Affine::translate(at - r.center()), false);
+        art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
     let parent = s.doc()?.target_parent()?;
     let id = s.edit("Place Pattern Art", |d, sel| {

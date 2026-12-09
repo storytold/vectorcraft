@@ -195,7 +195,7 @@ impl Mac {
 
     /// Where the document's point (`x`, `y`) is on the screen.
     fn on_canvas(&self, x: f64, y: f64) -> Pos2 {
-        self.app.canvas_view().expect("the canvas was shown").to_screen(vectorcraft_geom::Point::new(x, y))
+        self.app.canvas_view().expect("the canvas was shown").to_screen(craft_geom::Point::new(x, y))
     }
 
     /// The canvas's rectangle on the screen.
@@ -420,7 +420,7 @@ fn the_font_menu_preview_reads_the_menus_when_it_ends() {
         m.app.run("select.none", json!({})).unwrap();
         m.app.run("text.create", json!({"x": 50, "y": 50, "text": "Hi"})).unwrap();
         m.frame(vec![]);
-        let shows = |font: &'static str| move |app: &mut VectorcraftApp| apply_preview(app, owner, Preview::Shows(font.into()));
+        let shows = |font: &'static str| move |app: &mut VectorcraftApp| apply_preview(app, owner, Preview::Shows(font.into()), None);
         assert_eq!(read(m, &shows("Source Serif 4")), 1, "the menus were read as the preview began");
         let between = read(m, &shows("Source Sans 3")) + read(m, &shows("Inter"));
         let ended = read(m, &|app| end_previews(app, &[owner]));

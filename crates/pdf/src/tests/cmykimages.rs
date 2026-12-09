@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Name, Object, Stream};
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::cms::{self, DEVICE_CMYK, GENERIC_CMYK, SRGB};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 
 use crate::*;
 
@@ -329,6 +329,56 @@ fn masked_cmyk_images_keep_their_inks_and_carry_the_mask_as_an_opacity_mask() {
     )
     .unwrap();
     assert!(masked(&r.document)[0].1.is_none());
+}
+
+/// A masked CMYK image drawn twice, at two sizes, carries its opacity mask both times: the same
+/// mask image, fitted to each drawing. Drawn twice with a mask that hides nothing, it has no mask
+/// either time.
+#[test]
+fn a_masked_cmyk_image_drawn_twice_keeps_its_mask_both_times() {
+    let z = |data: &[u8]| crate::output::deflate(data).unwrap();
+    let file = |mask: &[u8]| {
+        let content = "q 50 0 0 50 10 10 cm /Im0 Do Q q 30 0 0 20 100 40 cm /Im0 Do Q";
+        pdf_of(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream("", content.as_bytes()),
+            stream(
+                &format!("/Type /XObject /Subtype /Image {}", cmyk_dict(2, 2, "/SMask 6 0 R /Filter /FlateDecode")),
+                &z(&flat([0, 102, 255, 0], 4)),
+            ),
+            stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", mask),
+        ])
+    };
+    let images = |d: &Document| {
+        let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!() };
+        children.iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).cloned().collect::<Vec<_>>()
+    };
+    let r = import_with_report(&file(&[255, 128, 255, 128]), &ImportOptions::default()).unwrap();
+    let drawn = images(&r.document);
+    assert_eq!(drawn.len(), 2);
+    let mut keys = vec![];
+    for n in &drawn {
+        let mask = n.extras().mask.as_ref().expect("an opacity mask on each drawing");
+        let NodeKind::Image(a) = &mask.art.kind else { panic!("mask art is an image: {:?}", mask.art.kind) };
+        assert_eq!((a.width, a.height), (2, 2));
+        assert!(near(n.geometric_bounds(), mask.art.geometric_bounds()), "{:?} {:?}", n.geometric_bounds(), mask.art.geometric_bounds());
+        keys.push(a.key.clone());
+    }
+    assert_eq!(keys[0], keys[1], "one mask image");
+    assert!(drawn[0].geometric_bounds() != drawn[1].geometric_bounds(), "two sizes");
+    let r = import_with_report(&file(&[255; 4]), &ImportOptions::default()).unwrap();
+    let drawn = images(&r.document);
+    assert_eq!(drawn.len(), 2);
+    assert!(drawn.iter().all(|n| n.extras().mask.is_none()), "a mask that hides nothing adds none, either time");
+}
+
+fn near(a: Option<Rect>, b: Option<Rect>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6),
+        _ => false,
+    }
 }
 
 /// Every image blob a document's art uses (mask art included).

@@ -1,9 +1,9 @@
 //! Freeform gradients through commands: the first application (M3.81), transforms and warps, and
 //! the point and line commands (M3.82).
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Freeform, GradientKind, GradientPaint, Paint};
-use vectorcraft_geom::Point;
 
 use crate::*;
 
@@ -143,7 +143,7 @@ fn transforms_and_warps_move_the_points() {
     let before = points(&s, id);
     run(&mut s, "object.move", json!({"dx": 10, "dy": 5}));
     let moved = points(&s, id);
-    assert!(before.points.iter().zip(&moved.points).all(|(a, b)| close(b.at, a.at + vectorcraft_geom::Vec2::new(10.0, 5.0))));
+    assert!(before.points.iter().zip(&moved.points).all(|(a, b)| close(b.at, a.at + craft_geom::Vec2::new(10.0, 5.0))));
     run(&mut s, "object.rotate", json!({"angle": 90, "origin": [160, 155]}));
     let turned = points(&s, id);
     // The y-down document turns (x, y) about the origin to (x', y') = (160 + (y − 155), 155 − (x − 160)).
@@ -221,6 +221,69 @@ fn add_set_and_delete_points() {
     assert!(e.contains("at least one"), "{e}");
     let e = s.execute("paint.freeform.setPoint", &json!({"index": 5, "color": "#000000"})).unwrap_err().to_string();
     assert!(e.contains("no point 5"), "{e}");
+}
+
+/// Undo of a point deleted before the selected point selects the same point again where Undo puts it back, and Redo
+/// selects it where the deletion moved it.
+#[test]
+fn undo_and_redo_of_a_deleted_point_keep_the_selected_point() {
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [150, 150]}));
+    let selected_at = |s: &Session| s.selected_freeform_point().map(|i| points(s, id).points[i].at);
+    assert_eq!(selected_at(&s), Some(Point::new(150.0, 150.0)), "the new point is selected");
+    run(&mut s, "paint.freeform.deletePoint", json!({"index": 0}));
+    assert_eq!(selected_at(&s), Some(Point::new(150.0, 150.0)), "the point stays selected after an earlier one goes");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(selected_at(&s), Some(Point::new(150.0, 150.0)), "undo keeps the point selected");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(selected_at(&s), Some(Point::new(150.0, 150.0)), "redo keeps the point selected");
+}
+
+/// Canceling an undo group that deleted a point before the selected point selects that point again where the cancel
+/// puts it back.
+#[test]
+fn a_canceled_undo_group_keeps_the_selected_point() {
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [150, 150]}));
+    let selected_at = |s: &Session| s.selected_freeform_point().map(|i| points(s, id).points[i].at);
+    s.begin_undo_group();
+    run(&mut s, "paint.freeform.deletePoint", json!({"index": 0}));
+    assert_eq!(selected_at(&s), Some(Point::new(150.0, 150.0)), "the point stays selected after an earlier one goes");
+    s.end_undo_group(true);
+    assert_eq!(selected_at(&s), Some(Point::new(150.0, 150.0)), "the cancel keeps the point selected");
+}
+
+/// Undo of a Selection-tool move rebased after deleting an earlier freeform point keeps the selected point
+/// at its new index; undoing the deletion puts its original index back.
+#[test]
+fn undo_of_a_rebased_move_keeps_the_selected_freeform_point() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for real_time in [true, false] {
+        let (mut s, id) = freeform_rect();
+        s.prefs.real_time_drawing = real_time;
+        let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+        s.select_tool("selection", v).unwrap();
+        let index = run(&mut s, "paint.freeform.addPoint", json!({"at": [150, 150]}))["index"].as_u64().unwrap() as usize;
+        let before = points(&s, id);
+        s.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 120.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 150.0), v).unwrap();
+        run(&mut s, "paint.freeform.deletePoint", json!({"index": 0}));
+        s.pointer(&PointerEvent::new(PointerKind::Up, 170.0, 150.0), v).unwrap();
+        let moved = points(&s, id);
+        assert_eq!(s.selected_freeform_point(), Some(index - 1));
+        assert!(close(moved.points[index - 1].at, Point::new(200.0, 180.0)), "the drag moves the selected point with its object");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(points(&s, id).points.len(), before.points.len() - 1, "the deletion stays after undoing the move");
+        assert_eq!(s.selected_freeform_point(), Some(index - 1), "the move's baseline keeps the deletion's selected index");
+        assert!(close(points(&s, id).points[index - 1].at, before.points[index].at));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(points(&s, id), before);
+        assert_eq!(s.selected_freeform_point(), Some(index));
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(points(&s, id), moved);
+        assert_eq!(s.selected_freeform_point(), Some(index - 1));
+    }
 }
 
 #[test]
