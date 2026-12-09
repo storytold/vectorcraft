@@ -24,6 +24,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod mac {
+    use std::os::unix::fs::MetadataExt as _;
     use std::process::ExitCode;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -47,6 +48,12 @@ mod mac {
             eprintln!("ql_probe: not a path: {file} or {out}");
             return ExitCode::from(2);
         };
+        if matches!((std::fs::metadata(file), std::fs::metadata(out)), (Ok(src), Ok(dst))
+            if (src.dev(), src.ino()) == (dst.dev(), dst.ino()))
+        {
+            eprintln!("ql_probe: the output path identifies the source document");
+            return ExitCode::from(2);
+        }
         let _ = std::fs::remove_file(out);
         // SAFETY: plain object creation; the request asks for a thumbnail only (no icon).
         let request = unsafe {

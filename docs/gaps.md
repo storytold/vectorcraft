@@ -1365,4 +1365,4 @@ Ordinary Save and Save As keep EPS as EPS, with the chosen page frame, transpare
 
 > **Historical Swatches proof (2026-11-15):** Item context menus were implemented and covered by headless tests; all 13 CI gates passed on the integration tested then, including the updated panel-view harness. This is not validation of the current merge; parity scores and estimates are unchanged.
 
-**2026-12-09 · macOS Quick Look** — Finder uses the embedded PNG for `.vectorcraft` and legacy `.drawcraft` thumbnails and Space-bar previews when the file has a valid preview (#663). [Packaging and verification](../packaging/macos/quicklook/README.md).
+**2026-12-09 · macOS Quick Look** — Finder uses the embedded PNG for `.vectorcraft` and legacy `.drawcraft` thumbnails, and for Space-bar previews on macOS 12 or later (#663). Files without a valid preview or past the Quick Look read limits, including the 512 MiB file cap, show the document icon. [Packaging and verification](../packaging/macos/quicklook/README.md).

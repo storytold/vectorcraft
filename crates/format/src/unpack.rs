@@ -92,10 +92,11 @@ impl<'a> Unpacked<'a> {
         if !is_compressed(bytes) && caps.json < ReadCaps::default().json && split_tail(bytes).0.len() as u64 > caps.json {
             return Err(FormatError::TooBig);
         }
-        // A file unpacked whole: within what the JSON and the entries may have together.
-        let whole = MAX_UNPACKED.min(caps.json.saturating_add(caps.blobs));
-        let (json, tail) = Self::split(bytes, caps.json, whole)?;
         let capped = caps != ReadCaps::default();
+        // Without a recognized marker, the data may all be JSON. Its cap must hold even
+        // when the blob budget is larger. Ordinary document loads keep their existing limit.
+        let whole = if capped { MAX_UNPACKED.min(caps.json) } else { MAX_UNPACKED };
+        let (json, tail) = Self::split(bytes, caps.json, whole)?;
         let work = if capped { caps.blobs } else { MAX_WORK };
         Ok(Self { json, tail, max_blobs: caps.blobs, max_work: work, capped })
     }
@@ -338,6 +339,15 @@ mod tests {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(bytes).unwrap();
         gz.finish().unwrap()
+    }
+
+    #[test]
+    fn a_capped_read_limits_unpacked_bytes_without_a_valid_marker() {
+        let mut decoded = b"{\0".to_vec();
+        decoded.resize(4096, b' ');
+        let file = gzip(&decoded);
+        let caps = ReadCaps { json: 128, blobs: 8192 };
+        assert!(matches!(Unpacked::open(&file, caps), Err(FormatError::TooBig)));
     }
 
     /// #1699: reading a streamed file's entries unpacks a bounded number of bytes, whatever

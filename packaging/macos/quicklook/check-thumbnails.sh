@@ -31,6 +31,14 @@ LOG="$OUT/qlmanage.txt"
 GOOD=(with-preview.vectorcraft compressed.vectorcraft legacy.drawcraft large.vectorcraft)
 BAD=(no-preview.vectorcraft too-new.vectorcraft corrupt.vectorcraft garbage.vectorcraft bomb.vectorcraft)
 
+# A missing file is a test setup error, even if the probe would refuse it.
+for fixture in "${GOOD[@]}" "${BAD[@]}"; do
+  if [[ ! -f "$DOCS/$fixture" ]]; then
+    echo "Missing Quick Look fixture: $DOCS/$fixture" >&2
+    exit 1
+  fi
+done
+
 # Run "$@" for at most $1 seconds of wall-clock time; 124 when it had to be killed.
 within() {
   local secs="$1" pid deadline
@@ -116,10 +124,11 @@ def chunk(kind, data):
 open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 PY
 mkdir -p "$OUT/control"
+rm -f -- "$OUT/control/control.png.png" || exit 1
 echo "== qlmanage -t -s 512 control.png" >>"$LOG"
 within "$TIMEOUT" qlmanage -t -s 512 -o "$OUT/control" "$OUT/control.png"
 control=$?
-if [[ "$control" = 124 || ! -s "$OUT/control/control.png.png" ]]; then
+if [[ "$control" != 0 || ! -s "$OUT/control/control.png.png" ]]; then
   echo "qlmanage -t made no thumbnail of a plain PNG (the control, exit $control)"
   failed=1
 else

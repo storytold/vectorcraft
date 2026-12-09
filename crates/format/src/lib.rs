@@ -917,7 +917,25 @@ pub fn preview_checked_within(bytes: &[u8], caps: ReadCaps) -> Result<Option<Vec
     }
     let caps = caps.within_defaults();
     let file = unpack::Unpacked::open(bytes, caps)?;
-    let head: Checked = serde_json::from_slice(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
+    let json = file.json();
+    let invalid = |e: serde_json::Error| FormatError::NotVectorcraft(e.to_string());
+    if json.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
+        // The native array layout stores the document at index 2 and carries no preview.
+        #[derive(serde::Deserialize)]
+        struct ArrayHead {
+            format: String,
+            version: u32,
+            _document: IgnoredAny,
+            #[serde(default)]
+            _images: Option<IgnoredAny>,
+            #[serde(default)]
+            _profiles: Option<IgnoredAny>,
+        }
+        let head: ArrayHead = serde_json::from_slice(json).map_err(invalid)?;
+        craft_vectorcraft_format::check(&head.format, head.version)?;
+        return Ok(None);
+    }
+    let head: Checked = serde_json::from_slice(json).map_err(invalid)?;
     craft_vectorcraft_format::check(&head.format, head.version)?;
     let Some(img) = head.preview else { return Ok(None) };
     let png = match img.blob {
@@ -985,6 +1003,19 @@ mod tests {
         let whole = save_with(&d, &o).unwrap();
         let cut = &whole[..whole.len() - 50];
         assert!(preview_checked(cut).is_err());
+    }
+
+    #[test]
+    fn checked_preview_accepts_native_array_envelopes_without_a_preview() {
+        let document = serde_json::to_value(Document::new(10.0, 10.0)).unwrap();
+        let file = serde_json::json!(["vectorcraft", 3, document, {}, {}]);
+        let bytes = serde_json::to_vec(&file).unwrap();
+        assert!(load(&bytes).is_ok());
+        assert_eq!(preview_checked(&bytes).unwrap(), None);
+
+        let newer = serde_json::json!(["vectorcraft", 99, document]);
+        let bytes = serde_json::to_vec(&newer).unwrap();
+        assert!(matches!(preview_checked(&bytes), Err(FormatError::TooNew(99))));
     }
 
     /// A v4 file whose preview is kept after the JSON (as another writer may keep it): `d` saved
