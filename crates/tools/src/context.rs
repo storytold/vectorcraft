@@ -1,4 +1,4 @@
-use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, select, xform};
+use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, guides, select, xform};
 
 /// Which objects a Selection-tool marquee reaches before E reverses its rule for this drag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -359,6 +359,9 @@ pub struct ToolContext<'a> {
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
+    /// Smart Guides → Snapping Scope: the art whose anchors, edges, centres, gaps and glyphs give
+    /// snap targets ([`Self::snap_art`]); the whole document by default.
+    pub snap_scope: guides::SnapScope,
     /// Smart Guides → Snapping Tolerance (screen pixels): how near a smart guide target pulls the
     /// pointer, a dragged edge or a drawn point.
     pub snapping_tolerance: f64,
@@ -382,6 +385,14 @@ pub struct ToolContext<'a> {
     /// which each preview of the interaction replaces the document with before it applies. None
     /// outside an interaction.
     pub interaction_doc: Option<&'a Document>,
+}
+
+impl<'a> ToolContext<'a> {
+    /// The art snap targets are gathered from: the document, limited as Smart Guides › Snapping
+    /// Scope asks ([`Self::snap_scope`]).
+    pub fn snap_art(&self) -> guides::SnapArt<'a> {
+        guides::SnapArt { doc: self.doc, scope: self.snap_scope }
+    }
 }
 
 impl ToolContext<'_> {
