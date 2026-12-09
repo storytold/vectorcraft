@@ -93,11 +93,7 @@ impl Writer<'_> {
             href.clone()
         } else {
             // An opaque image's darkness and its own alpha; another image's coverage, its alpha.
-            let read = if opaque {
-                blob.darkness_and_alpha()
-            } else {
-                blob.coverage().map(|(w, h, cover)| (w, h, cover, None))
-            };
+            let read = if opaque { blob.darkness_and_alpha() } else { blob.coverage().map(|(w, h, cover)| (w, h, cover, None)) };
             let Some((width, height, coverage, own_alpha)) = read else {
                 self.warn(UNDECODED);
                 return;

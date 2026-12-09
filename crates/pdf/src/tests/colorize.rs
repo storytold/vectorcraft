@@ -882,6 +882,7 @@ fn an_opaque_colorized_image_keeps_the_alpha_of_its_own_pixels() {
     let file = Pdf::new(Arc::new(out)).unwrap();
     let masks: Vec<Vec<u8>> = file
         .objects()
+        .into_iter()
         .filter_map(|o| match o {
             Object::Stream(s) => s.dict().get::<Stream<'_>>(b"SMask").map(|m| m.decoded().unwrap().into_owned()),
             _ => None,

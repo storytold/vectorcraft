@@ -240,8 +240,7 @@ pub(crate) fn mesh_warp_image_with(
     }
     // A grayscale image's fill color colorizes each piece, overprinting and opaque as the image's
     // does; the group of pieces takes none.
-    let (colorize, colorize_overprint, colorize_opaque) =
-        (n.extras().colorize.clone(), n.extras().colorize_overprint, n.extras().colorize_opaque);
+    let (colorize, colorize_overprint, colorize_opaque) = (n.extras().colorize.clone(), n.extras().colorize_overprint, n.extras().colorize_opaque);
     // Each piece shows what the image shows: its color mask's masked pixels.
     let color_mask = n.extras().color_mask.clone();
     let (pw, ph) = (im.width as f64, im.height as f64);

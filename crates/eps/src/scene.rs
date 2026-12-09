@@ -2053,19 +2053,7 @@ impl<'a> Scene<'a> {
     /// With `opaque` the samples are the pixels' darkness, never a stencil, and a white pixel is
     /// paper; only the pixels its own alpha makes clear are clear.
     fn encode_colorized(&mut self, blob: Option<&ImageBlob>, paint: &Paint, pass: Option<&InkPass>, opaque: bool) -> Option<ImageCode> {
-        let read = if opaque {
-            blob.and_then(ImageBlob::darkness_and_alpha).map(|(w, h, dark, alpha)| {
-                // Over white: a partly transparent pixel lays its tint as much as it is opaque.
-                let coverage = match &alpha {
-                    Some(a) => dark.iter().zip(a).map(|(&d, &a)| ((u32::from(d) * u32::from(a) + 127) / 255) as u8).collect(),
-                    None => dark,
-                };
-                (w, h, coverage, alpha)
-            })
-        } else {
-            blob.and_then(ImageBlob::coverage).map(|(w, h, coverage)| (w, h, coverage, None))
-        };
-        let Some((w, h, coverage, alpha)) = read else {
+        let Some((w, h, coverage, alpha)) = blob.and_then(|b| colorized_coverage(b, opaque)) else {
             self.warn(UNDECODED);
             return None;
         };
@@ -2075,15 +2063,11 @@ impl<'a> Scene<'a> {
         }
         let Paint::Solid { color, swatch, tint } = paint else { return None };
         let ink = self.solid(color, swatch.as_deref(), *tint);
-        // A clear pixel: no coverage, or for an opaque image no alpha.
-        let is_clear = |i: usize| if opaque { alpha.as_ref().is_some_and(|a| a.get(i) == Some(&0)) } else { coverage.get(i) == Some(&0) };
-        let binary = !opaque && coverage.iter().all(|&v| v == 0 || v == 255);
-        let clear = (0..coverage.len()).any(is_clear);
-        let partly = match &alpha {
-            _ if !opaque => coverage.iter().any(|&v| v > 0 && v < 255),
-            Some(a) => a.iter().any(|&v| v > 0 && v < 255),
-            None => false,
-        };
+        // How opaque each pixel is: its coverage, or for an opaque image its own alpha (`None`:
+        // every pixel is opaque).
+        let shown = if opaque { alpha.as_deref() } else { Some(coverage.as_slice()) };
+        let is_clear = |i: usize| shown.is_some_and(|a| a.get(i) == Some(&0));
+        let (binary, clear, partly) = pixel_kinds(&coverage, shown, opaque);
         if partly {
             self.warn(IMAGE_PARTLY);
         }
@@ -2344,6 +2328,32 @@ impl<'a> Scene<'a> {
         }
         Some(image_code(prelude, dict, filter, "image", encoded))
     }
+}
+
+/// How much of its color each pixel of colorized image `blob` shows, with the width and the
+/// height, and with `opaque` the pixels' own alpha (`None` when every pixel is opaque). An opaque
+/// image's coverage is its darkness over white: a partly transparent pixel lays its tint as much as
+/// it is opaque. Another image's coverage is also its alpha, so it has none of its own.
+fn colorized_coverage(blob: &ImageBlob, opaque: bool) -> Option<vectorcraft_doc::DarknessAndAlpha> {
+    if !opaque {
+        return blob.coverage().map(|(w, h, coverage)| (w, h, coverage, None));
+    }
+    let (w, h, dark, alpha) = blob.darkness_and_alpha()?;
+    let coverage = match &alpha {
+        Some(a) => dark.iter().zip(a).map(|(&d, &a)| ((u32::from(d) * u32::from(a) + 127) / 255) as u8).collect(),
+        None => dark,
+    };
+    Some((w, h, coverage, alpha))
+}
+
+/// Whether colorized image coverage `coverage` is a stencil (all covered or not, never for an
+/// `opaque` image), and whether `shown`, how opaque its pixels are, has clear pixels and partly
+/// clear ones.
+fn pixel_kinds(coverage: &[u8], shown: Option<&[u8]>, opaque: bool) -> (bool, bool, bool) {
+    let binary = !opaque && coverage.iter().all(|&v| v == 0 || v == 255);
+    let clear = shown.is_some_and(|a| a.contains(&0));
+    let partly = shown.is_some_and(|a| a.iter().any(|&v| v > 0 && v < 255));
+    (binary, clear, partly)
 }
 
 /// An image of `prelude`, `dict`, `filter` and `op` (see [`ImageCode`]) with compressed samples
