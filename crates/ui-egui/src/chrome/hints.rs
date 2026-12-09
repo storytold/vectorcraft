@@ -134,7 +134,7 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Alt+Drag", true),
             (" to change one side  |  ", false),
             ("Alt+Shift+Click", true),
-            (" to add a width marker  |  ", false),
+            (" to add a width point  |  ", false),
             ("Shift+Click", true),
             (" to select more points  |  ", false),
             ("Double-click", true),
