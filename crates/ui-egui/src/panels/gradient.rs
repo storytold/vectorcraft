@@ -156,6 +156,7 @@ pub(crate) fn end_removed_ramp(app: &mut VectorcraftApp, removed: &[GestureId]) 
         && let Some(ramp) = app.ui.gradient_panel.ramp.take()
     {
         app.ui.gradient_panel.begun = None;
+        app.ui.gradient_panel.previewed = None;
         if ramp.committed_on_removal
             && app.session.gradient_owner() == ramp.owner
             && ramp.selection_watch.count() == ramp.selections
