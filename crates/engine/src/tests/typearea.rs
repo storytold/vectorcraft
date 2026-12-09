@@ -759,6 +759,27 @@ fn corner_drag_replaces_stale_picks_from_another_frame() {
 }
 
 #[test]
+fn corner_drag_keeps_picks_on_a_frame_without_widgets() {
+    use vectorcraft_tools::corners::CornerWidgets;
+    let mut s = session();
+    let a = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    let b = area(&mut s, 300.0, 40.0, 4.0, 4.0, STORY);
+    sel(&mut s, &[a]);
+    drag(&mut s, "directSelection", Point::new(40.0, 40.0), Point::new(40.0, 40.0));
+    let view = ViewInfo::default();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 300.0, 40.0).with_mods(Mods { shift: true, ..Mods::default() }), view).unwrap();
+    }
+    assert_eq!(s.frame_corner_picks().len(), 2);
+    let st = s.doc().unwrap();
+    let at = CornerWidgets::of(&st.doc, &st.selection, 1.0, true).unwrap().visible().next().unwrap();
+    drag(&mut s, "directSelection", at, at + craft_geom::Vec2::new(20.0, 20.0));
+    let picks = s.frame_corner_picks();
+    assert_eq!(picks.len(), 2);
+    assert!(picks.iter().any(|(id, refs)| *id == b && !refs.is_empty()));
+}
+
+#[test]
 fn rounded_area_frame_keeps_live_corners_through_anchor_moves_and_noops() {
     use vectorcraft_doc::LiveCorners;
     let mut s = session();

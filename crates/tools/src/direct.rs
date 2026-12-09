@@ -2264,10 +2264,10 @@ impl DirectSelectionTool {
     }
     fn release_corner(&mut self, cx: &ToolContext, corner: CornerDrag) -> Vec<Action> {
         self.state = State::Idle;
-        self.corner_frame_before = None;
+        let before = self.corner_frame_before.take().unwrap_or_default();
         if corner.adjusting() {
-            self.frame.clear();
             self.pending_frame_sources = corner.frame_sources();
+            self.frame = before.into_iter().filter(|(id, _)| !self.pending_frame_sources.contains_key(id)).collect();
         } else {
             let frames = corner.frame_anchors(cx.doc);
             self.frame = frames.into_iter().map(|(id, refs)| (id, refs.into_iter().collect())).collect();
