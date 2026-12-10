@@ -248,11 +248,7 @@ fn widgets_measure_no_art_for_objects_of_other_kinds() {
     let others = [big, id("rectangle", true), id("area type", true), id("trace", true)];
     let mut measured = vec![];
     for (name, single, has, f) in SITES {
-        let eligible = if name == "corners of any path" {
-            vec![big, id("rectangle", true), id("area type", true), id("trace", true)]
-        } else {
-            vec![id(has, true)]
-        };
+        let eligible = if name == "corners of any path" { vec![id("rectangle", true), id("area type", true)] } else { vec![id(has, true)] };
         let several: Vec<NodeId> = others.iter().copied().filter(|o| !eligible.contains(o)).collect();
         let mut samples = vec![several];
         if !eligible.contains(&big) {

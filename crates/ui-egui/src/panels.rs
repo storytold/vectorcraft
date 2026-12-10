@@ -463,7 +463,11 @@ pub(crate) fn picked_corners(app: &VectorcraftApp) -> Option<PickedCorners> {
             continue;
         }
         for &k in &corners {
-            radii.push(corner_length(&lc, k));
+            let scale = match &n.kind {
+                NodeKind::Text(t) => t.xf.determinant().abs().sqrt(),
+                _ => 1.0,
+            };
+            radii.push(corner_length(&lc, k) * scale);
             kinds.push(lc.kind(k));
         }
         relative.push(lc.radii_relative());

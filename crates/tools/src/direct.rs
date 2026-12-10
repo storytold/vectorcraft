@@ -340,6 +340,8 @@ pub struct DirectSelectionTool {
     frame_revision: (u64, u64),
     /// Source points to remap only after a deferred preview has been committed.
     pending_frame_sources: BTreeMap<NodeId, BTreeSet<usize>>,
+    /// Drawn-to-source layout at the press, preserving exact picks until topology changes.
+    frame_layouts: BTreeMap<NodeId, Vec<Vec<usize>>>,
     /// Valid frame picks at the start of a corner interaction, restored if Escape cancels it.
     corner_frame_before: Option<BTreeMap<NodeId, BTreeSet<AnchorRef>>>,
     /// The already selected frame anchor the press landed on without Shift: a click (no drag)
@@ -395,6 +397,7 @@ impl DirectSelectionTool {
             frame: BTreeMap::new(),
             frame_revision: (0, 0),
             pending_frame_sources: BTreeMap::new(),
+            frame_layouts: BTreeMap::new(),
             corner_frame_before: None,
             frame_click: None,
             handles: BTreeMap::new(),
@@ -462,9 +465,12 @@ impl DirectSelectionTool {
                 let frame = editable_path(n)?;
                 let sources = match &self.state {
                     State::Handle { id: active, .. } if active == id => self.pending_frame_sources.get(id),
+                    State::TypeArea { corners, .. } => corners.get(id),
                     _ => None,
                 };
-                let v: Vec<AnchorRef> = if let Some(sources) = sources {
+                let live = vectorcraft_doc::LiveCorners::of(n);
+                let layout_changed = live.as_ref().is_some_and(|lc| self.frame_layouts.get(id).is_some_and(|before| before != lc.sources()));
+                let v: Vec<AnchorRef> = if let Some(sources) = sources.filter(|_| layout_changed) {
                     cx.doc
                         .node(*id)
                         .and_then(vectorcraft_doc::LiveCorners::of)
@@ -486,6 +492,18 @@ impl DirectSelectionTool {
             })
             .collect();
         if v.len() == cx.selection.objects.len() { v } else { vec![] }
+    }
+
+    fn remember_frame_layouts(&mut self, cx: &ToolContext) {
+        self.frame_layouts = cx
+            .selection
+            .objects
+            .iter()
+            .filter_map(|id| {
+                let lc = vectorcraft_doc::LiveCorners::of(cx.doc.node(*id)?)?;
+                Some((*id, lc.sources().to_vec()))
+            })
+            .collect();
     }
 
     /// The move an arrow key nudges the selected frame anchors by (General › Keyboard Increment,
@@ -1761,6 +1779,7 @@ impl DirectSelectionTool {
         self.state = if items.is_empty() {
             State::Idle
         } else {
+            self.remember_frame_layouts(cx);
             let corners = frame_source_ids(cx, &items);
             State::TypeArea { items, corners, start: p, began: false }
         };
@@ -1774,6 +1793,7 @@ impl DirectSelectionTool {
     /// on a path's path, of `id`: select the text and get ready to drag `items`.
     fn press_type_area(&mut self, cx: &ToolContext, id: NodeId, items: FrameAnchors, p: Point, shift: bool) -> Vec<Action> {
         self.pending_frame_sources.clear();
+        self.remember_frame_layouts(cx);
         let corners = frame_source_ids(cx, &items);
         self.state = State::TypeArea { items, corners, start: p, began: false };
         if cx.selection.contains(id) {
@@ -2108,6 +2128,7 @@ impl DirectSelectionTool {
         picks: PickedHandles,
     ) -> Vec<Action> {
         if cx.doc.node(id).is_some_and(is_area_type) {
+            self.remember_frame_layouts(cx);
             self.pending_frame_sources = frame_source_ids(cx, &self.frame_anchors(cx));
         }
         let drag = cx.doc.node(id).and_then(|n| match &n.kind {

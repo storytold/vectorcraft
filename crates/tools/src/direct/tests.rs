@@ -3062,6 +3062,10 @@ fn a_frame_handle_edit_remaps_local_picks_after_the_corner_is_uncut() {
     tool.frame_revision = context.revision;
     tool.press_handle(&context, &PointerEvent::new(PointerKind::Down, 0.0, 0.0), Point::ZERO, (id, 0, 2, false), BTreeMap::new());
 
+    assert_eq!(tool.frame_anchors(&context), vec![(id, vec![(0, 2)])], "a handle press keeps the exact drawn anchor");
+    let corners = tool.pending_frame_sources.clone();
+    tool.state = State::TypeArea { items: vec![(id, vec![(0, 2)])], corners, start: Point::ZERO, began: true };
+    assert_eq!(tool.frame_anchors(&context), vec![(id, vec![(0, 2)])], "unchanged anchor previews keep exact picks");
     let selected_source = LiveCorners::of(d.node(id).unwrap()).unwrap().sources()[0][2];
     let node = d.node_mut(id).unwrap();
     let NodeKind::Text(text) = &mut node.kind else { panic!("area frame fixture") };
@@ -3072,10 +3076,11 @@ fn a_frame_handle_edit_remaps_local_picks_after_the_corner_is_uncut() {
         *frame = path;
     }
     let context = cx(&d, &selection, &p);
-    tool.notify(&context, FRAME_PICKED);
     let live = LiveCorners::of(d.node(id).unwrap()).unwrap();
     let expected: BTreeSet<_> =
         live.sources()[0].iter().enumerate().filter_map(|(ai, source)| (*source == selected_source).then_some((0, ai))).collect();
+    assert_eq!(tool.frame_anchors(&context), vec![(id, expected.iter().copied().collect())], "anchor previews remap changed topology");
+    tool.notify(&context, FRAME_PICKED);
     assert_eq!(tool.frame.get(&id), Some(&expected));
 }
 

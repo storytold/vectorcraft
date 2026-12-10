@@ -9757,7 +9757,7 @@ edit that would put it past the canvas is refused; the document does not change.
 selected whole, with no direct-selected anchors, so the arrow keys and `path.moveAnchors` move the whole type. The
 Scissors tool does not cut type on a path.
 These anchor commands also edit selected area text frames in document space. The Pen adds a point on an edge
-and removes a point at an anchor. Each contour keeps at least three anchors. Area frames also accept corner radii through object.setLiveShape with radius and optional corners. Direct Selection displays draggable corner widgets, with a radius readout during the drag. Corner settings are saved with the text frame. Direct Selection drags the anchors
+and removes a point at an anchor. Anchor removal cannot reduce a contour below three anchors; existing smaller contours can retain their prior geometry. Area frames also accept corner radii through object.setLiveShape with radius and optional corners. Direct Selection displays draggable corner widgets, with a radius readout during the drag. Corner settings are saved with the text frame. Direct Selection drags the anchors
 and their direction handles, and the text wraps inside the edited contour during the drag.
 On a path with Live Corners that store a radius (rounded, or straightened by an earlier move), `path.moveAnchor` and
 `path.moveAnchors` (and the arrow keys) move the uncut corner

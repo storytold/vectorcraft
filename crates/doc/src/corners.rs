@@ -423,7 +423,7 @@ fn uneven_rectangle(live: &LiveShape) -> bool {
     ((a * a + b * b) - (c * c + d * d)).abs() > 1e-9 * scale || (a * c + b * d).abs() > 1e-9 * scale
 }
 
-/// Change the anchors of the uncut outline of a path with cut Live Corners and cut the corners
+/// Change the anchors of the uncut outline of a path with stored Live Corners and cut the corners
 /// again. `edit` gets the outline in document space and returns, for each of its anchors after
 /// the change, the index of the anchor before the change it is (`None` for an anchor it added).
 /// Each corner keeps its radius and kind, and an added anchor has none; relative radii keep their
@@ -441,9 +441,6 @@ fn rebuild_corner_outline(
     }
     let (mut base, lengths, kinds, relative) = {
         let lc = LiveCorners::new(path, live.as_deref())?;
-        if !lc.is_cut() {
-            return None;
-        }
         let base = lc.base.transformed(lc.xf);
         let mut radii = lc.radii.clone();
         radii.resize(base.anchor_count(), 0.0);
@@ -576,6 +573,27 @@ mod tests {
 
     fn anchors(v: &[usize]) -> BTreeSet<AnchorRef> {
         v.iter().map(|ai| (0, *ai)).collect()
+    }
+
+    #[test]
+    fn dormant_corner_kinds_survive_topology_edits() {
+        let shape =
+            LiveShape::Rectangle { w: 100.0, h: 50.0, radii: [0.0; 4], kinds: [CornerKind::Chamfer; 4], radii_relative: false, xf: Affine::IDENTITY };
+        let mut path = shape.to_path();
+        let mut live = Some(Box::new(shape));
+        insert_corner_anchor(&mut path, &mut live, 0, 0, 0.5).unwrap();
+        let lc = LiveCorners::new(&path, live.as_deref()).unwrap();
+        assert_eq!(lc.kind(0), CornerKind::Chamfer);
+        assert_eq!(lc.kind(1), CornerKind::Round, "new anchors have the default kind");
+        assert_eq!(lc.kind(2), CornerKind::Chamfer);
+        remove_corner_anchors(&mut path, &mut live, &anchors(&[1]), |sp, gone| {
+            for &ai in gone.iter().rev() {
+                sp.anchors.remove(ai);
+            }
+        })
+        .unwrap();
+        let lc = LiveCorners::new(&path, live.as_deref()).unwrap();
+        assert!((0..4).all(|k| lc.kind(k) == CornerKind::Chamfer));
     }
 
     #[test]
