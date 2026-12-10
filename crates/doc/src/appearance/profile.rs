@@ -88,6 +88,63 @@ impl WidthProfile {
         let spans = p.windows(2).map(|w| total(w[0].1.max(w[1].1), w[0].2.max(w[1].2)));
         p.iter().map(|&(_, l, r)| total(l, r)).chain(spans).fold(0.0, f64::max)
     }
+
+    /// Positions `t` in `[lo, hi]` where the derivative `dw/dt` of the `left` (or right) side of
+    /// this profile equals `target_slope`, plus every interior span boundary in `[lo, hi]`.
+    pub(crate) fn slope_roots(&self, left: bool, lo: f64, hi: f64, target_slope: f64) -> Vec<f64> {
+        let p = &self.points;
+        let mut out = vec![lo, hi];
+        if p.len() < 2 || !target_slope.is_finite() {
+            return out;
+        }
+        let v: fn(&(f64, f64, f64)) -> f64 = if left { |q| q.1 } else { |q| q.2 };
+        let start = p.partition_point(|q| q.0 < lo).saturating_sub(1);
+        for j in start..p.len().saturating_sub(1) {
+            let (a, b) = (p[j], p[j + 1]);
+            if a.0 > hi {
+                break;
+            }
+            if b.0 < lo {
+                continue;
+            }
+            if a.0 > lo && a.0 < hi {
+                out.push(a.0);
+            }
+            if b.0 > lo && b.0 < hi {
+                out.push(b.0);
+            }
+            let h = b.0 - a.0;
+            if h <= STEP {
+                continue;
+            }
+            let (y0, y1) = (v(&a), v(&b));
+            let (m0, m1) = (tangent(p, j, v) * h, tangent(p, j + 1, v) * h);
+            let qa = 6.0 * (y0 - y1) + 3.0 * (m0 + m1);
+            let qb = -6.0 * (y0 - y1) - 4.0 * m0 - 2.0 * m1;
+            let qc = m0 - target_slope * h;
+            let push_u = |u: f64, out: &mut Vec<f64>| {
+                if u.is_finite() && (0.0..=1.0).contains(&u) {
+                    let t = a.0 + u * h;
+                    if t >= lo - 1e-12 && t <= hi + 1e-12 {
+                        out.push(t.clamp(lo, hi));
+                    }
+                }
+            };
+            if qa.abs() <= 1e-12 {
+                if qb.abs() > 1e-12 {
+                    push_u(-qc / qb, &mut out);
+                }
+            } else {
+                let disc = qb * qb - 4.0 * qa * qc;
+                if disc >= 0.0 {
+                    let s = disc.sqrt();
+                    push_u((-qb - s) / (2.0 * qa), &mut out);
+                    push_u((-qb + s) / (2.0 * qa), &mut out);
+                }
+            }
+        }
+        out
+    }
     /// The built-in profile with this id.
     pub fn preset(id: &str) -> Option<Self> {
         Self::PRESETS.iter().find(|p| p.id == id).map(|p| Self { points: p.points.to_vec() })
