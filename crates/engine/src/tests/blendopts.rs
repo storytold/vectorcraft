@@ -306,6 +306,31 @@ fn blend_options_starts_set_one_blends_key_starts() {
 }
 
 #[test]
+fn blend_options_trailing_null_starts_preserve_history() {
+    let mut s = session();
+    let a = rect(&mut s, 20.0, 20.0, 100.0);
+    let b = rect(&mut s, 420.0, 20.0, 100.0);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0]})).unwrap());
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [0]})).unwrap();
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, 2]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = node(&s, g);
+    let depth = s.doc().unwrap().history.undo.len();
+    let redo = s.doc().unwrap().history.redo.len();
+    assert!(redo > 0);
+    for starts in [json!([0, null]), json!([null, null]), json!([])] {
+        s.execute("object.blend.options", &json!({"id": g.0, "starts": starts})).unwrap();
+        assert_eq!(node(&s, g), before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), depth);
+        assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+    }
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(spec(&s, g).1.starts, vec![Some(0), Some(2)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, g), before);
+}
+
+#[test]
 fn escape_drops_the_blend_tools_first_pick() {
     let mut s = session();
     let (a, b, c) = (rect(&mut s, 0.0, 0.0, 40.0), rect(&mut s, 200.0, 0.0, 40.0), rect(&mut s, 400.0, 0.0, 40.0));

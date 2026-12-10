@@ -498,12 +498,10 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         if has_shift {
             spec.color_shift = color_shift;
         }
-        if starts.iter().any(Option::is_some) {
-            spec.starts.resize(spec.starts.len().max(starts.len()), None);
-            for (i, a) in starts.iter().enumerate() {
-                if let Some(a) = a {
-                    spec.starts[i] = Some(*a);
-                }
+        for (i, a) in starts.iter().enumerate() {
+            if let Some(a) = a {
+                spec.starts.resize(spec.starts.len().max(i + 1), None);
+                spec.starts[i] = Some(*a);
             }
         }
     };
