@@ -152,11 +152,11 @@ fn the_painted_pen_nibs_keep_their_breather_holes() {
         .clear();
 }
 
-/// The Width tool's arrow-plus-mark cursors render their badge with both light and dark pixels
-/// (ink plus contrasting halo) clear of the arrow, so each mark stays visible over light and dark
-/// art without embedding a white stroke that the alpha mask would flatten into solid ink.
+/// The Width tool's three cursors map to their dedicated arrow-plus-mark SVGs (`cursor-width`,
+/// `cursor-width-add`, `cursor-width-point`), share the same wave-and-handle base, and render
+/// distinct images with the plus on `WidthAdd` and the filled diamond on `WidthPoint`.
 #[test]
-fn width_cursor_marks_render_with_contrasting_halo() {
+fn width_cursors_map_to_their_marks_and_draw_distinct_badges() {
     use craft::ui::primitives::{painted_image, register_app_icons};
     use craft::ui::runtime::env::Env;
     use craft::ui::runtime::frame::{FrameInput, set_input};
@@ -168,27 +168,37 @@ fn width_cursor_marks_render_with_contrasting_halo() {
     set_input(&ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, None)));
     ctx.run_ui(Default::default(), |ui| {
         let env = Env::of(ui);
-        let scale = 2.0;
-        for c in [Cursor::Width, Cursor::WidthAdd, Cursor::WidthPoint] {
-            let cb::Cursor::Painted(painted @ PaintedCursor::PointerTool { .. }) = tool_cursor(c) else {
-                panic!("{c:?} must use a painted pointer-tool cursor");
+        let scale = 4.0;
+        let side = env.tokens.size.icon.md;
+        // Monochrome arrow pointer-tool icons paint foreground ink in white over a black halo.
+        let is_ink = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|&v| v >= 240);
+        let mut images = Vec::new();
+        for (c, expected_icon) in
+            [(Cursor::Width, "cursor-width"), (Cursor::WidthAdd, "cursor-width-add"), (Cursor::WidthPoint, "cursor-width-point")]
+        {
+            let cursor = tool_cursor(c);
+            let cb::Cursor::Painted(painted @ PaintedCursor::PointerTool { pointer: PointerGlyph::Arrow, icon, .. }) = &cursor else {
+                panic!("{c:?} must map to an Arrow PointerTool cursor");
             };
-            let image = painted_image(&env, &painted, scale).unwrap_or_else(|| panic!("{c:?} has no image"));
-            let w = usize::from(image.size[0]);
-            // The arrow ends at x = 11.5 pt; x >= 13 pt inspects only the badge and its halo.
-            let min_x = usize::from(image.hotspot[0]) + (13.0 * scale) as usize;
-            let badge_pixels = image.rgba.as_chunks::<4>().0.iter().enumerate().filter(|(i, px)| i % w >= min_x && px[3] >= 240);
-            let mut has_light = false;
-            let mut has_dark = false;
-            for (_, px) in badge_pixels {
-                if px[..3].iter().all(|&v| v >= 240) {
-                    has_light = true;
-                }
-                if px[..3].iter().all(|&v| v <= 15) {
-                    has_dark = true;
-                }
-            }
-            assert!(has_light && has_dark, "{c:?}: badge must have both light and dark pixels (light={has_light}, dark={has_dark})");
+            assert_eq!(icon.name(), expected_icon, "{c:?} must use {expected_icon}");
+            let image = painted_image(&env, painted, scale).unwrap_or_else(|| panic!("{c:?} has no image"));
+            images.push((c, image));
+        }
+        assert_ne!(images[0].1.rgba, images[1].1.rgba, "Width and WidthAdd images must differ");
+        assert_ne!(images[0].1.rgba, images[2].1.rgba, "Width and WidthPoint images must differ");
+        assert_ne!(images[1].1.rgba, images[2].1.rgba, "WidthAdd and WidthPoint images must differ");
+
+        let ink_at = |image: &craft::ui::runtime::cursor::CursorBitmap, ix: f32, iy: f32| {
+            let [hx, hy] = image.hotspot.map(f32::from);
+            let x = (hx + (10.0 + ix / 24.0 * side) * scale).round() as usize;
+            let y = (hy + (12.0 + iy / 24.0 * side) * scale).round() as usize;
+            let i = (y * usize::from(image.size[0]) + x) * 4;
+            is_ink(&image.rgba[i..i + 4])
+        };
+        for (c, image) in &images {
+            assert!(ink_at(image, 8.76, 4.4), "{c:?}: shared top handle dot must be ink");
+            assert_eq!(ink_at(image, 18.75, 17.5), *c == Cursor::WidthAdd, "{c:?}: plus center ink mismatch");
+            assert_eq!(ink_at(image, 8.0, 11.29), *c == Cursor::WidthPoint, "{c:?}: diamond shoulder ink mismatch");
         }
     })
     .textures_delta
