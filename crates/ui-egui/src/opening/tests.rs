@@ -708,3 +708,106 @@ fn a_file_opened_while_a_panel_shows_in_its_flyout_opens() {
     assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Second.vectorcraft"));
     assert!(!app.ui.status.starts_with("Opening"), "{}", app.ui.status);
 }
+
+/// A window with a document and the Image Trace panel showing in its icon column's flyout → the app and a runner of
+/// whole app frames.
+pub(crate) fn with_panel_in_flyout() -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp)) {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut time = 0.0;
+    let mut frame = move |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), ..Default::default() });
+    };
+    frame(&mut app);
+    app.run("window.panel.dock", json!({"panel": "imageTrace", "onto": "gradient"})).unwrap();
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the panel shows in its icon column's flyout");
+    assert_only_the_flyout(&app);
+    (app, frame)
+}
+
+/// The flyout is open as a popup layer, and nothing else that takes the keys is.
+pub(crate) fn assert_only_the_flyout(app: &VectorcraftApp) {
+    assert!(app.any_dialog_open(), "the flyout is open as a popup");
+    assert!(!app.dialog_has_keys(), "no modal dialog or other popup is open");
+}
+
+/// The keys of the open dialogs.
+fn dialog_keys(app: &VectorcraftApp) -> Vec<String> {
+    open_dialogs(app).into_iter().filter_map(|d| d.key).collect()
+}
+
+/// A document that opens while a panel shows in its icon column's flyout and uses a font that isn't available asks
+/// about it at once. A file read after it waits for that answer, not for the flyout to close, and opens once it is
+/// given (#11411: the next file stayed at "Opening" with no dialog shown).
+#[test]
+fn a_document_opened_while_a_panel_shows_in_its_flyout_asks_about_its_fonts() {
+    let mut maker = VectorcraftApp::new(Session::new(), Services::default());
+    maker.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    maker.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "No Such Font Family"})).unwrap();
+    let asks = vectorcraft_format::save(&maker.session.doc().unwrap().doc, false);
+    let (mut app, mut frame) = with_panel_in_flyout();
+    start(&mut app, "/art/Asks.vectorcraft", asks);
+    wait_read(&mut app);
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Asks.vectorcraft"));
+    assert_eq!(dialog_keys(&app), [crate::dialogs::missing_fonts::KIND], "the Missing Fonts dialog asks");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+
+    start(&mut app, "/art/Second.vectorcraft", bytes("Second"));
+    wait_read(&mut app);
+    frame(&mut app);
+    assert_eq!(app.opening.pending.len(), 1, "the next file waits for the question");
+    let question = open_dialogs(&app).pop().expect("the Missing Fonts dialog").id;
+    cancel_dialog(&mut app, question);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.opening.pending.is_empty(), "the next file opened once the question was answered");
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Second.vectorcraft"));
+}
+
+/// A text file File › Open opens while a panel shows in its icon column's flyout asks for its Text Import Options at
+/// once. One opened while a question is open waits for the question, asks once it is answered while the flyout still
+/// shows, and opens on OK.
+#[test]
+fn a_text_file_opened_while_a_panel_shows_in_its_flyout_asks_for_its_options() {
+    let (mut app, mut frame) = with_panel_in_flyout();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let before = app.session.documents().len();
+    let open = |app: &mut VectorcraftApp| crate::io::open_bytes(app, "/art/notes.txt", b"one two", Some("/art/notes.txt".into())).unwrap();
+    open(&mut app);
+    assert_eq!(dialog_keys(&app), [crate::dialogs::text_import::KIND], "Text Import Options asks at once");
+    assert!(app.ui.text_opens.is_empty(), "the file does not wait");
+    assert_eq!(app.session.documents().len(), before, "nothing opens before the answer");
+    let options = open_dialogs(&app).pop().expect("Text Import Options").id;
+    cancel_dialog(&mut app, options);
+    frame(&mut app);
+    assert_only_the_flyout(&app);
+
+    let question = show_question(&mut app);
+    frame(&mut app);
+    open(&mut app);
+    assert_eq!(app.ui.text_opens.len(), 1, "the file waits for the question");
+    assert!(app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, question)), "the question closed");
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(dialog_keys(&app), [crate::dialogs::text_import::KIND], "Text Import Options asks once the question is answered");
+    assert!(app.ui.text_opens.is_empty());
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+    let options = open_dialogs(&app).pop().expect("Text Import Options").id;
+    crate::tests::picks::answer_dialog(&mut app, options, &[], true);
+    frame(&mut app);
+    assert_eq!(app.session.documents().len(), before + 1, "OK opens the text file");
+    let mut texts = Vec::new();
+    app.session.doc().unwrap().doc.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            texts.push(t.plain_text());
+        }
+    });
+    assert_eq!(texts, ["one two"], "the new document holds the file's text");
+}
