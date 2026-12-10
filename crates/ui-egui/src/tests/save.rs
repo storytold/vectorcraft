@@ -971,6 +971,27 @@ fn a_comparison_waits_while_a_dialog_is_open_over_another_document() {
     assert!(written, "the save finishes once the dialog closes");
 }
 
+/// A comparison that answers while a panel shows in its icon column's flyout over another document does not wait for
+/// the flyout to close: the panel asks nothing, so the save goes on, writes the file and leaves the flyout open.
+#[test]
+fn a_comparison_goes_on_while_a_panel_shows_in_its_flyout_over_another_document() {
+    let (d, path, mut app) = opened_then_put_back("compare-under-flyout", true);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    io::save::wait_for_answers(&mut app);
+    frame(&mut app);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&path).unwrap() != before;
+    let pending = io::save::checks_pending(&app);
+    let flyout = app.ui.open_panel.clone();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(written, "the save writes the file while the flyout shows");
+    assert!(!pending, "the comparison is used");
+    assert_eq!(flyout.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
+
 /// A context whose first frames have run, so it asks for no more frames of its own.
 fn settled() -> egui::Context {
     let ctx = egui::Context::default();
