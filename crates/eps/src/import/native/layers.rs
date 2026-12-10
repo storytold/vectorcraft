@@ -387,7 +387,14 @@ pub fn ai_layers_alone_decoded(
     let mut structure = match ai::read_over_page(&data, false, names) {
         Ok(structure) => structure,
         Err(why) => {
-            return Err(AiLayers { data: Ok(data), structure: Some(Err(why)), alone: None, text: Box::default(), page_widths, bounding_source: None });
+            return Err(AiLayers {
+                data: Ok(data),
+                structure: Some(Err(why)),
+                alone: None,
+                text: Box::default(),
+                page_widths,
+                bounding_source: None,
+            });
         }
     };
     structure.page_widths = page_widths.clone();
