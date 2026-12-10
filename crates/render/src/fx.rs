@@ -63,12 +63,14 @@ use crate::{Frame, Renderer, blend_mode, fill_rule, paint};
 
 mod bounds;
 mod entries;
+mod overlays;
 mod pixels;
 mod placement;
 mod predicates;
 mod raster;
 mod renderer;
 
+pub use overlays::{plugin_effect_objects, plugin_overlays};
 pub use placement::pinned_appearance_for_geometry_edit;
 
 #[cfg(test)]
@@ -87,6 +89,7 @@ pub(crate) use raster::RASTERIZED;
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 pub(crate) use raster::{PIXEL_BUDGET, PixelEntry, linear_key};
+pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::silhouettes;
 

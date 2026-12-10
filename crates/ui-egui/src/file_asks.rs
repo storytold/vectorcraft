@@ -379,8 +379,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     {
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
-        let ReplaceFiles { scope, automated, command, params, .. } = r;
-        let result = scope.run(|| as_automated(app, automated, |app| app.run(&command, params)));
+        let ReplaceFiles { scope, automated, then, .. } = r;
+        let result = scope.run(|| as_automated(app, automated, then));
         report(app, result);
     }
 }

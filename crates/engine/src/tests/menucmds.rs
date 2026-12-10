@@ -2088,6 +2088,21 @@ fn convert_to_artboards_and_rearrange() {
     assert_eq!(bounds(&s, b), Rect::new(50.0, 675.0, 60.0, 685.0));
 }
 
+/// Rearrange moves art partly on an artboard, its center on none, with the artboard that owns it,
+/// as Move Artboard takes it (#1295); art on no artboard stays.
+#[test]
+fn rearrange_moves_art_partly_on_an_artboard_with_it() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 200, "height": 100})).unwrap();
+    // 50 pt on artboard 2, its center past the artboard's right edge.
+    let hanging = rect(&mut s, 1050.0, 20.0, 250.0, 20.0);
+    let away = rect(&mut s, 1500.0, 20.0, 50.0, 20.0);
+    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "moveArtwork": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards[1].rect, Rect::new(0.0, 650.0, 200.0, 750.0));
+    assert_eq!(bounds(&s, hanging), Rect::new(150.0, 670.0, 400.0, 690.0));
+    assert_eq!(bounds(&s, away), Rect::new(1500.0, 20.0, 1550.0, 40.0));
+}
+
 /// Convert to Artboards names an artboard one past the highest artboard id the document has, also
 /// after a delete of the last artboard or an undo of a new one.
 #[test]

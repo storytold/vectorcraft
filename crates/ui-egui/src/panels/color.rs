@@ -468,6 +468,11 @@ pub(crate) fn apply_output(app: &mut VectorcraftApp, out: &ColorPanelOutput) {
     apply_with(app, &tgt, PanelTarget::Foreground, out);
 }
 
+/// The freeform popover has already verified the point it owns, even when the proxy paint is mixed.
+pub(crate) fn apply_point_output(app: &mut VectorcraftApp, index: usize, color: Color, out: &ColorPanelOutput) {
+    apply_with(app, &Target::Point { index, color }, PanelTarget::Foreground, out);
+}
+
 /// [`target`] with the "?" state of [`mixed_now`], for callers without the panel's pass.
 pub(crate) fn target_now(app: &VectorcraftApp) -> Target {
     target_with(app, mixed_now(app))
@@ -585,6 +590,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
+    let recent_models: Vec<_> = stored.iter().map(|color| matches!(color, Color::Cmyk { .. }).then(|| model_values(color))).collect();
     let before = app.ui.color_panel;
     let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), [fill_color, stroke_color])
         .layout(LAYOUT)
@@ -592,12 +598,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .edited(edited)
         .shown(rows)
         .recent(&chips)
+        .recent_models(&recent_models)
         // The drag keeps a recent colour's own model for the Swatches panel.
         .recent_payload(move |i| stored.get(i).copied())
         .gamut(printable)
         .working_rgb(&WorkingRgb)
         .show(ui);
-    // PLAN: a click on a recent chip reports only its sRGB, so a CMYK recent colour paints as RGB; co.K18 needs the edit to name the chip.
     apply_with(app, &tgt, active_target, &out);
     let now = app.ui.color_panel.mode;
     // Shift-click on the spectrum cycles the mode inside the panel; the colour follows it here.

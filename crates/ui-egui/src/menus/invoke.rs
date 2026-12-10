@@ -193,7 +193,10 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         keep_case_selection(app, selected);
     }
     if let Err(e) = r {
-        app.status(e);
+        // The command runner records the status update for Use Profile Defaults.
+        if id != "file.newProfiles.applyDefaults" {
+            app.status(e);
+        }
     } else if matches!(id, "object.pattern.make" | "object.pattern.edit") {
         app.ui.open_panel = Some("patternOptions".into());
     }
