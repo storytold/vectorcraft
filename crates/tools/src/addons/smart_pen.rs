@@ -28,7 +28,7 @@ use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_pathops::addons::pathtools::SMOOTH_RATIO;
 use vectorcraft_pathops::addons::pen::{leave_handle, straighten_segment};
 
-use crate::direct::hit_handle;
+use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
 use crate::pen::{active_path, close_drag, continue_from, first_anchor, open_end_at};
@@ -228,7 +228,7 @@ impl SmartPenTool {
         {
             return Hit::Close(id, si, first.p);
         }
-        if let Some((id, si, ai, out)) = hit_handle(cx, p, point) {
+        if let Some((id, si, ai, out)) = hit_handle_over(cx, p, point, || shown_paths(cx)) {
             return Hit::Handle(id, si, ai, out);
         }
         let shown = shown_paths(cx);
