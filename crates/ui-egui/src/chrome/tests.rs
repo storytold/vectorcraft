@@ -1559,6 +1559,27 @@ fn the_trim_tool_s_join_checkbox_sets_the_option() {
     }
 }
 
+/// With the Select by Path tool, the Control bar shows Ignore Fill Areas unchecked; a click on it
+/// turns the option on and checks it, and a second click turns it off and unchecks it.
+#[test]
+fn the_select_by_path_tool_s_ignore_fill_areas_checkbox_sets_the_option() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+    let mut bar = control_shown(app);
+    let ignore = |bar: &Shown| bar.app().session.tool_options()[vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS].clone();
+    assert_eq!(ignore(&bar), json!(false));
+    let target = bar.named("Ignore Fill Areas");
+    assert!(!bar.checked(&target), "Ignore Fill Areas starts unchecked");
+    for want in [true, false] {
+        bar.click("Ignore Fill Areas").settle();
+        assert_eq!(ignore(&bar), json!(want));
+        let target = bar.named("Ignore Fill Areas");
+        assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
+    }
+}
+
 /// The Control bar's isolation button, if it shows: Isolate Selected Object, Exit Isolation Mode or Exit Symbol
 /// Editing Mode.
 fn isolation_button(bar: &mut Shown) -> Option<Target> {
@@ -3817,6 +3838,69 @@ fn stroke_link_popovers_are_a_dock_column_wide() {
     }
 }
 
+/// The popover a Fill or Stroke chip opens, found by the chip's name.
+fn paint_chip_popover(bar: &Shown, chip: &str) -> Option<Target> {
+    bar.fixture.by_role(Role::DIALOG).into_iter().find(|t| bar.tree().name_of(t.node) == Some(chip))
+}
+
+/// Shows the Fill and Stroke chips that `draw` lays out, with one rectangle selected, and checks that a second click
+/// on a chip closes the popover the first click opened, that a Shift-click switches the open popover to the color
+/// mixer and a second Shift-click closes it (#11338), and, where the chips sit `beside` each other so that the open
+/// popover leaves the other chip uncovered, that a click on the other chip moves the popover there.
+fn check_paint_chips_toggle(draw: impl FnMut(&mut crate::VectorcraftApp, &mut egui::Ui) + 'static, place: &str, beside: bool) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 900.0), draw);
+    bar.settle();
+    for (chip, other) in [("Fill", "Stroke"), ("Stroke", "Fill")] {
+        assert!(paint_chip_popover(&bar, chip).is_none(), "{place} {chip}: starts closed");
+        bar.click(chip).settle();
+        assert!(paint_chip_popover(&bar, chip).is_some(), "{place} {chip}: a click opens the popover: {:?}", bar.names());
+        bar.click(chip).advance(1.0).settle();
+        assert!(paint_chip_popover(&bar, chip).is_none(), "{place} {chip}: a second click closes the popover");
+        if !beside {
+            continue;
+        }
+        bar.click(chip).settle();
+        assert!(paint_chip_popover(&bar, chip).is_some(), "{place} {chip}: a third click opens it again");
+        bar.click(other).advance(1.0).settle();
+        assert!(
+            paint_chip_popover(&bar, other).is_some() && paint_chip_popover(&bar, chip).is_none(),
+            "{place} {chip}: a click on {other} moves the popover there"
+        );
+        bar.click(other).advance(1.0).settle();
+        assert!(paint_chip_popover(&bar, other).is_none(), "{place} {other}: a second click closes the moved popover");
+    }
+    // The mixer adds a Panel menu button of its own beside the ones the bar or panel already shows.
+    let menus = |bar: &Shown| bar.tree().keys().into_iter().filter(|k| bar.tree().name_of(*k) == Some("Panel menu")).count();
+    let closed = menus(&bar);
+    let mixer_menu = |bar: &Shown| menus(bar) > closed;
+    bar.click("Fill").settle();
+    assert!(!mixer_menu(&bar), "{place}: a plain click opens the swatches");
+    bar.fixture.hold(egui::Modifiers::SHIFT);
+    bar.click("Fill").settle();
+    assert!(paint_chip_popover(&bar, "Fill").is_some() && mixer_menu(&bar), "{place}: a Shift-click switches the open popover to the mixer");
+    bar.click("Fill").advance(1.0).settle();
+    bar.fixture.hold(egui::Modifiers::NONE);
+    assert!(paint_chip_popover(&bar, "Fill").is_none(), "{place}: a second Shift-click closes the mixer");
+}
+
+/// A second click on the Control bar's Fill or Stroke chip closes the popover the first click opened.
+#[test]
+fn control_bar_paint_chips_close_their_popover_on_a_second_click() {
+    check_paint_chips_toggle(super::control_bar, "Control bar", true);
+}
+
+/// A second click on the Properties panel's Fill or Stroke chip closes the popover the first click opened. The chips
+/// sit in rows one above the other, so the Fill popover covers the Stroke chip.
+#[test]
+fn properties_paint_chips_close_their_popover_on_a_second_click() {
+    check_paint_chips_toggle(crate::panels::properties::show, "Properties", false);
+}
+
 /// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
 /// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1700 points it
 /// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
@@ -3853,5 +3937,73 @@ fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
             let name = bar.tree().name_of(key);
             assert!(t.rect.left() >= 0.0 && t.rect.right() <= 1000.0, "1000: {name:?} at {:?} lies inside the bar", t.rect);
         }
+    }
+}
+
+/// The closed width profile picker paints the full silhouette of the selected stroke profile inside its clip bounds.
+/// The Uniform silhouette's center thickness is within 10% of the thickness at each end.
+/// The custom silhouette is less than half as thick at the center as it is at either end.
+#[test]
+fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    let extents = |bar: &mut Shown, state: &str| {
+        let rect = bar.find("Profile").expect("the closed Profile picker is visible").rect;
+        let mut meshes = Vec::new();
+        let mut bounds = egui::Rect::NOTHING;
+        for (clip, shape) in bar.fixture.frame_clipped_shapes() {
+            let egui::Shape::Mesh(mesh) = shape else { continue };
+            if mesh.texture_id != egui::TextureId::default() || mesh.indices.is_empty() {
+                continue;
+            }
+            let mesh_bounds = mesh.calc_bounds();
+            if !rect.contains_rect(mesh_bounds) {
+                continue;
+            }
+            assert!(clip.contains_rect(mesh_bounds), "the closed Profile picker clips the silhouette for {state}");
+            bounds = bounds.union(mesh_bounds);
+            meshes.push(mesh);
+        }
+        assert!(!meshes.is_empty(), "the closed Profile picker paints a silhouette for {state}");
+        [bounds.left(), bounds.center().x, bounds.right()].map(|x| {
+            let mut top = f32::INFINITY;
+            let mut bottom = f32::NEG_INFINITY;
+            for mesh in &meshes {
+                for &triangle in mesh.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = triangle.map(|index| mesh.vertices[index as usize].pos);
+                    for (start, end) in [(a, b), (b, c), (c, a)] {
+                        if x < start.x.min(end.x) || x > start.x.max(end.x) {
+                            continue;
+                        }
+                        if start.x == end.x {
+                            top = top.min(start.y).min(end.y);
+                            bottom = bottom.max(start.y).max(end.y);
+                        } else {
+                            let t = (x - start.x) / (end.x - start.x);
+                            let y = start.y + t * (end.y - start.y);
+                            top = top.min(y);
+                            bottom = bottom.max(y);
+                        }
+                    }
+                }
+            }
+            assert!(bottom > top, "the silhouette for {state} has no thickness at x={x}");
+            bottom - top
+        })
+    };
+    let [left, middle, right] = extents(&mut bar, "Uniform");
+    for (side, end) in [("left", left), ("right", right)] {
+        assert!((middle - end).abs() <= 0.1 * end, "the Uniform center thickness {middle} is outside 10% of the {side} end {end}");
+    }
+    bar.app().run("stroke.widthProfile.set", json!({"ids": [id], "points": [[0, 1, 1], [0.5, 0.2, 0.2], [1, 1, 1]]})).unwrap();
+    bar.settle();
+    let [left, middle, right] = extents(&mut bar, "the custom profile");
+    for (side, end) in [("left", left), ("right", right)] {
+        assert!(middle < 0.5 * end, "the custom center thickness {middle} is at least half the {side} end thickness {end}");
     }
 }

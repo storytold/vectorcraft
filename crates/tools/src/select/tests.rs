@@ -1253,6 +1253,62 @@ fn a_move_snaps_the_grabbed_point_to_a_ruler_guide_with_smart_guides_on() {
     assert_eq!(dx(&ToolContext { snap_to_point: false, ..cx(&d, &s, &p) }, 172.0), 22.0);
 }
 
+/// A drag of the Selection tool to (172, 150) with `m` held: how far the move goes across, and
+/// whether it shows any snapping guide.
+fn moved_across(t: &mut SelectionTool, c: &ToolContext, m: Mods) -> (f64, bool) {
+    let a = t.pointer(c, &ev(PointerKind::Drag, 172.0, 150.0).with_mods(m));
+    let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+    (v["matrix"][4].as_f64().unwrap(), !t.guides.is_empty())
+}
+
+/// #1745: Cmd/Ctrl pressed during a move suspends snapping while it is down. The grabbed point
+/// passes the ruler guide by, lands on it again once Cmd/Ctrl is let go, and passes it by again
+/// when Cmd/Ctrl is pressed once more.
+#[test]
+fn cmd_pressed_during_a_move_suspends_snapping() {
+    let (mut d, id) = doc_with_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 173.4));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+    assert_eq!(moved_across(&mut t, &c, cmd), (22.0, false));
+    let (x, guided) = moved_across(&mut t, &c, Mods::default());
+    assert!((x - 23.4).abs() < 1e-9 && guided, "onto the guide: {x}");
+    assert_eq!(moved_across(&mut t, &c, cmd), (22.0, false));
+}
+
+/// #1745: a Cmd/Ctrl already down at the press does not suspend snapping: neither one held for
+/// the press itself nor one that lent the tool for the gesture (`lentByCmd`), whose press comes
+/// without it. Once that Cmd/Ctrl is let go, pressing it again suspends snapping.
+#[test]
+fn cmd_held_since_the_press_keeps_a_move_snapping() {
+    let (mut d, id) = doc_with_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 173.4));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    for lent in [false, true] {
+        let mut t = SelectionTool::default();
+        let press = if lent {
+            t.set_option("lentByCmd", &json!(true));
+            Mods::default()
+        } else {
+            cmd
+        };
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0).with_mods(press));
+        let (x, guided) = moved_across(&mut t, &c, cmd);
+        assert!((x - 23.4).abs() < 1e-9 && guided, "lent: {lent}: onto the guide: {x}");
+        moved_across(&mut t, &c, Mods::default());
+        assert_eq!(moved_across(&mut t, &c, cmd), (22.0, false), "lent: {lent}");
+    }
+}
+
 /// #4312: a Shift move keeps to its line while its edges and centre land on a ruler guide, as a
 /// move without Shift does (#5746).
 #[test]
@@ -2347,8 +2403,9 @@ fn handle_drag_lands_what_it_moves_on_the_grid() {
     // The bottom-right corner, dragged to (213, 204), lands on (216, 207).
     let r = drag((200.0, 200.0), (213.0, 204.0), none);
     assert!(near(r, Rect::new(100.0, 100.0, 216.0, 207.0)), "{r:?}");
-    // Shift: the corner, at (213, 213) in proportion, lands on (216, 216), still square.
-    let r = drag((200.0, 200.0), (213.0, 204.0), Mods { shift: true, ..none });
+    // Shift: the corner, at (212, 212) on its diagonal nearest the pointer, lands on (216, 216),
+    // still square.
+    let r = drag((200.0, 200.0), (213.0, 211.0), Mods { shift: true, ..none });
     assert!(near(r, Rect::new(100.0, 100.0, 216.0, 216.0)), "{r:?}");
     // Alt: the right side lands on 216 and the left side mirrors it about the center.
     let r = drag((200.0, 150.0), (213.0, 150.0), Mods { alt: true, ..none });
@@ -2448,6 +2505,28 @@ fn handle_drag_snaps_to_anchors_and_ruler_guides_with_snap_to_point() {
     // Smart Guides on: the ruler guide, 2.5 px away, pulls the side too.
     let r = drag(&cx(&d, &s, &p), (200.0, 150.0), (233.0, 150.0));
     assert!(near(r, Rect::new(100.0, 100.0, 230.5, 200.0)), "{r:?}");
+}
+
+/// #1745: Cmd/Ctrl pressed during a handle drag suspends its snapping while it is down, as for a
+/// move; one that lent the tool for the gesture does not.
+#[test]
+fn cmd_pressed_during_a_handle_drag_suspends_snapping() {
+    let (mut d, id) = doc_with_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 230.5));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let right = |t: &mut SelectionTool, m: Mods| scaled(&t.pointer(&c, &ev(PointerKind::Drag, 232.0, 150.0).with_mods(m))).x1;
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, 200.0, 150.0));
+    assert!((right(&mut t, cmd) - 232.0).abs() < 1e-9, "follows the pointer");
+    assert!((right(&mut t, Mods::default()) - 230.5).abs() < 1e-9, "onto the guide");
+    let mut t = SelectionTool::default();
+    t.set_option("lentByCmd", &json!(true));
+    t.pointer(&c, &ev(PointerKind::Down, 200.0, 150.0));
+    assert!((right(&mut t, cmd) - 230.5).abs() < 1e-9, "a lent tool's Cmd/Ctrl keeps snapping");
 }
 
 /// Smart Guides › Measurement Labels, Transform Tools and Snapping Tolerance (#394): the
