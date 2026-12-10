@@ -1069,6 +1069,21 @@ fn absolutely_placed_characters_one_object_cannot_place_import_as_a_group() {
     }
 }
 
+/// The kerning that puts an absolutely placed character on its x turns off the pair kerning of the
+/// character before it, which changes the width of that character's own chunk: that chunk still
+/// sits on its x.
+#[test]
+fn absolutely_placed_characters_sit_on_their_x_when_kerning_turns_pair_kerning_off() {
+    let body = r#"<text x="100 160 220 280" y="80" direction="rtl" font-size="20">אbcd</text>"#;
+    let (d, w) = import_with_report(&svg(body)).unwrap();
+    assert!(!w.iter().any(|w| w.contains("point type objects")), "{body}: {w:?}");
+    only_text(&d);
+    for (ch, x) in [('א', 100.0), ('b', 160.0), ('c', 220.0), ('d', 280.0)] {
+        let (left, right, _) = char_edges(&d, ch);
+        assert!(close(right, x, 0.05), "{body}: {ch} spans {left}..{right}, not ending at {x}");
+    }
+}
+
 #[test]
 fn a_small_line_gap_in_tiny_type_keeps_its_leading() {
     // 0.0085 against an auto leading of 0.006 differs by less than 0.01 but is not a whole multiple of it.
