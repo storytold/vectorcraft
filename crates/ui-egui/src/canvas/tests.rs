@@ -7871,6 +7871,26 @@ fn leaving_isolation_draws_the_edits_made_in_it() {
     }
 }
 
+/// A change of interface brightness in isolation mode drops the frame kept from before it, so
+/// leaving isolation mode renders the whole frame instead of showing the kept one.
+#[test]
+fn a_brightness_change_in_isolation_drops_the_frame_from_before_it() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, g) = isolation_canvas(&ctx);
+    let before = app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    shapes(&mut app, &ctx);
+    assert!(app.canvas.isolation_frame.is_some(), "entering isolation mode keeps the frame from before it");
+    let other = if app.ui.brightness.id() == "light" { "dark" } else { "light" };
+    app.run("window.brightness", json!({"brightness": other})).unwrap();
+    assert!(app.canvas.isolation_frame.is_none(), "the brightness change drops the kept frame");
+    app.run("object.exitIsolation", json!({})).unwrap();
+    app.canvas.renderer.stats.drawn = usize::MAX;
+    shapes(&mut app, &ctx);
+    assert_ne!(app.canvas.renderer.stats.drawn, usize::MAX, "leaving isolation mode rendered the frame");
+    assert_ne!(app.canvas.texture.as_ref().map(egui::TextureHandle::id), before, "the frame from before isolation mode is not shown");
+}
+
 /// An edit to a 3D effect renders the part it changed on this thread, measured by the renderer
 /// that drew the frame shown ([`vectorcraft_render::Renderer::changed`]): it draws the part with
 /// the 3D art it made to measure it.
