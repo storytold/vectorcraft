@@ -8,8 +8,9 @@
 //!
 //! Fields: `name`, `type` (`process` or `spot`), `global`, `mode` (`gray`, `rgb`, `hsb`, `lab`,
 //! `cmyk` or `web`), `color` (`"#rrggbb"` or a colour object such as
-//! `{"model": "cmyk", "c": 0.1, "m": 0.2, "y": 0.3, "k": 0}`) and `hex` (a hex colour that replaces
-//! `color` in the next pass); a gradient swatch has `name` only. The Preview box is the dialog's.
+//! `{"model": "cmyk", "c": 0.1, "m": 0.2, "y": 0.3, "k": 0}`) and `hex` (a display sRGB hex colour, as the
+//! Hex Color field takes it, that replaces `color` in the next pass); a gradient swatch has `name` only. The Preview
+//! box is the dialog's.
 
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use craft::color_ui::gradient::{ColorStop, GradientStops, OpacityStop};
 use craft::color_ui::ui::{ChannelRow, ChannelRule, ChannelUnit, ColorPanelMode, ColorWarning, ColorWarningChip, Gamut};
 use craft::color_ui::{CmykModel, GrayModel, not_web_safe, web_safe};
 use craft::draw::ui::GradientSwatch;
-use craft::theme::{ColorModel, HsbModel, LabModel, ModelValues, RgbModel, Rgba, Srgba, kept_or_converted};
+use craft::theme::{Channel, ColorModel, DefaultOn, HsbModel, LabModel, MAX_CHANNELS, ModelValues, Rgba, Srgba, kept_or_converted};
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
 use craft::ui::dialog::DialogId;
@@ -28,12 +29,12 @@ use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue,
 use craft::ui::runtime::env::Label;
 use craft::ui::text::HexField;
 use serde_json::{Value, json};
-use vectorcraft_color::cms::Model;
+use vectorcraft_color::cms::{self, Model};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
-use crate::panels::color::{color_of_values, gamut, model_values};
+use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values, working_rgb};
 
 /// The dialog kind of Swatch Options.
 pub const KIND: &str = "swatchOptions";
@@ -98,15 +99,43 @@ fn model_kind(mode: ColorPanelMode) -> Model {
     }
 }
 
-/// The channels and tracks the sliders of `mode` show.
+/// The channels and tracks the sliders of `mode` show. RGB, HSB and Web Safe RGB edit working RGB components, and their
+/// tracks show the colours those components give.
 fn channel_model(mode: ColorPanelMode) -> Box<dyn ColorModel> {
     match mode {
         ColorPanelMode::GrayscaleSlider => Box::new(GrayModel),
-        ColorPanelMode::HsbSliders => Box::new(HsbModel),
+        ColorPanelMode::HsbSliders => Box::new(WorkingHsb),
         ColorPanelMode::LabSliders => Box::new(LabModel),
         // PLAN: the CMYK tracks run through the built-in coated converter; color-w9 gives no model over the app's CMS.
         ColorPanelMode::CmykSliders => Box::new(CmykModel::new(CmykConverter::coated().clone())),
-        _ => Box::new(RgbModel),
+        _ => Box::new(WorkingRgb),
+    }
+}
+
+/// HSB of the components in the active working RGB space: hue, saturation and brightness of the working RGB numbers,
+/// with tracks in the display colours those numbers give.
+struct WorkingHsb;
+
+impl ColorModel for WorkingHsb {
+    fn id(&self) -> &'static str {
+        HsbModel.id()
+    }
+    fn name(&self) -> &'static str {
+        HsbModel.name()
+    }
+    fn channels(&self) -> &[Channel] {
+        static HSB: HsbModel = HsbModel;
+        HSB.channels()
+    }
+    fn from_srgb(&self, c: Srgba) -> ModelValues {
+        HsbModel.from_srgb(working(&shown_as([c.r, c.g, c.b])))
+    }
+    fn to_srgb(&self, v: &[f32; MAX_CHANNELS]) -> Srgba {
+        let s = HsbModel.to_srgb(v);
+        srgba(&Color::rgb(s.r, s.g, s.b))
+    }
+    fn default_on(&self) -> DefaultOn {
+        HsbModel.default_on()
     }
 }
 
@@ -137,13 +166,39 @@ fn to8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// `c` on the nearest web-safe colour.
+/// `c`'s components in the active working RGB space, as the framework's colour type: the numbers the RGB, HSB and Web
+/// Safe RGB controls show and edit.
+fn working(c: &Color) -> Srgba {
+    let [r, g, b] = working_rgb(c);
+    Srgba::rgb(r, g, b)
+}
+
+/// `c` on the nearest web-safe colour: each of its working RGB components on the nearest multiple of 0x33, as the
+/// Color panel and `swatch.edit` with `mode: "web"` snap it.
 fn web_color(c: &Color) -> Color {
-    let [r, g, b] = web_safe(c.to_rgb());
+    let [r, g, b] = web_safe(working_rgb(c));
     Color::rgb(r, g, b)
 }
 
-/// The colour that `values`, edited in `mode`, give.
+/// The display colour of the web colour a click on the Out of Web Color warning gives `c`; `None` when `c`'s working
+/// RGB components are web-safe already.
+fn web_warning(c: &Color) -> Option<Srgba> {
+    not_web_safe(working_rgb(c)).map(|[r, g, b]| srgba(&Color::rgb(r, g, b)))
+}
+
+/// The Hex Color field's value: the display sRGB `c` shows as, as the Color panel's hex field shows it.
+fn hex_of(c: &Color) -> Rgba {
+    let [r, g, b] = c.to_rgb();
+    Rgba([to8(r), to8(g), to8(b), 255])
+}
+
+/// The RGB colour that shows as the display sRGB `srgb` in the active working RGB space: what a hex value in the Hex
+/// Color field stands for, as a hex pick in the Color panel does.
+fn shown_as(srgb: [f32; 3]) -> Color {
+    crate::screen_color::sampled(&cms::active(), srgb)
+}
+
+/// The colour that `values`, edited in `mode`, give. HSB values are working RGB components.
 fn colour_from(mode: ColorPanelMode, values: ModelValues) -> Color {
     let c = if values.model == HsbModel.id() {
         let s = HsbModel.to_srgb(&values.values);
@@ -164,9 +219,10 @@ fn kept_hsb(fields: &DialogFields) -> Option<ModelValues> {
     Some(ModelValues::new(HsbModel.id(), &v))
 }
 
-/// The values the sliders of `mode` show for `color`.
+/// The values the sliders of `mode` show for `color`: HSB shows its working RGB components as hue, saturation and
+/// brightness.
 fn shown_values(mode: ColorPanelMode, color: &Color, fields: &DialogFields) -> ModelValues {
-    if mode == ColorPanelMode::HsbSliders { kept_or_converted(&HsbModel, srgba(color), kept_hsb(fields).as_ref()) } else { model_values(color) }
+    if mode == ColorPanelMode::HsbSliders { kept_or_converted(&HsbModel, working(color), kept_hsb(fields).as_ref()) } else { model_values(color) }
 }
 
 /// The label of a row, without the colon the form adds.
@@ -466,17 +522,22 @@ pub(super) fn correct(app: &mut VectorcraftApp, id: DialogId) {
 /// Web), a chip of the colour and under it the mode's warnings. The colour follows the mode: a colour in another
 /// model is converted when the mode changes.
 fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'static>, context: &mut CustomContext) -> egui::Response {
-    // A hex colour set from outside the row (automation) replaces the colour once.
+    // A hex colour set from outside the row (automation) replaces the colour once, as one typed in the Hex Color field.
     if let Some(hex) = fields.text("hex").map(str::to_owned) {
         fields.remove("hex");
         if let Some(c) = Color::from_hex(&hex) {
-            set_color(fields, c);
+            set_color(fields, shown_as(c.to_rgb_uncalibrated()));
         }
     }
     let mode = mode_of(fields);
     let mut color = color_of(fields);
     if color.model() != model_kind(mode) {
         color = color.in_model(model_kind(mode));
+        set_color(fields, color);
+    }
+    // Web Safe RGB edits web colours only: a colour that comes in from another mode or from automation is snapped.
+    if mode == ColorPanelMode::WebColorSliders && web_color(&color) != color {
+        color = web_color(&color);
         set_color(fields, color);
     }
     let model = channel_model(mode);
@@ -488,8 +549,8 @@ fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'stat
     if shows_gamut && let Some(nearest) = gamut.nearest(near) {
         warnings.push((Warning::Gamut, ColorWarning::new(tl!("Out of Gamut Warning").to_owned(), nearest)));
     }
-    if shows_web && let Some([r, g, b]) = not_web_safe(color.to_rgb()) {
-        warnings.push((Warning::Web, ColorWarning::web_colors(tl!("Out of Web Color Warning").to_owned(), Srgba::rgb(r, g, b))));
+    if shows_web && let Some(nearest) = web_warning(&color) {
+        warnings.push((Warning::Web, ColorWarning::web_colors(tl!("Out of Web Color Warning").to_owned(), nearest)));
     }
     let mut edit: Option<(Color, Option<ModelValues>)> = None;
     let mut actions = Vec::new();
@@ -521,13 +582,12 @@ fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'stat
                 }
             }
             if matches!(mode, ColorPanelMode::RgbSliders | ColorPanelMode::HsbSliders | ColorPanelMode::WebColorSliders) {
-                let [r, g, b] = color.to_rgb();
-                let hex = Rgba([to8(r), to8(g), to8(b), 255]);
+                let hex = hex_of(&color);
                 let name = tl!("Hex Color").to_owned();
                 let field = Field::new(name.clone()).side(HexField::hash_label());
                 let typed = field.show(ui, |ui, _| HexField::hex(name.clone(), Bind::given(hex)).show(ui)).inner;
                 if let Some(Rgba([r8, g8, b8, _])) = typed.and_then(|out| out.events.value().copied()) {
-                    let c = Color::rgb8(r8, g8, b8);
+                    let c = shown_as([r8, g8, b8].map(|v| f32::from(v) / 255.0));
                     edit = Some((if web { web_color(&c) } else { c }, None));
                 }
             }
@@ -556,6 +616,7 @@ fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'stat
 
 #[cfg(test)]
 mod tests {
+    use craft::theme::RgbModel;
     use craft::ui::dialog::dialog_id;
     use vectorcraft_engine::Session;
 
@@ -582,6 +643,128 @@ mod tests {
     fn swatch(app: &VectorcraftApp, name: &str) -> (Option<Color>, bool, bool) {
         let sw = app.session.active().unwrap().doc.swatch(name).unwrap();
         (sw.paint.color(), sw.spot, sw.global)
+    }
+
+    /// The hex of `c`'s own components, without colour management.
+    fn stored_hex(c: &Color) -> String {
+        let [r, g, b] = c.to_rgb_uncalibrated().map(to8);
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+
+    /// `c` in 8-bit channels.
+    fn rgb8_of(c: Srgba) -> [u8; 3] {
+        [c.r, c.g, c.b].map(to8)
+    }
+
+    /// Colour management with Display P3 as the working RGB space.
+    fn display_p3() -> Arc<cms::Cms> {
+        Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap())
+    }
+
+    /// A web colour in Display P3 (#99cc33 there shows as about #89cc00 in sRGB), and one near it.
+    fn lime_and_near() -> (Color, Color) {
+        (Color::rgb8(0x99, 0xcc, 0x33), Color::rgb8(0x9e, 0xc4, 0x3a))
+    }
+
+    /// With Display P3 as the working RGB space, Web Safe RGB snaps the colour's working RGB components, as the Color
+    /// panel and `swatch.edit` with `mode: "web"` do.
+    #[test]
+    fn web_safe_rgb_snaps_working_rgb_components_in_a_wide_working_space() {
+        cms::with_active(display_p3(), || {
+            let (lime, near) = lime_and_near();
+            assert_ne!(lime.to_rgba8(1.0)[..3], [0x99, 0xcc, 0x33], "Display P3 numbers show as other sRGB numbers");
+            assert_eq!(stored_hex(&web_color(&lime)), "#99cc33", "a web colour stays as it is");
+            assert_eq!(stored_hex(&web_color(&near)), "#99cc33");
+            let slid = colour_from(ColorPanelMode::WebColorSliders, ModelValues::new(RgbModel.id(), &[160.0, 200.0, 40.0]));
+            assert_eq!(stored_hex(&slid), "#99cc33", "a slider value between the web levels takes the nearest");
+        });
+    }
+
+    /// With Display P3 as the working RGB space, the Out of Web Color warning reads the colour's working RGB
+    /// components, and its chip shows the colour a click gives.
+    #[test]
+    fn the_web_warning_reads_working_rgb_components_in_a_wide_working_space() {
+        cms::with_active(display_p3(), || {
+            let (lime, near) = lime_and_near();
+            assert_eq!(web_warning(&lime), None, "no warning for a web colour");
+            let chip = web_warning(&near).unwrap();
+            assert_eq!(rgb8_of(chip), lime.to_rgba8(1.0)[..3], "the warning's chip shows the colour its click gives");
+        });
+    }
+
+    /// With Display P3 as the working RGB space, the Hex Color field shows the display sRGB of the colour, and a hex
+    /// value gives the colour that shows as it, as the Color panel's hex field does.
+    #[test]
+    fn the_hex_field_shows_and_takes_display_srgb_in_a_wide_working_space() {
+        cms::with_active(display_p3(), || {
+            let (lime, _) = lime_and_near();
+            let [r, g, b, _] = lime.to_rgba8(1.0);
+            assert_eq!(hex_of(&lime), Rgba([r, g, b, 255]));
+            assert_ne!(hex_of(&lime), Rgba([0x99, 0xcc, 0x33, 255]), "not the working numbers");
+            let typed = shown_as([0x33, 0x66, 0x99].map(|v: u8| f32::from(v) / 255.0));
+            assert_eq!(typed.to_rgba8(1.0)[..3], [0x33, 0x66, 0x99]);
+            assert_ne!(stored_hex(&typed), "#336699", "Display P3 stores other numbers");
+        });
+    }
+
+    /// With Display P3 as the working RGB space, HSB shows the colour's working RGB components, and an HSB edit
+    /// gives them back.
+    #[test]
+    fn hsb_shows_working_rgb_components_in_a_wide_working_space() {
+        cms::with_active(display_p3(), || {
+            let (lime, _) = lime_and_near();
+            let hsb = shown_values(ColorPanelMode::HsbSliders, &lime, &DialogFields::default());
+            for (v, want) in hsb.values.iter().zip([80.0, 75.0, 80.0]) {
+                assert!((v - want).abs() < 0.1, "HSB shows {:?}", &hsb.values[..3]);
+            }
+            assert_eq!(stored_hex(&colour_from(ColorPanelMode::HsbSliders, hsb)), "#99cc33", "HSB keeps the components");
+            // The HSB tracks show the colours the values give, and the model reads a display colour inside sRGB back.
+            assert_eq!(rgb8_of(WorkingHsb.to_srgb(&hsb.values)), lime.to_rgba8(1.0)[..3]);
+            let muted = ModelValues::new(HsbModel.id(), &[210.0, 30.0, 60.0]);
+            let read = WorkingHsb.from_srgb(WorkingHsb.to_srgb(&muted.values));
+            for (v, want) in read.values.iter().zip([210.0, 30.0, 60.0]) {
+                assert!((v - want).abs() < 0.5, "HSB reads {:?}", &read.values[..3]);
+            }
+        });
+    }
+
+    /// In Swatch Options, a hex value set by automation gives the colour that shows as it, and Web Safe RGB snaps a
+    /// colour that is not a web colour in the working RGB space, as OK would. It changes Color Settings, so it runs in
+    /// its own process.
+    #[test]
+    fn hex_and_web_safe_rgb_reach_the_dialog_colour_in_a_wide_working_space() {
+        if !crate::testing::in_own_process("dialogs::swatch_options::tests::hex_and_web_safe_rgb_reach_the_dialog_colour_in_a_wide_working_space") {
+            return;
+        }
+        cms::set_active(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap();
+        let (ctx, mut app) = setup();
+        let (_, near) = lime_and_near();
+        app.run("swatch.new", json!({"name": "Lime", "color": crate::panels::color_json(&near)})).unwrap();
+        open(&mut app, "Lime").unwrap();
+        let draft = |app: &VectorcraftApp| with_dialog(app, dialog_id(KIND), |d| color_of(d.fields())).unwrap();
+        set(&app, &ctx, &[("hex", json!("#336699")), ("preview", json!(false))]);
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+        assert_eq!(draft(&app).to_rgba8(1.0)[..3], [0x33, 0x66, 0x99], "the hex is the colour shown");
+        set(&app, &ctx, &[("color", json!(near)), ("mode", json!("web"))]);
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+        assert_eq!(stored_hex(&draft(&app)), "#99cc33");
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id(KIND)));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Lime").0.map(|c| stored_hex(&c)).as_deref(), Some("#99cc33"));
+    }
+
+    /// The colour a click on the web warning gives is the working-space web colour, whatever mode it is edited in.
+    #[test]
+    fn the_web_correction_uses_working_rgb_components_in_a_wide_working_space() {
+        cms::with_active(display_p3(), || {
+            let (_ctx, mut app) = setup();
+            let (_, off) = lime_and_near();
+            for (mode, kept) in [(ColorPanelMode::HsbSliders, ColorPanelMode::HsbSliders), (ColorPanelMode::LabSliders, ColorPanelMode::RgbSliders)] {
+                let from = if mode == ColorPanelMode::LabSliders { off.in_model(Model::Lab) } else { off };
+                let (web, now) = corrected(&mut app, Warning::Web, mode, &from).unwrap().unwrap();
+                assert_eq!((stored_hex(&web), now), ("#99cc33".to_owned(), kept), "{mode:?}");
+            }
+        });
     }
 
     #[test]

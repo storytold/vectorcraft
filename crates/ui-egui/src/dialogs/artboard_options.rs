@@ -331,9 +331,10 @@ fn swatch(c: &Color) -> Srgba {
     srgba([r, g, b])
 }
 
-/// A picked custom color as the background field keeps it.
+/// A picked custom color as the background field keeps it: the RGB color that shows as the picked display sRGB in the
+/// active working RGB space.
 fn custom_background_json(c: Srgba) -> Value {
-    crate::panels::color_json(&Color::rgb(c.r, c.g, c.b))
+    crate::panels::color_json(&crate::screen_color::sampled(&vectorcraft_color::cms::active(), [c.r, c.g, c.b]))
 }
 
 /// The nine points are row-major from the top left, as `Anchor9::ALL` and the reference index are.
@@ -1023,6 +1024,29 @@ mod tests {
         ok(&mut app).unwrap();
         let ab = board(&app);
         assert_eq!((ab.show_center_mark, ab.show_cross_hairs), (true, true));
+    }
+
+    /// A picked custom background shows as the picked colour when the working RGB space is wide, and the list's Custom
+    /// row shows it again when the dialog reopens. It changes Color Settings, so it runs in its own process.
+    #[test]
+    fn a_picked_background_shows_as_picked_in_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        if !crate::testing::in_own_process("dialogs::artboard_options::tests::a_picked_background_shows_as_picked_in_a_wide_working_space") {
+            return;
+        }
+        cms::set_active(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap();
+        let mut app = app();
+        open(&mut app).unwrap();
+        let picked = Srgba::from_hex("#336699").unwrap();
+        app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
+        ok(&mut app).unwrap();
+        let color = app.session.doc().unwrap().doc.artboards[0].color.unwrap();
+        assert_eq!(rgb8(swatch(&color)), rgb8(picked), "the stored color displays as the picked color");
+        let [r, g, b] = color.to_rgb_uncalibrated();
+        assert_ne!(rgb8(Srgba::rgb(r, g, b)), rgb8(picked), "Display P3 stores other numbers than sRGB");
+        open(&mut app).unwrap();
+        let custom = app.dialogs().unwrap().with(|h| h.get::<ArtboardOptionsDialog>().unwrap().value.custom_background);
+        assert_eq!(custom.map(rgb8), Some(rgb8(picked)));
     }
 
     /// A name that is no field, and a value of the wrong type, are refused and change nothing.
