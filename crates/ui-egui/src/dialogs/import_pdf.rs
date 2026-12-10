@@ -710,8 +710,12 @@ fn keep_text_as(app: &mut VectorcraftApp, text_as: TextAs) {
     }
 }
 
-/// OK: open the pages or place the page the held values name.
+/// OK: open the pages or place the page the held values name. A file opened off the UI thread keeps the Text
+/// choice once it has been read and opens; a read that fails is reported then, and the choice is not kept.
 fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
+    // Asked only for the password, the dialog showed no Text choice to keep; the choice for a `.ai`
+    // or `.ait` file is not kept for PDFs.
+    let keeps = !s.places_linked() && !s.password_only && s.pdf;
     let r = if let Some(place) = &s.place {
         let mut p = with_file(place, s.path.as_deref(), &s.name, &s.file);
         // Asked only for the password: a `page` and `crop` given with the file stand.
@@ -747,15 +751,18 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if crate::opening::available()
             && let Some(path) = s.path.as_deref()
         {
-            crate::opening::start_with(app, path, s.file.bytes.clone(), p);
-            Ok(())
+            let text_as = s.text_as;
+            crate::opening::start_then(app, path, s.file.bytes.clone(), p, move |app| {
+                if keeps {
+                    keep_text_as(app, text_as);
+                }
+            });
+            return Ok(());
         } else {
             io::open_document(app, &s.name, &s.file.bytes, s.path.clone(), &p).map(|_| ())
         }
     };
-    // Asked only for the password, the dialog showed no Text choice to keep; the choice for a `.ai`
-    // or `.ait` file is not kept for PDFs.
-    if r.is_ok() && !s.places_linked() && !s.password_only && s.pdf {
+    if r.is_ok() && keeps {
         keep_text_as(app, s.text_as);
     }
     r

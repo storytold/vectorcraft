@@ -114,6 +114,16 @@ fn wait_read(app: &mut VectorcraftApp) {
     }
 }
 
+/// Wait until every file being opened has been read, and hand [`poll`] the error `e` in place of each result.
+pub(crate) fn fail_reads(app: &mut VectorcraftApp, e: &str) {
+    for p in &mut app.opening.pending {
+        let (tx, done) = std::sync::mpsc::channel();
+        let _ = p.done.recv();
+        let _ = tx.send(Err(e.to_string()));
+        p.done = done;
+    }
+}
+
 std::thread_local! {
     /// Opening happens off the UI thread in this test ([`with_threads`]).
     static THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

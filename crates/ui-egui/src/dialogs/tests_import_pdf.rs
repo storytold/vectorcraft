@@ -554,6 +554,36 @@ fn the_text_choice_opens_text_as_outlines_and_is_kept() {
     assert_eq!(field(&app, "linksOn"), true, "Editable: All links the pages again");
 }
 
+/// Off the UI thread, OK keeps the Text choice once the file has been read and opens. A read that fails is
+/// reported, and the PDF Text preference stays as it was.
+#[test]
+fn a_background_open_keeps_the_text_choice_only_once_the_file_opens() {
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        io::open_bytes(&mut app, "two.pdf", &text_pages(2), Some("two.pdf".into())).unwrap();
+        set(&mut app, "textAs", json!("outlines"));
+        confirm(&mut app).unwrap();
+        assert!(!is_open(&app));
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "not kept while the file is read");
+        crate::opening::tests::fail_reads(&mut app, "the file is damaged");
+        crate::opening::poll(&mut app);
+        assert_eq!(app.session.documents().len(), 1, "nothing opened");
+        assert!(crate::dialogs::confirm::open_message(&app).is_some(), "the failure is reported in a dialog");
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "a read that fails keeps nothing");
+
+        let mut app = self::app();
+        io::open_bytes(&mut app, "two.pdf", &text_pages(2), Some("two.pdf".into())).unwrap();
+        set(&mut app, "textAs", json!("outlines"));
+        confirm(&mut app).unwrap();
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "not kept while the file is read");
+        crate::opening::tests::open_ready(&mut app);
+        opened(&mut app);
+        assert_eq!(app.session.documents().len(), 2);
+        assert_eq!(type_objects(&app), 0, "the text is outlines");
+        assert_eq!(app.session.prefs.pdf_text_as, "outlines", "kept once the file opens");
+    });
+}
+
 /// A PDF that opens without the dialog (one page) takes the PDF Text preference, unless the open
 /// gives `textAs`; a `.ai` file opens as it says.
 #[test]
