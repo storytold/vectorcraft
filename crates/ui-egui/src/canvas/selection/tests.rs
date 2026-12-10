@@ -953,8 +953,8 @@ fn mark_look(reach: f32) -> MarkLook {
 
 // The handle end of another path's selected anchor that lies off the canvas still draws while its dot, sized with the
 // anchors, reaches onto it: at Size 7 a Large end is 12 pt across, so its center 7 pt left of the canvas is within its
-// half side, edge, halo and feathered point of it, though not within the theme's large handle end's. The same holds for the
-// edited path's own handle end.
+// half side, edge and feathered point of it, though not within the theme's large handle end's. Its halo ring reaches
+// one point further, so a center 8.5 pt off still draws. The same holds for the edited path's own handle end.
 #[test]
 fn another_paths_large_handle_end_just_off_the_canvas_draws() {
     let (mut app, curve) = scene();
@@ -971,6 +971,8 @@ fn another_paths_large_handle_end_just_off_the_canvas_draws() {
     assert!(ends_at(&all) > 0, "on the whole canvas, the other path's out handle end at (330, 300) draws");
     let (_, beside) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(337.0, 200.0), egui::pos2(600.0, 400.0)));
     assert_eq!(ends_at(&beside), ends_at(&all), "7 pt off the canvas, the end still reaches onto it");
+    let (_, ring) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(338.5, 200.0), egui::pos2(600.0, 400.0)));
+    assert_eq!(ends_at(&ring), ends_at(&all), "8.5 pt off the canvas, the end's halo still reaches onto it");
     let (_, far) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(345.0, 200.0), egui::pos2(600.0, 400.0)));
     assert_eq!(ends_at(&far), 0, "15 pt off the canvas, it does not");
 
@@ -979,6 +981,8 @@ fn another_paths_large_handle_end_just_off_the_canvas_draws() {
     assert!(ends_at(&all) > 0, "on the whole canvas, the edited path's out handle end at (330, 300) draws");
     let (_, beside) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(337.0, 200.0), egui::pos2(600.0, 400.0)));
     assert_eq!(ends_at(&beside), ends_at(&all), "7 pt off the canvas, the edited path's end still reaches onto it");
+    let (_, ring) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(338.5, 200.0), egui::pos2(600.0, 400.0)));
+    assert_eq!(ends_at(&ring), ends_at(&all), "8.5 pt off the canvas, the edited path's halo still reaches onto it");
     let (_, far) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(345.0, 200.0), egui::pos2(600.0, 400.0)));
     assert_eq!(ends_at(&far), 0, "15 pt off the canvas, the edited path's end does not");
 }
