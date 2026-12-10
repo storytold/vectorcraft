@@ -692,18 +692,24 @@ fn after_archive_steps() -> Vec<Step> {
 
 /// Why a pull request's build job may leave out `no-bundled-fonts-tests`, or `None` to run it.
 ///
-/// The step builds vectorcraft-text and vectorcraft-ui-egui a second time without their default
-/// features (about 7 minutes) and runs two tests that only fonts code can fail; the lint leg's
-/// `no-bundled-fonts` step already compiles and lints those crates without the fonts on every run.
-/// So a pull request whose test selection is `some` (GATE_TESTS) and whose changes touch no fonts
-/// code skips it. Every doubt runs it: pushes to main, the nightly run and `full-ci` (no
+/// The step builds vectorcraft-text a second time without its default features and runs the one
+/// test that only fonts code can fail (`without_bundled_fonts`); the lint leg's `no-bundled-fonts`
+/// step already compiles and lints that crate and vectorcraft-ui-egui without the fonts on every
+/// run. So a pull request whose test selection is `some` (GATE_TESTS) and whose changes touch no
+/// fonts code skips it. Every doubt runs it: pushes to main, the nightly run and `full-ci` (no
 /// selection), a selection of every test, a change list git cannot give, or any change that
 /// [`touches_fonts`].
 fn fonts_tests_skip_reason() -> Option<String> {
-    if std::env::var("GATE_TESTS").ok().as_deref().map(str::trim) != Some("some") {
+    fonts_tests_skip(std::env::var("GATE_TESTS").ok().as_deref(), pull_request_changes)
+}
+
+/// [`fonts_tests_skip_reason`] for a given GATE_TESTS value and a way to read the pull request's
+/// changes (a file list and changed lines), which is only called for a selection of `some`.
+fn fonts_tests_skip(selection: Option<&str>, changes: impl FnOnce() -> Result<(Vec<String>, Vec<String>), String>) -> Option<String> {
+    if selection.map(str::trim) != Some("some") {
         return None;
     }
-    match pull_request_changes() {
+    match changes() {
         Ok((files, lines)) if !touches_fonts(&files, &lines) => {
             Some(format!("none of the pull request's {} changed files touches fonts code", files.len()))
         }
@@ -740,152 +746,23 @@ fn pull_request_changes() -> Result<(Vec<String>, Vec<String>), String> {
         .filter(|p| !p.is_empty())
         .map(|p| String::from_utf8_lossy(p).into_owned())
         .collect();
-    // One patch per changed Rust file, so the file name comes from the NUL-delimited list above and
-    // never from a patch header, which git may quote. --text shows the changed lines of a Rust file
-    // that .gitattributes marks as binary.
-    let mut lines: Vec<String> = Vec::new();
-    for path in files.iter().filter(|f| f.ends_with(".rs")) {
-        let patch = git(&["diff", "-U0", "--text", "--no-renames", "HEAD^1", "HEAD", "--", path])?;
-        lines.extend(
-            patch.lines().filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++") && !l.starts_with("---")).map(String::from),
-        );
-        lines.extend(lines_inside_split_cfg(path, &patch, &|path| git(&["show", &format!("HEAD:{path}")]).ok(), &|path| {
-            git(&["show", &format!("HEAD^1:{path}")]).ok()
-        }));
-    }
+    // --text shows the changed lines of a Rust file that .gitattributes marks as binary.
+    let patch = git(&["diff", "-U0", "--text", "--no-renames", "HEAD^1", "HEAD", "--", "*.rs"])?;
+    let lines: Vec<String> = patch
+        .lines()
+        .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++") && !l.starts_with("---"))
+        .map(String::from)
+        .collect();
     Ok((files, lines))
 }
 
-/// The lines of #[cfg(...)] attributes that span several lines and contain feature, for each
-/// changed line of the zero-context patch that lies inside such an attribute. An edit to another
-/// line of the attribute (a target_os value, say) then counts as a feature-gate change, because
-/// the unchanged cfg and feature lines are not in the diff. Added lines are checked against the
-/// file at HEAD (show_head), deleted lines against the file at the base (show_base).
-fn lines_inside_split_cfg(
-    path: &str,
-    patch: &str,
-    show_head: &dyn Fn(&str) -> Option<String>,
-    show_base: &dyn Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    // (line, true if the line is from the base version)
-    let mut changed: Vec<(usize, bool)> = Vec::new();
-    let mut next_new = 0usize;
-    let mut next_old = 0usize;
-    for l in patch.lines() {
-        if l.starts_with("+++ ") || l.starts_with("--- ") {
-            continue;
-        } else if let Some(h) = l.strip_prefix("@@ ") {
-            let parts: Vec<&str> = h.split_whitespace().collect();
-            let num = |p: &str| p[1..].split(',').next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
-            if let Some(m) = parts.iter().find(|p| p.starts_with('-')) {
-                next_old = num(m);
-            }
-            if let Some(p) = parts.iter().find(|p| p.starts_with('+')) {
-                next_new = num(p);
-            }
-        } else if l.starts_with('+') {
-            changed.push((next_new, false));
-            next_new += 1;
-        } else if l.starts_with('-') {
-            changed.push((next_old, true));
-            next_old += 1;
-        }
-    }
-    let mut out = Vec::new();
-    // (first line, last line, text) of each split feature gate, per (path, is base version).
-    type Gates = Vec<(usize, usize, String)>;
-    let mut cache: std::collections::HashMap<(String, bool), Gates> = std::collections::HashMap::new();
-    for (line, base) in changed {
-        let show = if base { show_base } else { show_head };
-        let attrs = cache.entry((path.to_owned(), base)).or_insert_with(|| show(path).map(|t| split_cfg_attributes(&t)).unwrap_or_default());
-        for (start, end, text) in attrs.iter() {
-            if *start <= line && line <= *end {
-                out.push(text.clone());
-            }
-        }
-    }
-    out
-}
-
-/// (first line, last line, text) of each #[cfg(...)] attribute that spans several lines and
-/// contains feature. Lines are 1-based.
-fn split_cfg_attributes(text: &str) -> Vec<(usize, usize, String)> {
-    let mut out = Vec::new();
-    let mut from = 0;
-    loop {
-        let outer = text[from..].find("#[cfg(");
-        let inner = text[from..].find("#![cfg(");
-        let Some(i) = [outer, inner].into_iter().flatten().min() else { break };
-        let start = from + i;
-        // Start after the attribute's opening bracket, which is the second character for an outer
-        // #[cfg( and the third for an inner #![cfg(.
-        let scan_from = start + text[start..].find('[').map_or(1, |k| k + 1);
-        let mut end = scan_from;
-        let mut depth = 0usize;
-        let bytes = text.as_bytes();
-        let mut i = scan_from;
-        while i < bytes.len() {
-            let two = &bytes[i..(i + 2).min(bytes.len())];
-            if two == b"//" {
-                // A line comment: skip to the end of the line.
-                i += bytes[i..].iter().position(|b| *b == b'\n').unwrap_or(bytes.len() - i);
-            } else if two == b"/*" {
-                // A block comment, which may nest.
-                let mut level = 1usize;
-                i += 2;
-                while i < bytes.len() && level > 0 {
-                    let t = &bytes[i..(i + 2).min(bytes.len())];
-                    if t == b"/*" {
-                        level += 1;
-                        i += 2;
-                    } else if t == b"*/" {
-                        level -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-            } else if bytes[i] == b'"' {
-                // A string literal: skip to its closing quote.
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                i += 1;
-            } else if bytes[i] == b'[' {
-                depth += 1;
-                i += 1;
-            } else if bytes[i] == b']' {
-                if depth == 0 {
-                    end = i;
-                    break;
-                }
-                depth -= 1;
-                i += 1;
-            } else {
-                i += 1;
-            }
-        }
-        let seg = &text[start..=end.min(text.len() - 1)];
-        let first = text[..start].matches('\n').count() + 1;
-        let last = first + seg.matches('\n').count();
-        if last > first && seg.contains("feature") {
-            out.push((first, last, seg.to_owned()));
-        }
-        from = end + 1;
-        if from >= text.len() {
-            break;
-        }
-    }
-    out
-}
-
-/// Whether changes may change what `no-bundled-fonts-tests` checks: vectorcraft-text, a manifest,
-/// the lockfile, the toolchain, cargo's configuration, the workflows, xtask, any path that names
+/// Whether changes may change what `no-bundled-fonts-tests` checks: vectorcraft-text and
+/// vectorcraft-doc (its only workspace dependency), a manifest, the lockfile, the toolchain, cargo's configuration, the workflows, xtask, any path that names
 /// fonts, or a changed Rust line that mentions fonts, bundling or a feature gate.
 fn touches_fonts(files: &[String], lines: &[String]) -> bool {
     let file = |f: &str| {
         f.starts_with("crates/text/")
+            || f.starts_with("crates/doc/")
             || f.starts_with(".github/")
             || f.starts_with("xtask/")
             || f.starts_with(".cargo/")
@@ -972,16 +849,16 @@ fn ci_steps() -> Vec<Step> {
         (
             "no-bundled-fonts-tests",
             Box::new(|| {
-                // vectorcraft-text as such an embedder builds it, and the panels without their
-                // interface faces still bind every family they draw in. In a leg that saves the
-                // cache the builds record their units (xtask/src/cache_units.rs), so the entry
-                // keeps the workspace crates built without the fonts.
+                // vectorcraft-text as an embedder that brings its own fonts builds it. Only this
+                // crate is tested here: vectorcraft-ui-egui's dev-dependency vectorcraft-testkit
+                // turns the fonts back on, so its tests (install_fonts too) build the default
+                // configuration, which the shards already run. The `no-bundled-fonts` step lints
+                // the panels without their fonts. In a leg that saves the cache the build records
+                // its units (xtask/src/cache_units.rs), so the entry keeps the workspace crates
+                // built without the fonts.
                 let mut c = cargo();
                 c.args(["test", "-p", "vectorcraft-text", "--no-default-features", "--test", "without_bundled_fonts"]);
-                cache_units::run(c, "cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts")?;
-                let mut c = cargo();
-                c.args(["test", "-p", "vectorcraft-ui-egui", "--no-default-features", "--test", "install_fonts"]);
-                cache_units::run(c, "cargo test -p vectorcraft-ui-egui --no-default-features --test install_fonts")
+                cache_units::run(c, "cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts")
             }),
         ),
         ("pdf-deps", Box::new(|| pdf_deps::run(&root()))),
@@ -1139,6 +1016,7 @@ mod tests {
         }
         for file in [
             "crates/text/src/shape.rs",
+            "crates/doc/src/lib.rs",
             "Cargo.lock",
             "crates/ui-egui/Cargo.toml",
             ".github/workflows/ci.yml",
@@ -1191,56 +1069,31 @@ mod tests {
     }
 
     #[test]
+    fn the_decision_to_skip_the_tests_without_bundled_fonts() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let clean = || Ok((v(&["crates/ui-egui/src/panels/layers.rs"]), v(&["+    let row = ui.horizontal(|ui| ui.label(name));"])));
+        let fonts = || Ok((v(&["crates/text/src/shape.rs"]), Vec::new()));
+        // Only a selection of some tests, with changes that touch no fonts code, skips the step.
+        let why = fonts_tests_skip(Some("some"), clean).expect("a clean change list skips");
+        assert!(why.contains("1 changed files"), "{why}");
+        assert!(fonts_tests_skip(Some(" some "), clean).is_some());
+        // Every doubt runs it: a fonts-touching change list, an error, and any other selection,
+        // for which the changes are not even read.
+        assert_eq!(fonts_tests_skip(Some("some"), fonts), None);
+        assert_eq!(fonts_tests_skip(Some("some"), || Err("not a merge".to_owned())), None);
+        let unread = || -> Result<(Vec<String>, Vec<String>), String> { panic!("the changes are read only for a selection of some tests") };
+        for selection in [None, Some("all"), Some("none"), Some(""), Some("something")] {
+            assert_eq!(fonts_tests_skip(selection, unread), None, "{selection:?}");
+        }
+    }
+
+    #[test]
     fn a_split_feature_gate_or_a_non_ascii_text_path_runs_the_tests_without_bundled_fonts() {
         let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let ui = v(&["crates/ui-egui/src/panels/layers.rs"]);
         // A feature gate whose cfg and feature sit on separate lines.
         assert!(touches_fonts(&ui, &v(&["+#[cfg(", r#"+    feature = "default""#, "+)]"])));
         assert!(touches_fonts(&v(&["crates/text/\u{fc}n\u{ef}.rs"]), &[]));
-    }
-
-    #[test]
-    fn an_edit_inside_a_split_feature_gate_runs_the_tests_without_bundled_fonts() {
-        let source = "fn a() {}\n#[cfg(all(\n    feature = \"web\",\n    target_os = \"linux\"\n))]\nfn b() {}\n";
-        assert_eq!(split_cfg_attributes(source).iter().map(|(s, e, _)| (*s, *e)).collect::<Vec<_>>(), [(2, 5)]);
-        let patch = "diff --git a/src/x.rs b/src/x.rs\n--- a/src/x.rs\n+++ b/src/x.rs\n@@ -4 +4 @@\n-    target_os = \"linux\"\n+    target_os = \"windows\"\n";
-        let inside = lines_inside_split_cfg("src/x.rs", patch, &|_| Some(source.to_owned()), &|_| Some(source.to_owned()));
-        assert!(!inside.is_empty());
-        let ui = vec!["src/x.rs".to_owned()];
-        assert!(touches_fonts(&ui, &inside));
-        // A changed line outside the attribute adds nothing.
-        let outside = "+++ b/src/x.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn a() { }\n";
-        assert!(lines_inside_split_cfg("src/x.rs", outside, &|_| Some(source.to_owned()), &|_| Some(source.to_owned())).is_empty());
-        // A deletion-only edit inside the attribute is checked against the base version.
-        let deleted = "+++ b/src/x.rs\n@@ -4 +3,0 @@\n-    target_os = \"linux\"\n";
-        assert_eq!(lines_inside_split_cfg("src/x.rs", deleted, &|_| None, &|_| Some(source.to_owned())).len(), 1);
-    }
-
-    #[test]
-    fn a_split_inner_feature_gate_or_a_quoted_patch_header_runs_the_tests_without_bundled_fonts() {
-        // An inner attribute #![cfg(...)] that spans several lines.
-        let source = "#![cfg(all(\n    feature = \"web\",\n    target_os = \"linux\"\n))]\nfn b() {}\n";
-        assert_eq!(split_cfg_attributes(source).iter().map(|(s, e, _)| (*s, *e)).collect::<Vec<_>>(), [(1, 4)]);
-        let inner = "+++ b/src/x.rs\n@@ -3 +3 @@\n-    target_os = \"linux\"\n+    target_os = \"windows\"\n";
-        assert_eq!(lines_inside_split_cfg("src/x.rs", inner, &|_| Some(source.to_owned()), &|_| Some(source.to_owned())).len(), 2); // the hunk records the changed line once as deleted and once as added
-        // A patch whose header git quoted: the file name comes from the caller, not the header.
-        let outer_source = "fn a() {}\n#[cfg(all(\n    feature = \"web\",\n    target_os = \"linux\"\n))]\nfn b() {}\n";
-        let quoted = "--- \"a/src/\\303\\274n\\303\\257.rs\"\n+++ \"b/src/\\303\\274n\\303\\257.rs\"\n@@ -4 +4 @@\n-    target_os = \"linux\"\n+    target_os = \"windows\"\n";
-        let inside = lines_inside_split_cfg("src/\u{fc}n\u{ef}.rs", quoted, &|_| Some(outer_source.to_owned()), &|_| Some(outer_source.to_owned()));
-        assert_eq!(inside.len(), 2);
-        assert!(touches_fonts(&["src/\u{fc}n\u{ef}.rs".to_owned()], &inside));
-    }
-
-    #[test]
-    fn a_bracket_in_a_comment_does_not_end_a_split_feature_gate() {
-        let source = "#![cfg(all( // ]\n    feature = \"web\",\n    target_os = \"linux\"\n))]\nfn b() {}\n";
-        assert_eq!(split_cfg_attributes(source).iter().map(|(s, e, _)| (*s, *e)).collect::<Vec<_>>(), [(1, 4)]);
-        let block = "#[cfg(all( /* ] */\n    feature = \"web\",\n    target_os = \"linux\"\n))]\nfn b() {}\n";
-        assert_eq!(split_cfg_attributes(block).iter().map(|(s, e, _)| (*s, *e)).collect::<Vec<_>>(), [(1, 4)]);
-        let patch = "+++ b/src/x.rs\n@@ -3 +3 @@\n-    target_os = \"linux\"\n+    target_os = \"windows\"\n";
-        let inside = lines_inside_split_cfg("src/x.rs", patch, &|_| Some(source.to_owned()), &|_| Some(source.to_owned()));
-        assert_eq!(inside.len(), 2);
-        assert!(touches_fonts(&["src/x.rs".to_owned()], &inside));
     }
 
     #[test]
