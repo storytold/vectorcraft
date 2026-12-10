@@ -251,6 +251,15 @@ fn a_batch_omits_nested_undefined_command_parameters() {
 }
 
 #[test]
+fn an_undefined_command_parameter_takes_its_default() {
+    let mut s = two_docs();
+    let before = state(&s);
+    run(&mut s, "vc.run('object.move', {dx: 5, copy: undefined});").unwrap();
+    assert_ne!(state(&s)["docs"][1]["art"], before["docs"][1]["art"], "the selected object moved");
+    assert_eq!(objects(&s, 1), 1, "the omitted copy switch does not duplicate it");
+}
+
+#[test]
 fn a_batch_refuses_nested_explicit_null_command_parameters() {
     let mut s = two_docs();
     let before = state(&s);

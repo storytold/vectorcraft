@@ -1492,11 +1492,9 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     let id = id.clone();
     let params = match args.get(1) {
         None | Some(Data::Undefined) => json!({}),
-        // A property set to `undefined` is left out, as `JSON.stringify` leaves it out, so the
-        // command takes its default; an explicit `null` stays null.
-        Some(Data::Object(o)) => {
-            Value::Object(o.iter().filter(|(_, v)| !matches!(v, Data::Undefined)).map(|(k, v)| (k.clone(), to_json(v))).collect())
-        }
+        // The interpreter leaves out a property set to `undefined` at every depth (`read_plain` in
+        // vectorcraft-js), so the command takes its default; an explicit `null` stays null.
+        Some(d @ Data::Object(_)) => to_json(d),
         Some(_) => return Err(HostError::Type(PARAMS_NOT_OBJECT.to_string())),
     };
     let bytes = args.iter().map(data_size).sum();
