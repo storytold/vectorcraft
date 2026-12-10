@@ -1132,7 +1132,7 @@ fn biohazard_mark() -> PathData {
         let cy = 6.5 * a0.sin();
         let r_out = 9.0;
         let r_in = 4.0;
-        // Open ~220° facing outward so the lobe reads as a crescent, not a disc.
+        // Open ~126° (open=1.1 rad each side) facing outward so the lobe reads as a crescent, not a disc.
         let open = 1.1;
         let a_start = a0 - open;
         let a_end = a0 + open;
