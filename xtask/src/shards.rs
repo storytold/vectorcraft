@@ -483,15 +483,21 @@ pub fn check() -> Result<Vec<Shard>, String> {
     Ok(shards)
 }
 
-/// The lines of the `shard-members: |` block in `workflow`, trimmed.
-fn shard_members(workflow: &str) -> Vec<&str> {
-    let mut lines = workflow.lines().skip_while(|l| l.trim() != "shard-members: |");
-    let Some(key) = lines.next() else { return Vec::new() };
+/// The lines of each `shard-members: |` block in `workflow`, trimmed, one list per block in the
+/// order of the file.
+fn shard_members(workflow: &str) -> Vec<Vec<&str>> {
+    let lines: Vec<&str> = workflow.lines().collect();
     let indent = |l: &str| l.len() - l.trim_start().len();
-    lines.take_while(|l| !l.trim().is_empty() && indent(l) > indent(key)).map(str::trim).collect()
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim() == "shard-members: |")
+        .map(|(i, key)| lines[i + 1..].iter().take_while(|l| !l.trim().is_empty() && indent(l) > indent(key)).map(|l| l.trim()).collect())
+        .collect()
 }
 
-/// Checks that `workflow`'s `shard-members` block names each shard's crates as [`GROUPS`] does.
+/// Checks that every `shard-members` block in `workflow` (the Linux and the Windows gate calls)
+/// names each shard's crates as [`GROUPS`] does.
 fn workflow_members(workflow: &str) -> Result<(), String> {
     let expected: Vec<String> = GROUPS
         .iter()
@@ -506,11 +512,18 @@ fn workflow_members(workflow: &str) -> Result<(), String> {
             Group::Rest => "(rest)".to_owned(),
         })
         .collect();
-    let found = shard_members(workflow);
-    if found != expected {
-        return Err(format!(
-            "shard-members in .github/workflows/ci.yml does not match xtask/src/shards.rs › GROUPS:\n  found:    {found:?}\n  expected: {expected:?}"
-        ));
+    let blocks = shard_members(workflow);
+    if blocks.is_empty() {
+        return Err(format!(".github/workflows/ci.yml has no shard-members block (xtask/src/shards.rs › GROUPS expects {expected:?})"));
+    }
+    for (i, found) in blocks.iter().enumerate() {
+        if *found != expected {
+            return Err(format!(
+                "shard-members block {} of {} in .github/workflows/ci.yml does not match xtask/src/shards.rs › GROUPS:\n  found:    {found:?}\n  expected: {expected:?}",
+                i + 1,
+                blocks.len()
+            ));
+        }
     }
     Ok(())
 }
@@ -813,7 +826,24 @@ geom v0.1.0 (/w/geom)|
                 assert!(named.iter().any(|n| reaches(n, crate_)), "no crate on the shard of `{crate_}`'s integration tests depends on it");
             }
         }
-        assert_eq!(shard_members("    shard-members: |\n      a b\n      (rest)\n    next: 1\n"), ["a b", "(rest)"]);
+        assert_eq!(shard_members("    shard-members: |\n      a b\n      (rest)\n    next: 1\n"), [["a b", "(rest)"]]);
         assert!(shard_members("test-shards: 6\n").is_empty());
+    }
+
+    #[test]
+    fn every_shard_members_block_of_the_workflow_must_match_the_groups() {
+        let workflow = include_str!("../../.github/workflows/ci.yml");
+        assert!(shard_members(workflow).len() >= 2, "ci.yml has a shard-members block for the Linux and the Windows gate");
+        assert_eq!(workflow_members(workflow), Ok(()));
+        // A second block that drifts from the first (a crate moved on the Windows call only) fails.
+        let block =
+            |members: &[&str]| format!("    shard-members: |\n{}\n    next: 1\n", members.iter().map(|m| format!("      {m}\n")).collect::<String>());
+        let good = shard_members(workflow).swap_remove(0);
+        let mut drifted = good.clone();
+        drifted.swap(2, 4);
+        assert_eq!(workflow_members(&block(&good)), Ok(()));
+        let err = workflow_members(&format!("{}{}", block(&good), block(&drifted))).err().unwrap_or_default();
+        assert!(err.contains("shard-members block 2 of 2"), "{err}");
+        assert!(workflow_members("test-shards: 5\n").is_err());
     }
 }
