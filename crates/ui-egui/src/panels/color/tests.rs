@@ -159,6 +159,10 @@ fn a_spectrum_pick_keeps_the_shown_cmyk_sliders() {
     let picked = picked_in(&app, shown_mode(&app), &spectrum);
     choose(&mut app, &tgt, picked, Live::Released, false);
     assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Rgb { .. })), "RGB sliders keep RGB");
+    // Web Safe RGB sliders: the pick stays as picked, not snapped to a web-safe colour.
+    app.ui.color_panel.mode = ColorPanelMode::WebColorSliders;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::WebColorSliders));
+    assert_eq!(picked_in(&app, shown_mode(&app), &spectrum), picked_color(&spectrum), "a Web Safe pick keeps its colour");
 }
 
 /// #1675: the mode picked last is kept with the UI state, which the app saves with its

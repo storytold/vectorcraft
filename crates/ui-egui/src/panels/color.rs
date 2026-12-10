@@ -166,17 +166,21 @@ fn picked_color(p: &PickedColor) -> Color {
 }
 
 /// The colour a pick for the shown `mode` sets: one picked without model values (the spectrum, a chip, the hex
-/// field) in that mode's model, so a pick in CMYK sliders stays CMYK and the sliders don't switch to RGB (#11407).
-/// CMYK goes through the front document's color settings, as the document stores an RGB colour given to it, so the
-/// colour shown is the one picked.
+/// field) in that mode's model when it is in another, so a pick in CMYK sliders stays CMYK and the sliders don't switch
+/// to RGB (#11407). CMYK goes through the front document's color settings, as the document stores an RGB colour given
+/// to it, so the colour shown is the one picked. A pick already in the mode's model is kept as picked: an RGB pick in
+/// the HSB or Web Safe RGB sliders is not snapped to the web-safe colours.
 fn picked_in(app: &VectorcraftApp, mode: Option<ColorPanelMode>, p: &PickedColor) -> Color {
     let c = picked_color(p);
     match mode {
-        Some(m) if p.model.is_none() && mode_model(m) == cms::Model::Cmyk && !holds(m, &c) => {
-            let inks = app.session.active().map_or_else(cms::active, |st| vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc));
-            inks.convert(&c, cms::Model::Cmyk, inks.settings().intent)
+        Some(m) if p.model.is_none() && !holds(m, &c) => {
+            if mode_model(m) == cms::Model::Cmyk {
+                let inks = app.session.active().map_or_else(cms::active, |st| vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc));
+                inks.convert(&c, cms::Model::Cmyk, inks.settings().intent)
+            } else {
+                convert_to(m, &c)
+            }
         }
-        Some(m) if p.model.is_none() => convert_to(m, &c),
         _ => c,
     }
 }
