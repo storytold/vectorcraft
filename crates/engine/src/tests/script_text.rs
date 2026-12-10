@@ -504,14 +504,15 @@ fn auto_leading_reads_the_paragraph_of_the_range_inside_one_run() {
 fn a_font_that_missing_glyph_protection_keeps_off_some_characters_throws() {
     let (from, to, c) = ("Source Sans 3", "JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
-    // Both faces ship in assets/fonts: with the bundled fonts the test fails when either one is
-    // missing, and without them it is skipped. A lookup that falls back to another face counts
-    // as missing.
+    // Bundled builds must exercise the warning with these exact regular faces. A build without
+    // bundled fonts can skip the test if its installed faces do not have the same coverage.
     let regular = |family: &str| db.face(family, "Regular").filter(|f| f.family == family && f.style == "Regular");
-    let faces = regular(from).zip(regular(to));
-    assert!(faces.is_some() || !cfg!(feature = "bundled-fonts"), "{from} Regular or {to} Regular is not available");
-    if !faces.is_some_and(|(source, dest)| source.covers(c) && !dest.covers(c)) {
-        return; // Installed fonts of these names cover other characters.
+    let expected_coverage = regular(from).zip(regular(to)).is_some_and(|(source, dest)| {
+        source.covers(c) && !dest.covers(c) && ['a', 'c'].into_iter().all(|ch| source.covers(ch) && dest.covers(ch))
+    });
+    assert!(expected_coverage || !cfg!(feature = "bundled-fonts"), "{from} and {to} Regular must provide the expected glyph coverage");
+    if !expected_coverage {
+        return;
     }
     let pick = format!("var r = app.activeDocument.textFrames[0].textRange, f = app.textFonts.getByName('{to} Regular');");
     for (kept, message) in [
@@ -522,7 +523,7 @@ fn a_font_that_missing_glyph_protection_keeps_off_some_characters_throws() {
         s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
         let text = format!("a{kept}c");
         let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": text, "font": from})).unwrap()["id"].as_u64().unwrap());
-        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 1, "end": 1 + kept.chars().count(), "features": ["-liga"]})).unwrap();
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 1, "end": 1 + kept.len(), "features": ["-liga"]})).unwrap();
 
         let e = failure(&mut s, &format!("{pick} r.textFont = f;"));
         assert!(e.contains(message), "{e}");
