@@ -253,6 +253,9 @@ impl Row {
         options.entry("preserveEditing").or_insert(json!(false));
         let bleed_given = options.get("bleed").is_some_and(|b| !b.is_null());
         let options = Value::Object(options);
+        if format.id == "eps" {
+            super::eps::check_scoped_export(&options, C)?;
+        }
         // A PDF preset (built-in or saved) becomes its settings.
         let options = if format.id == "pdf" { super::pdf::expand_preset(s, C, &options)?.into_owned() } else { options };
         let mut row = Self { format, size, suffix, folder, options, key: String::new(), bleed_given };
