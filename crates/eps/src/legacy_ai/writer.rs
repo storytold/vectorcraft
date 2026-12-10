@@ -225,8 +225,12 @@ impl<'a> Writer<'a> {
         self.locked = false;
         self.line("0 A");
         self.in_hidden = !n.visible;
-        // Ruler guides are kept in the document's native copy only.
-        let art: Vec<Arc<Node>> = children.iter().filter(|c| !c.is_ruler_guide()).cloned().collect();
+        // Ruler guides are kept in the document's native copy only. A layer at opacity 0 draws
+        // none of its art, so none of it is written.
+        let art: Vec<Arc<Node>> = match n.opacity > 0.0 {
+            true => children.iter().filter(|c| !c.is_ruler_guide()).cloned().collect(),
+            false => vec![],
+        };
         self.contents(&art, *clip, false);
         self.in_hidden = false;
         self.line("LB\n%AI5_EndLayer--");
@@ -286,6 +290,10 @@ impl<'a> Writer<'a> {
     fn node(&mut self, n: &Node, locked: bool) {
         // Ruler guides are kept in the document's native copy only.
         if n.is_ruler_guide() {
+            return;
+        }
+        // An object at opacity 0 draws nothing; the format has no opacity, so writing it would paint it.
+        if n.opacity.is_nan() || n.opacity <= 0.0 {
             return;
         }
         if !n.visible && !self.in_hidden {
@@ -483,7 +491,8 @@ impl<'a> Writer<'a> {
     }
 
     /// A path's fills and strokes: one object with one fill and a plain stroke over it where it
-    /// can be, else a group of an object for each (in paint order).
+    /// can be, else a group of an object for each (in paint order). Fills and strokes at opacity 0
+    /// draw nothing and are left out.
     fn shape(&mut self, n: &Node, path: &PathData, rule: FillRule) {
         if path.is_empty() {
             return;
@@ -493,8 +502,8 @@ impl<'a> Writer<'a> {
             .items
             .iter()
             .filter(|i| match i {
-                AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
-                AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0 && s.width.is_finite(),
+                AppearanceItem::Fill(f) => f.visible && !f.paint.is_none() && f.opacity > 0.0,
+                AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.opacity > 0.0 && s.width > 0.0 && s.width.is_finite(),
             })
             .collect();
         for i in &items {
@@ -726,9 +735,16 @@ impl<'a> Writer<'a> {
 
     // ---------- colour ----------
 
-    /// How `p` (a solid paint) is written.
+    /// How `p` (a solid paint) is written. Another paint is written as a color, never black: a
+    /// gradient with stops as their average color, any other paint as a middle gray.
     pub(super) fn ink(&self, p: &Paint) -> Ink {
-        let Paint::Solid { color, swatch, tint } = p else { return Ink::Gray(0.0) };
+        let Paint::Solid { color, swatch, tint } = p else {
+            let near = match p {
+                Paint::Gradient(g) if !g.gradient.stops.is_empty() => average(&g.gradient),
+                _ => Color::gray(0.5),
+            };
+            return self.ink(&Paint::solid(near));
+        };
         let doc = self.doc;
         let intent = self.cms.settings().intent;
         if let Some(name) = swatch
