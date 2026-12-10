@@ -7849,13 +7849,18 @@ fn leaving_isolation_draws_the_edits_made_in_it() {
         shapes(&mut app, &ctx);
         app.run("object.exitIsolation", json!({})).unwrap();
         app.canvas.renderer.stats.drawn = usize::MAX;
-        shapes(&mut app, &ctx);
+        let (_, mut delta) = frame_output(&mut app, &ctx);
+        let partial = before.and_then(|t| delta.set.iter().find(|(id, _)| **id == t)).and_then(|(_, d)| d.last()).map(|d| d.pos.is_some());
+        delta.clear();
         let key = app.canvas.key.clone().unwrap();
         assert_eq!(
             (key.isolated, key.revision),
             (None, app.session.active().unwrap().revision),
             "big {big}: the frame is shown for the document now"
         );
+        if !big {
+            assert_eq!(partial, Some(true), "big {big}: the part near the edit is uploaded into the frame from before isolation mode");
+        }
         let drawn = app.canvas.renderer.stats.drawn;
         assert_ne!(drawn, usize::MAX, "big {big}: the edit was drawn");
         assert_eq!(tex(&app) == before, !big, "big {big}: the frame from before isolation mode shows again only for a small edit");
