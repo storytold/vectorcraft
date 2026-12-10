@@ -430,10 +430,14 @@ fn apply_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase
 /// Switch the panel to `mode`, converting the colour to its model (a tint becomes a process
 /// colour).
 pub(crate) fn set_mode(app: &mut VectorcraftApp, tgt: &Target, mode: ColorPanelMode) -> Result<(), String> {
-    app.ui.color_panel.mode = mode;
-    if app.session.active().is_none() {
-        return Ok(());
+    if app.session.active().is_some() {
+        convert_target_to_mode(app, tgt, mode)?;
     }
+    app.ui.color_panel.mode = mode;
+    Ok(())
+}
+
+fn convert_target_to_mode(app: &mut VectorcraftApp, tgt: &Target, mode: ColorPanelMode) -> Result<(), String> {
     if mode != ColorPanelMode::LabSliders {
         if !mode_changes(app, tgt, mode) {
             return Ok(());
@@ -660,6 +664,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let now = app.ui.color_panel.mode;
     // Shift-click on the spectrum cycles the mode inside the panel; the colour follows it here.
     if now != before.mode && picked_mode(now).is_some() {
+        app.ui.color_panel.mode = before.mode;
         let _ = set_mode(app, &tgt, now);
     }
 }

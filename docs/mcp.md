@@ -803,8 +803,9 @@ objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" pr
 
 In the app's Color panel and Color Picker, RGB, HSB, hex and Web Safe RGB values describe the active working RGB
 space. RGB edits preserve the other native channels; HSB uses those same working RGB components. Colors outside
-display sRGB retain their native numeric values. `ui.colorPanel` selects the panel mode and `ui.colorPicker`
-opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
+display sRGB retain their native numeric values. `ui.colorPanel` selects the panel mode. A rejected conversion leaves
+the previous mode selected. `ui.colorPicker` opens the picker through `run_command` with the remote backend.
+Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does.
 While the picker is open, it adds no dimming of its own over the canvas of the current window, so the live preview shows the picked color. Another open dialog, such as New Swatch, can still dim the canvas with its own scrim.
 The wheel scrolls and zooms the view, and a middle-button drag or a drag with Space held pans it; other presses on the
@@ -9280,7 +9281,9 @@ of each targeted gradient. Each object and text run keeps its other stops, place
 appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity` (0 to 1 or 0 to 100),
 `offset` (0 to 1), or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's
 own color and removes its color-swatch link. A color or swatch replaces that stop's color and link.
-Other stop fields stay unchanged. Solid paints and gradients without that stop are skipped.
+Replacing the color or swatch clears the stop's explicit process plates. Mode conversion also clears
+them if it changes the color or removes the swatch link. Other stop fields stay unchanged.
+Solid paints and gradients without that stop are skipped.
 `stop` cannot accompany other gradient edits, and `colorMode` cannot accompany `color`, `swatch` or `tint`.
 The usual `stroke`, `item`, `aligned`, `id`, `ids`, `target` and `defaultsOnly` targeting applies.
 A stop edit that changes multiple objects creates one undo step. If a stop edit targets art and changes
@@ -9295,8 +9298,9 @@ point's own color and preserves the other point fields. `colorMode` cannot accom
 Pass `{"target": "gradientStop"}` to a `colorPanel.*` mode command to convert the popover's selected
 stop or point, including a mixed selection. If a targeted freeform gradient lacks the selected point,
 the command returns an error and leaves the gradients and panel mode unchanged.
-If a Location edit moves a stop to different indices across the compatible
-gradients, the popover closes and clears the selected stop. Pick a stop again to continue editing.
+The popover closes and clears the selected stop if a Location edit moves stops to different indices or
+if the new index matches a stop in a ramp gradient that lacked the original stop. Pick a stop again to
+continue editing.
 The same commands without that parameter retain the Color panel's active-proxy behavior.
 
 Applying a gradient swatch (`paint.setFill {swatch}`) records it as the gradient's `swatch` (the Swatches panel

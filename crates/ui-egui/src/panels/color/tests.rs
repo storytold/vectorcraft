@@ -380,6 +380,34 @@ fn ui_color_panel_answers_junk_params_without_a_panic() {
 }
 
 #[test]
+fn ui_color_panel_keeps_its_mode_when_a_symbol_part_rejects_the_conversion() {
+    let mut app = app();
+    app.run("paint.editGradient", json!({"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]})).unwrap();
+    app.run("shape.rectangle", json!({"x": 90, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let instance = app.run("symbol.new", json!({"name": "Sample", "type": "dynamic"})).unwrap()["id"].clone();
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    assert!(matches!(target_now(&app), Target::Stop { .. }));
+    app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+    let before = crate::panels::current_paints(&app);
+    let undo = app.session.active().unwrap().history.undo.len();
+    assert!(app.run("ui.colorPanel", json!({"mode": "grayscale"})).unwrap_err().contains("symbol"));
+    assert_eq!(crate::panels::current_paints(&app), before);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    assert_eq!(app.ui.color_panel.mode, ColorPanelMode::RgbSliders);
+}
+
+#[test]
+fn dragging_a_stop_without_a_document_reports_the_preview_setup_error() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let setup = app.begin_interaction("Gradient").unwrap_err();
+    let drag = crate::panels::gradient::edit_stop(&mut app, 0, json!({"opacity": 0.25}), false, None, Live::Dragging);
+    assert_eq!(drag, Err(setup));
+    let release = crate::panels::gradient::edit_stop(&mut app, 0, json!({"opacity": 0.25}), false, None, Live::Released);
+    assert!(release.unwrap_err().contains("paint.editGradient"));
+}
+
+#[test]
 fn a_mixed_selection_has_no_colour_to_edit() {
     let mut app = app();
     let ctx = crate::testing::ui_context();

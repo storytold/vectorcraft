@@ -1253,7 +1253,8 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
     if phase == Live::Released && std::mem::take(&mut app.canvas.committed_preview) {
         return Ok(());
     }
-    if app.begin_interaction(label).is_ok() {
+    let setup = app.begin_interaction(label);
+    if setup.is_ok() {
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
@@ -1287,7 +1288,7 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
     } else if phase == Live::Released {
         app.run(cmd, params).map(drop)
     } else {
-        Ok(())
+        setup
     }
 }
 

@@ -963,7 +963,10 @@ fn common_moved_index(app: &VectorcraftApp, paint: &GradientPaint, index: usize,
     let edited = app.session.gradient_edit_paints(!app.session.fill_active).ok()?;
     edited
         .all_paints_match(|paint| match paint {
-            Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform => moved_index(g).is_none_or(|index| index == shown),
+            Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform => match moved_index(g) {
+                Some(index) => index == shown,
+                None => g.gradient.stops.get(shown).is_none(),
+            },
             _ => true,
         })
         .then_some(shown)
@@ -1055,6 +1058,14 @@ mod tests {
 
     fn is_open(app: &VectorcraftApp) -> bool {
         app.dialogs().unwrap().with(|host| host.is_open::<GradientStopPopover>())
+    }
+
+    fn file_fields(app: &VectorcraftApp, fields: PopoverFields) {
+        app.dialogs().unwrap().with(|host| {
+            if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)) {
+                popover.filed.fields = fields;
+            }
+        });
     }
 
     fn set(app: &VectorcraftApp, field: &str, value: Value) -> Result<(), String> {
@@ -2410,14 +2421,7 @@ mod tests {
             let before = fills(&app);
             let undo = app.session.active().unwrap().history.undo.len();
             let context = ctx(&app);
-            let file = |app: &VectorcraftApp, fields| {
-                app.dialogs().unwrap().with(|host| {
-                    if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)) {
-                        popover.filed.fields = fields;
-                    }
-                });
-            };
-            file(&app, PopoverFields { location: Some(80.0), ..Default::default() });
+            file_fields(&app, PopoverFields { location: Some(80.0), ..Default::default() });
             host::pump(&mut app, &context);
             let moved = fills(&app);
             for (i, index) in [2, if aligned { 2 } else { 1 }].into_iter().enumerate() {
@@ -2426,7 +2430,7 @@ mod tests {
                 assert_eq!(now.gradient.stops[index].color, was.gradient.stops[1].color);
             }
             assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
-            file(&app, PopoverFields { opacity: Some(25.0), ..Default::default() });
+            file_fields(&app, PopoverFields { opacity: Some(25.0), ..Default::default() });
             host::pump(&mut app, &context);
             if aligned {
                 for paint in fills(&app) {
@@ -2442,6 +2446,57 @@ mod tests {
                 assert_eq!(fills(&app), moved, "a later popover edit must leave the unrelated stop untouched");
                 assert_eq!(app.session.selected_stop(), None);
                 assert!(!is_open(&app));
+            }
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(fills(&app), before);
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        }
+    }
+
+    #[test]
+    fn moving_a_stop_does_not_retarget_a_gradient_that_lacked_it() {
+        for (location, keep_open) in [(10.0, false), (45.0, true)] {
+            let mut app = distinct_gradients();
+            let ids = app.session.active().unwrap().selection.objects.clone();
+            app.run(
+                "paint.editGradient",
+                json!({"id": ids[0].0, "stops": [
+                    {"offset": 0, "color": "#ffffff"},
+                    {"offset": 0.3, "color": "#ff0000"},
+                    {"offset": 0.6, "color": "#00ff00"},
+                    {"offset": 1, "color": "#0000ff"}
+                ]}),
+            )
+            .unwrap();
+            app.run("paint.editGradient", json!({"id": ids[1].0, "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}))
+                .unwrap();
+            open_at(&mut app, 3, opener());
+            assert!(is_open(&app));
+            assert_eq!(app.session.selected_stop(), Some(3));
+            let before = fills(&app);
+            let undo = app.session.active().unwrap().history.undo.len();
+            let ctx = ctx(&app);
+            file_fields(&app, PopoverFields { location: Some(location), ..Default::default() });
+            host::pump(&mut app, &ctx);
+            let moved = fills(&app);
+            assert_eq!(moved[1], before[1]);
+            let Paint::Gradient(long) = &moved[0] else { panic!("expected a gradient") };
+            let index = if keep_open { 2 } else { 1 };
+            assert_eq!(long.gradient.stops[index].offset, (location / 100.0) as f32);
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+
+            file_fields(&app, PopoverFields { opacity: Some(25.0), ..Default::default() });
+            host::pump(&mut app, &ctx);
+            assert_eq!(fills(&app)[1], before[1], "the later edit must leave the skipped gradient untouched");
+            assert_eq!(is_open(&app), keep_open);
+            assert_eq!(app.session.selected_stop(), keep_open.then_some(index));
+            if keep_open {
+                let Paint::Gradient(long) = &fills(&app)[0] else { panic!("expected a gradient") };
+                assert_eq!(long.gradient.stops[index].opacity, 0.25);
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(fills(&app), moved);
+            } else {
+                assert_eq!(fills(&app), moved);
             }
             app.run("edit.undo", json!({})).unwrap();
             assert_eq!(fills(&app), before);
@@ -2507,6 +2562,15 @@ mod tests {
             assert!(popover.filed.mode_command.is_none());
         });
         assert!(result.unwrap_err().contains(&format!("no point {point}")));
+        assert_eq!(app.ui.color_panel.mode, ColorPanelMode::RgbSliders);
+
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.mode = Some(ColorPanelMode::GrayscaleSlider);
+        });
+        let context = ctx(&app);
+        host::pump(&mut app, &context);
+        assert_eq!(fills(&app), before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
         assert_eq!(app.ui.color_panel.mode, ColorPanelMode::RgbSliders);
     }
 
