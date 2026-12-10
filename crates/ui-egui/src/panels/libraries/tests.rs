@@ -511,6 +511,26 @@ fn a_cmyk_swatch_dropped_on_the_panel_keeps_its_name() {
     assert!(lab.contains("L 52 a 70 b -30") && !lab.contains('#'), "the Lab row's values: {lab}");
 }
 
+/// An unnamed color's row shows the values its name was made from: a channel ending in .5 rounds
+/// away from zero in both, and a channel just below zero reads 0 in both, never -0.
+#[test]
+fn an_unnamed_colors_row_rounds_its_values_as_its_name_does() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let mut add = |color: Value| app.run("library.add", json!({"kind": "fillColor", "color": color})).unwrap()["name"].as_str().unwrap().to_string();
+    let lab = add(json!({"l": 52.5, "a": -30.5, "b": -0.4}));
+    let cmyk = add(json!({"c": 12.5, "m": 0, "y": 0, "k": 0}));
+    let gray = add(json!({"gray": 12.5}));
+    assert_eq!([lab.as_str(), cmyk.as_str(), gray.as_str()], ["L=53 a=-31 b=0", "C=13 M=0 Y=0 K=0", "Gray K=13"]);
+    let mut panel = Harness::new(app, with_source);
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    for (name, values) in [(lab, "L 53 a -31 b 0"), (cmyk, "C 13% M 0% Y 0% K 0%"), (gray, "K 13%")] {
+        let beside = panel.description(&name).unwrap_or_default();
+        assert!(beside.contains(values), "{name}'s row: {beside}");
+    }
+}
+
 /// The open dialog opened last, and the value of its field `name`.
 fn last_dialog(app: &VectorcraftApp) -> (craft::ui::dialog::DialogId, Value) {
     let open = open_dialogs(app);

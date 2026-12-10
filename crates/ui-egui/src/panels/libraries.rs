@@ -43,6 +43,7 @@ use egui::{Color32, ColorImage, CornerRadius, Rect, Response, Shape, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::resample::{Resample, fitted};
+use vectorcraft_doc::swatches::color_channels;
 use vectorcraft_engine::cmd::library::{ItemKind, LIBRARY_EXT, LIBRARY_EXTS, Libraries, Library, LibraryGroup};
 
 use crate::VectorcraftApp;
@@ -272,11 +273,13 @@ enum Look<'a> {
     },
 }
 
-/// The stored channels of a CMYK, gray or Lab color in the same notation as the Swatches and Info
-/// panels ("C 10% M 20% Y 30% K 0%", "K 40%", "L 52 a 70 b -30"); `None` for an RGB color.
+/// The stored channels of a CMYK, gray or Lab color in the Swatches and Info panels' notation
+/// ("C 10% M 20% Y 30% K 0%", "K 40%", "L 52 a 70 b -30"), rounded as the color's generated name
+/// ([`vectorcraft_doc::swatches::color_name`]) rounds them; `None` for an RGB color.
 fn model_value(color: &Color) -> Option<String> {
+    let unit = if matches!(color, Color::Cmyk { .. } | Color::Gray { .. }) { "%" } else { "" };
     (!matches!(color, Color::Rgb { .. }))
-        .then(|| super::info::color_values(color).into_iter().map(|(channel, value)| format!("{channel} {value}")).collect::<Vec<_>>().join(" "))
+        .then(|| color_channels(*color).into_iter().map(|(channel, value)| format!("{channel} {value}{unit}")).collect::<Vec<_>>().join(" "))
 }
 
 impl Look<'_> {
