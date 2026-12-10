@@ -164,6 +164,28 @@ fn files_picked_together_are_read_and_opened_in_turn() {
     });
 }
 
+/// Continue in Background, chosen while one of the files picked together is read, holds for the
+/// files that wait their turn: they are read in the status bar only, with no progress window.
+#[test]
+fn files_picked_together_stay_in_the_background_once_it_is_chosen() {
+    with_threads(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let bytes = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+        app.services.read = Some(Box::new(move |_: &str| Ok(bytes.clone())));
+        let files = ["/art/first.vectorcraft", "/art/second.vectorcraft", "/art/third.vectorcraft"];
+        queue(&mut app, files.map(|f| (f.to_string(), None)));
+        assert!(any_shown(&app), "the first file shows in the progress window");
+        assert_eq!(hide_all(&mut app)["hidden"], 3, "the file being read and the two that wait");
+        open_ready(&mut app);
+        assert_eq!(app.opening.pending.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/art/second.vectorcraft"]);
+        assert!(!any_shown(&app), "the next file is read in the background too");
+        open_ready(&mut app);
+        assert!(!any_shown(&app));
+        open_ready(&mut app);
+        assert_eq!(app.session.documents().len(), 3);
+    });
+}
+
 fn install_importer(app: &mut VectorcraftApp, src: &str) {
     let wasm = wat::parse_str(src).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();

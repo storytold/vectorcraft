@@ -118,6 +118,9 @@ pub struct Queued {
     /// Automation asked for the pick ([`VectorcraftApp::automation_asked`]): the file opens as
     /// automation's, so a plug-in among the files asks a question no one can approve.
     automated: bool,
+    /// The progress window's Continue in Background was chosen while the file waited
+    /// ([`hide_all`]): its read or conversion starts in the status bar only.
+    background: bool,
 }
 
 /// Queues `files` (paths, or names with the contents the browser read) to open in order
@@ -125,7 +128,7 @@ pub struct Queued {
 /// automation's), and opens those that may open now.
 pub(crate) fn queue(app: &mut VectorcraftApp, files: impl IntoIterator<Item = (String, Option<Vec<u8>>)>) {
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
-    app.opening.queued.extend(files.into_iter().map(|(name, bytes)| Queued { name, bytes, scope: scope.clone(), automated }));
+    app.opening.queued.extend(files.into_iter().map(|(name, bytes)| Queued { name, bytes, scope: scope.clone(), automated, background: false }));
     open_queued(app);
 }
 
@@ -142,7 +145,7 @@ pub(crate) fn open_queued(app: &mut VectorcraftApp) {
         && crate::plugin_runs::checks_started(app) == 0
         && may_switch(app)
     {
-        let Queued { name, bytes, scope, automated } = app.opening.queued.remove(0);
+        let Queued { name, bytes, scope, automated, background } = app.opening.queued.remove(0);
         scope.run(|| {
             crate::file_asks::as_automated(app, automated, |app| match bytes {
                 Some(bytes) => crate::io::open_bytes_reporting(app, &name, &bytes),
@@ -151,6 +154,12 @@ pub(crate) fn open_queued(app: &mut VectorcraftApp) {
                 }
             })
         });
+        // The loop starts a file only when nothing is being read or converted, so whatever is
+        // now is this file's.
+        if background {
+            app.opening.pending.iter_mut().for_each(|p| p.hidden = true);
+            app.opening.converting.iter_mut().for_each(|c| c.hidden = true);
+        }
     }
 }
 
@@ -420,9 +429,16 @@ pub fn can_cancel(app: &VectorcraftApp) -> bool {
 }
 
 /// The progress window's Continue in Background: the files go on being read, and the drawings
-/// converted, shown in the status bar only → `{hidden: n}`.
+/// converted, shown in the status bar only, and the files picked with them that wait their turn
+/// ([`queue`]) are read in the status bar only too → `{hidden: n}`.
 pub fn hide_all(app: &mut VectorcraftApp) -> Value {
     let mut n = 0;
+    for background in app.opening.queued.iter_mut().map(|q| &mut q.background) {
+        if !*background {
+            *background = true;
+            n += 1;
+        }
+    }
     for hidden in app.opening.pending.iter_mut().map(|p| &mut p.hidden).chain(app.opening.converting.iter_mut().map(|c| &mut c.hidden)) {
         if !*hidden {
             *hidden = true;
