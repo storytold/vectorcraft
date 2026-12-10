@@ -225,7 +225,7 @@ fn a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(app: &mut
     let path = "/tmp/background.vectorcraft".to_string();
     let file = fileio::read_for_open_asking("background.vectorcraft", tagged, Some(path.clone()), &json!({}), false, false, true).unwrap();
     assert!(file.read_left());
-    let r = open_or_ask(app, file, Some(path.clone()), true).unwrap();
+    let r = open_or_ask(app, file, Some(path.clone()), OpenRead::Background { hidden: false }).unwrap();
     assert_eq!(r, json!({ "dialog": OPEN_KIND, "queued": true }));
     app.run("edit.colorSettings", json!({"askMismatchOpen": false})).unwrap();
     let id = open_id::<ProfileMismatchDialog>(app);
@@ -233,12 +233,38 @@ fn a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(app: &mut
         answer_cancel(app, id);
         assert!(app.queued_profile_opens.is_empty());
         assert_eq!(app.opening.pending.len(), 1, "read off the UI thread");
+        assert!(crate::opening::any_shown(app));
         assert_eq!(app.session.documents().len(), docs, "not open before its read is done");
         crate::opening::tests::open_ready(app);
     });
     assert_eq!(app.session.documents().len(), docs + 1);
     assert_eq!(app.ui.recent_files.first(), Some(&path));
     app.run("edit.colorSettings", json!({"askMismatchOpen": true})).unwrap();
+}
+
+fn files_picked_together_keep_background_visibility_through_profile_confirmation(app: &mut VectorcraftApp, tagged: &[u8]) {
+    let plain = file(None);
+    let tagged = tagged.to_vec();
+    let reader = app
+        .services
+        .read
+        .replace(Box::new(move |path: &str| Ok(if path.ends_with("profile-tagged.vectorcraft") { tagged.clone() } else { plain.clone() })));
+    crate::opening::tests::with_threads(|| {
+        let before = app.session.documents().len();
+        let paths = ["/art/profile-plain.vectorcraft", "/art/profile-tagged.vectorcraft"];
+        crate::opening::queue(app, paths.map(|path| (path.to_string(), None)));
+        assert_eq!(app.run("file.openInBackground", json!({})).unwrap()["hidden"], 2);
+        crate::opening::tests::open_ready(app);
+        crate::opening::tests::open_ready(app);
+        let id = open_id::<ProfileMismatchDialog>(app);
+        assert_eq!(app.session.documents().len(), before + 1);
+        assert!(answer_ok(app, id));
+        assert_eq!(app.opening.pending.len(), 1);
+        assert!(!crate::opening::any_shown(app), "the remaining profile read stays in the background");
+        crate::opening::tests::open_ready(app);
+        assert_eq!(app.session.documents().len(), before + 2);
+    });
+    app.services.read = reader;
 }
 
 /// Color Settings change the open question while it is open: OK asks the question as it is now
@@ -507,6 +533,7 @@ fn opening_and_pasting_ask_about_profiles() {
     files_opened_together_ask_in_turn(&mut app, &tagged);
     a_question_waits_for_an_open_dialog(&mut app, &tagged);
     a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(&mut app, &tagged);
+    files_picked_together_keep_background_visibility_through_profile_confirmation(&mut app, &tagged);
 
     // Missing Profiles: Ask When Opening, and a profile the list doesn't offer.
     app.run("edit.colorSettings", json!({"askMismatchOpen": false, "askMissingOpen": true, "rgbPolicy": "preserveEmbedded"})).unwrap();

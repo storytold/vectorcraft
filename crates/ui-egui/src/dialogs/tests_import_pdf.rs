@@ -128,6 +128,29 @@ fn confirming_a_desktop_pdf_import_queues_the_read_and_closes_the_dialog() {
         assert!(!is_open(&app));
         assert_eq!(app.opening.pending.len(), 1);
         assert_eq!(app.opening.pending[0].path, "three.pdf");
+        assert!(crate::opening::any_shown(&app));
+    });
+}
+
+#[test]
+fn files_picked_together_keep_background_visibility_through_pdf_confirmation() {
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        let drawing = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+        let pdf = three_pages();
+        app.services.read = Some(Box::new(move |path: &str| Ok(if path.ends_with(".pdf") { pdf.clone() } else { drawing.clone() })));
+        crate::opening::queue(&mut app, ["/art/first.vectorcraft", "/art/three.pdf"].map(|name| (name.to_string(), None)));
+        assert!(crate::opening::any_shown(&app));
+        assert_eq!(app.run("file.openInBackground", json!({})).unwrap()["hidden"], 2);
+        crate::opening::tests::open_ready(&mut app);
+        assert!(is_open(&app), "the PDF options still ask for pages");
+        assert!(app.opening.pending.is_empty());
+
+        confirm(&mut app).unwrap();
+        assert_eq!(app.opening.pending.len(), 1);
+        assert!(!crate::opening::any_shown(&app), "the PDF read stays in the background");
+        crate::opening::tests::open_ready(&mut app);
+        assert_eq!(artboard_widths(&app), [100.0, 200.0, 300.0]);
     });
 }
 

@@ -105,6 +105,7 @@ pub struct Opening {
     pub activate: Vec<(String, ScopeHandle)>,
     /// Files picked together, waiting to open one at a time ([`open_queued`]).
     pub queued: Vec<Queued>,
+    pub(crate) queued_in_background: bool,
 }
 
 /// A file picked with others that waits for the one before it ([`open_queued`]).
@@ -143,9 +144,11 @@ pub(crate) fn open_queued(app: &mut VectorcraftApp) {
         && app.opening.pending.is_empty()
         && app.opening.converting.is_empty()
         && crate::plugin_runs::checks_started(app) == 0
+        && app.shortcuts_dialog.is_none()
         && may_switch(app)
     {
         let Queued { name, bytes, scope, automated, background } = app.opening.queued.remove(0);
+        let previous = std::mem::replace(&mut app.opening.queued_in_background, background);
         scope.run(|| {
             crate::file_asks::as_automated(app, automated, |app| match bytes {
                 Some(bytes) => crate::io::open_bytes_reporting(app, &name, &bytes),
@@ -154,6 +157,7 @@ pub(crate) fn open_queued(app: &mut VectorcraftApp) {
                 }
             })
         });
+        app.opening.queued_in_background = previous;
         // The loop starts a file only when nothing is being read or converted, so whatever is
         // now is this file's.
         if background {
@@ -199,6 +203,10 @@ pub fn start(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>) -> Value {
 
 /// [`start`] with the `document.open` options in `params` (`importer` and its `params`).
 pub fn start_with(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value) -> Value {
+    start_with_visibility(app, path, bytes, params, false)
+}
+
+pub(crate) fn start_with_visibility(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value, hidden: bool) -> Value {
     // A plug-in still loading may be the importer that reads the file.
     app.session.finish_plugin_loads();
     let (tx, done) = channel();
@@ -232,14 +240,14 @@ pub fn start_with(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: 
             let _ = tx.send(r);
         }),
     );
-    track(app, path, done, opener, token)
+    track(app, path, done, opener, token, hidden)
 }
 
 /// Do the rest of the read of `file`, read for File › Open from `path` once its profile question
 /// is answered or gone (its linked files and type, [`ReadFile::finish_read`]), on a job of its
 /// own under `scope`; it then opens as a file read off the UI thread does → `{background: true,
 /// status}`.
-pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFile, scope: ScopeHandle) -> Value {
+pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFile, scope: ScopeHandle, hidden: bool) -> Value {
     let (tx, done) = channel();
     let run = scope.clone();
     app.jobs().spawn(
@@ -254,7 +262,7 @@ pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFi
             let _ = tx.send(r);
         }),
     );
-    track(app, path, done, scope, CancelToken::new())
+    track(app, path, done, scope, CancelToken::new(), hidden)
 }
 
 /// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
@@ -303,10 +311,17 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
 }
 
 /// Lists the file being read for `path` and tells the status bar → `{background: true, status}`.
-fn track(app: &mut VectorcraftApp, path: &str, done: Receiver<Result<ReadFile, String>>, scope: ScopeHandle, token: CancelToken) -> Value {
+fn track(
+    app: &mut VectorcraftApp,
+    path: &str,
+    done: Receiver<Result<ReadFile, String>>,
+    scope: ScopeHandle,
+    token: CancelToken,
+    hidden: bool,
+) -> Value {
     let label = format!("Opening {}", fileio::file_name(path));
     let started = crate::export_progress::now(app);
-    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), done, scope, token, hidden: false, started });
+    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), done, scope, token, hidden, started });
     let status = format!("{label}…");
     app.status(status.clone());
     json!({ "background": true, "status": status })
@@ -393,7 +408,7 @@ pub fn poll(app: &mut VectorcraftApp) {
         if app.ui.status == format!("{}…", p.label) {
             app.ui.status.clear();
         }
-        p.scope.run(|| finish(app, &p.path, r));
+        p.scope.run(|| finish(app, &p.path, r, p.hidden));
         // A file that opened and asks about its links or fonts holds back the others too.
         if !may_switch(app) {
             return;
@@ -477,8 +492,9 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
 /// Open a file read off the UI thread, as [`crate::io::open_reporting`] opens one read at once,
 /// after the profile question Edit › Color Settings asks about it, if any
 /// ([`crate::dialogs::profile_mismatch::open_or_ask`]).
-fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>) {
-    let opened = r.and_then(|file| crate::dialogs::profile_mismatch::open_or_ask(app, file, Some(path.to_string()), true));
+fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>, hidden: bool) {
+    use crate::dialogs::profile_mismatch::{OpenRead, open_or_ask};
+    let opened = r.and_then(|file| open_or_ask(app, file, Some(path.to_string()), OpenRead::Background { hidden }));
     if let Err(e) = opened {
         crate::io::report_open_error(app, &fileio::file_name(path), &e);
     }

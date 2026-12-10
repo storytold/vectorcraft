@@ -146,6 +146,7 @@ struct State {
     place: Option<Value>,
     name: String,
     path: Option<String>,
+    open_in_background: bool,
     file: Arc<DialogFile>,
     page_count: usize,
     /// The page shown (1-based).
@@ -564,6 +565,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         place: None,
         name: name.to_string(),
         path,
+        open_in_background: place.is_none() && app.opening.queued_in_background,
         file: DialogFile::new(bytes.to_vec()),
         page_count: pages,
         page: 1,
@@ -747,7 +749,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if crate::opening::available()
             && let Some(path) = s.path.as_deref()
         {
-            crate::opening::start_with(app, path, s.file.bytes.clone(), p);
+            crate::opening::start_with_visibility(app, path, s.file.bytes.clone(), p, s.open_in_background);
             Ok(())
         } else {
             io::open_document(app, &s.name, &s.file.bytes, s.path.clone(), &p).map(|_| ())

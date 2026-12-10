@@ -92,6 +92,23 @@ fn kys_files_open_the_review() {
     assert!(review(&fresh).is_none());
 }
 
+#[test]
+fn files_picked_together_wait_for_each_shortcut_review() {
+    let mut app = app();
+    crate::opening::queue(&mut app, ["First.kys", "Second.kys"].map(|name| (name.to_string(), Some(SET.as_bytes().to_vec()))));
+    assert_eq!(app.opening.queued.len(), 1, "the second file waits for the first review");
+    frame(&mut app);
+    assert_eq!(review(&app).unwrap().0, "First");
+    crate::opening::poll(&mut app);
+    assert_eq!(app.opening.queued.len(), 1, "the file still waits after the review draws");
+
+    app.shortcuts_dialog = None;
+    crate::opening::poll(&mut app);
+    frame(&mut app);
+    assert_eq!(review(&app).unwrap().0, "Second");
+    assert!(app.opening.queued.is_empty());
+}
+
 /// A set dropped on the window opens the review when no document is open, from its path (desktop)
 /// or from its bytes (web).
 #[test]
