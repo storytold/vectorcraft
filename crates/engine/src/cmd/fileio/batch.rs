@@ -256,7 +256,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.batch_paint_docs.push(st.uid);
                 }
                 st.keep_interaction(it);
-                crate::session::release_placed_plane(st, plane_placed, changed);
+                crate::session::release_placed_plane(st, plane_placed);
             }
         }
     }

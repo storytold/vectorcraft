@@ -9,11 +9,10 @@ struct DroppedInside {
     journal: usize,
 }
 
-/// Release the point used by a kept interaction as view state if it is still held and the
-/// document changed. Undoing the step holds it again.
-pub(crate) fn release_placed_plane(st: &mut crate::DocState, plane_placed: Option<[f64; 3]>, changed: bool) {
+/// Release the point used by a kept interaction as view state if it is still held. Undoing the
+/// step holds it again.
+pub(crate) fn release_placed_plane(st: &mut crate::DocState, plane_placed: Option<[f64; 3]>) {
     if plane_placed.is_some()
-        && changed
         && vectorcraft_tools::distort::perspective::PerspectiveGrid::positioning(&st.doc)
         && vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&st.doc).inferred == plane_placed
     {
@@ -977,7 +976,7 @@ impl Session {
                     after.clone_from(&paint);
                 }
                 st.keep_interaction(it);
-                release_placed_plane(st, plane_placed, changed);
+                release_placed_plane(st, plane_placed);
                 self.journal_kept(&label, None, inside, false);
             }
             if self.depth == 0 {
@@ -1001,7 +1000,7 @@ impl Session {
         let label = it.label.clone();
         let changed = !st.same_content(&it.doc);
         st.keep_interaction(it);
-        release_placed_plane(st, plane_placed, changed);
+        release_placed_plane(st, plane_placed);
         st.record_preview_repeat(Some((&preview.0, &preview.1)), changed, perspective_again);
         self.journal_kept(&label, Some(preview), inside, false);
         if self.depth == 0 {
