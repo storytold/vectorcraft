@@ -621,6 +621,25 @@ fn escape_ends_one_thing_at_a_time() {
     assert_eq!(w.rotation(), 0.0, "the third resets the view");
 }
 
+/// With Escape Deselects on (#11352), the Pen's path and the rotated view each take an Escape before one deselects.
+#[test]
+fn the_pens_path_and_a_rotated_view_end_before_escape_deselects() {
+    let mut w = Window::new();
+    w.app.run("prefs.set", json!({"key": "escapeDeselects", "value": true})).unwrap();
+    w.app.select_tool("pen");
+    let c = w.app.canvas_view().unwrap().rect.center();
+    w.click(0.0, egui::PointerButton::Primary, c);
+    w.click(0.1, egui::PointerButton::Primary, c + egui::vec2(60.0, 10.0));
+    assert!(w.app.session.tool_ends_on_escape(w.app.view_info()), "a path is being drawn");
+    w.escape(0.2);
+    assert!(!w.app.session.tool_ends_on_escape(w.app.view_info()), "the first Escape ends the path");
+    assert_eq!((selected(&w.app), w.rotation()), (1, 30.0), "and keeps the path selected");
+    w.escape(0.2);
+    assert_eq!((selected(&w.app), w.rotation()), (1, 0.0), "the second resets the view");
+    w.escape(0.2);
+    assert_eq!(selected(&w.app), 0, "the third deselects");
+}
+
 /// The Escape that leaves the Artboard tool leaves the view as it is; the next resets it.
 #[test]
 fn escape_after_leaving_the_artboard_tool_resets_the_view() {
