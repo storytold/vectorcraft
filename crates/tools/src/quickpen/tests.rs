@@ -248,10 +248,7 @@ fn an_anchor_drag_snaps_to_a_stationary_stroke_even_if_both_objects_were_selecte
         let mut tool = QuickPenTool::default();
         assert!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 300.0, 300.0)).is_empty());
         let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, 137.0));
-        assert!(
-            matches!(&actions[0], Action::Exec(c, v) if c == "select.anchors" && v["id"] == moving.0 && v["mode"] == "set"),
-            "{actions:?}"
-        );
+        assert!(matches!(&actions[0], Action::Exec(c, v) if c == "select.anchors" && v["id"] == moving.0 && v["mode"] == "set"), "{actions:?}");
         let Action::Preview(command, args) = &actions[2] else { panic!("{actions:?}") };
         assert_eq!(command, "path.moveAnchors");
         let actual = pt(300.0 + args["dx"].as_f64().unwrap(), 300.0 + args["dy"].as_f64().unwrap());
