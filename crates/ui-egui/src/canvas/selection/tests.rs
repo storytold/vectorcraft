@@ -1162,7 +1162,7 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
         app.canvas.selection_marks = None;
     };
     pick_segment(&mut app);
-    compare(&mut app, "a selected segment", 2, &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
+    compare(&mut app, "a selected segment", 0, &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
     app.session.active_mut().unwrap().selection.segments.clear();
     app.run("select.all", json!({})).unwrap();
     compare(&mut app, "every handle", 0, &|anchors| anchors.handles = HandlesShown::All);
