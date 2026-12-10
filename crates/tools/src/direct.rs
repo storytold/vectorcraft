@@ -24,6 +24,9 @@
 //! selected, a drag from its fill or one of its anchors moves the group whole, and a click on an
 //! anchor or a segment selects that anchor or segment alone. With Group Selection a click there
 //! adds the next group up, if any.
+//! A Cmd/Ctrl pressed during an anchor or object move suspends its snapping until it is let go
+//! (a Cmd/Ctrl already held at the press does not); handle drags keep snapping, since Cmd/Ctrl
+//! there mirrors the opposite handle.
 //! Both move objects selected as a whole as the Selection tool does, snapping alike. When the
 //! selection also holds direct-selected anchors or segments, a drag from an object moves those
 //! anchors and the objects selected whole, as an anchor drag does, and while Alt is held it
@@ -73,7 +76,7 @@ use crate::meshedit::{MeshEdit, grid_of};
 use crate::pathtype::{self, BracketDrag, near_bracket};
 use crate::rulerguide::GuideEdit;
 use crate::select::{MoveSnap, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at, selection_bounds};
-use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey};
 
 /// An ordinary path's handle drag keeps its owner across previews, which each start at Begin.
 #[derive(Clone, Debug)]
@@ -316,7 +319,8 @@ pub struct DirectSelectionTool {
     bracket_hover: Option<Point>,
     /// The Cmd/Ctrl press that lent this tool for one gesture (`lentByCmd`) is still
     /// held: it does not mirror a dragged handle. Once Cmd/Ctrl is let go, pressing it again does.
-    lent_cmd: bool,
+    /// A Cmd/Ctrl held since the press, lent or not, does not suspend a move's snapping either.
+    cmd: PressCmd,
 }
 
 impl DirectSelectionTool {
@@ -324,15 +328,7 @@ impl DirectSelectionTool {
     /// without Alt, unless it is still the press that lent this tool for one gesture while another
     /// tool, such as the Pen, is chosen.
     fn mirrors(&self, ev: &PointerEvent) -> bool {
-        ev.mods.cmd && !ev.mods.alt && !self.lent_cmd
-    }
-
-    /// Forget the lending Cmd/Ctrl once an event comes without it. The session takes Cmd/Ctrl off
-    /// the press it lends the tool for, while the drags after it still carry it.
-    fn track_lent_cmd(&mut self, ev: &PointerEvent) {
-        if ev.kind != PointerKind::Down {
-            self.lent_cmd &= ev.mods.cmd;
-        }
+        ev.mods.cmd && !ev.mods.alt && !self.cmd.lent
     }
 
     pub fn new(group: bool) -> Self {
@@ -365,7 +361,7 @@ impl DirectSelectionTool {
             handles_revision: (0, 0),
             handle_press: None,
             bracket_hover: None,
-            lent_cmd: false,
+            cmd: PressCmd::default(),
         }
     }
 
@@ -1056,13 +1052,13 @@ impl Tool for DirectSelectionTool {
     /// Direct Selection picks the gradient mesh points the tool chosen before held (`meshPoints`); Group
     /// Selection, which selects whole objects, does not.
     /// The session sets `lentByCmd` on the tool Cmd/Ctrl lends for one gesture
-    /// ([`DirectSelectionTool::mirrors`]).
+    /// ([`DirectSelectionTool::mirrors`], [`PressCmd`]).
     fn set_option(&mut self, key: &str, value: &Value) {
         if key == "meshPoints" && !self.group {
             self.mesh.set_options(value);
         }
         if key == "lentByCmd" {
-            self.lent_cmd = value.as_bool().unwrap_or(false);
+            self.cmd.lent = value.as_bool().unwrap_or(false);
         }
     }
     /// A Cmd/Ctrl press without Alt on the end of a shown direction handle (a path's, type on a
@@ -1165,9 +1161,15 @@ impl Tool for DirectSelectionTool {
             self.handles_revision = cx.revision;
         }
     }
+    fn pointer_cmd_released(&mut self) {
+        self.cmd.release();
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         self.bracket_hover = (ev.kind == PointerKind::Move).then_some(ev.pos);
-        self.track_lent_cmd(ev);
+        // The session takes Cmd/Ctrl off the press it lends the tool for, while the drags after it
+        // still carry it.
+        self.cmd.note(ev);
         if let Some(out) = self.guide.pointer(cx, ev) {
             return out;
         }
@@ -2106,11 +2108,16 @@ impl DirectSelectionTool {
         let mut d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
         let unsnapped = d;
         // The grabbed anchor snaps and the others follow it. Shift keeps the move at its
-        // angle, and the anchor slides along it onto what Smart Guides find there (#886).
+        // angle, and the anchor slides along it onto what Smart Guides find there (#886). A
+        // Cmd/Ctrl pressed during the drag suspends snapping until it is let go.
         self.guides.clear();
-        if segment && let Some(grid) = &mut self.partial_grid {
+        let free = self.cmd.suspends_snapping(ev.mods);
+        if !free
+            && segment
+            && let Some(grid) = &mut self.partial_grid
+        {
             (d, self.guides) = if ev.mods.shift { grid.snap_along(cx, grab, d, false) } else { grid.snap(cx, grab, d, false) };
-        } else if let Some(snap) = &self.anchor_snap {
+        } else if !free && let Some(snap) = &self.anchor_snap {
             let shift = ev.mods.shift.then(|| Leave::segment(cx, grab, true));
             let (q, guides) = snap.snap_from(cx, grab + (p - start), shift.as_ref().or(self.line_end.as_ref()));
             (d, self.guides) = (q - grab, guides);
@@ -2164,13 +2171,16 @@ impl DirectSelectionTool {
         let mut d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
         let unsnapped = d;
         self.guides.clear();
+        // A Cmd/Ctrl pressed during the drag suspends snapping until it is let go: the grid, Smart
+        // Guides, Snap to Point and Snap to Last Location alike.
+        let free = self.cmd.suspends_snapping(ev.mods);
         if !ev.mods.alt
             && let Some(snap) = &self.partial_snap
         {
             let held = grab.unwrap_or(hold);
-            if let Some(grid) = &mut self.partial_grid {
+            if !free && let Some(grid) = &mut self.partial_grid {
                 (d, self.guides) = if ev.mods.shift { grid.snap_along(cx, held, d, false) } else { grid.snap(cx, held, d, false) };
-            } else {
+            } else if !free {
                 let shift = ev.mods.shift.then(|| Leave::segment(cx, held, true));
                 let (q, guides) = snap.snap_from(cx, held + (p - start), shift.as_ref());
                 (d, self.guides) = (q - held, guides);
@@ -2181,14 +2191,14 @@ impl DirectSelectionTool {
             return out;
         }
         let snap = if ev.mods.alt { &self.copy_snap } else { &self.anchor_snap };
-        let back = self.last_location.as_ref().filter(|_| !ev.mods.alt).and_then(|(t, from)| t.snap_back(*from, d, cx.snap_tol()));
+        let back = self.last_location.as_ref().filter(|_| !ev.mods.alt && !free).and_then(|(t, from)| t.snap_back(*from, d, cx.snap_tol()));
         if let (Some(_), Some(ov)) = (grab, back) {
             (d, self.guides) = (Vec2::ZERO, ov);
-        } else if let (Some(grab), Some(snap)) = (grab, snap) {
+        } else if !free && let (Some(grab), Some(snap)) = (grab, snap) {
             let shift = ev.mods.shift.then(|| Leave::segment(cx, grab, true));
             let (q, guides) = snap.snap_from(cx, grab + (p - start), shift.as_ref());
             (d, self.guides) = (q - grab, guides);
-        } else if let Some(snap) = &mut self.move_snap {
+        } else if !free && let Some(snap) = &mut self.move_snap {
             (d, self.guides) = if ev.mods.shift { snap.snap_along(cx, hold, d, ev.mods.alt) } else { snap.snap(cx, hold, d, ev.mods.alt) };
         }
         self.snapped = snapped(d, unsnapped, ev.mods.shift, &self.guides);
