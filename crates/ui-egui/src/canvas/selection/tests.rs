@@ -1659,6 +1659,19 @@ fn a_whole_pixel_move_keeps_the_mesh_only_when_the_screen_positions_move_by_whol
     assert_eq!(off.moved, [0.0; 2], "the refused move leaves the mesh where it was");
 }
 
+// The halo square under a mark is 8 points wide here (a 5-point anchor, its 1-point edge and a 1-point halo on each
+// side), so its edges sit a whole number of points from the center while the 5- and 7-point squares' edges sit half a
+// point off. At x = 255.49999 the screen position goes from 255.49998 to 256.5: the marks' squares still round one pixel
+// on, but the halo's left edge goes from 251.49998 to 252.5 and rounds two pixels on, so the mesh is tessellated again.
+#[test]
+fn a_whole_pixel_move_keeps_the_mesh_only_when_the_halo_squares_move_by_whole_pixels() {
+    let by = Vec2::new(1.0, 0.0);
+    let options = PathOptionsSettings::default();
+    let mut halo = kept_at_one_pixel_per_point();
+    assert!(!halo.translate(by, [Point::new(255.499_99, 10.0)], &options), "a point whose halo square rounds two pixels on");
+    assert_eq!(halo.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+}
+
 /// A kept mesh of no marks at one physical pixel per point, with the document's coordinates on screen unchanged.
 fn kept_at_one_pixel_per_point() -> KeptMesh {
     let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0));
@@ -1666,6 +1679,8 @@ fn kept_at_one_pixel_per_point() -> KeptMesh {
         line: Color32::BLACK,
         fill: Color32::WHITE,
         edge: Color32::BLACK,
+        halo: Color32::WHITE,
+        halo_width: 1.0,
         anchor: 5.0,
         large: 7.0,
         thin: 1.0,

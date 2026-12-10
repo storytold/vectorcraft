@@ -1741,6 +1741,8 @@ mod tests_plugin_panel;
 #[cfg(test)]
 mod tests_script_console;
 #[cfg(test)]
+mod tests_selected_text;
+#[cfg(test)]
 mod tests_stroke;
 #[cfg(test)]
 mod tests_strokedepth;
