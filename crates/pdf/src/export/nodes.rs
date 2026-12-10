@@ -492,14 +492,7 @@ impl Exporter<'_> {
             }
             NodeKind::Text(t) => self.text(s, n, t, page),
             NodeKind::Image(_) if expanded.is_none() => match (colorize, shown.as_deref()) {
-                (Some(p), Some(im)) => {
-                    if writable(s, im.xf, Rect::new(0.0, 0.0, im.width.max(1).into(), im.height.max(1).into())) {
-                        self.colorized(s, n, im, p);
-                    } else if self.image_left_out.is_some() {
-                        self.image_left_out = Some(true);
-                        self.warn(super::exporter::UNWRITABLE_IMAGE);
-                    }
-                }
+                (Some(p), Some(im)) => self.draw_colorized_node(s, n, im, p),
                 (None, Some(im)) => {
                     let draw = separated
                         .map(RasterDraw::Separated)
@@ -587,6 +580,15 @@ impl Exporter<'_> {
         self.knockout = enclosing;
         for _ in 0..pushes {
             s.pop();
+        }
+    }
+
+    fn draw_colorized_node(&mut self, s: &mut Surface, n: &Node, im: &vectorcraft_doc::ImageObject, p: &Paint) {
+        if writable(s, im.xf, Rect::new(0.0, 0.0, im.width.max(1).into(), im.height.max(1).into())) {
+            self.colorized(s, n, im, p);
+        } else if self.image_left_out.is_some() {
+            self.image_left_out = Some(true);
+            self.warn(super::exporter::UNWRITABLE_IMAGE);
         }
     }
 
