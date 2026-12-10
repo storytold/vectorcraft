@@ -705,7 +705,7 @@ fn changing_rounded_area_handle_keeps_other_corners_live() {
     assert!((1..4).all(|i| live.radius(i) > 0.0), "unaffected radii stay live: {:?}", (1..4).map(|i| live.radius(i)).collect::<Vec<_>>());
     let drawn = text(&s, id).area_frame().unwrap();
     assert!(near(drawn.subpaths[0].anchors[0].p, anchor.p), "handle-only edits preserve the drawn anchor");
-    assert!(near(drawn.subpaths[0].anchors[0].h_out, at));
+    assert!(near(drawn.subpaths[0].anchors[0].h_out, at), "handle should remain at {at:?}, anchor={:?}", drawn.subpaths[0].anchors[0]);
 }
 
 #[test]

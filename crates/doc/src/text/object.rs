@@ -667,6 +667,7 @@ impl TextObject {
                 let mut base = lc.base.transformed(lc.xf);
                 let mut radii: Vec<_> = (0..base.anchor_count()).map(|i| lc.radius(i)).collect();
                 let kinds: Vec<_> = (0..base.anchor_count()).map(|i| lc.kind(i)).collect();
+                let mut edited_handles = Vec::new();
                 let mut changed = false;
                 for (si, (old_sp, new_sp)) in before.subpaths.iter().zip(&after.subpaths).enumerate() {
                     let Some((old_doc_sp, new_doc_sp)) = before_in_document.subpaths.get(si).zip(path.subpaths.get(si)) else { continue };
@@ -694,14 +695,24 @@ impl TextObject {
                         let delta = new.p - old.p;
                         let mut moved = *anchor;
                         moved.translate(delta);
-                        // The drawn anchor is the endpoint of a cut corner. Once its live radius
-                        // is removed, keep that endpoint as the base anchor position.
-                        moved.p = new.p;
-                        if new.h_in != old.h_in {
-                            moved.h_in = new.h_in;
+                        let retracts_handles = new.kind == craft_geom::AnchorKind::Corner
+                            && new.h_in == new.p
+                            && new.h_out == new.p
+                            && (new.h_in != old.h_in || new.h_out != old.h_out);
+                        // A handle or position edit targets the drawn anchor, not its original
+                        // uncut vertex. A kind-only conversion still targets that original vertex.
+                        if new.p != old.p || ((!retracts_handles) && (new.h_in != old.h_in || new.h_out != old.h_out)) {
+                            moved.p = new.p;
                         }
-                        if new.h_out != old.h_out {
+                        if retracts_handles {
+                            moved.retract();
+                        } else if new.h_in != old.h_in {
+                            moved.h_in = new.h_in;
+                            edited_handles.push(((bsi, bai), false, new.h_in));
+                        }
+                        if !retracts_handles && new.h_out != old.h_out {
                             moved.h_out = new.h_out;
+                            edited_handles.push(((bsi, bai), true, new.h_out));
                         }
                         moved.kind = new.kind;
                         *anchor = moved;
@@ -712,7 +723,12 @@ impl TextObject {
                     }
                 }
                 if changed {
-                    let next = crate::LiveShape::Path { base, radii: std::mem::take(&mut radii), kinds, radii_relative: lc.radii_relative() };
+                    let mut next = crate::LiveShape::Path { base, radii: std::mem::take(&mut radii), kinds, radii_relative: lc.radii_relative() };
+                    for (anchor, out, handle) in edited_handles {
+                        if !preserve_live_handle(&mut next, anchor, out, handle) {
+                            return false;
+                        }
+                    }
                     let path = next.to_path();
                     if !path.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()) {
                         return false;
@@ -788,6 +804,61 @@ impl TextObject {
             p.keep_spacing_in_range();
         }
     }
+}
+
+/// Keep a handle edit on a formerly cut anchor at the same drawn position when a neighboring
+/// live corner trims the segment. `cut_corners` shortens that cubic segment, scaling the selected
+/// control handle toward the anchor; invert that scaling on the uncut base until the regenerated
+/// frame retains the requested handle.
+fn preserve_live_handle(live: &mut crate::LiveShape, (si, ai): (usize, usize), out: bool, target: Point) -> bool {
+    let source = match live {
+        crate::LiveShape::Path { base, .. } => {
+            let Some(sp) = base.subpaths.get(si) else { return false };
+            base.subpaths.get(..si).map_or(0, |before| before.iter().map(|sp| sp.anchors.len()).sum::<usize>()) + ai.min(sp.anchors.len())
+        }
+        _ => return false,
+    };
+    for _ in 0..12 {
+        let path = live.to_path();
+        let Some(corners) = crate::LiveCorners::new(&path, Some(live)) else { return false };
+        let Some(drawn_index) = corners.sources().get(si).and_then(|anchors| anchors.iter().position(|&i| i == source)) else { return false };
+        let Some(drawn) = path.subpaths.get(si).and_then(|sp| sp.anchors.get(drawn_index)) else { return false };
+        let actual = if out { drawn.h_out } else { drawn.h_in };
+        if actual.distance(target) <= 1e-8 {
+            return true;
+        }
+        let crate::LiveShape::Path { base, .. } = live else { return false };
+        let Some(anchor) = base.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)) else { return false };
+        let (origin, handle) = (anchor.p, if out { anchor.h_out } else { anchor.h_in });
+        let delta = Vec2::new(handle.x - origin.x, handle.y - origin.y);
+        let denominator = delta.hypot2();
+        if !denominator.is_finite() || denominator <= 1e-18 {
+            return false;
+        }
+        let actual_delta = Vec2::new(actual.x - origin.x, actual.y - origin.y);
+        let fraction = actual_delta.dot(delta) / denominator;
+        if !fraction.is_finite() || fraction <= 1e-9 {
+            return false;
+        }
+        let adjusted = Point::new(origin.x + (target.x - origin.x) / fraction, origin.y + (target.y - origin.y) / fraction);
+        if !adjusted.is_finite() {
+            return false;
+        }
+        let Some(anchor) = base.anchor_mut(si, ai) else { return false };
+        if out {
+            anchor.h_out = adjusted;
+        } else {
+            anchor.h_in = adjusted;
+        }
+    }
+    let path = live.to_path();
+    let Some(corners) = crate::LiveCorners::new(&path, Some(live)) else { return false };
+    corners
+        .sources()
+        .get(si)
+        .and_then(|anchors| anchors.iter().position(|&i| i == source))
+        .and_then(|index| path.subpaths.get(si)?.anchors.get(index))
+        .is_some_and(|anchor| (if out { anchor.h_out } else { anchor.h_in }).distance(target) <= 1e-6)
 }
 
 impl crate::Document {
