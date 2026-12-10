@@ -500,20 +500,17 @@ fn auto_leading_reads_the_paragraph_of_the_range_inside_one_run() {
     assert_eq!(leadings, vec![("first\n".into(), None), ("second".into(), Some(24.0))]);
 }
 
+// This fixture requires the exact bundled faces and runs on every build that includes them.
+#[cfg(feature = "bundled-fonts")]
 #[test]
 fn a_font_that_missing_glyph_protection_keeps_off_some_characters_throws() {
     let (from, to, c) = ("Source Sans 3", "JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
-    // Bundled builds must exercise the warning with these exact regular faces. A build without
-    // bundled fonts can skip the test if its installed faces do not have the same coverage.
     let regular = |family: &str| db.face(family, "Regular").filter(|f| f.family == family && f.style == "Regular");
     let expected_coverage = regular(from)
         .zip(regular(to))
         .is_some_and(|(source, dest)| source.covers(c) && !dest.covers(c) && ['a', 'c'].into_iter().all(|ch| source.covers(ch) && dest.covers(ch)));
-    assert!(expected_coverage || !cfg!(feature = "bundled-fonts"), "{from} and {to} Regular must provide the expected glyph coverage");
-    if !expected_coverage {
-        return;
-    }
+    assert!(expected_coverage, "{from} and {to} Regular must provide the expected glyph coverage");
     let pick = format!("var r = app.activeDocument.textFrames[0].textRange, f = app.textFonts.getByName('{to} Regular');");
     for (kept, message) in [
         ("\u{180}", "textFont: the font has no glyph for 1 character, which keeps its font because Missing Glyph Protection is enabled"),
