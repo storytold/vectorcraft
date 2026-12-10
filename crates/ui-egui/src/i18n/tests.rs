@@ -1376,12 +1376,27 @@ fn untranslated_report() {
 }
 
 /// The status and error messages [`untranslated_report`] checks: the message literals of
-/// [`MESSAGE_CRATES`] and the phrases a parameter schema's error builds at run time
-/// ([`SCHEMA_PHRASES`]), which no literal holds.
+/// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
+/// ([`SCHEMA_PHRASES`]), which no literal holds, and the path operation errors the engine and the
+/// effects pass on ([`path_op_messages`]).
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
+    messages.extend(path_op_messages());
     messages
+}
+
+/// The messages of `craft_pathops::PathOpsError`, which comes from craft-libs, so no crate in this
+/// workspace holds its literals. The match lists every variant, so a new one does not compile
+/// until it is added here.
+fn path_op_messages() -> Vec<String> {
+    use craft_pathops::PathOpsError as E;
+    let all = [E::NonFinite, E::OpenPath, E::Degenerate, E::TooComplex];
+    all.iter()
+        .map(|e| match e {
+            E::NonFinite | E::OpenPath | E::Degenerate | E::TooComplex => e.to_string(),
+        })
+        .collect()
 }
 
 /// The English text of the words of the Missing Profile and Embedded Profile Mismatch questions that
@@ -1418,8 +1433,10 @@ fn untranslated_report_checks_every_message_crate() {
         ("color", "not a swatch library (.vcswatches or .gpl)"),
         ("render", "invalid scale {scale}"),
         ("three-d", "3D effects require one to ten lights"),
-        ("pathops", "the shapes are too degenerate to combine"),
     ];
+    for m in ["the shapes are too degenerate to combine", "the shapes cross themselves and each other too often to combine"] {
+        assert!(reported.contains(m), "the report skips the path operation error {m}");
+    }
     for (krate, m) in passed_on {
         assert!(message_literals_in(&[krate]).contains(m), "{krate}: {m}");
         assert!(reported.contains(m), "the report skips {krate}: {m}");
@@ -2246,10 +2263,10 @@ const COMPLETE_MESSAGES: &[&str] = &[
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
 /// engine and the effects pass on included (effects, swatch libraries, raster sizes and encoders,
-/// 3D solids, path operations).
+/// 3D solids). Path operation errors come from craft-libs ([`path_op_messages`]).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
-    "three-d", "pathops",
+    "three-d",
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.

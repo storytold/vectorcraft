@@ -6,10 +6,10 @@ mod region;
 
 use craft_geom::kurbo::{ParamCurve, PathEl};
 use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape};
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 use serde_json::json;
 use vectorcraft_doc::hit::enclosure_candidates;
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind, SymbolBoxes};
-use vectorcraft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 
 use self::region::Region;
 use crate::xform::{BLUE, polygon};
