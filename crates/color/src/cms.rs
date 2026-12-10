@@ -339,7 +339,15 @@ pub fn profiles() -> Vec<ProfileInfo> {
 /// Register an ICC profile from bytes (named by its description unless `name` is given).
 /// Re-registering a name replaces the old profile.
 pub fn register_icc(bytes: &[u8], name: Option<String>) -> Result<ProfileInfo, CmsError> {
-    let p = IccProfile::from_bytes(name, bytes)?;
+    register_parsed_icc(IccProfile::from_bytes(name, bytes)?, None)
+}
+
+/// Register the profile by its description, checking the color space if it replaces a working profile.
+pub fn register_icc_for_working_spaces(bytes: &[u8], working: &ColorSettings) -> Result<ProfileInfo, CmsError> {
+    register_parsed_icc(IccProfile::from_bytes(None, bytes)?, Some(working))
+}
+
+fn register_parsed_icc(p: IccProfile, working: Option<&ColorSettings>) -> Result<ProfileInfo, CmsError> {
     if p.kind == ProfileKind::Gray {
         return Err(CmsError::Unsupported("grayscale profiles can't be working spaces yet".into()));
     }
@@ -349,6 +357,14 @@ pub fn register_icc(bytes: &[u8], name: Option<String>) -> Result<ProfileInfo, C
     }
     if !p.usable() {
         return Err(CmsError::Unsupported(format!("{}: no usable transform to/from sRGB", p.name)));
+    }
+    if let Some(working) = working {
+        if p.name == working.rgb && p.kind != ProfileKind::Rgb {
+            return Err(CmsError::Unsupported(format!("{} is not an RGB profile", p.name)));
+        }
+        if p.name == working.cmyk && p.kind != ProfileKind::Cmyk {
+            return Err(CmsError::Unsupported(format!("{} is not a CMYK profile", p.name)));
+        }
     }
     let info = ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false };
     let mut u = USER.write().unwrap_or_else(|e| e.into_inner());
