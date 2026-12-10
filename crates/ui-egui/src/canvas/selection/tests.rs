@@ -1139,7 +1139,7 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
             let Some(index) = remaining.iter().position(|mark| mark == shape) else {
                 panic!("{case}: the marks did not paint an overlay shape");
             };
-            remaining.remove(index);
+            let _ = remaining.remove(index);
         }
         assert_eq!(remaining.len(), extra_marks, "{case}: unexpected extra selection marks");
     };
