@@ -394,7 +394,7 @@ fn home_tools_visibility_and_reveal_keep_the_saved_floating_place() {
     h.app.run("window.panel.activate", json!({"panel": "tools"})).unwrap();
     assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
 
-    h.app.run("window.panel.dock", json!({"panel": "tools"})).unwrap();
+    h.app.run("window.panel.dock", json!({"panel": "tools", "side": "left"})).unwrap();
     h.app.run("app.home", json!({})).unwrap();
     h.main_frame(vec![]);
     assert!(window_viewport(&h.app, "tools").is_none());
