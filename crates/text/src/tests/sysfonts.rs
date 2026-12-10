@@ -611,6 +611,103 @@ fn font_lists_leave_out_hidden_system_families_which_still_resolve() {
     assert!(!Arc::ptr_eq(&listed, &again) && *listed == *again);
 }
 
+/// With a lister that names every font the platform lists as available (CoreText's on macOS), the
+/// fonts in the font folders that it leaves out (kept for documents only, or turned off by the
+/// user) are left out of the font menus, also once a document loads them, and still resolve. A
+/// font turned back on is listed after the next rescan. A font added from bytes, of a family the
+/// catalog does not hold, is listed. A lister that is not complete hides nothing.
+#[test]
+fn font_lists_leave_out_the_system_fonts_a_complete_lister_leaves_out() {
+    use craft::font_catalog::{FontEnv, Os};
+    const LISTED: &str = "Listed Sans 3";
+    const DOC_ONLY: &str = "DocOnly Sans3";
+    const TURNED_OFF: &str = "TurnedOffSans";
+    const ADDED: &str = "Added Sans 33";
+    let root = std::env::temp_dir().join(format!("vc-sysfonts-{}-complete-lister", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let fonts = root.join("System/Library/Fonts");
+    let user = root.join("home/Library/Fonts");
+    std::fs::create_dir_all(fonts.join("Supplemental")).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(fonts.join("Listed.ttf"), renamed_to("SourceSans3-Regular.ttf", LISTED)).unwrap();
+    std::fs::write(fonts.join("Supplemental/DocOnly.ttf"), renamed_to("SourceSans3-Regular.ttf", DOC_ONLY)).unwrap();
+    std::fs::write(user.join("TurnedOff.ttf"), renamed_to("SourceSans3-Regular.ttf", TURNED_OFF)).unwrap();
+    let env = FontEnv { os: Os::MacOs, root: root.clone(), home: Some(root.join("home")), ..Default::default() };
+    let named = Arc::new(std::sync::Mutex::new(vec![fonts.join("Listed.ttf")]));
+    let listed_now = Arc::clone(&named);
+    let lister = move || listed_now.lock().unwrap().clone();
+
+    let db = FontDb::for_platform_lister_test(env.clone(), Arc::new(lister.clone()), true);
+    let menu = db.menu_family_list();
+    assert!(has(&menu, LISTED) && has(&menu, FALLBACK_FAMILY), "{menu:?}");
+    assert!(!has(&menu, DOC_ONLY) && !has(&menu, TURNED_OFF), "{menu:?}");
+    assert!(has(&db.families(), DOC_ONLY) && has(&db.families(), TURNED_OFF));
+    // A document that names one still finds it, and loading it leaves it out of the menus.
+    assert_eq!(db.face(DOC_ONLY, "Regular").unwrap().family, DOC_ONLY);
+    let loaded = db.menu_family_list();
+    assert!(!Arc::ptr_eq(&menu, &loaded) && !has(&loaded, DOC_ONLY), "{loaded:?}");
+    assert_eq!(db.add_font(renamed_to("SourceSans3-Regular.ttf", ADDED)), 1);
+    assert!(has(&db.menu_family_list(), ADDED));
+    // Turning a font back on changes no file; the next rescan lists it.
+    let before = db.menu_family_list();
+    named.lock().unwrap().push(user.join("TurnedOff.ttf"));
+    db.load_system_fonts();
+    let after = db.menu_family_list();
+    assert!(!has(&before, TURNED_OFF) && has(&after, TURNED_OFF) && !has(&after, DOC_ONLY), "{after:?}");
+
+    let not_complete = FontDb::for_platform_lister_test(env, Arc::new(lister), false);
+    let menu = not_complete.menu_family_list();
+    assert!(has(&menu, LISTED) && has(&menu, DOC_ONLY) && has(&menu, TURNED_OFF), "{menu:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn truncated_platform_lists_keep_folder_fonts_available_until_a_complete_rescan() {
+    use craft::font_catalog::{FontEnv, Os};
+    const LISTED: &str = "Listed Sans 3";
+    const RECOVERED: &str = "Again Sans 33";
+    const HIDDEN: &str = "Other Sans 33";
+    const EXTERNAL: &str = "Outer Sans 33";
+    let root = std::env::temp_dir().join(format!("vc-sysfonts-{}-truncated-lister", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let fonts = root.join("System/Library/Fonts");
+    std::fs::create_dir_all(&fonts).unwrap();
+    for (name, family) in [("Listed.ttf", LISTED), ("Again.ttf", RECOVERED), ("Other.ttf", HIDDEN)] {
+        std::fs::write(fonts.join(name), renamed_to("SourceSans3-Regular.ttf", family)).unwrap();
+    }
+    let listed = fonts.join("Listed.ttf");
+    let external = root.join("000-external.ttf");
+    std::fs::write(&external, renamed_to("SourceSans3-Regular.ttf", EXTERNAL)).unwrap();
+    let mut duplicates = vec![listed.clone(); 65_536];
+    duplicates.push(fonts.join("Again.ttf"));
+    let named = Arc::new(std::sync::Mutex::new(duplicates));
+    let current = named.clone();
+    let env = FontEnv { os: Os::MacOs, root: root.clone(), home: Some(root.join("home")), ..Default::default() };
+    let db = FontDb::for_platform_lister_test(env, Arc::new(move || current.lock().unwrap().clone()), true);
+    let menu = db.menu_family_list();
+    assert!(has(&menu, LISTED) && has(&menu, RECOVERED), "a later path after duplicates stays available: {menu:?}");
+    assert!(!has(&menu, HIDDEN), "the deduplicated list is complete: {menu:?}");
+    let incomplete: Vec<_> = std::iter::once(listed.clone())
+        .chain(std::iter::once(external))
+        .chain((0..65_536).map(|n| root.join(format!("absent-{n}.ttf"))))
+        .chain(std::iter::once(fonts.join("Again.ttf")))
+        .collect();
+    for _ in 0..2 {
+        *named.lock().unwrap() = incomplete.clone();
+        db.load_system_fonts();
+        let menu = db.menu_family_list();
+        assert!(has(&menu, LISTED) && has(&menu, RECOVERED) && has(&menu, HIDDEN), "an incomplete scan hides no folder font: {menu:?}");
+        assert!(has(&menu, EXTERNAL), "an incomplete scan still reads bounded files outside font folders: {menu:?}");
+        assert_eq!(db.face(RECOVERED, "Regular").unwrap().family, RECOVERED);
+        assert!(has(&db.menu_family_list(), RECOVERED));
+        *named.lock().unwrap() = vec![listed.clone()];
+        db.load_system_fonts();
+        let menu = db.menu_family_list();
+        assert!(has(&menu, LISTED) && !has(&menu, RECOVERED) && !has(&menu, HIDDEN), "a complete rescan filters again: {menu:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn installed_styles_of_a_loaded_family_load_when_asked_for() {
     let dir = font_dir("styles");

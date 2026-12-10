@@ -554,9 +554,9 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
         let Some(node) = st.doc.node(*id) else { continue };
         let color = c32(st.doc.layer_color(*id));
         if node.shows_center()
-            && let Some(b) = node.geometric_bounds_with(&symbols)
+            && let Some(c) = node.center_point_with(&symbols)
         {
-            out.centers.push((b.center(), color));
+            out.centers.push((c, color));
         }
         if let NodeKind::Text(tx) = &node.kind
             && matches!(tx.kind, vectorcraft_doc::TextKind::Point)

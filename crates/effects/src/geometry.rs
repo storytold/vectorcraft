@@ -148,7 +148,7 @@ fn is_terminal_offset_eligible(e: &Effect) -> bool {
         return false;
     }
     let p = merged_params(&e.id, &e.params);
-    util::join(&p, "joins") == vectorcraft_pathops::Join::Round && util::num(&p, "offset", 10.0) >= 0.0
+    util::join(&p, "joins") == craft_pathops::Join::Round && util::num(&p, "offset", 10.0) >= 0.0
 }
 
 /// Optimize a list of visible geometry effects: move pure-translation Transform effects with
@@ -590,7 +590,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             }
             #[cfg(test)]
             OFFSET_SUBPATHS.with(|n| n.set(n.get() + path.subpaths.len()));
-            vectorcraft_pathops::offset_path(path, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0))
+            craft_pathops::offset_path(path, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0))
         }
         // Outline Object returns the geometry unchanged. Type reaches every geometry effect as its
         // glyph outlines (`reshape::reshape`), so type that carries it is drawn as those outlines.
