@@ -978,21 +978,27 @@ fn characters_opens_the_character_panel() {
 /// panel on that fill or stroke. "Fill:" and "Stroke:" make theirs the Color panel's paint too.
 #[test]
 fn with_nothing_selected_the_swatches_set_up_new_art() {
-    let swatch = |app: &VectorcraftApp| app.session.active().unwrap().doc.swatches.iter().find(|s| !s.paint.is_none()).unwrap().clone();
     for (label, fill) in [("Fill:", true), ("Stroke:", false)] {
         let mut app = app_with_rect();
+        app.session.prefs.interface_language = "en".into();
         run(&mut app, "select.set", json!({"ids": []}));
-        let pick = swatch(&app);
+        run(&mut app, if fill { "paint.setFill" } else { "paint.setStroke" }, json!({"swatch": "Black"}));
+        let pick = app.session.active().unwrap().doc.swatches.iter().find(|s| s.name == "White").unwrap().clone();
         let mut panel = Panel::new(app, appearance::show);
         let chip = chip_of(label);
         panel.click(&chip);
+        assert!(panel.shows("Black, Current Color"), "{label}: the initial paint is current");
         panel.click(&pick.name);
         {
             let app = panel.app();
+            assert!(app.session.active().unwrap().selection.objects.is_empty());
             let ap = app.session.new_art();
             let item = ap.items.iter().rev().find(|it| it.is_fill() == fill).unwrap();
             assert_eq!(item.paint(), &pick.paint, "{label}: the pick paints new art");
         }
+        panel.click(&chip);
+        panel.click("White, Current Color");
+        assert!(!panel.shows("White, Current Color"), "{label}: picking the current swatch closes the picker");
         panel.click_with(&chip, egui::Modifiers::SHIFT);
         {
             let app = panel.app();
