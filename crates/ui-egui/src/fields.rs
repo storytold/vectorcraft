@@ -64,10 +64,10 @@ pub fn bare_points(lengths: LengthUnits, on: bool) -> LengthUnits {
     if on && lengths.shown == UnitKind::Picas { lengths.bare_in(UnitKind::Points) } else { lengths }
 }
 
-/// The codec of a size field: a length field's reader at the shown unit's places, and a lone `50%` read as that share
-/// of the size the edit began on.
+/// The codec of a size field: a length field's reader at the document unit's decimals for the shown unit (`35.2778 mm`),
+/// and a lone `50%` read as that share of the size the edit began on.
 pub fn size_codec(units: &Units, lengths: LengthUnits) -> NumberCodec {
-    NumberCodec::new(units.length_reader(lengths), *lengths.shown.decimals().end()).share_of_start()
+    NumberCodec::new(units.length_reader(lengths), crate::canvas::rulers::length_decimals(lengths.shown)).share_of_start()
 }
 
 /// A length field over a size (a width, height, radius or handle length) of `value`, in `lengths.stored`, read with

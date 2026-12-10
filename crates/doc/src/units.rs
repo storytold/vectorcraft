@@ -175,18 +175,19 @@ impl Unit {
         }
         let side = self.from_pt(1.0);
         let val = pt2 * side * side;
-        let decimals = if matches!(self, Unit::Points | Unit::Pixels | Unit::Picas | Unit::Q | Unit::Ha) { 3 } else { 4 };
-        let s = format!("{:.*}", decimals, val);
+        let s = format!("{:.*}", self.decimals(), val);
         let s = s.trim_end_matches('0').trim_end_matches('.');
         let s = if s == "-0" || s.is_empty() { "0" } else { s };
         format!("{s} {}²", self.suffix())
     }
-    /// [`Unit::format`] without the suffix (`12.5`), for narrow fields.
+    /// The most decimals a length in this unit shows: three for the small units (`595.276 pt`), four for the large
+    /// ones (`8.2677 in`, `35.2778 mm`, the `0.0078 in` stroke preset).
+    pub const fn decimals(self) -> usize {
+        if matches!(self, Unit::Points | Unit::Pixels | Unit::Picas | Unit::Q | Unit::Ha) { 3 } else { 4 }
+    }
+    /// [`Unit::format`] without the suffix (`12.5`), for narrow fields. Trailing zeros are trimmed (`1 pt` is `1`).
     pub fn number(self, pt: f64) -> String {
-        // Three decimals for the small units (`595.276 pt`), four for the large ones (`8.2677 in`,
-        // `35.2778 mm`, the `0.0078 in` stroke preset); trailing zeros are trimmed (`1 pt` is `1`).
-        let decimals = if matches!(self, Unit::Points | Unit::Pixels | Unit::Picas | Unit::Q | Unit::Ha) { 3 } else { 4 };
-        let s = format!("{:.*}", decimals, self.from_pt(pt));
+        let s = format!("{:.*}", self.decimals(), self.from_pt(pt));
         let s = s.trim_end_matches('0').trim_end_matches('.');
         if s == "-0" { "0".into() } else { s.into() }
     }
