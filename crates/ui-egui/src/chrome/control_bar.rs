@@ -1,7 +1,7 @@
 use craft::behavior::IconId;
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
+use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
@@ -674,7 +674,7 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut picked = None;
     // PLAN: Crop Image's Apply and Cancel are `Bar::commit_cancel`, but chrome-w10's `control_bar_options(app, ui)`
     // takes no bar to put them on; chrome-w10 draws them as members.
-    let mut bar = Bar::new(tl!("Control"), BarKind::Options).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
+    let mut bar = Bar::new(tl!("Control"), BarKind::Options).gap(Gap::Tight).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
     if floating {
         bar = bar.surface(SurfaceKind::Floating);
     }

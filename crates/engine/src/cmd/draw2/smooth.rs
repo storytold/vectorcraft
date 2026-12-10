@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use vectorcraft_pathops::addons::pathtools as pt;
-use vectorcraft_pathops::start_nearest;
+use craft_pathops::addons::pathtools as pt;
+use craft_pathops::start_nearest;
 
 use super::common::{dist_to_polyline, ids_json, path_mut, path_of, points_param, poly_bounds, ranged, subpath_len, target_paths};
 use super::{
@@ -1242,7 +1242,7 @@ pub(super) fn join_scrub(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_pathops::START_SNAP;
+    use craft_pathops::START_SNAP;
 
     use super::*;
 
