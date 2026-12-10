@@ -157,11 +157,12 @@ pub fn color_of_values(v: &ModelValues) -> Color {
     }
 }
 
-/// The colour a framework pick holds: its model values when it has them, else its sRGB.
-fn picked_color(p: &PickedColor) -> Color {
+/// The colour a framework pick stands for in the document: its own model values when it has them (CMYK inks, Lab
+/// outside sRGB), else its display sRGB (a spectrum or chip pick, a hex value) in the working RGB space.
+pub(crate) fn picked_color(p: &PickedColor) -> Color {
     match &p.model {
         Some(values) => color_of_values(values),
-        None => Color::rgb(p.color.r, p.color.g, p.color.b),
+        None => crate::screen_color::sampled(&cms::active(), [p.color.r, p.color.g, p.color.b]),
     }
 }
 
