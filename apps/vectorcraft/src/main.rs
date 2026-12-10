@@ -783,10 +783,10 @@ fn main() -> std::process::ExitCode {
     // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
     // Preferences › User Interface › System Title Bar.
     let shell_info = desktop_shell_info(Backend::from_env(), forced_to_x11);
-    // On Wayland with no cursor theme, the system pointer stays and no tool cursor is painted
-    // beside it (#2450, #5311).
+    // On Wayland with no cursor theme and no cursor-shape protocol, the system pointer stays and no
+    // tool cursor is painted beside it (#2450, #5311, #11557).
     let wayland = shell_info.backend == Backend::Wayland;
-    let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing);
+    let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing, cursor_theme::compositor_draws_shapes);
     let shell_info = shell_info.caps(caps);
     let titlebar_pref =
         if engine_pref("systemTitleBar").and_then(|v| v.as_bool()).unwrap_or(false) { TitleBarPref::System } else { TitleBarPref::Integrated };
