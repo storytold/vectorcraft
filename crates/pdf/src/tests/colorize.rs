@@ -944,17 +944,22 @@ fn a_translucent_or_overprinting_duotone_uses_its_alternate_and_a_plain_one_keep
     }
 }
 
-/// A provable projection that puts the process ink in another plate's channel, a spot ink the
-/// file defines a second way, and samples with a Decode array each open in RGB with a warning
-/// and no spot swatch.
+/// A provable projection that puts the process ink in another plate's channel, also copies it
+/// into a second channel, or leaves the spot ink out, a spot ink the file defines a second way,
+/// and samples with a Decode array each open in RGB with a warning and no spot swatch.
 #[test]
 fn a_duotone_with_a_wrong_channel_a_conflicting_ink_or_a_decode_array_uses_its_alternate() {
     let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
     let projection = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
     let wrong_channel = type4("{ dup 0 }", 2);
+    // (black, red, red, black) and (0, 0, 0, black).
+    let black_twice = type4("{ exch dup 3 -1 roll dup 4 -1 roll }", 2);
+    let no_spot = type4("{ pop 0 0 0 4 -1 roll }", 2);
     let other_red = "[/Separation /SpotRed /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 1 0] /N 1 >>]";
     for (case, extra, more) in [
         ("black in the cyan channel", vec![wrong_channel.as_str()], ""),
+        ("black in two channels", vec![black_twice.as_str()], ""),
+        ("no spot channel", vec![no_spot.as_str()], ""),
         ("conflicting spot definition", vec![projection.as_str(), other_red], ""),
         ("decode array", vec![projection.as_str()], "/Decode [1 0 0 1]"),
     ] {
@@ -968,47 +973,94 @@ fn a_duotone_with_a_wrong_channel_a_conflicting_ink_or_a_decode_array_uses_its_a
     }
 }
 
-/// Unfiltered 8-bit samples keep their plates as ASCIIHex ones do.
+/// Unfiltered 8-bit samples keep their plates as ASCIIHex ones do, with or without a soft mask
+/// that is opaque everywhere, which leaves the image without an opacity mask.
 #[test]
 fn a_duotone_with_unfiltered_samples_keeps_its_plates() {
     let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
-    let image =
-        format!("<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Length 4 >>\nstream\nAzzA\nendstream");
     let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
-    let resources = format!("/XObject << /Im1 {} 0 R >>", first_extra(1));
-    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 80 0 0 10 10 20 cm /Im1 Do Q") };
-    let r = import_with_report(&pdf_with(&[page], &[image.as_str(), tint.as_str()], None), &ImportOptions::default()).unwrap();
-    let blobs = image_blobs(&r.document);
-    assert_eq!(blobs.len(), 1);
-    let separated = blobs[0].0.separated().expect("one native separated raster");
-    assert_eq!(separated.plates[0].data, [b'A', b'z']);
-    assert_eq!(separated.plates[1].data, [b'z', b'A']);
-    assert!(r.warnings.iter().all(|w| !w.contains("mixed DeviceN")), "{:?}", r.warnings);
+    let opaque = "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 5 >>\nstream\nFFFF>\nendstream";
+    for smask in ["", &format!("/SMask {} 0 R", first_extra(1) + 2)] {
+        let image = format!(
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 {smask} /Length 4 >>\nstream\nAzzA\nendstream"
+        );
+        let resources = format!("/XObject << /Im1 {} 0 R >>", first_extra(1));
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 80 0 0 10 10 20 cm /Im1 Do Q") };
+        let pdf = pdf_with(&[page], &[image.as_str(), tint.as_str(), opaque], None);
+        let r = import_with_report(&pdf, &ImportOptions::default()).unwrap();
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{smask}");
+        let separated = blobs[0].0.separated().expect("one native separated raster");
+        assert_eq!(separated.plates[0].data, [b'A', b'z']);
+        assert_eq!(separated.plates[1].data, [b'z', b'A']);
+        r.document.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                assert!(n.extras().mask.is_none(), "{smask}: an opaque mask is left out");
+            }
+        });
+        assert!(r.warnings.iter().all(|w| !w.contains("mixed DeviceN")), "{smask}: {:?}", r.warnings);
+    }
 }
 
-/// An optional image entry, 16-bit samples, a soft mask of another size or space, and a color
-/// override or duplicate key anywhere in the file each open the duotone in RGB with a warning and
-/// no spot swatch. Without a mask, the RGB image shows the alternate colors: black, then red.
+/// The same duotone drawn plainly and inside an isolated transparency group: the plain drawing
+/// keeps its plates, the grouped one opens in RGB with a warning.
+#[test]
+fn a_duotone_in_an_isolated_group_uses_its_alternate() {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\nFF0000FF>\nendstream"
+    );
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let form = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency /I true >> /Resources << /XObject << /Im1 {} 0 R >> >> /Length 7 >>\nstream\n/Im1 Do\nendstream",
+        first_extra(1)
+    );
+    let resources = format!("/XObject << /Im1 {} 0 R /Fm1 {} 0 R >>", first_extra(1), first_extra(1) + 2);
+    let content = "q 80 0 0 10 10 20 cm /Im1 Do Q q 80 0 0 10 10 60 cm /Fm1 Do Q";
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
+    let r = import_with_report(&pdf_with(&[page], &[image.as_str(), tint.as_str(), form.as_str()], None), &ImportOptions::default()).unwrap();
+    let d = &r.document;
+    // The plain drawing sits low on the page (document y 70 to 80), the grouped one high (30 to 40).
+    let mut placed = vec![];
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            placed.push((d.images[&im.key].is_separated(), d.images[&im.key].is_cmyk(), im.xf.translation().y));
+        }
+    });
+    assert_eq!(placed.len(), 2);
+    assert!(placed.iter().find(|p| p.2 > 50.0).expect("the plain drawing").0, "the plain drawing is separated");
+    let grouped = placed.iter().find(|p| p.2 < 50.0).expect("the grouped drawing");
+    assert!(!grouped.0 && !grouped.1, "the grouped drawing is RGB");
+    assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN images with unsupported graphics state")), "{:?}", r.warnings);
+}
+
+/// An optional image entry, 16-bit samples, a soft mask of another size or space or with a
+/// fractional width, and a color override or duplicate key anywhere in the file each open the
+/// duotone in RGB with a warning and no spot swatch. Without a mask, the RGB image shows the alternate colors: black, then red.
 #[test]
 fn a_duotone_outside_the_supported_dictionaries_or_file_uses_its_alternate() {
     let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
     let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
-    let mask = |w: u32, cs: &str, hex: &str| {
+    let mask = |w: &str, cs: &str, hex: &str| {
         format!(
             "<< /Type /XObject /Subtype /Image /Width {w} /Height 1 /ColorSpace /{cs} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex}>\nendstream",
             hex.len() + 1
         )
     };
-    let (wide_mask, rgb_mask) = (mask(3, "DeviceGray", "008040"), mask(2, "DeviceRGB", "000000808080"));
+    let (wide_mask, rgb_mask) = (mask("3", "DeviceGray", "008040"), mask("2", "DeviceRGB", "000000808080"));
+    let fraction_mask = mask("2.5", "DeviceGray", "0080");
     let smask = format!("/SMask {} 0 R", first_extra(1) + 2);
     for (case, bpc, more, hex, unrelated) in [
         ("interpolate entry", 8, "/Interpolate true", "FF0000FF", None),
         ("16-bit samples", 16, "", "FFFF00000000FFFF", None),
         ("mask of another width", 8, smask.as_str(), "FF0000FF", Some(wide_mask.as_str())),
         ("mask in another space", 8, smask.as_str(), "FF0000FF", Some(rgb_mask.as_str())),
+        ("mask width with a fraction", 8, smask.as_str(), "FF0000FF", Some(fraction_mask.as_str())),
         ("output intents", 8, "", "FF0000FF", Some("<< /OutputIntents [] >>")),
         ("default CMYK space", 8, "", "FF0000FF", Some("<< /DefaultCMYK /DeviceCMYK >>")),
+        ("default gray space", 8, "", "FF0000FF", Some("<< /DefaultGray /DeviceGray >>")),
         ("transfer function", 8, "", "FF0000FF", Some("<< /TR /Identity >>")),
+        ("second transfer function", 8, "", "FF0000FF", Some("<< /TR2 /Default >>")),
         ("duplicate key", 8, "", "FF0000FF", Some("<< /A 1 /A 2 >>")),
     ] {
         let mut extra = vec![tint.as_str()];

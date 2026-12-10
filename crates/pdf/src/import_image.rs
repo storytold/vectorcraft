@@ -17,7 +17,7 @@
 use craft::pdf::interpret::color::InkSpace;
 use craft::pdf::interpret::{InkImage, RasterImage};
 use craft::pdf::syntax::object::stream::{ImageColorSpace, ImageDecodeParams};
-use craft::pdf::syntax::object::{Array, Dict, Name, Stream};
+use craft::pdf::syntax::object::{Array, Dict, Name, Number, Stream};
 use craft::pdf::syntax::{Filter, Pdf};
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_doc::ImageBlob;
@@ -203,18 +203,13 @@ pub(crate) fn mixed_ink_samples(r: &RasterImage<'_>, names: &[String], pixels: u
     let st = r.stream();
     let (w, h) = (r.width(), r.height());
     let samples = pixels.checked_mul(names.len())?;
-    if !plain_samples(st, samples, true) {
+    if !plain_samples(st, (w, h), samples, true) {
         return None;
     }
     let mask = st.dict().get::<Stream<'_>>(b"SMask");
     if st.dict().contains_key(b"SMask") {
         let m = mask.as_ref()?;
-        let d = m.dict();
-        if d.get::<u32>(b"Width") != Some(w)
-            || d.get::<u32>(b"Height") != Some(h)
-            || d.get::<Name<'_>>(b"ColorSpace")?.as_ref() != b"DeviceGray"
-            || !plain_samples(m, pixels, false)
-        {
+        if m.dict().get::<Name<'_>>(b"ColorSpace")?.as_ref() != b"DeviceGray" || !plain_samples(m, (w, h), pixels, false) {
             return None;
         }
     }
@@ -239,11 +234,15 @@ pub(crate) fn mixed_ink_samples(r: &RasterImage<'_>, names: &[String], pixels: u
     }
 }
 
-fn plain_samples(st: &Stream<'_>, expected: usize, allow_soft_mask: bool) -> bool {
+/// Whether `st` is an image of `size` with 8-bit samples, written as whole numbers, whose
+/// dictionary has no optional entries and whose data decodes to exactly `expected` bytes.
+fn plain_samples(st: &Stream<'_>, (w, h): (u32, u32), expected: usize, allow_soft_mask: bool) -> bool {
     let d = st.dict();
     if d.obj_id().is_none()
         || d.get::<Name<'_>>(b"Subtype").is_none_or(|n| n.as_ref() != b"Image")
-        || d.get::<u8>(b"BitsPerComponent") != Some(8)
+        || whole(d, b"Width") != Some(w)
+        || whole(d, b"Height") != Some(h)
+        || whole(d, b"BitsPerComponent") != Some(8)
         || !d.keys().all(|n| match n.as_ref() {
             b"Type" | b"Subtype" | b"Width" | b"Height" | b"ColorSpace" | b"BitsPerComponent" | b"Filter" | b"Length" => true,
             b"SMask" => allow_soft_mask,
@@ -264,6 +263,16 @@ fn plain_samples(st: &Stream<'_>, expected: usize, allow_soft_mask: bool) -> boo
     d.get::<usize>(b"Length").is_some_and(|n| n <= max_encoded)
         && matches!(st.raw_data(), std::borrow::Cow::Borrowed(bytes) if bytes.len() <= max_encoded)
         && st.decoded_within(expected).is_ok_and(|bytes| bytes.len() == expected)
+}
+
+/// The entry `key` when it is a whole number that fits a `u32`; `None` for a fraction, which the
+/// usual integer reads would truncate.
+fn whole(d: &Dict<'_>, key: &[u8]) -> Option<u32> {
+    let n = d.get::<Number>(key)?;
+    if n.as_f64().fract() != 0.0 {
+        return None;
+    }
+    u32::try_from(n.as_i64()).ok()
 }
 
 /// The CMYK channel of each colorant of the image's DeviceN space (`None` for the ink `None`) when
