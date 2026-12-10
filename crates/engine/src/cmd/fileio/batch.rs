@@ -189,6 +189,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                 s.note_defaults_only();
             }
             s.pending_paint = None;
+            s.batch_steps = Some(grouped);
             results
         }
         Ok(results) => {

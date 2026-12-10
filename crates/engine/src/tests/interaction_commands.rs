@@ -3513,6 +3513,74 @@ fn a_discarding_batch_puts_the_documents_back_and_keeps_the_clipboard() {
     assert_eq!(s.doc().unwrap().selection.objects.len(), 1, "the copy pastes");
 }
 
+/// Canceling a document's scope keeps the other document's discard-batch steps on replay.
+#[test]
+fn a_discarding_batch_keeps_other_undo_scopes_steps_on_replay() {
+    for inside in [json!(true), json!(0), json!(3), json!(5)] {
+        for cancel_a_first in [true, false] {
+            let mut s = Session::new();
+            for _ in 0..2 {
+                s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            }
+            let b = s.begin_undo_scope().unwrap();
+            s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 30, "height": 40})).unwrap();
+            s.execute("document.activate", &json!({"index": 0})).unwrap();
+            let a = s.begin_undo_scope().unwrap();
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            s.execute(
+                "command.batch",
+                &json!({"discard": true, "inside": inside, "commands": [
+                    {"command": "shape.rectangle", "params": {"x": 50, "y": 50, "width": 60, "height": 60}},
+                    {"command": "document.activate", "params": {"index": 1}},
+                    {"command": "shape.rectangle", "params": {"x": 70, "y": 80, "width": 90, "height": 100}},
+                    {"command": "document.activate", "params": {"index": 0}},
+                    {"command": "shape.rectangle", "params": {"x": 110, "y": 120, "width": 130, "height": 140}}
+                ]}),
+            )
+            .unwrap();
+            assert_eq!(objects(&s), 1, "both edits in the preview document are discarded");
+            let remaining = if cancel_a_first {
+                s.end_undo_scope(a, true);
+                b
+            } else {
+                s.end_undo_scope(b, true);
+                a
+            };
+            let entry = s.journal.iter().find(|(id, _)| id == "command.batch").unwrap();
+            assert_eq!(entry.1["discard"], true);
+            let expected_inside = match (cancel_a_first, inside.as_u64()) {
+                (_, Some(3)) => json!(2),
+                (true, Some(5)) => json!(3),
+                (false, Some(5)) => json!(4),
+                (true, _) => json!(0),
+                (false, _) => inside.clone(),
+            };
+            assert_eq!(entry.1["inside"], expected_inside);
+            assert_eq!(s.active, Some(0));
+            assert_eq!(objects(&s), usize::from(!cancel_a_first));
+            s.execute("document.activate", &json!({"index": 1})).unwrap();
+            assert_eq!(objects(&s), if cancel_a_first { 2 } else { 0 });
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            assert_eq!(objects(&replayed), if cancel_a_first { 2 } else { 0 });
+            assert_eq!(replayed.docs.len(), 2);
+            for (live, again) in s.docs.iter().zip(&replayed.docs) {
+                assert_eq!(again.doc, live.doc);
+            }
+            s.end_undo_scope(remaining, true);
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            for index in 0..2 {
+                s.execute("document.activate", &json!({"index": index})).unwrap();
+                replayed.execute("document.activate", &json!({"index": index})).unwrap();
+                assert_eq!(objects(&s), 0);
+                assert_eq!(objects(&replayed), 0);
+                assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+            }
+        }
+    }
+}
+
 /// Compare all open documents and the session state that survives a discarded preview.
 fn assert_discard_replay(s: &mut Session, replayed: &mut Session, at: &str) {
     assert_eq!(replayed.active, s.active, "{at}");
