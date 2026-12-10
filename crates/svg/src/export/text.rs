@@ -223,7 +223,9 @@ impl Writer<'_> {
                     ));
                 }
                 if let Some(art) = g.placed_colour(Affine::IDENTITY) {
+                    let stains = std::mem::take(&mut self.symbol_stains);
                     self.node(&art);
+                    self.symbol_stains = stains;
                 }
             }
             if bp.elements().is_empty() {

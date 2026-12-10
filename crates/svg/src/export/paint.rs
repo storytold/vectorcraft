@@ -38,8 +38,13 @@ fn image_ext(mime: &str) -> &str {
 
 /// How one stroke is written.
 pub(super) enum StrokePlan {
-    /// Its brush art (document space).
-    Brush(Vec<Node>),
+    /// Its brush art (document space) and colorization after applying the stroke's brush options.
+    Brush {
+        art: Vec<Node>,
+        colorization: vectorcraft_brush::Colorization,
+        /// The pieces use the solid stroke color rather than only the brush definition's colors.
+        uses_stroke_color: bool,
+    },
     Written(Written),
 }
 
@@ -60,6 +65,77 @@ fn walk_drawn<'a>(n: &'a Node, hidden: bool, f: &mut impl FnMut(&'a Node)) {
 }
 
 impl Writer<'_> {
+    /// Note `color` (linked to `swatch`, when it is) as written to the file in sRGB: a CMYK or Lab
+    /// color, or any color of a spot swatch (counted once by name, whatever its tint), goes into
+    /// [`Self::warn_converted_colors`]'s count. RGB and gray colors that are not linked to a spot
+    /// swatch are not counted. Colors the writer derives from noted ones (blend steps, mesh
+    /// patches, brush tints) are counted too when they are CMYK or Lab. Symbol stains are counted
+    /// when a solid paint affected by them is written.
+    pub(super) fn note_color(&mut self, color: &Color, swatch: Option<&str>) {
+        if let Some(name) = swatch.filter(|name| self.spot_swatches.contains(name)) {
+            self.converted_colors.insert(format!("spot {name}"));
+        } else if matches!(color, Color::Cmyk { .. } | Color::Lab { .. }) {
+            self.converted_colors.insert(format!("{color:?}"));
+        }
+    }
+
+    /// `#rrggbb` for `color`, noted with [`Self::note_color`].
+    fn hex(&mut self, color: &Color, swatch: Option<&str>) -> String {
+        self.note_color(color, swatch);
+        color.to_hex()
+    }
+
+    /// Note each of gradient `g`'s own stops with [`Self::note_color`] (the in-between stops the
+    /// file adds are mixes of them).
+    fn note_gradient_colors(&mut self, g: &vectorcraft_color::Gradient) {
+        for s in &g.stops {
+            self.note_color(&s.color, s.swatch.as_deref());
+        }
+    }
+
+    /// Note the source colors of paint `p` with [`Self::note_color`]: a solid color, or a
+    /// gradient's stops (a freeform gradient's own points when it has them). For art the writer
+    /// generates from `p` (the slices of a gradient along or across a stroke), whose colors can
+    /// lose their swatch link on the way.
+    pub(super) fn note_paint(&mut self, p: &Paint) {
+        match p {
+            Paint::Solid { color, swatch, .. } => self.note_color(color, swatch.as_deref()),
+            Paint::Gradient(g) => self.note_gradient_paint(g),
+            Paint::None | Paint::Pattern { .. } => {}
+        }
+    }
+
+    /// Note the point colors of valid gradient meshes drawn in `n` and the descendants it holds
+    /// with [`Self::note_color`], excluding art brought in by placed documents. The expanded patches
+    /// mix them, and a mesh whose points mix models is mixed in RGB.
+    pub(super) fn note_mesh_colors(&mut self, n: &Node) {
+        let mut colors = Vec::new();
+        walk_drawn(n, self.opts.hidden_layers, &mut |m| {
+            if let NodeKind::Mesh(mesh) = &m.kind
+                && mesh.is_valid()
+            {
+                colors.extend(mesh.points.iter().map(|p| p.color));
+            }
+        });
+        for c in &colors {
+            self.note_color(c, None);
+        }
+    }
+
+    /// Note gradient paint `g`'s source colors with [`Self::note_color`]: a freeform gradient's
+    /// own points, or else the stops (a freeform gradient without points of its own samples its
+    /// automatic points from them).
+    fn note_gradient_paint(&mut self, g: &GradientPaint) {
+        match g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
+            Some(f) => {
+                for p in &f.points {
+                    self.note_color(&p.color, None);
+                }
+            }
+            None => self.note_gradient_colors(&g.gradient),
+        }
+    }
+
     pub(super) fn count_colorized_images(&mut self, art: &Node) {
         walk_drawn(art, self.opts.hidden_layers, &mut |n| {
             let NodeKind::Image(im) = &n.kind else { return };
@@ -81,7 +157,8 @@ impl Writer<'_> {
 
     /// Colorize the decoded gray pixels without changing the source blob. The white pixels of the
     /// coverage image contribute their alpha to an alpha mask; Tiny uses the same alpha in RGBA.
-    pub(super) fn colorized_image(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject, color: Color, blob: &ImageBlob) {
+    /// `swatch` is the swatch `color` is linked to, if any.
+    pub(super) fn colorized_image(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject, color: Color, swatch: Option<&str>, blob: &ImageBlob) {
         let key = self.colorized_key(im, color);
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
         let href = if let Some(href) = self.colorized_hrefs.get(&key) {
@@ -141,6 +218,7 @@ impl Writer<'_> {
         let transform = self.matrix(self.xf * im.xf);
         let outer = self.attrs(&css::transparency(n));
         let sampling = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
+        self.note_color(&color, swatch);
         if self.tiny() {
             if let Some(shared) = shared {
                 self.line(&format!("<use{id} transform=\"{transform}\"{outer}{sampling} xlink:href=\"#{shared}\"/>"));
@@ -227,6 +305,26 @@ impl Writer<'_> {
         }
     }
 
+    /// Note the symbol stains in effect for solid color `color` written for the current object:
+    /// each stain color, and the object's source colors that mix into `color` under a partial
+    /// stain ([`super::SymbolStain`]).
+    pub(super) fn note_stains(&mut self, color: &Color) {
+        if self.symbol_stains.is_empty() {
+            return;
+        }
+        let stains = std::mem::take(&mut self.symbol_stains);
+        let key = self.current_node.map(|id| (id, format!("{color:?}")));
+        for stain in &stains {
+            self.note_color(&stain.color, stain.swatch.as_deref());
+            if let Some(sources) = key.as_ref().and_then(|k| stain.sources.get(k)) {
+                for (source, swatch) in sources {
+                    self.note_color(source, swatch.as_deref());
+                }
+            }
+        }
+        self.symbol_stains = stains;
+    }
+
     /// A fill or stroke value. Gradients resolve unset geometry against `bounds` (the space
     /// [`Self::xf`] maps into user space, as the renderer does).
     pub(super) fn paint(&mut self, p: &Paint, bounds: Option<Rect>) -> String {
@@ -236,7 +334,10 @@ impl Writer<'_> {
                 Some(id) => format!("url(#{id})"),
                 None => "none".into(),
             },
-            Paint::Solid { color, .. } => color.to_hex(),
+            Paint::Solid { color, swatch, .. } => {
+                self.note_stains(color);
+                self.hex(color, swatch.as_deref())
+            }
             Paint::Gradient(g) => format!("url(#{})", self.gradient_def(g, bounds.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0)))),
         }
     }
@@ -260,12 +361,14 @@ impl Writer<'_> {
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
         self.depth = 3;
         self.pattern_nest += 1;
+        let stains = std::mem::take(&mut self.symbol_stains);
         for o in def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)) {
             self.xf = def.instance_xf(o);
             for a in &def.art {
                 self.node(a);
             }
         }
+        self.symbol_stains = stains;
         self.pattern_nest -= 1;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
@@ -344,6 +447,7 @@ impl Writer<'_> {
             vectorcraft_color::GradientSpread::Reflect => format!("{attrs} spreadMethod=\"reflect\""),
             _ => format!("{attrs} spreadMethod=\"repeat\""),
         };
+        self.note_gradient_colors(&g.gradient);
         let stops: Vec<String> = g
             .gradient
             .expanded()
@@ -424,7 +528,17 @@ impl Writer<'_> {
         let doc = self.doc;
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         match st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
-            Some(b) => StrokePlan::Brush(vectorcraft_brush::stroke_pieces(doc, b, bp, st)),
+            Some(b) => {
+                let colorization = if st.brush_options.is_empty() {
+                    b.kind.colorization()
+                } else {
+                    b.with_stroke_options(&st.brush_options).map_or_else(|_| b.kind.colorization(), |b| b.kind.colorization())
+                };
+                let uses_stroke_color = matches!(st.paint, Paint::Solid { .. })
+                    && (colorization != vectorcraft_brush::Colorization::None
+                        || matches!(b.kind, vectorcraft_brush::BrushKind::Calligraphic(_) | vectorcraft_brush::BrushKind::Bristle(_)));
+                StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, b, bp, st), colorization, uses_stroke_color }
+            }
             None => StrokePlan::Written(stroke::for_writer(bp, st)),
         }
     }
@@ -567,6 +681,8 @@ impl Writer<'_> {
             });
             Some(self.blob_href(&ImageBlob::new("image/png", png)))
         };
+        // Written as an image or as wedges: the gradient's colors reach the file in sRGB.
+        self.note_gradient_paint(g);
         let cid = self.fresh_id("clip-path");
         let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
         self.def(1, &format!("<clipPath id=\"{cid}\">"));
@@ -767,6 +883,9 @@ impl Writer<'_> {
                 None => String::new(),
             };
             let sd = |blur: f64| fmt_num((blur / 2.0).max(0.0), 3);
+            if let RasterFx::DropShadow { color, darkness: None, .. } | RasterFx::OuterGlow { color, .. } | RasterFx::InnerGlow { color, .. } = f {
+                self.note_color(color, None);
+            }
             let flood = |c: &vectorcraft_color::Color, o: f32| {
                 format!("<feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>", c.to_hex(), fmt_num(o as f64, 3))
             };
