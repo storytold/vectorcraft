@@ -801,6 +801,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 app.ui.brightness = b;
                 app.session.prefs.ui_brightness = b.id().into();
                 app.canvas.key = None;
+                app.canvas.isolation_frame = None;
                 Ok(json!(b.id()))
             }
             None => Err("brightness must be dark|mediumDark|mediumLight|light".into()),
