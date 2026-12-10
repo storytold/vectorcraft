@@ -104,8 +104,8 @@ fn substitute_style_description(font: &Value) -> Option<String> {
     Some(format!("{family} {style} is drawn in {resolved_family} {resolved_style}"))
 }
 
-fn substitute_warnings(fonts: &[Value], styles: &[(String, String)]) -> (Vec<String>, Vec<String>) {
-    let mut missing = Vec::new();
+fn substitute_warnings(fonts: &[Value], styles: &[(String, String)]) -> Vec<String> {
+    let mut missing = std::collections::BTreeMap::<Option<(&str, &str)>, Vec<&str>>::new();
     let mut live_styles = Vec::new();
     for font in fonts.iter().filter(|font| {
         styles.iter().any(|(family, style)| {
@@ -116,7 +116,8 @@ fn substitute_warnings(fonts: &[Value], styles: &[(String, String)]) -> (Vec<Str
         match font["status"].as_str() {
             Some("missing") => {
                 if let Some(family) = font["family"].as_str() {
-                    missing.push(family.to_string());
+                    let resolved = font["resolved"]["family"].as_str().zip(font["resolved"]["style"].as_str());
+                    missing.entry(resolved).or_default().push(family);
                 }
             }
             Some("substitute") => {
@@ -127,11 +128,22 @@ fn substitute_warnings(fonts: &[Value], styles: &[(String, String)]) -> (Vec<Str
             _ => {}
         }
     }
-    missing.sort();
-    missing.dedup();
+    let mut parts = Vec::new();
+    for (resolved, mut families) in missing {
+        families.sort();
+        families.dedup();
+        let replacement = resolved.map(|(family, style)| format!(" are drawn in the fallback font, {family} {style}")).unwrap_or_default();
+        parts.push(format!("fonts that aren't available{replacement}: {} (install them, or replace them with Find Font)", families.join(", ")));
+    }
     live_styles.sort();
     live_styles.dedup();
-    (missing, live_styles)
+    if !live_styles.is_empty() {
+        parts.push(format!(
+            "font styles that aren't available are drawn in the closest style: {} (pick a style the family has)",
+            live_styles.join(", ")
+        ));
+    }
+    parts
 }
 
 #[cfg(test)]
@@ -144,15 +156,70 @@ fn substitute_warnings_follow_current_font_inventory() {
     }]);
     assert_eq!(
         substitute_warnings(replaced_face.as_array().unwrap(), &styles),
-        (Vec::<String>::new(), vec!["Source Sans 3 Black Wide is drawn in Inter Bold".to_string()])
+        vec![
+            "font styles that aren't available are drawn in the closest style: Source Sans 3 Black Wide is drawn in Inter Bold (pick a style the family has)"
+        ]
     );
-    let removed_family = serde_json::json!([{"family": "Source Sans 3", "style": "Black Wide", "status": "missing"}]);
-    assert_eq!(substitute_warnings(removed_family.as_array().unwrap(), &styles), (vec!["Source Sans 3".to_string()], Vec::<String>::new()));
+    let removed_family = serde_json::json!([{
+        "family": "Source Sans 3", "style": "Black Wide", "status": "missing",
+        "resolved": {"family": "Liberation Sans", "style": "Bold Italic"}
+    }]);
+    assert_eq!(
+        substitute_warnings(removed_family.as_array().unwrap(), &styles),
+        vec![
+            "fonts that aren't available are drawn in the fallback font, Liberation Sans Bold Italic: Source Sans 3 (install them, or replace them with Find Font)"
+        ]
+    );
+    let styles = [
+        ("Arial", "Bold"),
+        ("Arial", "Italic"),
+        ("Times New Roman", "Regular"),
+        ("Helvetica", "Bold"),
+        ("Unknown Family", "Regular"),
+        ("Inter", "Black Wide"),
+    ]
+    .map(|(family, style)| (family.to_string(), style.to_string()));
+    let mixed = serde_json::json!([
+        {"family": "arial", "style": "bold", "status": "missing", "resolved": {"family": "Liberation Sans", "style": "Bold"}},
+        {"family": "Arial", "style": "Italic", "status": "missing", "resolved": {"family": "Liberation Sans", "style": "Italic"}},
+        {"family": "Times New Roman", "style": "Regular", "status": "missing", "resolved": {"family": "Liberation Serif", "style": "Regular"}},
+        {"family": "Helvetica", "style": "Bold", "status": "missing", "resolved": {"family": "Liberation Sans", "style": "Bold"}},
+        {"family": "Unknown Family", "style": "Regular", "status": "missing", "resolved": {"family": "Source Sans 3", "style": "Regular"}},
+        {"family": "Inter", "style": "Black Wide", "status": "substitute", "resolved": {"family": "Inter", "style": "Bold"}},
+        {"family": "Arial", "style": "Regular", "status": "missing", "resolved": {"family": "Liberation Sans", "style": "Regular"}},
+        {"family": "Untracked", "style": "Regular", "status": "missing", "resolved": {"family": "Source Sans 3", "style": "Regular"}}
+    ]);
+    assert_eq!(
+        substitute_warnings(mixed.as_array().unwrap(), &styles),
+        vec![
+            "fonts that aren't available are drawn in the fallback font, Liberation Sans Bold: Helvetica, arial (install them, or replace them with Find Font)",
+            "fonts that aren't available are drawn in the fallback font, Liberation Sans Italic: Arial (install them, or replace them with Find Font)",
+            "fonts that aren't available are drawn in the fallback font, Liberation Serif Regular: Times New Roman (install them, or replace them with Find Font)",
+            "fonts that aren't available are drawn in the fallback font, Source Sans 3 Regular: Unknown Family (install them, or replace them with Find Font)",
+            "font styles that aren't available are drawn in the closest style: Inter Black Wide is drawn in Inter Bold (pick a style the family has)"
+        ]
+    );
+    for resolved in [Value::Null, serde_json::json!({"family": "Source Sans 3"}), serde_json::json!({"style": "Regular"})] {
+        let fonts = [serde_json::json!({"family": "Arial", "style": "Bold", "status": "missing", "resolved": resolved})];
+        assert_eq!(substitute_warnings(&fonts, &styles), vec!["fonts that aren't available: Arial (install them, or replace them with Find Font)"]);
+    }
+    let restored = [serde_json::json!({"family": "Arial", "style": "Bold", "status": "exact", "resolved": {"family": "Arial", "style": "Bold"}})];
+    assert!(substitute_warnings(&restored, &styles).is_empty());
+    assert!(substitute_warnings(&[], &styles).is_empty());
 }
 
 impl VectorcraftApp {
-    /// Run a UI or engine command by id. The single entry point for every frontend path.
+    /// Run a UI or engine command by id.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_command(id, params, false)
+    }
+
+    /// Run an export command for a browser download and discard its journal entry.
+    pub(crate) fn run_for_download(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_command(id, params, true)
+    }
+
+    fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
         // A plug-in run that holds the documents (the web's worker runs of a filter that calls
         // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
@@ -172,7 +239,7 @@ impl VectorcraftApp {
         crate::prefs_dialog::apply_prefs_resets(self);
         let guard = crate::addons::dialogs::artboard_deletion_guard(self);
         let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
-        let result = self.run_now(id, params);
+        let result = self.run_now(id, params, for_download);
         self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
         if id == "prefs.import" && result.is_ok() {
@@ -236,8 +303,18 @@ impl VectorcraftApp {
         }
     }
 
-    /// [`Self::run`]'s work.
-    fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
+    fn execute_engine_command(&mut self, id: &str, params: &Value, for_download: bool) -> Result<Value, String> {
+        let at = self.session.journal.len();
+        let result = crate::print::execute_listing_printers(self, id, params);
+        // Remove the provisional entry before counting recorded steps.
+        if for_download && result.is_ok() {
+            let _ = self.session.take_back_journaled(at, id);
+        }
+        panels::actions::after_recorded_command(self, result)
+    }
+
+    /// [`Self::run_command`]'s work.
+    fn run_now(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
         // In debug builds the app's own calls are held to the params descriptions too (#1442): a
         // panel passing a key its command doesn't read shows up in the tests. Saved steps aren't
@@ -345,14 +422,13 @@ impl VectorcraftApp {
         }
         // While an action records, a command that the recording would keep as a step runs only
         // when the step fits in the action.
-        if let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
+        if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
             self.set_command_error(id, &e);
             return Err(e);
         }
         let spot_base = panels::color_guide::before_command(self);
         let plugins_before = dialogs::plugin::before_command();
-        let r = crate::print::execute_listing_printers(self, id, &params);
-        let r = panels::actions::after_recorded_command(self, r);
+        let r = self.execute_engine_command(id, &params, for_download);
         if r.is_ok()
             && let Some(op) = completed_pathfinder_operation(id, &params)
         {
@@ -527,8 +603,6 @@ impl VectorcraftApp {
 
     pub(super) fn refresh_replace_font_warning(&mut self, force: bool) {
         const SKIPPED: &str = "some text is hidden or locked, so its font wasn't replaced";
-        const STYLE_PREFIX: &str = "font styles that aren't available are drawn in the closest style: ";
-        const STYLE_SUFFIX: &str = " (pick a style the family has)";
         let Some(previous) = self.ui.replace_font_warning.as_ref() else {
             return;
         };
@@ -549,28 +623,19 @@ impl VectorcraftApp {
         } else {
             false
         };
-        let (missing, live_styles) = if had_style {
+        let font_warnings = if had_style {
             let Some(fonts) = self.session.font_inventory(scoped_selection.as_deref()).ok().and_then(|value| value.as_array().cloned()) else {
                 return;
             };
             substitute_warnings(&fonts, &previous.styles)
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
         let mut parts = Vec::new();
         if skipped_remains {
             parts.push(SKIPPED.to_string());
         }
-        if !missing.is_empty() {
-            parts.push(format!(
-                "fonts that aren't available are drawn in the fallback font, {}: {} (install them, or replace them with Find Font)",
-                vectorcraft_text::FALLBACK_FAMILY,
-                missing.join(", ")
-            ));
-        }
-        if !live_styles.is_empty() {
-            parts.push(format!("{STYLE_PREFIX}{}{STYLE_SUFFIX}", live_styles.join(", ")));
-        }
+        parts.extend(font_warnings);
         self.ui.status = parts.join("; ");
         if self.ui.status.is_empty() {
             self.ui.replace_font_warning = None;
