@@ -4,7 +4,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::make_face;
 #[cfg(not(target_arch = "wasm32"))]
-use super::face::FontBytes;
+use super::face::{FontBytes, file_stamp};
 #[cfg(not(target_arch = "wasm32"))]
 use super::scan::enumerate_faces;
 use super::{Arc, FontDb, FontFace, Path, PathBuf};
@@ -69,6 +69,9 @@ impl FontDb {
     pub fn read_unloaded_file(&self, path: &Path, max_len: u64) -> UnloadedFile {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // Read before the bytes, so a face loaded from them ([`Self::load_read_face`]) leaves at
+            // the next rescan once the file is written again ([`FontDb::load_system_fonts`]).
+            let stamp = file_stamp(path);
             let (files, bytes) = if crate::suitcase::is_suitcase(path) {
                 match crate::suitcase::read_fonts_within(path, max_len) {
                     (_, n, true) => return UnloadedFile { bytes: n, too_long: true, ..Default::default() },
@@ -85,7 +88,8 @@ impl FontDb {
             for data in files {
                 let data = Arc::new(data);
                 for (i, spec) in enumerate_faces(&data) {
-                    if let Some(f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
+                    if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
+                        f.file_stamp = stamp;
                         faces.push(Arc::new(f));
                     }
                 }
