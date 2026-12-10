@@ -169,10 +169,17 @@ struct CmykPalette {
     device: bool,
 }
 
+/// The most bytes a CMYK palette holds: `hival` is at most 255, so 256 entries of four bytes
+/// (ISO 32000-1 §8.6.6.3).
+const MAX_CMYK_PALETTE: usize = 256 * 4;
+
 /// The palette of the image's `[/Indexed base hival lookup]` color space (`/I` inline) when its
 /// base is CMYK: DeviceCMYK, CalCMYK or ICC-based with four components. The lookup table is a
-/// string or a stream of four bytes an entry (ISO 32000-1 §8.6.6.3). `None` for any other color
-/// space and for a palette shorter than `hival` + 1 entries.
+/// string or a stream of four bytes an entry (ISO 32000-1 §8.6.6.3); a stream is decoded no
+/// further than the largest palette ([`MAX_CMYK_PALETTE`]). `None`, so that the image opens in RGB
+/// as before, for any other color space, a `hival` outside 0 to 255 (a real one truncated, as the
+/// interpreter reads it), a lookup that can't be read or is longer than the largest palette, and
+/// one shorter than `hival` + 1 entries.
 fn cmyk_palette(d: &Dict<'_>) -> Option<CmykPalette> {
     let a = d.get::<Array<'_>>(key(d, b"ColorSpace", b"CS"))?;
     let mut it = a.flex_iter();
@@ -198,11 +205,15 @@ fn cmyk_palette(d: &Dict<'_>) -> Option<CmykPalette> {
         _ => return None,
     };
     let entries = usize::from(it.next::<u8>()?) + 1;
+    // One byte over the limit, so a longer lookup reads as too long rather than cut short.
     let table = match it.next::<Object<'_>>()? {
         Object::String(s) => s.as_bytes().to_vec(),
-        Object::Stream(s) => s.decoded().ok()?.into_owned(),
+        Object::Stream(s) => s.decoded_within(MAX_CMYK_PALETTE + 1).ok()?.into_owned(),
         _ => return None,
     };
+    if table.len() > MAX_CMYK_PALETTE {
+        return None;
+    }
     let inks = table.get(..entries * 4)?.to_vec();
     Some(CmykPalette { inks, icc, device })
 }

@@ -283,6 +283,47 @@ fn indexed_images_with_a_cmyk_palette_keep_their_ink_amounts() {
     assert_eq!(blobs(&r.document)[0].mime, "image/png");
 }
 
+/// An Indexed image's CMYK palette is read only within the format's limit (ISO 32000-1 §8.6.6.3:
+/// `hival` at most 255, so 256 entries of four bytes). A palette of 256 entries keeps its inks, in a
+/// string and in a compressed stream, and so does a lookup longer than `hival` asks for but within
+/// the limit, of which the first `hival` + 1 entries are read. A lookup past the limit (in a string,
+/// in a stream, and in a stream that decodes to a megabyte, which is decoded no further than the
+/// limit), a `hival` past 255 or below 0, and a lookup shorter than `hival` asks for leave the image
+/// to the interpreter, which opens it in RGB, as before.
+#[test]
+fn an_indexed_cmyk_palette_is_read_only_within_the_formats_limit() {
+    let z = |data: &[u8]| crate::output::deflate(data).unwrap();
+    let hex = |bytes: &[u8]| bytes.iter().map(|v| format!("{v:02X}")).collect::<String>();
+    // A 2 × 2 image in `space` whose pixels are indices 0, 1, 254 and 255 (the last two taken as
+    // `hival` when it is lower), with `extra` as object 6 (after the page's 4 objects and the
+    // image): each image's MIME type and inks.
+    let open = |space: &str, extra: Vec<Vec<u8>>| {
+        let image = (format!("/Width 2 /Height 2 /ColorSpace {space} /BitsPerComponent 8"), vec![0, 1, 254, 255]);
+        let r = import_with_report(&pdf_with_images(&[image], &extra), &ImportOptions::default()).unwrap();
+        blobs(&r.document).iter().map(|b| (b.mime.to_string(), b.cmyk().map(|i| i.data.to_vec()))).collect::<Vec<_>>()
+    };
+    let full: Vec<u8> = (0..=255u8).flat_map(|i| [i, 255 - i, 0, 0]).collect();
+    let kept = |entries: [usize; 4]| {
+        vec![("image/tiff".to_string(), Some(entries.iter().flat_map(|&e| full[e * 4..e * 4 + 4].to_vec()).collect::<Vec<u8>>()))]
+    };
+    assert_eq!(open(&format!("[/Indexed /DeviceCMYK 255 <{}>]", hex(&full)), vec![]), kept([0, 1, 254, 255]));
+    assert_eq!(open("[/Indexed /DeviceCMYK 255 6 0 R]", vec![stream("/Filter /FlateDecode", &z(&full))]), kept([0, 1, 254, 255]));
+    assert_eq!(open(&format!("[/Indexed /DeviceCMYK 3 <{}>]", hex(&full[..20])), vec![]), kept([0, 1, 3, 3]));
+    let long = [full.as_slice(), &[0]].concat();
+    let megabyte = vec![0u8; 1 << 20];
+    let past = [
+        (format!("[/Indexed /DeviceCMYK 255 <{}>]", hex(&long)), vec![]),
+        ("[/Indexed /DeviceCMYK 3 6 0 R]".to_string(), vec![stream("", &long)]),
+        ("[/Indexed /DeviceCMYK 3 6 0 R]".to_string(), vec![stream("/Filter /FlateDecode", &z(&megabyte))]),
+        (format!("[/Indexed /DeviceCMYK 300 <{}>]", hex(&full[..16])), vec![]),
+        (format!("[/Indexed /DeviceCMYK -1 <{}>]", hex(&full[..16])), vec![]),
+        (format!("[/Indexed /DeviceCMYK 3 <{}>]", hex(&full[..12])), vec![]),
+    ];
+    for (i, (space, extra)) in past.into_iter().enumerate() {
+        assert_eq!(open(&space, extra), [("image/png".to_string(), None)], "case {i}");
+    }
+}
+
 /// An opacity mask's image: its blob and pixel size.
 type MaskImage<'d> = (&'d ImageBlob, u32, u32);
 
