@@ -93,6 +93,8 @@ pub struct Interaction {
     /// The new-art paints before the first command in `inside_steps`: the paints those commands
     /// changed stay when a commit, the next preview or a cancel puts back other paints.
     pub(crate) inside_paint: Option<vectorcraft_tools::PaintDefaults>,
+    /// The inside-paint baseline converted with the parked preview, used only when merging paints at commit.
+    pub(crate) preview_inside_paint: Option<vectorcraft_tools::PaintDefaults>,
 }
 
 /// The latest values a preview wrote to grid view fields without an undo step.

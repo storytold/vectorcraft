@@ -611,6 +611,7 @@ impl Session {
         it.revision = st.revision;
         // The commands that ran inside acted on the preview, which starts again from what the command left.
         it.inside_paint = None;
+        it.preview_inside_paint = None;
         // The drag acts on the objects it began with: a selection the command made (a paste, a
         // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
         // the selection the command left, and its dialog previews again on its next pass, from the
@@ -747,6 +748,7 @@ impl Session {
             shown_stop: None,
             inside_steps: None,
             inside_paint: None,
+            preview_inside_paint: None,
         });
         self.interactions_begun += 1;
         Ok(())
@@ -941,7 +943,7 @@ impl Session {
         if let Some(it) = self.active().and_then(|st| st.interaction.as_ref())
             && let Some(mut paint) = it.preview_paint.clone()
         {
-            if let Some(before) = &it.inside_paint {
+            if let Some(before) = it.preview_inside_paint.as_ref().or(it.inside_paint.as_ref()) {
                 take_changed_paints(&mut paint, before, &self.paint);
             }
             self.paint = paint;
@@ -971,6 +973,9 @@ impl Session {
                 let changed = !Arc::ptr_eq(&it.doc, &st.doc);
                 let plane_placed = it.plane_placed;
                 st.record_preview_repeat(None, changed, it.perspective_again.take());
+                if let Some((_, after)) = &mut it.color_mode_paints {
+                    after.clone_from(&paint);
+                }
                 st.keep_interaction(it);
                 release_placed_plane(st, plane_placed, changed);
                 self.journal_kept(&label, None, inside, false);
@@ -1150,6 +1155,7 @@ impl Session {
         let after = self.paint.clone();
         let it = self.active_mut().and_then(|st| st.interaction.as_mut())?;
         let before = it.inside_paint.take();
+        it.preview_inside_paint = None;
         let inside = crate::interaction::InsideStep::in_order(it.inside_steps.take().as_ref());
         if inside.is_empty() {
             return None;

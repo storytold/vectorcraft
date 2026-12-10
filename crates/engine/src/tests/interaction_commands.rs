@@ -2824,6 +2824,112 @@ fn commands_in_a_panel_interaction_without_a_preview_are_journaled() {
     assert_replays_the_same(&s, start, "no preview, undo");
 }
 
+/// A color-mode command committed without a panel preview converts new-art paints, as replay does, and records them for Undo and Redo.
+#[test]
+fn a_color_mode_inside_a_panel_interaction_without_a_preview_converts_new_art_paints() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let rgb_fill = s.paint.fill.clone();
+    assert!(s.doc().unwrap().selection.objects.is_empty(), "the color-mode command starts with nothing selected");
+    assert!(matches!(rgb_fill.color(), Some(vectorcraft_color::Color::Rgb { .. })), "the initial new-art fill must be RGB");
+    s.begin_interaction("Document Color Mode").unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "convert": true})).unwrap();
+    assert!(matches!(s.paint.fill.color(), Some(vectorcraft_color::Color::Cmyk { .. })), "the inside command converts the new-art fill immediately");
+    s.commit_interaction().unwrap();
+
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(s.paint.fill, replayed.paint.fill, "live and replayed new-art fills differ after the inside-only commit");
+    assert!(matches!(s.paint.fill.color(), Some(vectorcraft_color::Color::Cmyk { .. })), "the committed new-art fill must be CMYK");
+    let cmyk_fill = s.paint.fill.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, rgb_fill, "one live Undo must restore the original RGB new-art fill");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, cmyk_fill, "one live Redo must restore the committed CMYK new-art fill");
+}
+
+/// A paint command after an inside color-mode command keeps its requested RGB model live and on replay.
+#[test]
+fn a_paint_after_a_color_mode_inside_a_panel_interaction_without_a_preview_keeps_its_model() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let original_fill = s.paint.fill.clone();
+    s.begin_interaction("Document Color Mode").unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "convert": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#3366cc", "keepModel": true})).unwrap();
+    let rgb_fill = s.paint.fill.clone();
+    assert!(matches!(rgb_fill.color(), Some(vectorcraft_color::Color::Rgb { .. })), "keepModel stores an RGB new-art fill");
+    s.commit_interaction().unwrap();
+
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(s.paint.fill, rgb_fill, "commit keeps the later RGB fill");
+    assert_eq!(s.paint.fill, replayed.paint.fill, "live and replayed new-art fills preserve command order");
+    assert!(matches!(replayed.paint.fill.color(), Some(vectorcraft_color::Color::Rgb { .. })), "the replayed new-art fill stays RGB");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, original_fill, "one live Undo must restore the original RGB red new-art fill");
+    replayed.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(replayed.paint.fill, s.paint.fill, "live and replayed new-art fills differ after Undo");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, rgb_fill, "one live Redo must restore the committed RGB new-art fill");
+    replayed.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(replayed.paint.fill, s.paint.fill, "live and replayed new-art fills differ after Redo");
+}
+
+/// An inside conversion keeps the starting empty paints for Undo when a later command sets a fill.
+#[test]
+fn a_paint_after_an_unchanged_color_mode_conversion_inside_a_panel_preview_undoes_the_same_on_replay() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let original_paints = s.paint.clone();
+    assert!(original_paints.fill.is_none() && original_paints.stroke.is_none(), "the starting fill and stroke must both be none");
+    s.begin_interaction("Deselect").unwrap();
+    s.preview("select.none", &json!({})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "convert": true})).unwrap();
+    assert_eq!(s.paint, original_paints, "the inside conversion must leave the empty default paints unchanged");
+    s.execute("paint.setFill", &json!({"color": "#3366cc"})).unwrap();
+    s.commit_interaction().unwrap();
+    assert!(!s.paint.fill.is_none(), "commit must keep the later default fill");
+
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(replayed.paint.fill, s.paint.fill, "live and replayed default fills differ after commit");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, original_paints.fill, "one live Undo must restore the starting none fill");
+    replayed.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(replayed.paint.fill, s.paint.fill, "live and replayed default fills differ after one Undo");
+}
+
+/// A color mode conversion run inside a batch preview that set the new-art fill converts the fill the
+/// preview set, live and on replay.
+#[test]
+fn a_color_mode_inside_a_batch_preview_converts_the_previews_fill() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400, "colorMode": "cmyk"})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+    s.begin_interaction("Batch").unwrap();
+    let batch = json!({"commands": [
+        {"command": "file.documentColorMode", "params": {"mode": "rgb", "convert": true}},
+        {"command": "paint.setFill", "params": {"color": "#0000ff", "keepModel": true}},
+    ]});
+    s.preview("command.batch", &batch).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "convert": true})).unwrap();
+    s.commit_interaction().unwrap();
+
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(s.paint.fill, replayed.paint.fill, "live and replayed new-art fills differ after commit");
+    assert!(
+        matches!(s.paint.fill.color(), Some(vectorcraft_color::Color::Cmyk { c, .. }) if c > 0.0),
+        "the committed fill must be the preview's blue converted to CMYK with nonzero cyan, rather than the starting red"
+    );
+    assert_eq!(s.paint.stroke, replayed.paint.stroke, "live and replayed new-art strokes differ after commit");
+}
+
 /// An undo group begun from outside a panel's live preview takes in the preview's commit and the
 /// edits after it, live and on replay: its entry keeps its place in the journal.
 #[test]
