@@ -10,6 +10,7 @@ mod dialog_layout;
 mod distortkeys;
 mod document_drag;
 mod drag_commands;
+mod escape_deselects;
 pub(super) mod folder;
 mod font_menu;
 mod fonts;
