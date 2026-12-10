@@ -902,6 +902,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
 
 fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {
     let mut app = tool.app();
+    if ToolHost::in_gesture(ui.ctx(), pass.id) && cmd_released_during_press(ui, pass) {
+        app.session.pointer_cmd_released();
+    }
     // The host borrows the tool and the app both through the cell, one call at a time.
     let options = crate::app::view::navigation(&app.session.prefs);
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
@@ -911,6 +914,21 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
     tool.app().canvas.momentary = Some(momentary);
     response
+}
+
+/// Detects Cmd/Ctrl releases during the running primary press, including a release and re-press in the same pass.
+fn cmd_released_during_press(ui: &Ui, pass: &ToolPass) -> bool {
+    if pass.press.phase.button_down() && !pass.press.mods.cmd {
+        return true;
+    }
+    let platform = craft::keymap::egui::platform(ui.ctx());
+    ui.input(|input| {
+        input
+            .events
+            .iter()
+            .take_while(|event| !matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))
+            .any(|event| matches!(event, egui::Event::ModifiersChanged(mods) if !craft::keymap::Mods::from_egui(mods, platform).cmd))
+    })
 }
 
 /// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture, and the
