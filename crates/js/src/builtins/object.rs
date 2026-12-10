@@ -26,6 +26,7 @@ pub(super) fn install(interp: &mut Interp, object: ObjId) -> JsResult<()> {
     method(interp, object, "isExtensible", is_extensible, 1)?;
     method(interp, object, "keys", keys, 1)?;
     if interp.options.es2015 {
+        method(interp, object, "assign", assign, 2)?;
         method(interp, object, "setPrototypeOf", set_prototype_of, 2)?;
     }
     Ok(())
@@ -208,6 +209,49 @@ fn create(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Va
     }
     interp.rooted(&[Value::Object(o)], |interp| define_all(interp, o, &props))?;
     Ok(Value::Object(o))
+}
+
+/// `Object.assign(target, ...sources)` (ECMA-262 2015 section 19.1.2.1): copies each source's own
+/// enumerable properties, Symbol-keyed ones included, onto the target with [[Set]], and returns
+/// the target converted with ToObject. `undefined` or `null` for the target is a `TypeError`, an
+/// `undefined` or `null` source is skipped, and any other primitive source is converted with
+/// ToObject. A property that cannot be set, such as a read-only one, is a `TypeError` that stops
+/// the copy with the properties before it already set.
+fn assign(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
+    let to = interp.to_object(&arg(args, 0))?;
+    interp.rooted(&[Value::Object(to)], |interp| {
+        for source in args.iter().skip(1) {
+            if matches!(source, Value::Undefined | Value::Null) {
+                continue;
+            }
+            let from = interp.to_object(source)?;
+            interp.rooted(&[Value::Object(from)], |interp| copy_enumerable(interp, from, to))?;
+        }
+        Ok(Value::Object(to))
+    })
+}
+
+/// Sets on `to` each own enumerable property of `from`, in the order of `from`'s own keys,
+/// reading each value with [[Get]] just before it is set. The caller keeps `from` and `to`
+/// rooted.
+fn copy_enumerable(interp: &mut Interp, from: ObjId, to: ObjId) -> JsResult<()> {
+    let (keys, _held) = own_prop_keys(interp, from)?;
+    // A getter can delete a Symbol-keyed property not yet read, so the Symbols stay rooted.
+    let roots = prop_key_roots(&keys);
+    interp.rooted(&roots, |interp| {
+        for k in keys {
+            interp.use_fuel()?;
+            if !interp.get_own_pk(from, &k)?.is_some_and(|prop| prop.enumerable()) {
+                continue;
+            }
+            let v = interp.get_value_pk(&Value::Object(from), &k)?;
+            match k {
+                PropKey::Str(name) => interp.put(to, name, v, true)?,
+                PropKey::Sym(s) => interp.put_sym(to, s, v, true)?,
+            }
+        }
+        Ok(())
+    })
 }
 
 /// `Object.setPrototypeOf(o, proto)` (ECMA-262 2015 section 19.1.2.18): `o` with `proto` as its
