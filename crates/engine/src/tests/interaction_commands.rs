@@ -3288,13 +3288,12 @@ fn a_discarded_batch_preview_flattens_and_refuses_nested_batches() {
         }
         s.execute("edit.copy", &json!({})).unwrap();
         s.cancel_interaction().unwrap();
-        assert!(
-            s.journal
-                .since(start)
-                .iter()
-                .filter(|(id, _)| id == "command.batch")
-                .all(|(_, p)| { p["commands"].as_array().unwrap().iter().all(|step| step["command"] != "command.batch") })
-        );
+        let batches: Vec<_> = s.journal.since(start).iter().filter(|(id, _)| id == "command.batch").collect();
+        assert!(!batches.is_empty(), "nested {nested}: the cancel journals a discard batch");
+        for (_, p) in batches {
+            let steps = p["commands"].as_array().unwrap();
+            assert!(steps.iter().all(|step| step["command"] != "command.batch"), "a journaled batch holds a batch: {p}");
+        }
         replay_from(&s, start, &mut replayed);
         assert_eq!(replayed.paint, s.paint);
         assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
