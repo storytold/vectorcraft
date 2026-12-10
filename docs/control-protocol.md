@@ -227,9 +227,11 @@ The returned `dialog` field holds `rotate`, `scale`, `reflect` or `shear`, respe
 `groupSelection` it opens the Move dialog (`key` in `ui.inspect`: `object.move`), with the same failure, and returns
 `dialog: "move"`. Move opens on the offset of the last
 drag or Move (`dx`, `dy`) and with the `copy`, `objects` and `preview` it was last confirmed with (its `patterns` is
-the `transformPatternTiles` preference, which its OK sets). `ui.key` Enter with one of those seven
-tools opens its dialog too (nothing happens without a selection), with the transform tools' `origin` at their reference
-point. For `lineSegment`, `arc`, `rectangularGrid` and `polarGrid` it opens the tool's Tool Options: the dialog its
+the `transformPatternTiles` preference, which its OK sets). For `selectByPath` it opens Select by Path Tool Options
+(dialog `selectByPathOptions`, field `ignoreFillAreas`, off by default; OK runs
+`tool.setOption {tool: "selectByPath", values}`), even without a selection. `ui.key` Enter with one of those eight
+tools opens its dialog too (nothing happens without a selection for the first seven), with the transform tools' `origin`
+at their reference point. For `lineSegment`, `arc`, `rectangularGrid` and `polarGrid` it opens the tool's Tool Options: the dialog its
 click opens (kind = the tool id) without `x` and `y`, whose `ui.dialog.confirm` runs
 `tool.setOption {tool, values}` and draws nothing; the next drag with the tool and its click dialog use the values
 (the line's `fillLine`, the grids' Default Size `width`, `height` and `reference` too; the arc's and the grids'
@@ -1088,7 +1090,7 @@ settings. `ui.inspect` lists it last in `dialogs`, with key null. Its fields are
 `color`, `margin`…; a section is an object, as `{field: "marks", value: {"trim": true}}`) plus `printer` (a name from
 `print.printers`, or `PDF File`, with which Print saves the job as a PDF), and the UI-only `section` (General, Marks and Bleed, Output, Graphics, Color Management, Advanced,
 Summary) and `sheet` (the page the preview shows, 0-based). `ui.dialog.confirm` (Print) keeps the settings with the
-document (`print.setup`, one undo step) and prints them: to the printer through the system's print queue (the web:
+document (`print.setup`, one undo step; its paper also opens the dialog on a document never set up) and prints them: to the printer through the system's print queue (the web:
 the browser's print dialog), else, with `PDF File` or no printing available, a save panel for the PDF. After
 `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it only keeps the settings. Settings that can't print (a missing artboard, a
 range of no tiles) answer with an error and keep the dialog open. `file.print {settings?, printer?, toFile?, path?}`
