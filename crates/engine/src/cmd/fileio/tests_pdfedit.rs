@@ -722,7 +722,8 @@ fn transparency_clipping_and_opacity_masks_come_back_from_the_editing_copy() {
     for f in &files {
         let copy = editing_copy(&std::fs::read(f).unwrap());
         if f.ends_with("-2.ai") {
-            assert!(copy.layers.iter().all(|l| l.children().is_none_or(Vec::is_empty)), "{f} {:#?}", see_through_outline(&copy));
+            let child_count: usize = copy.layers.iter().filter_map(|l| l.children()).map(Vec::len).sum();
+            assert_eq!(child_count, 0, "{f} {:#?}", see_through_outline(&copy));
         } else {
             assert_eq!(see_through_outline(&copy), want, "{f}");
         }

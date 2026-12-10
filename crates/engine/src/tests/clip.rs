@@ -701,7 +701,9 @@ fn inspect_names_the_clipping_path_wherever_it_is() {
     let v = s.execute("document.inspect", &json!({})).unwrap();
     let group = find(&v["layers"], g).unwrap();
     assert!(group.get("clippingPathId").is_none());
-    assert!(group["children"].as_array().unwrap().iter().all(|c| c.get("clippingPath").is_none()));
+    let children = group["children"].as_array().unwrap();
+    assert_eq!(children.len(), 3, "the released group keeps its three paths");
+    assert!(children.iter().all(|c| c.get("clippingPath").is_none()));
 }
 
 /// A half transparent image whose warp envelope is expanded into pieces, each a clip group of a
