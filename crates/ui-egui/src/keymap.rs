@@ -216,8 +216,9 @@ pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<Comma
         .into_iter()
         .map(|e| {
             let mut path: Vec<String> = e.group.split(" › ").filter(|s| !s.is_empty()).map(str::to_string).collect();
-            path.push(e.label.clone());
-            let mut def = CommandDef::new(command_in(&e.key, &snapshot.effects), e.label.clone(), Scope::app()).with_path(path);
+            let label = shortcut_editor::opacity_preset_label(&e.key).unwrap_or_else(|| e.label.clone());
+            path.push(label.clone());
+            let mut def = CommandDef::new(command_in(&e.key, &snapshot.effects), label, Scope::app()).with_path(path);
             if let Some(tool) = e.key.strip_prefix("tool:") {
                 def = def.with_kind(CommandKind::Tool { group: Some(tool.to_string()) });
             }

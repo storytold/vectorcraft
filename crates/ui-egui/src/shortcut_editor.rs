@@ -5,6 +5,7 @@
 //! [`crate::keymap::stored`]), over the built-in sets [`BUILTINS`]. The set in use reaches the key
 //! stage as `VectorcraftApp::shortcut_overrides`, from which the runtime builds the window's keymap.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -446,13 +447,34 @@ fn build_filter_items() -> Vec<FilterItem> {
     out
 }
 
+/// Display a fixed opacity preset using one translatable pattern for all percentages.
+pub(crate) fn opacity_preset_label(key: &str) -> Option<String> {
+    key.strip_prefix("transparency.set ")?;
+    let command = craft::keymap::CommandRef::parse_key(key)?;
+    let percent = command.params.get("opacity")?.as_u64()?;
+    Some(crate::i18n::fmt(opacity_preset_pattern(), &[("percent", &percent.to_string())]))
+}
+
+fn opacity_preset_pattern() -> &'static str {
+    #[cfg(test)]
+    if let Some((language, pattern)) = tests::OPACITY_PATTERN.get()
+        && crate::i18n::current() == language
+    {
+        return pattern;
+    }
+    tl!("Set Opacity to {percent}%")
+}
+
 /// Entry `e`'s label in the UI language. A plug-in's own name and its commands' labels, already in
 /// the UI language from the plug-in's translations, are not translated again.
-pub(crate) fn shown_label(e: &Entry) -> &str {
+fn shown_label(e: &Entry) -> Cow<'_, str> {
+    if let Some(label) = opacity_preset_label(&e.key) {
+        return Cow::Owned(label);
+    }
     let plugin = e.key.starts_with("plugin:")
         || vectorcraft_engine::cmd::plugin::is_command_id(&e.key)
         || e.key.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id).is_some();
-    if plugin { &e.label } else { tl!(&e.label) }
+    Cow::Borrowed(if plugin { &e.label } else { tl!(&e.label) })
 }
 
 /// A menu path in the UI language, one segment at a time; a plug-in's name after Object › Plug-ins
@@ -464,7 +486,7 @@ pub(crate) fn shown_group(group: &str) -> String {
 /// How Keyboard Shortcuts names entry `e`: a tool by its label, the others after their menu, and
 /// an entry that [`Entry::shows_key`] with its key after the name.
 pub(crate) fn shown_name(e: &Entry) -> String {
-    name_of(e, &shown_group(&e.group), shown_label(e))
+    name_of(e, &shown_group(&e.group), &shown_label(e))
 }
 
 /// [`shown_name`] in English, for a status or error message, which is translated when shown; a
@@ -1152,7 +1174,7 @@ pub fn export_sections(keymap: &Keymap) -> Vec<crate::shortcut_sheet::Section> {
         let (top, rest) = group.split_once(" › ").unwrap_or((group.as_str(), ""));
         let top = if top.is_empty() { tl!(MENU_COMMANDS) } else { top };
         let label = shown_label(e);
-        let inner = if rest.is_empty() { label.to_string() } else { format!("{rest} › {label}") };
+        let inner = if rest.is_empty() { label.into_owned() } else { format!("{rest} › {label}") };
         let name = if e.shows_key { format!("{inner} ({})", e.key) } else { inner };
         match menus.iter_mut().find(|s| s.title == top) {
             Some(s) => s.rows.push(Row { name, shortcut }),
@@ -1860,6 +1882,7 @@ mod tests {
         /// Run by [`snapshot`] on this thread once, after it reads the plug-in revision and before
         /// it walks the menus.
         pub(super) static WHILE_WALKING: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+        pub(super) static OPACITY_PATTERN: std::cell::Cell<Option<(crate::i18n::Lang, &'static str)>> = const { std::cell::Cell::new(None) };
     }
 
     /// An app whose window has drawn a frame, so the `shortcuts.*` commands have its keymap.
@@ -2450,6 +2473,31 @@ mod tests {
             assert_eq!(def.command.params, json!({"opacity": percent}));
             assert!(keymap.default_bindings(&def.command).is_empty(), "{} is opt-in", def.label);
         }
+    }
+
+    #[test]
+    fn an_open_shortcut_dialog_localizes_opacity_presets_without_changing_bindings() {
+        let command = craft::keymap::CommandRef::with_params("transparency.set", json!({"opacity": 40}));
+        let key = command.key();
+        let english = "Set Opacity to 40%";
+        let german = "40% Deckkraft einstellen";
+        let shortcut = "Cmd+Alt+Shift+F10";
+        OPACITY_PATTERN.set(Some((crate::i18n::Lang::from_pref("de"), "{percent}% Deckkraft einstellen")));
+        let (mut app, ctx) = app();
+        app.run("shortcuts.set", json!({"id": key, "shortcut": shortcut, "force": true})).unwrap();
+        open(&mut app);
+        for (language, label) in [("en", english), ("de", german), ("en", english)] {
+            app.session.prefs.interface_language = language.into();
+            crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+            dialog_pass(&mut app, &ctx);
+            let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
+            let preset = keymap.bindable(&command).expect("the same parameterized opacity command");
+            assert_eq!(preset.label, label);
+            assert_eq!(preset.paths[0].last().map(String::as_str), Some(label));
+            assert_eq!(shown_bindings(keymap, &key), spelled(shortcut));
+            assert_eq!(entry(&key).unwrap().label, english);
+        }
+        OPACITY_PATTERN.set(None);
     }
 
     /// An open dialog lists a live-effect plug-in installed while it is open, with the shortcut its
