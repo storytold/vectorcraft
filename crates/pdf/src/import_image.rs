@@ -11,13 +11,18 @@
 //! carries it as the image's opacity mask ([`has_mask`]). A DeviceN image of process plates only
 //! keeps them the same way, as a CMYK image ([`process_devicen`]). An image of one ink (a
 //! Separation, or a DeviceN of one colorant) keeps it: its tints are read as a grayscale image
-//! ([`tint_gray`]) that the ink colorizes. Every other image is read as RGB by the interpreter.
+//! ([`tint_gray`]) that the ink colorizes. A mixed process and spot image with an exact
+//! projection can keep both plates. Other images are read as RGB by the interpreter.
 
+use craft::pdf::interpret::color::InkSpace;
+use craft::pdf::interpret::{InkImage, RasterImage};
 use craft::pdf::syntax::object::stream::{ImageColorSpace, ImageDecodeParams};
 use craft::pdf::syntax::object::{Array, Dict, Name, Stream};
 use craft::pdf::syntax::{Filter, Pdf};
+use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::{Inks, MAX_CMYK_PIXELS, jpeg_components, jpeg_with_icc};
+use vectorcraft_doc::separated::Separated;
 
 use crate::images::{MAX_ICC, valid_icc};
 use crate::import_color::ink_names;
@@ -165,6 +170,100 @@ pub(crate) fn one_ink_space<'a>(st: &Stream<'a>) -> Option<Array<'a>> {
     let a = d.get::<Array<'a>>(key(d, b"ColorSpace", b"CS"))?;
     let one_ink = matches!(ink_names(&mut a.flex_iter()).as_ref().map(|(_, names)| names.as_slice()), Some([name]) if name != "None");
     one_ink.then_some(a)
+}
+
+/// A declared DeviceN space with multiple colorants that aren't all process or None.
+pub(crate) fn mixed_ink_space<'a>(st: &Stream<'a>) -> Option<(Array<'a>, Vec<String>)> {
+    let d = st.dict();
+    let a = d.get::<Array<'a>>(key(d, b"ColorSpace", b"CS"))?;
+    let mut it = a.flex_iter();
+    if it.next::<Name<'_>>()?.as_ref() != b"DeviceN" {
+        return None;
+    }
+    let names: Vec<_> = it.next::<Array<'_>>()?.iter::<Name<'_>>().take(33).map(|n| n.as_str().to_string()).collect();
+    (names.len() >= 2 && names.iter().any(|n| n != "None" && !PROCESS_PLATES.contains(&n.as_str()))).then_some((a, names))
+}
+
+/// Bound dimensions, channels, and the aggregate work buffers before examining the tint stream.
+pub(crate) fn mixed_ink_pixels(r: &RasterImage<'_>, channels: usize) -> Option<usize> {
+    let (w, h) = (r.width(), r.height());
+    if channels != 2 || !Separated::fits(w, h, channels) || r.stream().dict().obj_id().is_none() || r.default_color_space().is_some() {
+        return None;
+    }
+    let pixels = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
+    // Budget the raw/interleaved data, two planes, composite, alpha, and TIFF/PNG buffers.
+    (pixels.checked_mul(32)? <= 128 * 1024 * 1024).then_some(pixels)
+}
+
+/// Read ordinary 8-bit DeviceN samples and an optional same-size gray soft mask. The caller
+/// has checked the pixel budget and that the document is unencrypted. The interpreter recovers
+/// short/long image data, so check exact stream lengths before using it.
+/// Only unfiltered or ASCIIHex-encoded samples are read.
+pub(crate) fn mixed_ink_samples(r: &RasterImage<'_>, names: &[String], pixels: usize) -> Option<InkImage> {
+    let st = r.stream();
+    let (w, h) = (r.width(), r.height());
+    let samples = pixels.checked_mul(names.len())?;
+    if !plain_samples(st, samples, true) {
+        return None;
+    }
+    let mask = st.dict().get::<Stream<'_>>(b"SMask");
+    if st.dict().contains_key(b"SMask") {
+        let m = mask.as_ref()?;
+        let d = m.dict();
+        if d.get::<u32>(b"Width") != Some(w)
+            || d.get::<u32>(b"Height") != Some(h)
+            || d.get::<Name<'_>>(b"ColorSpace")?.as_ref() != b"DeviceGray"
+            || !plain_samples(m, pixels, false)
+        {
+            return None;
+        }
+    }
+    let mut decoded = None;
+    r.with_inks(None, |img| decoded = Some(img));
+    let img = decoded?;
+    let InkSpace::Inks(inks) = &img.space else { return None };
+    if img.width != w
+        || img.height != h
+        || img.color_space.components() != names.len()
+        || img.samples.len() != samples
+        || inks.len() != names.len()
+        || !inks.iter().zip(names).all(|(ink, name)| ink.name() == name)
+        || img.scale_factors != (1.0, 1.0)
+    {
+        return None;
+    }
+    match (&img.alpha, mask.is_some()) {
+        (None, false) => Some(img),
+        (Some(a), true) if (a.width, a.height) == (w, h) && a.data.len() == pixels && a.scale_factors == (1.0, 1.0) => Some(img),
+        _ => None,
+    }
+}
+
+fn plain_samples(st: &Stream<'_>, expected: usize, allow_soft_mask: bool) -> bool {
+    let d = st.dict();
+    if d.obj_id().is_none()
+        || d.get::<Name<'_>>(b"Subtype").is_none_or(|n| n.as_ref() != b"Image")
+        || d.get::<u8>(b"BitsPerComponent") != Some(8)
+        || !d.keys().all(|n| match n.as_ref() {
+            b"Type" | b"Subtype" | b"Width" | b"Height" | b"ColorSpace" | b"BitsPerComponent" | b"Filter" | b"Length" => true,
+            b"SMask" => allow_soft_mask,
+            _ => false,
+        })
+    {
+        return false;
+    }
+    let max_encoded = if d.contains_key(b"Filter") {
+        if !d.get::<Name<'_>>(b"Filter").is_some_and(|n| n.as_ref() == b"ASCIIHexDecode") {
+            return false;
+        }
+        // Hex has two digits per byte. Leave bounded room for whitespace and the terminator.
+        expected.saturating_mul(4).saturating_add(4096)
+    } else {
+        expected
+    };
+    d.get::<usize>(b"Length").is_some_and(|n| n <= max_encoded)
+        && matches!(st.raw_data(), std::borrow::Cow::Borrowed(bytes) if bytes.len() <= max_encoded)
+        && st.decoded_within(expected).is_ok_and(|bytes| bytes.len() == expected)
 }
 
 /// The CMYK channel of each colorant of the image's DeviceN space (`None` for the ink `None`) when

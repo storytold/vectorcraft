@@ -295,6 +295,11 @@ impl<'a> Device<'a> for Builder<'_> {
                         return self.add_image_masked(key ^ 0x5e9_a7e5, make, transform, mask, Some(paint));
                     }
                 }
+                // A DeviceN image of one process plate and one spot ink keeps both as plates when
+                // its tint transform is an exact projection.
+                if !white && self.objects_left > 0 && self.draw_mixed_raster(key, &r, transform) {
+                    return;
+                }
                 // JPEG passthrough for plain DeviceRGB/DeviceGray DCT images.
                 let dict = st.dict();
                 let filters = st.filters();
