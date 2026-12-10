@@ -885,6 +885,13 @@ fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if !known(&cmd) {
         return Err(format!("unknown command `{cmd}`"));
     }
+    // A plug-in command with parameters, given none or only `ids`, opens its own dialog: the manifest's rows at their
+    // defaults, with Preview, as its menu item does.
+    if vectorcraft_engine::cmd::plugin::is_command_id(&cmd)
+        && let Some(opened) = crate::dialogs::plugin::try_open_command(app, &cmd, &Value::Object(fields.clone()))
+    {
+        return opened.map(|()| Value::Null);
+    }
     // Create Object Mosaic… has a dialog of its own, opened on the selected image.
     if cmd == crate::dialogs::object_mosaic::COMMAND {
         return crate::dialogs::object_mosaic::open(app, p.get("params").unwrap_or(&Value::Null));

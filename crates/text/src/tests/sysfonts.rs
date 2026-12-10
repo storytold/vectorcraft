@@ -441,6 +441,32 @@ fn rescanning_finds_fonts_installed_since() {
     assert_ne!(db.generation(), generation);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missing_family_uses_its_metric_substitute_and_yields_to_the_original() {
+    let dir = font_dir("metric-substitute");
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let (face, matched) = db.resolve("Arial", "Bold").unwrap();
+    assert_eq!((face.family.as_str(), matched), (FALLBACK_FAMILY, FontMatch::Missing));
+
+    for (style, postscript) in [("Regular", "LiberationSans-Regular"), ("Bold", "LiberationSans-Bold")] {
+        let substitute = named(&[(3, EN, 1, "Liberation Sans"), (3, EN, 2, style), (3, EN, 6, postscript)]);
+        std::fs::write(dir.join(format!("{postscript}.ttf")), substitute).unwrap();
+    }
+    db.load_system_fonts();
+    let (face, matched) = db.resolve("Arial", "Bold").unwrap();
+    assert_eq!((face.family.as_str(), face.style.as_str(), matched), ("Liberation Sans", "Bold", FontMatch::Missing));
+    let (face, matched) = db.resolve("No Such Family", "Regular").unwrap();
+    assert_eq!((face.family.as_str(), matched), (FALLBACK_FAMILY, FontMatch::Missing));
+
+    let original = named(&[(3, EN, 1, "Arial"), (3, EN, 2, "Regular"), (3, EN, 6, "Arial-Regular")]);
+    std::fs::write(dir.join("Arial-Regular.ttf"), original).unwrap();
+    db.load_system_fonts();
+    let (face, matched) = db.resolve("Arial", "Bold").unwrap();
+    assert_eq!((face.family.as_str(), face.style.as_str(), matched), ("Arial", "Regular", FontMatch::Style));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A font removed since the last scan leaves the database at the next one even when type had
 /// loaded it: the family leaves the lists, its cached outlines are dropped, and its name resolves
 /// to the fallback font until the font is installed again. Fonts added as bytes stay.
