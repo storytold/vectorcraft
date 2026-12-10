@@ -1,6 +1,7 @@
 use super::convert::made_up;
 use super::importer::{CSS_PX_PER_IN, PT_PER_IN};
 use super::{Affine, Arc, FromStr, HashSet, Node, NodeId, NodeKind, Rect, Unit, XNode, roxmltree};
+use crate::ImportSizing;
 use craft_svg::tree::usvg;
 
 /// What marks a nested `<g>` as a sublayer rather than a group: our export writes it on the layers
@@ -64,7 +65,8 @@ pub(crate) const DEFAULT_FONT_SIZE: f64 = 12.0;
 /// absolute units (`width="210mm"`) is that physical size, and its user units are CSS pixels of it
 /// (96 per inch, 0.75 pt each), so a drawing without a `viewBox` keeps its proportions. With one
 /// side absolute and the other not (`width="96pt" height="96"`), both are: the unitless side is
-/// CSS pixels too, so the drawing isn't stretched (#1010).
+/// CSS pixels too, so the drawing isn't stretched (#1010). Standard sizing also uses CSS pixels
+/// for roots without a physical size.
 pub(super) struct RootUnits {
     /// Pixels per inch usvg (and the text pass) convert absolute lengths at.
     pub(super) dpi: f64,
@@ -75,12 +77,16 @@ pub(super) struct RootUnits {
 }
 
 impl RootUnits {
-    pub(super) fn of(root: XNode) -> Self {
+    pub(super) fn of(root: XNode, sizing: ImportSizing) -> Self {
         let unit = |name: &str| root.attribute(name).and_then(|v| svgtypes::Length::from_str(v.trim()).ok()).map(|l| l.unit);
         use svgtypes::LengthUnit as U;
         let physical = |u: Option<U>| matches!(u, Some(U::In | U::Cm | U::Mm | U::Pt | U::Pc));
         let (w, h) = (unit("width"), unit("height"));
-        let (dpi, k) = if physical(w) || physical(h) { (CSS_PX_PER_IN, PT_PER_IN / CSS_PX_PER_IN) } else { (PT_PER_IN, 1.0) };
+        let (dpi, k) = if sizing == ImportSizing::Standard || physical(w) || physical(h) {
+            (CSS_PX_PER_IN, PT_PER_IN / CSS_PX_PER_IN)
+        } else {
+            (PT_PER_IN, 1.0)
+        };
         let unit = match w {
             Some(U::Mm) => Unit::Millimeters,
             Some(U::Cm) => Unit::Centimeters,

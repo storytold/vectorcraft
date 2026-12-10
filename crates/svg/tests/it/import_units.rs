@@ -3,7 +3,7 @@
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
-use vectorcraft_svg::{ExportOptions, SizeUnit, export, import};
+use vectorcraft_svg::{ExportOptions, ImportOptions, ImportSizing, SizeUnit, export, import, import_finding_with_sizing};
 
 fn art(d: &Document) -> Vec<&Node> {
     let mut v = Vec::new();
@@ -129,6 +129,60 @@ fn absolute_lengths_in_a_pixel_document_keep_their_size() {
     let n = art(&d)[0];
     assert!(close_rect(n.geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 72.0, 720.0 / 25.4)), "{:?}", n.geometric_bounds());
     assert!(close(n.appearance.stroke_width(), 2.0));
+}
+
+fn standard(svg: &str) -> Document {
+    import_finding_with_sizing(svg, &ImportOptions::default(), &Default::default(), ImportSizing::Standard).unwrap().0
+}
+
+#[test]
+fn standard_sizing_aligns_mixed_widths_and_keeps_legacy_import_available() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100">
+        <rect x="10" y="5" width="96" height="10" stroke="black" stroke-width="2px"/>
+        <rect x="10" y="20" width="1in" height="10" stroke="black" stroke-width="2pt"/>
+        <rect x="10" y="35" width="72pt" height="10"/>
+        <rect x="10" y="50" width="25.4mm" height="10"/>
+        <text x="10" y="80" font-size="12pt">Points</text>
+        <text x="10" y="95" font-size="16px">Pixels</text>
+        </svg>"#;
+    let legacy = import(svg).unwrap();
+    assert!(close_rect(legacy.artboards[0].rect, Rect::new(0.0, 0.0, 200.0, 100.0)));
+    let old = art(&legacy);
+    for (node, width) in old.iter().zip([96.0, 72.0, 72.0, 72.0]) {
+        let bounds = node.geometric_bounds().unwrap();
+        assert!(close(bounds.width(), width), "{bounds:?}");
+    }
+    assert!(close(text_sizes(&legacy)[1], 16.0));
+
+    let doc = standard(svg);
+    assert!(close_rect(doc.artboards[0].rect, Rect::new(0.0, 0.0, 150.0, 75.0)));
+    let nodes = art(&doc);
+    for (node, top) in nodes.iter().zip([3.75, 15.0, 26.25, 37.5]) {
+        let bounds = node.geometric_bounds().unwrap();
+        assert!(close_rect(bounds, Rect::new(7.5, top, 79.5, top + 7.5)), "{bounds:?}");
+    }
+    assert!(close(nodes[0].appearance.stroke_width(), 1.5));
+    assert!(close(nodes[1].appearance.stroke_width(), 2.0));
+    let sizes = text_sizes(&doc);
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.iter().all(|&size| close(size, 12.0)), "{sizes:?}");
+}
+
+#[test]
+fn standard_sizing_scales_a_responsive_viewport_once_and_keeps_physical_roots() {
+    let responsive = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="10 20 96 48">
+        <rect x="10" y="20" width="96" height="48"/></svg>"#;
+    let doc = standard(responsive);
+    let expected = Rect::new(0.0, 0.0, 72.0, 36.0);
+    assert!(close_rect(doc.artboards[0].rect, expected));
+    assert!(close_rect(art(&doc)[0].geometric_bounds().unwrap(), expected));
+
+    let physical = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2in" height="1in">
+        <rect x="0.25in" y="0.25in" width="48" height="36pt"/></svg>"#;
+    for doc in [import(physical).unwrap(), standard(physical)] {
+        assert!(close_rect(doc.artboards[0].rect, Rect::new(0.0, 0.0, 144.0, 72.0)));
+        assert!(close_rect(art(&doc)[0].geometric_bounds().unwrap(), Rect::new(18.0, 18.0, 54.0, 54.0)));
+    }
 }
 
 #[test]
