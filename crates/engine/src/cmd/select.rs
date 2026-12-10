@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "All",
             ["Select"],
             Some("Cmd+A"),
-            "{editing?: true or the id of a type object (default, or null: all the art); the journal gives it for a Select All of the text the Type tool edits in a batch or in threaded text: with no text being edited, `true` leaves the selection as it is, and an id selects that frame} → {count}; while the Type tool edits text, all of that text instead → {editing, start, end} (byte offsets); in a frame of threaded text, the whole story: the tool edits the thread's first frame that holds text (selected when it was not) with the text of every frame selected → {editing, start, end, story: [id…] (the frames in thread order)}",
+            "{editing?: true or the id of a type object (default, or null: all the art; the journal gives it for a Select All of the text the Type tool edits in a batch or in threaded text: with no text being edited, true leaves the selection as it is, and an id selects that frame)} → {count}; while the Type tool edits text, all of that text instead → {editing, start, end} (byte offsets); in a frame of threaded text, the whole story: the tool edits the thread's first frame that holds text (selected when it was not) with the text of every frame selected → {editing, start, end, story: [id…] (the frames in thread order)}",
             has_doc,
             all
         ),
