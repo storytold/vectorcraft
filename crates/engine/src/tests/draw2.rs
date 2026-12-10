@@ -8009,10 +8009,7 @@ fn closed_path_redraw_keeps_the_same_outline_with_collinear_extra_samples() {
 
 #[test]
 fn closed_path_redraw_reads_both_directions_of_a_cubic_with_coincident_controls() {
-    let contours = [
-        "M60 0 C60 0 60 0 300 0 L300 100 L0 100 L0 0 Z",
-        "M60 0 L0 0 L0 100 L300 100 L300 0 C60 0 60 0 60 0 Z",
-    ];
+    let contours = ["M60 0 C60 0 60 0 300 0 L300 100 L0 100 L0 0 Z", "M60 0 L0 0 L0 100 L300 100 L300 0 C60 0 60 0 60 0 Z"];
     for d in contours {
         let mut s = session();
         let id = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());

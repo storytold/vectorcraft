@@ -317,9 +317,7 @@ fn flow_at(sp: &SubPath, k: usize, dir: kurbo::Vec2) -> Option<bool> {
     let next = sp.anchors.get((k + 1) % n)?;
     let prev = sp.anchors.get((k + n - 1) % n)?;
     // A cubic's endpoint tangent follows the first control point distinct from that endpoint.
-    let tangent = |controls: [Point; 3]| {
-        controls.into_iter().map(|p| p - a.p).find(|v| v.hypot() > 1e-9).map(|v| v / v.hypot())
-    };
+    let tangent = |controls: [Point; 3]| controls.into_iter().map(|p| p - a.p).find(|v| v.hypot() > 1e-9).map(|v| v / v.hypot());
     let f = tangent([a.h_out, next.h_in, next.p])?;
     let b = tangent([a.h_in, prev.h_out, prev.p])?;
     let d = dir / dir.hypot();
