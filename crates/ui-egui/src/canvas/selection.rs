@@ -554,9 +554,9 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
         let Some(node) = st.doc.node(*id) else { continue };
         let color = c32(st.doc.layer_color(*id));
         if node.shows_center()
-            && let Some(b) = node.geometric_bounds_with(&symbols)
+            && let Some(c) = node.center_point_with(&symbols)
         {
-            out.centers.push((b.center(), color));
+            out.centers.push((c, color));
         }
         if let NodeKind::Text(tx) = &node.kind
             && matches!(tx.kind, vectorcraft_doc::TextKind::Point)
@@ -1003,8 +1003,9 @@ fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
 }
 
 /// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order: every outline, the
-/// selected segment, then the anchors and handles near `rect`, then the handles of the other paths' selected anchors
-/// that reach near `rect`. An anchor's or a handle end's fill and edge are one shape under `joins`.
+/// selected segment, then of the anchors and handles near `rect` and the handles of the other paths' selected anchors
+/// that reach near `rect`: every handle's line, then every handle's end, then every anchor. An anchor's or a handle
+/// end's fill and edge are one shape under `joins`.
 fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect: Rect, look: &MarkLook, joins: Option<Joins>) {
     let options = set.options;
     let option_color = options.color.map(|[r, g, b]| Color32::from(Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)));
@@ -1069,13 +1070,15 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             out.push(shape(Color32::TRANSPARENT, edge));
         }
     };
-    // A direction handle: its line from the anchor, then its end.
-    let handle = |out: &mut Vec<Shape>, path: &EditPath, knot: KnotRef, end: egui::Pos2| {
+    // The handles' lines, the handles' ends and the anchors, painted in that order.
+    let (mut lines, mut ends, mut anchors) = (Vec::new(), Vec::new(), Vec::new());
+    // A direction handle: its line from the anchor and its end.
+    let handle = |lines: &mut Vec<Shape>, ends: &mut Vec<Shape>, path: &EditPath, knot: KnotRef, end: egui::Pos2| {
         let color = path_color(path);
         if let Some(knot) = path.knot(knot) {
-            out.push(Shape::line(vec![view.to_screen(knot.anchor), end], Stroke::new(look.thin, color.unwrap_or(look.line))));
+            lines.push(Shape::line(vec![view.to_screen(knot.anchor), end], Stroke::new(look.thin, color.unwrap_or(look.line))));
         }
-        mark(out, end, handle_side, true, MarkFill::Look, color);
+        mark(ends, end, handle_side, true, MarkFill::Look, color);
     };
     let selected = Selected::of(set.selection);
     let near = rect.expand(look.reach);
@@ -1087,16 +1090,17 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             let anchor = view.to_screen(knot.anchor);
             if near.contains(anchor) && set.selection.shows(path.key, knot_ref.subpath) {
                 let fill = if selected.draws_selected(path.key, knot_ref) { MarkFill::Path } else { MarkFill::Look };
-                mark(out, anchor, anchor_side, circles, fill, path_color(path));
+                mark(&mut anchors, anchor, anchor_side, circles, fill, path_color(path));
             }
             while let Some(&(_, _, end)) = handles.next_if(|(p, k, _)| *p == at && *k == knot_ref) {
                 if near.contains(end) {
-                    handle(out, path, knot_ref, end);
+                    handle(&mut lines, &mut ends, path, knot_ref, end);
                 }
             }
         }
     }
     if circles || set.handles == HandlesShown::All {
+        out.extend(lines.into_iter().chain(ends).chain(anchors));
         return;
     }
     // The handles of anchors selected in paths other than the edited one whose end is near `rect`, or whose line from
@@ -1113,10 +1117,11 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
         for (_, knot, end) in handles_of(std::slice::from_ref(path), &own, listed, selected.others_len + edited, set.handles, view) {
             let reaches = near.contains(end) || path.knot(knot).is_some_and(|k| Rect::from_two_pos(view.to_screen(k.anchor), end).intersects(near));
             if reaches {
-                handle(out, path, knot, end);
+                handle(&mut lines, &mut ends, path, knot, end);
             }
         }
     }
+    out.extend(lines.into_iter().chain(ends).chain(anchors));
 }
 
 /// Strokes the run `points`, closed or open, on its centre line. A closed run with a corner sharper than the miter

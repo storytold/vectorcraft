@@ -851,6 +851,9 @@ pub struct UiState {
     /// Recording in progress: (set index, action name, journal length when recording started).
     #[serde(skip)]
     pub recording: Option<(usize, String, usize)>,
+    /// The identity assigned to the most recently started recording.
+    #[serde(skip)]
+    pub recording_id: u64,
     /// The name of the action the recording in progress records into, the one New Action made or
     /// the one selected when Begin Recording started it: Stop gives it the recorded steps. None
     /// when Stop adds a new action, as after Begin Recording with no action selected.
@@ -1613,6 +1616,7 @@ impl Default for UiState {
             actions_panel: Default::default(),
             script_console_selection: Selection::default(),
             recording: None,
+            recording_id: 0,
             recording_into: None,
             recording_at: None,
             recording_base: None,

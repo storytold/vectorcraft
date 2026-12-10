@@ -262,8 +262,8 @@ fn web_offers_a_language_only_when_its_scripts_have_a_face() {
 
 /// The web build embeds only its Japanese interface face and serves the rest (the `startup` and
 /// `demand` lines of `crates/text/web-fonts.txt`): with those, it offers every language the
-/// craft-fonts checkout has faces for, and it has a face for Gujarati and Lao where the checkout
-/// has one. An older checkout that lacks a face leaves that language out on the web only.
+/// craft-fonts checkout has faces for, and it has a face for Gujarati, Lao and Hebrew where the
+/// checkout has one. An older checkout that lacks a face leaves that language out on the web only.
 #[test]
 fn web_serves_a_face_for_every_offered_language() {
     let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
@@ -273,7 +273,7 @@ fn web_serves_a_face_for_every_offered_language() {
     }
     let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
     web.push(&["Jpan"]);
-    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo")] {
+    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo"), ("he", "Hebr")] {
         if has(script) {
             assert!(has_face_for(code, &web), "{code}: the checkout has a {script} face, but the web does not serve it");
         }
@@ -1376,12 +1376,27 @@ fn untranslated_report() {
 }
 
 /// The status and error messages [`untranslated_report`] checks: the message literals of
-/// [`MESSAGE_CRATES`] and the phrases a parameter schema's error builds at run time
-/// ([`SCHEMA_PHRASES`]), which no literal holds.
+/// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
+/// ([`SCHEMA_PHRASES`]), which no literal holds, and the path operation errors the engine and the
+/// effects pass on ([`path_op_messages`]).
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
+    messages.extend(path_op_messages());
     messages
+}
+
+/// The messages of `craft_pathops::PathOpsError`, which comes from craft-libs, so no crate in this
+/// workspace holds its literals. The match lists every variant, so a new one does not compile
+/// until it is added here.
+fn path_op_messages() -> Vec<String> {
+    use craft_pathops::PathOpsError as E;
+    let all = [E::NonFinite, E::OpenPath, E::Degenerate, E::TooComplex];
+    all.iter()
+        .map(|e| match e {
+            E::NonFinite | E::OpenPath | E::Degenerate | E::TooComplex => e.to_string(),
+        })
+        .collect()
 }
 
 /// The English text of the words of the Missing Profile and Embedded Profile Mismatch questions that
@@ -1418,8 +1433,10 @@ fn untranslated_report_checks_every_message_crate() {
         ("color", "not a swatch library (.vcswatches or .gpl)"),
         ("render", "invalid scale {scale}"),
         ("three-d", "3D effects require one to ten lights"),
-        ("pathops", "the shapes are too degenerate to combine"),
     ];
+    for m in ["the shapes are too degenerate to combine", "the shapes cross themselves and each other too often to combine"] {
+        assert!(reported.contains(m), "the report skips the path operation error {m}");
+    }
     for (krate, m) in passed_on {
         assert!(message_literals_in(&[krate]).contains(m), "{krate}: {m}");
         assert!(reported.contains(m), "the report skips {krate}: {m}");
@@ -2246,10 +2263,10 @@ const COMPLETE_MESSAGES: &[&str] = &[
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
 /// engine and the effects pass on included (effects, swatch libraries, raster sizes and encoders,
-/// 3D solids, path operations).
+/// 3D solids). Path operation errors come from craft-libs ([`path_op_messages`]).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
-    "three-d", "pathops",
+    "three-d",
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.

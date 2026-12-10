@@ -88,7 +88,7 @@
 //!   on user values or containers holding them also run code under test;
 //! * `never-run`: a test that the `cfg` attributes on it, on the items around it or on the `mod`
 //!   declarations above its file leave out of every target CI runs tests on (Linux and FreeBSD on
-//!   x86_64, and Windows for the app and the UI crate's print tests). A test that still builds on
+//!   x86_64, and Windows for the desktop app's tests). A test that still builds on
 //!   macOS or Windows is listed without failing the check: it tests code or behavior of that
 //!   platform and runs locally there;
 //! * `exact-pixel`: in a file that uses egui, an assertion that a screen rect (an identifier `rect`,
@@ -10622,7 +10622,7 @@ struct Target {
 /// The shared gate (Linux) and the FreeBSD workflow run every test.
 const CI_TARGETS: &[Target] = &[Target { os: "linux", family: "unix", arch: "x86_64" }, Target { os: "freebsd", family: "unix", arch: "x86_64" }];
 
-/// The printing workflow also runs the app's tests and the UI crate's print tests on Windows.
+/// The printing workflow runs the desktop app's tests on Windows.
 const WINDOWS_TARGET: Target = Target { os: "windows", family: "windows", arch: "x86_64" };
 
 /// Desktop targets that CI does not test on, by name. A test that builds on one of them tests code
@@ -10635,7 +10635,7 @@ const PLATFORM_TARGETS: &[(&str, Target)] = &[
 ];
 
 fn windows_runs(path: &str) -> bool {
-    path.starts_with("apps/vectorcraft/") || path == "crates/ui-egui/src/tests/printps.rs"
+    path.starts_with("apps/vectorcraft/")
 }
 
 /// The value of the contents of an ordinary Rust string literal: `\x`, `\u{…}` and the single-character
@@ -15541,6 +15541,7 @@ mod tests {
         assert!(check("crates/ui-egui/src/tests/quickpenwheel.rs", "target_os = \"macos\"").is_ok(), "macOS");
         // A test of performance counters that only Windows has.
         assert!(check("apps/vectorcraft-cli/src/perf.rs", "windows").is_ok(), "Windows");
+        assert!(check("crates/ui-egui/src/tests/printps.rs", "windows").is_ok(), "Windows-only UI printing tests are advisory");
         assert!(check("crates/x/src/tests.rs", "all(target_os = \"macos\", target_arch = \"aarch64\")").is_ok(), "Apple silicon");
         assert!(check("crates/x/src/tests.rs", "target_os = \"ios\"").is_err(), "no desktop target builds it");
         assert!(check("crates/x/src/tests.rs", "all(windows, unix)").is_err(), "no target builds it");

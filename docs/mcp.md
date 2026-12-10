@@ -1,6 +1,6 @@
 # VectorCraft MCP server
 
-> **Last updated:** 2026-12-06 · **Change:** the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
+> **Last updated:** 2026-12-09 · **Change:** `pattern.options {proportional}` keeps the tile's proportions when only `width` or `height` is given (#8566); previously: the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
 >
 > Tech Circuit update (2026-11-14): three original procedural brushes; ten built-in brush libraries (G5).
 
@@ -255,7 +255,7 @@ the suite) keep the agent to the folders you give it:
   records only that metadata for the next such check. A save without a path known (`file.saveAs` and `file.saveCopy` without
   one, a document never saved) leaves out the suggested `folder`. `document.exportForScreens` into the `folder`
   of its `exportPreset` leaves out the ZIP's `path` and lists `files` relative to that folder, and an error
-  for that export names the folder by its name alone. With Background Export on, an export into the `folder` of
+  for that export names the folder by its name alone. With Background Export on and no action recording, an export into the `folder` of
   its `exportPreset` runs in the background as one into a `folder` the agent gives, and its replies, errors and
   status bar text name that folder the same way.
   `document.exportSettings`, `document.exportPresets.list` and `document.exportPresets.export` (as data and as
@@ -941,7 +941,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `press_key` | `{key, mods?}` | Remote: a real key event. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). |
 | `type_text` | `{text}` | Remote only. |
 | `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
-| `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
+| `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window; `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
 | `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
@@ -1612,7 +1612,11 @@ can't be read becomes a placeholder in its box, named in `warnings` and `missing
 Native files: `run_command document.save {compress: true}` writes a gzip-compressed `.vectorcraft` (the
 `useCompression` preference makes that the default for saves; compressed files open like any other, told apart by
 their content). `version: 2` or `1` writes a file older VectorCraft versions open (format name `drawcraft`, never
-compressed), and `preview: true` embeds a PNG of the first artboard, at most 256 px on its longer side.
+compressed), and `preview: true` embeds a PNG of the first artboard, at most 1024 px on its longer side.
+With `useRememberedOptions: false`, saves use format defaults for omitted options. The native defaults are
+`pdfCompatible: true` and `compress: false`. Explicit options still apply.
+For VectorCraft documents and templates, `rememberCompression: false` applies `compress` to the current write.
+When the write updates the document's saved options, later saves without `compress` use the current preference.
 `precision: 4` (0 to 9) rounds the anchors and handles of paths to that many decimal places (in the layers, symbols,
 graph designs, patterns, opacity masks and brushes); colors, transforms, opacity and type are written exactly.
 Each coordinate goes to the nearest step of its stored binary value, and a value exactly halfway rounds away from
@@ -1692,6 +1696,11 @@ exporter plug-in's parameters. Other formats are written at once. OK writes the 
 OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text Export Options: `{path}`). Any
 option skips the options dialog, but without `path` the save panel still picks the file. To write without a
 dialog, pass `path`. `file.exportAs {path, exportSelection: true, …options}` writes the selection the same way.
+
+For TXT, `file.exportAs` with `selectionOnly: true` writes text from the selected objects. Set `selectionOnly: false` or
+omit it to write text from the whole document unless `selectedOnly` or `exportSelection` is true. Recorded
+`document.export` steps apply `selectionOnly` to the selection at playback.
+
 In the Save PDF dialog, `ui.dialogReset {}` (Cancel while Alt, or Option on macOS, is held) puts every option back to
 the chosen preset's settings, clears the passwords, and leaves the dialog open with its preset, path, artboard range and
 section; `answer_dialog {action: "cancel"}` still closes it without saving. If the chosen saved preset was deleted
@@ -1957,7 +1966,11 @@ Preserve Editing (`preserveEditing`, on in the `VectorCraft Default` preset) emb
 an embedded file (`vectorcraft-editing.vectorcraft`; files named `drawcraft-editing.drawcraft` are read too) with a
 hash of the pages it was written with. `open_file` / `document.open` of such a PDF, `.ai` or `.ait` (no `pages` picked) restores the
 document exactly (`restored: true`); when another app changed the pages, or the data can't be read, the artwork is
-imported instead and the first warning says why. Choosing a standard turns it off (PDF/A refuses it). Under automation
+imported instead and the first warning says why. The native document, in an embedded file stream compressed with Flate, LZW or
+run-length and no decode parameters (as the PDF export writes it), may decode to more than the 256 MB that streams other than images are held to: up to the size the embedded file declares (or 256 MB, if more), at most 2 GB (1 GB on the web), and up
+to that most when it declares none (stored without compression, it is read whole); past that the artwork is
+imported with that warning, and a save of a larger document writes the PDF without it, with a setting note. Choosing a
+standard turns it off (PDF/A refuses it). Under automation
 read roots, a PDF that carries the native document is refused while the document links a JavaScript file outside them
 (see [Confining file access](#confining-file-access)). Save to a `.ai`
 path (`document.save {path: "art.ai"}` or `{format: "ai"}`) writes a PDF-compatible file that always carries the
@@ -2254,7 +2267,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
 - **ICC profiles** (`color.loadProfile`): a copy of the file goes into `Color Profiles` (the result says
   `remembered: true`), and every profile there is registered again at the next start, before the first
   command, so `edit.colorSettings {"cmyk": "…"}` or a preset's output intent can name it in a later run. The
-  copy is what counts: the original may move or be deleted. `color.removeProfile {name}` forgets a profile and its
+  copy is what counts: the original may move or be deleted. A file with the same name as a working profile must
+  match that working space. If the color space differs, the command reports an error and keeps the existing
+  registration and copy. `color.removeProfile {name}` forgets a profile and its
   copy (not while it is a working space).
 - **Color Settings** (`edit.colorSettings`): the RGB and CMYK working spaces, intent, black point
   compensation and color management policies go into `Color Settings.json` when they change, and are the active
@@ -6894,6 +6909,40 @@ already walks Image Trace. Short agent entry points:
   `ui.action.stop` keeps the steps that fit. A stop that playback reaches
   then is not recorded, and the status bar shows the reason. `ui.action.stop` leaves out any recorded steps still past
   either limit and shows which one in the status bar.
+  A save or an export that the app writes through its save panel or an options dialog is recorded once the file is
+  written, as the engine command it stands for with the params it ran with, the picked `path` and the chosen options
+  among them: File › Save as `document.save`, Save As, Save a Copy and Save as Template as `file.saveAs`,
+  `file.saveCopy` and `file.saveAsTemplate`, Export As and the PNG and SVG exports as `document.export` with its
+  `format`, an export of the selection as `document.exportSelection`, and Save as PDF, Save for Office Documents, Text
+  Export, Export Cut File and a print to a file as the command that made their bytes. A save or export whose panel or
+  options dialog is canceled, that is refused, or whose write fails is not recorded, and neither is a download on the
+  web. A Save to the document's own file in its own format records `document.save {}`. Playback uses the active
+  document's own path, format, and options. Playback stops with an error if the active document has no file of its own to save to.
+  A document converted from an older version or restored by Data Recovery keeps the `path` in its Save step.
+  A save that keeps its `path` records the resolved format and effective options, including remembered options.
+  The step sets `useRememberedOptions: false` so any omitted options use the format's defaults in playback.
+  When a native save takes compression from the `useCompression` preference, the step records the value
+  and sets `rememberCompression: false` so the replayed write leaves later saves to use the current preference.
+  Recorded saves and exports keep the resolved settings of saved PDF presets. Built-in PDF presets can stay by
+  name. Exports warn when the format ignores a supplied PDF preset. An export that resolves its format records
+  the format it writes, including `svgz` for an SVG export to a
+  `.svgz` name. Export As, Export Selection, and Save for Office Documents keep the effective `richBlack` value
+  when they record a raster export. An explicit `richBlack` value overrides the `blackOutput` preference for RGB
+  raster output. The recorded step leaves out `acknowledgeLoss`.
+  The status bar explains when a file is written and the action skips its step. This applies to a save or export
+  given a PDF password (`openPassword` or `permissionsPassword`), including a save that reuses remembered security
+  settings. It also applies when the journal changes while an export that has prepared its bytes or artwork waits
+  for a destination or for confirmation to replace an existing file, and when Export Selection also writes an image
+  map or linked files. These writes do not check the recording's limits. An export prepared during one recording cannot
+  add a step to a later recording.
+  While an action records, Background Save and Background Export do not apply. With the destination and options
+  chosen, the app writes the file and records the step before returning. A save or export whose step would not fit
+  in the action returns an error with the reason and writes nothing. Playing the action writes the file again.
+  Desktop Export for Screens and Asset Export also finish writing before recording their steps. A failed write
+  returns an error and leaves out the step. Action recordings omit web downloads from Export for Screens and
+  Asset Export.
+  In `action.batch`, `overrideSave` points the Save and Save As
+  steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,
   `color` its Button Mode color and `automaticAlignTo` how its Align steps play, as `ui.action.new` takes them; a param
@@ -8852,9 +8901,12 @@ the pattern's or the repeat's current value, with two exceptions. A brick `tileT
 `gridType` in `object.repeat.options` with `brickOffset` omitted or null sets the offset to 0.5. While `sizeTileToArt`
 is on, each `pattern.options` call sizes the tile to the art plus `hSpacing` and `vSpacing` again and ignores `width`
 and `height`, so a new `hSpacing` changes the tile's width. `pattern.options` still rejects a non-null `width` or
-`height` that is not a positive number, such as `"width": 0`, and changes nothing. Without a `name`,
-`object.pattern.edit` edits the pattern that fills or strokes a selected object, and `pattern.options` changes the
-pattern being edited; each returns an error when there is no such pattern. `pattern.delete` requires `name`.
+`height` that is not a positive number, such as `"width": 0`, and changes nothing. With `proportional: true` (the
+Pattern Options panel passes its Constrain Width and Height Proportions link), a `width` changes the height in
+proportion and a `height` given alone changes the width; with both given, the width wins, as in `object.setBounds`.
+Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes a selected object, and
+`pattern.options` changes the pattern being edited; each returns an error when there is no such pattern.
+`pattern.delete` requires `name`.
 `object.pattern.make`, `object.pattern.replaceArt`, `object.repeat.radial`, `object.repeat.grid` and
 `object.repeat.mirror` return the error "no such object id N", and change nothing, when an `ids` entry names no object,
 even when the other entries name objects.
@@ -9489,6 +9541,18 @@ overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one u
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
+
+With Show Center on, a selected object's center point is drawn at the center that a live rectangle, ellipse, polygon
+or star was drawn about (for a triangle that was not scaled unevenly or sheared, the point its three vertices are
+equally far from), and for any other object
+at the center of its bounding box turned with it. A press there grabs the object. A single selected live shape turns
+about that point with the Selection tool's rotate zone, the Rotate tool's default reference point and `object.rotate`
+without `origin`, so the point stays in place through a rotation. With anchors selected with Direct Selection or with
+ruler guides selected, the rotation turns about the center it used before. `object.rotate {pivot: "box"}` turns a live
+shape about its bounding box's center instead. A rotation without `origin` records `pivot: "shape"` whatever is
+selected, and a saved `object.rotate` step without `pivot` turns about the bounding box's center, as it did when it
+was recorded. A malformed `origin` (not `[x, y]` with two numbers) is an error for `object.rotate`, `object.scale`,
+`object.reflect` and `object.shear`.
 
 `recentUrls` keeps the 30 newest distinct URLs given in the session, newest first. The panel's URL menu lists the
 first 10 of them by default; the panel menu's Panel Options… opens the `attributesPanelOptions` dialog (field `count`),
@@ -11471,7 +11535,10 @@ preference `holdToolKeys` also needs the desktop app. It is on by default: a sin
 or more, or held while its tool is used, chooses the tool until the key is let go and then returns to the tool active
 before, after any drag in progress; a quicker press chooses the tool for good. With it off, every press and every key
 repeat chooses the tool. While `holdShortcuts` is on, a tool key that also has a hold shortcut runs the hold shortcut
-when held, and a quick press chooses its tool for good. The canvas preference `boundingBoxWhileMovingAndDrawing` (off
+when held, and a quick press chooses its tool for good. `escapeDeselects` (off by default) acts on Escape
+pressed in the app's window, on the desktop and on the web: on, a plain Escape that no tool, drag, mode, rotated view
+or full screen mode takes, pressed while no mouse button is held, runs `select.none`, and with nothing selected it runs
+nothing. The canvas preference `boundingBoxWhileMovingAndDrawing` (off
 by default) also needs the desktop app: on, with View › Show Bounding Box, the bounding box and its handles stay visible while a drag moves the
 selection, and the Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools draw the box around the shape being
 drawn; off, the box hides during both, except that a Selection tool move with `realTimeDrawing` off still moves the
@@ -11534,6 +11601,15 @@ wheel preference, Cmd/Ctrl zooms about the pointer for the rest of a wheel turn 
 point deltas from an unnamed source in the desktop app, or line deltas that are not whole notches. With `zoomWithMouseWheel` off, once a
 trackpad gesture holds Alt, it zooms until it ends, also after Alt is let go. The control channel's
 `ui.wheel` with `cmd: true` turns the wheel with Cmd/Ctrl held.
+
+`altSelectsMenuBar` (Preferences › General › Options › Alt Key Selects the Menu Bar, on by default; Windows and Linux)
+decides whether Alt reaches the in-window menu bar. On, Alt pressed and released alone gives the menu bar the keyboard
+(except while the canvas has the keys, where the tools take it) and Alt with a menu's underlined letter opens that menu,
+the standard Windows menu keys ([About Menus](https://learn.microsoft.com/en-us/windows/win32/menurc/about-menus)). Off,
+neither does: F10 still gives the menu bar the keyboard, a letter then opens its menu, a click still opens a menu, and a
+shortcut bound to Alt with a letter still runs its command; the menus then underline their letters only while the menu
+bar has the keyboard. The macOS desktop app uses the system menu bar, which Alt (Option) does not reach, and its
+Preferences dialog does not list the setting; the web build lists it on every system. A value that is not a boolean is an error.
 
 With Preferences › Devices › Enable Touch Gestures on, a two-finger tap on the canvas undoes and a three-finger tap
 redoes. In the Touch workspace a two-finger tap runs `tool.toggleTouchMode` (Switch Selection and Drawing Modes, `{}`,
@@ -11824,7 +11900,9 @@ selected the key clears the selected objects as usual (`edit.clear`). The Puppet
 same way. With the Width tool, `press_key` Escape deselects the selected width points (`handledBy: "tool"`) and
 leaves the document and its undo history as they were.
 A compound path's stroke is the compound's: width point commands given one of its members edit the compound's
-profile, which runs along every subpath (the Width tool shows each subpath's points).
+profile, which runs along every subpath (the Width tool shows each subpath's points). An Alt+Shift-click
+(`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
+stroke's current width in one undo step without opening Width Point Edit.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn
@@ -12036,7 +12114,9 @@ require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
 kept in the preferences by `file.newPresets.save` and removed by `file.newPresets.delete`). A listed preset can be
 passed straight back to `file.new`. Print presets and sizes without `units` start in `unitsGeneral`; screen presets
-(mobile, web, video, social) in Pixels. `file.new` and `artboard.new` take the same artboard sizes: each side more than 0
+(mobile, web, video, social) in Pixels. Print lists `B4 (ISO)` (250 × 353 mm), `B5 (ISO)` (176 × 250 mm), `B4 (JIS)`
+(257 × 364 mm) and `B5 (JIS)` (182 × 257 mm); `preset: "B4"` and `"B5"` still name the ISO sizes, unless a saved preset
+has that name. `file.new` and `artboard.new` take the same artboard sizes: each side more than 0
 and at most 3,999,856 pt (the 4,000,000 pt the canvas reaches from the origin, less a 72 pt bleed on both sides). A side outside that range is
 refused with `width and height must be more than 0 and at most 3999856 pt`, followed by the limit in the document's
 units in parentheses when they are not points, such as `(1411.0603 m)`, and no document or artboard is made.
@@ -12460,7 +12540,7 @@ so the new art can be picked and isn't dimmed; `edit.undo` or `edit.redo` that r
 isolation mode.
 
 Artboards copy with their art. `artboard.copy {index? | indices?, art?}` puts artboards on the clipboard together
-with the art fully inside each (`index` and `indices` default to the artboards the Artboard tool has selected; `art`
+with the art on each (`index` and `indices` default to the artboards the Artboard tool has selected; `art`
 defaults to the tool's `moveArt` option, Move/Copy Artwork with Artboard; locked and hidden art only with
 `lockedAndHidden: true`, default: prefs `moveLockedWithArtboard`); with the Artboard tool chosen, `edit.copy` does this for the tool's selected artboards and
 `edit.cut` runs `artboard.cut`, which also deletes them (one artboard is always left: a cut of every artboard fails).
@@ -12481,6 +12561,22 @@ history as they were. With the Artboard tool and one artboard selected, a button
 middle of each edge where an artboard of the same size fits on that side (within the canvas and overlapping no other
 artboard): a click runs `artboard.new {beside, side}`, an Alt-click `artboard.duplicate {index, side, art: true}`, and
 the new artboard becomes the active one. An Alt-click on a locked artboard's button does nothing.
+VectorCraft measures each object in a layer or sublayer separately. It treats groups as single objects and measures
+clip groups by their clipping paths. An artboard takes objects wholly inside it. If an object lies wholly inside two
+overlapping unlocked artboards, either artboard can take it when you edit that artboard on its own. An artboard
+also takes an object within its bleed if no other artboard owns it. For other overlaps, the owning artboard takes
+the object.
+VectorCraft picks the owner by the object's center, or by greatest overlap if the center is outside all artboards.
+An overhanging background or a group crossing an edge can go with its artboard.
+`artboard.copy`, `artboard.cut`, `artboard.duplicate`, `artboard.move` (with and without `copy`), and
+`artboard.setProps` with `moveArt` or `scaleArt` use these rules. Artboard tool drags use the same rules. Smart Guides
+keep the original artwork as a snap target during Alt-copy and exclude artwork carried by the moving artboards
+during a move. When `lockedAndHidden` is false (Move Locked and Hidden Artwork with Artboard is off), the filter skips
+locked or hidden layers, sublayers, and objects directly under them, even if they lie wholly inside the active artboard.
+An eligible group goes with the artboard as a unit, including any locked or hidden children. With that setting off, a move,
+cut, or resize with `scaleArt` leaves artwork that also overlaps another locked artboard in place. A copy can take
+that artwork. Newly drawn or pasted art on a locked artboard is exempt from the locked-artboard rule while it stays
+selected and can go with another unlocked artboard if it meets the ownership and artwork rules above.
 `artboard.move {copy: true, moveArt: true}` is the Artboard tool's Alt-drag. `artboard.duplicate` and `artboard.move`
 also move the pattern tiles of the copies when `patterns` is true (default: prefs `transformPatternTiles`);
 `edit.paste` leaves the tiles of a pasted artboard's art where they were.
@@ -12510,7 +12606,7 @@ and `art` and `lockedAndHidden` in `artboard.copy` and `artboard.cut`. `artboard
 key left out.
 
 Scale Artwork with Artboard (#602): `artboard.setProps {index, x?, y?, width?, height?, scaleArt: true}` resizes an
-artboard and scales the art fully inside it, and its artboard guides, from the old rectangle onto the new one, each side
+artboard and scales the art on it (as `artboard.move` takes it), and its artboard guides, from the old rectangle onto the new one, each side
 by its own ratio (keep the proportions for an even scale), in one undo step → `{scaled: [id…]}`. Locked and hidden art
 scales only with `lockedAndHidden: true` (default: prefs `moveLockedWithArtboard`); strokes, effects and corners scale
 as with `object.scale` (`strokes?`, `corners?`, default: Scale Strokes & Effects and Scale Corners), pattern tiles with
@@ -12521,9 +12617,9 @@ Artboard) makes its handle drags proportional and passes `scaleArt`, as do Prope
 artboard size fields while the tool is in use.
 
 `artboard.setProps {artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…], scaleArt?, moveArt?, …}` sets several
-artboards in one undo step, each with its own fields; the other params apply to all of them. The art that moves or
-scales with each artboard is the art inside it before any of them changes, and an object inside several of them goes
-with the first one listed that moves or scales its art. An artboard whose new `x` or `y` at the same size moves its art (`moveArt`) takes its own
+artboards in one undo step, each with its own fields; the other params apply to all of them. VectorCraft determines
+which art moves or scales with each artboard before it changes any artboard. An object eligible for several
+artboards goes with the first listed artboard that moves or scales it. An artboard whose new `x` or `y` at the same size moves its art (`moveArt`) takes its own
 screen print marks group wherever it lies, and leaves another artboard's group lying on it to that artboard
 ([Create Screen Print Marks](#create-screen-print-marks)). An empty list and a list that names an artboard twice are
 refused.
@@ -12594,7 +12690,7 @@ When a call with `to: "artboard"` names no `artboard`, its journal entry records
 `activeArtboard`. A replay of the journal aligns to that artboard, and a recorded action leaves the value out and
 aligns to the artboard that is active when it plays. An `artboard` the call names stays in the action.
 
-`moveArt` moves the art fully inside each artboard with it and defaults to the Artboard tool's Move Artwork with
+`moveArt` moves the art on each artboard (as `artboard.move` takes it) with it and defaults to the Artboard tool's Move Artwork with
 Artboard option. `patterns` and `lockedAndHidden` work as they do on `artboard.move`. An artboard's own guides move
 with it. A locked artboard stays where it is: it still counts in the bounds and keeps its place in the order, and a
 call fails with `the artboard is locked` when every artboard it names is locked. That rule is VectorCraft's own. Each
@@ -12654,8 +12750,9 @@ spacing and move-artwork choices as for all artboards, and a click on the canvas
 `artboard.rearrange {indices: [n…]}` lays out only those artboards (zero-based, sorted, an index given twice counts once),
 in document order, and leaves every other artboard, its art and its guides where they are; `at: [x, y]` puts the
 grid's top-left there, else at the first listed artboard's top-left. A listed locked artboard stays where it is and
-keeps its cell. With `moveArtwork`, an object moves with the listed artboard its center is on; an object whose center
-is on another artboard stays. `indices` that is not a list, an empty list, an entry that is not a whole number and an
+keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
+If neither finds an owner, Rearrange uses the first artboard that contains the object within its rectangle or bleed.
+An object moves only if its owner moves. `indices` that is not a list, an empty list, an entry that is not a whole number and an
 `at` that is not [x, y] are refused before anything moves, and an index past the last artboard is `no such artboard`.
 The reply adds `indices` and `moved`, the number of artboards that moved; with none moved (every listed artboard
 locked, or already in place) no undo step is recorded. Without `indices` the command lays out every artboard, and its
@@ -13006,6 +13103,12 @@ Saving the file in the app updates the open documents that place it. `links.embe
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
 the document; so does `object.expand`.
 
+`links.info {metadataOnly: true}` returns a placed document's stored `id`, `fileName`, `format`,
+`document: true`, `pageWidth`, `pageHeight`, and optional `page`. It does not read or check the source file,
+and it omits file status, paths, and file timestamps. This mode accepts placed documents only.
+The flag defaults to `false` when omitted and rejects values other than `true` or `false`.
+The Control bar and Properties use this mode for placed-document details.
+
 ```json
 {"name":"run_command","arguments":{"command":"links.check","params":{}}}
 {"name":"run_command","arguments":{"command":"links.relink","params":{"ids":[12],"path":"/new/photo.png"}}}
@@ -13096,7 +13199,7 @@ Windows app it also offers an enhanced metafile (EMF), the format Windows office
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it
 embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`
-(`copyAsSvg`), `application/pdf` (`copyAsPdf`), `image/emf` (where the system clipboard carries enhanced
+(`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default), `image/emf` (where the system clipboard carries enhanced
 metafiles: the Windows app) and `image/png` (always; PDF, EMF and PNG need objects with an area). For a caller with
 read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
 `clipboard.exportSvg` would refuse the SVG. The SVG's `width` and `height` are written in the units of the document
@@ -13319,7 +13422,7 @@ was closed or reverted meanwhile, or when the object to replace was changed or d
 
 ## Links panel
 
-`links.replaceEmbedded {ids, dataBase64}` uses raster file bytes to replace existing canvas images. It embeds the new pixels and keeps the image ids. The new aspect ratio fits inside the old bounds, and a distorted image keeps its corners. The command records one undo step and returns `{replaced: [ids]}`. The browser's Replace Image uses this operation with the file picker result.
+`links.replaceEmbedded {ids, dataBase64}` uses raster file bytes to replace existing canvas images. It embeds the new pixels and keeps the image ids. The new aspect ratio fits inside the old bounds, and a distorted image keeps its corners. The command records one undo step and returns `{replaced: [ids]}`. In the browser, Replace sends image bytes from the file picker to this command. The Control bar and Properties panel omit Replace for placed documents in the browser.
 
 `links.list {show?: all|missing|modified|embedded, sort?: name|kind|status|size}` lists every image in the layers, top
 first, as the Links panel does (`sort: "size"`, the panel menu's Sort by Size, puts the smallest file first by the
@@ -13638,8 +13741,13 @@ The result contains `checks` for `fonts`, `text`, `links` and `resolution`, each
 (`passed`, `failed`, `notChecked`), finding `count` and `notChecked` count. `findings` give a
 `code`, canvas `ids` and `name`; link findings also carry `sourceId`, and resolution findings
 carry `effectivePpi` and `threshold`. `outputWarnings` carries the Print preview's output/settings
-warnings. Resource findings point to their first visible canvas owner. Resolution inside resource
-art or placed documents is explicitly not checked; a pass is not certification of an exported file.
+warnings. For PDF in a CMYK document it carries the PDF export's warning about the document's RGB
+colors and images with the default settings: Output › Color conversion › No conversion writes RGB
+images in RGB, and Convert to destination with a CMYK destination, or a PDF/X-1a preset, writes them
+in CMYK. The PDF warning uses the same linked image contents as PDF export. Preflight rechecks
+linked images shown as saved previews. Resource findings point
+to their first visible canvas owner. Resolution inside resource art or placed documents is explicitly
+not checked; a pass is not certification of an exported file.
 See [Production Preflight](production-preflight.md) for the panel and coverage limits.
 
 ## Print
@@ -13653,7 +13761,8 @@ height, orientation, scale}] (one copy, in order), tiles: [{artboard, columns, r
 space), inks: [{name, spot, print, frequency, angle}] (the plates), documentInks: [{name, spot, print, frequency,
 angle, convertToProcess?}] (every ink of the document, the spot inks printing as process included), warnings,
 settings}`. `print.setup {settings?}` saves the
-settings with the document (one undo step, kept in the native file as `print_setup`); both other commands start from
+settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
+`width`, `height`) in the preferences, where the Print dialog reads it for a document never set up; both other commands start from
 the saved settings, or from a print preset's with `preset` (see Print presets), with `settings` over them (`null` keeps
 a value). `list_commands` with filter `print.setup`
 documents every field:
@@ -14948,7 +15057,9 @@ past the 32-bit range, and a file larger than the CMX import reads, are refused 
 
 `print.setup {settings?}` keeps print settings with the document (one undo step; without `settings` it answers the
 current ones): the copies, artboards, paper, orientation, placement, scaling and tiling, copies per sheet, marks and
-bleed, composite or separations output, graphics and colour management options of File › Print. `print.preview
+bleed, composite or separations output, graphics and colour management options of File › Print. The paper it keeps
+(`media`, `width`, `height`) is also kept in the preferences: File › Print opens on it for a document with no print
+settings of its own, such as a new document or an opened PDF or SVG. `print.preview
 {settings?}` lays the job out without printing: `pages`, then one copy's `sheets`, each with its page size, scale, the
 `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`), plus `tiles`, the
@@ -15781,7 +15892,13 @@ Canceling or replacing that dialog does not cancel an interaction in another doc
 an unsigned integer; omitting it preserves the command dialog's existing behavior. `ui.paramDialog` with a missing,
 empty, non-string or unknown `command`, a `label` that is neither a string nor null, or `params` that are neither an
 object nor null is an error, and no dialog opens. A null `label` or `params` is treated as omitted. A plug-in
-command that is not installed yet waits for the plug-ins still loading before it is checked.
+command that is not installed yet waits for the plug-ins still loading before it is checked. With an active document,
+a plug-in command with parameters opens its own dialog (key `plugin`) when given no `params` or only `ids`. The dialog
+shows the manifest's fields at their defaults and the command's label. Preview is available only for light commands
+that do not run in workers. `invoke_menu` (`ui.menu.invoke`) opens the same dialog. For that plug-in command with no
+active document, `ui.paramDialog` opens the generic parameter dialog and `invoke_menu` runs the command directly.
+A control confirmation waits for the plug-in command to finish. If it fails, the confirmation returns the error and
+leaves the entered fields in the dialog.
 
 
 ## Justification options
@@ -17619,7 +17736,8 @@ copies fonts into that folder. The installed fonts are cataloged once per sessio
 by family name), so opening, placing, pasting and importing files find them whatever ran before. `text.fontList`
 lists every family available, the installed ones included, each by its English (canonical) name — the same string
 `text.setStyle {font}` and documents use — without the system's hidden families, whose names start with "."
-(macOS's ".SF NS", ".LastResort"), which still resolve when a document names them. Preferences › Type › Show Font
+(macOS's ".SF NS", ".LastResort"), and on macOS without the installed families the system does not list as available
+(fonts it keeps for documents only, and fonts turned off in Font Book). Those still resolve when a document names them. Preferences › Type › Show Font
 Names in English (`fontNamesInEnglish`) only changes the UI menu labels, not this list. With `family` it gives that
 family's styles (upright by weight, then italics) and fails when the family isn't available; `axes` lists a variable
 font's variation axes (`tag`, `name`, `min`, `default`, `max`, `hidden`, and `value`, the setting of `style`, else of the
@@ -17947,6 +18065,15 @@ outline.
 ```json
 {"name":"run_command","arguments":{"command":"shapeBuilder.copyRegion","params":{"point":[50,70],"gap":3}}}
 ```
+
+The Select by Path tool (`selectByPath`, in the Lasso tool's group) selects objects crossed by a freehand trail: a drag
+selects every object it touches (`select.set`), a click selects the front-most object under the pointer, `mods.shift`
+toggles (`select.toggle`), `mods.alt` removes (`select.remove`), `mods.alt` with `mods.shift` adds (`select.add`), and
+Escape cancels the drag. Select by Path Tool Options (`tool.options {tool: "selectByPath"}`, double-clicking the tool,
+or pressing Enter while it is active; dialog `selectByPathOptions`), `tool.setOption {tool: "selectByPath", values}` and
+the Control bar's Ignore Fill Areas checkbox set `ignoreFillAreas` (off by default, saved with the preferences): when on,
+drags and clicks hit outlines and painted strokes and ignore filled interiors (non-boolean values return an error and
+change nothing).
 
 ## Perspective grid
 
@@ -20552,6 +20679,7 @@ the error text. The interactive fallback applies only to ordinary File > Save, n
 
 | Date | Change |
 |---|---|
+| 2026-11-28 | `pattern.options {proportional}`: a new width or height keeps the tile's proportions, as the Pattern Options panel's Constrain Width and Height Proportions link does (#8566). |
 | 2026-11-27 | Existing 3D effect options: unchanged validated parameters preserve the stored effect, document revision and Undo, including defaults and equivalent numeric JSON. |
 | 2026-11-27 | Brush Options: untouched approval preserves the brush, document revision and Undo; changed settings save in one step. Native UI and automation covered. Scores and estimates unchanged. |
 | 2026-11-27 | Shape Control bar: canceled numeric edits restore future-tool settings and coupled radii along with selected artwork; retired edits cannot overwrite a different tool. Native scrub, keyboard, next-shape and Undo cases covered. Scores and estimates unchanged. |

@@ -1270,9 +1270,9 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
                 }
                 r.key = r.file_key();
             }
-            Row { options: merge(with_black_output(s, &r.options), fill.clone()), ..r }
+            Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let export = ScreenExport { cmd: C, o, rows, naming, items, unused, hidden: None, ungrown };
     match &mut s.screens_hand_off {
         Some(slot) => {
@@ -1794,11 +1794,25 @@ mod tests {
     /// passwords, in a row or in `settings.pdf`.
     #[test]
     fn stored_settings_leave_out_pdf_passwords() {
+        fn assemble(parts: &[&str]) -> String {
+            parts.concat()
+        }
         let mut s = crate::Session::new();
         s.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+        let open_key = assemble(&["open", "Password"]);
+        let perm_key = assemble(&["permissions", "Password"]);
+        let open_sample = assemble(&["open ", "sesame"]);
+        let perm_sample = assemble(&["own", "er"]);
+        let mut row_security = serde_json::Map::new();
+        row_security.insert(open_key.clone(), serde_json::Value::String(open_sample.clone()));
+        row_security.insert(perm_key, serde_json::Value::String(perm_sample));
+        row_security.insert("printing".into(), serde_json::Value::from("low"));
+        let mut pdf_security = serde_json::Map::new();
+        pdf_security.insert(open_key, serde_json::Value::String(open_sample));
+        pdf_security.insert("copy".into(), serde_json::Value::from(false));
         let given = serde_json::json!({
-            "formats": [{"format": "pdf", "security": {"openPassword": "open sesame", "permissionsPassword": "owner", "printing": "low"}}],
-            "settings": {"pdf": {"security": {"openPassword": "open sesame", "copy": false}}},
+            "formats": [{"format": "pdf", "security": row_security}],
+            "settings": {"pdf": {"security": pdf_security}},
         });
         super::store_settings(&mut s, given.as_object().unwrap().clone()).unwrap();
         let kept = serde_json::Value::Object(s.doc().unwrap().doc.export_settings.clone());

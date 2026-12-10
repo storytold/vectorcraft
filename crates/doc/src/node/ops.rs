@@ -248,20 +248,24 @@ impl Node {
     pub fn stroke_path(&self) -> Option<craft_geom::BezPath> {
         match &self.kind {
             NodeKind::Path { path, .. } => Some(path.to_bezpath()),
-            NodeKind::Compound { children, .. } => {
-                // Sized up front: grown by doubling, the path of a compound path of hundreds of
-                // thousands of anchors is copied into ever larger buffers, up to tens of MB, on
-                // every call.
-                let subpaths = || children.iter().filter_map(|c| c.path_data()).flat_map(|pd| &pd.subpaths);
-                let elements = subpaths().filter(|sp| !sp.anchors.is_empty()).map(|sp| 1 + sp.segment_count() + usize::from(sp.closed)).sum();
-                let mut bp = craft_geom::BezPath::from_vec(Vec::with_capacity(elements));
-                subpaths().for_each(|sp| sp.to_bezpath_into(&mut bp));
-                Some(bp)
-            }
+            NodeKind::Compound { children, .. } => Some(presized_bezpath(children.iter().filter_map(|c| c.path_data()))),
             _ => None,
         }
     }
+}
 
+/// Build one [`craft_geom::BezPath`] from `paths`, pre-allocating its element buffer up front.
+pub(crate) fn presized_bezpath<'a>(paths: impl Iterator<Item = &'a PathData> + Clone) -> craft_geom::BezPath {
+    // Sized up front: grown by doubling, the path of a compound path of hundreds of thousands of
+    // anchors is copied into ever larger buffers, up to tens of MB, on every call.
+    let subpaths = || paths.clone().flat_map(|pd| &pd.subpaths);
+    let elements = subpaths().filter(|sp| !sp.anchors.is_empty()).map(|sp| 1 + sp.segment_count() + usize::from(sp.closed)).sum();
+    let mut bp = craft_geom::BezPath::from_vec(Vec::with_capacity(elements));
+    subpaths().for_each(|sp| sp.to_bezpath_into(&mut bp));
+    bp
+}
+
+impl Node {
     /// A quick box round everything the object can paint, for culling clicks: paths and compound
     /// paths grow their geometric bounds by the farthest their strokes can reach from any path
     /// ([`Appearance::outset`]) instead of measuring along their shape. A clip group's or a

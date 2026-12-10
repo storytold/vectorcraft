@@ -215,13 +215,22 @@ impl LiveShape {
         }
         // Brought into [0, 360) first: `now - angle` loses `now` for a very large angle.
         let angle = angle.rem_euclid(360.0);
-        let (xf, local) = match self {
-            LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. } => (xf, Point::new(*w / 2.0, *h / 2.0)),
-            LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. } => (xf, Point::ZERO),
-            LiveShape::Line { .. } | LiveShape::Path { .. } => return,
-        };
-        let center = *xf * local;
-        *xf = Affine::rotate_about((now - angle).to_radians(), center) * *xf;
+        let Some(center) = self.center() else { return };
+        if let LiveShape::Rectangle { xf, .. } | LiveShape::Ellipse { xf, .. } | LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. } = self {
+            *xf = Affine::rotate_about((now - angle).to_radians(), center) * *xf;
+        }
+    }
+    /// The center a rectangle, ellipse, polygon or star was drawn about, in the document: the
+    /// middle of a rectangle or ellipse (a pie's whole ellipse), and the point a polygon or star
+    /// was drawn about, which its vertices or tips are all as far from unless it was scaled
+    /// unevenly or sheared. Turning the shape about it leaves it in place. None for lines and
+    /// paths.
+    pub fn center(&self) -> Option<Point> {
+        match self {
+            LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. } => Some(*xf * Point::new(*w / 2.0, *h / 2.0)),
+            LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. } => Some(*xf * Point::ZERO),
+            LiveShape::Line { .. } | LiveShape::Path { .. } => None,
+        }
     }
     /// Whether a polygon's sides are all as long: `xf` scales it evenly and doesn't shear it. True
     /// for other shapes.

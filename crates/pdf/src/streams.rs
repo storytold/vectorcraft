@@ -208,8 +208,12 @@ fn budget(dict: &Dict<'_>) -> usize {
 /// [`budget`] and `keep` doesn't ask for it, or when an image codec or damaged data comes first
 /// (an image's own decoder knows its size).
 fn decode(data: &[u8], dict: &Dict<'_>, keep: bool) -> Result<Option<Vec<u8>>, TooBig> {
+    decode_up_to(data, dict, keep, budget(dict))
+}
+
+/// [`decode`] up to `max` bytes instead of the stream's [`budget`].
+fn decode_up_to(data: &[u8], dict: &Dict<'_>, keep: bool, max: usize) -> Result<Option<Vec<u8>>, TooBig> {
     let filters = filters(dict);
-    let max = budget(dict);
     if !keep && most_after(data.len(), &filters) <= max as u128 {
         return Ok(None);
     }
@@ -289,6 +293,48 @@ fn refused_data(stream: &Stream<'_>, inside: bool) -> Option<Refusal> {
             None
         }
         Ok(_) => None,
+    }
+}
+
+/// The most the native document a PDF carries ([`crate::editing`]) may decode to: the bytes of
+/// [`image_limits`] for this build, and no more than its `Params` `Size` can state (a 32-bit
+/// integer as the writer writes it).
+pub(crate) const MAX_EDITING_DECODED: usize = if MAX_IMAGE_DECODED < i32::MAX as usize { MAX_IMAGE_DECODED } else { i32::MAX as usize };
+
+/// The most the editing data with stream dictionary `dict` may decode to: the size its `Params`
+/// declare, at least [`MAX_DECODED`] and at most [`MAX_EDITING_DECODED`], or that most when it
+/// declares none (or a size that isn't a whole number of bytes).
+fn editing_budget(dict: &Dict<'_>) -> usize {
+    let size = dict.get::<Dict<'_>>(b"Params").and_then(|p| p.get::<usize>(b"Size"));
+    size.map_or(MAX_EDITING_DECODED, |s| s.clamp(MAX_DECODED, MAX_EDITING_DECODED))
+}
+
+/// [`refused`] for the stream holding the editing data. Only [`editing_decoded`] decodes it, within
+/// its [`editing_budget`], so its size alone doesn't refuse the file: the pages still open when
+/// it is too large to read. A stream that may be content is looked at as [`refused`] looks at any.
+pub(crate) fn editing_refused(stream: &Stream<'_>) -> Option<Refusal> {
+    let dict = stream.dict();
+    if maybe_content(dict) {
+        return refused(stream);
+    }
+    params(dict).iter().any(bad_predictor).then_some(Refusal { why: Refused::Parameters, inline_image: false })
+}
+
+/// The editing data in `stream`, decoded within its [`editing_budget`]: `None` past it. Data with
+/// no filters is the file's own bytes and comes back whole, as [`decode`] takes it for any stream.
+/// Data with decode parameters (a predictor, or `EarlyChange` for one filter of several), a filter
+/// this doesn't read, and damaged data are left to the reader's own decoding, within its ordinary
+/// limit.
+pub(crate) fn editing_decoded(stream: &Stream<'_>) -> Option<Vec<u8>> {
+    let dict = stream.dict();
+    let reader = || stream.decoded().ok().map(Cow::into_owned);
+    if maybe_content(dict) || [&b"DecodeParms"[..], b"DP"].iter().any(|k| dict.contains_key(k)) {
+        return reader();
+    }
+    match decode_up_to(&stream.raw_data(), dict, true, editing_budget(dict)) {
+        Ok(Some(data)) => Some(data),
+        Ok(None) => reader(),
+        Err(TooBig) => None,
     }
 }
 
@@ -770,6 +816,19 @@ mod tests {
             "<< /Predictor 10 /Columns 18446744073709551615 /Colors 4 >>",
         ] {
             assert!(bad_predictor(&dict(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_editing_budget_is_the_declared_size_within_its_bounds() {
+        let size = MAX_DECODED + 5;
+        assert_eq!(editing_budget(&dict(&format!("<< /Params << /Size {size} >> >>"))), size);
+        // Less than the ordinary limit, or more than the most: held to those.
+        assert_eq!(editing_budget(&dict("<< /Params << /Size 10 >> >>")), MAX_DECODED);
+        assert_eq!(editing_budget(&dict(&format!("<< /Params << /Size {} >> >>", MAX_EDITING_DECODED as u64 + 1))), MAX_EDITING_DECODED);
+        // No size, or one that isn't a byte count: the most.
+        for none in ["<< >>", "<< /Params << >> >>", "<< /Params 5 >>", "<< /Params << /Size -1 >> >>", "<< /Params << /Size /Big >> >>"] {
+            assert_eq!(editing_budget(&dict(none)), MAX_EDITING_DECODED, "{none}");
         }
     }
 
