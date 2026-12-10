@@ -55,8 +55,8 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         None => &fired.command,
     };
     // Zoom In and Zoom Out bring the selection to the middle, so they run only where the document canvas can take
-    // them: `menus::state::why_off` disables them while a dialog covers the canvas, so the key stage leaves their
-    // chords to the dialog. A dialog that keeps the canvas open for a live preview still takes them.
+    // them: a dialog that covers the canvas drops the key here, while one that keeps the canvas open for a live
+    // preview still takes it. The key stage has already consumed the chord.
     if fired.source == FireSource::Key
         && matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
         && app.any_dialog_open()
