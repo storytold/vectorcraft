@@ -582,7 +582,13 @@ fn members_without_library(meta: &serde_json::Value) -> Vec<String> {
 /// [`shards::Targets::All`]'s arguments for building `crates`, without `--lib` when none of them has
 /// a library ([`WITHOUT_LIBRARY`]).
 fn all_targets(crates: &[shards::Member]) -> Vec<&'static str> {
-    let none = WITHOUT_LIBRARY.get().is_some_and(|ids| crates.iter().all(|m| ids.contains(&m.id)));
+    targets_for(crates, WITHOUT_LIBRARY.get().map(Vec::as_slice))
+}
+
+/// [`all_targets`] with the ids of the members without a library given: `None` when the build was
+/// not narrowed ([`WITHOUT_LIBRARY`] unset), so every target stays.
+fn targets_for(crates: &[shards::Member], without_library: Option<&[String]>) -> Vec<&'static str> {
+    let none = without_library.is_some_and(|ids| crates.iter().all(|m| ids.contains(&m.id)));
     shards::Targets::All.args().iter().copied().filter(|a| !(none && *a == "--lib")).collect()
 }
 
@@ -927,6 +933,14 @@ mod tests {
         let without = members_without_library(&metadata().unwrap());
         assert!(without.iter().any(|id| id.contains("/xtask")), "{without:?}");
         assert!(!without.iter().any(|id| id.contains("/crates/engine")), "{without:?}");
+        // The emitted target selection: an xtask-only selection drops --lib and keeps --bins and
+        // --tests; a mixed selection, and a build that was not narrowed, keep --lib.
+        let members = shards::members(&metadata().unwrap()).unwrap();
+        let pick = |name: &str| members.iter().find(|m| m.name == name).unwrap().clone();
+        let (xtask, engine) = (pick("xtask"), pick("vectorcraft-engine"));
+        assert_eq!(targets_for(std::slice::from_ref(&xtask), Some(&without)), ["--bins", "--tests"]);
+        assert_eq!(targets_for(&[xtask, engine.clone()], Some(&without)), ["--lib", "--bins", "--tests"]);
+        assert_eq!(targets_for(&[engine], None), ["--lib", "--bins", "--tests"]);
     }
 
     #[test]
