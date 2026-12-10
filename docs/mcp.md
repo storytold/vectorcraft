@@ -18293,6 +18293,14 @@ that is not two numbers, such as `["450", 380]`, with "`at` must be [x, y]", and
 point that is not three numbers, such as `[0.5, "1", 2, 2]`, with "points must be [t, left, right] with non-negative
 widths".
 
+`perspective.attach` (Object › Perspective › Attach to Active Plane) projects each object onto the plane with one scale
+for both plane axes, so a wide, short object such as a line of outlined type keeps its proportions. The top-left corner
+of its bounds stays where it is, and its top stays up and its left stays left on the page. An object that is already on
+that plane stays where it is, at its own depth. When every object is already on that plane and the document holds the
+grid already, the command records no undo step. Objects that a perspective move or transform attaches first are placed
+the same way. A shape dragged out in perspective keeps the two corners it was dragged between. With Snap to Grid on, a
+corner within a quarter cell of a gridline moves onto it.
+
 ## Perspective Selection
 
 Objects in perspective keep their attachment themselves (`perspective` on the object: `plane` and `depth`, the
