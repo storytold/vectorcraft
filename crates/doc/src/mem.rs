@@ -314,7 +314,13 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         NodeKind::Blend { children, .. } => vec_bytes(children) + ALLOC + size_of::<BlendSpec>(),
         NodeKind::Envelope { content, .. } => vec_bytes(content) + 2 * ALLOC + size_of::<EnvelopeKind>() + size_of::<Affine>(),
         NodeKind::Repeat(r) => vec_bytes(&r.source) + OTHER_KIND,
-        NodeKind::Text(t) => ALLOC + text_bytes(t),
+        NodeKind::Text(t) => {
+            let was = other.and_then(|o| match &o.kind {
+                NodeKind::Text(t) => t.frame_corners.as_deref(),
+                _ => None,
+            });
+            ALLOC + text_bytes(t) + t.frame_corners.as_deref().map_or(0, |live| live_shape_bytes(live, was))
+        }
         NodeKind::Image(im) => ALLOC + size_of::<ImageObject>() + im.key.capacity(),
         NodeKind::SymbolInstance { symbol, .. } => symbol.capacity(),
         _ => OTHER_KIND,
@@ -324,6 +330,18 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
 
 fn path_bytes(p: &PathData) -> usize {
     path_bytes_besides(p, None)
+}
+
+fn live_shape_bytes(live: &crate::LiveShape, other: Option<&crate::LiveShape>) -> usize {
+    if let crate::LiveShape::Path { base, radii, kinds, .. } = live {
+        let other_base = other.and_then(|shape| match shape {
+            crate::LiveShape::Path { base, .. } => Some(base),
+            _ => None,
+        });
+        ALLOC + size_of::<crate::LiveShape>() + path_bytes_besides(base, other_base) + vec_bytes(radii) + vec_bytes(kinds)
+    } else {
+        ALLOC + size_of::<crate::LiveShape>()
+    }
 }
 
 /// [`path_bytes`] without the anchor chunks that `other` (another version of the path) holds too:
@@ -524,6 +542,27 @@ mod tests {
         });
         let bytes = after.retained_bytes(&before);
         assert!(bytes >= 90_000, "{bytes} bytes for a rectangle with 90,000 bytes of attributes");
+    }
+
+    #[test]
+    fn live_area_corner_geometry_counts_toward_retained_memory() {
+        let before = Document::new(1000.0, 1000.0);
+        let mut after = before.clone();
+        let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
+        let base = shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 100.0, 50.0));
+        let live = crate::LiveShape::Path {
+            base: base.clone(),
+            radii: vec![8.0; 1024],
+            kinds: vec![craft_geom::shapes::CornerKind::Chamfer; 1024],
+            radii_relative: false,
+        };
+        text.kind = crate::TextKind::Area { frame: live.to_path() };
+        text.frame_corners = Some(Box::new(live));
+        let id = after.alloc_id();
+        let layer = after.layers[0].id;
+        after.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let bytes = after.retained_bytes(&before);
+        assert!(bytes >= 1024 * (size_of::<f64>() + size_of::<craft_geom::shapes::CornerKind>()), "{bytes} bytes for live area corners");
     }
 
     #[test]

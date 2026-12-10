@@ -718,7 +718,13 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return ok();
     }
-    s.edit("Reshape", |d, _| {
+    let selected_sources = s.active().and_then(|st| {
+        let node = st.doc.node(id)?;
+        let live = vectorcraft_doc::LiveCorners::of(node)?;
+        let refs = st.selection.partial(id)?;
+        Some(refs.iter().filter_map(|(si, ai)| live.sources().get(*si)?.get(*ai).copied()).collect::<BTreeSet<_>>())
+    });
+    s.edit("Reshape", |d, sel| {
         if let Some(n) = d.node_mut(id)
             && n.extras().perspective.is_none()
             && let NodeKind::Text(t) = &mut n.kind
@@ -733,6 +739,24 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
             }
             super::typecmd::refresh_bounds(t);
+            if let Some(sources) = &selected_sources {
+                let refs = vectorcraft_doc::LiveCorners::of(n)
+                    .map(|live| {
+                        live.sources()
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(si, anchors)| {
+                                anchors.iter().enumerate().filter_map(move |(ai, source)| sources.contains(source).then_some((si, ai)))
+                            })
+                            .collect::<BTreeSet<_>>()
+                    })
+                    .unwrap_or_default();
+                if refs.is_empty() {
+                    sel.anchors.remove(&id);
+                } else {
+                    sel.anchors.insert(id, refs);
+                }
+            }
             return Ok(());
         }
         super::draw2::with_anchor_path(d, id, |path| {
@@ -980,6 +1004,13 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return ok();
     }
+    let selected_sources = {
+        let st = s.doc()?;
+        st.selection.partial(id).and_then(|refs| {
+            let live = vectorcraft_doc::LiveCorners::of(st.doc.node(id)?)?;
+            Some(refs.iter().filter_map(|(si, ai)| live.sources().get(*si)?.get(*ai).copied()).collect::<BTreeSet<_>>())
+        })
+    };
     s.edit("Move", |d, sel| {
         if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
             if let Some(n) = d.node_mut(id)
@@ -1001,6 +1032,24 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                     return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
                 }
                 super::typecmd::refresh_bounds(t);
+                if let Some(sources) = &selected_sources {
+                    let refs = vectorcraft_doc::LiveCorners::of(n)
+                        .map(|live| {
+                            live.sources()
+                                .iter()
+                                .enumerate()
+                                .flat_map(|(si, anchors)| {
+                                    anchors.iter().enumerate().filter_map(move |(ai, source)| sources.contains(source).then_some((si, ai)))
+                                })
+                                .collect::<BTreeSet<_>>()
+                        })
+                        .unwrap_or_default();
+                    if refs.is_empty() {
+                        sel.anchors.remove(&id);
+                    } else {
+                        sel.anchors.insert(id, refs);
+                    }
+                }
                 return Ok(());
             }
             return super::draw2::with_anchor_path(d, id, |path| {

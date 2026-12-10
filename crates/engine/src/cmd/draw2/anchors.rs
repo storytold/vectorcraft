@@ -126,9 +126,9 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                     && let Some(lc) = vectorcraft_doc::LiveCorners::new(frame, Some(shape))
                     && let Some(source) = lc.sources().get(si).and_then(|subpath| subpath.get(ai))
                     && let Some((bsi, _)) = lc.base.anchors().enumerate().find_map(|(index, (bsi, _, _))| (*source == index).then_some((bsi, index)))
-                    && lc.base.subpaths[bsi].anchors.len() <= 2
+                    && lc.base.subpaths[bsi].anchors.len() <= 3
                 {
-                    return Err(EngineError::Other("An area text frame must keep at least two anchors per contour.".into()));
+                    return Err(EngineError::Other("An area text frame must keep at least three anchors per closed contour.".into()));
                 }
                 let did_remove = vectorcraft_doc::remove_corner_anchors(&mut next, &mut live, &anchors, |sp, gone| {
                     if curvature {
@@ -141,8 +141,12 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 })
                 .is_some();
                 if did_remove {
-                    if next.subpaths.iter().any(|sp| sp.anchors.len() < 3) {
-                        return Err(EngineError::Other("An area text frame needs at least three anchors per closed contour.".into()));
+                    let within = next
+                        .transformed(t.xf)
+                        .bounds()
+                        .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD));
+                    if !within {
+                        return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
                     }
                     *frame = next;
                     t.frame_corners = live;

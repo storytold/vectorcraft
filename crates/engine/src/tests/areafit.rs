@@ -162,6 +162,18 @@ fn auto_height_keeps_rounded_frame_live_and_fixed_top() {
 }
 
 #[test]
+fn auto_height_resizes_locally_after_a_nearly_singular_object_transform() {
+    let mut s = session();
+    let id = area(&mut s, 200.0, 300.0, "One line", json!({"fit": "autoHeight"}));
+    let before = frame(&s, id);
+    s.execute("object.transform", &json!({"ids": [id.0], "matrix": [1e-13, 0, 0, 1, 0, 0]})).unwrap();
+    s.execute("text.editRange", &json!({"id": id.0, "start": 8, "insert": format!(" {STORY}")})).unwrap();
+    let after = frame(&s, id);
+    assert!(after.height() > before.height() * 2.0, "Auto Height should resize the local frame: {before:?} → {after:?}");
+    assert!(!overflows(&s, id));
+}
+
+#[test]
 fn auto_height_rejects_rounded_nonrectangular_frames() {
     let mut s = session();
     let path = s.execute("shape.polygon", &json!({"cx": 200, "cy": 200, "radius": 120, "sides": 3})).unwrap();

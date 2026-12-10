@@ -753,7 +753,9 @@ fn setting_rounded_area_handle_keeps_requested_anchor_kind_and_other_corners() {
     s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 12})).unwrap();
     s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 0, "to": "corner"})).unwrap();
     let path = text(&s, id).area_frame().unwrap();
-    let ai = path.subpaths[0].anchors.iter().position(|a| a.p == Point::new(40.0, 40.0)).unwrap();
+    // Conversion keeps the selected drawn-anchor index; the corresponding uncut vertex may
+    // not be present in the recut outline.
+    let ai = 0;
     let a = path.subpaths[0].anchors[ai];
     let target = a.p + craft_geom::Vec2::new(2.0, 3.0);
     s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": ai, "to": "smooth", "x": target.x, "y": target.y})).unwrap();
@@ -777,6 +779,22 @@ fn moving_rounded_area_anchor_with_path_command_keeps_corners_live() {
     let st = s.doc().unwrap();
     let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
     assert!((0..4).all(|i| live.radius(i) > 0.0));
+}
+
+#[test]
+fn selected_frame_anchor_follows_its_source_after_a_move_recuts_the_frame() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+    let before = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    let selected_source = before.sources()[0][4];
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 4]], "mode": "set"})).unwrap();
+    s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 1, "x": 80, "y": 50})).unwrap();
+    let st = s.doc().unwrap();
+    let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    let refs = st.selection.partial(id).unwrap();
+    assert!(refs.iter().any(|(si, ai)| live.sources()[*si][*ai] == selected_source), "selection follows its original base anchor");
 }
 
 #[test]
@@ -996,6 +1014,75 @@ fn selected_frame_corners_stay_selected_after_the_outline_is_recut() {
 }
 
 #[test]
+fn selected_frame_anchors_follow_their_source_after_a_handle_recut() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 4]], "mode": "set"})).unwrap();
+    let before = s.doc().unwrap();
+    let selected_source = vectorcraft_doc::LiveCorners::of(before.doc.node(id).unwrap()).unwrap().sources()[0][4];
+    let handle = text(&s, id).area_frame().unwrap().subpaths[0].anchors[1].h_out + craft_geom::Vec2::new(3.0, 7.0);
+    s.execute("path.setHandle", &json!({"id": id.0, "anchor": 1, "which": "out", "x": handle.x, "y": handle.y, "independent": true})).unwrap();
+    let after = s.doc().unwrap();
+    let live = vectorcraft_doc::LiveCorners::of(after.doc.node(id).unwrap()).unwrap();
+    let expected: std::collections::BTreeSet<_> =
+        live.sources()[0].iter().enumerate().filter_map(|(ai, source)| (*source == selected_source).then_some((0, ai))).collect();
+    assert_eq!(after.selection.partial(id), Some(&expected));
+}
+
+#[test]
+fn resizing_a_chamfered_text_frame_matches_the_requested_drawn_bounds() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let path = s.execute("shape.polygon", &json!({"cx": 200, "cy": 200, "radius": 100, "sides": 3})).unwrap();
+    let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "size": 12})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 12, "kind": "chamfer"})).unwrap();
+    let before = text(&s, id).area_frame().unwrap().bounds().unwrap();
+    let target = (before.width() * 2.0, before.height() * 2.0);
+    let options = s.execute("text.areaOptions", &json!({"id": id.0, "width": target.0, "height": target.1})).unwrap();
+    let after = text(&s, id).area_frame().unwrap().bounds().unwrap();
+    assert!(near(after.origin(), before.origin()), "the resize keeps the drawn top-left corner: {before:?} → {after:?}; options {options}");
+    assert!((after.width() - target.0).abs() < 1e-6, "width: {} vs {}; options {options}", after.width(), target.0);
+    assert!((after.height() - target.1).abs() < 1e-6, "height: {} vs {}; options {options}", after.height(), target.1);
+    let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert_eq!(live.radius(0), 12.0, "the requested absolute radius stays live");
+}
+
+#[test]
+fn deleting_a_rounded_triangle_anchor_cannot_reduce_its_uncut_contour_below_three() {
+    let mut s = session();
+    let path = s.execute("shape.polygon", &json!({"cx": 200, "cy": 200, "radius": 100, "sides": 3})).unwrap();
+    let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 8})).unwrap();
+    let before = text(&s, id).area_frame().unwrap();
+    let history = undo_len(&s);
+    let error = s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 0})).unwrap_err();
+    assert!(error.to_string().contains("at least three anchors"), "{error}");
+    assert_eq!(text(&s, id).area_frame().unwrap(), before);
+    assert_eq!(undo_len(&s), history);
+}
+
+#[test]
+fn deleting_an_anchor_that_pushes_an_unselected_frame_out_of_bounds_is_atomic() {
+    let mut s = session();
+    let path = s
+        .execute("path.create", &json!({"d": "M3999000 0 C3999050 0 3999100 0 3999100 0 L0 0 L0 100 Z M100 200 L200 200 L200 300 L100 300 Z"}))
+        .unwrap();
+    let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": "x"})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [4], "radius": 10})).unwrap();
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let before = text(&s, id).area_frame().unwrap();
+    let history = undo_len(&s);
+    let error = s.execute("path.removeAnchor", &json!({"id": id.0, "subpath": 0, "anchor": 1, "curvature": true})).unwrap_err();
+    assert!(error.to_string().contains("must stay within the canvas"), "{error}");
+    assert_eq!(text(&s, id).area_frame().unwrap(), before);
+    assert_eq!(undo_len(&s), history);
+}
+
+#[test]
 fn text_scale_bake_keeps_the_drawn_rounded_frame() {
     let mut s = session();
     let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
@@ -1011,6 +1098,21 @@ fn text_scale_bake_keeps_the_drawn_rounded_frame() {
     for ((_, _, old), (_, _, new)) in before.anchors().zip(drawn.anchors()) {
         assert!(near(old.p, new.p) && near(old.h_in, new.h_in) && near(old.h_out, new.h_out));
     }
+}
+
+#[test]
+fn scale_text_attributes_is_disabled_when_a_live_frame_has_no_bakeable_scale() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 12})).unwrap();
+    sel(&mut s, &[id]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100, "origin": [0, 0]})).unwrap();
+    let before = text(&s, id);
+    let history = undo_len(&s);
+    let error = s.execute("type.scaleTextAttributes", &json!({})).unwrap_err();
+    assert!(error.to_string().contains("no scale to bake"), "{error}");
+    assert_eq!(text(&s, id), before);
+    assert_eq!(undo_len(&s), history);
 }
 
 #[test]

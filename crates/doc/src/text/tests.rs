@@ -754,6 +754,19 @@ fn area_resize_transform_is_conjugated_through_the_text_transform() {
 }
 
 #[test]
+fn area_local_resize_does_not_require_an_invertible_text_transform() {
+    let mut t = area_type();
+    t.xf = Affine::scale_non_uniform(1e-13, 1.0);
+    let height = match &t.kind {
+        TextKind::Area { frame } => frame.bounds().unwrap().height(),
+        _ => return,
+    };
+    assert!(t.transform_area_local(Affine::scale_non_uniform(1.0, 2.0)));
+    let TextKind::Area { frame } = &t.kind else { panic!("area fixture") };
+    assert!((frame.bounds().unwrap().height() - height * 2.0).abs() < 1e-8);
+}
+
+#[test]
 fn area_resize_updates_dormant_live_corner_base() {
     use crate::LiveShape;
     let mut t = area_type();
@@ -771,6 +784,48 @@ fn area_resize_updates_dormant_live_corner_base() {
     let LiveShape::Path { base, .. } = t.frame_corners.as_deref().unwrap() else { panic!("path live shape") };
     assert_eq!(base.bounds().unwrap().width(), 120.0);
     assert_eq!(t.area_frame().unwrap().bounds().unwrap().width(), 240.0);
+}
+
+#[test]
+fn an_exact_document_space_anchor_path_no_op_keeps_live_corners() {
+    use crate::LiveShape;
+    let mut t = area_type();
+    let live = LiveShape::Path {
+        base: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 20.0)),
+        radii: vec![8.0; 4],
+        kinds: vec![Default::default(); 4],
+        radii_relative: false,
+    };
+    t.frame_corners = Some(Box::new(live.clone()));
+    if let TextKind::Area { frame } = &mut t.kind {
+        *frame = live.to_path();
+    }
+    let before = t.clone();
+    let document_path = t.area_frame().unwrap();
+    assert!(t.set_anchor_path(&document_path));
+    assert_eq!(t.frame_corners, before.frame_corners);
+    assert_eq!(t.area_frame(), Some(document_path));
+}
+
+#[test]
+fn an_area_anchor_path_edit_keeps_the_requested_contour_closure() {
+    use crate::LiveShape;
+    let base = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(
+        &[Point::new(40.0, 40.0), Point::new(140.0, 40.0), Point::new(140.0, 140.0)],
+        false,
+    )]);
+    let live = LiveShape::Path { base: base.clone(), radii: vec![0.0, 8.0, 0.0], kinds: vec![Default::default(); 3], radii_relative: false };
+    let mut t = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+    t.kind = TextKind::Area { frame: live.to_path() };
+    t.frame_corners = Some(Box::new(live));
+    let mut closed = t.area_frame().unwrap();
+    closed.subpaths[0].closed = true;
+
+    assert!(t.set_anchor_path(&closed));
+    assert!(t.area_frame().unwrap().subpaths[0].closed);
+    let Some(LiveShape::Path { base, radii, .. }) = t.frame_corners.as_deref() else { panic!("live area outline") };
+    assert!(base.subpaths[0].closed);
+    assert_eq!(radii[1], 8.0);
 }
 
 #[test]

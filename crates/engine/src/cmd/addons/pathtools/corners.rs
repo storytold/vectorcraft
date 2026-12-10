@@ -173,7 +173,8 @@ fn named_corners(s: &Session, p: &Value, cmd: &str, pick: Pick) -> Result<Vec<(N
     let editable = d.editable();
     let (mut out, mut chosen) = (vec![], false);
     for (i, id) in ids.iter().enumerate() {
-        let Some(lc) = d.node(*id).filter(|_| editable(*id)).and_then(LiveCorners::of) else { continue };
+        let Some(node) = d.node(*id).filter(|n| editable(*id) && matches!(&n.kind, NodeKind::Path { .. })) else { continue };
+        let Some(lc) = LiveCorners::of(node) else { continue };
         let corners: BTreeSet<usize> = match own.get(i).and_then(Option::as_ref).or(shared.as_ref()) {
             Some(given) => {
                 let n = lc.base.anchor_count();

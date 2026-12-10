@@ -158,15 +158,17 @@ impl<'a> LiveCorners<'a> {
         self.relative
     }
 
-    /// The radius corner `index` is stored at: document lengths, or a fraction in 0..1 when
-    /// [`LiveCorners::radii_relative`]. Dormant anchors use the reference length documented in
-    /// [`convert_radii_relative`], and their fractions can exceed 1.
+    /// The radius corner `index` is stored at: path lengths in document units, area-frame lengths
+    /// in text-local units, or a fraction in 0..1 when [`LiveCorners::radii_relative`]. Dormant
+    /// anchors use the reference length documented in [`convert_radii_relative`], and their
+    /// fractions can exceed 1.
     pub fn radius(&self, index: usize) -> f64 {
         self.radii.get(index).copied().unwrap_or(0.0)
     }
 
-    /// The radius corner `index` is drawn with, in document units: its own, no larger than its
-    /// neighbours leave room for (0 for an anchor that is no corner).
+    /// The radius corner `index` is drawn with, in path document units or area-frame text-local
+    /// units: its own, no larger than its neighbours leave room for (0 for an anchor that is no
+    /// corner).
     pub fn drawn_radius(&self, index: usize) -> f64 {
         self.corners.binary_search_by_key(&index, |c| c.index).ok().and_then(|i| self.drawn.get(i)).copied().unwrap_or(0.0)
     }

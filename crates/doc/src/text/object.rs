@@ -448,15 +448,22 @@ impl TextObject {
     /// other type, a degenerate `xf` or a frame that would not be finite.
     pub fn transform_area(&mut self, a: Affine) -> bool {
         let xf = self.xf;
+        if !xf.determinant().is_finite() || xf.determinant().abs() < 1e-12 {
+            return false;
+        }
+        self.transform_area_local(xf.inverse() * a * xf)
+    }
+
+    /// Reshape area type's frame by `a` in text-local space. This keeps Auto Height independent
+    /// of the object's transform, which need not be invertible for a local frame resize.
+    pub fn transform_area_local(&mut self, a: Affine) -> bool {
         if let TextKind::Area { frame } = &self.kind
             && let Some(live) = &self.frame_corners
-            && xf.determinant().is_finite()
-            && xf.determinant().abs() >= 1e-12
         {
             let mut next = frame.clone();
             let mut corners = Some(live.clone());
             let anchors = frame.anchors().map(|(si, ai, _)| (si, ai)).collect();
-            if crate::edit_corner_anchors(&mut next, &mut corners, &anchors, |base, _| base.transform(xf.inverse() * a * xf)).is_some()
+            if crate::edit_corner_anchors(&mut next, &mut corners, &anchors, |base, _| base.transform(a)).is_some()
                 && next.anchors().all(|(_, _, p)| p.p.is_finite() && p.h_in.is_finite() && p.h_out.is_finite())
             {
                 self.kind = TextKind::Area { frame: next };
@@ -464,16 +471,12 @@ impl TextObject {
                 return true;
             }
         }
-        if let TextKind::Area { frame } = &self.kind
-            && xf.determinant().is_finite()
-            && xf.determinant().abs() >= 1e-12
-        {
-            let local = xf.inverse() * a * xf;
+        if let TextKind::Area { frame } = &self.kind {
             let (next, corners) = if let Some(live) = &self.frame_corners
                 && let Some(lc) = crate::LiveCorners::new(frame, Some(live.as_ref()))
             {
                 let mut base = lc.base.transformed(lc.xf);
-                base.transform(local);
+                base.transform(a);
                 let count = base.anchor_count();
                 let live = crate::LiveShape::Path {
                     base,
@@ -484,7 +487,7 @@ impl TextObject {
                 (live.to_path(), Some(Box::new(live)))
             } else {
                 let mut next = frame.clone();
-                next.transform(local);
+                next.transform(a);
                 (next, None)
             };
             if next.anchors().all(|(_, _, p)| p.p.is_finite() && p.h_in.is_finite() && p.h_out.is_finite()) {
@@ -498,10 +501,7 @@ impl TextObject {
             }
             return false;
         }
-        self.reshape_area(|frame, to_text| {
-            frame.transform(to_text * a * xf);
-            true
-        })
+        false
     }
     /// Move anchors `refs` (subpath, anchor) of area type's frame by `d` in document space, with
     /// their handles (a Direct Selection drag of a frame corner or edge). False, changing
@@ -660,6 +660,9 @@ impl TextObject {
         {
             let before = frame.clone();
             let before_in_document = before.transformed(self.xf);
+            if before_in_document == *path {
+                return true;
+            }
             let after = path.transformed(self.xf.inverse());
             let same_shape = before.subpaths.len() == after.subpaths.len()
                 && before.subpaths.iter().zip(&after.subpaths).all(|(a, b)| a.anchors.len() == b.anchors.len());
@@ -670,6 +673,12 @@ impl TextObject {
                 let mut edited_handles = Vec::new();
                 let mut changed = false;
                 for (si, (old_sp, new_sp)) in before.subpaths.iter().zip(&after.subpaths).enumerate() {
+                    if old_sp.closed != new_sp.closed
+                        && let Some(base_sp) = base.subpaths.get_mut(si)
+                    {
+                        base_sp.closed = new_sp.closed;
+                        changed = true;
+                    }
                     let Some((old_doc_sp, new_doc_sp)) = before_in_document.subpaths.get(si).zip(path.subpaths.get(si)) else { continue };
                     for (ai, ((old, new), (old_doc, new_doc))) in
                         old_sp.anchors.iter().zip(&new_sp.anchors).zip(old_doc_sp.anchors.iter().zip(&new_doc_sp.anchors)).enumerate()
