@@ -4339,10 +4339,7 @@ fn closure_mentions(b: &[u8], name: &str, bound: usize, after: usize, to: usize)
                 return false;
             }
             let pattern = for_binding(b, name, at).max(closure_binding(b, name, at)).max(arm_binding(b, name, at));
-            if pattern.is_some_and(|p| p > bound) || words(b, b"let", bound + 3, at).into_iter().any(|l| rebinds(l, at)) {
-                return false;
-            }
-            true
+            !(pattern.is_some_and(|p| p > bound) || words(b, b"let", bound + 3, at).into_iter().any(|l| rebinds(l, at)))
         })
         .collect()
 }
