@@ -454,6 +454,74 @@ fn a_wheel_run_over_a_threaded_frames_end_commits_the_whole_range() {
     assert_eq!(not_in(&families[..start], "Source Sans 3"), Vec::<usize>::new(), "the characters before the range keep their family");
 }
 
+/// A wheel run over the Control bar's family field, driven by wheel notches, stays one run over the selected characters,
+/// though its first notch moves them on to the next frame: each notch previews on the whole range, and the run is
+/// one undo step.
+#[test]
+fn a_wheel_run_that_moves_its_range_on_to_the_next_frame_stays_one_run() {
+    use super::panel_harness::Panel;
+    // The width at which the frame's last word, in Inter, stays in the frame and, in JetBrains Mono, moves on.
+    let found = (150..=260).find_map(|width| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let (a, b) = threaded_story(&mut app, width);
+        let text = frame_text(&app, a);
+        let start = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+        app.run("text.setRangeStyle", json!({"id": a, "start": start, "end": text.len(), "font": "Inter"})).unwrap();
+        if frame_text(&app, a) != text {
+            return None;
+        }
+        // The Document filter gives the notches a fixed order: Inter, JetBrains Mono, Source Sans 3, Source Serif 4.
+        for font in ["JetBrains Mono", "Source Serif 4"] {
+            app.run("text.create", json!({"x": 20, "y": 100, "text": "Ab", "font": font, "size": 12})).unwrap();
+        }
+        app.ui.font_filters.sets = vec!["document".into()];
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": start, "caret": text.len()}));
+        apply_preview(&mut app, owner(), Preview::Shows("JetBrains Mono".into()), None);
+        let moves_on = frame_text(&app, a).len() <= start;
+        apply_preview(&mut app, owner(), Preview::Ended, None);
+        moves_on.then_some((app, a, b, start, text.len()))
+    });
+    let (app, a, b, start, len) = found.unwrap_or_else(|| panic!("no frame width moves the last word on to the next frame"));
+    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let before = steps(&app);
+    let mut panel = Panel::new(app, crate::font_menu::font_fields);
+    panel.focus("Font Family");
+    let at = panel.rect("Font Family").center();
+    panel.frame_with(vec![egui::Event::PointerMoved(at)]);
+    for family in ["JetBrains Mono", "Source Sans 3", "Source Serif 4"] {
+        panel.frame_with(vec![craft::ui::testing::pointer::wheel_lines(-1.0)]);
+        panel.frame();
+        panel.frame();
+        let shown = panel.value("Font Family");
+        let app = panel.app();
+        assert!(app.session.in_interaction(), "{family} is a preview of the run");
+        assert_eq!(steps(&app), before, "{family} adds no undo step");
+        assert_eq!(shown.as_deref(), Some(family), "the field shows the notch's family");
+        let style = crate::panels::character::font_field_style(&app).map(|style| style.font_family);
+        assert_eq!(style.as_deref(), Some(family), "the Style menu lists the styles of {family}");
+        let families = story_families(&app, &[a, b]);
+        assert_eq!(not_in(&families[start..len], family), Vec::<usize>::new(), "{family} previews on the whole range");
+        assert_eq!(not_in(&families[..start], "Source Sans 3"), Vec::<usize>::new(), "{family} leaves the characters before the range");
+        assert_eq!(not_in(&families[len..], "Source Sans 3"), Vec::<usize>::new(), "{family} leaves the characters after the range");
+        if family == "JetBrains Mono" {
+            assert!(frame_text(&app, a).len() <= start, "the first notch moves the range on to the next frame");
+        }
+    }
+    panel.advance(1.0);
+    panel.frame();
+    panel.frame();
+    let mut app = panel.app();
+    assert!(!app.session.in_interaction(), "the run ends once the wheel rests");
+    assert_eq!(steps(&app), before + 1, "the run is one undo step");
+    let families = story_families(&app, &[a, b]);
+    assert_eq!(not_in(&families[start..len], "Source Serif 4"), Vec::<usize>::new(), "the run sets the last family on the whole range");
+    assert_eq!(not_in(&families[..start], "Source Sans 3"), Vec::<usize>::new(), "the run leaves the characters before the range");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(not_in(&story_families(&app, &[a, b])[start..len], "Inter"), Vec::<usize>::new(), "one undo takes the run back");
+}
+
 /// A wheel run over the family field while typing is in progress previews and sets the family on the whole
 /// selected range, the characters just typed included, with Real-time Drawing on and with it off, when the
 /// typed characters are not yet in the document as the run starts. With Real-time Drawing on, the picker's

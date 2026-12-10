@@ -33,6 +33,8 @@ use crate::caches::FontsKey;
 use crate::edits::{self, EditPath};
 use crate::panels::Live;
 
+/// The label of the interaction a font preview or a wheel run over a font field runs in, and of its undo step.
+pub(crate) const PREVIEW_LABEL: &str = "Font";
 /// The sample a row shows when its family lacks the characters of the text.
 const FALLBACK_SAMPLE: &str = "Sample";
 /// What a sample is drawn on with Show samples on white.
@@ -186,7 +188,7 @@ fn show_picker(
 /// The font family picker and the font style select of the selected text (Character and Properties
 /// panels, Control bar, Contextual Task Bar), applying what they pick.
 pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some((s, _)) = crate::panels::character::text_style(app) else { return };
+    let Some(s) = crate::panels::character::font_field_style(app) else { return };
     let sample = sample_text(app);
     let out = show_picker(app, ui, tl!("Font Family"), &s.font_family, sample.as_deref());
     // The preview ends before the pick that ends it is applied.
@@ -219,10 +221,10 @@ fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase
         // The interaction `live_run` previews on begins before the range is read, so the range is clamped
         // to the text the preview edits, with the typing that beginning it keeps. On an error `live_run`
         // runs no preview either.
-        app.begin_interaction("Font").ok();
+        app.begin_interaction(PREVIEW_LABEL).ok();
     }
     let (cmd, params) = font_command(app, family, style);
-    crate::panels::live_run(app, "Font", cmd, params, phase);
+    crate::panels::live_run(app, PREVIEW_LABEL, cmd, params, phase);
 }
 
 /// Applies a step of a family edit: a pick or an arrow step is one undo step, a wheel run previews per
@@ -239,7 +241,7 @@ pub(crate) fn apply_preview(app: &mut VectorcraftApp, owner: egui::Id, preview: 
         Preview::Shows(family) => {
             if app.font_preview_owner.is_none() {
                 crate::panels::character::end_typing(app);
-                if let Err(e) = app.begin_interaction("Font") {
+                if let Err(e) = app.begin_interaction(PREVIEW_LABEL) {
                     app.status(e);
                     return;
                 }

@@ -60,6 +60,36 @@ pub(crate) fn text_style(app: &VectorcraftApp) -> Option<(CharStyle, vectorcraft
     Some((t.first_style(), t.para_at(0).clone()))
 }
 
+/// The character style [`font_menu::font_fields`] shows: [`text_style`]'s, or, during a wheel run over them, the
+/// style the selected characters have in the notch's preview, which can move them on to the next frame of their
+/// story. The family picker cancels a wheel run whose field is given a family other than the run's first or latest.
+/// The family field of [`controls`] reports a wheel run only when it ends, so no preview changes its value.
+pub(crate) fn font_field_style(app: &VectorcraftApp) -> Option<CharStyle> {
+    let preview = || {
+        let state = app.session.active()?;
+        let run = state.interaction.as_ref().filter(|it| it.label == font_menu::PREVIEW_LABEL && app.font_preview_owner.is_none())?;
+        // At a caret the run sets the whole frame, so the characters left there have its style.
+        let (id, a, _) = editing_in(app, &run.doc).filter(|&(_, a, b)| b > a)?;
+        let story = run.doc.story_of(id);
+        let edited = story.iter().position(|&frame| frame == id)?;
+        let mut offset = a;
+        for &frame in story.iter().take(edited) {
+            let NodeKind::Text(text) = &run.doc.node(frame)?.kind else { return None };
+            offset += vectorcraft_text::edit::runs_len(&text.runs);
+        }
+        for &frame in &story {
+            let NodeKind::Text(text) = &state.doc.node(frame)?.kind else { return None };
+            let len = vectorcraft_text::edit::runs_len(&text.runs);
+            if offset < len {
+                return Some(vectorcraft_text::edit::insertion_style(&text.runs, offset, len));
+            }
+            offset -= len;
+        }
+        None
+    };
+    preview().or_else(|| text_style(app).map(|(style, _)| style))
+}
+
 /// The first selected text descendant, shared by Character and Paragraph controls.
 pub(crate) fn first_selected_text(app: &VectorcraftApp) -> Option<&vectorcraft_doc::TextObject> {
     match &first_selected_text_node(app)?.kind {
