@@ -545,7 +545,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         let (doc, warnings, read) = match alone {
                             Some((doc, warnings)) => (doc, warnings, true),
                             None => {
-                                let layers = layers.or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())));
+                                let layers = layers
+                                    .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
+                                    .map(|layers| layers.with_bounding_source(r.bounding_source));
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)
                             }
                         };

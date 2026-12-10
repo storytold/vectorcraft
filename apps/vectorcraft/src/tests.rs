@@ -83,6 +83,49 @@ fn desktop_titlebar_opt_in_keeps_caption_overrides_on_tiling_desktops() {
     assert_eq!(decision.overridden, None);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn saved_titlebar_opt_in_reads_the_tiling_desktops_caption_layout_before_focus() {
+    const CHILD: &str = "VECTORCRAFT_TITLEBAR_LAYOUT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        std::fs::create_dir(config.path().join("gtk-3.0")).unwrap();
+        std::fs::write(config.path().join("gtk-3.0/settings.ini"), "[Settings]\ngtk-decoration-layout=close:maximize,minimize\n").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::saved_titlebar_opt_in_reads_the_tiling_desktops_caption_layout_before_focus", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", config.path())
+            .env_remove("VECTORCRAFT_CAPTION_LAYOUT")
+            .env_remove("CRAFT_CAPTION_LAYOUT")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use craft::host::target::{Os, Runtime, WindowKind};
+    use craft::window::Button;
+    use craft::window::policy::{Desktop, DesktopKind, Frame, decide};
+
+    let backend = Backend::Wayland;
+    let desktop = Desktop { kind: DesktopKind::Tiling, ssd: Some(true), gtk_theme: None, icon_theme: None };
+    let (decision, _) = window_frame::startup_titlebar(
+        backend,
+        true,
+        |key| (key == "appTitleBar").then_some(serde_json::Value::Bool(true)),
+        |key| std::env::var(key).ok(),
+        |pref| decide(Os::Linux, Runtime::Native, backend, &desktop, WindowKind::Main, pref, None),
+    );
+    let Frame::Integrated(captions) = decision.frame else { panic!("the saved opt-in draws the title bar") };
+    assert_eq!(captions.layout.left, [Button::Close]);
+    assert_eq!(captions.layout.right, [Button::Maximize, Button::Minimize]);
+    assert_eq!(decision.overridden, None);
+}
+
 /// The main window's install spec hands each link the app opens to the link opener once: Help › Discord reaches it,
 /// and the window integration does not get the same request as well.
 #[test]

@@ -790,7 +790,7 @@ fn main() -> std::process::ExitCode {
     let shell_info = shell_info.caps(caps);
     let (decision, desktop_keeps_frame) = window_frame::startup_titlebar(
         shell_info.backend,
-        cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")),
+        cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")),
         engine_pref,
         |key| std::env::var(key).ok(),
         |pref| decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, pref),

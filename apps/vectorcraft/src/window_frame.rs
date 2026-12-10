@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use craft::host::target::{Os, Runtime, WindowKind};
-use craft::window::policy::{Backend, CaptionFamily, Decision, Desktop, DesktopKind, Frame, TitleBarPref, decide};
+use craft::window::policy::{Backend, CaptionFamily, Decision, DesktopKind, Frame, LayoutWatch, TitleBarPref, decide};
 use craft::window::{Layout, Prefix};
 use serde_json::Value;
 
@@ -44,7 +44,7 @@ pub(crate) fn startup_titlebar(
         if !app_titlebar && desktop_keeps_frame {
             decision.frame = Frame::Native;
         } else if app_titlebar && decision.desktop.kind == DesktopKind::Tiling {
-            decision.frame = opted_into_tiling_frame(backend, &decision.desktop, read_env);
+            decision.frame = opted_into_tiling_frame(backend, &decision, read_env);
         }
     }
     (decision, desktop_keeps_frame)
@@ -52,9 +52,10 @@ pub(crate) fn startup_titlebar(
 
 /// The shared policy only integrates the frame on a tiling desktop when forced. Reuse that
 /// decision for the saved opt-in while preserving the caption settings the normal launch reads.
-fn opted_into_tiling_frame(backend: Backend, desktop: &Desktop, read_env: impl Fn(&str) -> Option<String>) -> Frame {
-    let mut frame = decide(Os::Linux, Runtime::Native, backend, desktop, WindowKind::Main, TitleBarPref::Integrated, Some("app")).frame;
+fn opted_into_tiling_frame(backend: Backend, decision: &Decision, read_env: impl Fn(&str) -> Option<String>) -> Frame {
+    let mut frame = decide(Os::Linux, Runtime::Native, backend, &decision.desktop, WindowKind::Main, TitleBarPref::Integrated, Some("app")).frame;
     if let Frame::Integrated(captions) = &mut frame {
+        captions.layout = LayoutWatch::new(decision).layout().clone();
         let app = Prefix::new("VECTORCRAFT");
         let shared = Prefix::default();
         let env = |app: String, shared: String| read_env(&app).or_else(|| read_env(&shared));
