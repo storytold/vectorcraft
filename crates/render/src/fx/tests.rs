@@ -4608,6 +4608,11 @@ fn an_image_inner_glow_follows_its_visible_pixels() {
         let mut r = Renderer::new();
         r.threads = threads;
         let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert_eq!(img.pixels.len(), 100 * 100 * 4);
+        assert!(
+            img.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "threads {threads}: the glow's alpha mask leaves the opaque canvas intact"
+        );
         for (x, y) in [(31, 50), (40, 31), (45, 50)] {
             assert!(lum(img.pixel(x, y)) < 10, "threads {threads}: no glow on the transparent pixels at ({x}, {y}): {:?}", img.pixel(x, y));
         }
