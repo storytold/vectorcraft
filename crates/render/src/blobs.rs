@@ -22,6 +22,7 @@ pub(crate) fn blob_key(blob: &vectorcraft_doc::ImageBlob) -> (images::ImageKey, 
         plates: 0,
         mip: 0,
         tile: None,
+        stack: 0,
     };
     (key, lut.map(|l| l.0), id.size)
 }

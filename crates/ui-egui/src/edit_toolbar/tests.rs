@@ -391,7 +391,7 @@ fn the_commands_add_move_remove_and_reset_tools() {
     assert_eq!(slots(&app).last().unwrap(), &["artboard"]);
     // Before the first slot, moved out of its group.
     app.run("toolbar.addTool", json!({"tool": "magicWand", "slot": 0})).unwrap();
-    assert_eq!(&slots(&app)[..3], [&["magicWand"][..], &["selection"], &["directSelection", "groupSelection"]]);
+    assert_eq!(&slots(&app)[..3], [&["magicWand"][..], &["selection"], &["directSelection", "groupSelection", "selectByPath"]]);
     assert_eq!(slots(&app)[3], ["lasso", "enclosingLasso", "polygonalLasso"]);
     // After a slot, and into a group (last), moved out of the Rectangle group.
     app.run("toolbar.addTool", json!({"tool": "slice", "slot": 1, "place": "after"})).unwrap();
