@@ -2702,13 +2702,38 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let select_anchor = switch_or(p, "selectAnchor", false, "path.insertAnchor")?;
     let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
         if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
-            let idx = super::draw2::with_anchor_path(d, id, |path| {
-                let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-                if seg >= sp.segment_count() {
-                    return Err(EngineError::Other("no such segment".into()));
+            let kept = if let Some(NodeKind::Text(text)) = d.node_mut(id).map(|n| &mut n.kind) {
+                if let vectorcraft_doc::TextKind::Area { frame } = &text.kind {
+                    let (mut frame, mut corners) = (frame.clone(), text.frame_corners.clone());
+                    let idx = vectorcraft_doc::insert_corner_anchor(&mut frame, &mut corners, si, seg, t);
+                    if idx.is_some() {
+                        let transformed = frame.transformed(text.xf);
+                        let within = transformed.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
+                        if !within {
+                            return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
+                        }
+                        text.kind = vectorcraft_doc::TextKind::Area { frame };
+                        text.frame_corners = corners;
+                        super::typecmd::refresh_bounds(text);
+                    }
+                    idx
+                } else {
+                    None
                 }
-                Ok(sp.insert_anchor(seg, t))
-            })?;
+            } else {
+                None
+            };
+            let idx = if let Some(idx) = kept {
+                idx
+            } else {
+                super::draw2::with_anchor_path(d, id, |path| {
+                    let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+                    if seg >= sp.segment_count() {
+                        return Err(EngineError::Other("no such segment".into()));
+                    }
+                    Ok(sp.insert_anchor(seg, t))
+                })?
+            };
             // Type on a path is selected whole and keeps no direct-selected anchors, as `path.removeAnchor`
             // leaves it: the arrow keys and `path.moveAnchors` move anchors of paths only.
             if select_anchor || !sel.contains(id) {

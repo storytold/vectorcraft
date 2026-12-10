@@ -649,6 +649,19 @@ fn text_frame_radius_can_target_one_corner_and_be_removed() {
 }
 
 #[test]
+fn inserting_on_rounded_area_edge_keeps_other_corners_live() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 20})).unwrap();
+    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 2, "t": 0.5})).unwrap();
+    let st = s.doc().unwrap();
+    let node = st.doc.node(id).unwrap();
+    assert!(text(&s, id).frame_corners.is_some());
+    assert!(LiveCorners::of(node).unwrap().radius(0) > 0.0);
+}
+
+#[test]
 fn converting_rounded_area_through_point_drops_old_frame_corners() {
     let mut s = session();
     let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);

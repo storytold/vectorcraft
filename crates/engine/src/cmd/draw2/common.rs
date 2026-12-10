@@ -316,11 +316,14 @@ pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: imp
     }
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
     let mut path = n.anchor_path().map(std::borrow::Cow::into_owned).ok_or_else(|| EngineError::Other(format!("object {id} is not a path")))?;
+    let old_counts: Vec<_> = path.subpaths.iter().map(|sp| sp.anchors.len()).collect();
     let r = f(&mut path)?;
     let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::NoNode(id)) };
     let is_area = matches!(t.kind, vectorcraft_doc::TextKind::Area { .. });
     if is_area {
-        if path.subpaths.iter().any(|sp| sp.anchors.len() < 3) {
+        if path.subpaths.iter().enumerate().any(|(i, sp)| {
+            sp.anchors.len() < 3 && (sp.anchors.len() < old_counts.get(i).copied().unwrap_or(3) || old_counts.get(i).copied().unwrap_or(3) >= 3)
+        }) {
             return Err(EngineError::Other("An area text frame needs at least three anchors per closed contour.".into()));
         }
         for sp in &mut path.subpaths {
