@@ -494,6 +494,9 @@ fn cmd_ci_archive() -> Result<(), String> {
     let checked = shards::run()?;
     let archived = archived_runs(&checked)?;
     let all = selected(archived_crates(&archived), &selection_skip(), "ci archive");
+    if all.len() < archived_crates(&archived).len() {
+        let _ = WITHOUT_LIBRARY.set(members_without_library(&metadata()?));
+    }
     let lock = rustc_lock::lock_file();
     let built = archive_build(&all, &lock).and_then(|(c, what)| cache_units::run_split(c, &what));
     let _ = std::fs::remove_file(&lock);
@@ -558,6 +561,31 @@ fn selected(crates: Vec<shards::Member>, skip: &[String], what: &str) -> Vec<sha
     kept
 }
 
+/// The ids of the workspace members with no library target, set by `ci archive` when the selection
+/// narrows the build: `cargo test --lib` fails when no selected package has a library, as when a
+/// pull request reaches only xtask. Unset, every crate counts as having one.
+static WITHOUT_LIBRARY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// The ids of the members in `cargo metadata` output `meta` that have no library target.
+fn members_without_library(meta: &serde_json::Value) -> Vec<String> {
+    let library =
+        |t: &serde_json::Value| t["kind"].as_array().into_iter().flatten().any(|k| matches!(k.as_str(), Some("lib" | "rlib" | "proc-macro")));
+    meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| !p["targets"].as_array().into_iter().flatten().any(library))
+        .filter_map(|p| p["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// [`shards::Targets::All`]'s arguments for building `crates`, without `--lib` when none of them has
+/// a library ([`WITHOUT_LIBRARY`]).
+fn all_targets(crates: &[shards::Member]) -> Vec<&'static str> {
+    let none = WITHOUT_LIBRARY.get().is_some_and(|ids| crates.iter().all(|m| ids.contains(&m.id)));
+    shards::Targets::All.args().iter().copied().filter(|a| !(none && *a == "--lib")).collect()
+}
+
 /// The run of each shard, whose tests `ci archive` writes to the shard's archive with one cargo
 /// selection. A shard that makes more than one run is an error.
 fn archived_runs(shards: &[shards::Shard]) -> Result<Vec<&shards::Run>, String> {
@@ -590,11 +618,11 @@ fn archived_crates(runs: &[&shards::Run]) -> Vec<shards::Member> {
 /// `crates` (every shard's), with its compiles going through [`rustc_lock`] and the lock file
 /// `lock`, and its description.
 fn archive_build(crates: &[shards::Member], lock: &Path) -> Result<(Command, String), String> {
-    let all = shards::Targets::All;
+    let targets = all_targets(crates);
     let mut c = cargo();
-    c.arg("test").args(shards::select(crates)).args(all.args()).arg("--no-run");
+    c.arg("test").args(shards::select(crates)).args(&targets).arg("--no-run");
     rustc_lock::locked(&mut c, lock)?;
-    Ok((c, format!("cargo test {} --no-run ({} crates)", all.shown(), crates.len())))
+    Ok((c, format!("cargo test {} --no-run ({} crates)", targets.join(" "), crates.len())))
 }
 
 /// The `cargo nextest archive` command that writes the tests `filter` keeps (a run's
@@ -602,9 +630,9 @@ fn archive_build(crates: &[shards::Member], lock: &Path) -> Result<(Command, Str
 /// over `crates`; and its description.
 fn archive_command(crates: &[shards::Member], filter: &str, file: &Path) -> (Command, String) {
     let mut c = cargo();
-    c.args(["nextest", "archive"]).args(shards::select(crates)).args(shards::Targets::All.args()).arg("-E").arg(filter);
+    c.args(["nextest", "archive"]).args(shards::select(crates)).args(all_targets(crates)).arg("-E").arg(filter);
     c.arg("--archive-file").arg(file);
-    (c, format!("cargo nextest archive {} ({} crates) -E '{filter}' --archive-file {}", shards::Targets::All.shown(), crates.len(), file.display()))
+    (c, format!("cargo nextest archive {} ({} crates) -E '{filter}' --archive-file {}", all_targets(crates).join(" "), crates.len(), file.display()))
 }
 
 /// `cargo xtask ci doctests`: the doctests of the crates whose library tests the shards run, with
@@ -613,8 +641,16 @@ fn cmd_ci_doctests() -> Result<(), String> {
     let shards = shards::assigned()?;
     let runs: Vec<shards::Run> = shards.iter().filter(|s| s.part.is_none_or(|p| p.is_first())).flat_map(|s| s.runs.iter().cloned()).collect();
     let crates = archived_crates(&runs.iter().filter(|r| r.targets != shards::Targets::Integration).collect::<Vec<_>>());
-    // The members the pull request's selection leaves out were not built (`ci archive`).
-    doctest_packages(&selected(crates, &selection_skip(), "ci doctests"))
+    // The members the pull request's selection leaves out were not built (`ci archive`). `cargo test
+    // --doc` fails when no selected package has a library, so a narrowed selection drops those
+    // without one, which have no doctests.
+    let count = crates.len();
+    let mut kept = selected(crates, &selection_skip(), "ci doctests");
+    if kept.len() < count {
+        let without = members_without_library(&metadata()?);
+        kept.retain(|m| !without.contains(&m.id));
+    }
+    doctest_packages(&kept)
 }
 
 /// The `ci` steps that `ci after-archive` runs in the gate's `build` job, whose cache entry keeps
@@ -884,6 +920,13 @@ mod tests {
         assert_eq!(names(selected(crates.clone(), &skip_from(Some("some"), Some("a renamed")), "test")).len(), 3);
         assert_eq!(names(selected(crates.clone(), &skip_from(Some("some"), Some("a b c")), "test")).len(), 3);
         assert_eq!(names(selected(crates, &skip_from(Some("some"), None), "test")).len(), 3);
+    }
+
+    #[test]
+    fn a_build_of_crates_without_a_library_does_not_ask_for_one() {
+        let without = members_without_library(&metadata().unwrap());
+        assert!(without.iter().any(|id| id.contains("/xtask")), "{without:?}");
+        assert!(!without.iter().any(|id| id.contains("/crates/engine")), "{without:?}");
     }
 
     #[test]
