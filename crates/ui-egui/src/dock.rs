@@ -355,6 +355,7 @@ struct StyleSeen {
     selection: vectorcraft_doc::Selection,
     artboards: usize,
     objects: Vec<Option<ObjectStyle>>,
+    target: Option<ObjectStyle>,
     paint: vectorcraft_tools::PaintDefaults,
 }
 
@@ -365,6 +366,7 @@ struct ObjectStyle {
     appearance: vectorcraft_doc::Shared<vectorcraft_doc::Appearance>,
     opacity: f32,
     blend: vectorcraft_color::BlendMode,
+    kind: &'static str,
     text: Option<Box<vectorcraft_doc::TextObject>>,
 }
 
@@ -385,11 +387,13 @@ impl GestureStyle {
                 None => objects.push(None),
             }
         }
+        let target = st.selection.target.and_then(|id| st.doc.node(id)).map(ObjectStyle::of);
         Some(StyleSeen {
             document: st.uid,
             selection: st.selection.clone(),
             artboards: st.doc.artboards.len(),
             objects,
+            target,
             paint: app.session.paint.clone(),
         })
     }
@@ -489,17 +493,22 @@ impl GestureGeometry {
 }
 
 impl ObjectStyle {
-    /// Pushes the style of `node` and of every object inside it, in order: the panels show a group's members' paint.
-    fn of_tree(node: &vectorcraft_doc::Node, out: &mut Vec<Option<ObjectStyle>>) {
-        out.push(Some(ObjectStyle {
+    fn of(node: &vectorcraft_doc::Node) -> Self {
+        Self {
             appearance: node.appearance.clone(),
             opacity: node.opacity,
             blend: node.blend,
+            kind: node.kind_label(),
             text: match &node.kind {
                 vectorcraft_doc::NodeKind::Text(t) => Some(Box::new(Self::unplaced(t))),
                 _ => None,
             },
-        }));
+        }
+    }
+
+    /// Pushes the style of `node` and of every object inside it, in order: the panels show a group's members' paint.
+    fn of_tree(node: &vectorcraft_doc::Node, out: &mut Vec<Option<ObjectStyle>>) {
+        out.push(Some(Self::of(node)));
         for child in node.children().into_iter().flatten() {
             Self::of_tree(child, out);
         }
@@ -958,6 +967,64 @@ mod tests {
         assert_eq!(runs_in_moves(&mut panel, 120.0, 120.0), 0, "frames of the Pencil drag replay the Align panel");
         pointer(&mut panel, PointerKind::Up, 160.0, 140.0);
         assert!(runs_in(&mut panel, 1) > 0, "the drag's end runs the Align panel");
+    }
+
+    #[test]
+    fn a_targeted_layers_opacity_change_during_a_drag_refreshes_the_appearance_panel() {
+        use vectorcraft_tools::PointerKind;
+
+        let mut panel = panel("appearance");
+        let layer = {
+            let mut app = panel.app();
+            let layer = app.session.active().unwrap().doc.layers[0].id;
+            app.run("layer.target", json!({"id": layer.0})).unwrap();
+            app.run("appearance.addFill", json!({})).unwrap();
+            app.run("paint.setFill", json!({"gradient": {"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}})).unwrap();
+            app.select_tool("gradient");
+            layer
+        };
+        runs_in(&mut panel, 10);
+        pointer(&mut panel, PointerKind::Down, 25.0, 30.0);
+        pointer(&mut panel, PointerKind::Drag, 45.0, 35.0);
+        assert!(panel.app().session.interaction_joined_by_tool());
+        panel.app().session.active_mut().unwrap().selection.target = Some(layer);
+        runs_in(&mut panel, 1);
+        assert_eq!(crate::panels::appearance::object_label(&panel.app()), "Layer");
+        {
+            let mut app = panel.app();
+            let st = app.session.active_mut().unwrap();
+            std::sync::Arc::make_mut(&mut st.doc).node_mut(layer).unwrap().opacity = 0.5;
+        }
+        assert!(runs_in(&mut panel, 1) > 0, "the panel redraws when the targeted layer's own opacity changes");
+        assert_eq!(runs_in(&mut panel, 10), 0, "an unchanged preview replays");
+        pointer(&mut panel, PointerKind::Up, 45.0, 35.0);
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "the committed panel settles");
+    }
+
+    #[test]
+    fn a_corner_drag_refreshes_the_live_shape_label_in_both_directions() {
+        use vectorcraft_tools::PointerKind;
+
+        let mut panel = panel("appearance");
+        panel.app().select_tool("directSelection");
+        runs_in(&mut panel, 10);
+        pointer(&mut panel, PointerKind::Down, 50.0, 51.0);
+        pointer(&mut panel, PointerKind::Drag, 45.0, 46.0);
+        assert!(panel.app().session.interaction_joined_by_tool());
+        runs_in(&mut panel, 1);
+        assert!(panel.texts().iter().any(|(text, _)| text == "Rounded Rectangle"));
+        pointer(&mut panel, PointerKind::Drag, 65.0, 66.0);
+        assert_eq!(crate::panels::appearance::object_label(&panel.app()), "Rectangle");
+        assert!(runs_in(&mut panel, 1) > 0, "a sharp preview refreshes the label");
+        assert!(panel.texts().iter().any(|(text, _)| text == "Rectangle"));
+        pointer(&mut panel, PointerKind::Drag, 40.0, 41.0);
+        assert_eq!(crate::panels::appearance::object_label(&panel.app()), "Rounded Rectangle");
+        assert!(runs_in(&mut panel, 1) > 0, "a rounded preview refreshes the label");
+        assert!(panel.texts().iter().any(|(text, _)| text == "Rounded Rectangle"));
+        pointer(&mut panel, PointerKind::Drag, 35.0, 36.0);
+        assert_eq!(runs_in(&mut panel, 1), 0, "a radius change that keeps the kind replays");
+        pointer(&mut panel, PointerKind::Up, 35.0, 36.0);
     }
 
     /// The Selection tool drags the rectangle, in a group with `grouped`, and a fill it takes during the drag shows.
