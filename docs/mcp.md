@@ -8482,7 +8482,7 @@ left out.
 
 ## Symbol libraries
 
-Symbol libraries are read-only sets of symbols: eight generated in code (Basic Shapes, UI Frames, Map Markers,
+Symbol libraries are read-only sets of symbols: nine generated in code (Basic Shapes, UI Frames, Map Markers,
 Inventory Icons, Skill Icons, Weather Icons, Nature Icons with Leaf, Flower, Tree, Mountain and Wave, Media Controls,
 Element Icons with Fire, Water, Earth, Air, Light and Dark), the `.vectorcraft` files in
 the user library folder of the desktop app (User Defined) and the symbols of any document loaded with
