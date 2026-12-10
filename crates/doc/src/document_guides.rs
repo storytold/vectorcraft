@@ -88,7 +88,7 @@ impl Document {
         best.map(|(i, _)| i)
     }
 
-    /// The art that moves with an artboard at `rect`: top-level objects (children of layers and
+    /// The art wholly on an artboard at `rect`: top-level objects (children of layers and
     /// sublayers) lying entirely inside it, with symbol instances measured by their art. Locked and
     /// hidden objects and layers stay put unless `locked_and_hidden` (Selection & Anchor Display ›
     /// Move Locked and Hidden Artwork with Artboard).
@@ -120,35 +120,58 @@ impl Document {
         art
     }
 
-    /// The art that is copied when artboard `index` is duplicated or copied: objects wholly inside
-    /// the artboard (with rounding tolerance), objects within its bleed rectangle, and artwork
-    /// placed on/overlapping this artboard that belongs to it by center or primary overlap
-    /// ([`Document::artboard_for_bounds`]).
-    pub fn art_for_artboard_copy(&self, index: usize, locked_and_hidden: bool) -> Vec<NodeId> {
-        let Some(rect) = self.artboards.get(index).map(|a| a.rect) else { return vec![] };
+    /// Does artboard `index` take an object with geometric bounds `b` along when it moves, is
+    /// copied, cut or scaled? It does when the object lies wholly inside it (edges included, with
+    /// a millionth of a point for rounding), when it lies within the artboard's bleed and no other
+    /// artboard owns it, and when it overlaps the artboard and the artboard owns it by its center
+    /// or its largest overlap ([`Document::artboard_for_bounds`], #4479). A clip group is measured
+    /// by its clipping path. False for an index with no artboard.
+    pub fn artboard_takes(&self, index: usize, b: Rect) -> bool {
+        let Some(rect) = self.artboards.get(index).map(|a| a.rect) else { return false };
+        // 1. Wholly inside the artboard.
+        if Self::artboard_contains_bounds(rect, b) {
+            return true;
+        }
+        // 2. Within the artboard's bleed rectangle, when the document has a bleed.
+        if self.artboard_bleed_contains_bounds(rect, b) {
+            return self.artboard_for_bounds(b).is_none_or(|owner| owner == index);
+        }
+        // 3. Overlapping the artboard, which owns it.
         let r = rect.inflate(1e-6, 1e-6);
-        let on_copy = |b: Rect| -> bool {
-            // 1. Wholly inside the artboard (edges included, with tolerance).
-            if b.x0 >= r.x0 && b.y0 >= r.y0 && b.x1 <= r.x1 && b.y1 <= r.y1 {
-                return true;
-            }
-            // 2. Within the artboard's bleed rectangle (if document setup specifies bleed).
-            if self.setup.has_bleed() {
-                let br = self.setup.bleed_rect(rect).inflate(1e-6, 1e-6);
-                if b.x0 >= br.x0 && b.y0 >= br.y0 && b.x1 <= br.x1 && b.y1 <= br.y1 {
-                    return self.artboard_for_bounds(b).is_none_or(|owner| owner == index);
-                }
-            }
-            // 3. Artwork that intersects this artboard and belongs to it (#4479).
-            let inter_x0 = b.x0.max(r.x0);
-            let inter_y0 = b.y0.max(r.y0);
-            let inter_x1 = b.x1.min(r.x1);
-            let inter_y1 = b.y1.min(r.y1);
-            if inter_x1 < inter_x0 || inter_y1 < inter_y0 {
-                return false;
-            }
-            self.artboard_for_bounds(b) == Some(index)
-        };
+        if b.x1.min(r.x1) < b.x0.max(r.x0) || b.y1.min(r.y1) < b.y0.max(r.y0) {
+            return false;
+        }
+        self.artboard_for_bounds(b) == Some(index)
+    }
+
+    fn artboard_contains_bounds(rect: Rect, b: Rect) -> bool {
+        let r = rect.inflate(1e-6, 1e-6);
+        b.x0 >= r.x0 && b.y0 >= r.y0 && b.x1 <= r.x1 && b.y1 <= r.y1
+    }
+
+    fn artboard_bleed_contains_bounds(&self, rect: Rect, b: Rect) -> bool {
+        self.setup.has_bleed() && Self::artboard_contains_bounds(self.setup.bleed_rect(rect), b)
+    }
+
+    /// The one artboard that takes an object with bounds `b` along when artboards move together
+    /// (Rearrange). First use [`Document::artboard_for_bounds`]. If it finds no owner, use the
+    /// first artboard that contains the bounds within its rectangle or bleed, with the same edge
+    /// tolerance as [`Document::artboard_takes`]. Return `None` when neither search finds a match.
+    pub fn artboard_owning(&self, b: Rect) -> Option<usize> {
+        self.artboard_for_bounds(b).or_else(|| {
+            self.artboards.iter().position(|a| Self::artboard_contains_bounds(a.rect, b) || self.artboard_bleed_contains_bounds(a.rect, b))
+        })
+    }
+
+    /// The art that goes with artboard `index` when it is duplicated or copied: the top-level
+    /// objects (children of layers and sublayers) it takes ([`Document::artboard_takes`]), with
+    /// symbol instances measured by their art. Locked and hidden objects and layers stay unless
+    /// `locked_and_hidden`.
+    pub fn art_with_artboard(&self, index: usize, locked_and_hidden: bool) -> Vec<NodeId> {
+        if index >= self.artboards.len() {
+            return vec![];
+        }
+        let on_copy = |b: Rect| self.artboard_takes(index, b);
         fn collect(n: &Node, s: &SymbolBoxes, on: &dyn Fn(Rect) -> bool, all: bool, out: &mut Vec<NodeId>) {
             for c in n.children().into_iter().flatten().filter(|c| c.rides_with_artboard(all)) {
                 if c.is_layer() {
@@ -249,12 +272,11 @@ impl Document {
         self.layers.iter().any(|l| has(l, symbols, rect, exact))
     }
 
-    /// The art that moves, scales or is cut with artboard `index`: [`Document::art_on_artboard`]
-    /// without the objects on another locked artboard, which stay unless `locked_and_hidden`, as
-    /// locked art does.
+    /// The art that moves, scales or is cut with artboard `index`: [`Document::art_with_artboard`],
+    /// the art partly on it included, without the objects on another locked artboard, which stay
+    /// unless `locked_and_hidden`, as locked art does.
     pub fn art_moving_with(&self, index: usize, locked_and_hidden: bool) -> Vec<NodeId> {
-        let Some(rect) = self.artboards.get(index).map(|a| a.rect) else { return vec![] };
-        let mut art = self.art_on_artboard(rect, locked_and_hidden);
+        let mut art = self.art_with_artboard(index, locked_and_hidden);
         let locks = self.locked_artboards_except(index);
         if !locked_and_hidden && !locks.is_empty() {
             art.retain(|id| !self.node(*id).is_some_and(|n| locks.holds(n)));

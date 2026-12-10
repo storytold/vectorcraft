@@ -273,6 +273,8 @@ fn a_silhouette_without_media_or_that_never_gets_ready_sends_no_program() {
     let busy = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo3), &program, &control);
     assert!(matches!(busy, Err(SendError::NotReady)), "{busy:?}");
     assert_eq!(port.count(&Event::Read), READY_POLLS as usize);
+    assert!(!port.writes().is_empty(), "the busy port must receive INIT");
+    assert_eq!(port.writes()[0], INIT);
     assert!(port.writes().iter().all(|w| *w == INIT || *w == STATUS));
 }
 
@@ -313,9 +315,37 @@ fn a_cancel_stops_between_pieces_and_closes_the_port() {
 }
 
 #[test]
+fn a_cancel_while_the_port_opens_writes_nothing_and_closes_it() {
+    let control = Control::default();
+    let mut port = Mock::answering(&[READY]);
+    let sent = send(
+        || {
+            control.cancel();
+            Ok(&mut port)
+        },
+        Language::Silhouette(Generation::Cameo4),
+        &marked(None),
+        &control,
+    );
+    assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
+    assert!(port.writes().is_empty(), "{:?}", port.events);
+    assert_eq!(port.events.last(), Some(&Event::Closed));
+}
+
+#[test]
 fn an_empty_program_is_refused() {
     let mut port = Mock::default();
-    let sent = send(|| Ok(&mut port), Language::Hpgl, &Program::default(), &Control::default());
+    let mut opened = false;
+    let sent = send(
+        || {
+            opened = true;
+            Ok(&mut port)
+        },
+        Language::Hpgl,
+        &Program::default(),
+        &Control::default(),
+    );
     assert!(matches!(sent, Err(SendError::Empty)));
+    assert!(!opened);
     assert!(port.events.is_empty());
 }

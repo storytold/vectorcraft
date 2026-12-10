@@ -122,11 +122,18 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
 
 /// A key bound only to commands that can't run now (`FrameOutput::dimmed`) does what production's key did, its menu
 /// item's action, which says why it can't run or does nothing; nothing while a dialog or a text field has the keys or the
-/// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode).
+/// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode). A focused control that types
+/// no text (a document tab, a button) and an icon column's flyout leave the key to the window, as nothing focused does.
 pub(crate) fn run_dimmed(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
-    if !app.any_dialog_open() && !ctx.egui_wants_keyboard_input() && crate::menus::model::gate_lets(app, &fired.command) {
+    if !app.dialog_has_keys() && !text_has_keys(app, ctx) && crate::menus::model::gate_lets(app, &fired.command) {
         run_fired(app, ctx, fired);
     }
+}
+
+/// Whether a text field of the key window or the Type tool has the keys. Focus on a control that types no text (a
+/// document tab, a button, a checkbox) does not count.
+pub(crate) fn text_has_keys(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    WindowHost::of(ctx).typing() || app.session.tool_wants_text()
 }
 
 /// The engine's id of a framework edit command that no focused part took: Select All and Delete. Cut, Copy, Paste,
@@ -169,7 +176,9 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else ends
-/// the first thing on: pattern editing, isolation, Global Edit, a rotated view or a full screen mode.
+/// the first thing on: pattern editing, isolation, Global Edit, a rotated view or a full screen mode. With Escape
+/// Deselects on, a plain Escape that ends none of these deselects, unless a path is being drawn or a tool's gesture
+/// is running.
 pub(crate) fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // Cancel reads the same in either reading direction.
     if !keys::with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) {
@@ -220,7 +229,24 @@ fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
         // An Escape that has nothing else to end resets a rotated view. A modified Escape does not leave a full
         // screen mode, so it resets the view there.
         let _ = app.run("view.rotateReset", json!({}));
+    } else if app.session.prefs.escape_deselects
+        && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none())
+        && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released())
+        && !app.session.tool_busy()
+        && !app.session.tool_ends_on_escape(app.view_info())
+        && app.session.active().is_some_and(|d| something_to_deselect(&d.selection))
+    {
+        // Escape Deselects: a plain Escape with nothing else to end deselects. A path being drawn or a tool's
+        // gesture that reaches here (an Escape from a floating panel's window) keeps the selection. With nothing
+        // selected it runs nothing.
+        let _ = app.run("select.none", json!({}));
     }
+}
+
+/// Does `select.none` change `selection`: are objects, ruler guides or slices selected, or an object or layer
+/// targeted (an empty layer's target selects no art)?
+fn something_to_deselect(selection: &vectorcraft_doc::Selection) -> bool {
+    selection.has_objects_or_guides() || !selection.slices.is_empty() || selection.target.is_some()
 }
 
 /// An arrow nudge of the window or of a tool that left it. `direction` points the way of the arrow. In
