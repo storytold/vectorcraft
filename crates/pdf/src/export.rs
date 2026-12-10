@@ -39,8 +39,8 @@ mod paint;
 mod text;
 mod writer;
 
+pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
 pub(crate) use entry::{RgbInCmyk, leaving_out_undecodable};
-pub use entry::{check_page_sizes, export, export_with_report, page_areas};
 #[cfg(test)]
 use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
