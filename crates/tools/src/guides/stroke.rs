@@ -137,8 +137,15 @@ impl StrokeTargets {
     pub(super) fn move_contact(&self, held: Point, r: Rect, tol: f64) -> Option<(Vec2, Point, PathSeg)> {
         let c = r.center();
         let points = [
-            held, Point::new(r.x0, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1),
-            Point::new(c.x, r.y0), Point::new(c.x, r.y1), Point::new(r.x0, c.y), Point::new(r.x1, c.y),
+            held,
+            Point::new(r.x0, r.y0),
+            Point::new(r.x0, r.y1),
+            Point::new(r.x1, r.y0),
+            Point::new(r.x1, r.y1),
+            Point::new(c.x, r.y0),
+            Point::new(c.x, r.y1),
+            Point::new(r.x0, c.y),
+            Point::new(r.x1, c.y),
         ];
         let points = points.into_iter().filter_map(|p| self.nearest_on_segment(p, tol).map(|(q, seg)| (q - p, q, seg)));
         let ends = self.segments.iter().filter(|(bounds, _)| overlaps(*bounds, r.inflate(tol, tol))).flat_map(|(_, seg)| {
@@ -167,12 +174,21 @@ fn bounded(path: &BezPath) -> bool {
 }
 
 fn eligible(s: &StrokeLayer) -> bool {
-    s.visible && s.opacity > 0.0 && !s.paint.is_none() && s.width > 0.0 && s.width <= 4096.0
-        && s.miter_limit.is_finite() && s.miter_limit <= 64.0
-        && s.brush.is_none() && s.dash.is_none()
-        && s.start_arrow.is_none() && s.end_arrow.is_none() && s.effects.is_empty()
+    s.visible
+        && s.opacity > 0.0
+        && !s.paint.is_none()
+        && s.width > 0.0
+        && s.width <= 4096.0
+        && s.miter_limit.is_finite()
+        && s.miter_limit <= 64.0
+        && s.brush.is_none()
+        && s.dash.is_none()
+        && s.start_arrow.is_none()
+        && s.end_arrow.is_none()
+        && s.effects.is_empty()
         && s.profile.as_ref().is_none_or(|p| {
-            p.points.len() <= 8 && p.points.iter().all(|&(t, l, r)| (0.0..=1.0).contains(&t) && (0.0..=32.0).contains(&l) && (0.0..=32.0).contains(&r))
+            p.points.len() <= 8
+                && p.points.iter().all(|&(t, l, r)| (0.0..=1.0).contains(&t) && (0.0..=32.0).contains(&l) && (0.0..=32.0).contains(&r))
         })
 }
 
@@ -217,14 +233,15 @@ fn boundary(path: &PathData, rule: FillRule, line: &BezPath, band: &BezPath, ali
     let inputs = [(&band, FillRule::NonZero), (path, rule)];
     vectorcraft_pathops::try_boolean_n(&inputs[..if aligned { 2 } else { 1 }], |inside| {
         inside.contains(&0) && (!aligned || (align == StrokeAlign::Inside) == inside.contains(&1))
-    }).ok()
+    })
+    .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guides::{DrawSnap, Targets};
     use crate::ToolContext;
+    use crate::guides::{DrawSnap, Targets};
     use crate::testutil::{cx, doc_with_rect, paint};
     use vectorcraft_doc::{Appearance, Selection, WidthProfile};
 

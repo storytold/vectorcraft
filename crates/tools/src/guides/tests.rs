@@ -1255,11 +1255,7 @@ fn drawn_points_snap_to_rendered_stroke_edges_only_when_enabled() {
 
     let (mut doc, path) = doc_with_rect();
     let (selection, paint) = (Selection::default(), paint());
-    for (align, edges) in [
-        (StrokeAlign::Center, [95.0, 105.0]),
-        (StrokeAlign::Inside, [110.0, 100.0]),
-        (StrokeAlign::Outside, [90.0, 100.0]),
-    ] {
+    for (align, edges) in [(StrokeAlign::Center, [95.0, 105.0]), (StrokeAlign::Inside, [110.0, 100.0]), (StrokeAlign::Outside, [90.0, 100.0])] {
         let stroke = doc.node_mut(path).unwrap().appearance.stroke_mut().unwrap();
         stroke.width = 10.0;
         stroke.align = align;
