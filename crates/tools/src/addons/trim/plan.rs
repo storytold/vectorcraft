@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use craft_geom::kurbo::{Line, PathSeg};
 use craft_geom::{PathData, Point, Rect, SubPath, hit};
+use craft_pathops::addons::pathtools as pt;
 use vectorcraft_doc::{Document, NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools as pt;
 
 /// What picks the stretches to remove.
 #[derive(Clone, Debug, PartialEq)]

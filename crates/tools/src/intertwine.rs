@@ -17,12 +17,12 @@
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, Rect, SubPath, shapes};
+use craft_pathops as po;
 use kurbo::BezPath;
 use serde_json::{Value, json};
 use vectorcraft_doc::intertwine::tier_at;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_effects as effects;
-use vectorcraft_pathops as po;
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 

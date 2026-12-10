@@ -186,7 +186,7 @@ fn intersect_regions(a: &[Region], b: &[Region]) -> Vec<Region> {
     let paths: Vec<craft_geom::PathData> = a.iter().chain(b).map(|(bp, _)| craft_geom::PathData::from_bezpath(bp)).collect();
     let inputs: Vec<(&craft_geom::PathData, craft_geom::FillRule)> = paths.iter().zip(a.iter().chain(b)).map(|(p, (_, rule))| (p, *rule)).collect();
     let split = a.len();
-    let both = vectorcraft_pathops::boolean_n(&inputs, |inside| inside.iter().any(|i| *i < split) && inside.iter().any(|i| *i >= split));
+    let both = craft_pathops::boolean_n(&inputs, |inside| inside.iter().any(|i| *i < split) && inside.iter().any(|i| *i >= split));
     if both.subpaths.is_empty() { vec![] } else { vec![(both.to_bezpath(), craft_geom::FillRule::NonZero)] }
 }
 
@@ -731,13 +731,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
                             continue;
                         }
                         *budget -= segments;
-                        let region = vectorcraft_pathops::outline_stroke(
-                            p,
-                            half * 2.0,
-                            vectorcraft_pathops::Cap::Round,
-                            vectorcraft_pathops::Join::Round,
-                            10.0,
-                        );
+                        let region = craft_pathops::outline_stroke(p, half * 2.0, craft_pathops::Cap::Round, craft_pathops::Join::Round, 10.0);
                         if !region.subpaths.is_empty() {
                             out.push((region.to_bezpath(), craft_geom::FillRule::NonZero));
                         }

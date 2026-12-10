@@ -886,7 +886,7 @@ fn encloses(outline: &kurbo::BezPath) -> bool {
         let counts = |area: f64| area > 0.0 && area > floor;
         counts(kurbo::Shape::area(&sub).abs())
             || (!collinear(&sub)
-                && vectorcraft_pathops::try_area(&craft_geom::PathData::from_bezpath(&sub), craft_geom::FillRule::NonZero).is_ok_and(counts))
+                && craft_pathops::try_area(&craft_geom::PathData::from_bezpath(&sub), craft_geom::FillRule::NonZero).is_ok_and(counts))
     })
 }
 
@@ -917,7 +917,7 @@ fn fills(outline: &kurbo::BezPath, rule: craft_geom::FillRule) -> bool {
     if !encloses(outline) {
         return false;
     }
-    match vectorcraft_pathops::try_area(&craft_geom::PathData::from_bezpath(outline), rule) {
+    match craft_pathops::try_area(&craft_geom::PathData::from_bezpath(outline), rule) {
         Ok(area) => area > 0.0,
         Err(_) => true,
     }
