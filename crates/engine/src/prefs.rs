@@ -108,6 +108,11 @@ pub struct Prefs {
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
+    /// General › Alt Key Selects the Menu Bar (on by default; Windows and Linux): a lone Alt press
+    /// gives the window's menu bar the keyboard and Alt with a letter opens its menu. Off, F10 and
+    /// clicks still reach the menus, and a shortcut bound to Alt with a letter still runs. A
+    /// preferences file without the key reads as on.
+    pub alt_selects_menu_bar: bool,
     /// A horizontal drag on a numeric field or its label steps its value (#400).
     pub scrub_numeric_fields: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
@@ -613,6 +618,7 @@ impl Default for Prefs {
             scale_strokes: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
+            alt_selects_menu_bar: true,
             scrub_numeric_fields: true,
             trackpad_rotate_view: true,
             hold_tool_keys: true,
