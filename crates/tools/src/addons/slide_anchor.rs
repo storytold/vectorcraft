@@ -5,9 +5,9 @@
 //! slide.
 
 use craft_geom::{Point, SubPath};
+use craft_pathops::addons::pathtools::{slide_stops, slide_t_at};
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools::{slide_stops, slide_t_at};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 

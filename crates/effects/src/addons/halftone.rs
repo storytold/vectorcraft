@@ -17,10 +17,10 @@ use std::sync::{Arc, OnceLock};
 
 use craft_geom::hit::fill_contains;
 use craft_geom::{Affine, BezPath, CubicBez, FillRule, PathData, Point, Rect, shapes};
+use craft_pathops::{self as po, BoolOp};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_pathops::{self as po, BoolOp};
 
 use crate::catalog::{EffectInfo, Lengths};
 use crate::util::{flag, num, text};
