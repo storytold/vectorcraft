@@ -101,6 +101,11 @@ pub struct GradientUi {
     /// `paint.editGradient` sorts the stops, so the gradient shown mid-gesture is the last preview
     /// re-sorted: the editor's tags name stops of this one.
     pub(crate) begun: Option<Vec<GradientStop>>,
+    /// The editor's stops the open gesture last previewed, tagged against `begun`. The slider gives
+    /// them back to the editor while the gradient still shows that preview: stops tagged afresh
+    /// from the previewed gradient differ from them after an Alt copy (two stops with one tag), and
+    /// the editor would take the difference for a change by the app and cancel the gesture.
+    pub(crate) previewed: Option<GradientStops>,
     /// The Location field's open gesture on the selected stop (a scrub or steps), from its `Begin` until its
     /// `Commit` or `Cancel`, or until the end of another edit's preview it joined. When its recorded interaction is
     /// no longer open, the record stays retired to discard the gesture's remaining events.
@@ -110,10 +115,6 @@ pub struct GradientUi {
     /// A Location gesture's stop was lost in another edit's preview it joined and the selection was cleared: the stop
     /// selected when it began, selected again if that preview is canceled or undone.
     pub(crate) location_restore: Option<LocationRestore>,
-    /// Counts the stop popovers the slider's color requests opened. The slider is drawn under this number, so the
-    /// color popover the framework's editor opens with each request starts closed in the next pass and only the stop
-    /// popover stays.
-    pub(crate) slider_generation: u64,
 }
 
 /// The selection a Location gesture cleared in a joined preview, and the preview whose rollback restores it.
@@ -1394,6 +1395,17 @@ fn editor_stops(g: &GradientPaint) -> GradientStops {
     GradientStops::new(stops.map(|(s, tag)| ColorStop::new(s.offset, srgba(&s.color, s.opacity)).with_midpoint(s.midpoint).with_tag(tag)).collect())
 }
 
+/// The stops the slider gives the editor: `previewed`, the open gesture's last preview with the
+/// tags the editor gave it, while `g` still shows that preview; else `g`'s stops tagged afresh.
+fn given_stops(g: &GradientPaint, previewed: Option<&GradientStops>) -> GradientStops {
+    let untagged = |s: &GradientStops| s.color.iter().map(|c| c.with_tag(0)).collect::<Vec<_>>();
+    let now = editor_stops(g);
+    match previewed {
+        Some(p) if p.opacity == now.opacity && untagged(p) == untagged(&now) => p.clone(),
+        _ => now,
+    }
+}
+
 /// The app's stops for the editor's `s`, read by the tags [`editor_stops`] gave `base` (a stop of
 /// gradient `g`'s stops when the gesture began, else of its stops now). A tagged stop keeps its
 /// source's colour, model, swatch link and tint, and takes the editor's location, opacity and
@@ -1441,18 +1453,15 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     };
     let mut shared = selected;
     let midpoints = midpoint_selectable(app);
-    let out = ui
-        .push_id(app.ui.gradient_panel.slider_generation, |ui| {
-            GradientEditor::new(tl!("Gradient"), Bind::given(editor_stops(g)))
-                .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
-                .fields(false)
-                .midpoints(midpoints)
-                .sampler(&sampler)
-                .shared_selection(Bind::bound(&mut shared))
-                .drop_target::<PanelDrag>()
-                .show(ui)
-        })
-        .inner;
+    let given = given_stops(g, app.ui.gradient_panel.previewed.as_ref());
+    let out = GradientEditor::new(tl!("Gradient"), Bind::given(given))
+        .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
+        .fields(false)
+        .midpoints(midpoints)
+        .sampler(&sampler)
+        .shared_selection(Bind::bound(&mut shared))
+        .drop_target::<PanelDrag>()
+        .show(ui);
     let events = &out.edit.events;
     if !is_grad {
         // The slider shows the default gradient: an edit of it applies a gradient first.
@@ -1467,9 +1476,11 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     apply_edits(app, &out.edit, EditPath::Preview, |app, s: &GradientStops, phase| {
         let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
         set_stops_keeping_models(app, &app_stops(&g.gradient, &base, s), None, phase);
+        app.ui.gradient_panel.previewed = (phase == Live::Dragging).then(|| s.clone());
     });
     if matches!(events.last(), Some(EditEvent::Commit { .. } | EditEvent::Cancel { .. } | EditEvent::Set { .. })) {
         app.ui.gradient_panel.begun = None;
+        app.ui.gradient_panel.previewed = None;
     }
     // A selection made mid-gesture lands with the gesture's commit, as the stops do.
     if out.selected != selected && (events.is_empty() || events.committed().is_some()) {
@@ -1486,9 +1497,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         }
     }
     if let Some(request) = &out.color_requested {
-        // The editor also opens its own color popover on the request (with its fields off, it does so whether or not
-        // `color_popover` is set), and the panel does not apply that popover's colors: a new generation drops it.
-        app.ui.gradient_panel.slider_generation += 1;
+        // Without `color_popover` the editor opens no color popover of its own, so the stop popover is the only one.
         open_popover(app, request.index, request.rect.unwrap_or(out.edit.response.rect));
     }
     // A colour swatch dropped on the slider: a global or spot colour (or a tint of one) stays linked,

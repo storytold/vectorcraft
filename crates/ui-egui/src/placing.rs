@@ -38,9 +38,9 @@ struct Paste {
     /// The paste command and its params.
     id: String,
     params: Value,
-    /// What it pastes (`None`: a bitmap the host converts couldn't be converted, or the paste
-    /// waited behind another one without a bitmap of its own, and it takes the internal clipboard
-    /// as it was when the paste started, as at once).
+    /// What it pastes (`None`: the paste waited behind another one without a bitmap of its own, or
+    /// the clipboard turned out to hold the copy made here, and it takes the internal clipboard as
+    /// it was when the paste started, as at once).
     pasted: Option<Pasted>,
     /// The view's center when the paste started, which the pasted objects are centered on.
     center: Option<[f64; 2]>,
@@ -154,6 +154,9 @@ enum Pasted {
     Image(&'static str, Result<ImageRead, String>),
     /// Another flavour: the text that names the picture, when the picture couldn't be made.
     Flavour(Flavour),
+    /// Another app's copy that couldn't be read, and why: nothing is pasted, the internal
+    /// clipboard included.
+    Unreadable(String),
 }
 
 /// Files being read for Place.
@@ -419,14 +422,15 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
     let clipboard = app.session.clipboard.clone();
     let (id, params) = (id.to_string(), p.clone());
     let started = spawn_labeled(app, "clipboard".into(), "Pasting".into(), false, Some(chain), move || {
-        let pasted = make.and_then(|m| m()).map(|f| {
-            if crate::sysclip::imports_as_image(f.mime) {
+        let pasted = match make.map(|m| m()) {
+            None | Some(Ok(None)) => None,
+            Some(Err(e)) => Some(Pasted::Unreadable(e)),
+            Some(Ok(Some(f))) if crate::sysclip::imports_as_image(f.mime) => {
                 let (mime, read) = crate::sysclip::read_bitmap(f);
-                Pasted::Image(mime, read)
-            } else {
-                Pasted::Flavour(f)
+                Some(Pasted::Image(mime, read))
             }
-        });
+            Some(Ok(Some(f))) => Some(Pasted::Flavour(f)),
+        };
         Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, clipboard })))
     })?;
     if joins.is_none() {
@@ -573,7 +577,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
     if p.paste {
         let error = match &r {
             Ok(Read::Paste(paste)) => match &paste.pasted {
-                Some(Pasted::Image(_, Err(e))) => Some(e.as_str()),
+                Some(Pasted::Image(_, Err(e)) | Pasted::Unreadable(e)) => Some(e.as_str()),
                 _ => None,
             },
             Err(e) => Some(e.as_str()),
@@ -684,6 +688,8 @@ fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     let adopted = match paste.pasted {
         Some(Pasted::Image(mime, read)) => app.adopt_image_read(mime, paste.center, read),
         Some(Pasted::Flavour(f)) => app.adopt_flavour(&f, paste.center),
+        // [`finish`] reports it before this runs.
+        Some(Pasted::Unreadable(e)) => Err(format!("Couldn't paste from the clipboard: {e}")),
         None => {
             app.session.clipboard = paste.clipboard;
             Ok(())
