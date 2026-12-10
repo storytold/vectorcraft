@@ -613,6 +613,25 @@ fn set_length_refuses_a_partial_anchor_selection() {
     assert_eq!(s.selection_length(&[id]), Some(80.0));
 }
 
+/// A `length` far past what the scale factor would keep inside [`vectorcraft_engine::MAX_COORD`]
+/// is rejected like any other edit that would push geometry out of range ([`Session::edit`]'s
+/// `doc_sane` check, shared by every command): the drawing and the undo history are left exactly as
+/// they were, not just the field left unset (#1277 review).
+#[test]
+fn set_length_rejects_a_length_that_would_leave_the_drawing_area() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    assert_eq!(s.selection_length(&[a]), Some(40.0));
+    let undo = s.doc().unwrap().history.undo.len();
+    // A scale factor of 2.5e7 (length / 40) moves the 10x10 square's corners far past MAX_COORD
+    // (4.0e6): the edit is rejected before it reaches the document.
+    assert!(s.execute("object.setLength", &json!({"length": 1.0e9})).is_err());
+    assert_eq!(s.selection_length(&[a]), Some(40.0));
+    let st = s.doc().unwrap();
+    assert_eq!(st.history.undo.len(), undo);
+    assert_eq!(st.doc.node(a).unwrap().geometric_bounds().unwrap().width(), 10.0);
+}
+
 #[test]
 fn copy_paste_front_back() {
     let mut s = session();
