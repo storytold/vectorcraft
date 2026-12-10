@@ -532,6 +532,7 @@ impl Session {
             }
         }
         let active = self.active().is_some_and(|d| d.uid == uid);
+        let smart_pen_drag = active && it.tool && self.tool_id() == vectorcraft_tools::addons::smart_pen::ID;
         let gradient_marks = self.gradient_marks();
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
@@ -576,6 +577,16 @@ impl Session {
         // The drag's anchors and segments are numbered in the paths it began on. When the command
         // changed one of those paths in more than a move, the numbers can name other points, and
         // the drag ends without a step.
+        if smart_pen_drag
+            && let Some((cmd, params)) = self.sampled_preview.as_ref().or(it.preview.as_ref())
+            && indexed_type_path_changed(cmd, params, &it.doc, &st.doc)
+        {
+            self.sampled_preview = None;
+            if let Err(e) = self.drop_tool_press(self.last_view) {
+                self.note_settled_warning(&e.to_string());
+            }
+            return;
+        }
         if renumbered(&it.selection, &it.doc, &st.doc) {
             self.clear_deferred_overlay_cache();
             return;
@@ -1137,6 +1148,18 @@ fn drag_targets(params: &mut Value, began: &Document, doc: &Document) -> bool {
     let (was, now) = (began.editable(), doc.editable());
     ids.retain(|v| v.as_u64().map(vectorcraft_doc::NodeId).is_none_or(|id| doc.node(id).is_some() && (now(id) || !was(id))));
     !ids.is_empty()
+}
+
+/// Smart Pen edits a selected type-on-path object as a whole, but its handle preview names an
+/// anchor by index. Check that explicit owner even though there is no partial anchor selection.
+fn indexed_type_path_changed(cmd: &str, params: &Value, began: &Document, doc: &Document) -> bool {
+    if cmd != "path.setHandle" {
+        return false;
+    }
+    let Some(id) = params.get("id").and_then(Value::as_u64).map(vectorcraft_doc::NodeId) else { return false };
+    let Some(was) = began.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_))).and_then(|n| n.anchor_path()) else { return false };
+    let now = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_))).and_then(|n| n.anchor_path());
+    now.is_none_or(|now| !moved_whole(&was.subpaths, &now.subpaths))
 }
 
 /// Whether a path with anchors or segments in `selection` is other in `doc` than in `began`, the

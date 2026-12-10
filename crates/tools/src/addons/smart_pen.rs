@@ -108,6 +108,8 @@ enum Target {
         ai: usize,
         at: Point,
         out: bool,
+        /// The constrained handle position, even when Real-time Drawing defers the document edit.
+        pending: Option<Point>,
     },
     /// A handle of a selected anchor at `anchor`, the handle at `h`.
     Handle {
@@ -163,7 +165,7 @@ fn type_path_anchor(cx: &ToolContext, p: Point) -> Option<Target> {
     let at = subpath.anchors.get(ai)?.p;
     let out = subpath.has_segment(ai, true);
     // An open path's last anchor has only an incoming handle that can curve the baseline.
-    (out || subpath.has_segment(ai, false)).then_some(Target::TypePathAnchor { id, si, ai, at, out })
+    (out || subpath.has_segment(ai, false)).then_some(Target::TypePathAnchor { id, si, ai, at, out, pending: None })
 }
 
 impl SmartPenTool {
@@ -400,8 +402,9 @@ impl SmartPenTool {
                 let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": "out", "x": h.x, "y": h.y});
                 ("Move Direction Handle", Action::Preview("path.setHandle".into(), params))
             }
-            Target::TypePathAnchor { id, si, ai, at, out } => {
+            Target::TypePathAnchor { id, si, ai, at, out, .. } => {
                 let h = Self::handle_to(cx, at, ev.pos, at, shift, false);
+                pr.what = Target::TypePathAnchor { id, si, ai, at, out, pending: Some(h) };
                 let which = if out { "out" } else { "in" };
                 let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": which, "x": h.x, "y": h.y});
                 ("Move Direction Handle", Action::Preview("path.setHandle".into(), params))
@@ -603,12 +606,11 @@ impl Tool for SmartPenTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
-        if let Some(Press { what: Target::TypePathAnchor { id, si, ai, out, .. }, begun: true, .. }) = self.press.as_ref()
+        if let Some(Press { what: Target::TypePathAnchor { id, si, ai, pending: Some(handle), .. }, .. }) = self.press.as_ref()
             && let Some(path) = cx.doc.node(*id).filter(|n| crate::select::is_path_type(n)).and_then(|n| n.anchor_path())
             && let Some(anchor) = path.subpaths.get(*si).and_then(|s| s.anchors.get(*ai))
         {
-            let handle = if *out { anchor.h_out } else { anchor.h_in };
-            draw_type_path_handles(&mut o, cx.doc.layer_color(*id), anchor.p, [handle]);
+            draw_type_path_handles(&mut o, cx.doc.layer_color(*id), anchor.p, [*handle]);
         }
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.press.is_none()

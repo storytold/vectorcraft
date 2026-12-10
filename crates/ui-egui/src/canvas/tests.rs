@@ -502,6 +502,76 @@ fn smart_pen_alt_drag_pulls_type_path_handles_without_taking_over_other_gestures
     assert_eq!(plain_path(&app), plain_initial);
 }
 
+#[test]
+fn smart_pen_type_path_drag_keeps_deferred_feedback_and_drops_renumbered_handles() {
+    use vectorcraft_doc::NodeId;
+
+    for (real_time, insertion) in [(false, None), (true, Some(false)), (true, Some(true)), (false, Some(true))] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let path = app.run("path.create", json!({"d": "M110 155 L280 155"})).unwrap()["id"].as_u64().unwrap();
+        let id = app.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Path text", "at": [144, 155]})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let other = app.run("path.create", json!({"d": "M110 245 L280 245"})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session.prefs.real_time_drawing = real_time;
+        app.select_tool("smartPen");
+
+        let view = app.view_info();
+        let state = |app: &VectorcraftApp| {
+            let st = app.session.active().unwrap();
+            (st.doc.node(NodeId(id)).unwrap().anchor_path().unwrap().into_owned(), st.history.undo.len())
+        };
+        let initial = state(&app);
+        let from = initial.0.subpaths[0].anchors[1].p;
+        let to = from + craft_geom::Vec2::new(-45.0, -8.0);
+        let constrained = from + craft_geom::Vec2::new(-from.distance(to), 0.0);
+        let event = |app: &mut VectorcraftApp, kind, pos| {
+            dispatch(
+                app,
+                &PointerEvent { kind, pos, mods: Mods { alt: true, shift: true, ..Default::default() }, backquote: false, pressure: 1.0, pen: None },
+                view,
+            );
+        };
+        event(&mut app, PointerKind::Down, from);
+        event(&mut app, PointerKind::Drag, to);
+        let shows_handle = |app: &mut VectorcraftApp| {
+            app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Handle { p, .. } if p.distance(constrained) < 0.1))
+        };
+        assert!(shows_handle(&mut app), "the overlay follows the constrained point, with Real-time Drawing {real_time}");
+        if !real_time {
+            assert_eq!(state(&app), initial, "the document edit waits for release");
+        }
+
+        if let Some(same_owner) = insertion {
+            app.run("path.insertAnchor", json!({"id": if same_owner { id } else { other }, "subpath": 0, "segment": 0, "t": 0.5})).unwrap();
+            assert_eq!(shows_handle(&mut app), !same_owner);
+            if same_owner {
+                let inserted = state(&app);
+                let mut expected = initial.0.clone();
+                expected.subpaths[0].insert_anchor(0, 0.5);
+                assert_eq!(inserted.0, expected, "the pending handle was not replayed on the new anchor");
+                assert_eq!(inserted.1, initial.1 + 1);
+                event(&mut app, PointerKind::Drag, to + craft_geom::Vec2::new(-12.0, -8.0));
+                event(&mut app, PointerKind::Up, to);
+                assert_eq!(state(&app), inserted, "later pointer events cannot edit through the cancelled press");
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(state(&app), initial, "one Undo removes only the insertion");
+                continue;
+            }
+        }
+
+        event(&mut app, PointerKind::Up, to);
+        let (edited, undo) = state(&app);
+        assert!(edited.subpaths[0].anchors[1].h_in.distance(constrained) < 0.1);
+        let insertions = usize::from(insertion.is_some());
+        assert_eq!(undo, initial.1 + insertions + 1, "the handle commits once");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&app), (initial.0, initial.1 + insertions));
+    }
+}
+
 /// A click with the Selection tool inside an artboard makes it the active one, and Paste in
 /// Place then pastes onto it, where the objects were on their own artboard (#693).
 #[test]
