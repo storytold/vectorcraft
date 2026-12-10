@@ -915,6 +915,7 @@ fn anchor_size_scales_anchors_and_handles() {
 
 /// The anchor squares and the handle-end dots `mark_shapes` draws for the marks of `app`'s selection under `look`,
 /// each mark's fill and edge as two shapes, on a canvas of `rect` in a view that shows the document's points unchanged.
+/// Each mark must have a larger halo behind it; the returned shapes contain its fill and edge.
 fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Vec<egui::epaint::RectShape>, Vec<egui::epaint::CircleShape>) {
     let anchors = marks(app);
     let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0));
@@ -923,8 +924,46 @@ fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Ve
     for set in mark_sets(&anchors) {
         mark_shapes(&mut shapes, &set, &view, rect, look, None);
     }
-    let squares = shapes.iter().filter_map(|s| if let Shape::Rect(r) = s { Some(r.clone()) } else { None }).collect();
-    let dots = shapes.iter().filter_map(|s| if let Shape::Circle(c) = s { Some(*c) } else { None }).collect();
+    let square_edges: Vec<_> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    let dot_edges: Vec<_> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Circle(c) if c.stroke.width > 0.0 => Some((c.center, c.radius)),
+            _ => None,
+        })
+        .collect();
+    for edge in &square_edges {
+        assert!(shapes.iter().any(
+            |s| matches!(s, Shape::Rect(r) if r.fill == look.halo && r.stroke == Stroke::NONE && r.rect != *edge && r.rect.contains_rect(*edge))
+        ));
+    }
+    for (center, radius) in &dot_edges {
+        assert!(
+            shapes.iter().any(
+                |s| matches!(s, Shape::Circle(c) if c.fill == look.halo && c.stroke == Stroke::NONE && c.center == *center && c.radius > *radius)
+            )
+        );
+    }
+    let squares = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r) if square_edges.contains(&r.rect) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    let dots = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Circle(c) if dot_edges.contains(&(c.center, c.radius)) => Some(*c),
+            _ => None,
+        })
+        .collect();
     (squares, dots)
 }
 
@@ -935,7 +974,19 @@ fn squares_and_dots(app: &VectorcraftApp, look: &MarkLook) -> (Vec<egui::epaint:
 
 /// A look with the theme's handle ends 6 and 8 pt across, and `reach`.
 fn mark_look(reach: f32) -> MarkLook {
-    MarkLook { line: Color32::BLACK, fill: Color32::WHITE, edge: Color32::BLACK, anchor: 6.0, large: 8.0, thin: 1.0, medium: 2.0, thick: 3.0, reach }
+    MarkLook {
+        line: Color32::BLACK,
+        fill: Color32::WHITE,
+        edge: Color32::BLACK,
+        halo: Color32::WHITE,
+        halo_width: 1.0,
+        anchor: 6.0,
+        large: 8.0,
+        thin: 1.0,
+        medium: 2.0,
+        thick: 3.0,
+        reach,
+    }
 }
 
 // The handle end of another path's selected anchor that lies off the canvas still draws while its dot, sized with the
