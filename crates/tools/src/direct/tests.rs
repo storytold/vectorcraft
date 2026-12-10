@@ -2273,6 +2273,31 @@ fn alt_during_a_drag_by_an_anchor_toggles_the_copy() {
     assert!(matches!(a.last(), Some(Action::Preview(c, _)) if c == "path.moveAnchors"), "{a:?}");
 }
 
+#[test]
+fn alt_during_a_drag_by_an_anchor_leaves_stroke_edges_out_of_the_copy() {
+    let (mut doc, target, moving) = two_squares();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
+    let mut selection = Selection::default();
+    selection.set([moving]);
+    let paint = paint();
+    let cx = ToolContext { snap_to_stroke_edges: true, snapping_tolerance: 4.0, ..cx(&doc, &selection, &paint) };
+    let mut tool = DirectSelectionTool::new(false);
+    let preview = |x, copy| {
+        let mut params = json!({"matrix": matrix_json(craft_geom::Affine::translate((x - 300.0, 137.0 - 300.0))), "copy": copy});
+        if copy {
+            params["drawBehind"] = json!(true);
+        }
+        Action::Preview("object.transform".into(), params)
+    };
+    let drag = PointerEvent::new(PointerKind::Drag, 95.5, 137.0);
+    let alt = Mods { alt: true, ..Mods::default() };
+    assert!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 300.0, 300.0)).is_empty());
+    assert_eq!(tool.pointer(&cx, &drag), vec![Action::Begin("Move".into()), preview(95.0, false)]);
+    assert_eq!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 95.5, 137.0).with_mods(alt)), vec![preview(95.5, true)]);
+    assert_eq!(tool.pointer(&cx, &drag), vec![preview(95.0, false)]);
+    assert_eq!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Up, 95.5, 137.0)), vec![Action::Commit]);
+}
+
 /// A drag from the fill of a path selected whole, while another path has some anchors selected,
 /// moves the selected anchors and the paths selected whole (`path.moveAnchors`), as a drag of
 /// an anchor does, with Direct Selection and Group Selection alike. Alt, pressed or released at

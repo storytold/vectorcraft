@@ -378,7 +378,7 @@ impl MoveSnap {
                 && !cx.outline
                 && !cx.snap_to_grid
                 && !cx.snaps_to_pixel(PixelOp::Moving)
-                && let Some((shift, ov)) = t.snap_stroke_move(start + d, b + d, cx.snap_tol(), self.rulers.as_ref())
+                && let Some((shift, ov)) = t.snap_stroke_move(start + d, b + d, self.bounds.map(|r| r + d), cx.snap_tol(), self.rulers.as_ref())
             {
                 d += shift;
                 guides = ov;

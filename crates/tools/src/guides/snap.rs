@@ -130,7 +130,12 @@ impl PointSnap {
 
     /// Snapping for a moved point (an anchor, or the selection held by one).
     pub fn moving(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
-        Self::for_op(cx, PixelOp::Moving, targets).with_stroke_edges(cx, &cx.selection.objects)
+        Self::moving_without_stroke_edges(cx, targets).with_stroke_edges(cx, &cx.selection.objects)
+    }
+
+    /// Moving-point snaps with the ordinary targets a copy uses.
+    pub(crate) fn moving_without_stroke_edges(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
+        Self::for_op(cx, PixelOp::Moving, targets)
     }
 
     pub(crate) fn with_stroke_edges(mut self, cx: &ToolContext, exclude: &[NodeId]) -> Self {

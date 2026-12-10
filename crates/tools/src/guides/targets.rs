@@ -746,23 +746,28 @@ impl Targets {
         self
     }
 
-    pub(crate) fn snap_stroke_move(&self, held: Point, bounds: Rect, tol: f64, rulers: Option<&Self>) -> Option<(Vec2, Vec<Overlay>)> {
-        let (shift, contact, segment) = self.stroke_edges.move_contact(held, bounds, tol)?;
+    pub(crate) fn snap_stroke_move(
+        &self,
+        held: Point,
+        edges: Rect,
+        ruler_bounds: Option<Rect>,
+        tol: f64,
+        rulers: Option<&Self>,
+    ) -> Option<(Vec2, Vec<Overlay>)> {
+        let (shift, contact, segment) = self.stroke_edges.move_contact(held, edges, tol)?;
         if let Some(rulers) = rulers {
             let span = segment.bounding_box();
             let taken = [span.height() > 1e-6, span.width() > 1e-6];
-            let (adj, mut guides, holds_point) = rulers.snap_moved_to_rulers(held + shift, Some(bounds + shift), tol, taken);
-            if adj != Vec2::ZERO {
-                if segment.nearest(contact + adj, 1e-6).distance_sq <= 1e-12 {
-                    guides.extend(self.label(contact + adj, "stroke edge"));
-                    return Some((shift + adj, guides));
-                }
-                // An incumbent ruler that holds the grabbed point can replace the stroke contact.
-                if holds_point {
-                    let (ruler_shift, ruler_guides, held_before) = rulers.snap_moved_to_rulers(held, Some(bounds), tol, [false; 2]);
-                    if held_before {
-                        return Some((ruler_shift, ruler_guides));
-                    }
+            let (adj, mut guides, holds_point) = rulers.snap_moved_to_rulers(held + shift, ruler_bounds.map(|r| r + shift), tol, taken);
+            if adj == Vec2::ZERO || segment.nearest(contact + adj, 1e-6).distance_sq <= 1e-12 {
+                guides.extend(self.label(contact + adj, "stroke edge"));
+                return Some((shift + adj, guides));
+            }
+            // An incumbent ruler that holds the grabbed point can replace the stroke contact.
+            if holds_point {
+                let (ruler_shift, ruler_guides, held_before) = rulers.snap_moved_to_rulers(held, ruler_bounds, tol, [false; 2]);
+                if held_before {
+                    return Some((ruler_shift, ruler_guides));
                 }
             }
         }

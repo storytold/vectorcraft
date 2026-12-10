@@ -3473,17 +3473,25 @@ fn a_painted_edge_move_keeps_the_orthogonal_ruler_even_at_zero_stroke_travel() {
     let layer = doc.layers[0].id;
     let bounds = Rect::new(260.0, 130.0, 280.0, 150.0);
     let path = craft_geom::shapes::rectangle(bounds);
-    doc.insert(Some(layer), 1, vectorcraft_doc::Node::path(id, path, Default::default())).unwrap();
-    doc.add_ruler_guide(&vectorcraft_doc::Guide::new(false, 151.0));
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    appearance.stroke_mut().unwrap().width = 16.0;
+    doc.insert(Some(layer), 1, vectorcraft_doc::Node::path(id, path, appearance)).unwrap();
 
     let mut selection = Selection::default();
     selection.add(id);
     let paint = paint();
-    let cx = ToolContext { snap_to_stroke_edges: true, ..cx(&doc, &selection, &paint) };
-    for dx in [-54.6, -55.0] {
-        let (shift, guides) = MoveSnap::new(&cx).snap(&cx, bounds.center(), Vec2::new(dx, 0.0), false);
-        assert!((shift - Vec2::new(-55.0, 1.0)).hypot() < 1e-6, "{shift:?}");
-        assert!(guides.iter().any(|g| matches!(g, Overlay::Label { text, .. } if text == "stroke edge")));
-        assert!(guides.iter().any(|g| matches!(g, Overlay::Line { a, b, .. } if a.y == 151.0 && b.y == 151.0)));
+    // Preview bounds extend eight points past the geometric edge. The stroke contact still uses
+    // the geometric X edge, while the ruler follows the selected bounds mode on Y.
+    let cases = [(false, 151.0, 1.0, true), (false, 150.0, 0.0, true), (true, 159.0, 1.0, true), (false, 159.0, 0.0, false)];
+    for (preview_bounds, y, dy, ruler_visible) in cases {
+        let mut doc = doc.clone();
+        doc.add_ruler_guide(&vectorcraft_doc::Guide::new(false, y));
+        let cx = ToolContext { snap_to_stroke_edges: true, preview_bounds, ..cx(&doc, &selection, &paint) };
+        for dx in [-54.6, -55.0] {
+            let (shift, guides) = MoveSnap::new(&cx).snap(&cx, bounds.center(), Vec2::new(dx, 0.0), false);
+            assert!((shift - Vec2::new(-55.0, dy)).hypot() < 1e-6, "{preview_bounds} {y}: {shift:?}");
+            assert!(guides.iter().any(|g| matches!(g, Overlay::Label { text, .. } if text == "stroke edge")));
+            assert_eq!(guides.iter().any(|g| matches!(g, Overlay::Line { a, b, .. } if a.y == y && b.y == y)), ruler_visible);
+        }
     }
 }
