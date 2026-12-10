@@ -655,14 +655,17 @@ mod tests {
         // A tolerance of 0 snaps nothing, even right on a tick of the ellipse on show.
         let exact = ToolContext { snapping_tolerance: 0.0, interaction_doc: Some(&began), ..cx(&shown, &s, &p) };
         assert!((previewed(&drag.drag(&exact, Point::new(50.0, 190.0)), PieEnd::End) - 180.0).abs() > 1.0);
-        // The pointer past the other angle on the ellipse the preview applies to, and not yet past
-        // it on the one on show.
+        // The pointer past the other angle on the ellipse the preview applies to and not yet past it
+        // on the one on show, then the reverse. The tick at 35° is past the other angle.
         let (began, _, s) = doc_with_ellipse((34.9, 120.0));
-        let (shown, _, _) = ellipse_doc(200.0, 100.0, (34.9, 120.0), Affine::translate((100.0, 99.7)));
         let (b, _) = Ellipse::of(&began, s.objects[0]).unwrap();
-        let mut drag = press(&cx(&began, &s, &p), PieEnd::End);
-        let c = ToolContext { interaction_doc: Some(&began), ..cx(&shown, &s, &p) };
-        assert!((previewed(&drag.drag(&c, b.point_at(34.95)), PieEnd::End) - 34.95).abs() < 1e-9);
+        for (top, deg) in [(99.7, 34.95), (100.3, 34.85)] {
+            let (shown, _, _) = ellipse_doc(200.0, 100.0, (34.9, 120.0), Affine::translate((100.0, top)));
+            let mut drag = press(&cx(&began, &s, &p), PieEnd::End);
+            let c = ToolContext { interaction_doc: Some(&began), ..cx(&shown, &s, &p) };
+            let got = previewed(&drag.drag(&c, b.point_at(deg)), PieEnd::End);
+            assert!((got - deg).abs() < 1e-9, "toward {deg}: {got}");
+        }
     }
 
     /// When a command during the drag removes the ellipse or makes it a plain path, the drag
