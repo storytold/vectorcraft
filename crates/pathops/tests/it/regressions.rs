@@ -202,3 +202,15 @@ fn a_self_crossing_operand_gets_the_exact_areas() {
         }
     }
 }
+
+#[test]
+fn checked_boolean_rejects_winding_beyond_the_validation_limit() {
+    let square = poly(&[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]);
+    let inner = poly(&[(0.5, 0.5), (1.5, 0.5), (1.5, 1.5), (0.5, 1.5)]);
+    // Nine identical contours have winding nine, beyond the validator's eight-level budget.
+    let repeated = PathData::new(vec![square.subpaths[0].clone(); 9]);
+    let usual = try_boolean(&repeated, NZ, &inner, NZ, BoolOp::Intersect, DEFAULT_PRECISION).unwrap();
+    assert!(close(area(&usual, NZ), 1.0, 1e-6));
+    let strict = try_boolean_checked(&repeated, NZ, &inner, NZ, BoolOp::Intersect, DEFAULT_PRECISION);
+    assert_eq!(strict.unwrap_err(), PathOpsError::Degenerate);
+}
