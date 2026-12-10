@@ -44,7 +44,7 @@ pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
-use layers::{RootUnits, inkscape_pages, promote_sublayers, root_layer_name, root_title};
+use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub(super) use prepass::Edits;
 use prepass::{Extras, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
@@ -247,6 +247,8 @@ pub(crate) fn import_finding(
     if let Some(boards) = inkscape_pages(&xml, base) {
         im.doc.artboards = boards;
     }
+    // The units and guides our Save kept, in the root's user space (applied once layers exist).
+    let settings = saved_settings(&xml, base, &mut im.warnings);
 
     // Top-level `<g id>` elements become layers (as in the reference app), named from their
     // labels (`data-name`…) else their ids; otherwise all art goes into "Layer 1". A clip path on
@@ -340,6 +342,14 @@ pub(crate) fn import_finding(
         }
     }
     im.doc.limit_depth_noting(&mut im.warnings);
+    // Apply after depth limiting so every referenced layer belongs to the retained document.
+    if let Some(settings) = settings {
+        let extra = settings.1.len().saturating_add(usize::from(!settings.1.is_empty() && im.doc.default_layer().is_none()));
+        if extra > im.max_nodes.saturating_sub(im.converted_nodes) {
+            return Err(SvgError::TooLarge(im.max_nodes));
+        }
+        apply_settings(&mut im.doc, settings);
+    }
     Ok((im.doc, im.warnings, im.found))
 }
 

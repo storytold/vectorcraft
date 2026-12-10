@@ -81,6 +81,7 @@ pub(super) fn first_use() -> Map<String, Value> {
     let opts = vectorcraft_svg::ExportOptions { units: Some(vectorcraft_svg::SizeUnit::Px), ..Default::default() };
     let mut m = serde_json::to_value(opts).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
     m.remove("hiddenLayers");
+    m.remove("guidesAndUnits");
     m.insert("styling".into(), json!("css"));
     m.insert("responsive".into(), json!(true));
     m.insert("useArtboards".into(), json!(true));
@@ -227,6 +228,7 @@ fn options(mode: Mode, f: &DialogFields) -> Value {
     }
     if mode == Mode::Export {
         o.remove("preserveEditing");
+        o.remove("guidesAndUnits");
         if f.bool("useArtboards").unwrap_or(false) {
             let range = f.text("range").unwrap_or_default().trim();
             o.insert("range".into(), json!(if flag(f, "allArtboards", true) || range.is_empty() { "all" } else { range }));
@@ -281,6 +283,7 @@ fn written_options(mode: Mode, f: &DialogFields) -> Value {
         && let Some(m) = o.as_object_mut()
     {
         m.entry("hiddenLayers").or_insert(json!(true));
+        m.entry("guidesAndUnits").or_insert(json!(true));
     }
     o
 }
@@ -729,11 +732,47 @@ mod tests {
             app.ui.svg_options = json!({"responsive": false, "units": "px"});
             start(&mut app, mode, &path, false);
             confirm(&mut app);
-            assert_eq!(vectorcraft_svg::import(&text(&written, 1)).unwrap().units, vectorcraft_doc::Unit::Inches);
+            let inches = text(&written, 1);
+            let width = inches.split_once("width=\"").unwrap().1.split_once('"').unwrap().0;
+            let width = width.strip_suffix("in").unwrap().parse::<f64>().unwrap();
+            assert!((width - 120.0 / 72.0).abs() < 1e-6, "physical inch width: {inches}");
+            assert_eq!(
+                vectorcraft_svg::import(&inches).unwrap().units,
+                vectorcraft_doc::Unit::Millimeters,
+                "document units are separate from output size units"
+            );
             start(&mut app, mode, &path, false);
             set(&mut app, "units", json!("px"));
             confirm(&mut app);
-            assert_eq!(vectorcraft_svg::import(&text(&written, 2)).unwrap().units, vectorcraft_doc::Unit::Pixels);
+            let pixels = text(&written, 2);
+            assert!(pixels.contains("width=\"120\"") && pixels.contains("height=\"80\""), "pixel dimensions: {pixels}");
+            assert_eq!(vectorcraft_svg::import(&pixels).unwrap().units, vectorcraft_doc::Unit::Millimeters);
+        }
+    }
+
+    #[test]
+    fn pixel_document_with_physical_output_keeps_units_in_save_preview_and_file() {
+        for mode in [Mode::Save, Mode::SaveCopy] {
+            let (mut app, written) = app();
+            app.run("file.new", json!({"width": 144, "height": 72})).unwrap();
+            app.run("document.setUnits", json!({"units": "pixels"})).unwrap();
+            start(&mut app, mode, "/tmp/pixel-physical.svg", false);
+            set(&mut app, "responsive", json!(false));
+            set(&mut app, "units", json!("in"));
+            set(&mut app, "showCode", json!(true));
+            let preview = code(&mut app, None);
+            confirm(&mut app);
+            let saved = text(&written, 0);
+            for svg in [&preview, &saved] {
+                let width = svg.split_once("width=\"").unwrap().1.split_once('"').unwrap().0;
+                let width = width.strip_suffix("in").unwrap().parse::<f64>().unwrap();
+                assert_eq!(width, 2.0, "physical root width: {svg}");
+                assert!(svg.contains("units=\"pixels\""), "{mode:?}: {svg}");
+                let back = vectorcraft_svg::import(svg).unwrap();
+                assert_eq!(back.units, vectorcraft_doc::Unit::Pixels, "document units are independent of physical root dimensions");
+                assert_eq!(back.artboards[0].rect.width(), 144.0);
+                assert_eq!(back.artboards[0].rect.height(), 72.0);
+            }
         }
     }
 
@@ -896,6 +935,28 @@ mod tests {
         // A native Save As needs no options.
         app.run("file.saveAs", json!({"path": "/tmp/doc.vectorcraft"})).unwrap();
         assert!(vectorcraft_format::sniff(&written.borrow()[3].1));
+    }
+
+    /// #4646: Save As SVG through the dialog keeps the units and a ruler guide; Export As, even
+    /// after that save, writes a plain SVG.
+    #[test]
+    fn save_as_svg_keeps_units_and_guides_and_export_leaves_them_out() {
+        let (mut app, written) = app();
+        app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        app.run("guide.add", json!({"vertical": true, "pos": 50})).unwrap();
+        app.run("file.saveAs", json!({"path": "/tmp/doc.svg"})).unwrap();
+        frame(&mut app);
+        set(&mut app, "showCode", json!(true));
+        let preview = code(&mut app, None);
+        assert!(preview.contains("units=\"millimeters\"") && preview.contains("<vectorcraft:guide orientation=\"vertical\""), "{preview}");
+        confirm(&mut app);
+        let saved = text(&written, 0);
+        assert!(saved.contains("units=\"millimeters\"") && saved.contains("<vectorcraft:guide orientation=\"vertical\""), "{saved}");
+        start(&mut app, Mode::Export, "/tmp/export.svg", false);
+        frame(&mut app);
+        confirm(&mut app);
+        let exported = written.borrow().iter().skip(1).map(|(_, b)| String::from_utf8(b.clone()).unwrap()).collect::<Vec<_>>();
+        assert!(!exported.is_empty() && exported.iter().all(|e| !e.contains("vectorcraft:settings")));
     }
 
     #[test]
