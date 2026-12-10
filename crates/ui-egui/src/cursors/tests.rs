@@ -212,6 +212,59 @@ fn the_painted_pen_nibs_keep_their_breather_holes() {
         .clear();
 }
 
+/// The Width tool's three cursors map to their dedicated arrow-plus-mark SVGs (`cursor-width`,
+/// `cursor-width-add`, `cursor-width-point`), share the same wave-and-handle base, and render
+/// distinct images with the plus on `WidthAdd` and the filled diamond on `WidthPoint`.
+#[test]
+fn width_cursors_map_to_their_marks_and_draw_distinct_badges() {
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::{FrameInput, set_input};
+
+    register_app_icons(&crate::icons::APP_ICONS);
+    register_app_icons(&CURSOR_ICONS);
+    let ctx = crate::testing::ui_context();
+    let prefs = vectorcraft_engine::Prefs::default();
+    set_input(&ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, None)));
+    ctx.run_ui(Default::default(), |ui| {
+        let env = Env::of(ui);
+        let scale = 4.0;
+        let side = env.tokens.size.icon.md;
+        // Monochrome arrow pointer-tool icons paint foreground ink in white over a black halo.
+        let is_ink = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|&v| v >= 240);
+        let mut images = Vec::new();
+        for (c, expected_icon) in
+            [(Cursor::Width, "cursor-width"), (Cursor::WidthAdd, "cursor-width-add"), (Cursor::WidthPoint, "cursor-width-point")]
+        {
+            let cursor = tool_cursor(c);
+            let cb::Cursor::Painted(painted @ PaintedCursor::PointerTool { pointer: PointerGlyph::Arrow, icon, .. }) = &cursor else {
+                panic!("{c:?} must map to an Arrow PointerTool cursor");
+            };
+            assert_eq!(icon.name(), expected_icon, "{c:?} must use {expected_icon}");
+            let image = painted_image(&env, painted, scale).unwrap_or_else(|| panic!("{c:?} has no image"));
+            images.push((c, image));
+        }
+        assert_ne!(images[0].1.rgba, images[1].1.rgba, "Width and WidthAdd images must differ");
+        assert_ne!(images[0].1.rgba, images[2].1.rgba, "Width and WidthPoint images must differ");
+        assert_ne!(images[1].1.rgba, images[2].1.rgba, "WidthAdd and WidthPoint images must differ");
+
+        let ink_at = |image: &craft::ui::runtime::cursor::CursorBitmap, ix: f32, iy: f32| {
+            let [hx, hy] = image.hotspot.map(f32::from);
+            let x = (hx + (10.0 + ix / 24.0 * side) * scale).round() as usize;
+            let y = (hy + (12.0 + iy / 24.0 * side) * scale).round() as usize;
+            let i = (y * usize::from(image.size[0]) + x) * 4;
+            is_ink(&image.rgba[i..i + 4])
+        };
+        for (c, image) in &images {
+            assert!(ink_at(image, 8.76, 4.4), "{c:?}: shared top handle dot must be ink");
+            assert_eq!(ink_at(image, 18.75, 17.5), *c == Cursor::WidthAdd, "{c:?}: plus center ink mismatch");
+            assert_eq!(ink_at(image, 8.0, 11.29), *c == Cursor::WidthPoint, "{c:?}: diamond shoulder ink mismatch");
+        }
+    })
+    .textures_delta
+    .clear();
+}
+
 /// The pixels of `image` with any alpha, as (x, y, rgba) from its hotspot.
 fn drawn_pixels(image: &egui::CustomCursorImage) -> Vec<(isize, isize, [u8; 4])> {
     let w = usize::from(image.size[0]);
