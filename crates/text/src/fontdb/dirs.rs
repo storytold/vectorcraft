@@ -1,4 +1,4 @@
-use craft::font_catalog::{Catalog, FontEnv, font_dirs};
+use craft::font_catalog::{Catalog, FontEnv, Lister, font_dirs};
 
 use super::{Arc, Path, PathBuf};
 
@@ -49,7 +49,9 @@ pub fn set_platform_font_files(list: PlatformFontFiles) {
 
 /// [`set_platform_font_files`] for a lister that lists every font the platform's font service
 /// lists. [`FontDb::global`]'s scan then reads the lister's files and does not also ask the font
-/// service, which opens every installed face a second time. Only the first lister set counts.
+/// service, which opens every installed face a second time. On macOS, font lists also leave out
+/// the fonts in the font folders that the lister leaves out ([`FontDb::menu_family_list`]). Only
+/// the first lister set counts.
 pub fn set_platform_font_files_complete(list: PlatformFontFiles) {
     #[cfg(not(target_arch = "wasm32"))]
     if PLATFORM_FONT_FILES.set(list).is_ok() {
@@ -93,11 +95,32 @@ pub(crate) fn uses_font_service() -> bool {
 /// ([`uses_font_service`]), the font store, VectorCraft's own folders ([`app_dirs`]) and the files
 /// [`set_platform_font_files`] lists. On Windows the scan reads the fonts the registry lists, and
 /// the change check compares them, also when the font service is off ([`Catalog::with_registry`]).
+/// On macOS, font lists leave out the fonts in the font folders that the lister leaves out
+/// ([`lister_hides_unlisted`]).
 pub(super) fn system_catalog() -> Catalog {
-    let catalog =
-        Catalog::new(FontEnv::from_process()).with_font_service(uses_font_service()).with_registry(true).with_lister(Arc::new(platform_font_files));
+    // Read once, so the font service and the lister's kind agree.
+    let service = uses_font_service();
+    let catalog = Catalog::new(FontEnv::from_process()).with_font_service(service).with_registry(true);
+    let catalog = with_platform_lister(catalog, Arc::new(platform_font_files), lister_hides_unlisted(service));
     catalog.set_app_dirs(app_dirs());
     catalog
+}
+
+/// `catalog` reading the files `lister` names. With `complete`, the lister names every font the
+/// platform lists as available: the system fonts in the font folders that it leaves out are left
+/// out of font lists ([`Catalog::listed_families`]), while documents that name them still find
+/// them ([`Catalog::with_complete_lister`]). A scan in which the lister names no file hides no
+/// font.
+pub(super) fn with_platform_lister(catalog: Catalog, lister: Lister, complete: bool) -> Catalog {
+    if complete { catalog.with_complete_lister(lister) } else { catalog.with_lister(lister) }
+}
+
+/// Whether [`system_catalog`] hides the system fonts the lister leaves out: on macOS, when the
+/// lister was set with [`set_platform_font_files_complete`], so the scan does not ask the font
+/// service (`service` is false). CoreText's list of available fonts leaves out the fonts macOS
+/// keeps for documents only and the fonts the user turned off in Font Book.
+fn lister_hides_unlisted(service: bool) -> bool {
+    cfg!(target_os = "macos") && !service
 }
 
 /// The folders VectorCraft adds to the platform's: its own Fonts folder ([`set_app_font_dir`]),
