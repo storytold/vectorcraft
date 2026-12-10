@@ -106,6 +106,66 @@ fn drawing_pointers_draw_in_black_and_white() {
     }
 }
 
+/// The Type tool's I-beam, the Area Type pointer and the Type on a Path pointer draw a black stem on a white halo, with
+/// no colored pixel, in dark, medium and light interfaces (#11315), and each beam has its baseline tick across the stem
+/// below the pointer and none above it.
+#[test]
+fn text_pointers_draw_a_black_beam() {
+    use crate::theme::{Brightness, Scheme};
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::{FrameInput, set_input};
+    crate::icons::register();
+    register_app_icons(&CURSOR_ICONS);
+    let dark = |px: [u8; 4]| px[3] > 200 && px[..3].iter().all(|value| *value < 30);
+    let white = |px: &[u8; 4]| px[3] > 200 && px[..3].iter().all(|value| *value > 225);
+    let looks = [(Scheme::Modern, Brightness::Dark), (Scheme::Classic, Brightness::MediumDark), (Scheme::Classic, Brightness::Light)];
+    for (scheme, brightness) in looks {
+        let ctx = crate::testing::ui_context();
+        let prefs = vectorcraft_engine::Prefs { ui_color_scheme: scheme.id().into(), ui_brightness: brightness.id().into(), ..Default::default() };
+        set_input(&ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, None)));
+        ctx.run_ui(Default::default(), |ui| {
+            let env = Env::of(ui);
+            for c in [Cursor::Text, Cursor::TypeArea, Cursor::TypeOnPath] {
+                let cb::Cursor::Painted(painted) = tool_cursor(c) else { panic!("{c:?} is painted") };
+                let image = painted_image(&env, &painted, 2.0).unwrap_or_else(|| panic!("{c:?} has no image"));
+                let pixels = image.rgba.as_chunks::<4>().0;
+                let colored =
+                    pixels.iter().find(|px| px[3] > 0 && px[..3].iter().max().zip(px[..3].iter().min()).is_some_and(|(hi, lo)| hi - lo > 8));
+                assert!(colored.is_none(), "{scheme:?} {brightness:?} {c:?}: a colored pixel: {colored:?}");
+                let [w, h] = image.size.map(i64::from);
+                let [hx, hy] = image.hotspot.map(i64::from);
+                // A pixel `dx`, `dy` from the hotspot; transparent outside the image.
+                let pixel = |dx: i64, dy: i64| {
+                    let (x, y) = (hx + dx, hy + dy);
+                    let inside = (0..w).contains(&x) && (0..h).contains(&y);
+                    let i = usize::try_from((y * w + x) * 4).ok().filter(|_| inside);
+                    i.and_then(|i| image.rgba.get(i..i + 4)).map_or([0; 4], |px| [px[0], px[1], px[2], px[3]])
+                };
+                assert!(dark(pixel(0, 0)), "{scheme:?} {brightness:?} {c:?}: the stem is black: {:?}", pixel(0, 0));
+                // Five points above the pointer at scale 2, clear of the serif and the tick: the stem has white halo
+                // pixels within two points on each side.
+                for side in [-1, 1] {
+                    let halo = (1..=4).any(|d| white(&pixel(side * d, -10)));
+                    assert!(halo, "{scheme:?} {brightness:?} {c:?}: the stem has a white halo on side {side}");
+                }
+                // About three points below the pointer, one row must have a connected black span through the stem.
+                // Above it, check both sides on each row, clear of the surrounding dots and excluding the top serif.
+                assert!(
+                    (5..=7).any(|dy| (-3..=3).all(|dx| dark(pixel(dx, dy)))),
+                    "{scheme:?} {brightness:?} {c:?}: the baseline tick is black across the stem"
+                );
+                assert!(
+                    !(-13..=-2).any(|dy| dark(pixel(-3, dy)) && dark(pixel(3, dy))),
+                    "{scheme:?} {brightness:?} {c:?}: no tick above the pointer"
+                );
+            }
+        })
+        .textures_delta
+        .clear();
+    }
+}
+
 /// A `cursor-` icon name a cursor uses must be in the set the host registers.
 #[test]
 fn every_cursor_icon_the_app_names_is_in_its_set() {
