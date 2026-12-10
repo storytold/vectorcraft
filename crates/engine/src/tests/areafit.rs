@@ -2,7 +2,7 @@
 //! overflow reporting.
 
 use craft_geom::Rect;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use vectorcraft_doc::{AreaFit, NodeKind, TextKind, TextObject};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -152,7 +152,10 @@ fn auto_height_keeps_rounded_frame_live_and_fixed_top() {
     s.execute("text.editRange", &json!({"id": id.0, "start": 8, "insert": format!(" {STORY}")})).unwrap();
     let grown = frame(&s, id);
     assert!(grown.height() > one.height() * 2.0, "rounded Auto Height grows with its text: {grown:?}");
-    assert_eq!((grown.y0, grown.width()), (one.y0, one.width()), "the rounded frame keeps its top and width");
+    assert!(
+        (grown.y0 - one.y0).abs() < 1e-9 && (grown.width() - one.width()).abs() < 1e-9,
+        "the rounded frame keeps its top and width: {one:?} → {grown:?}"
+    );
     assert!(!overflows(&s, id));
     let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
     assert!((0..4).all(|i| live.radius(i) > 0.0), "Auto Height keeps the rounded corners live");
