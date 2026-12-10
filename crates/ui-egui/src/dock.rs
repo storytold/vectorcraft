@@ -983,9 +983,9 @@ mod tests {
     }
 
     /// The Selection tool dragging the selected rectangle moves it on every pointer move: the Transform and Properties
-    /// panels run in the frame after each move and show its X there, and the Align panel, whose buttons do not change,
-    /// replays. Once a
-    /// frame without a move has shown where the moves stopped, the next frames replay all three.
+    /// panels run in the frame after each move and show its position in their X and Y fields, and the Align panel,
+    /// whose buttons do not change, replays. Once a frame without a move has shown where the moves stopped, the next
+    /// frames replay all three.
     #[test]
     fn a_canvas_drag_of_the_selection_runs_the_panels_that_show_its_position() {
         for id in ["transform", "properties", "align"] {
@@ -1002,15 +1002,17 @@ mod tests {
                     let now = panel.values();
                     assert_ne!(now, shown, "after move {k} the {id} panel shows where the rectangle moved");
                     shown = now;
-                    let x = {
+                    let at = {
                         let mut app = panel.app();
-                        app.selection_bounds().unwrap().center().x - app.ruler_origin().x
+                        app.selection_bounds().unwrap().center() - app.ruler_origin().to_vec2()
                     };
-                    assert!(
-                        panel.shows_value_with(|v| leading_number(v).is_some_and(|shown| (shown - x).abs() < 0.01)),
-                        "after move {k} the {id} panel shows the rectangle's X of {x}: {:?}",
-                        panel.values()
-                    );
+                    for (field, want) in [("X position", at.x), ("Y position", at.y)] {
+                        let value = panel.value(field);
+                        assert!(
+                            value.as_deref().and_then(leading_number).is_some_and(|got| (got - want).abs() < 0.01),
+                            "after move {k} the {id} panel's {field} shows {want}: {value:?}"
+                        );
+                    }
                 }
             }
             runs_in(&mut panel, 1);
