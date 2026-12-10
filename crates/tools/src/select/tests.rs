@@ -3313,6 +3313,88 @@ fn a_ruler_guide_under_the_centre_point_keeps_the_pointer() {
     assert!(drag.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "guide.move")), "the guide drags: {down:?} {drag:?}");
 }
 
+/// #11385: a live triangle's centre point is the point it was drawn about, not the middle of its
+/// bounding box (15 pt higher), and a press there takes it.
+#[test]
+fn a_live_triangles_centre_point_is_where_it_was_drawn_about() {
+    let (d, id) = doc_with_live_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let drawn_about = Point::new(200.0, 200.0);
+    let [(got, at)] = shown_centers(&c)[..] else { panic!("one centre point: {:?}", shown_centers(&c)) };
+    assert_eq!(got, id);
+    assert!(at.distance(drawn_about) < 1e-9, "{at:?}");
+    assert!(hit_center(&c, Point::new(200.0, 185.0), c.point_tol()).is_none(), "the box's middle is not the centre point");
+}
+
+/// #11385: a turned object's centre point is the middle of its box turned with it, so it stays put
+/// when the object turns about it; the middle of a box square to the page moves.
+#[test]
+fn a_turned_objects_centre_point_stays_put() {
+    let (mut d, id) = doc_with_live_triangle();
+    let n = d.node_mut(id).unwrap();
+    // A plain path: the triangle without its live shape, showing its centre point.
+    if let NodeKind::Path { live, .. } = &mut n.kind {
+        *live = None;
+    }
+    n.edit_attrs(|a| a.show_center = Some(true));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let before = shown_centers(&cx(&d, &s, &p))[0].1;
+    assert!(before.distance(Point::new(200.0, 185.0)) < 1e-9, "{before:?}");
+    let turn = Affine::translate(before.to_vec2()) * Affine::rotate(-37f64.to_radians()) * Affine::translate(-before.to_vec2());
+    d.node_mut(id).unwrap().transform(turn, false);
+    let after = shown_centers(&cx(&d, &s, &p))[0].1;
+    assert!(after.distance(before) < 1e-9, "{before:?} → {after:?}");
+}
+
+/// #11385: the Selection tool's rotate zone turns a single live triangle about the point it was
+/// drawn about, where its centre point is.
+#[test]
+fn the_rotate_zone_turns_a_live_triangle_about_its_centre_point() {
+    let (d, id) = doc_with_live_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = SelectionTool::default();
+    // Just outside the box's top-right corner, (251.96, 140).
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Down, 259.0, 133.0)), vec![Action::Begin("Rotate".into())]);
+    let drag = t.pointer(&c, &ev(PointerKind::Drag, 300.0, 260.0));
+    let Some(Action::Preview(_, v)) = drag.iter().find(|a| matches!(a, Action::Preview(cmd, _) if cmd == "object.transform")) else {
+        panic!("a rotate preview: {drag:?}")
+    };
+    let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    let m = Affine::new([m[0], m[1], m[2], m[3], m[4], m[5]]);
+    let drawn_about = Point::new(200.0, 200.0);
+    assert!((m * drawn_about).distance(drawn_about) < 1e-9, "{m:?}");
+    assert!((m * Point::new(200.0, 140.0)).distance(Point::new(200.0, 140.0)) > 1.0, "it turns");
+}
+
+/// #11385: a single live triangle gives the rotate tools its drawn-about center only alone: with
+/// one of its anchors direct-selected, or with a ruler guide selected beside it, the rotate zone
+/// turns about the middle of the selection's box.
+#[test]
+fn selected_anchors_or_guides_turn_a_live_triangle_about_its_box() {
+    let (d, id) = doc_with_live_triangle();
+    let mut alone = Selection::default();
+    alone.add(id);
+    let p = paint();
+    let b = OrientedBox::aligned(Rect::new(150.0, 150.0, 250.0, 220.0));
+    assert!(single_shape_center(&d, &alone).is_some_and(|c| c.distance(Point::new(200.0, 200.0)) < 1e-9));
+    let mut anchors = alone.clone();
+    anchors.anchors.entry(id).or_default().insert((0, 0));
+    assert_eq!(single_shape_center(&d, &anchors), None, "an anchor selected");
+    assert_eq!(rotate_pivot(&cx(&d, &anchors, &p), &b), b.center(), "an anchor selected");
+    let mut guides = alone.clone();
+    guides.guides.push(id);
+    assert_eq!(single_shape_center(&d, &guides), None, "a guide selected");
+    assert_eq!(rotate_pivot(&cx(&d, &guides, &p), &b), b.center(), "a guide selected");
+}
+
 /// #6437: in Outline view, where an image is drawn as its frame, a click inside it on the edge of
 /// a path behind selects that path, with the image selected or not. In Preview the image takes
 /// the click.
