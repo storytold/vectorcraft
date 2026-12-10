@@ -35,8 +35,8 @@ use craft::host::PickRequest;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SpaceAction, SweepApply,
-    SweepStep, ToggleColumn,
+    Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SpaceAction,
+    SweepApply, SweepStep, ToggleColumn,
 };
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
@@ -1065,7 +1065,9 @@ impl StackDialog for ExportForScreensDialog {
         let shown = dialog.show(ui, |ui, _, fields| {
             Row::new().show(ui, |ui, _| {
                 Stack::new().show(ui, |ui, _| self.items_pane(ui, fields));
-                Stack::new().show(ui, |ui, _| self.options_pane(ui, fields));
+                // The options column is at least as wide as a dock column, so the Save Preset row stays above the file
+                // count when the gaps between items and rows are wider.
+                Stack::new().least_width(LeastWidth::DockColumn).show(ui, |ui, _| self.options_pane(ui, fields));
             });
             let (picked, files) = counts(doc.as_deref(), fields);
             let status = crate::i18n::fmt(

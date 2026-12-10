@@ -276,6 +276,29 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
     );
 }
 
+/// With the framework's comfortable gaps between items on a line and between stacked rows, the panel's format rows
+/// and its Save As Preset name field stay inside the panel, and the name typed there saves the preset.
+#[test]
+fn save_as_preset_stays_in_the_panel_with_the_comfortable_gaps() {
+    use crate::tests::panel_harness::ROOM;
+    use craft::ui::contract::Role;
+    crate::theme::with_comfortable_gaps(|| {
+        let (mut app, _, [a, _]) = app(true);
+        app.run("assets.add", json!({"ids": [a]})).unwrap();
+        let mut p = panel(app);
+        apply_preset(&p, "Logo Package");
+        let applied = settings(&p);
+        run(&p, "ui.assetExport.savePresetAs", json!({}));
+        p.frame();
+        let name = p.rect_role("Name:", Role::TEXT_INPUT);
+        assert!(name.right() <= ROOM.x, "the name field {name:?} runs past the panel");
+        let format = p.rect_role("Format", Role::COMBO_BOX);
+        assert!(format.right() <= ROOM.x, "the first format row's Format {format:?} runs past the panel");
+        save_preset_as(&mut p, "Mine");
+        assert_eq!(saved_preset(&p, "Mine")["formats"], applied["formats"]);
+    });
+}
+
 #[test]
 fn the_panel_saves_mobile_preset_without_subfolders() {
     let (mut app, _, [a, _]) = app(true);
