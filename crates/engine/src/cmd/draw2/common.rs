@@ -319,7 +319,8 @@ pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: imp
     let r = f(&mut path)?;
     let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
     let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::NoNode(id)) };
-    if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) {
+    let is_area = matches!(t.kind, vectorcraft_doc::TextKind::Area { .. });
+    if is_area {
         if path.subpaths.iter().any(|sp| sp.anchors.len() < 3) {
             return Err(EngineError::Other("An area text frame needs at least three anchors per closed contour.".into()));
         }
@@ -327,7 +328,11 @@ pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: imp
             sp.closed = true;
         }
     }
-    if path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2) || !within {
+    if !within {
+        let message = if is_area { "An area text frame must stay within the canvas." } else { "type on a path keeps at least two anchors on its path, within the canvas" };
+        return Err(EngineError::Other(format!("{message} (object {id})")));
+    }
+    if path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2) {
         return Err(EngineError::Other(format!("type on a path keeps at least two anchors on its path, within the canvas (object {id})")));
     }
     if !t.set_anchor_path(&path) {

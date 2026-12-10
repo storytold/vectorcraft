@@ -649,6 +649,22 @@ fn text_frame_radius_can_target_one_corner_and_be_removed() {
 }
 
 #[test]
+fn converting_rounded_area_through_point_drops_old_frame_corners() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 25})).unwrap();
+    assert!(text(&s, id).frame_corners.is_some());
+    s.execute("type.convertToPointType", &json!({"ids": [id.0]})).unwrap();
+    assert!(text(&s, id).frame_corners.is_none());
+    s.execute("type.convertToAreaType", &json!({"ids": [id.0]})).unwrap();
+    let converted = text(&s, id);
+    let bounds = converted.area_frame().unwrap().bounds().unwrap();
+    assert!(converted.frame_corners.is_none());
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 5})).unwrap();
+    assert_eq!(text(&s, id).area_frame().unwrap().bounds().unwrap(), bounds);
+}
+
+#[test]
 fn direct_selection_rounds_only_picked_text_frame_corners() {
     use vectorcraft_doc::LiveCorners;
     use vectorcraft_tools::corners::CornerWidgets;
