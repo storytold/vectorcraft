@@ -24,10 +24,7 @@ fn brushed(b: Option<Rect>, reach: f64) -> Option<Rect> {
 
 /// The node's solid colorize paint when the shown source is absent or accepts colorization.
 fn image_colorize_paint<'a>(n: &'a Node, source: Option<&vectorcraft_doc::ImageBlob>) -> Option<&'a Paint> {
-    n.extras()
-        .colorize
-        .as_deref()
-        .filter(|p| matches!(p, Paint::Solid { .. }) && source.is_none_or(vectorcraft_doc::ImageBlob::takes_colorize))
+    n.extras().colorize.as_deref().filter(|p| matches!(p, Paint::Solid { .. }) && source.is_none_or(vectorcraft_doc::ImageBlob::takes_colorize))
 }
 
 /// Can the patch shade its own outline without folding across it? The differences of adjacent
