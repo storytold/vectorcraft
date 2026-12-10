@@ -2344,6 +2344,102 @@ fn a_drag_from_a_fill_with_anchors_selected_snaps() {
     }
 }
 
+/// A drag step to `to` with `m` held: the move it previews, and whether it shows a smart guide label.
+fn step(t: &mut DirectSelectionTool, c: &ToolContext, to: (f64, f64), m: Mods) -> (Value, bool) {
+    let a = t.pointer(c, &PointerEvent::new(PointerKind::Drag, to.0, to.1).with_mods(m));
+    let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+    (v.clone(), t.overlays(c).iter().any(|o| matches!(o, Overlay::Label { .. })))
+}
+
+/// #1745: Cmd/Ctrl pressed during a drag suspends snapping while it is down, for a dragged anchor,
+/// a path moved whole and a drag from a fill that moves direct-selected anchors: the drag follows
+/// the pointer, and snaps again once Cmd/Ctrl is let go.
+#[test]
+fn cmd_pressed_during_a_drag_suspends_snapping() {
+    let (d, a, b) = two_squares();
+    let p = paint();
+    let (none, cmd) = (Mods::default(), Mods { cmd: true, ..Mods::default() });
+    // B's top-left corner, pressed 1 pt off, near A's bottom-right one.
+    let one = anchors_of(b, &[(0, 0)]);
+    let c = cx(&d, &one, &p);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 301.0, 301.0));
+    assert_eq!(step(&mut t, &c, (203.0, 199.0), cmd), (json!({"dx": -98.0, "dy": -102.0}), false));
+    assert_eq!(step(&mut t, &c, (203.0, 199.0), none), (json!({"dx": -100.0, "dy": -100.0}), true));
+    assert_eq!(step(&mut t, &c, (203.0, 199.0), cmd), (json!({"dx": -98.0, "dy": -102.0}), false), "pressed again");
+    // B moved whole from its fill: its left side lines up with A's right one only without Cmd/Ctrl.
+    let mut whole = Selection::default();
+    whole.set([b]);
+    let c = cx(&d, &whole, &p);
+    for group in [false, true] {
+        let mut t = DirectSelectionTool::new(group);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 350.0));
+        assert_eq!(step(&mut t, &c, (253.0, 351.0), cmd).0["matrix"][4], json!(-97.0), "group: {group}");
+        assert_eq!(step(&mut t, &c, (253.0, 351.0), none).0["matrix"][4], json!(-100.0), "group: {group}");
+    }
+    // A moved from its fill with B's top-left anchor selected: the held point lands on B's
+    // bottom-left anchor only without Cmd/Ctrl.
+    let mut mixed = anchors_of(b, &[(0, 0)]);
+    mixed.objects.insert(0, a);
+    let c = cx(&d, &mixed, &p);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
+    assert_eq!(step(&mut t, &c, (298.0, 401.0), cmd), (json!({"dx": 148.0, "dy": 251.0}), false));
+    assert_eq!(step(&mut t, &c, (298.0, 401.0), none), (json!({"dx": 150.0, "dy": 250.0}), true));
+}
+
+/// #1745: a path moved whole by its anchor with Direct Selection also stops going back to its last
+/// location while Cmd/Ctrl, pressed during the drag, is down.
+#[test]
+fn cmd_pressed_during_a_drag_suspends_snap_to_last_location() {
+    let (mut d, id) = doc_with_rect();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = ToolContext { snap_to_last_location: true, snapping_tolerance: 10.0, ..cx(&d, &s, &p) };
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+    let across = |v: Value| (v["matrix"][4].as_f64().unwrap_or(f64::NAN), v["matrix"][5].as_f64().unwrap_or(f64::NAN));
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    assert_eq!(across(step(&mut t, &c, (106.0, 105.0), cmd).0), (6.0, 5.0));
+    assert_eq!(across(step(&mut t, &c, (106.0, 105.0), Mods::default()).0), (0.0, 0.0));
+}
+
+/// #1745: the Cmd/Ctrl that lent Direct Selection for one gesture (`lentByCmd`), as from the Pen,
+/// keeps the drag snapping while it stays down; let go and pressed again, it suspends snapping.
+#[test]
+fn a_lent_cmd_keeps_a_drag_snapping() {
+    let (d, _, b) = two_squares();
+    let p = paint();
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let one = anchors_of(b, &[(0, 0)]);
+    let c = cx(&d, &one, &p);
+    let mut t = DirectSelectionTool::new(false);
+    t.set_option("lentByCmd", &json!(true));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 301.0, 301.0));
+    assert_eq!(step(&mut t, &c, (203.0, 199.0), cmd), (json!({"dx": -100.0, "dy": -100.0}), true));
+    step(&mut t, &c, (203.0, 199.0), Mods::default());
+    assert_eq!(step(&mut t, &c, (203.0, 199.0), cmd), (json!({"dx": -98.0, "dy": -102.0}), false));
+}
+
+/// #1745: a direction handle dragged with Cmd/Ctrl still snaps, since Cmd/Ctrl there mirrors the
+/// opposite handle (#8585): the handle lands on a ruler guide, mirrored.
+#[test]
+fn a_handle_dragged_with_cmd_mirrors_and_snaps() {
+    let (mut d, arch) = arch_doc();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 121.0));
+    let p = paint();
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let c = cx(&d, &whole, &p);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 101.0, 251.0));
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 120.0, 240.0).with_mods(Mods { cmd: true, ..Mods::default() }));
+    let Some(Action::Preview(command, v)) = a.last() else { panic!("{a:?}") };
+    assert_eq!((command.as_str(), &v["x"], &v["symmetric"]), ("path.setHandle", &json!(121.0), &json!(true)), "{v}");
+}
+
 /// A path inside a selected group moves whole with the group, even with some of its anchors
 /// direct-selected, so a drag from a fill does not snap to its other anchors: here to the
 /// bottom-right corner (400, 400) of the path at (300, 300)–(400, 400).
