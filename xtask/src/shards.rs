@@ -831,6 +831,7 @@ geom v0.1.0 (/w/geom)|
     }
 
     // Do not merge: a deliberate failure on Windows only, to show the Windows leg fails CI.
+    // test-lint: allow constant-echo fails on Windows on purpose
     #[test]
     fn deliberate_failure_on_windows_only() {
         assert_ne!(std::env::consts::OS, "windows", "this test fails on Windows on purpose");
