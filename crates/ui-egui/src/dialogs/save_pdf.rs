@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use craft::ui::dialog::{DialogHost, DialogId};
+use craft::ui::dialog::{DialogHost, DialogId, StackDialog};
 use craft::ui::patterns::form_dialogs::{
     HostedPdfExport, ParamResult, PdfArtboards, PdfExportAnswer, PdfExportMode, PdfExportWords, PdfPresetEvent, PresetDraft,
 };
@@ -60,6 +60,7 @@ pub(crate) struct SavePdfOpen {
     editing: String,
     /// The document check, with the key of everything it was computed from.
     checked: Option<(egui::Id, Result<Vec<String>, String>)>,
+    shown_warnings: Vec<String>,
     /// The flattener preset the dialog showed at the last pump: choosing another drops the Custom… options.
     flattener_preset: Option<String>,
 }
@@ -205,7 +206,7 @@ fn unit_kind(unit: Unit) -> UnitKind {
 fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<SavePdfJob>, editing: String) -> Result<Value, String> {
     let dialogs = app.dialogs().ok_or("no window to show the dialog in")?;
     let id = dialogs.with(|host| host.open(dialog));
-    app.save_pdf = Some(SavePdfOpen { id, job, editing, checked: None, flattener_preset: None });
+    app.save_pdf = Some(SavePdfOpen { id, job, editing, checked: None, shown_warnings: Vec::new(), flattener_preset: None });
     Ok(Value::Null)
 }
 
@@ -244,7 +245,8 @@ struct Filed {
     settings: Value,
     events: Vec<PdfPresetEvent>,
     custom: bool,
-    summary: Option<String>,
+    showing_summary: bool,
+    save_summary: bool,
     ok: Option<PdfExportAnswer>,
 }
 
@@ -257,7 +259,8 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
             settings: Value::Object(settings_json(d.settings())),
             events: d.take_preset_events(),
             custom: d.take_custom_flattener(),
-            summary: d.take_save_summary(),
+            showing_summary: d.json_fields().as_ref().and_then(|f| f["section"].as_str()) == Some("summary"),
+            save_summary: d.take_save_summary().is_some(),
             ok: d.take_ok(),
         })
     });
@@ -282,16 +285,6 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
             open_held_with(app, child, custom_ok, HeldOptions { parent: Some(id), ..HeldOptions::default() });
         }
     }
-    // A failed write is told over the dialog, which shows again when the message closes.
-    let source = check_source(app, open);
-    if let Some(text) = filed.summary {
-        let saved = source.clone().and_then(|()| write_summary(app, Some(id), None, &text));
-        if let Err(e) = saved
-            && e != "cancelled"
-        {
-            app.status(crate::i18n::message(crate::i18n::current(), &e));
-        }
-    }
     let preset = filed.settings.get("flattenerPreset").and_then(Value::as_str).map(str::to_owned);
     if open.flattener_preset.is_some()
         && open.flattener_preset != preset
@@ -300,22 +293,41 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         job.flattener = None;
     }
     open.flattener_preset = preset;
-    let settings = with_custom(open, filed.settings);
-    let warnings = match source {
-        Ok(()) => worded(check(app, open, &settings)),
-        Err(e) => worded(&Err(e)),
+    let source = check_source(app, open);
+    // Only Summary shows the document report, which generates a PDF in memory. Editing options
+    // uses the widget's own settings and range checks; Export reports its actual write result.
+    let warnings = if filed.save_summary || (filed.showing_summary && filed.ok.is_none()) {
+        match &source {
+            Ok(()) => {
+                let settings = with_custom(open, filed.settings);
+                worded(check(app, open, &settings))
+            }
+            Err(e) => worded(&Err(e.clone())),
+        }
+    } else {
+        Vec::new()
     };
     let prefs = &app.session.prefs;
     let (presets, names) = (prefs.pdf_presets.clone(), prefs.flattener_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
     let custom = open.job.as_ref().is_some_and(|j| j.flattener.is_some());
-    dialogs.with(|host| {
-        if let Some(d) = host.get_mut_by_id::<HostedPdfExport>(id) {
-            d.set_saved_presets(presets);
-            d.set_flattener_presets(names);
-            d.set_custom_flattener(custom);
-            d.set_host_warnings(warnings);
-        }
+    let words = filed.save_summary.then(|| app.host.words().set::<PdfExportWords>());
+    let summary = dialogs.with(|host| {
+        let d = host.get_mut_by_id::<HostedPdfExport>(id)?;
+        d.set_saved_presets(presets);
+        d.set_flattener_presets(names);
+        d.set_custom_flattener(custom);
+        show_warnings(open, d, warnings, Some(ctx));
+        words.as_ref().map(|words| d.summary_text(words))
     });
+    if filed.save_summary {
+        // The button is taken as a request; format its text with this frame's settings and warnings.
+        let saved = source.and_then(|()| write_summary(app, Some(id), None, &summary.ok_or(NOT_OPEN)?));
+        if let Err(e) = saved
+            && e != "cancelled"
+        {
+            app.status(crate::i18n::message(crate::i18n::current(), &e));
+        }
+    }
     if let Some(answer) = filed.ok {
         let reply = match &open.job {
             Some(job) => check_source(app, open).and_then(|()| write(app, job, &answer)),
@@ -628,6 +640,17 @@ fn summary_key(app: &VectorcraftApp, settings: &Value) -> egui::Id {
     egui::Id::unique((settings.to_string(), document, presets, shared))
 }
 
+/// The pump runs after the dialog paints. Repaint when the next frame will show different warnings.
+fn show_warnings(open: &mut SavePdfOpen, dialog: &mut HostedPdfExport, warnings: Vec<String>, ctx: Option<&egui::Context>) {
+    if warnings != open.shown_warnings {
+        dialog.set_host_warnings(warnings.clone());
+        open.shown_warnings = warnings;
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
 /// The host warnings of a document check: its warnings, or the error that refused it, in the
 /// interface language.
 fn worded(checked: &Result<Vec<String>, String>) -> Vec<String> {
@@ -693,7 +716,7 @@ fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String
     dialogs
         .with(|host| {
             host.get_mut_by_id::<HostedPdfExport>(id).map(|d| {
-                d.set_host_warnings(warnings);
+                show_warnings(open, d, warnings, app.ui_ctx.as_ref());
                 d.summary_text(&words)
             })
         })
