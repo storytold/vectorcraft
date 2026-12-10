@@ -87,6 +87,9 @@ impl PathWidgets {
         if !any_path && !matches!(live, Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. })) {
             return None;
         }
+        if !matches!(&node.kind, NodeKind::Path { .. }) && !crate::select::is_area_type(node) {
+            return None;
+        }
         // After the kind: on a locked artboard it measures the art of the layer object holding `id`.
         if !editable(id) {
             return None;
@@ -694,12 +697,16 @@ impl CornerDrag {
             .filter_map(|path| {
                 let node = doc.node(path.id).filter(|n| crate::select::is_area_type(n))?;
                 let lc = LiveCorners::of(node)?;
-                let refs = if !self.began && !self.alt {
-                    self.frame_click
-                        .as_ref()
-                        .filter(|(id, _)| *id == path.id)
-                        .map(|(_, refs)| refs.clone())
-                        .or_else(|| self.frame_initial.get(&path.id).cloned())
+                let refs = if !self.began {
+                    if self.alt {
+                        self.frame_initial.get(&path.id).cloned()
+                    } else {
+                        self.frame_click
+                            .as_ref()
+                            .filter(|(id, _)| *id == path.id)
+                            .map(|(_, refs)| refs.clone())
+                            .or_else(|| self.frame_initial.get(&path.id).cloned())
+                    }
                 } else {
                     None
                 }

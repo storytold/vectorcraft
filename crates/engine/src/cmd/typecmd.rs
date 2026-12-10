@@ -422,7 +422,7 @@ fn rectangular_outline(path: &PathData) -> bool {
         return false;
     }
     let sp = &path.subpaths[0];
-    if !sp.closed || sp.anchors.len() != 4 {
+    if !sp.closed || sp.anchors.len() < 4 {
         return false;
     }
     let Some(b) = path.bounds() else { return false };
@@ -435,8 +435,21 @@ fn rectangular_outline(path: &PathData) -> bool {
         craft_geom::Point::new(b.x1, b.y1),
         craft_geom::Point::new(b.x0, b.y1),
     ];
-    sp.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p && corners.contains(&a.p))
-        && corners.iter().all(|p| sp.anchors.iter().filter(|a| a.p == *p).count() == 1)
+    let tolerance = (b.width().max(b.height()) * 1e-9).max(1e-9);
+    let near = |a: f64, b: f64| (a - b).abs() <= tolerance;
+    let on_edge = |p: craft_geom::Point| {
+        ((near(p.x, b.x0) || near(p.x, b.x1)) && p.y >= b.y0 - tolerance && p.y <= b.y1 + tolerance)
+            || ((near(p.y, b.y0) || near(p.y, b.y1)) && p.x >= b.x0 - tolerance && p.x <= b.x1 + tolerance)
+    };
+    let straight_edges = sp.anchors.iter().enumerate().all(|(i, a)| {
+        let next = &sp.anchors[(i + 1) % sp.anchors.len()];
+        a.h_in == a.p
+            && a.h_out == a.p
+            && on_edge(a.p)
+            && (near(a.p.y, next.p.y) && (near(a.p.y, b.y0) || near(a.p.y, b.y1))
+                || near(a.p.x, next.p.x) && (near(a.p.x, b.x0) || near(a.p.x, b.x1)))
+    });
+    straight_edges && corners.iter().all(|p| sp.anchors.iter().filter(|a| a.p.distance(*p) <= tolerance).count() == 1)
 }
 
 #[cfg(test)]
@@ -1287,24 +1300,26 @@ fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>) -> bool {
                 return false;
             }
             let Some((actual_w, actual_h, actual)) = area_size(&probe) else { return false };
-            let width_fits = w.is_none_or(|target| (actual_w - target).abs() <= 1e-7);
-            let height_fits = h.is_none_or(|target| (actual_h - target).abs() <= 1e-7);
+            let width_target = w.unwrap_or(cw);
+            let height_target = h.unwrap_or(ch);
+            let width_fits = (actual_w - width_target).abs() <= 1e-7;
+            let height_fits = (actual_h - height_target).abs() <= 1e-7;
             let origin_fits = actual.origin().distance(b.origin()) <= 1e-7;
             if width_fits && height_fits && origin_fits {
                 return reshape_area_with(t, |t| t.transform_area(resize(sx, sy, offset)));
             }
             offset += b.origin().to_vec2() - actual.origin().to_vec2();
-            if !width_fits && let Some(target) = w {
+            if !width_fits {
                 if actual_w <= 1e-9 || !actual_w.is_finite() {
                     return false;
                 }
-                sx *= target / actual_w;
+                sx *= width_target / actual_w;
             }
-            if !height_fits && let Some(target) = h {
+            if !height_fits {
                 if actual_h <= 1e-9 || !actual_h.is_finite() {
                     return false;
                 }
-                sy *= target / actual_h;
+                sy *= height_target / actual_h;
             }
         }
         return false;

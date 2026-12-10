@@ -460,8 +460,28 @@ impl DirectSelectionTool {
                     .node(*id)
                     .filter(|n| cx.selection.contains(*id) && is_area_type(n) && editable(*id) && in_scope(cx.doc, cx.isolation, *id))?;
                 let frame = editable_path(n)?;
-                let v: Vec<AnchorRef> =
-                    set.iter().copied().filter(|(si, ai)| frame.subpaths.get(*si).is_some_and(|sp| *ai < sp.anchors.len())).collect();
+                let sources = match &self.state {
+                    State::Handle { id: active, .. } if active == id => self.pending_frame_sources.get(id),
+                    _ => None,
+                };
+                let v: Vec<AnchorRef> = if let Some(sources) = sources {
+                    cx.doc
+                        .node(*id)
+                        .and_then(vectorcraft_doc::LiveCorners::of)
+                        .map(|live| {
+                            live.sources()
+                                .iter()
+                                .enumerate()
+                                .flat_map(|(si, refs)| {
+                                    refs.iter().enumerate().filter(|(_, source)| sources.contains(source)).map(move |(ai, _)| (si, ai))
+                                })
+                                .filter(|(si, ai)| frame.subpaths.get(*si).is_some_and(|sp| *ai < sp.anchors.len()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    set.iter().copied().filter(|(si, ai)| frame.subpaths.get(*si).is_some_and(|sp| *ai < sp.anchors.len())).collect()
+                };
                 (!v.is_empty()).then_some((*id, v))
             })
             .collect();
