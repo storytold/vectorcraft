@@ -101,7 +101,13 @@ impl<T: Send + 'static> CatalogLookup<T> {
     /// waiting read starts, when the workers allow it at `now`. Each new or replacement read begins waiting at `now`.
     /// Finished workers do not delay a waiting read. A read that has waited [`PAPER_WAIT`] while
     /// [`PAPER_WORKERS`] workers stall is dropped, and the printer gets no paper sizes.
-    fn poll(&mut self, printer: &str, fresh: bool, now: std::time::Instant, read: impl FnOnce(String) -> Vec<T> + Send + 'static) -> PrinterLookup<Vec<T>> {
+    fn poll(
+        &mut self,
+        printer: &str,
+        fresh: bool,
+        now: std::time::Instant,
+        read: impl FnOnce(String) -> Vec<T> + Send + 'static,
+    ) -> PrinterLookup<Vec<T>> {
         let wanted = self.waiting.as_ref().map(|(p, ..)| p).or(self.current.as_ref().map(|(p, _)| p));
         if fresh || wanted.is_none_or(|p| p != printer) {
             self.current = None;

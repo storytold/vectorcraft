@@ -1858,11 +1858,7 @@ impl PrintService for DriverOptions {
     }
 
     fn poll_printer_options(&mut self, printer: &str, _fresh: bool) -> crate::print::PrinterLookup<Vec<crate::print::PrinterOption>> {
-        if self.pending.get() {
-            crate::print::PrinterLookup::Pending
-        } else {
-            crate::print::PrinterLookup::Ready(self.printer_options(printer))
-        }
+        if self.pending.get() { crate::print::PrinterLookup::Pending } else { crate::print::PrinterLookup::Ready(self.printer_options(printer)) }
     }
 }
 
