@@ -129,11 +129,11 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);
     // What a click on the canvas or a key no field takes changes without a command: the tool (a tool's key, a held
-    // Space), the panels shown (Tab), the open panel flyout and the dock workspace's identity and revision (panels
-    // shown, hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard
-    // (a selection tool's press on one), and a dialog opened or closed (Escape, Enter).
+    // Space), the panels shown (Tab), the open panel flyout and what the menus read from the dock (panels shown,
+    // hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard (a
+    // selection tool's press on one), and a dialog opened or closed (Escape, Enter).
     (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
-    (&app.ui.open_panel, std::sync::Arc::as_ptr(&app.ui.dock_workspace).addr(), app.ui.dock_workspace.revision()).hash(&mut h);
+    (&app.ui.open_panel, crate::panel_docking::menu_key(&app.ui)).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
     (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
