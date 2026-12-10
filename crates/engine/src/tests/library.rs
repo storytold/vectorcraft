@@ -71,7 +71,9 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     let g = &got["graphics"][0];
     // Its size as it draws: the 1 pt stroke included.
     assert!((g["width"].as_f64().unwrap() - 41.0).abs() < 1e-6 && (g["height"].as_f64().unwrap() - 31.0).abs() < 1e-6, "{g}");
-    assert!(!g["thumbnail"].as_str().unwrap().is_empty(), "a thumbnail of the art");
+    let thumbnail = vectorcraft_format::base64_decode(g["thumbnail"].as_str().unwrap()).unwrap();
+    let (w, h) = craft_image_codecs::decode(&thumbnail).unwrap().dimensions();
+    assert_eq!(w.max(h), vectorcraft_format::PREVIEW_MAX, "a thumbnail of the art, smaller than a file's preview");
     // The same art again is the item already there.
     assert_eq!(run(&mut s, "library.add", json!({"kind": "graphic"}))["existing"], true);
     // Placed in another document, centred where asked, selected, one undo step.
