@@ -1400,6 +1400,11 @@ fn a_pick_that_creates_a_fill_writes_the_active_stroke_row() {
     let stroke_hex = |i: usize| n.appearance.stroke_at(Some(i)).unwrap().paint.color().unwrap().to_hex();
     assert_eq!(fill_hex(&n, Some(0)), "#ff0000");
     assert_eq!((stroke_hex(1), stroke_hex(2)), ("#0000ff".into(), "#00ff00".into()));
+    // The active row moved up with its stroke, so the same pick again leaves the top stroke as it is.
+    assert_eq!(s.appearance_item(), Some(1));
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!(n.appearance.stroke_at(Some(2)).unwrap().paint.color().unwrap().to_hex(), "#00ff00");
 }
 
 /// Shift-click samples the color into type's active object fill row and leaves its characters' fill.

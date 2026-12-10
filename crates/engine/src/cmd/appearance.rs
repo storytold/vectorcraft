@@ -2224,6 +2224,16 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         };
         Ok(count_changed(d, &before, &targets) + usize::from(kept || painted || object || rows || text || lines))
     })?;
+    // A fill the pick created at the bottom of the stack the active row belongs to moves that row up one.
+    if let Some(first) = s.active().and_then(|st| st.selection.subjects().first().copied())
+        && focal.contains_key(&first)
+    {
+        let rows = |d: &Document| d.node(first).map_or((0, false), |n| (n.appearance.items.len(), n.appearance.items.iter().any(|it| it.is_fill())));
+        let ((was, had_fill), (now, _)) = (rows(&before), rows(&s.doc()?.doc));
+        if !had_fill && now > was {
+            s.remap_appearance_item(&[first], |i| Some(i + 1));
+        }
+    }
     Ok(finish(s, &targets))
 }
 
