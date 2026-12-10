@@ -260,7 +260,7 @@ impl Session {
             })
             .flatten();
         let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer, d.selections));
-        // Paint changes from commands inside a panel preview are discarded with those commands.
+        // The new-art paints before a command run inside an open interaction.
         let inside_paint = (self.depth == 0 && !self.previewing && !self.in_tool_actions && self.in_interaction()).then(|| self.paint.clone());
         // Selection commands load paints only when their selection changes.
         let selection_was = (id.starts_with("select.") || id == "layer.target").then(|| self.active().map(|d| d.selection.clone())).flatten();

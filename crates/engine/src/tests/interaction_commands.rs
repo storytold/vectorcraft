@@ -905,7 +905,7 @@ fn assert_replays_with_repeats(s: &Session, start: usize, at: &str) {
 /// A selection command run from outside a panel's live preview (an automation client's `select.set`)
 /// runs inside the preview. The commit journals it after the preview, so a replay and a later move
 /// act on the object it selected, as the live session does; the next preview and a cancel take it
-/// back, and the journal leaves it out.
+/// back, and the journal has it in a discard batch.
 #[test]
 fn a_selection_command_during_a_panel_preview_replays_as_the_preview_ends() {
     for end in [PanelEnd::Commit, PanelEnd::Cancel, PanelEnd::PreviewAgain] {
@@ -3896,6 +3896,12 @@ fn select_all_of_a_threaded_story_replays_its_frame_selection() {
     assert_eq!(s.journal.last().unwrap().1["commands"][0]["params"]["editing"], a);
     let action = s.journal_for_action(s.journal.len() - 1);
     assert_eq!(action[0].1["commands"][0], json!({"command": "select.all", "params": {"editing": true}}));
+    // An action's editing: true selects the frame too, and its entry names the frame.
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 0}));
+    s.execute("select.all", &json!({"editing": true})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(a)], "editing: true selects the first frame");
+    assert_eq!(s.journal.last().unwrap(), &("select.all".into(), json!({"editing": a})), "the entry names the selected frame");
     // The frame is selected now: another Select All changes no art selection.
     let entries = s.journal.len();
     s.execute("select.all", &json!({})).unwrap();
@@ -3914,6 +3920,7 @@ fn select_all_of_edited_text_keeps_the_new_art_paints() {
     let paint = s.paint.clone();
     s.execute("select.all", &json!({})).unwrap();
     assert_eq!(s.paint, paint);
+    assert!(s.defaults_only_ran.is_some(), "Select All of text keeps the defaults-only marker");
     s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
     assert!(!s.tool_wants_text(), "no text is being edited on replay");
     s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
