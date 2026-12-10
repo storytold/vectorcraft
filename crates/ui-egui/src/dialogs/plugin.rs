@@ -1103,8 +1103,9 @@ fn import_with(app: &mut VectorcraftApp, open: Value, values: Map<String, Value>
 
 /// OK of a filter dialog: a filter keeps its previewed run as one undo step; a heavy one, which has
 /// no preview, and a light one that runs in the background ([`in_background`]) with Preview off or a
-/// failed preview, start in the background ([`run`]). On the web the filter or its command always
-/// starts in a worker. A preview still shown when Preview was just turned off, or one that failed, is
+/// failed preview, start in the background ([`run`]). On the web a person's confirmation starts
+/// the filter or command in a worker. Control confirmation runs a command on the page. A preview
+/// still shown when Preview was just turned off, or one that failed, is
 /// rolled back first. A command's dialog answered while another document is the active one changes
 /// no document.
 fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<String, Value>) -> Result<Value, String> {
@@ -1171,7 +1172,8 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             open.kind.roll_back(app);
             return;
         }
-        if matches!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Accepted)) {
+        let held = dialogs.with(|host| host.held_state_with_open_serial(id));
+        if matches!(held, Some((_, Some(HeldOk::Accepted)))) {
             app.plugin_dialog = Some(open);
             return;
         }
@@ -1181,7 +1183,13 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 *previewing = on;
             }
             let values = form::json_of(&params, &answer.fields);
-            let verdict = confirm_filter(app, &mut open.kind, values).map(|_| ()).map_err(Into::into);
+            let from_control = held.is_some_and(|(serial, _)| app.held_confirms.iter().any(|confirm| confirm.confirms((id, serial))));
+            let result = if from_control {
+                app.with_control_origin(|app| confirm_filter(app, &mut open.kind, values)).and_then(std::convert::identity)
+            } else {
+                confirm_filter(app, &mut open.kind, values)
+            };
+            let verdict = result.map(|_| ()).map_err(Into::into);
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
                     dialog.answer_ok(verdict);

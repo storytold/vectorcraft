@@ -15854,7 +15854,9 @@ object nor null is an error, and no dialog opens. A null `label` or `params` is 
 command that is not installed yet waits for the plug-ins still loading before it is checked. A plug-in command with
 parameters, given no `params` or only `ids`, opens its own dialog (key `plugin`) with the manifest's fields at their
 defaults and the command's label, as its menu item does. Preview is available only for light commands that do not
-run in workers. `invoke_menu` (`ui.menu.invoke`) on such a command opens the same dialog.
+run in workers. `invoke_menu` (`ui.menu.invoke`) on such a command opens the same dialog. A control
+confirmation waits for the plug-in command to finish. If it fails, the confirmation returns the
+error and leaves the entered fields in the dialog.
 
 
 ## Justification options

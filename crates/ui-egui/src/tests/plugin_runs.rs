@@ -758,6 +758,49 @@ fn on_the_web_a_command_dialog_automation_confirms_runs_on_the_page() {
     assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Same", "it applied at once");
 }
 
+#[test]
+fn web_control_confirmation_reports_the_command_error_and_keeps_the_dialog() {
+    let (mut app, _fake) = web_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app = app.with_control(rx);
+    let id = "test.ui.web.controlconfirmation";
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read","doc.write"],"commands":[{{"id":"same","label":"Same","params":{{"size":{{"type":"number","min":1,"max":9,"default":3}}}}}}]}}"#
+    );
+    let module = tpl::when_given_else(&manifest, tpl::Given::Params, r#""size":3"#, r#"{"error":"Choose another size"}"#, TRIANGLE);
+    let data = vectorcraft_format::base64_encode(&wat::parse_str(module).unwrap());
+    app.run("plugin.install", json!({"dataBase64": data, "grant": ["doc.read", "doc.write"]})).unwrap();
+    assert!(dialogs::plugin::open_command(&mut app, &format!("plugin.{id}.same"), &serde_json::Value::Null));
+    pump(&mut app);
+    let dialog = open_id(&app).unwrap();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let confirm = |app: &mut VectorcraftApp, method: &str, params| {
+        let (request, reply) = craft::automation::ControlRequest::new(method, params);
+        tx.send(request).unwrap();
+        app.run_control(&ctx);
+        assert!(!app.ui.answering_control);
+        assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        pump(app);
+        app.poll_held();
+        reply.try_recv().unwrap()
+    };
+
+    let error = confirm(&mut app, "ui.dialog.confirm", json!({"dialog": "top"}));
+    assert_eq!(error["ok"], false, "{error}");
+    assert!(error.to_string().contains("Choose another size"), "{error}");
+    assert_eq!(open_id(&app), Some(dialog));
+    let dialogs = app.dialogs().unwrap().with(|host| craft::automation::dialogs::inspect(host));
+    assert_eq!(dialogs.as_array().unwrap().last().unwrap()["fields"]["size"].as_f64(), Some(3.0));
+    assert!(app.plugin_runs.running.is_empty());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+
+    let success = confirm(&mut app, "ui.dialog.set", json!({"dialog": "top", "fields": [{"field": "size", "value": 4}], "action": "confirm"}));
+    assert_eq!(success["ok"], true, "{success}");
+    assert!(app.plugin_runs.running.is_empty());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
+}
+
 /// While a dialog is open a worker still gets its run, and Cancel and the time budget still end it;
 /// only an output waits for the dialog to close.
 #[test]
