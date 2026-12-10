@@ -13703,7 +13703,8 @@ height, orientation, scale}] (one copy, in order), tiles: [{artboard, columns, r
 space), inks: [{name, spot, print, frequency, angle}] (the plates), documentInks: [{name, spot, print, frequency,
 angle, convertToProcess?}] (every ink of the document, the spot inks printing as process included), warnings,
 settings}`. `print.setup {settings?}` saves the
-settings with the document (one undo step, kept in the native file as `print_setup`); both other commands start from
+settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
+`width`, `height`) in the preferences, where the Print dialog reads it for a document never set up; both other commands start from
 the saved settings, or from a print preset's with `preset` (see Print presets), with `settings` over them (`null` keeps
 a value). `list_commands` with filter `print.setup`
 documents every field:
@@ -14998,7 +14999,9 @@ past the 32-bit range, and a file larger than the CMX import reads, are refused 
 
 `print.setup {settings?}` keeps print settings with the document (one undo step; without `settings` it answers the
 current ones): the copies, artboards, paper, orientation, placement, scaling and tiling, copies per sheet, marks and
-bleed, composite or separations output, graphics and colour management options of File › Print. `print.preview
+bleed, composite or separations output, graphics and colour management options of File › Print. The paper it keeps
+(`media`, `width`, `height`) is also kept in the preferences: File › Print opens on it for a document with no print
+settings of its own, such as a new document or an opened PDF or SVG. `print.preview
 {settings?}` lays the job out without printing: `pages`, then one copy's `sheets`, each with its page size, scale, the
 `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`), plus `tiles`, the
