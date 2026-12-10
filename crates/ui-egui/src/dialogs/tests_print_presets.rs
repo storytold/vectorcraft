@@ -239,3 +239,22 @@ fn presets_files_import_and_export() {
     picker.cancel();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The manager lists a preset's changed choices by the names the Print dialog shows, not by their
+/// ids.
+#[test]
+fn preset_differences_name_their_choices() {
+    let mut app = new_app(Default::default());
+    app.run("print.presets.save", json!({"name": "Proof", "settings": {"scaling": "tileFull", "color": {"intent": "perceptual"}}})).unwrap();
+    let lines: Vec<String> = (super::print_presets::SOURCE.detail)(&app, "Proof")
+        .into_iter()
+        .filter_map(|d| match d {
+            super::preset_manager::Detail::Text(line) => Some(line),
+            _ => None,
+        })
+        .collect();
+    for (name, id) in [("Tile Full Pages", "tileFull"), ("Perceptual", "perceptual")] {
+        assert!(lines.iter().any(|l| l.ends_with(name)), "{name:?} is not in {lines:?}");
+        assert!(!lines.iter().any(|l| l.ends_with(id)), "{id:?} is in {lines:?}");
+    }
+}

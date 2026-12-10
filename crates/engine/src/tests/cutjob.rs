@@ -242,6 +242,32 @@ fn silhouette_previews_and_times_its_closing_move_in_every_command() {
 }
 
 #[test]
+fn a_roland_gx_job_is_written_in_camm_gl_iii_with_crlf_lines() {
+    let mut s = session();
+    // 25.4 mm right, then 25.4 mm down.
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0), (82.0, 82.0)]);
+    let p = json!({"ids": [l], "machine": "roland-gx-24"});
+    let dry = s.execute("cut.dryRun", &p).unwrap();
+    assert_eq!(dry["language"], "cammGx24");
+    // The transcript shows each command without its CR LF; the program carries both bytes.
+    assert_eq!(dry["transcript"], json!(["IN;", "PA;", "PU0,1016;", "PD1016,1016;", "PD1016,0;", "PU;", "!PG;"]));
+    let exported = s.execute("cut.export", &p).unwrap();
+    let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    assert_eq!(bytes, b"IN;\r\nPA;\r\nPU0,1016;\r\nPD1016,1016;\r\nPD1016,0;\r\nPU;\r\n!PG;\r\n".to_vec());
+    assert_eq!(dry["bytes"], json!(bytes.len()));
+    let machines = s.execute("cut.machines", &json!({})).unwrap();
+    let gx = machines["machines"].as_array().unwrap().iter().find(|m| m["id"] == "roland-gx-24").unwrap().clone();
+    assert_eq!(gx["usb"], json!([0x0b75, 0x017d]));
+    assert_eq!(gx["languages"], json!(["cammGx24"]));
+    // It cuts 584 mm across and loads media up to 700 mm wide; a job may give that width.
+    assert_eq!((gx["mediaWidth"].as_f64(), gx["mediaLoad"].as_f64()), (Some(584.0), Some(700.0)));
+    assert!(s.execute("cut.preview", &json!({"ids": [l], "machine": "roland-gx-24", "mediaWidth": 700})).is_ok());
+    assert!(s.execute("cut.preview", &json!({"ids": [l], "machine": "roland-gx-24", "mediaWidth": 701})).is_err());
+    let generic = machines["machines"].as_array().unwrap().iter().find(|m| m["id"] == "generic-hpgl").unwrap();
+    assert!(generic.get("mediaLoad").is_none(), "{generic}");
+}
+
+#[test]
 fn export_appends_encoding_warnings_after_plan_warnings() {
     let mut s = session();
     let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
@@ -949,6 +975,40 @@ fn a_machine_sets_the_language_and_media_and_checks_the_tool() {
         let mut p = bad.clone();
         p["ids"] = json!([l]);
         assert!(s.execute("cut.preview", &p).is_err(), "{p}");
+    }
+}
+
+#[test]
+fn cut_preview_refuses_a_silhouette_force_outside_the_generation_range_without_a_machine() {
+    let mut s = session();
+    let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
+    let params = json!({"ids": [l], "language": "silhouetteCameo4", "toolForce": 48});
+    let error = s.execute("cut.preview", &params).unwrap_err().to_string();
+    assert!(error.contains("the force must be from 1 to 33"), "{error}");
+}
+
+#[test]
+fn a_graphtec_machine_lists_its_tool_conditions_and_a_gpgl_job_sets_them() {
+    let mut s = session();
+    let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
+    let listed = s.execute("cut.machines", &json!({})).unwrap();
+    let ce = listed["machines"].as_array().unwrap().iter().find(|m| m["id"] == "graphtec-ce6000-60").unwrap().clone();
+    assert_eq!(ce["conditions"], 8);
+    assert_eq!(ce["acceleration"], json!([1, 3]));
+    assert_eq!(ce["speeds"].as_array().unwrap().last(), Some(&json!(64)));
+    let gpgl = listed["languages"].as_array().unwrap().iter().find(|l| l["id"] == "gpgl").unwrap().clone();
+    assert_eq!((gpgl["setsAcceleration"].clone(), gpgl["setsCondition"].clone()), (json!(true), json!(true)));
+    let params = json!({
+        "ids": [l], "machine": "graphtec-ce6000-60", "language": "gpgl",
+        "toolCondition": 2, "toolSpeed": 40, "toolForce": 18, "toolAcceleration": 2,
+    });
+    let dry = s.execute("cut.dryRun", &params).unwrap();
+    assert_eq!(dry["transcript"].as_array().unwrap()[..3], [json!("J2"), json!("!140,2"), json!("*2,18,2")]);
+    // A speed the machine does not take, and a force without an acceleration, are refused.
+    for (key, value) in [("toolSpeed", json!(41)), ("toolAcceleration", Value::Null)] {
+        let mut p = params.clone();
+        p[key] = value;
+        assert!(s.execute("cut.dryRun", &p).is_err(), "{p}");
     }
 }
 

@@ -85,13 +85,13 @@ impl Accent {
     }
 }
 
-/// User Interface › Color Scheme: Modern (the default: slate greys and the chosen accent) or
-/// Classic (the neutral greys and blue accent of earlier versions). Both keep the same layout,
-/// cards and corners; only the colours differ.
+/// User Interface › Color Scheme: Modern (slate greys and the chosen accent) or Classic (the
+/// default: neutral greys and a blue accent). Both keep the same layout, cards and corners; only
+/// the colours differ.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Scheme {
-    #[default]
     Modern,
+    #[default]
     Classic,
 }
 
@@ -151,8 +151,8 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 /// points beside their labels and 24-point link rows. Icons draw their lines 1/16 of their side wide (1.5 units on
 /// the 24-unit icon grid), so a 16-point glyph has 1-point lines: one pixel at 1x and two at 2x. Home's margin and the
 /// gaps between its title, actions, sections, headings and links are the framework's page tokens, which follow its spacing scale (`space.gap.*`). The compact set
-/// takes the reference app's metrics:
-/// 26-point fields and spinners, 24-point push buttons, 10 points inside panels, 5 between rows, 16-point glyphs in
+/// spaces rows 6 points apart, the framework's comfortable row gap, and takes the reference app's other metrics:
+/// 26-point fields and spinners, 24-point push buttons, 10 points inside panels, 16-point glyphs in
 /// icon buttons, 5-point control corners, 8-point menus and 10-point windows, 33-point panel tabs, 310-point dock
 /// columns with 14-point column bars and 38-point icon columns, 29-point menu rows, and dialogs 22 points inside their
 /// edge with 28-point buttons at least 72 points wide.
@@ -186,7 +186,7 @@ const SIZES: &[u8] = br#"{
         "size.bar.tab": 35,
         "size.bar.tab_large": 44,
         "space.pad.regular": 10,
-        "space.gap.row": 5,
+        "space.gap.row": 6,
         "radius.control": 5,
         "radius.surface": 8,
         "radius.window": 10,
@@ -308,6 +308,40 @@ mod tests {
         let (framework, _) = typography(Arc::new(AppSizes::default()));
         let (line, framework_line) = (display.line_height / display.size, framework.line_height / framework.size);
         assert!((line - framework_line).abs() < 0.05, "a {}-point line for a {}-point title", display.line_height, display.size);
+    }
+
+    /// Two field rows in a compact panel body stand at least as far apart as the framework's comfortable rows.
+    #[test]
+    fn compact_form_rows_have_room() {
+        use craft::theme::Size;
+        use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+        use craft::ui::layout_components::Stack;
+        use craft::ui::runtime::env::RootEnv;
+        use craft::ui::testing::Fixture;
+        use craft::ui::text::NumberField;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        // The gap between two stacked field rows in `density` with `sizes`, and the two rows.
+        let gap = |sizes: Arc<AppSizes>, density: Size| {
+            let seen = Rc::new(Cell::new(None));
+            let seen_in = Rc::clone(&seen);
+            let mut fixture = Fixture::new(move |ui| {
+                Stack::new().show(ui, |ui, _| {
+                    let width = NumberField::new("Width", Bind::given(Some(12.0))).id_salt("w").show(ui).response.rect;
+                    let height = NumberField::new("Height", Bind::given(Some(34.0))).id_salt("h").show(ui).response.rect;
+                    seen_in.set(Some((height.min.y - width.max.y, width, height)));
+                });
+            });
+            let mut root = RootEnv::new().density(density);
+            root.sizes = sizes;
+            fixture.root(root);
+            fixture.frame(vec![]).frame(vec![]);
+            seen.get().expect("the fixture drew the fields")
+        };
+        let (row, width, height) = gap(app_sizes(), Size::Compact);
+        let (comfortable, ..) = gap(Arc::new(AppSizes::default()), Size::Comfortable);
+        assert!(comfortable > 0.0, "the comfortable rows stand apart: {comfortable}");
+        assert!(row >= comfortable - 0.01, "compact rows {row} apart, the framework's comfortable rows {comfortable}: {width:?} {height:?}");
     }
 
     /// Home's margin and gaps are the framework's page tokens: no size set gives them points of its own, so they follow

@@ -87,6 +87,15 @@ hotspot = "The arrow's tip."
 look = "ArrowHollow with a plus badge."
 
 [[cursor]]
+id = "SelectByPath"
+group = "Selection"
+shown_when = [
+    "The Select by Path tool at rest and while dragging a selection path across objects.",
+]
+hotspot = "The pointer's tip."
+look = "A hollow notched pointer with a dashed wavy path trailing from it."
+
+[[cursor]]
 id = "SelectionCopy"
 group = "Selection"
 shown_when = [
@@ -575,12 +584,12 @@ id = "Width"
 group = "Width, blend, slice and shape builder"
 shown_when = ["The Width tool away from strokes."]
 hotspot = "The arrow's tip."
-look = "ArrowHollow with a lens badge (a stroke that swells in the middle). WidthAdd and WidthPoint build on it."
+look = "Arrow with a wavy tapered-stroke badge and width handle across the swell. WidthAdd and WidthPoint build on it."
 
 [[cursor]]
 id = "WidthAdd"
 group = "Width, blend, slice and shape builder"
-shown_when = ["The Width tool over a stroke, away from its width points (a drag adds one)."]
+shown_when = ["The Width tool over a stroke, away from a width point's centre and handle ends (a drag adds a point; an Alt+Shift-click adds one if that path position does not already have one)."]
 hotspot = "The arrow's tip."
 look = "The Width cursor with a plus."
 
@@ -589,7 +598,7 @@ id = "WidthPoint"
 group = "Width, blend, slice and shape builder"
 shown_when = ["The Width tool over a width point or a handle end, and during any Width drag."]
 hotspot = "The arrow's tip."
-look = "The Width cursor with a mark across the swell (the width being dragged)."
+look = "The Width cursor with a filled diamond on the handle."
 
 [[cursor]]
 id = "Blend"
