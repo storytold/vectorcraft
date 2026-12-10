@@ -33,6 +33,11 @@ pub const MAX_WARNINGS: usize = 100;
 /// Longest warning, in characters.
 pub const MAX_WARNING_CHARS: usize = 500;
 
+/// The limit ([`Error::Limit`]) an export reports when the document and its parameters together are
+/// more than the exporter takes ([`Plugin::takes`]): it is refused before the exporter runs, so it
+/// can be told apart from a memory limit the exporter reaches while it runs.
+pub const TOO_LARGE: &str = "input size (the document is too large to hand over)";
+
 /// The format id of exporter `plugin_id`: `plugin.<id>`.
 pub fn format_id(plugin_id: &str) -> String {
     format!("{}{plugin_id}", crate::PREFIX)
@@ -82,7 +87,8 @@ pub fn limits(plugin: &Plugin) -> Limits {
 /// its manifest: missing ones take their defaults) for the file `target`. Its `_context` names the
 /// file, the instructions the run gets (`fuel`, [`Limits::run_fuel`]) and its time budget in
 /// milliseconds (`timeMs`), so an exporter that can estimate its own work declines with a message
-/// of its own before it starts, instead of being stopped part way.
+/// of its own before it starts, instead of being stopped part way. A document that, with its
+/// parameters, is more than the exporter takes is refused before it runs, with [`TOO_LARGE`].
 pub fn run(plugin: &Plugin, document: &[u8], params: &Value, target: Target) -> Result<Exported> {
     let m = plugin.manifest();
     if m.kind != Kind::Exporter {
@@ -95,6 +101,9 @@ pub fn run(plugin: &Plugin, document: &[u8], params: &Value, target: Target) -> 
         "fuel": limits.run_fuel(document.len()), "timeMs": limits.wall_time_ms,
     });
     let params = serde_json::to_vec(&params).map_err(|e| Error::Params(e.to_string()))?;
+    if !document.len().checked_add(params.len()).is_some_and(|bytes| plugin.takes(bytes)) {
+        return Err(Error::Limit(TOO_LARGE.into()));
+    }
     decode(&plugin.run_limited(document, &params, &limits)?)
 }
 

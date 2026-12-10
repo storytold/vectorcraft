@@ -825,6 +825,22 @@ fn the_documented_title_bar_state_is_not_a_preferences_field() {
     }
 }
 
+#[test]
+fn preferences_explains_unavailable_scratch_disk_and_legacy_clipboard_controls() {
+    let mut a = app();
+    open(&mut a, None);
+    for (key, explanation) in [
+        ("scratchPrimary", "does not use scratch disks yet"),
+        ("scratchSecondary", "does not use scratch disks yet"),
+        ("copyAicb", "do not use a legacy vector clipboard format yet"),
+        ("aicbMode", "does not use it yet"),
+    ] {
+        let (enabled, help) = row_state(&mut a, key).unwrap_or_else(|| panic!("missing row {key}"));
+        assert!(!enabled, "{key} is disabled until its feature is available");
+        assert!(help.is_some_and(|h| h.contains(explanation)), "{key} explains why it is unavailable");
+    }
+}
+
 /// Rows that depend on another setting are dimmed while it does not hold; a row the platform does
 /// not show is skipped.
 #[test]

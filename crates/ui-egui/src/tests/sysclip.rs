@@ -140,11 +140,15 @@ pub(crate) fn fake_clipboard_services() -> Services {
     Services { clipboard: Some(Box::new(fake().0)), ..Default::default() }
 }
 
-/// An app with a document and a fake system clipboard, the view centred on (250, 180).
+/// An app with a document and a fake system clipboard, the view centred on (250, 180). On Copy:
+/// PDF is off: a PDF is dated to the second it is made in, so the formats a test compares byte for
+/// byte would differ when the clock moves between two copies.
 pub(super) fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
     let (fake, board) = fake();
     let services = Services { clipboard: Some(Box::new(fake)), ..Default::default() };
-    let mut app = VectorcraftApp::new(Session::new(), services);
+    let mut session = Session::new();
+    session.prefs.copy_as_pdf = false;
+    let mut app = VectorcraftApp::new(session, services);
     run(&mut app, "file.new", json!({"width": 400, "height": 300}));
     let v = app.view_mut().unwrap();
     (v.center, v.fitted) = (Point::new(250.0, 180.0), true);
