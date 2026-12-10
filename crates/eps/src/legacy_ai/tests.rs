@@ -1183,6 +1183,30 @@ fn an_opaque_colorized_image_is_written_over_white() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }
 
+/// An opaque colorized image in a CMYK color writes a midtone as the color at that tint, its inks
+/// scaled before the conversion to RGB, and paper for its white pixel.
+#[test]
+fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
+    let mut doc = Document::new(200.0, 100.0);
+    let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let mut n = colorized_image(&mut doc, (2, 1), vec![128, 255], &Paint::solid(color), (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, n).unwrap();
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    let samples: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
+    let expected = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round() as u8);
+    assert_eq!(samples.len(), 6);
+    let close = (0..3).all(|c| samples[c].abs_diff(expected[c]) <= 1);
+    assert!(close, "{samples:?}, expected {expected:?}");
+    assert_eq!(samples[3..], [255; 3]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
 /// An opaque colorized image in a spot color is written in RGB, so the export warns that the
 /// spot color is left out.
 #[test]

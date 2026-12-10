@@ -253,3 +253,51 @@ fn an_opaque_colorized_image_covers_the_art_below() {
         assert_eq!([px(15), px(45)], [[255, 0, 0, 255], [255, 255, 255, 255]], "{profile:?}");
     }
 }
+
+/// An opaque colorized image in a CMYK color draws a midtone as the color at that tint, its inks
+/// scaled before the conversion to RGB.
+#[test]
+fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
+    let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let bytes = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    let mut d = document(bytes, Some(Paint::solid(color)));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let expected = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round() as u8);
+    for profile in [Profile::Svg11, Profile::Tiny12] {
+        let out = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None);
+        let (actual, paper) = rendered(&out.svg);
+        let close = (0..3).all(|c| actual[c].abs_diff(expected[c]) <= 2);
+        assert!(close, "{profile:?}: {actual:?}, expected {expected:?}");
+        assert_eq!(paper, [255; 4]);
+        assert!(out.warnings.is_empty());
+    }
+}
+
+/// Two opaque instances of one image, in a CMYK color and in the RGB color it converts to, write
+/// their own midtones: the samples are tints in each color's model, so they do not share pixels.
+#[test]
+fn opaque_images_in_colors_of_one_rgb_keep_their_own_midtones() {
+    let cmyk = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let [r, g, b] = cmyk.to_rgb();
+    let rgb = Color::Rgb { r, g, b };
+    let bytes = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    let mut d = document(bytes, Some(Paint::solid(cmyk)));
+    let first = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(first).unwrap().extras_mut().colorize_opaque = true;
+    let mut second = (*d.layers[0].children().unwrap()[0]).clone();
+    second.id = d.alloc_id();
+    second.extras_mut().colorize = Some(Box::new(Paint::solid(rgb)));
+    if let NodeKind::Image(im) = &mut second.kind {
+        im.xf = Affine::translate((10.0, 30.0)) * Affine::scale(10.0);
+    }
+    d.insert(d.default_layer(), 1, second).unwrap();
+    let to8 = |c: Color| c.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round() as u8);
+    let (want_cmyk, want_rgb) = (to8(cmyk), to8(rgb));
+    assert!((0..3).any(|c| want_cmyk[c].abs_diff(want_rgb[c]) > 4), "{want_cmyk:?} {want_rgb:?}");
+    let out = export_full(&d, &ExportOptions { artboard: Some(0), ..Default::default() }, None);
+    let got = samples(&out.svg, &[(15, 15), (15, 35)]);
+    for (actual, expected) in got.iter().zip([want_cmyk, want_rgb]) {
+        assert!((0..3).all(|c| actual[c].abs_diff(expected[c]) <= 2), "{got:?}, expected {want_cmyk:?} and {want_rgb:?}");
+    }
+}

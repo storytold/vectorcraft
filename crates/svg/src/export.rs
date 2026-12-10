@@ -274,8 +274,9 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
-/// pixels, and whether the image is opaque.
-type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool);
+/// pixels, and whether the image is opaque. An opaque image also carries its color's model and
+/// component bits, since its midtones are tints in that model.
+type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
 
 struct Writer<'a> {
     doc: &'a Document,
