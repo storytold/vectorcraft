@@ -1277,10 +1277,12 @@ fn as_art_opts(
             // overprints only when every fill and stroke that draws overprints too, as it does
             // while they are the image's own rows.
             {
-                let discard_white = paint_doc.map_or_else(|| DiscardWhite::new(false), DiscardWhite::of);
                 let mut e = image.extras_mut();
                 e.colorize = n.extras().colorize.clone();
-                e.colorize_overprint = n.extras().colorize_overprint && image_rows_overprint(n, &discard_white);
+                e.colorize_overprint = n.extras().colorize_overprint && {
+                    let discard_white = paint_doc.map_or_else(|| DiscardWhite::new(false), DiscardWhite::of);
+                    image_rows_overprint(n, &discard_white)
+                };
                 e.pixelated = n.extras().pixelated;
                 e.color_mask = n.extras().color_mask.clone();
                 e.image_quad = n.extras().image_quad.clone();
