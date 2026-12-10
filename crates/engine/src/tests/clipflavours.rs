@@ -548,15 +548,15 @@ fn copy_offers_flavours_by_the_preferences() {
     assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([]));
     copy_red_square(&mut s);
     let mimes = |s: &Session| s.clipboard_flavours().iter().map(|f| f.mime).collect::<Vec<_>>();
-    // Defaults: Include SVG Code on, PDF off.
-    assert_eq!(mimes(&s), [TEXT, SVG, PNG]);
-    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([TEXT, SVG, PNG]));
+    // Defaults: Include SVG Code on, PDF on.
+    assert_eq!(mimes(&s), [TEXT, SVG, PDF, PNG]);
+    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([TEXT, SVG, PDF, PNG]));
     let f = s.clipboard_flavours();
     assert!(String::from_utf8_lossy(&f[0].data).contains("<svg") && f[0].data == f[1].data);
-    assert!(f[2].data.starts_with(b"\x89PNG"));
-    run(&mut s, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
-    assert_eq!(mimes(&s), [TEXT, SVG, PDF, PNG]);
-    assert!(s.clipboard_flavours()[2].data.starts_with(b"%PDF"));
+    assert!(f[2].data.starts_with(b"%PDF"));
+    assert!(f[3].data.starts_with(b"\x89PNG"));
+    run(&mut s, "prefs.set", json!({"key": "copyAsPdf", "value": false}));
+    assert_eq!(mimes(&s), [TEXT, SVG, PNG]);
     run(&mut s, "prefs.set", json!({"values": {"copyAsSvg": false, "copyAsPdf": false}}));
     assert_eq!(mimes(&s), [PNG]);
     // Type only: its text is the plain text, even without SVG.
@@ -661,7 +661,7 @@ fn a_copy_with_a_large_image_offers_no_svg_text() {
         run(&mut s, "clipboard.importImage", json!({"dataBase64": vectorcraft_format::base64_encode(&png)}));
         run(&mut s, "edit.paste", json!({}));
         run(&mut s, "edit.copy", json!({}));
-        let want: &[&str] = if text { &[TEXT, SVG, PNG] } else { &[SVG, PNG] };
+        let want: &[&str] = if text { &[TEXT, SVG, PDF, PNG] } else { &[SVG, PDF, PNG] };
         assert_eq!(mimes(&s), want, "{side} px");
         assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!(want), "{side} px");
         // The SVG still embeds the picture, for apps that read it.
