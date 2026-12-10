@@ -136,7 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Attach to Active Plane",
             [],
             None,
-            "{ids?|id?, plane?: left|right|ground (default: the active plane)} project the objects onto the plane",
+            "{ids?|id?, plane?: left|right|ground (default: the active plane)} project the objects onto the plane, keeping each one's proportions, its bounds' top-left corner and which way is up and right; an object already on that plane stays where it is",
             has_doc,
             attach
         ),

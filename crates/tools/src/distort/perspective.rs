@@ -549,6 +549,36 @@ impl PerspectiveGrid {
         h.checked_then_after(&Homography::from_affine(m))
     }
 
+    /// The map that puts existing flat art with bounds `b` onto `plane` keeping its proportions
+    /// (Attach to Active Plane): `b`'s top-left corner stays where it is, and the art lies along the
+    /// plane's axes with one scale for both, each axis turned so that right and down on the page
+    /// stay right and down at that corner. The scale is the plane-space length of `b`'s longer side
+    /// measured between its top-left and bottom-right corners, over that side's length on the page;
+    /// a box with no size keeps plane units. `None` when the plane cannot hold `b`: beyond the
+    /// horizon, or a scale that is not finite or not above 1e-12.
+    pub fn keep_shape_homography(&self, plane: Plane, b: Rect) -> Option<Homography> {
+        let h = self.homography(plane)?;
+        let hi = h.inverse()?;
+        let tl = Point::new(b.x0, b.y0);
+        let a = hi.apply(tl)?;
+        let c = hi.apply(Point::new(b.x1, b.y1))?;
+        let sx = if h.apply(a + Vec2::new(1.0, 0.0))?.x < tl.x { -1.0 } else { 1.0 };
+        let sy = if h.apply(a + Vec2::new(0.0, 1.0))?.y < tl.y { -1.0 } else { 1.0 };
+        let (w, ht) = (b.width().abs(), b.height().abs());
+        let k = if w == 0.0 && ht == 0.0 {
+            1.0
+        } else if w >= ht {
+            (c.x - a.x).abs() / w
+        } else {
+            (c.y - a.y).abs() / ht
+        };
+        if !(k.is_finite() && k > 1e-12) {
+            return None;
+        }
+        let m = Affine::new([sx * k, 0.0, 0.0, sy * k, a.x - sx * k * b.x0, a.y - sy * k * b.y0]);
+        h.checked_then_after(&Homography::from_affine(m))
+    }
+
     /// The map that puts flat art drawn at `at` onto `plane` keeping its sizes in plane units (a
     /// click-to-size shape dialog's shape): `at` stays where it is, and right and down on the page
     /// go the ways the plane's axes run on the page there.
@@ -1070,6 +1100,38 @@ mod tests {
         let vp = Point::new(g.vp_right, g.horizon);
         assert!((tr - Point::new(b.x0, b.y0)).cross(vp - Point::new(b.x0, b.y0)).abs() < 1e-6);
         assert!(tr.y != b.y0);
+    }
+
+    #[test]
+    fn keep_shape_homography_keeps_the_top_left_corner_and_one_scale() {
+        let g = grid(2);
+        for pl in [Plane::Left, Plane::Right, Plane::Ground] {
+            let d = g.domain(pl);
+            let tl = g.to_page(pl, Point::new(d.x0 + d.width() * 0.3, d.y0 + d.height() * 0.4)).unwrap();
+            let hi = g.homography(pl).unwrap().inverse().unwrap();
+            // Wide, tall, and a box with no size, which keeps plane units.
+            for (w, h) in [(200.0, 30.0), (30.0, 200.0), (0.0, 0.0)] {
+                let m = g.keep_shape_homography(pl, Rect::new(tl.x, tl.y, tl.x + w, tl.y + h)).unwrap();
+                assert!((m.apply(tl).unwrap() - tl).hypot() < 1e-6, "{pl:?} {w}×{h}: the corner stays");
+                let q = |v: Vec2| hi.apply(m.apply(tl + v).unwrap()).unwrap() - hi.apply(tl).unwrap();
+                let (right, down) = (q(Vec2::new(1.0, 0.0)), q(Vec2::new(0.0, 1.0)));
+                assert!(right.y.abs() < 1e-9 && down.x.abs() < 1e-9, "{pl:?} {w}×{h}: axis-aligned on the plane: {right:?} {down:?}");
+                assert!((right.x.abs() - down.y.abs()).abs() < 1e-9, "{pl:?} {w}×{h}: one scale: {right:?} {down:?}");
+                // The longer side spans on the plane what it spanned between the box's corners
+                // before; a box with no size keeps plane units.
+                let (a, c) = (hi.apply(tl).unwrap(), hi.apply(tl + Vec2::new(w, h)).unwrap());
+                if w == 0.0 {
+                    assert!((right.x.abs() - 1.0).abs() < 1e-9, "{pl:?}: plane units: {right:?}");
+                } else if w >= h {
+                    assert!((q(Vec2::new(w, 0.0)).x.abs() - (c.x - a.x).abs()).abs() < 1e-6, "{pl:?} {w}×{h}: width on the plane");
+                } else {
+                    assert!((q(Vec2::new(0.0, h)).y.abs() - (c.y - a.y).abs()).abs() < 1e-6, "{pl:?} {w}×{h}: height on the plane");
+                }
+                // Right and down on the page stay right and down at the corner.
+                assert!(m.apply(tl + Vec2::new(1.0, 0.0)).unwrap().x > tl.x, "{pl:?} {w}×{h}: right stays right");
+                assert!(m.apply(tl + Vec2::new(0.0, 1.0)).unwrap().y > tl.y, "{pl:?} {w}×{h}: down stays down");
+            }
+        }
     }
 
     #[test]
