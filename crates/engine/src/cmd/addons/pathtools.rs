@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use craft_geom::{PathData, Point, SubPath};
 use serde_json::{Value, json};
-use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, NodeId, NodeKind};
+use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, NodeId, NodeKind, Selection};
 use vectorcraft_pathops::addons::{self as po, pathtools as pt};
 
 use super::super::draw2::{replace_with_pieces, usize_opt};
@@ -193,6 +193,33 @@ pub fn specs() -> Vec<CommandSpec> {
     v.extend(bounding::specs());
     v.extend(inscribed::specs());
     v
+}
+
+/// The key anchor, when it is on path `id`.
+fn key_on(sel: &Selection, id: NodeId) -> Option<AnchorRef> {
+    sel.key_anchor.filter(|(key, _)| *key == id).map(|(_, r)| r)
+}
+
+/// Where anchor `(si, ai)` of `path` comes among `pieces`, the paths that take its place: the index
+/// of the piece, and the anchor of that piece. `from` gives, for each subpath of the pieces in
+/// turn, the subpath of `path` it was cut from. An anchor of a cut subpath is found by its point;
+/// `None` when the pieces of its subpath have no anchor there, or it is not the only one there.
+fn anchor_in_pieces(path: &PathData, (si, ai): AnchorRef, pieces: &[PathData], from: &[usize]) -> Option<(usize, AnchorRef)> {
+    let sp = path.subpaths.get(si)?;
+    let subpaths = pieces.iter().enumerate().flat_map(|(n, piece)| piece.subpaths.iter().enumerate().map(move |(i, q)| (n, i, q)));
+    let cut: Vec<_> = subpaths.zip(from).filter(|(_, from)| **from == si).map(|(q, _)| q).collect();
+    if let [(n, i, q)] = cut.as_slice()
+        && *q == sp
+    {
+        return Some((*n, (*i, ai)));
+    }
+    let p = sp.anchors.get(ai)?.p;
+    let at = |sp: &SubPath| -> Vec<usize> { (0..sp.anchors.len()).filter(|&k| sp.anchors.get(k).is_some_and(|a| a.p.distance(p) <= 1e-6)).collect() };
+    if at(sp).len() != 1 {
+        return None;
+    }
+    let there: Vec<_> = cut.iter().flat_map(|(n, i, q)| at(q).into_iter().map(|k| (*n, (*i, k)))).collect();
+    if let [only] = there.as_slice() { Some(*only) } else { None }
 }
 
 /// The distinct editable paths (not guides) under `roots`, in traversal order, compound path members included.
@@ -823,27 +850,32 @@ fn crossings(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let mut pieces: Vec<SubPath> = vec![];
-            // Where each subpath that is not split comes among the pieces: a key anchor on it stays.
-            let mut kept: Vec<Option<usize>> = vec![];
-            for (sp, m) in subs.iter().zip(&marks) {
-                let parts = sp.cut_at(m);
-                kept.push((parts.len() == 1 && parts.first() == Some(sp)).then_some(pieces.len()));
-                pieces.extend(parts);
+            let mut from = vec![];
+            for (si, (sp, m)) in subs.iter().zip(&marks).enumerate() {
+                pieces.extend(sp.cut_at(m));
+                from.resize(pieces.len(), si);
             }
-            sel.renumber_key_anchor(id, |(si, ai)| Some((kept.get(si).copied().flatten()?, *moved.get(si)?.get(ai)?)));
-            sel.anchors.remove(&id);
-            sel.segments.remove(&id);
             // A path of one subpath becomes a path per piece; a compound shape's pieces stay its subpaths.
-            if subs.len() == 1 {
-                let made = replace_with_pieces(d, &mut beside, id, pieces.into_iter().map(PathData::single).collect())?;
+            let one = subs.len() == 1;
+            let pieces: Vec<PathData> = if one { pieces.into_iter().map(PathData::single).collect() } else { vec![PathData::new(pieces)] };
+            let spot = key_on(sel, id).and_then(|r| anchor_in_pieces(d.node(id)?.path_data()?, r, &pieces, &from));
+            sel.select_path_whole(id);
+            if one {
+                let made = replace_with_pieces(d, &mut beside, id, pieces)?;
+                if let Some((n, r)) = spot {
+                    sel.key_anchor = made.get(n).map(|id| (*id, r));
+                }
                 for n in &made {
                     if !sel.contains(*n) {
                         sel.add(*n);
                     }
                 }
                 all.extend(made);
-            } else {
-                set_path(d, id, PathData::new(pieces));
+            } else if let Some(piece) = pieces.into_iter().next() {
+                set_path(d, id, piece);
+                if let Some((_, r)) = spot {
+                    sel.key_anchor = Some((id, r));
+                }
                 all.push(id);
             }
         }

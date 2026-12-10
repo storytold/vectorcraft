@@ -14,6 +14,7 @@ use vectorcraft_tools::addons::trim::plan::{self, Limits, Pick, Stretches};
 use super::super::super::draw2::replace_with_pieces;
 use super::super::super::pathops::Beside;
 use super::super::super::{CommandSpec, bad, cmd, finite_numbers, has_doc, number_or, switch_or};
+use super::{anchor_in_pieces, key_on};
 use crate::{Result, Session};
 
 #[cfg(test)]
@@ -107,12 +108,15 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         let mut selected_ids: HashSet<NodeId> = sel.objects.iter().copied().collect();
         let mut joining: Vec<NodeId> = vec![];
         let mut gone: Vec<NodeId> = vec![];
-        for plan::Trimmed { id, pieces, kept, .. } in plan {
+        for plan::Trimmed { id, pieces, from, .. } in plan {
             let selected = selected_ids.contains(&id);
-            sel.anchors.remove(&id);
-            sel.segments.remove(&id);
-            sel.renumber_key_anchor(id, |(si, ai)| kept.get(si).copied().flatten().map(|si| (si, ai)));
+            // A key anchor the trim leaves stays on its anchor.
+            let spot = key_on(sel, id).and_then(|r| anchor_in_pieces(d.node(id)?.path_data()?, r, &pieces, &from));
+            sel.select_path_whole(id);
             let made = replace_with_pieces(d, &mut beside, id, pieces)?;
+            if let Some((n, r)) = spot {
+                sel.key_anchor = made.get(n).map(|id| (*id, r));
+            }
             // The pieces of a selected path are selected; what was not selected stays so.
             if made.is_empty() {
                 gone.push(id);

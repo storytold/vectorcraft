@@ -12,7 +12,7 @@ use vectorcraft_render::effects;
 use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read, stored, to_json};
 
 use super::super::super::menucmds::whole_or;
-use super::super::super::object;
+use super::super::super::object::{self, same_corner_anchor};
 use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, has_doc, has_selection};
 use crate::{EngineError, MAX_COORD, Result, Session};
 
@@ -96,15 +96,19 @@ fn same_anchor(old: &ParametricShape, new: &ParametricShape, (si, ai): (usize, u
     // The outlines about the shape's center, so that its place does not matter.
     let upright = |s: &ParametricShape| ParametricShape { center: Point::ZERO, rotation: 0.0, ..*s };
     let (was, now) = (upright(old).path()?, upright(new).path()?);
-    if !old.sliced() && !new.sliced() {
-        // Two whole outlines with the same corners rounded number their anchors alike.
+    if !old.sliced() && !new.sliced() && (!old.kind.counted() || old.count == new.count) {
+        // For each anchor of a whole outline, the corner of the outline with sharp corners it comes from.
         let corners = |s: &ParametricShape| {
             let sharp = ParametricShape { radius: 0.0, ..upright(s) }.path()?;
             let radius = if s.kind.rounds() { s.radius } else { 0.0 };
             Some(cut_corners(&sharp, &vec![radius; sharp.anchor_count()], &[]).1)
         };
-        if corners(old)? == corners(new)? {
-            return now.subpaths.get(si)?.anchors.get(ai).map(|_| (si, ai));
+        let (before, after) = (corners(old)?, corners(new)?);
+        let corner = *before.get(si)?.get(ai)?;
+        // The anchor keeps its place where its corner is drawn with as many anchors, round or sharp.
+        let drawn = |layout: &[Vec<usize>]| layout.iter().flatten().filter(|c| **c == corner).count();
+        if drawn(&before) == drawn(&after) {
+            return same_corner_anchor(&before, (si, ai), &after, corner);
         }
     }
     // Otherwise it is the anchor exactly where stretching the shape puts it.

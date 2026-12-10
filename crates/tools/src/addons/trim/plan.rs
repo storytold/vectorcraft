@@ -68,9 +68,8 @@ pub struct Trimmed {
     /// What takes its place: a path per piece for a path of one subpath, one path holding the
     /// pieces for a path of more, nothing when no piece is left.
     pub pieces: Vec<PathData>,
-    /// Each original subpath's index in the path left when it stays unchanged. Entries are
-    /// `None` for trimmed subpaths and for a path of one subpath, whose pieces become separate paths.
-    pub kept: Vec<Option<usize>>,
+    /// For each subpath of `pieces` in turn, the original subpath it is what is left of.
+    pub from: Vec<usize>,
     /// The stretches removed, each an open subpath.
     pub removed: Vec<SubPath>,
     /// How many stretches were removed.
@@ -165,13 +164,13 @@ fn touches(piece: &SubPath, pick: &Pick, budget: &mut usize) -> Result<bool, Too
     }
 }
 
-/// What a trim leaves of a path: its subpaths, the stretches removed and how many, and the new
-/// indices of unchanged original subpaths that stay together in one path.
+/// What a trim leaves of a path: its subpaths, the stretches removed and how many, and the
+/// original subpath each subpath left comes from.
 struct Cut {
     subs: Vec<SubPath>,
     removed: Vec<SubPath>,
     count: usize,
-    kept: Vec<Option<usize>>,
+    from: Vec<usize>,
 }
 
 /// `sp` without the stretches of `stretches` that `remove` marks, each stretch left a piece of its
@@ -248,7 +247,7 @@ fn trimmed<'a>(
         }
     };
     let mut subs = vec![];
-    let mut kept = vec![];
+    let mut from = vec![];
     let mut removed = vec![];
     let mut count = 0;
     for ((si, sp), spans) in path.subpaths.iter().enumerate().zip(&all) {
@@ -262,18 +261,15 @@ fn trimmed<'a>(
         let left = if join { pt::without_spans(sp, spans, &marks) } else { apart(sp, spans, &marks) };
         match left {
             Some(pieces) => {
-                kept.push(None);
                 count += marks.iter().filter(|m| **m).count();
                 removed.extend(spans.iter().zip(&marks).filter(|(_, m)| **m).map(|(s, _)| pt::slice(sp, *s)).filter(|p| p.anchors.len() >= 2));
                 subs.extend(pieces);
             }
-            None => {
-                kept.push((path.subpaths.len() > 1).then_some(subs.len()));
-                subs.push(sp.clone());
-            }
+            None => subs.push(sp.clone()),
         }
+        from.resize(subs.len(), si);
     }
-    Ok((count > 0).then_some(Cut { subs, removed, count, kept }))
+    Ok((count > 0).then_some(Cut { subs, removed, count, from }))
 }
 
 /// What `pick` removes from the document's paths, bottom to top. With `isolation` (the isolated
@@ -340,7 +336,7 @@ pub fn plan_joined(
         let Some((id, path, b)) = parts.get(i) else { continue };
         let reach = b.inflate(1e-3, 1e-3);
         let others = || parts.iter().enumerate().filter(|(j, (_, _, ob))| *j != i && reach.overlaps(*ob)).map(|(_, (_, o, _))| *o).collect();
-        let Some(Cut { subs, removed, count, kept }) = trimmed(*id, path, &others, pick, on, join, &mut budget, &mut work, stretches)? else {
+        let Some(Cut { subs, removed, count, from }) =trimmed(*id, path, &others, pick, on, join, &mut budget, &mut work, stretches)? else {
             continue;
         };
         // A path of one subpath becomes a path per piece; the pieces of one with more stay its subpaths.
@@ -349,7 +345,7 @@ pub fn plan_joined(
             (1, false) => subs.into_iter().map(PathData::single).collect(),
             _ => vec![PathData::new(subs)],
         };
-        out.push(Trimmed { id: *id, pieces, kept, removed, count });
+        out.push(Trimmed { id: *id, pieces, from, removed, count });
     }
     Ok(out)
 }
