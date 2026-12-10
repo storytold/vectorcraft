@@ -201,11 +201,10 @@ fn on_object(cx: &ToolContext, id: NodeId, p: Point) -> bool {
         !effects
     };
     let unmasked = || {
-        ancestry.iter().filter_map(|a| cx.doc.node(*a)).filter(|a| a.clips()).all(|a| {
-            a.children()
-                .and_then(|c| c.first())
-                .is_none_or(|clip| clip.id == id || plain(clip) && contains(&vectorcraft_doc::hit::clip_regions(clip)))
-        })
+        ancestry
+            .iter()
+            .filter_map(|a| cx.doc.node(*a).and_then(vectorcraft_doc::Node::clipping_path))
+            .all(|clip| clip.id == id || plain(clip) && contains(&vectorcraft_doc::hit::clip_regions(clip)))
     };
     if contains(&n.clip_shapes(None)) && unmasked() {
         return true;
@@ -570,8 +569,9 @@ mod tests {
         let l = d.layers[0].id;
         let (group, clip, id) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
         obj.id = id;
-        let mask = Node::path(clip, craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 160.0, 200.0)), Appearance::default_art());
-        d.insert(Some(l), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(mask), Arc::new(obj)], clip: true })).unwrap();
+        let mut mask = Node::path(clip, craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 160.0, 200.0)), Appearance::default_art());
+        mask.set_clipping_path(true);
+        d.insert(Some(l), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(obj), Arc::new(mask)], clip: true })).unwrap();
         let mut s = Selection::default();
         s.add(id);
         let p = paint();

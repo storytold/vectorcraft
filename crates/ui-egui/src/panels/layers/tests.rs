@@ -43,6 +43,36 @@ fn feed(app: &mut VectorcraftApp, events: Vec<LayersEvent<RowId>>) {
     rows::apply(app, events);
 }
 
+/// A clip group's clipping path is underlined wherever its row is: on top, where Make Clipping
+/// Mask leaves it, and between the art once moved there.
+#[test]
+fn a_clip_groups_clipping_path_row_is_underlined_wherever_it_is() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+    let rect = |app: &mut VectorcraftApp, x: u64, w: u64| {
+        run(app, "shape.rectangle", json!({"x": x, "y": x, "width": w, "height": w}))["id"].as_u64().unwrap()
+    };
+    let (art, small, mask) = (rect(&mut app, 0, 100), rect(&mut app, 40, 20), rect(&mut app, 25, 50));
+    run(&mut app, "select.set", json!({"ids": [art, small, mask]}));
+    run(&mut app, "object.clippingMask.make", json!({}));
+    run(&mut app, "select.none", json!({}));
+    expand(&mut app, &json!({})).unwrap();
+    // The rows inside the clip group, top down, each with whether it is underlined.
+    let members = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        let rows = LayerRows::new(app, st);
+        listed_ids(app)
+            .into_iter()
+            .filter(|(_, depth)| *depth == 2)
+            .map(|(id, _)| (id.0, rows.info(&RowId::Node(id)).underline == craft::ui::list::LabelUnderline::Solid))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(members(&app), [(mask, true), (small, false), (art, false)]);
+    run(&mut app, "layer.move", json!({"ids": [mask], "target": small, "place": "below"}));
+    assert_eq!(members(&app), [(small, false), (mask, true), (art, false)]);
+}
+
 /// Modifiers with only the named keys held.
 // PLAN: assumed `Mods` has public `alt` and `cmd` fields and `Mods::NONE` (keymap).
 fn mods(alt: bool, cmd: bool) -> Mods {

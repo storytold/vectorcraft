@@ -704,7 +704,12 @@ fn transparency_clipping_and_opacity_masks_come_back_from_the_editing_copy() {
     let mut arts = vec![];
     before.walk(|n| arts.extend(n.extras().mask.as_ref().map(|m| matches!(m.art.kind, vectorcraft_doc::NodeKind::Path { .. }))));
     assert_eq!(arts, [true]);
-    let want = see_through_outline(&before);
+    // The editing copy keeps each clipping path first, as files do (opening it puts it on top).
+    let want = {
+        let mut first = before.clone();
+        first.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+        see_through_outline(&first)
+    };
     for opts in [json!({"format": "ai"}), json!({"format": "ai", "compress": false}), json!({"format": "ai", "pdfCompatible": true})] {
         let bytes = b64(&s.execute("document.export", &opts).unwrap());
         assert_eq!(see_through_outline(&editing_copy(&bytes)), want, "{opts}");
@@ -717,7 +722,8 @@ fn transparency_clipping_and_opacity_masks_come_back_from_the_editing_copy() {
     for f in &files {
         let copy = editing_copy(&std::fs::read(f).unwrap());
         if f.ends_with("-2.ai") {
-            assert!(copy.layers.iter().all(|l| l.children().is_none_or(Vec::is_empty)), "{f} {:#?}", see_through_outline(&copy));
+            let child_count: usize = copy.layers.iter().filter_map(|l| l.children()).map(Vec::len).sum();
+            assert_eq!(child_count, 0, "{f} {:#?}", see_through_outline(&copy));
         } else {
             assert_eq!(see_through_outline(&copy), want, "{f}");
         }

@@ -782,7 +782,7 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
 /// past its plain shape, and to where its stroke paints along it. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
     match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => match children.first() {
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => match n.clipping_path() {
             Some(c) if effects::needs_bake(c) => {
                 let s = c.appearance.outset();
                 let region = effects::clip_outline(c).map(|(bp, _)| bp.bounding_box().inflate(s, s));

@@ -10,7 +10,7 @@ mod tests;
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
-use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject, TextRun};
+use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject, TextRun};
 use vectorcraft_render::effects;
 use vectorcraft_text::edit;
 use vectorcraft_text::retype::is_combining_mark;
@@ -472,10 +472,8 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let numbered: Vec<u64> = texts.iter().take(numbers.len()).map(|(id, _)| id.0).collect();
-    // A clipping group's or layer's mask is its first child; removing it would make the next child the mask.
-    let mask = |id: NodeId| {
-        d.parent_of(id).and_then(|g| d.node(g)).is_some_and(|g| g.clips() && g.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
-    };
+    // Keep a group's or layer's clipping path when removing unused text.
+    let mask = |id: NodeId| d.parent_of(id).and_then(|g| d.node(g)).and_then(Node::clipping_path).is_some_and(|c| c.id == id);
     let removed: Vec<NodeId> =
         if o.remove_unused { texts.iter().skip(numbers.len()).map(|(id, _)| *id).filter(|id| !mask(*id)).collect() } else { vec![] };
     if plans.is_empty() && removed.is_empty() {

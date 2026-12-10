@@ -1001,7 +1001,7 @@ fn rasterize_sources(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
             return Err(bad(cmd, format!("id {} is part of a compound path or another object; give that object's id", id.0)));
         }
         // A clipping path's image would clip its siblings to a rectangle.
-        if parent.is_some_and(Node::clips) && d.position(*id).is_some_and(|(_, i, _)| i == 0) {
+        if parent.and_then(Node::clipping_path).is_some_and(|c| c.id == *id) {
             let message = if parent.is_some_and(Node::is_layer) {
                 "is a layer's clipping path and cannot be rasterized on its own"
             } else {

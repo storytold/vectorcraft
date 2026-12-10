@@ -264,6 +264,10 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
         }
         d.linked_only_images()
     });
+    // A clip's clipping path is saved first, under its art (the art placed documents became too):
+    // versions that take a clip's first member as its clipping path read it there, and a compound
+    // path or type, whose mark isn't saved, is found there again.
+    put_clipping_paths(&mut d, vectorcraft_doc::ClippingPathAt::First);
     // The art placed documents became for older versions is rounded too.
     if let Some(decimals) = o.precision {
         d.round_geometry(decimals.min(MAX_PRECISION));
@@ -310,6 +314,25 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
     let out = f(d);
     art.write_back(d);
     out
+}
+
+/// Normalize document clipping order and the override paths in every stored brush. Temporary
+/// brush projections retain native-first order: their non-path clipping marks are not serialized.
+/// Existing mounted art keeps its owners and follows the requested display or wire order.
+pub fn put_clipping_paths(d: &mut Document, at: vectorcraft_doc::ClippingPathAt) {
+    let art = StoredArt::read_all(d);
+    if art.is_empty() {
+        d.put_clipping_paths(at);
+        return;
+    }
+    let mounted = std::mem::take(&mut d.mounted_art);
+    art.mount_as_stored(d);
+    let native_roots = d.mounted_art.len();
+    d.mounted_art.extend(mounted);
+    d.put_clipping_paths_with_native_art(at, native_roots);
+    let mounted = d.mounted_art.split_off(native_roots);
+    art.write_back(d);
+    d.mounted_art = mounted;
 }
 
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
@@ -632,6 +655,11 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // the walk recurses; before the canvas check, which takes a layer's first member as its
     // clipping path).
     doc.tidy_ruler_guides();
+    // Untrusted: a clipping mark only on a clip's first member, where the file keeps its clipping
+    // path (versions before marks left marks on paths moved within or out of their clips; after
+    // the depth limit: the walk recurses; before the canvas check, which finds a clip's clipping
+    // path by its mark and drops the clip with it when it lies beyond the canvas).
+    doc.tidy_clipping_marks();
     // Untrusted: nothing beyond the canvas, where no edit may leave anything (after the depth
     // limit: the walk recurses). A file whose artboards all lie there has no page to show (#3575).
     let had_artboards = !doc.artboards.is_empty();
@@ -646,6 +674,9 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
+    // A clip's clipping path, first in the file, goes on top of its art, marked (after the ruler
+    // guides become nodes: it goes under them).
+    put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
     // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
     // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
     doc.keep_type_values_in_range();
