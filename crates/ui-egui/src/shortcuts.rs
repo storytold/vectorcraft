@@ -177,7 +177,8 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
 
 /// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else ends
 /// the first thing on: pattern editing, isolation, Global Edit, a rotated view or a full screen mode. With Escape
-/// Deselects on, an Escape that ends none of these deselects.
+/// Deselects on, a plain Escape that ends none of these deselects, unless a path is being drawn or a tool's gesture
+/// is running.
 pub(crate) fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // Cancel reads the same in either reading direction.
     if !keys::with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) {
@@ -231,11 +232,21 @@ fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
     } else if app.session.prefs.escape_deselects
         && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none())
         && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released())
-        && app.session.active().is_some_and(|d| d.selection.has_objects_or_guides() || !d.selection.slices.is_empty())
+        && !app.session.tool_busy()
+        && !app.session.tool_ends_on_escape(app.view_info())
+        && app.session.active().is_some_and(|d| something_to_deselect(&d.selection))
     {
-        // Escape Deselects: a plain Escape with nothing else to end deselects. With nothing selected it runs nothing.
+        // Escape Deselects: a plain Escape with nothing else to end deselects. A path being drawn or a tool's
+        // gesture that reaches here (an Escape from a floating panel's window) keeps the selection. With nothing
+        // selected it runs nothing.
         let _ = app.run("select.none", json!({}));
     }
+}
+
+/// Does `select.none` change `selection`: are objects, ruler guides or slices selected, or an object or layer
+/// targeted (an empty layer's target selects no art)?
+fn something_to_deselect(selection: &vectorcraft_doc::Selection) -> bool {
+    selection.has_objects_or_guides() || !selection.slices.is_empty() || selection.target.is_some()
 }
 
 /// An arrow nudge of the window or of a tool that left it. `direction` points the way of the arrow. In

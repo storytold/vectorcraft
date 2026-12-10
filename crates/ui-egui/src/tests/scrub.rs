@@ -108,6 +108,9 @@ fn scrubbing_w_in_the_app_is_one_undo_step() {
 fn escape_ending_a_scrub_keeps_the_selection_with_escape_deselects_on() {
     let (mut app, ctx) = app_with_rect();
     app.run("prefs.set", json!({"key": "escapeDeselects", "value": true})).unwrap();
+    drag_w(&mut app, &ctx, 40.0, false);
+    assert!(width(&app) > 100.0, "the scrub changes the width: {}", width(&app));
+    app.run("edit.undo", json!({})).unwrap();
     drag_w(&mut app, &ctx, 40.0, true);
     assert!((width(&app) - 100.0).abs() < 1e-6, "Escape: {}", width(&app));
     assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1, "Escape ended the scrub and kept the selection");
