@@ -152,6 +152,29 @@ fn only_the_chosen_anchors_of_a_partial_selection_are_selected() {
     assert_eq!(marks(&app).selection.anchors, vec![KnotRef::new(0, 2)], "partial: the chosen anchor");
 }
 
+#[test]
+fn a_selected_segment_fills_its_endpoints_without_selecting_the_anchors() {
+    let (mut app, curve) = scene();
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 1)].into_iter().collect());
+
+    let anchors = marks(&app);
+    assert_eq!(anchors.selection.segment, Some(KnotRef::new(0, 1)));
+    assert!(anchors.selection.anchors.is_empty(), "the editable selection remains segment-only");
+    assert_eq!(anchors.plain.len(), 1, "only endpoint markers are added without handles");
+    let marked = &anchors.plain[0];
+    let NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(curve).unwrap().kind else { panic!("a path") };
+    let expected = [path.subpaths[0].anchors[1].p, path.subpaths[0].anchors[2].p];
+    let actual: Vec<_> = marked.subpaths.iter().map(|subpath| subpath.knots[0].anchor).collect();
+    assert_eq!(actual, expected, "the filled markers are the selected segment's endpoints");
+    assert_eq!(
+        anchors.plain_selection.others,
+        vec![(curve.0, vec![KnotRef::new(0, 0), KnotRef::new(1, 0)])],
+        "the visual-only markers identify both endpoints"
+    );
+}
+
 /// The instance's outline comes from its symbol's art, which is not part of the instance's node.
 #[test]
 fn an_edit_of_a_symbol_outlines_its_instance_again() {
@@ -1102,7 +1125,7 @@ fn canvas_app() -> (VectorcraftApp, NodeId) {
 fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     let (mut app, curve) = scene();
     let ctx = crate::testing::ui_context();
-    let compare = |app: &mut VectorcraftApp, case: &str, change: &dyn Fn(&mut Anchors)| {
+    let compare = |app: &mut VectorcraftApp, case: &str, extra_marks: usize, change: &dyn Fn(&mut Anchors)| {
         canvas_frame(app, &ctx, vec![]);
         if let Some(marks) = app.canvas.selection_marks.as_mut() {
             change(&mut marks.anchors);
@@ -1111,26 +1134,27 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
         // The overlay paints its anchors and handles as one kept mesh, the marks paint them one shape at a time.
         let (marks, runs) = kept_like(&overlay, canvas_shapes(app, &ctx, false), &ctx);
         assert!(runs > 0, "{case}: the overlay painted the marks as a kept mesh ({} shapes)", overlay.len());
-        let differs = overlay.iter().zip(&marks).position(|(a, b)| a != b);
-        assert!(
-            overlay == marks,
-            "{case}: {} shapes from the overlay, {} from the marks, first difference at {differs:?}",
-            overlay.len(),
-            marks.len()
-        );
+        let mut remaining = marks;
+        for shape in &overlay {
+            let Some(index) = remaining.iter().position(|mark| mark == shape) else {
+                panic!("{case}: the marks did not paint an overlay shape");
+            };
+            remaining.remove(index);
+        }
+        assert_eq!(remaining.len(), extra_marks, "{case}: unexpected extra selection marks");
     };
     let same = |_: &mut Anchors| {};
     app.select_tool("selection");
-    compare(&mut app, "the Selection tool", &same);
+    compare(&mut app, "the Selection tool", 0, &same);
     for (multiple, style) in [(true, "solid"), (false, "hollow"), (true, "large")] {
         app.session.prefs.show_handles_multiple_anchors = multiple;
         app.session.prefs.handle_style = style.into();
         app.session.prefs.anchor_size = 5;
         app.select_tool("directSelection");
         app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1], [0, 2]], "mode": "set"})).unwrap();
-        compare(&mut app, &format!("Direct Selection, multiple {multiple}, {style}"), &same);
+        compare(&mut app, &format!("Direct Selection, multiple {multiple}, {style}"), 0, &same);
         app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 2]], "mode": "set"})).unwrap();
-        compare(&mut app, &format!("one anchor, multiple {multiple}, {style}"), &same);
+        compare(&mut app, &format!("one anchor, multiple {multiple}, {style}"), 0, &same);
     }
     // A segment selected in place keeps the revision, so the kept marks are dropped to build them again.
     let pick_segment = |app: &mut VectorcraftApp| {
@@ -1138,10 +1162,10 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
         app.canvas.selection_marks = None;
     };
     pick_segment(&mut app);
-    compare(&mut app, "a selected segment", &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
+    compare(&mut app, "a selected segment", 2, &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
     app.session.active_mut().unwrap().selection.segments.clear();
     app.run("select.all", json!({})).unwrap();
-    compare(&mut app, "every handle", &|anchors| anchors.handles = HandlesShown::All);
+    compare(&mut app, "every handle", 0, &|anchors| anchors.handles = HandlesShown::All);
     let options = |anchors: &mut Anchors| {
         anchors.options.color = Some([10, 200, 30]);
         anchors.options.thickness = Some(3.0);
@@ -1149,12 +1173,12 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
             path.color = None;
         }
     };
-    compare(&mut app, "the Path Options color and thickness", &options);
+    compare(&mut app, "the Path Options color and thickness", 0, &options);
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     app.select_tool("directSelection");
     pick_segment(&mut app);
-    compare(&mut app, "a selected segment with a thickness", &options);
-    compare(&mut app, "paths without a color", &|anchors| {
+    compare(&mut app, "a selected segment with a thickness", 2, &options);
+    compare(&mut app, "paths without a color", 0, &|anchors| {
         for path in anchors.paths.iter_mut().chain(&mut anchors.plain) {
             path.color = None;
         }
@@ -1164,7 +1188,7 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     let far = id_of(&app.run("path.create", json!({"d": "M-3000 -3000 C-2900 -3100 -2800 -3100 -2700 -3000"})).unwrap());
     app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
     app.run("select.anchors", json!({"id": far.0, "anchors": [[0, 0], [0, 1]], "mode": "add"})).unwrap();
-    compare(&mut app, "handles of another path off the canvas", &|anchors| {
+    compare(&mut app, "handles of another path off the canvas", 0, &|anchors| {
         assert!(
             anchors.selection.others.iter().any(|(key, knots)| !knots.is_empty() && anchors.paths.iter().any(|p| p.key == *key)),
             "another path's anchors are selected"
@@ -1172,7 +1196,7 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     });
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     app.select_tool("curvature");
-    compare(&mut app, "the Curvature tool", &same);
+    compare(&mut app, "the Curvature tool", 0, &same);
 }
 
 /// How many stroked lines in `shapes` reach further than four line widths and a point from their own points, as the
