@@ -51,7 +51,6 @@ fn a_learn_link_respects_floating_tools_hidden_by_home() {
 
 #[test]
 fn a_learn_link_finds_reveals_and_marks_the_tool() {
-    // (1) A tool on a Tools button.
     let mut a = app();
     assert_eq!(locate(&mut a, "pen"), json!({"tool": "pen", "location": "toolbar", "toolbar": null}));
     let home = Home::Rail(&Owner::Tools);
@@ -66,8 +65,10 @@ fn a_learn_link_finds_reveals_and_marks_the_tool() {
     assert!(a.ui.learn_locate.is_some(), "still marked");
     pass(&mut a, 1.0 + LIFETIME + 0.01, vec![]);
     assert!(a.ui.learn_locate.is_none(), "the mark has gone");
+}
 
-    // (2) A tool of a collapsed group leaves the shown tool as it was.
+#[test]
+fn a_learn_link_leaves_the_collapsed_groups_shown_tool_as_it_was() {
     let mut a = app();
     let pencil_slot = toolbar::slot_id("pencil");
     a.ui.tools_last_used.set(pencil_slot, "pathEraser".into());
@@ -75,8 +76,10 @@ fn a_learn_link_finds_reveals_and_marks_the_tool() {
         assert_eq!(locate(&mut a, tool)["location"], "flyout", "{tool}");
     }
     assert_eq!(a.ui.tools_last_used.get(pencil_slot).map(String::as_str), Some("pathEraser"));
+}
 
-    // (3) A group torn off into a strip.
+#[test]
+fn a_learn_link_reveals_the_tool_on_its_torn_off_strip() {
     let mut a = app();
     a.run("window.floatTools", json!({"tool": "pen"})).unwrap();
     assert_eq!(locate(&mut a, "addAnchor")["location"], "strip");
@@ -85,8 +88,10 @@ fn a_learn_link_finds_reveals_and_marks_the_tool() {
     assert_eq!(wanted(&a.ui, &Home::Rail(&strip)).as_deref(), Some("addAnchor"));
     assert_eq!(take_reveal(&mut a.ui, &Home::Rail(&Owner::Tools), |_| false), None, "a rail without the tool leaves the request");
     assert_eq!(take_reveal(&mut a.ui, &Home::Rail(&strip), |_| true).as_deref(), Some("addAnchor"));
+}
 
-    // (4) A tool no toolbar holds: the drawer, until it closes.
+#[test]
+fn a_learn_link_marks_a_tool_in_the_drawer_until_it_closes() {
     let mut a = app();
     a.run("toolbar.removeTool", json!({"tool": "rectangle"})).unwrap();
     let before = toolbar::slots(&a);
@@ -99,8 +104,10 @@ fn a_learn_link_finds_reveals_and_marks_the_tool() {
     a.ui.tools_drawer = false;
     pass(&mut a, 1.1, vec![]);
     assert!(a.ui.learn_locate.is_none(), "the locate ends once the drawer is closed");
+}
 
-    // (5) A toolbar made with New Toolbar.
+#[test]
+fn a_learn_link_marks_the_tool_on_its_custom_toolbar() {
     let mut a = app();
     a.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     a.run("toolbar.addTool", json!({"tool": "artboard", "toolbar": "Mine"})).unwrap();
@@ -110,14 +117,18 @@ fn a_learn_link_finds_reveals_and_marks_the_tool() {
     assert_eq!(wanted(&a.ui, &Home::Rail(&Owner::Tools)), None);
     a.run("toolbar.addTool", json!({"tool": "slice", "toolbar": "Mine", "slot": 0, "place": "group"})).unwrap();
     assert_eq!(locate(&mut a, "slice"), json!({"tool": "slice", "location": "flyout", "toolbar": "Mine"}));
+}
 
-    // (6) Tools hidden shows again.
+#[test]
+fn a_learn_link_shows_the_hidden_tools_panel() {
     let mut a = app();
     toolbar::set_shown(&mut a, false);
     assert_eq!(locate(&mut a, "gradient")["location"], "toolbar");
     assert!(toolbar::shown(&a.ui));
+}
 
-    // (7) A toolbar made with New Toolbar under another window shows its panel.
+#[test]
+fn a_learn_link_shows_the_panel_of_the_custom_toolbar() {
     let mut a = app();
     a.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     a.run("toolbar.addTool", json!({"tool": "artboard", "toolbar": "Mine"})).unwrap();
