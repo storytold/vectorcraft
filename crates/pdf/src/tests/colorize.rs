@@ -375,6 +375,47 @@ fn separations_hide_an_overprinting_image_on_plates_without_its_ink() {
     }
 }
 
+/// On printed separations an overprinting colorized image with a visible Convert to Shape stroke
+/// that knocks out knocks out on every plate, as it does before that stroke becomes a path of its
+/// own: it is drawn on the plates its color puts no ink on. With an overprinting stroke it is
+/// still hidden there, and with an overprinting white stroke that Discard White Overprint knocks
+/// out it is drawn on every plate.
+#[test]
+fn separations_keep_a_shape_row_knockout_of_an_overprinting_image() {
+    fn image(n: &Node) -> Option<&Node> {
+        match &n.kind {
+            NodeKind::Image(_) => Some(n),
+            _ => n.children()?.iter().find_map(|c| image(c)),
+        }
+    }
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let shown = |overprint: bool, white: bool, postscript: bool| {
+        let mut d = doc(ColorMode::Cmyk, Some(spot.clone()));
+        d.setup.discard_white_overprint = white;
+        let id = d.layers[0].children().unwrap()[0].id;
+        let n = d.node_mut(id).unwrap();
+        n.extras_mut().colorize_overprint = true;
+        let color = if white { Color::cmyk(0.0, 0.0, 0.0, 0.0) } else { Color::cmyk(1.0, 0.0, 0.0, 0.0) };
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(color), 0.25);
+        stroke.overprint = overprint;
+        stroke.effects.push(vectorcraft_doc::Effect { id: "convertToShape.rectangle".into(), params: serde_json::json!({}), visible: true });
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations"}})).unwrap();
+        let names: Vec<String> = print_inks(&d, &settings).0.into_iter().map(|i| i.name).collect();
+        let job = plan(&d, &PrintOptions { settings, postscript, ..Default::default() }).unwrap();
+        names.into_iter().zip(&job.plates).map(|(name, p)| (name, image(&p.layers[0]).expect("the image").visible)).collect::<Vec<_>>()
+    };
+    for postscript in [true, false] {
+        for (overprint, white) in [(false, false), (true, true)] {
+            let knocking = shown(overprint, white, postscript);
+            assert!(knocking.len() > 1 && knocking.iter().all(|(_, v)| *v), "postscript {postscript}, white {white}: {knocking:?}");
+        }
+        for (name, visible) in shown(true, false, postscript) {
+            assert_eq!(visible, name == "Ink", "postscript {postscript}: {name}");
+        }
+    }
+}
+
 /// With Discard White Overprint on, an overprinting colorized image in a tint of a spot ink whose
 /// color is white still overprints, in the PDF and on printed separations: it prints as that ink,
 /// not as paper white.
