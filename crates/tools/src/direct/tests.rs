@@ -644,6 +644,9 @@ fn dragging_a_frame_corner_or_edge_reshapes_area_type() {
     // The selected frame's corners show, the one clicked filled.
     assert_eq!(t.overlays(&cx2).iter().filter(|o| matches!(o, Overlay::Anchor { filled: false, .. })).count(), 3);
     assert_eq!(t.overlays(&cx2).iter().filter(|o| matches!(o, Overlay::Anchor { p, filled: true, .. } if *p == Point::new(300.0, 340.0))).count(), 1);
+    t.pending_frame_sources = BTreeMap::from([(text, BTreeSet::from([2]))]);
+    t.press_frame_anchor(&cx2, text, (0, 0), Point::new(300.0, 300.0), false);
+    assert!(t.pending_frame_sources.is_empty(), "a new anchor pick discards a failed nudge's pending remap");
 }
 
 /// The frame anchor squares of the selected area type that `t` draws: (filled, hollow).

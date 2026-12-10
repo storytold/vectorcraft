@@ -747,6 +747,7 @@ fn area_resize_transform_is_conjugated_through_the_text_transform() {
     let TextKind::Area { frame } = &t.kind else { panic!("area fixture") };
     let b = frame.bounds().unwrap();
     assert!((b.y0 - 0.0).abs() < 1e-8 && (b.y1 - 10.0).abs() < 1e-8, "{b:?}");
+    assert_eq!(t.area_frame().unwrap().bounds().unwrap().width(), 120.0);
     let crate::LiveShape::Path { base, .. } = t.frame_corners.as_deref().unwrap() else { panic!("path live shape") };
     assert_eq!(base.bounds().unwrap().y0, 0.0);
     assert_eq!(base.bounds().unwrap().y1, 10.0);

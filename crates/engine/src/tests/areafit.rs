@@ -148,18 +148,31 @@ fn auto_height_keeps_rounded_frame_live_and_fixed_top() {
     let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
     assert_eq!(live.base.anchor_count(), 4);
     assert!((0..4).all(|i| live.radius(i) > 0.0));
+
+    s.execute("text.editRange", &json!({"id": id.0, "start": 8, "insert": format!(" {STORY}")})).unwrap();
+    let grown = frame(&s, id);
+    assert!(grown.height() > one.height() * 2.0, "rounded Auto Height grows with its text: {grown:?}");
+    assert_eq!((grown.y0, grown.width()), (one.y0, one.width()), "the rounded frame keeps its top and width");
+    assert!(!overflows(&s, id));
+    let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert!((0..4).all(|i| live.radius(i) > 0.0), "Auto Height keeps the rounded corners live");
 }
 
 #[test]
 fn auto_height_rejects_rounded_nonrectangular_frames() {
     let mut s = session();
     let path = s.execute("shape.polygon", &json!({"cx": 200, "cy": 200, "radius": 120, "sides": 3})).unwrap();
-    let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "size": 12, "fit": "none"})).unwrap();
+    let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "size": 12, "fit": "autoHeight"})).unwrap();
     let id = NodeId(made["id"].as_u64().unwrap());
-    s.execute("text.areaOptions", &json!({"id": id.0, "fit": "autoHeight"})).unwrap();
-    let before = frame(&s, id);
     s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 8})).unwrap();
-    assert_eq!(frame(&s, id), before, "Auto Height must not use a rectangular probe for a triangle");
+    let auto_height = frame(&s, id);
+
+    let control_path = s.execute("shape.polygon", &json!({"cx": 200, "cy": 200, "radius": 120, "sides": 3})).unwrap();
+    let control =
+        s.execute("text.createInPath", &json!({"path": control_path["id"], "mode": "area", "text": STORY, "size": 12, "fit": "none"})).unwrap();
+    let control_id = NodeId(control["id"].as_u64().unwrap());
+    s.execute("object.setLiveShape", &json!({"id": control_id.0, "radius": 8})).unwrap();
+    assert_eq!(auto_height, frame(&s, control_id), "Auto Height must reject the rectangular probe for a triangle");
 }
 
 #[test]

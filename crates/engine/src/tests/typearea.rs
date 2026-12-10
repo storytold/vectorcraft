@@ -708,6 +708,23 @@ fn changing_rounded_area_handle_keeps_other_corners_live() {
 }
 
 #[test]
+fn changing_rounded_area_incoming_handle_keeps_the_drawn_handle_position() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 12})).unwrap();
+    let before = text(&s, id).area_frame().unwrap().subpaths[0].anchors[0];
+    let requested = before.h_in + craft_geom::Vec2::new(0.0, 1.0);
+    s.execute("path.setHandle", &json!({"id": id.0, "anchor": 0, "which": "in", "x": requested.x, "y": requested.y, "independent": true})).unwrap();
+
+    let frame = text(&s, id).area_frame().unwrap();
+    assert!(near(frame.subpaths[0].anchors[0].h_in, requested));
+    let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert_eq!(live.radius(0), 0.0);
+    assert!((1..4).all(|i| live.radius(i) > 0.0));
+}
+
+#[test]
 fn setting_area_handle_moves_anchor_and_keeps_other_live_radii() {
     use vectorcraft_doc::LiveCorners;
     let mut s = session();

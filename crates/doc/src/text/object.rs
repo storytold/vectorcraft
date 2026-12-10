@@ -647,14 +647,17 @@ impl TextObject {
                         // A handle on a drawn corner cannot be represented by recutting that same
                         // corner. Bake only the edited corner into the base; keep every other
                         // corner's editable radius and kind.
-                        let delta = self.xf * new.p - self.xf * old.p;
+                        let delta = new.p - old.p;
                         let mut moved = *anchor;
                         moved.translate(delta);
+                        // The drawn anchor is the endpoint of a cut corner. Once its live radius
+                        // is removed, keep that endpoint as the base anchor position.
+                        moved.p = new.p;
                         if new.h_in != old.h_in {
-                            moved.h_in = self.xf * new.h_in;
+                            moved.h_in = new.h_in;
                         }
                         if new.h_out != old.h_out {
-                            moved.h_out = self.xf * new.h_out;
+                            moved.h_out = new.h_out;
                         }
                         moved.kind = new.kind;
                         *anchor = moved;

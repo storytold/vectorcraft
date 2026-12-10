@@ -1708,6 +1708,7 @@ impl DirectSelectionTool {
     /// without Shift, one not among them becomes the only one, and one among them becomes the only
     /// one when the press is released without a drag. A drag moves them all.
     fn press_frame_anchor(&mut self, cx: &ToolContext, id: NodeId, anchor: AnchorRef, p: Point, shift: bool) -> Vec<Action> {
+        self.pending_frame_sources.clear();
         let mut picked: BTreeMap<NodeId, BTreeSet<AnchorRef>> =
             self.frame_anchors(cx).into_iter().map(|(id, v)| (id, v.into_iter().collect())).collect();
         let on = picked.get(&id).is_some_and(|set| set.contains(&anchor));
@@ -1749,6 +1750,7 @@ impl DirectSelectionTool {
     /// Press on area type's frame anchors (a corner, or an edge's two ends) or an anchor of type
     /// on a path's path, of `id`: select the text and get ready to drag `items`.
     fn press_type_area(&mut self, cx: &ToolContext, id: NodeId, items: FrameAnchors, p: Point, shift: bool) -> Vec<Action> {
+        self.pending_frame_sources.clear();
         let corners = frame_source_ids(cx, &items);
         self.state = State::TypeArea { items, corners, start: p, began: false };
         if cx.selection.contains(id) {
