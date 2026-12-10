@@ -133,7 +133,7 @@ pub(crate) fn queue(app: &mut VectorcraftApp, files: impl IntoIterator<Item = (S
 /// read or converted, no plug-in file is being checked in a worker on the web
 /// ([`crate::plugin_runs::checks_started`]), and no dialog asks anything ([`may_switch`]). A
 /// question an open asks (Import PDF, an importer's options, missing fonts, a plug-in's approval)
-/// is answered or cancelled before the next file opens, since a second question of the same kind
+/// is answered or canceled before the next file opens, since a second question of the same kind
 /// would replace it. A failure is reported for its own file, and the rest still open.
 pub(crate) fn open_queued(app: &mut VectorcraftApp) {
     while !app.opening.queued.is_empty()
