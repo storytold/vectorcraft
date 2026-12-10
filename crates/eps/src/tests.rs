@@ -493,6 +493,54 @@ fn transparency_is_written_opaque_with_a_warning() {
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
 }
 
+/// Fills, strokes, objects and layers at opacity 0 draw nothing, and EPS has no opacity: none of
+/// them is painted (a path's own fill and stroke, a type object's own fill and stroke, a whole
+/// object, the opaque art of a group and of a layer at opacity 0), while the opaque art beside
+/// them is (a square, and the same type with an opaque fill of its own).
+#[test]
+fn art_at_opacity_0_is_not_painted() {
+    use vectorcraft_doc::{CharStyle, FillLayer, StrokeLayer, TextObject};
+    let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let type_at = |d: &mut Document, y: f64, items: Vec<AppearanceItem>| {
+        let style = CharStyle { size: 30.0, fill: Paint::None, ..CharStyle::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, y), "AB", style))));
+        n.appearance.items = items;
+        n
+    };
+    let mut d = doc_with(|d| {
+        let mut items = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), Paint::None, Paint::None, 0.0);
+        items.appearance.items = vec![
+            AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(green()) }),
+            AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(green(), 4.0) }),
+        ];
+        let mut object = path(d, shapes::rectangle(Rect::new(60.0, 10.0, 90.0, 40.0)), green(), Paint::None, 0.0);
+        object.opacity = 0.0;
+        let opaque = path(d, shapes::rectangle(Rect::new(110.0, 10.0, 140.0, 40.0)), green(), Paint::None, 0.0);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(opaque)]);
+        group.opacity = 0.0;
+        let clear_type = type_at(
+            d,
+            150.0,
+            vec![
+                AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(green()) }),
+                AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(green(), 2.0) }),
+            ],
+        );
+        let blue_type = type_at(d, 190.0, vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))))]);
+        vec![red_rect(d), items, object, group, clear_type, blue_type]
+    });
+    let clear = d.add_layer(Some("Clear"));
+    let on_clear = path(&mut d, shapes::rectangle(Rect::new(160.0, 10.0, 190.0, 40.0)), green(), Paint::None, 0.0);
+    d.insert(Some(clear), usize::MAX, on_clear).unwrap();
+    if let Some(l) = d.layers.iter_mut().find(|l| l.id == clear) {
+        Arc::make_mut(l).opacity = 0.0;
+    }
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("1 0 0 rg"), "the opaque square is painted: {page}");
+    assert!(page.contains("0 0 1 rg"), "the type's opaque fill of its own is painted: {page}");
+    assert!(!page.contains("0 1 0 rg"), "nothing at opacity 0 is painted: {page}");
+}
+
 #[test]
 fn spot_colours_are_separations_and_overprints_are_kept_or_dropped() {
     let mut d = doc_with(|_| vec![]);

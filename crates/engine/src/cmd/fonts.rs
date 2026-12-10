@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Font List",
             [],
             None,
-            "{family?, style?} → {families: [names]} sorted: the bundled fonts, fonts added and the fonts installed on the system (none on the web), each the family's English (canonical) name for `text.setStyle` and documents (without the system's hidden families, whose names start with a dot; they still resolve by name). Preferences › Type › Show Font Names in English only changes the UI menu labels, not this list; with family: {family, styles: [names] (upright styles by weight, then italics; an error when the family isn't available), axes: [{tag, name, min, default, max, value, hidden}] (a variable font's variation axes, the Character panel's Variable Font sliders, with `value` the setting of `style`, else of the first style; empty for a static font; `hidden`: the font asks for the axis not to be shown)}",
+            "{family?, style?} → {families: [names]} sorted: the bundled fonts, fonts added and the fonts installed on the system (none on the web), each the family's English (canonical) name for `text.setStyle` and documents (without the system's hidden families, whose names start with a dot, nor on macOS the installed families the system does not list as available; they still resolve by name). Preferences › Type › Show Font Names in English only changes the UI menu labels, not this list; with family: {family, styles: [names] (upright styles by weight, then italics; an error when the family isn't available), axes: [{tag, name, min, default, max, value, hidden}] (a variable font's variation axes, the Character panel's Variable Font sliders, with `value` the setting of `style`, else of the first style; empty for a static font; `hidden`: the font asks for the axis not to be shown)}",
             always,
             font_list
         ),
@@ -784,7 +784,7 @@ fn in_file_fonts(t: &vectorcraft_doc::TextObject) -> Vec<(&str, &str)> {
 
 /// [`substitution_warning`] for type set in `fonts`.
 pub(super) fn substitution_warning_of(fonts: BTreeSet<UsedFont>) -> Option<String> {
-    substitutions(fonts, ("were written", "was drawn"))
+    substitutions(vectorcraft_text::FontDb::global(), fonts, ("were written", "was drawn"))
 }
 
 /// The font (family, style, version) of character style `st`.
@@ -796,32 +796,40 @@ pub(super) fn font_of(st: &vectorcraft_doc::CharStyle) -> UsedFont {
 /// fonts they set type in (`fonts`) don't draw it: the family isn't available (the fallback font
 /// is drawn) or doesn't have that style (its closest style is drawn). `None` when all draw it.
 pub(super) fn set_font_warning(fonts: BTreeSet<UsedFont>) -> Option<String> {
-    substitutions(fonts, ("are drawn", "is drawn"))
+    substitutions(vectorcraft_text::FontDb::global(), fonts, ("are drawn", "is drawn"))
 }
 
 /// The warning for type set in `fonts`, with the verbs `written` and `drawn` (an export's are
 /// `were written` and `was drawn`).
-fn substitutions(fonts: BTreeSet<UsedFont>, (written, drawn): (&str, &str)) -> Option<String> {
-    let db = vectorcraft_text::FontDb::global();
-    let mut missing: Vec<String> = Vec::new();
+fn substitutions(db: &vectorcraft_text::FontDb, fonts: BTreeSet<UsedFont>, (written, drawn): (&str, &str)) -> Option<String> {
+    let mut missing: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut undrawn = BTreeSet::new();
     let mut styles: BTreeSet<String> = BTreeSet::new();
     for (family, style, _) in fonts {
         match db.resolve(&family, &style) {
-            None | Some((_, vectorcraft_text::FontMatch::Missing)) => missing.push(family),
+            None => {
+                undrawn.insert(family);
+            }
+            Some((face, vectorcraft_text::FontMatch::Missing)) => {
+                missing.entry((face.family.clone(), face.style.clone())).or_default().insert(family);
+            }
             Some((face, vectorcraft_text::FontMatch::Style)) => {
                 styles.insert(format!("{family} {style} {drawn} in {} {}", face.family, face.style));
             }
             Some(_) => {}
         }
     }
-    // Sorted by family: its styles and versions are neighbours.
-    missing.dedup();
     let mut parts = Vec::new();
-    if !missing.is_empty() {
+    for ((family, style), names) in missing {
         parts.push(format!(
-            "fonts that aren't available {written} in the fallback font, {}: {} (install them, or replace them with Find Font)",
-            vectorcraft_text::FALLBACK_FAMILY,
-            missing.join(", ")
+            "fonts that aren't available {written} in the fallback font, {family} {style}: {} (install them, or replace them with Find Font)",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !undrawn.is_empty() {
+        parts.push(format!(
+            "fonts that aren't available could not be drawn: {} (install them, or replace them with Find Font)",
+            undrawn.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
     if !styles.is_empty() {
@@ -2350,6 +2358,58 @@ mod tests {
 #[cfg(test)]
 mod open_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn substitution_warnings_name_the_resolved_face_without_replacing_the_source() {
+        use kurbo::Shape;
+        use vectorcraft_doc::CharStyle;
+        use vectorcraft_text::{FALLBACK_FAMILY, FileFontInfo, FileGlyph, FontDb, FontMatch, build_file_font};
+
+        let db = FontDb::with_font_dirs(vec![]);
+        for (family, style) in [("Liberation Sans", "Regular"), ("Liberation Sans", "Bold"), ("Warning Style Control", "Regular")] {
+            let info = FileFontInfo { family: family.into(), style: style.into(), ..Default::default() };
+            let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+            assert_eq!(db.add_font(build_file_font(&info, &[glyph]).unwrap()), 1);
+        }
+        for (written, drawn) in [("are drawn", "is drawn"), ("were written", "was drawn")] {
+            for style in ["Regular", "Bold"] {
+                let t = TextObject::point(
+                    kurbo::Point::ZERO,
+                    "x",
+                    CharStyle { font_family: "Arial".into(), font_style: style.into(), ..Default::default() },
+                );
+                let (face, status) = db.resolve("Arial", style).unwrap();
+                assert_eq!((face.family.as_str(), face.style.as_str(), status), ("Liberation Sans", style, FontMatch::Missing));
+                let warning = substitutions(&db, BTreeSet::from([font_of(&t.runs[0].style)]), (written, drawn)).unwrap();
+                assert!(warning.contains(&format!("{written} in the fallback font, Liberation Sans {style}: Arial")), "{warning}");
+                assert!(!warning.contains(FALLBACK_FAMILY), "{warning}");
+                assert_eq!(t.runs[0].style.font_family, "Arial");
+                let saved: TextObject = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+                assert_eq!(font_of(&saved.runs[0].style), ("Arial".into(), style.into(), None));
+                let (face, status) = db.resolve(&saved.runs[0].style.font_family, &saved.runs[0].style.font_style).unwrap();
+                assert_eq!((face.family.as_str(), face.style.as_str(), status), ("Liberation Sans", style, FontMatch::Missing));
+            }
+            let fallback = BTreeSet::from([("No Such Warning Family".into(), "Regular".into(), None)]);
+            let (face, status) = db.resolve("No Such Warning Family", "Regular").unwrap();
+            assert_eq!((face.family.as_str(), status), (FALLBACK_FAMILY, FontMatch::Missing));
+            let warning = substitutions(&db, fallback, (written, drawn)).unwrap();
+            assert!(
+                warning.contains(&format!("{written} in the fallback font, {FALLBACK_FAMILY} {}: No Such Warning Family", face.style)),
+                "{warning}"
+            );
+            let style = BTreeSet::from([("Warning Style Control".into(), "Bold".into(), None)]);
+            let warning = substitutions(&db, style, (written, drawn)).unwrap();
+            assert_eq!(
+                warning,
+                format!(
+                    "font styles that aren't available {written} in the closest style: Warning Style Control Bold {drawn} in Warning Style Control Regular (pick a style the family has)"
+                )
+            );
+            let exact = BTreeSet::from([("Warning Style Control".into(), "Regular".into(), None)]);
+            assert_eq!(substitutions(&db, exact, (written, drawn)), None);
+        }
+    }
 
     #[test]
     fn list_says_how_each_font_resolved() {

@@ -39,7 +39,7 @@ fn path_of(s: &Session, id: NodeId) -> (PathData, FillRule) {
 
 fn area_of(s: &Session, id: NodeId) -> f64 {
     let (p, r) = path_of(s, id);
-    vectorcraft_pathops::area(&p, r)
+    craft_pathops::area(&p, r)
 }
 
 fn bounds(s: &Session, id: NodeId) -> Rect {
@@ -179,7 +179,7 @@ fn divide_refuses_cutting_lines_past_the_segment_cap() {
     let base = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
     let cutter = NodeId(s.execute("path.create", &json!({"anchors": [{"x": -10, "y": 50}, {"x": 110, "y": 50}]})).unwrap()["id"].as_u64().unwrap());
     // A zigzag across the square with one segment more than the cap, the square's four sides aside.
-    let segments = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS - 3;
+    let segments = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS - 3;
     s.edit("zigzag", |d, sel| {
         let mut bp = craft_geom::BezPath::new();
         bp.move_to((-10.0, 40.0));
@@ -1454,7 +1454,7 @@ fn hairline_slivers_keep_shapes_too_complex_to_measure_and_count_them() {
     let mut s = session();
     let sliver = filled(&mut s, "M10 10 L50 40 L10.001 10.0015 Z");
     // A closed zigzag of more anchors than one shape is measured with.
-    let n = vectorcraft_pathops::MAX_THICKNESS_PIECES + 1;
+    let n = craft_pathops::MAX_THICKNESS_PIECES + 1;
     let anchors = (0..n).map(|k| craft_geom::Anchor::corner(kurbo::Point::new(100.0 + k as f64 * 0.001, 100.0 + (k % 2) as f64))).collect();
     let huge = filled(&mut s, "M100 100 L110 100 L110 110 Z");
     s.edit("t", |d, _| {

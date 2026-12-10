@@ -76,7 +76,7 @@ fn eraser_preserves_the_fill_of_an_open_rectangle_case(varied: bool) {
         }
         assert!(!filled(150.0, 150.0), "closed={closed}: eraser band still filled");
         assert_eq!(after.pixel(150, 150)[3], 0, "closed={closed}: erased pixel");
-        let area: f64 = remaining.iter().map(|path| vectorcraft_pathops::area(path, FillRule::NonZero)).sum();
+        let area: f64 = remaining.iter().map(|path| craft_pathops::area(path, FillRule::NonZero)).sum();
         assert!((area - 9000.0).abs() < 1.0, "closed={closed}: retained area {area}");
     }
 }
@@ -192,7 +192,7 @@ fn eraser_removes_only_the_swept_strip_from_a_zero_signed_area_open_bowtie_case(
     assert!(after.pixel(150, 140)[3] > 240);
     assert!(after.pixel(150, 175)[3] > 240);
     assert_eq!(after.pixel(150, 125)[3], 0, "the swept strip is empty");
-    let area: f64 = paths(&s).iter().map(|path| vectorcraft_pathops::area(path, FillRule::NonZero)).sum();
+    let area: f64 = paths(&s).iter().map(|path| craft_pathops::area(path, FillRule::NonZero)).sum();
     assert!((area - 4500.0).abs() < 1.0, "retained bowtie area {area}");
 }
 
@@ -299,7 +299,7 @@ fn eraser_marquee_preserves_open_fill_like_closed_and_undo() {
         }
         assert_eq!(after_image.pixel(150, 150)[3], 0, "closed={closed}: marquee band is empty");
         let remaining = paths(&s);
-        let area: f64 = remaining.iter().map(|p| vectorcraft_pathops::area(p, FillRule::NonZero)).sum();
+        let area: f64 = remaining.iter().map(|p| craft_pathops::area(p, FillRule::NonZero)).sum();
         assert!((area - 9000.0).abs() < 1.0, "closed={closed}: marquee retained area {area}");
         assert_eq!(s.doc().unwrap().history.undo.len(), history + 1, "one marquee is one edit");
         let after = serde_json::to_value(&s.doc().unwrap().doc).unwrap();

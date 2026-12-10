@@ -1212,3 +1212,15 @@ fn a_glyph_that_cannot_be_applied_disables_the_menu_item() {
     assert_eq!(undo_len(&app), undo);
     assert_eq!(app.ui.status, status);
 }
+
+/// The font list offers the font menus' families without the composite fonts, and still names a
+/// family the menus leave out while the panel shows it.
+#[test]
+fn the_font_list_offers_the_font_menus_families() {
+    let names = |list: &[&str]| list.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    let menu = names(&["Zeta Mixed", "Inter", "Source Sans 3"]);
+    let composites = names(&["Zeta Mixed"]);
+    assert_eq!(glyph_families(&menu, &composites, "inter"), names(&["Inter", "Source Sans 3"]));
+    assert_eq!(glyph_families(&menu, &composites, ".Hidden UI"), names(&["Inter", "Source Sans 3", ".Hidden UI"]));
+    assert_eq!(glyph_families(&menu, &composites, ""), names(&["Inter", "Source Sans 3"]));
+}
