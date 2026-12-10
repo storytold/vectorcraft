@@ -407,6 +407,29 @@ fn a_second_font_preview_edits_a_range_the_first_moved_out_of_its_frame() {
     assert_eq!(not_in(&families[start..len], "Source Serif 4"), Vec::<usize>::new(), "the second preview edits the selected range");
 }
 
+/// While a preview moves the selected range of a frame on to the next frame, the style the font fields show and
+/// the picker compares a row click against is still the range's committed family.
+#[test]
+fn the_committed_style_is_the_ranges_while_a_preview_moves_it_out_of_its_frame() {
+    // The width at which the frame's last word, in Source Serif 4, stays in the frame and, set wider, moves on.
+    let found = (150..=260).find_map(|width| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let (a, _) = threaded_story(&mut app, width);
+        let text = frame_text(&app, a);
+        let start = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+        app.run("text.setRangeStyle", json!({"id": a, "start": start, "end": text.len(), "font": "Source Serif 4"})).unwrap();
+        if frame_text(&app, a) != text {
+            return None;
+        }
+        app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": start, "caret": text.len()}));
+        apply_preview(&mut app, owner(), Preview::Shows("JetBrains Mono".into()), None);
+        (frame_text(&app, a).len() <= start).then_some(app)
+    });
+    let app = found.unwrap_or_else(|| panic!("no frame width moves the last word on to the next frame"));
+    let family = crate::panels::character::text_style(&app).map(|(style, _)| style.font_family);
+    assert_eq!(family.as_deref(), Some("Source Serif 4"), "the committed family of the selected range while the preview shows");
+}
+
 /// A wheel run over the family field that ends on wider type over a range at the end of a frame that threads on
 /// commits that family to the whole range.
 #[test]

@@ -48,9 +48,10 @@ use crate::font_menu;
 /// Font/paragraph controls and named-style capture use this; dimensional fields use `shared_effective`.
 pub(crate) fn text_style(app: &VectorcraftApp) -> Option<(CharStyle, vectorcraft_doc::ParaStyle)> {
     let state = app.session.active()?;
-    // Hover changes the canvas, but the picker compares its next row click against the committed font.
+    // Hover changes the canvas, but the picker compares its next row click against the committed font. The
+    // range is clamped to that document's text too, which a preview's reflow of a threaded story shortens.
     let doc = state.interaction.as_ref().filter(|_| app.font_preview_owner.is_some()).map_or(&state.doc, |preview| &preview.doc);
-    if let Some((id, a, b)) = text_editing(app)
+    if let Some((id, a, b)) = editing_in(app, doc)
         && let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind)
     {
         return Some((vectorcraft_text::edit::insertion_style(&t.runs, a, b), t.para_at(t.paragraphs_in(a, a).start).clone()));
