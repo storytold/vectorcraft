@@ -26,10 +26,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
-use vectorcraft_doc::links::{Align, Preserve, hash_bytes};
+use vectorcraft_doc::links::{Align, Preserve, hash_bytes, path_separators};
 use vectorcraft_doc::{
     Appearance, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
@@ -449,7 +450,8 @@ fn found_at(path: String) -> Option<Found> {
 
 /// Where the file of `link` (of a document looking from `base`) is: at its path, else at its
 /// relative path from the folder of [`LinkBase::relative`], then from the document's folder, else
-/// by name in the document's folder, then in that of [`LinkBase::relative`]. Only paths
+/// by name in the document's folder, then in that of [`LinkBase::relative`], else after the last
+/// folders of its path ([`path_tails`]) in the document's folder. Only paths
 /// [`fileio::document_path`] follows from the document's own file are looked at.
 fn locate(link: &LinkInfo, base: LinkBase) -> Option<Found> {
     let mut f = places(link, base).find_map(found_at)?;
@@ -471,7 +473,94 @@ fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = St
         (Some(link.name()), base.doc),
         (other.then_some(link.name()), base.relative),
     ];
-    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path))
+    // A file moved with its folders kept (a package's `Links` folder, written by another computer as
+    // an absolute path): the last folders of the stored path, from the document's folder.
+    let tails = path_tails(link).into_iter().filter_map(move |t| follow_from(&t, base.doc, base.doc, fileio::document_path));
+    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).chain(tails)
+}
+
+/// The most folders of a link's stored path that [`path_tails`] keeps with its file name.
+const TAIL_FOLDERS: usize = 3;
+
+/// The URL schemes `craft_docpath` refuses on every system even when the rest of the path does not
+/// look like a URL (its `URL_SCHEMES`, pinned with the dependency's `rev`), compared ignoring ASCII
+/// case. `ms-…` is refused too. A colon-separated path is told from them here, as `craft_docpath`
+/// only does it off Windows.
+const URL_SCHEMES: &[&str] = &[
+    "about",
+    "blob",
+    "data",
+    "file",
+    "ftp",
+    "ftps",
+    "http",
+    "https",
+    "jar",
+    "javascript",
+    "mailto",
+    "news",
+    "nntp",
+    "search-ms",
+    "sftp",
+    "shell",
+    "smb",
+    "sms",
+    "ssh",
+    "tel",
+    "vbscript",
+    "view-source",
+    "webdav",
+    "ws",
+    "wss",
+];
+
+/// Whether the first name of a colon-separated path (`Disk:Work:a.png`) is a URL scheme as
+/// `craft_docpath` reads one: the whole name or one of its `+`-separated parts is in
+/// [`URL_SCHEMES`] or starts with `ms-`, or the path ends in its first colon (`shell:`).
+fn names_url_scheme(p: &str) -> bool {
+    let Some((scheme, rest)) = p.split_once(':') else { return false };
+    rest.is_empty()
+        || scheme.split('+').any(|part| {
+            let part = part.to_ascii_lowercase();
+            part.starts_with("ms-") || URL_SCHEMES.contains(&part.as_str())
+        })
+}
+
+/// Whether the stored path of a link may have its last folders looked for: not a network path, a
+/// device or a URL (`data:` too, without `//`) of another computer. `craft_docpath` follows a local
+/// `file:` URL, so that is ruled out by name. A colon-separated path (a classic Mac one, no slash in
+/// it) is decided by its first name ([`names_url_scheme`]), never by [`craft_docpath::classify`],
+/// which on Windows calls every `name:…` a URL, so it is searched on every system.
+fn tail_candidate(p: &str) -> bool {
+    if p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        return false;
+    }
+    match craft_docpath::classify(p) {
+        PathKind::Network | PathKind::Device => false,
+        PathKind::Url if path_separators(p) == [':'] => !names_url_scheme(p),
+        PathKind::Url => false,
+        _ => true,
+    }
+}
+
+/// The file name of `link` after its last one, two or three folders (`Links/a.png`,
+/// `Art/Links/a.png`), `/`-separated and relative, shortest first. A folder that names a drive or
+/// a place (`C:`, `.`, `..`) or holds a control character ends them: they stay inside the folder
+/// they are looked for from.
+fn path_tails(link: &LinkInfo) -> Vec<String> {
+    if !tail_candidate(link.path.as_str()) {
+        return vec![];
+    }
+    let parts: Vec<&str> = link.path.split(path_separators(&link.path)).filter(|p| !p.is_empty()).collect();
+    let Some((name, folders)) = parts.split_last() else { return vec![] };
+    let usable: Vec<&str> = folders
+        .iter()
+        .rev()
+        .take(TAIL_FOLDERS)
+        .take_while(|f| !matches!(**f, "." | "..") && !f.contains(':') && !f.chars().any(char::is_control))
+        .copied()
+        .collect();
+    (1..=usable.len()).map(|n| usable[..n].iter().rev().chain([name]).copied().collect::<Vec<_>>().join("/")).collect()
 }
 
 pub(crate) fn located_path(link: &LinkInfo, base: LinkBase) -> Option<String> {

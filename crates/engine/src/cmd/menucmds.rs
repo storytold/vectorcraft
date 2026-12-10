@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rearrange All Artboards…",
             ["Object", "Artboards"],
             None,
-            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft (leftToRight: right-to-left mirrors the order along the rows), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out; a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
+            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft (leftToRight: right-to-left mirrors the order along the rows), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out; a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
             has_doc,
             rearrange_artboards
         ),
@@ -1908,9 +1908,10 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(result);
     }
     // With moveArtwork, each top-level object (a child of a layer or sublayer) moves with the
-    // artboard its center is on, with symbol instances measured by their art as
-    // `Document::art_on_artboard` measures them; locked and hidden art, and art on a locked
-    // artboard, moves only with `locked_and_hidden`.
+    // artboard that owns it (`Document::artboard_owning`: its center is on it, else it overlaps it
+    // most, else it lies in its bleed), as Move Artboard takes art, with symbol instances measured
+    // by their art; locked and hidden art, and art on a locked artboard, moves only with
+    // `locked_and_hidden`.
     fn objects<'a>(n: &'a Node, all: bool, out: &mut Vec<&'a Node>) {
         for c in n.children().into_iter().flatten().filter(|c| c.rides_with_artboard(all)) {
             if c.is_layer() { objects(c, all, out) } else { out.push(c) }
@@ -1926,8 +1927,8 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         tops.into_iter()
             .filter(|n| locked_and_hidden || !locks.holds(n))
             .filter_map(|n| {
-                let c = n.geometric_bounds_with(&symbols)?.center();
-                let dl = *d.artboard_holding(c, false).and_then(|i| deltas.get(i))?;
+                let b = n.geometric_bounds_with(&symbols)?;
+                let dl = *d.artboard_owning(b).and_then(|i| deltas.get(i))?;
                 (dl != Vec2::ZERO).then_some((n.id, dl))
             })
             .collect()

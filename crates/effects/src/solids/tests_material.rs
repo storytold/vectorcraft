@@ -80,13 +80,14 @@ fn fill_colors(n: &Node) -> Vec<[f32; 3]> {
     colors
 }
 
-/// [`fill_colors`] of [`extrude_scene`] and [`inflate_scene`] as `main` at `f1335a5f19` draws them,
-/// before the 3D effects took a material: their count, and the first, second, middle and last.
+/// [`fill_colors`] of [`extrude_scene`] and [`inflate_scene`] before the 3D effects took a material:
+/// their count, and the first, second, middle and last. The extrusion's corrected depth order
+/// puts a different existing face at the middle sample (#7023).
 const MAIN_EXTRUDE_LEN: usize = 24;
-const MAIN_EXTRUDE_COLORS: [[f32; 3]; 4] = [
+const EXTRUDE_COLORS: [[f32; 3]; 4] = [
     [0.7347116, 0.1836779, 0.09183895],
     [0.6111859, 0.15279648, 0.07639824],
-    [0.3282661, 0.08206653, 0.041033264],
+    [0.26191688, 0.06547922, 0.03273961],
     [0.4674851, 0.116871275, 0.058435638],
 ];
 const MAIN_INFLATE_LEN: usize = 93524;
@@ -146,7 +147,7 @@ fn the_default_material_draws_as_before() {
         }
     }
     for (id, params, len, expected) in
-        [(EXTRUDE, extrude_scene(), MAIN_EXTRUDE_LEN, MAIN_EXTRUDE_COLORS), (INFLATE, inflate_scene(), MAIN_INFLATE_LEN, MAIN_INFLATE_COLORS)]
+        [(EXTRUDE, extrude_scene(), MAIN_EXTRUDE_LEN, EXTRUDE_COLORS), (INFLATE, inflate_scene(), MAIN_INFLATE_LEN, MAIN_INFLATE_COLORS)]
     {
         let colors = fill_colors(&art(id, params));
         assert_eq!(colors.len(), len, "{id} fill count");

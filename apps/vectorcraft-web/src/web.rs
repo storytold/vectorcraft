@@ -397,10 +397,15 @@ fn notice(lines: &[&str]) {
     };
     el.set_text_content(None);
     for line in lines {
-        if let Ok(p) = document.create_element("p") {
-            p.set_text_content(Some(i18n::message(i18n::system_lang(), line).as_str()));
-            // Best effort: the log has the message too.
-            el.append_child(&p).ok();
+        let text = i18n::message(i18n::system_lang(), line);
+        match document.create_element("p") {
+            Ok(p) => {
+                p.set_text_content(Some(text.as_str()));
+                if let Err(e) = el.append_child(&p) {
+                    log::error!("couldn't show a message line ({text}): {e:?}");
+                }
+            }
+            Err(e) => log::error!("couldn't create a paragraph for a message line ({text}): {e:?}"),
         }
     }
 }

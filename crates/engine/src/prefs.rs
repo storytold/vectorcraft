@@ -333,6 +333,8 @@ pub struct Prefs {
     pub pdf_text_as: String,
     // Clipboard Handling
     pub copy_as_svg: bool,
+    /// On Copy: PDF: Copy and Cut also give other apps a PDF of the art (on by default). Saved
+    /// preferences keep the value they were saved with.
     pub copy_as_pdf: bool,
     pub copy_aicb: bool,
     pub aicb_mode: String,
@@ -440,9 +442,14 @@ pub struct Prefs {
     /// Preferences dialog field: resetting the preferences keeps it; `print.presets.*` edit it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub print_presets: Vec<cmd::printpresets::PrintPreset>,
+    /// The paper (`media`, `width`, `height`) that `print.setup` kept last, from the Print dialog's
+    /// Print or Done or a script: a document with no print settings of its own opens Print on it.
+    /// Not a Preferences dialog field.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub last_print_paper: serde_json::Map<String, serde_json::Value>,
     /// Constrain Width and Height Proportions: the link between W and H in the Transform panel,
     /// the Properties panel and the Control bar (their size fields pass `proportional` to
-    /// `object.setBounds`).
+    /// `object.setBounds`), and in the Pattern Options panel (to `pattern.options`).
     pub constrain_proportions: bool,
     /// One Corner Radius field sets every corner of a live rectangle (off: a field per corner).
     pub single_corner_radius: bool,
@@ -728,7 +735,7 @@ impl Default for Prefs {
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
             copy_as_svg: true,
-            copy_as_pdf: false,
+            copy_as_pdf: true,
             copy_aicb: false,
             aicb_mode: s("preserveAppearance"),
             paste_text_formatting: s("keep"),
@@ -765,6 +772,7 @@ impl Default for Prefs {
             native_save_options: serde_json::Map::new(),
             web_export_settings: None,
             print_presets: vec![],
+            last_print_paper: serde_json::Map::new(),
             constrain_proportions: false,
             single_corner_radius: true,
             transform_panel_patterns: "default".to_string(),
