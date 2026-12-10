@@ -40,6 +40,7 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
         ("cursor-resize-nesw", include_bytes!("../../../assets/cursors/cursor-resize-nesw.svg")),
         ("cursor-resize-nwse", include_bytes!("../../../assets/cursors/cursor-resize-nwse.svg")),
         ("cursor-resize-v", include_bytes!("../../../assets/cursors/cursor-resize-v.svg")),
+        ("cursor-select-by-path", include_bytes!("../../../assets/cursors/cursor-select-by-path.svg")),
         ("cursor-type-vertical", include_bytes!("../../../assets/cursors/cursor-type-vertical.svg")),
     ],
 );
@@ -98,6 +99,7 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::DirectAnchorSelected => tool("cursor-direct-anchor-selected", TIP, None),
         Cursor::ReshapeSegment => tool("cursor-reshape-segment", TIP, None),
         Cursor::GroupSelection => badged(CursorBadge::Add),
+        Cursor::SelectByPath => tool("cursor-select-by-path", TIP, None),
         Cursor::SelectionMove => badged(CursorBadge::Move),
         Cursor::SelectionCopy => badged(CursorBadge::Copy),
         Cursor::Move => tool("cursor-move", CENTER, None),
@@ -276,7 +278,7 @@ pub(crate) fn trimmed_image(image: &egui::CustomCursorImage) -> Option<egui::Cus
 
 /// Every cursor with a look: its own, or the one it borrows.
 #[cfg(test)]
-const GLYPHS: [Cursor; 100] = [
+const GLYPHS: [Cursor; 101] = [
     Cursor::Hand,
     Cursor::HandGrab,
     Cursor::ZoomIn,
@@ -287,6 +289,7 @@ const GLYPHS: [Cursor; 100] = [
     Cursor::DirectAnchorSelected,
     Cursor::ReshapeSegment,
     Cursor::GroupSelection,
+    Cursor::SelectByPath,
     Cursor::SelectionCopy,
     Cursor::SelectionMove,
     Cursor::Move,

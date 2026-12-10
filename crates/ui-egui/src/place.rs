@@ -1163,26 +1163,28 @@ pub fn drain(app: &mut VectorcraftApp) {
 /// `image.info` of the one selected image, fetched again only when it changes (the Control bar's
 /// and the Properties panel's image details).
 pub fn selected_image_info(app: &mut VectorcraftApp) -> Option<&Value> {
-    selected_info(app, |k| matches!(k, NodeKind::Image(_)), "image.info")
+    selected_info(app, |k| matches!(k, NodeKind::Image(_)), "image.info", false)
 }
 
-/// `links.info` of the one selected placed document (a PDF or `.ai` page, an EPS file or a
-/// VectorCraft document placed linked), fetched again only when it changes (the Control bar's and
-/// the Properties panel's linked file details).
+/// This function caches stored display fields for the selected placed document.
 pub fn selected_placed_info(app: &mut VectorcraftApp) -> Option<&Value> {
-    selected_info(app, |k| matches!(k, NodeKind::PlacedDocument(_)), "links.info")
+    selected_info(app, |k| matches!(k, NodeKind::PlacedDocument(_)), "links.info", true)
 }
 
 /// The reply of `command` for the one selected object when its kind is `wanted`, kept until the
 /// document, its revision or the selected object changes.
-fn selected_info<'a>(app: &'a mut VectorcraftApp, wanted: fn(&NodeKind) -> bool, command: &str) -> Option<&'a Value> {
+fn selected_info<'a>(app: &'a mut VectorcraftApp, wanted: fn(&NodeKind) -> bool, command: &str, metadata_only: bool) -> Option<&'a Value> {
     let st = app.session.active()?;
     let key = match &st.selection.objects[..] {
         [id] if st.doc.node(*id).is_some_and(|n| wanted(&n.kind)) => (st.uid, st.revision, id.0),
         _ => return None,
     };
     if app.place.info.as_ref().is_none_or(|(k, _)| *k != key) {
-        let info = app.session.execute(command, &json!({ "id": key.2 })).unwrap_or_default();
+        let mut params = json!({ "id": key.2 });
+        if metadata_only {
+            params["metadataOnly"] = json!(true);
+        }
+        let info = app.session.execute(command, &params).unwrap_or_default();
         app.place.info = Some((key, info));
     }
     app.place.info.as_ref().map(|(_, i)| i)
