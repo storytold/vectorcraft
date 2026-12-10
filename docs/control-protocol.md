@@ -1,10 +1,24 @@
 # Control protocol
 
-> **Last updated:** 2026-12-03 · **Change:** the window serves agents while the ArtCraft Launcher's AI agents switch names VectorCraft ([Agents in the open window](#agents-in-the-open-window)); previously: #5804 native-picked raster editor merged with main; scores and estimates unchanged; previously: completed the `ui.resize` and `ui.focus` entries and removed a duplicate `ui.render` row; previously: text style commands take a feature with a value (`"features": ["salt=2"]`), the font's alternate number, and shape runs that differ only in features as one piece of text; previously: Confining file access refuses a `:` in a name after the drive on Windows, an NTFS alternate data stream such as `x.svg:evil` (#3604); previously: Object → Expand… dimmed while the selection has an appearance Expand Appearance expands (`object.expand.info`'s `appearance`, #3089); previously: brush library panels (`window.brushLibrary`, `window.brushLibrary.other`, `ui.saveBrushLibrary`); previously: Transform Each opens on the values it was last confirmed with; its Copy button confirms with `copy: true` (#1732); previously: panel docking on craft-ui's layout: `ui.docking`, the parameters of `window.panel.float` and `window.panel.dock`; previously: `ui.screenshot`'s 64 MiB inline-PNG cap and its path-plus-data downgrade; symbol library panels (`window.symbolLibrary`, `window.symbolLibrary.other`, `ui.saveSymbolLibrary`); synthetic input budgets (#1709); bounded transport waits (#1726).
+> **Last updated:** 2026-12-06 · **Change:** without the suite's `AI-MCP` flag the window serves agents while *Let AI agents use this window* and Allow Agent Control are on in Preferences › AI Integrations ([Agents in the open window](#agents-in-the-open-window)); previously: the window serves agents while the ArtCraft Launcher's AI agents switch names VectorCraft ([Agents in the open window](#agents-in-the-open-window)); previously: #5804 native-picked raster editor merged with main; scores and estimates unchanged; previously: completed the `ui.resize` and `ui.focus` entries and removed a duplicate `ui.render` row; previously: text style commands take a feature with a value (`"features": ["salt=2"]`), the font's alternate number, and shape runs that differ only in features as one piece of text; previously: Confining file access refuses a `:` in a name after the drive on Windows, an NTFS alternate data stream such as `x.svg:evil` (#3604); previously: Object → Expand… dimmed while the selection has an appearance Expand Appearance expands (`object.expand.info`'s `appearance`, #3089); previously: brush library panels (`window.brushLibrary`, `window.brushLibrary.other`, `ui.saveBrushLibrary`); previously: Transform Each opens on the values it was last confirmed with; its Copy button confirms with `copy: true` (#1732); previously: panel docking on craft-ui's layout: `ui.docking`, the parameters of `window.panel.float` and `window.panel.dock`; previously: `ui.screenshot`'s 64 MiB inline-PNG cap and its path-plus-data downgrade; symbol library panels (`window.symbolLibrary`, `window.symbolLibrary.other`, `ui.saveSymbolLibrary`); synthetic input budgets (#1709); bounded transport waits (#1726).
 
-`vectorcraft --control <port>` listens on `127.0.0.1:<port>` (loopback only). The port must be a number
-from 1 to 65535 (`--control=<port>` works too), given once; otherwise the app prints an error and exits
-before it starts. One JSON request per line:
+`vectorcraft --control <port>` starts the loopback-only control server. For an explicit connection,
+choose a fixed port from 1 to 65535 and connect to `127.0.0.1:<port>`. Each connection must authenticate
+with the app's control token before it can send commands. See the
+[MCP setup guide](mcp.md#explicit-loopback-connection-deprecated) to share a token file between the app and the CLI.
+
+The CLI handles authentication. A direct loopback client can send this JSON line first, with the
+app's 64-digit hexadecimal control token in `params.token`:
+
+```json
+{"id":"auth","method":"auth","params":{"token":"<control token>"}}
+```
+
+With the correct token, the app replies `{"id":"auth","ok":true,"result":{"authenticated":true}}`.
+With an incorrect token, it replies `{"id":"auth","ok":false,"error":"authentication required"}`
+and closes the connection. Authenticate once on each new connection.
+
+After authentication, send one JSON request per line:
 `{"id": 1, "method": "ui.inspect", "params": {}}` → `{"id": 1, "ok": true, "result": {...}}` or `{"id":1,"ok":false,"error":"..."}`.
 
 Set `VECTORCRAFT_CONFIG_DIR` to a dedicated directory for an isolated native test profile. Preferences,
@@ -23,22 +37,21 @@ nothing sent after it on that connection runs. That covers text that isn't JSON,
 an object without `method`, invalid UTF-8, and a line longer than 4 MiB. An HTTP request (for example a
 web page's cross-origin `fetch` to `127.0.0.1:<port>`) therefore can't smuggle a command in its body:
 its request line is rejected first. At most 16 connections are served at once; further ones get an error
-line and are closed. Clients that get an error reply should reconnect. The port has no authentication,
-so only enable it while you use it. Idle clients have 5 minutes to start their next line; once the
-first byte arrives, the complete line must arrive within an absolute 30 seconds (trickled bytes do not
-renew it). A reply has 60 seconds to be written. Expiration closes the connection and returns its slot
-(an idle connection is closed without a line, so nothing waits where the next reply would be; a line
-that stalls gets the usual error line first);
-persistent clients can send further requests within these bounds, or reconnect after idle expiration.
-These transport budgets are separate from the existing 60-second command-processing wait.
-Transport: `apps/vectorcraft/src/control_server.rs`.
+line and are closed. Clients that get an error reply should reconnect and authenticate again. Keep
+the control token private and enable the port only while you use it. Authenticate within 10 seconds
+of connecting. After authentication, each socket read or write has a 30-second timeout. A timeout
+closes the connection and frees its slot. Clients can reuse a live connection. After a socket timeout,
+reconnect and authenticate again before sending another request. The app has a separate 60-second wait
+for command processing.
+Transport: the `craft-automation` server in Craft Libs.
 
 ## Agents in the open window
 
-While the ArtCraft Launcher's *Settings › AI agents* switch names VectorCraft, the window serves this protocol
-without `--control`, on a loopback port of its own (*Edit › Preferences › AI Integrations › Control Port*; 0
-picks a free one), and publishes the port, its process id and the token file in `agent-connection.json` in
-the settings folder. It stops and removes the file when the switch turns off. Each connection must
+While the person lets agents use VectorCraft, the window serves this protocol without `--control`, on a
+loopback port of its own, and publishes the port, its process id and the token file in
+`agent-connection.json` in the settings folder. Agents may use it while *Edit › Preferences › AI Integrations*
+has **Let AI agents use this window** and **Allow Agent Control** on; it listens on **Control Port** (0 picks a free port).
+With the suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch decides instead. The window stops and removes the file when agents may no longer use it. Each connection must
 authenticate before anything else is answered, with the token in `agent-control.token` there (readable by
 the user only): `auth.challenge {clientNonce}` and then `auth {proof}`, which `vectorcraft-cli mcp` uses so the
 token never crosses the wire, or `auth {token}`. Every request on it runs inside the agent folders of
@@ -214,9 +227,11 @@ The returned `dialog` field holds `rotate`, `scale`, `reflect` or `shear`, respe
 `groupSelection` it opens the Move dialog (`key` in `ui.inspect`: `object.move`), with the same failure, and returns
 `dialog: "move"`. Move opens on the offset of the last
 drag or Move (`dx`, `dy`) and with the `copy`, `objects` and `preview` it was last confirmed with (its `patterns` is
-the `transformPatternTiles` preference, which its OK sets). `ui.key` Enter with one of those seven
-tools opens its dialog too (nothing happens without a selection), with the transform tools' `origin` at their reference
-point. For `lineSegment`, `arc`, `rectangularGrid` and `polarGrid` it opens the tool's Tool Options: the dialog its
+the `transformPatternTiles` preference, which its OK sets). For `selectByPath` it opens Select by Path Tool Options
+(dialog `selectByPathOptions`, field `ignoreFillAreas`, off by default; OK runs
+`tool.setOption {tool: "selectByPath", values}`), even without a selection. `ui.key` Enter with one of those eight
+tools opens its dialog too (nothing happens without a selection for the first seven), with the transform tools' `origin`
+at their reference point. For `lineSegment`, `arc`, `rectangularGrid` and `polarGrid` it opens the tool's Tool Options: the dialog its
 click opens (kind = the tool id) without `x` and `y`, whose `ui.dialog.confirm` runs
 `tool.setOption {tool, values}` and draws nothing; the next drag with the tool and its click dialog use the values
 (the line's `fillLine`, the grids' Default Size `width`, `height` and `reference` too; the arc's and the grids'
@@ -1075,7 +1090,7 @@ settings. `ui.inspect` lists it last in `dialogs`, with key null. Its fields are
 `color`, `margin`…; a section is an object, as `{field: "marks", value: {"trim": true}}`) plus `printer` (a name from
 `print.printers`, or `PDF File`, with which Print saves the job as a PDF), and the UI-only `section` (General, Marks and Bleed, Output, Graphics, Color Management, Advanced,
 Summary) and `sheet` (the page the preview shows, 0-based). `ui.dialog.confirm` (Print) keeps the settings with the
-document (`print.setup`, one undo step) and prints them: to the printer through the system's print queue (the web:
+document (`print.setup`, one undo step; its paper also opens the dialog on a document never set up) and prints them: to the printer through the system's print queue (the web:
 the browser's print dialog), else, with `PDF File` or no printing available, a save panel for the PDF. After
 `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it only keeps the settings. Settings that can't print (a missing artboard, a
 range of no tiles) answer with an error and keep the dialog open. `file.print {settings?, printer?, toFile?, path?}`
@@ -1320,7 +1335,7 @@ main window's shortcuts; modal dialogs block them.
 
 ## Transport hardening checklist
 
-- [x] Bound idle, partial-line and reply-write waits without renewing a partial-line deadline per byte.
+- [x] Bound the explicit loopback authentication deadline and socket read and write waits.
 - [x] Release connection slots on worker exit, including timeout and failed worker creation.
 - [x] Preserve correlated replies and persistent connections within the transport budgets.
 

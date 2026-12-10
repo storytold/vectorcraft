@@ -12,7 +12,7 @@
 //! leaves the artboard where it was; Shift held once the drag is under way keeps the move or copy
 //! to the level, upright or 45° line, counted from General › Constrain Angle), drag a handle resizes it
 //! (Shift proportional, Alt from centre; with the `scaleArt` option on, Scale Artwork with Artboard,
-//! always proportional, and the art fully inside scales with it), drag on the pasteboard draws a new artboard, Delete removes
+//! always proportional, and the art on it scales with it, as a move takes it), drag on the pasteboard draws a new artboard, Delete removes
 //! the active one (Copy, Cut and Paste take it with its art: `artboard.copy`), the arrow keys move the
 //! selected artboards by the keyboard increment (Shift ten times as far; with their artwork when
 //! `moveArt` is on) and Escape returns to
@@ -34,11 +34,11 @@
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::ArtboardSide;
+use vectorcraft_doc::{ArtboardSide, OrientedBox};
 
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag, slide_along};
-use crate::guides::{DrawSnap, Leave, Targets};
+use crate::guides::{DrawSnap, Leave, PointSnap, Targets};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug)]
@@ -83,7 +83,7 @@ pub struct ArtboardTool {
     pub others: Vec<usize>,
     /// Move artwork with the artboard.
     pub move_art: bool,
-    /// Scale artwork with the artboard: a resize takes the art fully inside it along, and keeps the
+    /// Scale artwork with the artboard: a resize takes the art on it along, and keeps the
     /// artboard's proportions.
     pub scale_art: bool,
     drag: Option<Drag>,
@@ -195,12 +195,13 @@ impl ArtboardTool {
         self.others = kept.into_iter().filter(|j| *j != self.active).collect();
     }
 
-    /// Gather the Smart Guide targets for dragging artboard `index` (call before the first preview,
-    /// while the document still shows where everything started).
-    fn begin_snapping(&mut self, cx: &ToolContext, index: usize, art_moves: bool) {
+    /// Gather Smart Guide targets before the first preview. A move or resize excludes art carried
+    /// by the artboards in `moving`. An Alt-drag copy keeps the originals as targets.
+    fn begin_snapping(&mut self, cx: &ToolContext, index: usize, moving: &[usize], art_moves: bool) {
         self.guides.clear();
         self.targets = cx.smart_guides.then(|| {
-            let art = if art_moves { cx.doc.art_moving_with(index, cx.move_locked_with_artboard) } else { vec![] };
+            let art: Vec<_> =
+                if art_moves { moving.iter().flat_map(|&i| cx.doc.art_moving_with(i, cx.move_locked_with_artboard)).collect() } else { vec![] };
             Targets::for_artboard(cx.doc, index, &art).styled(cx)
         });
         // Nothing to skip: no artboard has this index.
@@ -457,7 +458,7 @@ impl Tool for ArtboardTool {
                         return out;
                     }
                     out.push(Action::Begin(label(m.alt).into()));
-                    self.begin_snapping(cx, index, self.move_art);
+                    self.begin_snapping(cx, index, &moving, self.move_art);
                 } else if m.alt != copy {
                     // Alt pressed or released mid-drag: start over as a copy or a move.
                     out.push(Action::Cancel);
@@ -481,12 +482,37 @@ impl Tool for ArtboardTool {
                 let mut out = vec![];
                 if !began {
                     out.push(Action::Begin("Resize Artboard".into()));
-                    self.begin_snapping(cx, index, self.scale_art);
+                    self.begin_snapping(cx, index, &[index], self.scale_art);
                 }
                 self.drag = Some(Drag::Resize { index, handle, rect, grab, began: true });
-                let h = self.snap_handle(cx, p + grab, bleed_offset(cx, rect, handle));
                 let proportional = m.shift || self.scale_art;
-                let mut nr = scale_for_drag(rect, handle, h, proportional, m.alt).transform_rect_bbox(rect);
+                let scale = if proportional && handle.is_corner() {
+                    let scale = scale_for_drag(rect, handle, p + grab, proportional, m.alt);
+                    let bounds = OrientedBox { rect, angle: 0.0 };
+                    self.guides.clear();
+                    if cx.snaps_to_pixel(PixelOp::Scaling) || cx.snap_to_grid {
+                        let (scale, guides) = PointSnap::scaling(cx, Targets::default).snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
+                        self.guides = guides;
+                        scale
+                    } else if let Some(t) = &self.targets {
+                        let tol = cx.snap_tol();
+                        let (snapped, guides) = t.snap_scale(&bounds, handle, scale, proportional, m.alt, tol);
+                        let (snapped, guides) = if guides.is_empty() && snapped == scale && cx.doc.setup.has_bleed() {
+                            let bleed = Some((cx.doc.setup.bleed_rect(rect), true));
+                            t.snap_scale_edges(&bounds, bleed, handle, scale, proportional, m.alt, tol)
+                        } else {
+                            (snapped, guides)
+                        };
+                        self.guides = guides;
+                        snapped
+                    } else {
+                        scale
+                    }
+                } else {
+                    let h = self.snap_handle(cx, p + grab, bleed_offset(cx, rect, handle));
+                    scale_for_drag(rect, handle, h, proportional, m.alt)
+                };
+                let mut nr = scale.transform_rect_bbox(rect);
                 if proportional {
                     nr = keep_min_side(nr, if m.alt { rect.center() } else { handle.opposite().pos(rect) });
                 }
