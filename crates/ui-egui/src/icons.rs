@@ -121,6 +121,7 @@ fn classic_tool_icon(name: &str) -> Option<&'static str> {
 pub fn tool_icon(name: &str) -> &'static str {
     match name {
         "tool-selection" => "dc-selection",
+        "tool-select-by-path" => "dc-select-by-path",
         "tool-direct" => "dc-direct",
         "tool-group-select" => "dc-group-select",
         "tool-magic-wand" => "wand_sparkles",
