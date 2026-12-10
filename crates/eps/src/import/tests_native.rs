@@ -2238,6 +2238,96 @@ fn ai_variable_bindings_bind_the_objects_they_name() {
     assert!(!r.warnings.iter().any(|w| w.contains("variable library")), "{:?}", r.warnings);
 }
 
+/// A text variable bound to a story by the story's own XML id (`AI11_StoryUID` in the text object's
+/// `/StoryDictionary`, not the object's `AI10_ArtUID`) binds the type made from that story, also
+/// when the story is written twice, plainly and on `%_` lines, and leaves no note.
+#[test]
+fn a_text_variable_bound_to_its_story_binds_the_type() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let declare = |name: &str, id: &str| {
+        let docref = format!("/XMLUIDREF : ({id}) ;");
+        let attributes = [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(&docref))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = vec![declare("v_name", "story_x5F_1"), declare("v_number", "story_x5F_2")];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let with_story = |story: u32, uid: &str| {
+        text_object(story).replace(
+            "2 /TextAntialiasing ,",
+            &format!("/Dictionary :\n/XMLUID : ({uid}) ; (AI11_StoryUID) ,\n; /StoryDictionary ,\n2 /TextAntialiasing ,"),
+        )
+    };
+    // Each story is also written on `%_` lines, before the plain copy for one and after it for the
+    // other: the commented copy goes, and the story's id names the plain one.
+    let commented = |text: String| text.lines().map(|l| format!("%_{l}\n")).collect::<String>();
+    let spare = format!(
+        "{}{}{}{}{}{}",
+        commented(with_story(0, "story_x5F_1")),
+        with_story(0, "story_x5F_1"),
+        named("art_x5F_1"),
+        with_story(1, "story_x5F_2"),
+        named("art_x5F_2"),
+        commented(with_story(1, "story_x5F_2"))
+    );
+    let doc = text_document(&[("Name\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("23\r", 0, (8200.0, 8150.0), (0.0, 0.0), 0.0)]);
+    // A layer that shows and doesn't print, which the page doesn't draw: the type is made from the text document.
+    let spare = layer("Spare", true, &spare).replace("1 1 1 1 0 0 1 0 79", "1 1 1 0 0 0 1 0 79");
+    let art = native_with_text(&(library + &layer("Back", true, &square(10, 10)) + &spare), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    let types: Vec<vectorcraft_doc::NodeId> =
+        r.document.layers[1].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
+    assert_eq!(types.len(), 2, "{:?}", r.warnings);
+    let vars = &r.document.variables;
+    assert_eq!(vars.objects_of("v_name"), [types[0]], "{:?}", r.warnings);
+    assert_eq!(vars.objects_of("v_number"), [types[1]], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("variable bindings")), "{:?}", r.warnings);
+}
+
+/// A story's XML id that another object's `AI10_ArtUID` also has, one on `%_` lines and one plain in
+/// either order, names neither: the variable bound to it is left out with the bindings note, not
+/// bound to the plain one.
+#[test]
+fn a_story_id_another_object_has_too_binds_neither() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let declare = |name: &str, id: &str| {
+        let docref = format!("/XMLUIDREF : ({id}) ;");
+        let attributes = [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(&docref))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = vec![declare("v_a", "id_x5F_a"), declare("v_b", "id_x5F_b")];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let with_story = |story: u32, uid: &str| {
+        text_object(story).replace(
+            "2 /TextAntialiasing ,",
+            &format!("/Dictionary :\n/XMLUID : ({uid}) ; (AI11_StoryUID) ,\n; /StoryDictionary ,\n2 /TextAntialiasing ,"),
+        )
+    };
+    let commented = |text: String| text.lines().map(|l| format!("%_{l}\n")).collect::<String>();
+    // `id_a`: another story's text object on `%_` lines has it, then a plain story. `id_b`: a plain
+    // text object has it, then a story only on `%_` lines.
+    let spare = format!(
+        "{}{}{}{}{}{}",
+        commented(with_story(1, "other_x5F_1")),
+        named("id_x5F_a"),
+        with_story(0, "id_x5F_a"),
+        with_story(2, "other_x5F_2"),
+        named("id_x5F_b"),
+        commented(with_story(3, "id_x5F_b"))
+    );
+    let story = |text| (text, 0, (8200.0, 8180.0), (0.0, 0.0), 0.0);
+    let doc = text_document(&[story("A\r"), story("B\r"), story("C\r"), story("D\r")]);
+    let spare = layer("Spare", true, &spare).replace("1 1 1 1 0 0 1 0 79", "1 1 1 0 0 0 1 0 79");
+    let art = native_with_text(&(library + &layer("Back", true, &square(10, 10)) + &spare), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let vars = &r.document.variables;
+    assert!(vars.objects_of("v_a").is_empty(), "{:?}", r.warnings);
+    assert!(vars.objects_of("v_b").is_empty(), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("variable bindings")), "{:?}", r.warnings);
+}
+
 /// Hidden, locked type whose style comes in as a group of its drawn look and the type (the look has
 /// its own transparency) is hidden and locked on that group. A visibility variable bound to the
 /// type binds the group, so showing it shows the type; a text variable still binds the type.
@@ -3404,6 +3494,34 @@ fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
     assert_eq!(texts[0].para.space_before, 3.0);
     assert!(!texts[0].para.hyphenate);
     assert!(texts[1].para.style_name.is_none(), "source Normal keeps normal paragraph identity");
+}
+
+#[test]
+fn editing_data_resolves_direct_paragraph_sheet_references() {
+    let stories = [("Heading\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Invalid\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
+    let mut doc = text_document(&stories)
+        .replacen(
+            "/0 << /1 ",
+            "/0 << /6 << /0 [ << /0 << /0 (Normal) /5 << /4 3 /9 false >> >> >> \
+             << /0 << /0 (Heading) /5 << /2 8 >> /6 0 >> >> ] >> /1 ",
+            1,
+        )
+        .replacen("/0 << /0 << /0 () /5 << /0 0 >> /6 0 >> >>", "/0 << /0 1 >>", 1)
+        .replacen("/0 << /0 << /0 () /5 << /0 0 >> /6 0 >> >>", "/0 << /0 1.5 >>", 1);
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(text_object(0) + &text_object(1)));
+    let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let text = text_of(&result.document.layers[1]);
+    assert_eq!(text.len(), 2);
+    assert_eq!(text[0].plain_text(), "Heading");
+    assert_eq!(text[0].para.style_name.as_deref(), Some("Heading"));
+    assert_eq!(text[0].para.left_indent, 8.0);
+    assert_eq!(text[0].para.space_before, 3.0);
+    assert_eq!(text[1].plain_text(), "Invalid");
+    assert_eq!(text[1].para.style_name, None);
+    assert_eq!(text[1].para.left_indent, 0.0);
 }
 
 /// The file of [`editing_data_keeps_named_paragraph_styles_and_local_overrides`] with one point type
@@ -7229,9 +7347,104 @@ fn layers_that_would_open_alone_keep_live_only_the_envelopes_of_type_the_page_do
     assert!(notes.iter().any(|n| n == crate::import::ai::ENVELOPE_TYPE_DRAWN), "{notes:?}");
 }
 
-/// An envelope of type whose type a visibility variable binds keeps its drawn art, as one whose type
-/// a text variable binds does: the binding stays the hidden type's, which the live envelope would
-/// take the place of (#3179).
+/// An envelope of type whose type a text variable binds opens live, and the variable binds the type
+/// in its contents, which took the place of the hidden text object the variable library names.
+#[test]
+fn an_envelope_of_type_bound_to_a_text_variable_opens_live_with_its_type_bound() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let Some(family) = installed_family() else { return };
+    let doc = type_envelope_text(&family, None);
+    let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
+    let reference = "/XMLUIDREF : (type_x5F_1) ;";
+    let attributes = [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Unicode("v_text")), ("docRef", XmlValue::Raw(reference))];
+    let declared = [xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let id = named("type_x5F_1").replace("%_", "");
+    let envelope = type_envelope_with(&arc_keys(0.3), &drawn, &id);
+    let art = native_with_text(&(library + &layer("Art", true, &format!("{}\n{envelope}", square(10, 10)))), &doc);
+    let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &art)).unwrap();
+    let (envelopes, loose) = envelopes_and_type(&r.document);
+    assert_eq!(envelopes, [vec!["FLUX".to_string()]], "{:?}", r.warnings);
+    assert!(loose.is_empty(), "{loose:?}");
+    let mut text = vec![];
+    r.document.walk(|n| {
+        if let NodeKind::Envelope { content, .. } = &n.kind {
+            text.extend(content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id));
+        }
+    });
+    assert_eq!(r.document.variables.objects_of("v_text"), text, "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|n| n == crate::import::ai::ENVELOPE_TYPE_DRAWN), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|n| n.contains("variable bindings")), "{:?}", r.warnings);
+}
+
+/// Text variables bound to the type of two envelopes in a `.ai` whose layers would open alone, where
+/// the page holds the first against the layers: the one whose envelope keeps its drawn art binds
+/// the hidden type put back, and the other the type in the live envelope (#3179).
+#[test]
+fn a_text_variable_follows_its_type_into_a_live_envelope_and_back() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let Some(family) = installed_family() else { return };
+    let stories = [
+        ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0),
+        ("HILL\r", 0, (8170.0, 8200.0), (0.0, 0.0), 0.0),
+        ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0),
+    ];
+    let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let declare = |name: &str, id: &str| {
+        let reference = format!("/XMLUIDREF : ({id}) ;");
+        let attributes = [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(&reference))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = [declare("v_flux", "flux_x5F_1"), declare("v_hill", "hill_x5F_1")];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let drawn = |story| drawn_envelope(&arc_envelope(&made_envelope_type_of(&doc, story), 30.0)).0;
+    let id = |name: &str| named(name).replace("%_", "");
+    let art = format!(
+        "u\n{}U\n{}{}",
+        text_object(2),
+        type_envelope_of(0, &arc_keys(0.3), &drawn(0), &id("flux_x5F_1")),
+        type_envelope_of(1, &arc_keys(0.3), &drawn(1), &id("hill_x5F_1"))
+    );
+    let file = private(&native_with_text(&(library + &layer("Art", true, &art)), &doc));
+    let names = crate::NameEncoding::default();
+    let open = |page: Document| {
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+    };
+    // The page draws nothing where the first envelope is.
+    let (mut page, notes, _) = open(pdf_part(80.0, 80.0));
+    let top = page.layers[0].clone();
+    let first = top
+        .children()
+        .into_iter()
+        .flatten()
+        .filter(|n| matches!(n.kind, NodeKind::Group { .. }))
+        .min_by(|a, b| a.visual_bounds().map_or(f64::MAX, |r| r.y0).total_cmp(&b.visual_bounds().map_or(f64::MAX, |r| r.y0)))
+        .map(|n| n.id)
+        .unwrap_or_else(|| panic!("no drawn art: {notes:?}"));
+    page.remove(first).unwrap();
+    let (d, notes, read) = open(page);
+    assert!(read, "{notes:?}");
+    assert_eq!(envelopes_and_type(&d).0, [vec!["HILL".to_string()]], "{notes:?}");
+    let (mut hidden, mut live) = (vec![], vec![]);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(t) if t.plain_text() == "FLUX" && !n.visible => hidden.push(n.id),
+        NodeKind::Envelope { content, .. } => live.extend(content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id)),
+        _ => {}
+    });
+    assert_eq!(d.variables.objects_of("v_flux"), hidden, "{notes:?}");
+    assert_eq!(d.variables.objects_of("v_hill"), live, "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("variable bindings")), "{notes:?}");
+}
+
+/// An envelope of type whose type a visibility variable binds keeps its drawn art: the binding stays
+/// the hidden type's, since in a live envelope it would show and hide only the type, not the
+/// envelope (#3179).
 #[test]
 fn an_envelope_of_type_bound_to_a_visibility_variable_keeps_its_drawn_art() {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
@@ -7260,6 +7473,60 @@ fn an_envelope_of_type_bound_to_a_visibility_variable_keeps_its_drawn_art() {
     });
     assert_eq!(r.document.variables.objects_of("v_shown"), text, "{:?}", r.warnings);
     assert!(r.warnings.iter().any(|n| n == crate::import::ai::ENVELOPE_TYPE_DRAWN), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|n| n.contains("variable bindings")), "{:?}", r.warnings);
+}
+
+/// Both redirections of a binding in one file: hidden styled type that comes in as a group of its
+/// look and the type, with a visibility and a text variable, and an envelope of type that opens
+/// live, with a text variable. The visibility variable binds the group, the styled type's text
+/// variable its type in the group, and the envelope's text variable the type in the live envelope.
+#[test]
+fn a_styled_type_s_group_and_a_live_envelope_s_type_are_bound_apart() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let Some(family) = installed_family() else { return };
+    let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)];
+    let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let declare = |name: &str, t: &str, id: &str| {
+        let reference = format!("/XMLUIDREF : ({id}) ;");
+        let attributes = [("trait", XmlValue::Str(t)), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(&reference))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = [
+        declare("v_shown", "visibility", "styled_x5F_1"),
+        declare("v_styled", "textcontent", "styled_x5F_1"),
+        declare("v_flux", "textcontent", "flux_x5F_1"),
+    ];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type_of(&doc, 0), 30.0));
+    let envelope = type_envelope_of(0, &arc_keys(0.3), &drawn, &named("flux_x5F_1").replace("%_", ""));
+    // Story 1's type, hidden and locked, its look at half opacity (as in
+    // `a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it`).
+    let drawing = "0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf";
+    let look = format!("0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n1 /StoryIndex ,\n;\n{drawing}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+    let own: String = text_object(1).lines().map(|l| format!("%_{l}\n")).collect();
+    let styled = format!("{look}1 Xw\n1 A\n{own}{}1 (Unlisted) XW\n0 Xw\n0 A\n", named("styled_x5F_1"));
+    let art = native_with_text(&(library + &layer("Art", true, &format!("{}\n{envelope}{styled}", square(10, 10)))), &doc);
+    let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &art)).unwrap();
+    let (envelopes, _) = envelopes_and_type(&r.document);
+    assert_eq!(envelopes, [vec!["FLUX".to_string()]], "{:?}", r.warnings);
+    let (mut live, mut group, mut grouped) = (vec![], vec![], vec![]);
+    r.document.walk(|n| match &n.kind {
+        NodeKind::Envelope { content, .. } => live.extend(content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id)),
+        NodeKind::Group { .. } if !n.visible => {
+            group.push(n.id);
+            grouped.extend(n.children().into_iter().flatten().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id));
+        }
+        _ => {}
+    });
+    let vars = &r.document.variables;
+    assert_eq!(vars.objects_of("v_flux"), live, "the type in the live envelope: {:?}", r.warnings);
+    assert_eq!(vars.objects_of("v_shown"), group, "the hidden group, not the type in it: {:?}", r.warnings);
+    assert_eq!(vars.objects_of("v_styled"), grouped, "the type in the group: {:?}", r.warnings);
+    assert!(!live.is_empty() && group.len() == 1 && grouped.len() == 1, "{:?}", r.warnings);
     assert!(!r.warnings.iter().any(|n| n.contains("variable bindings")), "{:?}", r.warnings);
 }
 

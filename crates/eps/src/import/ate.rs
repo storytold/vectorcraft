@@ -1055,12 +1055,14 @@ impl Texts {
         Some(Story { text, anchor, lines, frames, paras, runs, kerns, path_spacing, vertical, tabs_left_out: tabs_left_out.into() })
     }
 
-    /// A paragraph's attributes (`run`: its attributes, key 5, and the paragraph style it is based
-    /// on, key 6): its own keys, else those of its paragraph style and the ones that is based on,
-    /// else those of `[Normal Paragraph Style]`, else the document's.
+    /// A paragraph run is a direct sheet index or a dictionary of its own attributes (key 5)
+    /// and parent sheet (key 6). Missing attributes come from the sheet and its parents, then
+    /// `[Normal Paragraph Style]`, then the document defaults.
     fn para(&self, run: Option<&Val>) -> Para {
+        let sheet_index = |n: f64| (n >= 0.0 && n.fract() == 0.0).then_some(n as usize);
+        let direct_sheet = run.and_then(Val::num).and_then(sheet_index);
         let mut chain = vec![];
-        let mut at = run;
+        let mut at = direct_sheet.and_then(|i| self.para_sheets.get(i)).or(run);
         for _ in 0..=MAX_SHEETS_BASED_ON {
             let Some(style) = at else { break };
             chain.extend(style.get("5"));
@@ -1092,11 +1094,9 @@ impl Texts {
         let kinsoku = |s: &Val| s.get("27").and_then(|v| set(v, Kinsoku::None, &self.kinsoku_sets));
         let mojikumi = |s: &Val| s.get("28").and_then(|v| set(v, Mojikumi::None, &self.mojikumi_sets));
         Para {
-            style_name: run
-                .and_then(|style| style.get("6"))
-                .and_then(Val::num)
-                .filter(|i| i.is_finite() && i.fract() == 0.0 && *i >= 0.0)
-                .and_then(|i| self.para_style_names.get(i as usize))
+            style_name: direct_sheet
+                .or_else(|| run.and_then(|style| style.get("6")).and_then(Val::num).and_then(sheet_index))
+                .and_then(|i| self.para_style_names.get(i))
                 .and_then(Clone::clone)
                 .filter(|name| name != NORMAL_PARA_STYLE),
             kinsoku: levels().find_map(|s| kinsoku(s).flatten()),

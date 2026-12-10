@@ -1559,6 +1559,27 @@ fn the_trim_tool_s_join_checkbox_sets_the_option() {
     }
 }
 
+/// With the Select by Path tool, the Control bar shows Ignore Fill Areas unchecked; a click on it
+/// turns the option on and checks it, and a second click turns it off and unchecks it.
+#[test]
+fn the_select_by_path_tool_s_ignore_fill_areas_checkbox_sets_the_option() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+    let mut bar = control_shown(app);
+    let ignore = |bar: &Shown| bar.app().session.tool_options()[vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS].clone();
+    assert_eq!(ignore(&bar), json!(false));
+    let target = bar.named("Ignore Fill Areas");
+    assert!(!bar.checked(&target), "Ignore Fill Areas starts unchecked");
+    for want in [true, false] {
+        bar.click("Ignore Fill Areas").settle();
+        assert_eq!(ignore(&bar), json!(want));
+        let target = bar.named("Ignore Fill Areas");
+        assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
+    }
+}
+
 /// The Control bar's isolation button, if it shows: Isolate Selected Object, Exit Isolation Mode or Exit Symbol
 /// Editing Mode.
 fn isolation_button(bar: &mut Shown) -> Option<Target> {
