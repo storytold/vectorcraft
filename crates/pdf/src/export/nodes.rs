@@ -412,7 +412,10 @@ impl Exporter<'_> {
         };
         let expanded = n.is_distorted_image().then(|| vectorcraft_effects::expand_live_deep(Some(doc), n));
         let source = shown.as_ref().and_then(|im| doc.image_blob(im));
-        let colorize = n.extras().colorize.as_deref()
+        let colorize = n
+            .extras()
+            .colorize
+            .as_deref()
             .filter(|p| matches!(p, Paint::Solid { .. }) && source.is_none_or(vectorcraft_doc::ImageBlob::takes_colorize));
         let piece = self
             .piece_image

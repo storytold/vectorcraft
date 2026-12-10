@@ -736,13 +736,7 @@ pub(crate) fn separated_grid(c: &CompressionSettings, dims: (u32, u32), size: (f
 /// Retained samples and a conservative preparation peak, excluding backend compression.
 /// The unchanged spot images share the decoded source. Resampling one plane at a time needs
 /// at most one input copy and one RGBA32F filter intermediate (even for gray).
-pub(crate) fn separated_alloc(
-    dims: (u32, u32),
-    to: (u32, u32),
-    planes: u64,
-    spots: u64,
-    c: &CompressionSettings,
-) -> Option<(u64, u64)> {
+pub(crate) fn separated_alloc(dims: (u32, u32), to: (u32, u32), planes: u64, spots: u64, c: &CompressionSettings) -> Option<(u64, u64)> {
     let from = u64::from(dims.0) * u64::from(dims.1);
     let decoded = from.checked_mul(planes)?;
     let base = from.checked_mul(4)?;

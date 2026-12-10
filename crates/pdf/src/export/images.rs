@@ -307,8 +307,8 @@ impl Exporter<'_> {
         let pixels = u64::from(dims.0) * u64::from(dims.1);
         let most_spots = blob.spot_plates().len();
         let most_planes = ((most_spots + 4).min(MAX_PLATES) as u64).min(MAX_SAMPLES.checked_div(pixels).ok_or(SEPARATED_LIMIT)?);
-        let (_, peak) = crate::images::separated_alloc(dims, to, most_planes, (most_spots as u64).min(most_planes), self.compression)
-            .ok_or(SEPARATED_LIMIT)?;
+        let (_, peak) =
+            crate::images::separated_alloc(dims, to, most_planes, (most_spots as u64).min(most_planes), self.compression).ok_or(SEPARATED_LIMIT)?;
         // The four-byte process base in this bound is larger than the native decoder's one-plane
         // Gray8 sample transient. The decoder releases LAST's prior cache reference before reading.
         // A source profile can need two copies while reading or embedding it.
@@ -323,9 +323,10 @@ impl Exporter<'_> {
         let mut mixed = Vec::new();
         let mut converted_spot = false;
         for (index, plate) in planes.plates.iter().enumerate() {
-            if plate.spot() && let Some((name, [c, m, y, k])) = self.spot_ink(&plate.name) {
-                let space =
-                    DeviceNSpace::new([Colorant::Spot { name, alternate: cmyk::Color::new_f32(c, m, y, k) }]).ok_or(WRITE_FAILED)?;
+            if plate.spot()
+                && let Some((name, [c, m, y, k])) = self.spot_ink(&plate.name)
+            {
+                let space = DeviceNSpace::new([Colorant::Spot { name, alternate: cmyk::Color::new_f32(c, m, y, k) }]).ok_or(WRITE_FAILED)?;
                 spots.push((index, space));
             } else {
                 let equivalents = if plate.spot() {
@@ -341,16 +342,10 @@ impl Exporter<'_> {
             }
         }
         let icc = self.out.cmyk_image_icc(blob);
-        let (bytes, peak) = crate::images::separated_alloc(dims, to, planes.plates.len() as u64, spots.len() as u64, self.compression)
-            .ok_or(SEPARATED_LIMIT)?;
+        let (bytes, peak) =
+            crate::images::separated_alloc(dims, to, planes.plates.len() as u64, spots.len() as u64, self.compression).ok_or(SEPARATED_LIMIT)?;
         let icc_bytes = icc.as_ref().map_or(0, |data| data.len() as u64);
-        if self
-            .separated_images
-            .sample_bytes
-            .checked_add(peak)
-            .and_then(|b| b.checked_add(icc_bytes * 2))
-            .is_none_or(|b| b > MAX_RASTER_ALLOC)
-        {
+        if self.separated_images.sample_bytes.checked_add(peak).and_then(|b| b.checked_add(icc_bytes * 2)).is_none_or(|b| b > MAX_RASTER_ALLOC) {
             return Err(SEPARATED_LIMIT);
         }
         let process = separated_base(dims, &mixed).ok_or(WRITE_FAILED)?;
@@ -366,9 +361,7 @@ impl Exporter<'_> {
                 let data = crate::images::separated_plane(&planes.plates[index].data, dims, self.compression, to).ok_or(WRITE_FAILED)?;
                 Samples::Owned(Arc::new(data))
             };
-            let pixels = Tinted {
-                color, alpha: None, width: to.0, height: to.1, space: ImageColorspace::DeviceN, device_n: Some(space),
-            };
+            let pixels = Tinted { color, alpha: None, width: to.0, height: to.1, space: ImageColorspace::DeviceN, device_n: Some(space) };
             named.push(Image::from_custom(pixels, interpolate).map_err(|_| WRITE_FAILED)?);
         }
         cancel::check().map_err(|_| WRITE_FAILED)?;
@@ -643,8 +636,7 @@ pub(super) struct SharedSize {
 
 impl SharedSize {
     fn matches(&self, doc: &vectorcraft_doc::Document, im: &ImageObject) -> bool {
-        (self.width, self.height) == (im.width, im.height)
-            && doc.image_blob(im).is_some_and(|blob| Arc::ptr_eq(&self.source, &blob.bytes))
+        (self.width, self.height) == (im.width, im.height) && doc.image_blob(im).is_some_and(|blob| Arc::ptr_eq(&self.source, &blob.bytes))
     }
 }
 
@@ -840,9 +832,8 @@ mod tests {
         doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: true });
         let settings = crate::PdfSettings::default();
         let mut exporter = Exporter::new(&doc, &settings);
-        let mut im = ImageObject {
-            key: "img".into(), width: 2, height: 1, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None,
-        };
+        let mut im =
+            ImageObject { key: "img".into(), width: 2, height: 1, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
         let first = exporter.prepare_separated(&im, BlendMode::Normal, false).unwrap();
         assert_eq!(first.spots.len(), 1);
         im.xf = Affine::scale(20.0);

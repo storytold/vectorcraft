@@ -11,7 +11,9 @@ use craft::pdf::syntax::page::Resources;
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::cms::{self, DEVICE_CMYK, GENERIC_CMYK, SRGB};
-use vectorcraft_color::{BlendMode, Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_color::{
+    BlendMode, Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch,
+};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
 
@@ -459,10 +461,15 @@ fn a_dcs_image_prints_each_plate_on_its_own_ink() {
 /// An original four-pixel fixture with independent process and spot amounts.
 fn native_separated_doc() -> Document {
     use vectorcraft_doc::separated::{InkPlate, Separated};
-    let s = Separated::new(4, 1, vec![
-        InkPlate { name: "Black".into(), cmyk: [0.0; 4], data: vec![0, 255, 0, 255] },
-        InkPlate { name: "SpotRed".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![0, 0, 255, 255] },
-    ]).unwrap();
+    let s = Separated::new(
+        4,
+        1,
+        vec![
+            InkPlate { name: "Black".into(), cmyk: [0.0; 4], data: vec![0, 255, 0, 255] },
+            InkPlate { name: "SpotRed".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![0, 0, 255, 255] },
+        ],
+    )
+    .unwrap();
     let mut d = image_doc(ImageBlob::separated_tiff(&s, None, &[]).unwrap(), 4, 1);
     d.swatches.push(Swatch { name: "SpotRed".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
     d
@@ -587,9 +594,7 @@ fn native_separated_composite_fallback_keeps_its_grid_mask_on_the_drawn_image() 
 #[test]
 fn a_native_separated_image_exports_all_sixty_four_spot_planes() {
     use vectorcraft_doc::separated::{InkPlate, Separated};
-    let plates: Vec<_> = (0..64u8).map(|i| InkPlate {
-        name: format!("Ink{i:02}"), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![i, 255 - i],
-    }).collect();
+    let plates: Vec<_> = (0..64u8).map(|i| InkPlate { name: format!("Ink{i:02}"), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![i, 255 - i] }).collect();
     let s = Separated::new(2, 1, plates).unwrap();
     let mut d = image_doc(ImageBlob::separated_tiff(&s, None, &[]).unwrap(), 2, 1);
     for p in &s.plates {
@@ -603,10 +608,13 @@ fn a_native_separated_image_exports_all_sixty_four_spot_planes() {
     assert!(!base.overprint && base.alpha.is_none());
     assert_eq!(masks, 0);
     assert_eq!(spots.len(), 64);
-    let mut found: Vec<_> = spots.iter().map(|image| {
-        assert!(image.overprint && image.depth > base.depth && image.alpha.is_none(), "{image:?}");
-        (image.spot.clone().unwrap(), image.samples.clone())
-    }).collect();
+    let mut found: Vec<_> = spots
+        .iter()
+        .map(|image| {
+            assert!(image.overprint && image.depth > base.depth && image.alpha.is_none(), "{image:?}");
+            (image.spot.clone().unwrap(), image.samples.clone())
+        })
+        .collect();
     found.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(found, s.plates.iter().map(|p| (p.name.clone(), p.data.clone())).collect::<Vec<_>>());
     d.color_mode = ColorMode::Rgb;
@@ -639,9 +647,7 @@ fn drawn_rasters(bytes: &[u8]) -> (Vec<DrawnRaster>, usize) {
         multiply: bool,
         mask: Option<(usize, usize)>,
     }
-    fn walk(
-        mut ops: TypedIter<'_>, resources: &Resources<'_>, mut state: State, depth: usize, draws: &mut Vec<DrawnRaster>, masks: &mut usize,
-    ) {
+    fn walk(mut ops: TypedIter<'_>, resources: &Resources<'_>, mut state: State, depth: usize, draws: &mut Vec<DrawnRaster>, masks: &mut usize) {
         assert!(depth < 32);
         let mut saved = Vec::new();
         while let Some(op) = ops.next() {
@@ -694,8 +700,14 @@ fn drawn_rasters(bytes: &[u8]) -> (Vec<DrawnRaster>, usize) {
                         assert_eq!(state.op, state.stroke_op, "paired overprint state for these draws");
                         let alpha = dict.get::<Stream<'_>>(b"SMask").map(|mask| mask.decoded().unwrap().into_owned());
                         draws.push(DrawnRaster {
-                            space, spot, samples: stream.decoded().unwrap().into_owned(), alpha, overprint: state.op,
-                            multiply: state.multiply, mask: state.mask, depth,
+                            space,
+                            spot,
+                            samples: stream.decoded().unwrap().into_owned(),
+                            alpha,
+                            overprint: state.op,
+                            multiply: state.multiply,
+                            mask: state.mask,
+                            depth,
                         });
                     }
                 }
