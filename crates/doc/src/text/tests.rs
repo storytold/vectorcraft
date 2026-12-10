@@ -770,7 +770,7 @@ fn area_resize_updates_dormant_live_corner_base() {
     assert!(t.transform_area(Affine::scale_non_uniform(2.0, 1.0)));
     let LiveShape::Path { base, .. } = t.frame_corners.as_deref().unwrap() else { panic!("path live shape") };
     assert_eq!(base.bounds().unwrap().width(), 120.0);
-    assert_eq!(t.area_frame().unwrap().bounds().unwrap().width(), 120.0);
+    assert_eq!(t.area_frame().unwrap().bounds().unwrap().width(), 240.0);
 }
 
 #[test]

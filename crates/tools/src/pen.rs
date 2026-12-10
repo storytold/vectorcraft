@@ -764,9 +764,10 @@ fn auto_add_delete(cx: &ToolContext, p: Point, m: Mods, tol: f64) -> Option<Acti
         return None;
     }
     let anchor = crate::draw2::anchor_in(cx, editable_anchor_owners(cx), p, tol).map(|hit @ (id, si, _)| {
-        if let Some(NodeKind::Text(text)) = cx.doc.node(id).map(|n| &n.kind)
+        if let Some(node) = cx.doc.node(id)
+            && let NodeKind::Text(text) = &node.kind
             && let vectorcraft_doc::TextKind::Area { frame } = &text.kind
-            && let Some(count) = vectorcraft_doc::LiveCorners::of(cx.doc.node(id).unwrap())
+            && let Some(count) = vectorcraft_doc::LiveCorners::of(node)
                 .and_then(|live| live.base.subpaths.get(si).map(|sp| sp.anchors.len()))
                 .or_else(|| frame.subpaths.get(si).map(|sp| sp.anchors.len()))
             && count <= 3

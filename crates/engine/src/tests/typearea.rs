@@ -704,6 +704,7 @@ fn changing_rounded_area_handle_keeps_other_corners_live() {
     assert_eq!(live.radius(0), 0.0, "the edited cut corner becomes editable geometry");
     assert!((1..4).all(|i| live.radius(i) > 0.0), "unaffected radii stay live");
     let drawn = text(&s, id).area_frame().unwrap();
+    assert!(near(drawn.subpaths[0].anchors[0].p, anchor.p), "handle-only edits preserve the drawn anchor");
     assert!(near(drawn.subpaths[0].anchors[0].h_out, at));
 }
 
