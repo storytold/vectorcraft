@@ -582,12 +582,12 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     if object_options {
         isolation_button(app, ui);
     }
-    // An image or an Image Trace object shows its own controls in place of Fill and Stroke,
-    // and leaves Fill and Stroke out while the Image Options group is off too.
+    // An image, a placed document or an Image Trace object shows its own controls in place of
+    // Fill and Stroke, and leaves Fill and Stroke out while the Image Options group is off too.
     let image = if group_on(app, "imageOptions") {
         crate::place::control_bar_details(app, ui) || crate::panels::image_trace::control_bar(app, ui)
     } else {
-        crate::place::selected_image_info(app).is_some() || crate::panels::image_trace::selected_trace(app).is_some()
+        crate::place::selected_file(app).is_some() || crate::panels::image_trace::selected_trace(app).is_some()
     };
     if group_on(app, "toolOptions") {
         crate::toolbar::control_bar_options(app, ui);

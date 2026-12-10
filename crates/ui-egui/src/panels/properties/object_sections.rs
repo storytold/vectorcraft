@@ -1,7 +1,6 @@
 //! The Properties panel's sections of the selected image, Image Trace object and Objects on Path groups.
 
 use craft::behavior::{Anchor9, ColumnWidth, Mixed};
-use craft::host::PickKind;
 use craft::keymap::CommandRef;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing};
@@ -21,23 +20,24 @@ use crate::panels::{links, transform};
 /// Two equal columns: a pair of buttons side by side.
 pub(super) const HALVES: [ColumnWidth; 2] = [ColumnWidth::fill(1.0); 2];
 
-/// The one selected image: its file (or Embedded), colour mode and resolution, and the Links
-/// panel's actions for it.
+/// The one selected image or placed document: its file (or Embedded), its color mode and
+/// resolution or its format and page, and the Links panel's actions for it.
 pub(super) fn image_section(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some(i) = crate::place::selected_image_info(app) else { return };
-    let (name, details) = crate::place::image_summary(i);
-    let (Some(id), linked) = (i["id"].as_u64(), i["linked"] == true) else { return };
+    let Some(file) = crate::place::selected_file(app) else { return };
+    let actions = file.actions(app);
+    let can_replace = file.can_replace(app);
+    let crate::place::SelectedFile { id, name, details, linked, .. } = file;
     super::section(if linked { tl!("Linked File") } else { tl!("Embedded Image") }).show(ui, |ui, _| {
         Text::new(name.clone()).elide(Elide::Middle).role(TypeRole::BodyStrong).show(ui);
         Text::new(details.clone()).shade(Shade::Muted).show(ui);
         Grid::new(&HALVES).show(ui, |ui, _| {
             // PLAN: assumed `crate::place::LinkAction::{shown(linked) -> &'static [LinkAction], label(self), run(self, app, id, &name)}` (files-w14, fl.A18)
-            for action in crate::place::LinkAction::shown(linked, crate::place::is_dcs_image(app, id)) {
+            for action in actions {
                 if Button::new(action.label()).sizing(Sizing::FillWidth).show(ui).clicked() {
                     action.run(app, id, &name);
                 }
             }
-            if crate::file_asks::can(app, PickKind::Open) && Button::new(tl!("Replace…")).sizing(Sizing::FillWidth).show(ui).clicked() {
+            if can_replace && Button::new(tl!("Replace…")).sizing(Sizing::FillWidth).show(ui).clicked() {
                 links::replace(app, vec![id]);
             }
             Button::command(CommandRef::with_params("window.panel.activate", json!({ "panel": links::ID })))
