@@ -336,7 +336,10 @@ pub struct Report {
 }
 
 /// The limit a run past its wall-clock deadline exceeded ([`Error::Limit`]).
-pub(crate) const TIME_BUDGET: &str = "time budget";
+pub const TIME_BUDGET: &str = "time budget";
+
+/// The limit a run that used up its instructions (fuel) exceeded ([`Error::Limit`]).
+pub const INSTRUCTION_BUDGET: &str = "instruction budget";
 
 /// When a run must stop: a deadline on the monotonic clock (`web_time::Instant`, the page's
 /// `performance.now()` in the web build).
@@ -599,7 +602,7 @@ impl Run {
             self.storage_stop = Some(match meter.stopped() {
                 Some(storage::Gate::Cancel) => Error::Cancelled,
                 Some(storage::Gate::Deadline) => Error::Limit(TIME_BUDGET.into()),
-                None => Error::Limit("instruction budget".into()),
+                None => Error::Limit(INSTRUCTION_BUDGET.into()),
             });
         }
         done.map_err(|e| storage_code(&e))
@@ -781,7 +784,7 @@ fn pay_storage(caller: &mut Caller<'_, Host>, held: u64) -> std::result::Result<
     let owed = std::mem::take(&mut run.fuel_owed);
     if run.storage_stop.is_none() {
         run.storage_stop = if owed > held.saturating_add(run.fuel_left) {
-            Some(Error::Limit("instruction budget".into()))
+            Some(Error::Limit(INSTRUCTION_BUDGET.into()))
         } else if run.deadline.passed() {
             Some(Error::Limit(TIME_BUDGET.into()))
         } else if vectorcraft_doc::cancel::is_cancelled() {
