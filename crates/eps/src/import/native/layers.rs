@@ -386,7 +386,9 @@ pub fn ai_layers_alone_decoded(
     // An image past the hard limits is read as an unread box, which the PDF part's art replaces.
     let mut structure = match ai::read_over_page(&data, false, names) {
         Ok(structure) => structure,
-        Err(why) => return Err(AiLayers { data: Ok(data), structure: Some(Err(why)), alone: None, text: Box::default(), page_widths, bounding_source: None }),
+        Err(why) => {
+            return Err(AiLayers { data: Ok(data), structure: Some(Err(why)), alone: None, text: Box::default(), page_widths, bounding_source: None });
+        }
     };
     structure.page_widths = page_widths.clone();
     let mut text = Box::<ReadText>::default();
