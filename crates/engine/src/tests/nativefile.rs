@@ -127,8 +127,19 @@ fn preview_is_at_most_1024_pixels() {
     let bytes = saved(&mut s, json!({"preview": true, "compress": true}));
     let png = vectorcraft_format::preview(&bytes).expect("a preview");
     let img = craft_image_codecs::decode(&png).unwrap();
-    assert_eq!(img.dimensions(), (1024, 512), "the 400×200 artboard fitted into 1024 px, for Retina screens");
+    assert_eq!(img.dimensions(), (1024, 512), "the 400×200 artboard fitted into 1024 px");
     assert!(vectorcraft_format::preview(&saved(&mut s, json!({}))).is_none(), "off by default");
+}
+
+#[test]
+fn preview_is_compressed_at_the_fast_effort() {
+    let mut s = session();
+    let png = vectorcraft_format::preview(&saved(&mut s, json!({"preview": true}))).expect("a preview");
+    let drawn = vectorcraft_render::encode::first_artboard(&s.doc().unwrap().doc, vectorcraft_format::PREVIEW_SIDE).unwrap();
+    let fast = drawn.to_png_with(craft_image_codecs::PngCompression::Fast).unwrap();
+    assert_ne!(fast, drawn.to_png().unwrap(), "the fast effort writes other bytes than the default one");
+    assert_eq!(png, fast);
+    assert_eq!(craft_image_codecs::decode(&png).unwrap().to_rgba8(), drawn.to_straight(), "the same pixels");
 }
 
 #[test]

@@ -315,10 +315,13 @@ pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions) -> Result<V
     vectorcraft_format::save_with(&native, so).map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// The first artboard (else the art) as a PNG fitted into [`PREVIEW_SIDE`] pixels (`None`: nothing
-/// to show).
+/// The first artboard (else the art) as a PNG fitted into [`PREVIEW_SIDE`] pixels and compressed at
+/// the fast zlib effort (`None`: nothing to show).
 pub(crate) fn preview_png(doc: &Document) -> Result<Option<Vec<u8>>> {
-    vectorcraft_render::encode::first_artboard_png(doc, PREVIEW_SIDE).map_err(EngineError::Other)
+    vectorcraft_render::encode::first_artboard(doc, PREVIEW_SIDE)
+        .map(|img| img.to_png_with(craft_image_codecs::PngCompression::Fast))
+        .transpose()
+        .map_err(EngineError::Other)
 }
 
 /// [`preview_png`] fitted into [`vectorcraft_format::PREVIEW_MAX`] pixels, for thumbnails kept
