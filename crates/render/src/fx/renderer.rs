@@ -10,6 +10,7 @@ use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Ink, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
     blend_mode, effects, fill_rule, peniko,
 };
+use craft_geom::PathEl::{ClosePath, LineTo, MoveTo};
 
 /// The cache slots of placement `k` of a path's Rasterize image ([`Renderer::draw_staged`]) start
 /// at `k << PLACEMENT_SLOT_SHIFT`, past those of its effects and of its fills and strokes.
@@ -1050,25 +1051,31 @@ impl Renderer {
         // Above the content: inner glows, clipped to its outline. An image's glow follows its
         // visible pixels, not its frame (#5308).
         let Some((g, rule)) = content.outline else { return };
+        // Implicitly closing a single straight segment encloses no area. A filter
+        // layer on its empty clip cannot paint, even at thumbnail magnification.
+        if matches!(g.elements(), [MoveTo(_), LineTo(_)] | [MoveTo(_), LineTo(_), ClosePath]) {
+            return;
+        }
         let pixels = matches!(content.node.kind, NodeKind::Image(_));
         for fx in rfx {
             let RasterFx::InnerGlow { mode, opacity, blur, color, center } = fx else { continue };
             let filter = shadow_filter(0.0, 0.0, *blur, pcolor(f.ink, color));
-            if pixels {
-                self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |r, c, fr, comp| {
-                    if let Some((m, o)) = comp {
-                        c.set_transform(Affine::IDENTITY);
-                        c.push_layer(None, Some(blend_mode(m)), Some(o), None, None);
-                    }
-                    c.set_transform(fr.view);
-                    c.set_fill_rule(fill_rule(rule));
-                    c.push_clip_layer(g);
-                    c.push_layer(None, None, None, None, Some(filter));
+            // Composite against the destination outside the isolated, full-resolution clip.
+            // Only the source filter goes offscreen: reducing the destination outline can erase
+            // a tiny but painted shape when a large blur forces a coarse raster (#8587).
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.push_layer(None, Some(blend_mode(*mode)), Some(*opacity), None, None);
+            ctx.set_transform(f.view);
+            ctx.set_fill_rule(fill_rule(rule));
+            ctx.push_clip_layer(g);
+            self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, None, |r, c, fr, _| {
+                c.set_transform(fr.view);
+                c.push_layer(None, None, None, None, Some(filter));
+                c.set_paint(peniko::Color::BLACK);
+                if pixels {
                     if !*center {
                         // Everything around the visible pixels, so the glow bleeds in from their edges.
                         let pad = blur * 2.0 + 4.0 * fr.px;
-                        c.set_transform(fr.view);
-                        c.set_paint(peniko::Color::BLACK);
                         c.fill_rect(&g.bounding_box().inflate(pad, pad));
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                     }
@@ -1077,31 +1084,7 @@ impl Renderer {
                     if !*center {
                         c.pop_layer();
                     }
-                    c.pop_layer();
-                    // Only where the image shows, as much as it shows.
-                    c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
-                    paint(r, c, fr);
-                    c.pop_layer();
-                    c.pop_layer();
-                    if comp.is_some() {
-                        c.pop_layer();
-                    }
-                });
-                continue;
-            }
-            self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |_, c, fr, comp| {
-                // The blend layer goes outside the clip: a clip layer is isolated, so a blend
-                // inside it would mix with nothing instead of the content below.
-                if let Some((m, o)) = comp {
-                    c.set_transform(Affine::IDENTITY);
-                    c.push_layer(None, Some(blend_mode(m)), Some(o), None, None);
-                }
-                c.set_transform(fr.view);
-                c.set_fill_rule(fill_rule(rule));
-                c.push_clip_layer(g);
-                c.push_layer(None, None, None, None, Some(filter));
-                c.set_paint(peniko::Color::BLACK);
-                if *center {
+                } else if *center {
                     c.set_fill_rule(fill_rule(rule));
                     c.fill_path(g);
                 } else {
@@ -1113,11 +1096,17 @@ impl Renderer {
                     c.fill_path(&inv);
                 }
                 c.pop_layer();
-                c.pop_layer();
-                if comp.is_some() {
-                    c.pop_layer();
-                }
             });
+            if pixels {
+                // Mask only this isolated glow, never the base image or the canvas. The image's
+                // alpha is painted again on the destination grid, even when the source was coarse.
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
+                self.inside_layer(|r| paint(r, ctx, f));
+                ctx.pop_layer();
+            }
+            ctx.pop_layer();
+            ctx.pop_layer();
         }
     }
 }
