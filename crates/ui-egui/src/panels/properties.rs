@@ -155,7 +155,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
         });
     }
     let is_image = n_sel == 1 && matches!(kind, Some(NodeKind::Image(_)));
-    if is_image {
+    if is_image || (n_sel == 1 && matches!(kind, Some(NodeKind::PlacedDocument(_)))) {
         object_sections::image_section(app, ui);
     }
     if let Some((preset, view)) = crate::panels::image_trace::selected_trace(app) {
