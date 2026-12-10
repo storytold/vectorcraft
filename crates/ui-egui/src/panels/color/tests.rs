@@ -142,6 +142,28 @@ fn a_color_panel_recent_chip_reapplies_its_cmyk_inks() {
     assert_eq!(target_now(&panel.app()).color(), Some(rgb));
 }
 
+/// A gray recent chip clicked in the RGB sliders sets its sRGB and keeps the RGB sliders (#11407).
+#[test]
+fn a_gray_recent_chip_keeps_the_rgb_sliders() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": {"gray": 40}})).unwrap();
+    let gray = target_now(&app).color().unwrap();
+    assert!(matches!(gray, Color::Gray { .. }), "{gray:?}");
+    let receiver = app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [receiver]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#cc3344", "keepModel": true})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::RgbSliders));
+
+    let mut panel = Panel::new(app, show);
+    panel.click(&srgba(&gray).to_hex());
+    assert!(matches!(target_now(&panel.app()).color(), Some(Color::Rgb { .. })), "{:?}", target_now(&panel.app()).color());
+    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::RgbSliders));
+}
+
 #[test]
 fn the_mode_follows_the_colours_model() {
     let mut app = app();
@@ -231,6 +253,9 @@ fn a_spectrum_pick_keeps_the_shown_cmyk_sliders() {
     app.ui.color_panel.mode = ColorPanelMode::WebColorSliders;
     assert_eq!(shown_mode(&app), Some(ColorPanelMode::WebColorSliders));
     assert_eq!(picked_in(&app, shown_mode(&app), &spectrum), picked_color(&spectrum), "a Web Safe pick keeps its colour");
+    // Grayscale sliders: a coloured pick keeps its colour rather than turning gray.
+    app.ui.color_panel.mode = ColorPanelMode::GrayscaleSlider;
+    assert_eq!(picked_in(&app, Some(ColorPanelMode::GrayscaleSlider), &spectrum), picked_color(&spectrum), "a Grayscale pick keeps its colour");
 }
 
 /// #1675: the mode picked last is kept with the UI state, which the app saves with its

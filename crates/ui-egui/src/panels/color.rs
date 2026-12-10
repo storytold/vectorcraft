@@ -166,20 +166,16 @@ fn picked_color(p: &PickedColor) -> Color {
 }
 
 /// The colour a pick for the shown `mode` sets: one picked without model values (the spectrum, a chip, the hex
-/// field) in that mode's model when it is in another, so a pick in CMYK sliders stays CMYK and the sliders don't switch
-/// to RGB (#11407). CMYK goes through the front document's color settings, as the document stores an RGB colour given
-/// to it, so the colour shown is the one picked. A pick already in the mode's model is kept as picked: an RGB pick in
+/// field) in the CMYK sliders goes in as CMYK, so the sliders don't switch to RGB (#11407). It goes through the front
+/// document's color settings, as the document stores an RGB colour given to it, so the colour shown is the one picked.
+/// Other modes keep the pick as picked: a colour picked in the Grayscale sliders is not made gray, and an RGB pick in
 /// the HSB or Web Safe RGB sliders is not snapped to the web-safe colours.
 fn picked_in(app: &VectorcraftApp, mode: Option<ColorPanelMode>, p: &PickedColor) -> Color {
     let c = picked_color(p);
     match mode {
-        Some(m) if p.model.is_none() && !holds(m, &c) => {
-            if mode_model(m) == cms::Model::Cmyk {
-                let inks = app.session.active().map_or_else(cms::active, |st| vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc));
-                inks.convert(&c, cms::Model::Cmyk, inks.settings().intent)
-            } else {
-                convert_to(m, &c)
-            }
+        Some(m) if p.model.is_none() && mode_model(m) == cms::Model::Cmyk && !holds(m, &c) => {
+            let inks = app.session.active().map_or_else(cms::active, |st| vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc));
+            inks.convert(&c, cms::Model::Cmyk, inks.settings().intent)
         }
         _ => c,
     }
@@ -617,8 +613,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
-    // Every chip names its own model, so a recent colour keeps it rather than following the shown mode (#11407).
-    let recent_models: Vec<_> = stored.iter().map(|color| Some(model_values(color))).collect();
+    // A CMYK or RGB chip names its model, so the CMYK sliders don't turn an RGB recent colour into inks (#11407); a
+    // gray or Lab chip sets its sRGB, as before.
+    let recent_models: Vec<_> =
+        stored.iter().map(|color| matches!(color, Color::Cmyk { .. } | Color::Rgb { .. }).then(|| model_values(color))).collect();
     let before = app.ui.color_panel;
     let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), [fill_color, stroke_color])
         .layout(LAYOUT)
