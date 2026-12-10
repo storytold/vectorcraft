@@ -2,7 +2,7 @@
 //! overflow reporting.
 
 use craft_geom::Rect;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use vectorcraft_doc::{AreaFit, NodeKind, TextKind, TextObject};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
