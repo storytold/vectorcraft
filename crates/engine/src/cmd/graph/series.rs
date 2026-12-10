@@ -688,6 +688,11 @@ fn graph_labels(doc: &Document) -> HashMap<NodeId, (NodeId, Role)> {
     out
 }
 
+/// Whether `id` is a label a graph generates (see [`graph_label_of`]).
+pub(crate) fn is_graph_label(doc: &Document, id: NodeId) -> bool {
+    graph_label_of(doc, id, &mut HashMap::new()).is_some()
+}
+
 /// The graph and kind of generated label `id`, as [`graph_labels`] finds it. Only the graphs among its parent and
 /// grandparent are read, with no pass over the document; `own` keeps each graph's labels read so far.
 fn graph_label_of(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<NodeId, Role>>) -> Option<(NodeId, Role)> {

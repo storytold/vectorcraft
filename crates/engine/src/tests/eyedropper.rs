@@ -1279,3 +1279,137 @@ fn eyedropper_shift_color_preserves_other_characters_and_clears_on_deselect() {
         "after deselecting, ordinary object sampling styles the whole object"
     );
 }
+
+/// A red-filled source rectangle, and selected type with a blue object fill above its black characters.
+fn source_and_type_with_a_fill(s: &mut Session) -> (NodeId, NodeId) {
+    let src = rect(s, 300.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let dst = id_of(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "Target"})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let at = node(s, dst).appearance.items.iter().position(|it| it.is_fill()).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": at})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+    (src, dst)
+}
+
+fn character_fill(n: &Node) -> String {
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    t.runs[0].style.fill.color().map_or("none".into(), |c| c.to_hex())
+}
+
+fn fill_hex(n: &Node, at: Option<usize>) -> String {
+    n.appearance.fill_at(at).unwrap().paint.color().unwrap().to_hex()
+}
+
+/// A pick of some attributes writes type's active object fill row and leaves its characters' fill as it was.
+#[test]
+fn a_pick_of_some_attributes_writes_the_active_fill_row_of_type() {
+    let mut s = session();
+    let (src, dst) = source_and_type_with_a_fill(&mut s);
+    let row = s.appearance_item().unwrap();
+    s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    let undo = undo_len(&s);
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!(fill_hex(&n, Some(row)), "#ff0000");
+    assert_eq!(character_fill(&n), "#000000");
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    // The same pick again changes nothing and records no step.
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    assert_eq!(undo_len(&s), undo + 1);
+}
+
+/// With no row active, a pick of some attributes writes type's topmost object fill, not its characters.
+#[test]
+fn a_pick_of_some_attributes_without_an_active_row_writes_the_top_object_fill_of_type() {
+    let mut s = session();
+    let (src, dst) = source_and_type_with_a_fill(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [dst.0]})).unwrap();
+    assert_eq!(s.appearance_item(), None);
+    s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!(fill_hex(&n, None), "#ff0000");
+    assert_eq!(character_fill(&n), "#000000");
+}
+
+/// A whole pick replaces type's own rows, whichever is active: the picked rows paint below the characters, which
+/// keep no fill or stroke of their own.
+#[test]
+fn a_whole_pick_puts_the_picked_rows_below_the_characters_of_type_with_rows() {
+    let mut s = session();
+    let (src, dst) = source_and_type_with_a_fill(&mut s);
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    let n = node(&s, dst);
+    let fills: Vec<String> = (0..n.appearance.items.len()).filter(|i| n.appearance.items[*i].is_fill()).map(|i| fill_hex(&n, Some(i))).collect();
+    assert_eq!(fills, ["#ff0000"], "the blue row is replaced");
+    assert_eq!(n.appearance.contents_at(), n.appearance.items.len());
+    assert_eq!(character_fill(&n), "none");
+    let NodeKind::Text(t) = &n.kind else { panic!() };
+    assert!(t.runs[0].style.stroke.is_none());
+}
+
+/// Type with rows of its own gives those rows when it is the source.
+#[test]
+fn type_with_its_own_rows_gives_those_rows_as_a_source() {
+    let mut s = session();
+    let (src, typed) = source_and_type_with_a_fill(&mut s);
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    let dst = rect(&mut s, 10.0);
+    s.execute("appearance.copyFrom", &json!({"source": typed.0})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!(fill_hex(&n, None), "#ff0000", "the rows the first pick gave the type");
+}
+
+/// On a path with two fills, a pick of some attributes writes the active lower fill and keeps the top one; a whole
+/// pick replaces the stack whichever row is active.
+#[test]
+fn a_pick_onto_a_path_writes_its_active_fill_row() {
+    let mut s = session();
+    let src = rect(&mut s, 300.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let dst = rect(&mut s, 10.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("appearance.addFill", &json!({})).unwrap(); // [Fill, Stroke, Fill]
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!((fill_hex(&n, Some(0)), fill_hex(&n, Some(2))), ("#ff0000".into(), "#00ff00".into()));
+    s.execute("eyedropper.setOptions", &json!({"pickUp": true})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    assert_eq!(node(&s, dst).appearance.items, node(&s, src).appearance.items);
+}
+
+/// On a path with strokes only, a pick that creates a fill at the bottom still writes the active stroke.
+#[test]
+fn a_pick_that_creates_a_fill_writes_the_active_stroke_row() {
+    let mut s = session();
+    let (src, dst) = source_and_target(&mut s);
+    s.execute("appearance.addStroke", &json!({})).unwrap(); // [Fill, Stroke, Stroke]
+    s.execute("appearance.setActiveItem", &json!({"index": 2})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("appearance.removeItem", &json!({"index": 0})).unwrap(); // [Stroke black, Stroke green]
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    let n = node(&s, dst);
+    let stroke_hex = |i: usize| n.appearance.stroke_at(Some(i)).unwrap().paint.color().unwrap().to_hex();
+    assert_eq!(fill_hex(&n, Some(0)), "#ff0000");
+    assert_eq!((stroke_hex(1), stroke_hex(2)), ("#0000ff".into(), "#00ff00".into()));
+}
+
+/// Shift-click samples the color into type's active object fill row and leaves its characters' fill.
+#[test]
+fn a_sampled_color_goes_to_the_active_fill_row_of_type() {
+    let mut s = session();
+    let (_, dst) = source_and_type_with_a_fill(&mut s);
+    let row = s.appearance_item().unwrap();
+    s.execute("paint.sampleColor", &json!({"color": "#ff0000"})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!(fill_hex(&n, Some(row)), "#ff0000");
+    assert_eq!(character_fill(&n), "#000000");
+}
