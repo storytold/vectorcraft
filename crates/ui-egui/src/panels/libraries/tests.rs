@@ -385,7 +385,7 @@ fn cmyk_library_items_show_ink_values_and_apply_the_stored_color() {
     let mut app = app();
     app.run("file.new", json!({"colorMode": "cmyk"})).unwrap();
     app.run("library.create", json!({"name": "Brand"})).unwrap();
-    // Original synthetic swatch values from the stock replay. An unnamed drop gets a hex key.
+    // Original synthetic swatch values from the stock replay. An unnamed drop is keyed by its values.
     let paint = json!({"c": 18, "m": 72, "y": 27, "k": 11});
     let added = app.run("library.add", json!({"kind": "fillColor", "color": paint})).unwrap();
     let key = added["name"].as_str().unwrap();
@@ -473,6 +473,42 @@ fn a_spot_swatch_dropped_on_the_list_stays_spot() {
     let lib = app.session.libraries.get("Brand").unwrap();
     let inks: Vec<_> = lib.colors.iter().map(|c| (c.spot.as_deref(), c.tint)).collect();
     assert_eq!(inks, [(Some("Kiss-cut"), 1.0), (Some("Kiss-cut"), 0.5)]);
+}
+
+/// A CMYK process swatch dropped on the panel keeps its name, and its chip's tooltip and its list
+/// row show that name with its CMYK values, with no RGB hex (#11410).
+#[test]
+fn a_cmyk_swatch_dropped_on_the_panel_keeps_its_name() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("swatch.new", json!({"name": "Brand Teal", "color": {"c": 80, "m": 0, "y": 40, "k": 10}, "keepModel": true})).unwrap();
+    let mut panel = Harness::new(app, with_source);
+    panel.frame();
+    // As the Swatches panel drags a swatch: its paint, with its name.
+    let paint = panel.app().session.active().unwrap().doc.swatch("Brand Teal").unwrap().paint.clone();
+    let drag = PanelDrag::Paint { paint, params: json!({"swatch": "Brand Teal"}), rows: None, library: None, source: None };
+    drop_at(&mut panel, drag, BELOW);
+    let names: Vec<String> = panel.app().session.libraries.get("Brand").unwrap().colors.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(names, ["Brand Teal"], "the swatch's name comes along");
+    let values = "C 80% M 0% Y 40% K 10%";
+    let tip = format!("Brand Teal, {values}");
+    panel.hover(&tip);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    assert!(!panel.painted(&tip).is_empty(), "the chip's tooltip names the swatch with its values");
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    let beside = panel.description("Brand Teal").unwrap_or_default();
+    assert!(beside.contains(values) && !beside.contains('#'), "the row's values: {beside}");
+    // Gray and Lab colors show their own values too, not a hex.
+    panel.app().run("library.add", json!({"kind": "fillColor", "name": "Mid Gray", "color": {"gray": 40}})).unwrap();
+    panel.app().run("library.add", json!({"kind": "fillColor", "name": "Plum", "color": {"l": 52, "a": 70, "b": -30}})).unwrap();
+    panel.frame();
+    let gray = panel.description("Mid Gray").unwrap_or_default();
+    assert!(gray.contains("K 40%") && !gray.contains('#'), "the gray row's value: {gray}");
+    let lab = panel.description("Plum").unwrap_or_default();
+    assert!(lab.contains("L 52 a 70 b -30") && !lab.contains('#'), "the Lab row's values: {lab}");
 }
 
 /// The open dialog opened last, and the value of its field `name`.
