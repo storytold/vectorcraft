@@ -17745,7 +17745,8 @@ first style), empty for a static font. `text.rescanFonts`
 (Character panel menu › Refresh Font List) scans the font folders again, for fonts installed, removed or saved again
 under the same file name since the app started: type set in a font that became available redraws in it, type set in a
 font whose file was saved again (another size or modification time, as when a font editor exports a new version into the
-Additional Fonts Folder) redraws in the new version, and type set in a family that was removed redraws in
+Additional Fonts Folder) redraws in the new version (unless another loaded file holds another version of the same family
+and style, whose file did not change: type that names no version then draws in that one), and type set in a family that was removed redraws in
 the fallback font and is listed as missing, without editing the document. The type in opacity masks and in the art of
 symbols and pattern swatches is laid out again too, and inline graphics take the new size of their symbols' art. The
 desktop app looks at the font folders and the metadata of up to 8,192 of the font files it scanned about every 2 seconds,

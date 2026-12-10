@@ -114,8 +114,7 @@ fn steady_fonts_hold_back_other_threads_font_changes() {
 /// change [`crate::layout_inputs`] only once the guard is dropped.
 #[test]
 fn steady_fonts_hold_back_other_threads_hyphenation_changes() {
-    let db = FontDb::with_font_dirs(vec![]);
-    let steady = crate::test_fonts::steady_fonts(&db);
+    let steady = crate::test_fonts::steady_fonts(FontDb::global());
     let before = crate::layout_inputs();
     std::thread::scope(|scope| {
         let setting = scope.spawn(|| crate::set_hyphenation_exceptions(&crate::hyphenation_exceptions()));
