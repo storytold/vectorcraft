@@ -822,8 +822,17 @@ fn crossings(s: &mut Session, p: &Value) -> Result<Value> {
                 all.push(id);
                 continue;
             }
-            sel.select_path_whole(id);
-            let pieces: Vec<SubPath> = subs.iter().zip(&marks).flat_map(|(sp, m)| sp.cut_at(m)).collect();
+            let mut pieces: Vec<SubPath> = vec![];
+            // Where each subpath that is not split comes among the pieces: a key anchor on it stays.
+            let mut kept: Vec<Option<usize>> = vec![];
+            for (sp, m) in subs.iter().zip(&marks) {
+                let parts = sp.cut_at(m);
+                kept.push((parts.len() == 1 && parts.first() == Some(sp)).then_some(pieces.len()));
+                pieces.extend(parts);
+            }
+            sel.renumber_key_anchor(id, |(si, ai)| Some((kept.get(si).copied().flatten()?, *moved.get(si)?.get(ai)?)));
+            sel.anchors.remove(&id);
+            sel.segments.remove(&id);
             // A path of one subpath becomes a path per piece; a compound shape's pieces stay its subpaths.
             if subs.len() == 1 {
                 let made = replace_with_pieces(d, &mut beside, id, pieces.into_iter().map(PathData::single).collect())?;

@@ -688,6 +688,44 @@ fn split_at_crossings_clears_the_key_anchor() {
 }
 
 #[test]
+fn split_at_crossings_keeps_the_key_on_an_uncut_first_subpath() {
+    let mut s = session();
+    let a = path(&mut s, "M0 0 L100 0 M0 100 L100 100");
+    let b = path(&mut s, "M50 50 L50 150");
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": a.0, "anchor": [0, 1]})).unwrap();
+    let at = key_at(&s);
+    let r = s.execute("addon.pathtools.crossings", &json!({"ids": [a.0, b.0], "cut": true})).unwrap();
+    assert_eq!(r["ids"][0], json!(a.0));
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((a, (0, 1))), at));
+    assert!(s.doc().unwrap().selection.contains(a));
+}
+
+#[test]
+fn split_at_crossings_moves_the_key_past_the_pieces_of_a_split_first_subpath() {
+    let mut s = session();
+    let a = path(&mut s, "M0 0 L100 0 M0 100 L100 100");
+    let b = path(&mut s, "M50 -50 L50 50");
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[1, 0], [1, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": a.0, "anchor": [1, 1]})).unwrap();
+    let at = key_at(&s);
+    s.execute("addon.pathtools.crossings", &json!({"ids": [a.0, b.0], "cut": true})).unwrap();
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((a, (2, 1))), at));
+    assert!(s.doc().unwrap().selection.contains(a));
+}
+
+#[test]
+fn split_at_crossings_keeps_the_key_on_a_path_that_only_ends_on_the_other() {
+    let mut s = session();
+    let a = path(&mut s, "M0 0 L50 0");
+    let b = path(&mut s, "M50 -50 L50 50");
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": a.0, "anchor": [0, 1]})).unwrap();
+    s.execute("addon.pathtools.crossings", &json!({"ids": [a.0, b.0], "cut": true})).unwrap();
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((a, (0, 1))), Some((50.0, 0.0))));
+}
+
+#[test]
 fn add_points_at_crossings_maps_the_key_past_inserted_anchors() {
     let mut s = session();
     let a = path(&mut s, "M0 0 L100 0");
@@ -1022,7 +1060,20 @@ fn changing_a_slice_angle_keeps_the_key_on_its_center() {
 }
 
 #[test]
-fn resizing_a_rounded_slice_clears_a_boundary_key_with_equal_anchor_counts() {
+fn changing_a_sliced_polygons_side_count_keeps_the_key_on_its_center() {
+    let mut s = session();
+    let r = s
+        .execute("addon.pathtools.shape.create", &json!({"kind": "polygon", "center": [200, 150], "count": 6, "sliceStart": 0, "sliceEnd": 90}))
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 0]})).unwrap();
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "count": 12})).unwrap();
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 0))), Some((200.0, 150.0))));
+}
+
+#[test]
+fn resizing_a_rounded_slice_moves_the_key_with_its_corner_when_the_cut_leaves_the_corner() {
     let mut s = session();
     let r = s
         .execute(
@@ -1036,7 +1087,113 @@ fn resizing_a_rounded_slice_clears_a_boundary_key_with_equal_anchor_counts() {
     let before = pts(&s, id).len();
     s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 200})).unwrap();
     assert_eq!(pts(&s, id).len(), before);
-    assert_eq!(key_anchor(&s), None);
+    // The end of the corner's arc goes from (250, 110) to (300, 110), one place further along.
+    assert_eq!(key_anchor(&s), Some((id, (0, 3))));
+    let (x, y) = key_at(&s).unwrap();
+    assert!((x - 300.0).hypot(y - 110.0) < 1e-3, "{x}, {y}");
+}
+
+#[test]
+fn rounding_other_corners_of_a_heart_keeps_the_key_on_its_flank() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "heart", "center": [200, 150], "width": 100, "height": 100, "radius": 10, "a": 0, "b": 0}),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let before = pts(&s, id).len();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 5]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 5]})).unwrap();
+    let at = key_at(&s);
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "a": 0.4, "b": 1})).unwrap();
+    assert_eq!(pts(&s, id).len(), before);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 4))), at));
+}
+
+#[test]
+fn moving_the_rounded_notch_of_a_heart_keeps_the_key_on_its_end() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "heart", "center": [200, 150], "width": 100, "height": 100, "radius": 10, "a": 0.4, "b": 1}),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 0]})).unwrap();
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "a": 0.5})).unwrap();
+    assert_eq!(key_anchor(&s), Some((id, (0, 0))));
+}
+
+#[test]
+fn a_key_on_one_of_two_anchors_at_a_point_is_cleared_when_a_slice_edit_renumbers_them() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "rectangle", "center": [200, 150], "width": 200, "height": 100, "radius": 50, "sliceStart": 0, "sliceEnd": 180}),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let p = pts(&s, id);
+    assert!((p[3].0 - p[4].0).hypot(p[3].1 - p[4].1) < 1e-6, "{p:?}");
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 3]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 3]})).unwrap();
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceStart": 70})).unwrap();
+    assert_eq!(key_anchor(&s), None, "{:?}", pts(&s, id));
+}
+
+#[test]
+fn moving_a_slice_with_anchors_at_one_point_keeps_the_key_index() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "rectangle", "center": [200, 150], "width": 100, "height": 100, "radius": 50, "sliceStart": 10, "sliceEnd": 280}),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let p = pts(&s, id);
+    for k in 1..p.len() {
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, k]], "mode": "set"})).unwrap();
+        s.execute("select.key", &json!({"id": id.0, "anchor": [0, k]})).unwrap();
+        s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "center": [200 + 10 * k, 150]})).unwrap();
+        assert_eq!(key_anchor(&s), Some((id, (0, k))), "{p:?}");
+    }
+}
+
+#[test]
+fn changing_one_angle_of_a_sliced_ring_keeps_the_key_on_the_other_cut() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ring", "center": [200, 150], "width": 100, "height": 100, "sliceStart": 0, "sliceEnd": 180}),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 0]})).unwrap();
+    let at = key_at(&s);
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceEnd": 90})).unwrap();
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 0))), at));
+}
+
+#[test]
+fn changing_a_sliced_polygons_side_count_keeps_the_key_on_its_top_corner() {
+    let mut s = session();
+    let r = s
+        .execute("addon.pathtools.shape.create", &json!({"kind": "polygon", "center": [200, 150], "count": 6, "sliceStart": 0, "sliceEnd": 90}))
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 1]})).unwrap();
+    let at = key_at(&s);
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "count": 12})).unwrap();
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 1))), at));
 }
 
 #[test]
@@ -1076,6 +1233,47 @@ fn changing_a_sliced_ellipses_angle_clears_a_boundary_key_with_equal_anchor_coun
     s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceStart": 50})).unwrap();
     assert_eq!(pts(&s, id).len(), before);
     assert_eq!(key_anchor(&s), None);
+}
+
+#[test]
+fn changing_a_sliced_ellipses_end_angle_keeps_the_start_cut_key() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [200, 150], "width": 100, "height": 100, "sliceStart": 40, "sliceEnd": 220}),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 1]})).unwrap();
+    let at = key_at(&s);
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceEnd": 230})).unwrap();
+    assert_eq!(key_anchor(&s), Some((id, (0, 1))));
+    let ((x, y), (now_x, now_y)) = (at.unwrap(), key_at(&s).unwrap());
+    assert!((now_x - x).hypot(now_y - y) < 1e-3);
+}
+
+#[test]
+fn changing_a_sliced_ellipses_start_angle_moves_the_end_cut_key_to_the_new_last_anchor() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [200, 150], "width": 100, "height": 100, "sliceStart": 40, "sliceEnd": 220}),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let before = pts(&s, id).len();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, before - 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, before - 1]})).unwrap();
+    let at = key_at(&s);
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceStart": 130})).unwrap();
+    let after = pts(&s, id).len();
+    assert_ne!(after, before);
+    assert_eq!(key_anchor(&s), Some((id, (0, after - 1))));
+    let ((x, y), (now_x, now_y)) = (at.unwrap(), key_at(&s).unwrap());
+    assert!((now_x - x).hypot(now_y - y) < 1e-3);
 }
 
 #[test]

@@ -3,6 +3,7 @@
 //! shape is an ordinary path whose numbers sit in one entry of its object data
 //! (`vectorcraft_tools::addons::parametric_shape`), which SVG export leaves out.
 
+use craft_geom::corners::cut_corners;
 use craft_geom::{Affine, FillRule, PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind, Scaling};
@@ -82,6 +83,41 @@ fn reshape(n: &mut Node, old: &ParametricShape, new: &ParametricShape, sc: Scali
     Ok(())
 }
 
+/// The anchor of shape `new`'s outline that stands for anchor (`si`, `ai`) of `old`'s; `None` when
+/// none does.
+fn same_anchor(old: &ParametricShape, new: &ParametricShape, (si, ai): (usize, usize)) -> Option<(usize, usize)> {
+    if old.kind != new.kind {
+        return None;
+    }
+    // A slice of a single contour starts at its center, whatever its boundary.
+    if (si, ai) == (0, 0) && old.sliced() && new.sliced() && old.kind != ShapeKind::Ring {
+        return Some((0, 0));
+    }
+    // The outlines about the shape's center, so that its place does not matter.
+    let upright = |s: &ParametricShape| ParametricShape { center: Point::ZERO, rotation: 0.0, ..*s };
+    let (was, now) = (upright(old).path()?, upright(new).path()?);
+    if !old.sliced() && !new.sliced() {
+        // Two whole outlines with the same corners rounded number their anchors alike.
+        let corners = |s: &ParametricShape| {
+            let sharp = ParametricShape { radius: 0.0, ..upright(s) }.path()?;
+            let radius = if s.kind.rounds() { s.radius } else { 0.0 };
+            Some(cut_corners(&sharp, &vec![radius; sharp.anchor_count()], &[]).1)
+        };
+        if corners(old)? == corners(new)? {
+            return now.subpaths.get(si)?.anchors.get(ai).map(|_| (si, ai));
+        }
+    }
+    // Otherwise it is the anchor exactly where stretching the shape puts it.
+    let stretch = Affine::scale_non_uniform(new.width / old.width, new.height / old.height);
+    let meets = |a: Point, b: Point| (stretch * a).distance(b) <= 1e-6_f64.max(b.x.abs().max(b.y.abs()) * 1e-9);
+    if was.anchor_count() == now.anchor_count() && was.anchors().zip(now.anchors()).all(|((_, _, a), (_, _, b))| meets(a.p, b.p)) {
+        return Some((si, ai));
+    }
+    let p = was.subpaths.get(si)?.anchors.get(ai)?.p;
+    let mut there = now.anchors().filter(|(_, _, a)| meets(p, a.p)).map(|(si, ai, _)| (si, ai));
+    there.next().filter(|_| there.next().is_none())
+}
+
 /// The outline of `s`, checked already.
 fn outline(s: &ParametricShape, cmd: &str) -> Result<PathData> {
     s.path().ok_or_else(|| bad(cmd, "the shape's numbers are out of range"))
@@ -148,31 +184,6 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let scales = carry(&old, &shape).is_some_and(|xf| Scaling::factor(xf).is_some());
         let base = if scales { object::scaling(s, p) } else { Scaling::default() };
         let sc = Scaling { patterns: object::transform_patterns(s, p, &[id])?, ..base };
-        // A key anchor keeps its index when the shape's vertices keep their roles and layout.
-        let (was, now) = (old.path(), shape.path());
-        let xf = carry(&old, &shape).unwrap_or(Affine::IDENTITY);
-        let stays = |(si, ai): (usize, usize)| {
-            let (Some(was), Some(now)) = (&was, &now) else { return false };
-            // A slice of a single contour starts at its center, regardless of its boundary count.
-            if (si, ai) == (0, 0) && old.kind == shape.kind && old.sliced() && shape.sliced() && old.kind != ShapeKind::Ring {
-                return true;
-            }
-            old.kind == shape.kind
-                && (!old.kind.counted() || old.count == shape.count)
-                // Slice boundary indices stay when the slice angles match and every anchor follows the object's transform.
-                && ((!old.sliced() && !shape.sliced())
-                    || (old.slice_start.rem_euclid(360.0) == shape.slice_start.rem_euclid(360.0)
-                        && old.slice_end.rem_euclid(360.0) == shape.slice_end.rem_euclid(360.0)
-                        && was.anchors().zip(now.anchors()).all(|((_, _, a), (_, _, b))| {
-                            let p = xf * a.p;
-                            let scale = p.x.abs().max(p.y.abs()).max(b.p.x.abs()).max(b.p.y.abs());
-                            p.distance(b.p) <= 1e-3_f64.max(scale * 1e-9)
-                        })))
-                && (!old.kind.rounds() || (old.radius == 0.0) == (shape.radius == 0.0))
-                && was.subpaths.len() == now.subpaths.len()
-                && was.subpaths.iter().zip(&now.subpaths).all(|(a, b)| a.anchors.len() == b.anchors.len() && a.closed == b.closed)
-                && now.subpaths.get(si).is_some_and(|sp| ai < sp.anchors.len())
-        };
         s.edit(EDIT, |d, sel| {
             reshape(d.node_mut(id).ok_or(EngineError::NoNode(id))?, &old, &shape, sc, C)?;
             if let Some((i, m, was)) = keep
@@ -190,7 +201,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             }
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
-            sel.renumber_key_anchor(id, |r| stays(r).then_some(r));
+            sel.renumber_key_anchor(id, |r| same_anchor(&old, &shape, r));
             Ok(())
         })?;
         // The numbers the edit committed (an object attached to a path is put back on it); none
