@@ -150,7 +150,7 @@ pub trait Tool: Send {
         vec![]
     }
     /// Area-frame anchors selected inside the tool, for the canvas's corner widgets.
-    fn frame_corner_picks(&self, _selection: &Selection, _revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+    fn frame_corner_picks(&self, _doc: &Document, _selection: &Selection, _revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
         vec![]
     }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a

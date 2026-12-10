@@ -3080,6 +3080,12 @@ fn a_frame_handle_edit_remaps_local_picks_after_the_corner_is_uncut() {
     let expected: BTreeSet<_> =
         live.sources()[0].iter().enumerate().filter_map(|(ai, source)| (*source == selected_source).then_some((0, ai))).collect();
     assert_eq!(tool.frame_anchors(&context), vec![(id, expected.iter().copied().collect())], "anchor previews remap changed topology");
+    assert_eq!(
+        tool.frame_corner_picks(&d, &selection, context.revision),
+        vec![(id, expected.iter().copied().collect())],
+        "exported corner picks follow preview geometry"
+    );
+    assert_eq!(tool.frame.get(&id), Some(&BTreeSet::from([(0, 2)])), "saved picks remain available for cancellation");
     tool.notify(&context, FRAME_PICKED);
     assert_eq!(tool.frame.get(&id), Some(&expected));
 }

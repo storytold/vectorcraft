@@ -458,40 +458,40 @@ impl DirectSelectionTool {
             .frame
             .iter()
             .filter_map(|(id, set)| {
-                let n = cx
-                    .doc
-                    .node(*id)
-                    .filter(|n| cx.selection.contains(*id) && is_area_type(n) && editable(*id) && in_scope(cx.doc, cx.isolation, *id))?;
-                let frame = editable_path(n)?;
-                let sources = match &self.state {
-                    State::Handle { id: active, .. } if active == id => self.pending_frame_sources.get(id),
-                    State::TypeArea { corners, .. } => corners.get(id),
-                    _ => None,
-                };
-                let live = vectorcraft_doc::LiveCorners::of(n);
-                let layout_changed = live.as_ref().is_some_and(|lc| self.frame_layouts.get(id).is_some_and(|before| before != lc.sources()));
-                let v: Vec<AnchorRef> = if let Some(sources) = sources.filter(|_| layout_changed) {
-                    cx.doc
-                        .node(*id)
-                        .and_then(vectorcraft_doc::LiveCorners::of)
-                        .map(|live| {
-                            live.sources()
-                                .iter()
-                                .enumerate()
-                                .flat_map(|(si, refs)| {
-                                    refs.iter().enumerate().filter(|(_, source)| sources.contains(source)).map(move |(ai, _)| (si, ai))
-                                })
-                                .filter(|(si, ai)| frame.subpaths.get(*si).is_some_and(|sp| *ai < sp.anchors.len()))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    set.iter().copied().filter(|(si, ai)| frame.subpaths.get(*si).is_some_and(|sp| *ai < sp.anchors.len())).collect()
-                };
+                cx.doc.node(*id).filter(|n| cx.selection.contains(*id) && is_area_type(n) && editable(*id) && in_scope(cx.doc, cx.isolation, *id))?;
+                let v = self.preview_frame_picks(cx.doc, *id, set);
                 (!v.is_empty()).then_some((*id, v))
             })
             .collect();
         if v.len() == cx.selection.objects.len() { v } else { vec![] }
+    }
+
+    /// Resolve drawn anchor references against the current preview without changing saved picks.
+    fn preview_frame_picks(&self, doc: &vectorcraft_doc::Document, id: NodeId, set: &BTreeSet<AnchorRef>) -> Vec<AnchorRef> {
+        let Some(n) = doc.node(id) else { return vec![] };
+        let Some(frame) = editable_path(n) else { return vec![] };
+        let sources = match &self.state {
+            State::Handle { id: active, .. } if *active == id => self.pending_frame_sources.get(&id),
+            State::TypeArea { corners, .. } => corners.get(&id),
+            _ => None,
+        };
+        let live = vectorcraft_doc::LiveCorners::of(n);
+        let layout_changed = live.as_ref().is_some_and(|lc| self.frame_layouts.get(&id).is_some_and(|before| before != lc.sources()));
+        if let Some(sources) = sources.filter(|_| layout_changed) {
+            doc.node(id)
+                .and_then(vectorcraft_doc::LiveCorners::of)
+                .map(|live| {
+                    live.sources()
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(si, refs)| refs.iter().enumerate().filter(|(_, source)| sources.contains(source)).map(move |(ai, _)| (si, ai)))
+                        .filter(|(si, ai)| frame.subpaths.get(*si).is_some_and(|sp| *ai < sp.anchors.len()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            set.iter().copied().filter(|(si, ai)| frame.subpaths.get(*si).is_some_and(|sp| *ai < sp.anchors.len())).collect()
+        }
     }
 
     fn remember_frame_layouts(&mut self, cx: &ToolContext) {
@@ -1566,11 +1566,11 @@ impl Tool for DirectSelectionTool {
             _ => vec![],
         }
     }
-    fn frame_corner_picks(&self, selection: &Selection, revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+    fn frame_corner_picks(&self, doc: &vectorcraft_doc::Document, selection: &Selection, revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
         if !self.frame_picks_valid(selection, revision) {
             return vec![];
         }
-        self.frame.iter().map(|(id, refs)| (*id, refs.iter().copied().collect())).collect()
+        self.frame.iter().map(|(id, refs)| (*id, self.preview_frame_picks(doc, *id, refs))).collect()
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {

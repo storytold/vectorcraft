@@ -1566,7 +1566,7 @@ impl Session {
 
     /// Area-frame corner picks held by Direct Selection, for the canvas widget display.
     pub fn frame_corner_picks(&self) -> Vec<(NodeId, Vec<(usize, usize)>)> {
-        self.active().map_or_else(Vec::new, |st| self.tool.frame_corner_picks(&st.selection, (st.uid, st.revision)))
+        self.active().map_or_else(Vec::new, |st| self.tool.frame_corner_picks(&st.doc, &st.selection, (st.uid, st.revision)))
     }
 
     pub fn overlays(&mut self, view: ViewInfo) -> Vec<Overlay> {
