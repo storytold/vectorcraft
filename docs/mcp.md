@@ -13707,8 +13707,13 @@ The result contains `checks` for `fonts`, `text`, `links` and `resolution`, each
 (`passed`, `failed`, `notChecked`), finding `count` and `notChecked` count. `findings` give a
 `code`, canvas `ids` and `name`; link findings also carry `sourceId`, and resolution findings
 carry `effectivePpi` and `threshold`. `outputWarnings` carries the Print preview's output/settings
-warnings. Resource findings point to their first visible canvas owner. Resolution inside resource
-art or placed documents is explicitly not checked; a pass is not certification of an exported file.
+warnings. For PDF in a CMYK document it carries the PDF export's warning about the document's RGB
+colors and images with the default settings: Output › Color conversion › No conversion writes RGB
+images in RGB, and Convert to destination with a CMYK destination, or a PDF/X-1a preset, writes them
+in CMYK. The PDF warning uses the same linked image contents as PDF export. Preflight rechecks
+linked images shown as saved previews. Resource findings point
+to their first visible canvas owner. Resolution inside resource art or placed documents is explicitly
+not checked; a pass is not certification of an exported file.
 See [Production Preflight](production-preflight.md) for the panel and coverage limits.
 
 ## Print
