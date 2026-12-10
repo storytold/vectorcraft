@@ -205,10 +205,17 @@ fn cmyk_palette(d: &Dict<'_>) -> Option<CmykPalette> {
         _ => return None,
     };
     let entries = usize::from(it.next::<u8>()?) + 1;
-    // One byte over the limit, so a longer lookup reads as too long rather than cut short.
-    let table = match it.next::<Object<'_>>()? {
-        Object::String(s) => s.as_bytes().to_vec(),
-        Object::Stream(s) => s.decoded_within(MAX_CMYK_PALETTE + 1).ok()?.into_owned(),
+    // Read in place, and only the palette's entries copied once its length is checked: a stream
+    // without filters is its whole data. One byte over the limit, so a longer lookup reads as too
+    // long rather than cut short.
+    let lookup = it.next::<Object<'_>>()?;
+    let decoded;
+    let table: &[u8] = match &lookup {
+        Object::String(s) => s.as_bytes(),
+        Object::Stream(s) => {
+            decoded = s.decoded_within(MAX_CMYK_PALETTE + 1).ok()?;
+            &decoded
+        }
         _ => return None,
     };
     if table.len() > MAX_CMYK_PALETTE {

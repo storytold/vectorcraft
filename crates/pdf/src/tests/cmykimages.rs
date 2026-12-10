@@ -324,6 +324,33 @@ fn an_indexed_cmyk_palette_is_read_only_within_the_formats_limit() {
     }
 }
 
+/// A document with an image whose JBIG2 mask a decode limit refuses isn't imported, whichever way
+/// the image is read: an RGB image as the interpreter reads it, and a CMYK image, an Indexed image
+/// with a CMYK palette and an image of one ink, which keep their samples and whose mask the
+/// interpreter reads, alike. None of them comes in without its mask. The mask is a stencil mask past
+/// the pixel limit, so no JBIG2 data is read.
+#[test]
+fn a_document_with_an_image_whose_jbig2_mask_a_limit_refuses_is_not_imported() {
+    let mask = stream("/Type /XObject /Subtype /Image /Width 100000 /Height 100000 /ImageMask true /BitsPerComponent 1 /Filter /JBIG2Decode", &[0]);
+    let spot = "[/Separation /Spot /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]";
+    let cases = [
+        ("/DeviceRGB", vec![255; 12]),
+        ("/DeviceCMYK", [0, 255, 0, 0].repeat(4)),
+        ("[/Indexed /DeviceCMYK 0 <00FF0000>]", vec![0; 4]),
+        (spot, vec![255; 4]),
+    ];
+    for (space, data) in cases {
+        // The mask is object 6, after the page's 4 objects and the image.
+        let image = (format!("/Width 2 /Height 2 /ColorSpace {space} /BitsPerComponent 8 /Mask 6 0 R"), data);
+        let r = import_with_report(&pdf_with_images(&[image], std::slice::from_ref(&mask)), &ImportOptions::default());
+        assert!(
+            matches!(r, Err(PdfError::Parse(_))),
+            "{space}: {:?}",
+            r.map(|r| blobs(&r.document).iter().map(|b| b.mime.clone()).collect::<Vec<_>>())
+        );
+    }
+}
+
 /// An opacity mask's image: its blob and pixel size.
 type MaskImage<'d> = (&'d ImageBlob, u32, u32);
 
