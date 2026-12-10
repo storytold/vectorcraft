@@ -14,6 +14,9 @@ pub(super) struct Sig<'s> {
     /// name in `Folder.temp` and the other places of [`catalog::FOLDER_PLACES`], or the `)` of
     /// grouping parentheses that hold only such an object or a variable holding one (`(f)`).
     pub(super) file: bool,
+    /// The object that [`Sig::file`] marks the end of is a Folder object whatever the path names:
+    /// `new Folder(…)`, a place of [`catalog::FOLDER_PLACES`], or grouping parentheses that hold one.
+    pub(super) folder: bool,
     /// A statement may start at the token ([`crate::lex::Token::stmt`]).
     pub(super) stmt: bool,
     /// An expression may start at the token ([`crate::lex::Token::expr`]).
@@ -25,7 +28,7 @@ pub(super) struct Sig<'s> {
 impl<'s> Sig<'s> {
     /// The significant token `t`, after a line break when `nl` is set.
     pub(super) fn of(t: &Token<'s>, nl: bool) -> Self {
-        Sig { kind: t.kind, text: t.text, line: t.line, nl, file: false, stmt: t.stmt, expr: t.expr, start: t.start }
+        Sig { kind: t.kind, text: t.text, line: t.line, nl, file: false, folder: false, stmt: t.stmt, expr: t.expr, start: t.start }
     }
 
     pub(super) fn is(&self, punct: &str) -> bool {
@@ -130,6 +133,34 @@ pub(super) const COMPOUND: &[&str] = &["*=", "/=", "%=", "+=", "-=", "<<=", ">>=
 pub(super) fn newer_number(text: &str) -> bool {
     let b = text.as_bytes();
     text.contains('_') || (b.len() > 1 && b.last() == Some(&b'n')) || matches!((b.first(), b.get(1)), (Some(b'0'), Some(b'b' | b'B' | b'o' | b'O')))
+}
+
+/// A string literal's whole value ([`unquote`] without a length limit), or `None` when an escape
+/// does not decode to exactly one character: a `\x` without two hex digits, a `\u` without four
+/// (`\u{63}` included), or a code unit that is not a character on its own.
+pub(super) fn exact_unquote(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            let digits = match b.get(i + 1) {
+                Some(b'x') => 2,
+                Some(b'u') => 4,
+                _ => 0,
+            };
+            if digits > 0 {
+                let hex = b.get(i + 2..i + 2 + digits).filter(|d| d.iter().all(u8::is_ascii_hexdigit))?;
+                // A surrogate code unit (`\uD800` to `\uDFFF`) is not a character on its own.
+                if digits == 4 && matches!(hex[0], b'd' | b'D') && matches!(hex[1], b'8'..=b'9' | b'a'..=b'f' | b'A'..=b'F') {
+                    return None;
+                }
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Some(unquote(text, text.chars().count()))
 }
 
 /// A string literal's value, its quotes removed and its escapes undone (`\n`, `\xHH`, `\uHHHH`,

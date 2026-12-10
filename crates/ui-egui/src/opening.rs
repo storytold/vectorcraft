@@ -2,12 +2,11 @@
 //! Recent, the Home screen, files handed to the app) is decoded on a thread of its own, which also
 //! reads its linked files and lays out its type, while the status bar shows it, and opens in a new tab
 //! once it is ready, as it would at once: the same notes, recent files and errors. A file that takes
-//! longer than [`DELAY`] shows a progress window ([`show`]): its name, a bar that moves while it is
+//! longer than [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar that moves while it is
 //! read (the reader counts no steps), Cancel (also Esc, `file.cancelOpen`: the file doesn't open)
 //! and Continue in Background (`file.openInBackground`: it goes on, shown in the status bar). On
 //! wasm (no threads) and in unit tests it opens at once ([`available`]).
 
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use serde_json::{Value, json};
@@ -16,13 +15,10 @@ use vectorcraft_engine::cmd::fileio::{self, ReadFile};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
-use crate::export_progress::{self, Pressed};
-
-pub use crate::export_progress::DELAY;
+use crate::export_progress::Shown;
 
 /// A file being read.
 pub struct Pending {
-    id: u64,
     /// Where it is.
     pub path: String,
     /// What the status bar shows ("Opening Poster.vectorcraft").
@@ -35,16 +31,78 @@ pub struct Pending {
     token: CancelToken,
     /// Continue in Background: the progress window no longer shows it.
     pub hidden: bool,
+    /// [`crate::export_progress::now`] when the read started.
+    pub(crate) started: f64,
+}
+
+/// What converting a DWG drawing hands back: its bytes, and its layouts and units with the
+/// conversion kept for its dialog's reads, or why it can't be read.
+pub(crate) type Conversion = (Vec<u8>, Result<(vectorcraft_cad::DxfInfo, vectorcraft_cad::dwg::Held), String>);
+
+/// A DWG drawing being converted to DXF off the UI thread before its import options open
+/// ([`convert_drawing`]).
+pub struct Converting {
+    /// What the status bar shows ("Converting Plan.dwg").
+    pub label: String,
+    /// Where it is, when it was read from a file.
+    pub path: Option<String>,
+    /// Its name (or path).
+    name: String,
+    /// The `file.place` params when it is being placed, else `None` (it opens).
+    place: Option<Value>,
+    /// Where it is placed, when it is placed.
+    placed_in: Option<Placement>,
+    pub(crate) done: Receiver<Conversion>,
+    /// The automation roots in force where the open or place started.
+    scope: ScopeHandle,
+    /// Continue in Background: the progress window no longer shows it.
+    hidden: bool,
+    /// [`crate::export_progress::now`] when the conversion started.
+    started: f64,
+}
+
+impl Converting {
+    /// Is this drawing being converted for opening?
+    pub(crate) fn opens(&self) -> bool {
+        self.place.is_none()
+    }
+}
+
+/// Where a DWG drawing placed while it is converted goes, taken when Place started.
+pub(crate) struct Placement {
+    /// The document ([`vectorcraft_engine::DocState::uid`]) and its
+    /// [`vectorcraft_engine::DocState::reverts`].
+    doc: u64,
+    reverts: u64,
+    /// Where new art went in it.
+    pub(crate) insertion: Option<crate::placing::Insertion>,
+    /// With `replace`, the object selected to be replaced, as it was.
+    pub(crate) replaced: Option<(vectorcraft_doc::NodeId, vectorcraft_doc::Node)>,
+}
+
+impl Placement {
+    /// Is the document it was placed in still open, unreverted and active?
+    pub(crate) fn check(&self, app: &VectorcraftApp) -> Result<(), String> {
+        let st = app.session.documents().iter().find(|st| st.uid == self.doc).ok_or("the document it was placed in was closed")?;
+        if st.reverts != self.reverts {
+            return Err("the document it was placed in was reverted".into());
+        }
+        if !app.session.doc().is_ok_and(|st| st.uid == self.doc) {
+            return Err("the document it was placed in is not the active document".into());
+        }
+        Ok(())
+    }
 }
 
 /// The files being read.
 #[derive(Default)]
 pub struct Opening {
     pub pending: Vec<Pending>,
+    /// DWG drawings being converted before their import options open.
+    pub converting: Vec<Converting>,
     /// Open documents asked for again while the active one couldn't change: their tabs come to
     /// the front once it can ([`may_switch`]), each in the file access scope it was asked in.
     pub activate: Vec<(String, ScopeHandle)>,
-    next_id: u64,
 }
 
 /// Is a long operation running that should show the busy cursor and status spinner (background
@@ -53,68 +111,156 @@ pub struct Opening {
 pub fn long_operation_busy(app: &VectorcraftApp) -> bool {
     app.background.jobs.iter().any(|j| !j.label.is_empty() && !j.cancelled())
         || !app.opening.pending.is_empty()
+        || !app.opening.converting.is_empty()
         || !app.plugin_runs.running.is_empty()
         || !app.placing.pending.is_empty()
         || !app.trace_runs.running.is_empty()
+        || crate::retype_runs::any_running(app)
+        || app.concept_runs.busy()
 }
 
 /// Does opening happen off the UI thread here? Not on wasm (no threads), in unit tests (they look
-/// at the document right after asking for it), or with `VECTORCRAFT_SYNC_OPEN` set.
+/// at the document right after asking for it, unless one turns it on: [`tests::with_threads`]), or
+/// with `VECTORCRAFT_SYNC_OPEN` set.
+#[cfg(not(test))]
 pub fn available() -> bool {
-    !(cfg!(target_arch = "wasm32") || cfg!(test) || std::env::var_os("VECTORCRAFT_SYNC_OPEN").is_some())
+    !(cfg!(target_arch = "wasm32") || std::env::var_os("VECTORCRAFT_SYNC_OPEN").is_some())
 }
 
-/// Decode `bytes`, the file at `path`, read its linked files and lay out its type on a thread of its
-/// own ([`fileio::read_for_open`]) → `{background: true, status}`, or the bytes back when no thread
-/// could start (the caller opens the file at once).
-pub fn start(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>) -> Result<Value, Vec<u8>> {
+#[cfg(test)]
+pub fn available() -> bool {
+    tests::threads_on()
+}
+
+/// Decode `bytes`, the file at `path`, read its linked files and lay out its type on a job of its
+/// own ([`fileio::read_for_open`]) → `{background: true, status}`. A job that could not start
+/// leaves the result channel closed, which [`poll`] reports.
+pub fn start(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>) -> Value {
     start_with(app, path, bytes, Value::Null)
 }
 
 /// [`start`] with the `document.open` options in `params` (`importer` and its `params`).
-pub fn start_with(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value) -> Result<Value, Vec<u8>> {
+pub fn start_with(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value) -> Value {
+    // A plug-in still loading may be the importer that reads the file.
+    app.session.finish_plugin_loads();
     let (tx, done) = channel();
-    let bytes = Arc::new(bytes);
-    let (name, file) = (path.to_string(), bytes.clone());
+    let name = path.to_string();
     // Update Links (Preferences › File Handling) applies there as it is set now.
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
+    let open_params = app.session.prefs.with_pdf_font_choice(&params);
     // The automation roots in force here are in force there.
     let scope = ScopeHandle::capture();
     let opener = scope.clone();
     let token = CancelToken::new();
     let raised = token.clone();
-    let spawned = std::thread::Builder::new().name("vectorcraft-open".into()).spawn(move || {
-        let r = scope
-            .run(|| {
-                vectorcraft_engine::guard::catch_panic(|| {
-                    cancel::scope(&raised, None, || {
-                        fileio::read_for_open(&name, &file, Some(name.clone()), &params, update_links, low_res_proxy_eps).map_err(|e| e.to_string())
+    app.jobs().spawn(
+        "vectorcraft-open",
+        Box::new(move || {
+            let r = scope
+                .run(|| {
+                    vectorcraft_engine::guard::catch_panic(|| {
+                        cancel::scope(&raised, None, || {
+                            // A profile question Edit › Color Settings asks waits for the UI thread.
+                            fileio::read_for_open_asking(&name, &bytes, Some(name.clone()), &open_params, update_links, low_res_proxy_eps, true)
+                                .map_err(|e| e.to_string())
+                        })
                     })
                 })
-            })
-            .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
-        // The file's bytes go before the document is handed over.
-        drop(file);
-        // The app may have quit meanwhile: nothing to hand it to.
-        let _ = tx.send(r);
-    });
-    if spawned.is_err() {
-        return Err(Arc::try_unwrap(bytes).unwrap_or_else(|b| b.to_vec()));
-    }
+                .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
+            // The file's bytes go before the document is handed over.
+            drop(bytes);
+            // The app may have quit meanwhile: nothing to hand it to.
+            let _ = tx.send(r);
+        }),
+    );
+    track(app, path, done, opener, token)
+}
+
+/// Do the rest of the read of `file`, read for File › Open from `path` once its profile question
+/// is answered or gone (its linked files and type, [`ReadFile::finish_read`]), on a job of its
+/// own under `scope`; it then opens as a file read off the UI thread does → `{background: true,
+/// status}`.
+pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFile, scope: ScopeHandle) -> Value {
+    let (tx, done) = channel();
+    let run = scope.clone();
+    app.jobs().spawn(
+        "vectorcraft-open",
+        Box::new(move || {
+            let mut file = file;
+            let r = run
+                .run(|| vectorcraft_engine::guard::catch_panic(|| file.finish_read().map_err(|e| e.to_string())))
+                .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
+            let r = r.map(|()| file);
+            // The app may have quit meanwhile: nothing to hand it to.
+            let _ = tx.send(r);
+        }),
+    );
+    track(app, path, done, scope, CancelToken::new())
+}
+
+/// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
+/// layouts and units on a job of its own. Its DXF Import Options open once that is done
+/// ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the `file.place` params
+/// `place` in the document active now, where new art goes now and, with `replace`, in place of the
+/// object selected now, or else to open it.
+pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u8>, path: Option<String>, place: Option<Value>) {
+    let replace = place.as_ref().is_some_and(|p| p.get("replace").and_then(Value::as_bool) == Some(true));
+    let placed_in = match place {
+        Some(_) => app.session.doc().ok().map(|st| Placement {
+            doc: st.uid,
+            reverts: st.reverts,
+            insertion: crate::placing::Insertion::of(app),
+            replaced: match &st.selection.objects[..] {
+                [id] if replace => st.doc.node(*id).map(|n| (*id, n.clone())),
+                _ => None,
+            },
+        }),
+        None => None,
+    };
+    let (tx, done) = channel();
+    // The automation roots in force here are in force there.
+    let scope = ScopeHandle::capture();
+    let run = scope.clone();
+    app.jobs().spawn(
+        "vectorcraft-dwg",
+        Box::new(move || {
+            let info = run
+                .run(|| {
+                    vectorcraft_engine::guard::catch_panic(|| {
+                        // Held first, so that reading its layouts reuses the one conversion.
+                        let held = vectorcraft_cad::dwg::hold(&bytes)?;
+                        Ok((vectorcraft_cad::info(&bytes)?, held))
+                    })
+                })
+                .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
+            // The app may have quit meanwhile: nothing to hand it to.
+            let _ = tx.send((bytes, info));
+        }),
+    );
+    let label = format!("Converting {}", fileio::file_name(name));
+    app.status(format!("{label}…"));
+    let started = crate::export_progress::now(app);
+    app.opening.converting.push(Converting { label, path, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
+}
+
+/// Lists the file being read for `path` and tells the status bar → `{background: true, status}`.
+fn track(app: &mut VectorcraftApp, path: &str, done: Receiver<Result<ReadFile, String>>, scope: ScopeHandle, token: CancelToken) -> Value {
     let label = format!("Opening {}", fileio::file_name(path));
-    app.opening.next_id += 1;
-    let id = app.opening.next_id;
-    app.opening.pending.push(Pending { id, path: path.to_string(), label: label.clone(), done, scope: opener, token, hidden: false });
+    let started = crate::export_progress::now(app);
+    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), done, scope, token, hidden: false, started });
     let status = format!("{label}…");
     app.status(status.clone());
-    Ok(json!({ "background": true, "status": status }))
+    json!({ "background": true, "status": status })
 }
 
 /// May the active document change now ([`poll`])?
-pub(crate) fn may_switch(app: &VectorcraftApp) -> bool {
+pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
+    if app.asking_dialog_open() || crate::dialogs::missing_fonts::waiting(app) {
+        return false;
+    }
     let s = &app.session;
-    !(app.ui.dialog.is_some() || s.in_interaction() || (s.tool_busy() && s.pointer_held()))
+    !(s.in_interaction() || (s.tool_busy() && s.pointer_held()))
 }
 
 /// Open the files that are ready (each frame). Not while a dialog is open: a document that opens
@@ -140,6 +286,40 @@ pub fn poll(app: &mut VectorcraftApp) {
         // Closed meanwhile, it opens again; a failure is reported to the user there.
         let _ = scope.run(|| crate::io::open_reporting(app, &path));
     }
+    // A DWG drawing that has been converted asks for its import options.
+    let mut i = 0;
+    while let Some(c) = app.opening.converting.get(i) {
+        let r = match c.done.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => {
+                i += 1;
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => (Vec::new(), Err("the drawing stopped being converted (please report this bug)".to_string())),
+        };
+        let c = app.opening.converting.remove(i);
+        // The status bar no longer says it is converting.
+        if app.ui.status == format!("{}…", c.label) {
+            app.ui.status.clear();
+        }
+        // A drawing being placed is placed in the document it was placed in, which becomes the
+        // active one again, as [`crate::placing`] places files read off the UI thread; it is not
+        // placed when that document was closed or reverted meanwhile.
+        if let Some(placement) = &c.placed_in {
+            let name = fileio::file_name(&c.name);
+            if let Some(d) = app.session.documents().iter().position(|st| st.uid == placement.doc && st.reverts == placement.reverts) {
+                app.session.set_active(d);
+            }
+            if let Err(e) = placement.check(app) {
+                app.status(format!("Couldn't place {name}: {e}"));
+                continue;
+            }
+        }
+        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, c.path, c.place.as_ref(), c.placed_in));
+        if !may_switch(app) {
+            return;
+        }
+    }
     let mut i = 0;
     while let Some(p) = app.opening.pending.get(i) {
         let r = match p.done.try_recv() {
@@ -163,88 +343,76 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
 }
 
-/// The progress window's Cancel: the files being read don't open. An importer plug-in stops
-/// between two slices of its budget; a built-in reader finishes reading and the result is dropped
-/// → `{cancelled: n}`.
+/// The progress window's Cancel: the files being read don't open, and the DWG drawings being
+/// converted don't open or place. An importer plug-in stops between two slices of its budget; a
+/// built-in reader or a conversion finishes and the result is dropped → `{cancelled: n}`.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let cancelled = std::mem::take(&mut app.opening.pending);
+    let converting = std::mem::take(&mut app.opening.converting);
     for p in &cancelled {
         p.token.cancel();
-        // The status bar no longer says it is opening.
-        if app.ui.status == format!("{}…", p.label) {
+    }
+    // The status bar no longer says it is opening or converting.
+    for label in cancelled.iter().map(|p| &p.label).chain(converting.iter().map(|c| &c.label)) {
+        if app.ui.status == format!("{label}…") {
             app.ui.status.clear();
         }
     }
-    json!({ "cancelled": cancelled.len() })
+    json!({ "cancelled": cancelled.len() + converting.len() })
 }
 
-/// The progress window's Continue in Background: the files go on being read, shown in the status
-/// bar only → `{hidden: n}`.
+/// Can a file being read, or a DWG drawing being converted, be cancelled?
+pub fn can_cancel(app: &VectorcraftApp) -> bool {
+    !app.opening.pending.is_empty() || !app.opening.converting.is_empty()
+}
+
+/// The progress window's Continue in Background: the files go on being read, and the drawings
+/// converted, shown in the status bar only → `{hidden: n}`.
 pub fn hide_all(app: &mut VectorcraftApp) -> Value {
     let mut n = 0;
-    for p in app.opening.pending.iter_mut().filter(|p| !p.hidden) {
-        p.hidden = true;
-        n += 1;
+    for hidden in app.opening.pending.iter_mut().map(|p| &mut p.hidden).chain(app.opening.converting.iter_mut().map(|c| &mut c.hidden)) {
+        if !*hidden {
+            *hidden = true;
+            n += 1;
+        }
     }
     json!({ "hidden": n })
 }
 
-/// Is a file being read that the progress window shows?
+/// Is a file being read, or a DWG drawing being converted, that the progress window shows?
 pub fn any_shown(app: &VectorcraftApp) -> bool {
-    app.opening.pending.iter().any(|p| !p.hidden)
+    app.opening.pending.iter().any(|p| !p.hidden) || app.opening.converting.iter().any(|c| !c.hidden)
 }
 
-/// The progress window of the first file being read it shows, once that has been read for
-/// [`DELAY`]: a quick open doesn't flash it. Not while a dialog or another progress window (an
-/// export, a heavy plug-in filter, an Image Trace) is open: never two modals at once.
-pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let shown: Vec<&Pending> = app.opening.pending.iter().filter(|p| !p.hidden).collect();
-    let Some(first) = shown.first() else { return };
-    let now = ctx.input(|i| i.time);
-    let since = ctx.data_mut(|m| {
-        let seen = m.get_temp_mut_or_insert_with(egui::Id::unique("opening-seen"), || (first.id, now));
-        if seen.0 != first.id {
-            *seen = (first.id, now);
-        }
-        seen.1
-    });
-    let exporting = app.background.jobs.iter().any(|j| j.progress.is_some() && !j.hidden && !j.cancelled());
-    let other = exporting || crate::plugin_runs::any_shown(app) || crate::trace_runs::any_shown(app);
-    if now - since < DELAY || app.ui.dialog.is_some() || other {
-        return;
-    }
-    let heading = format!("{}…", crate::i18n::msg(&first.label));
-    let more = shown.len() - 1;
-    let t = crate::theme::Tokens::get(ctx);
-    let pressed = export_progress::window(ctx, "opening-progress", &heading, |ui| {
-        export_progress::indeterminate(ui, tl!("Reading the file…"));
-        if more > 0 {
-            ui.add_space(6.0);
-            let queued = crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting");
-            ui.label(egui::RichText::new(queued).size(11.5).color(t.text_dim));
-        }
-    });
-    let id = match pressed {
-        Some(Pressed::Cancel) => "file.cancelOpen",
-        Some(Pressed::Hide) => "file.openInBackground",
-        None => return,
-    };
-    if let Err(e) = app.run(id, json!({})) {
-        app.status(e);
-    }
+/// The progress window's entry for the first file being read, or drawing being converted, it
+/// shows.
+pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
+    let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started));
+    let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started));
+    let waiting: Vec<(&String, f64)> = pending.chain(converting).collect();
+    let &(label, started) = waiting.first()?;
+    let more = waiting.len() - 1;
+    Some(Shown {
+        title: format!("{}…", crate::i18n::msg(label)),
+        step: tl!("Reading the file…").to_string(),
+        fraction: None,
+        counts: None,
+        queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
+        started,
+        cancel: "file.cancelOpen",
+        hide: Some("file.openInBackground"),
+    })
 }
 
-/// Open a file read off the UI thread, as [`crate::io::open_reporting`] opens one read at once.
+/// Open a file read off the UI thread, as [`crate::io::open_reporting`] opens one read at once,
+/// after the profile question Edit › Color Settings asks about it, if any
+/// ([`crate::dialogs::profile_mismatch::open_or_ask`]).
 fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>) {
-    let opened = r.and_then(|file| fileio::open_read(&mut app.session, file).map_err(|e| e.to_string()));
-    match opened {
-        Ok(r) => {
-            crate::io::opened(app, &r);
-            crate::io::note_recent(app, path);
-        }
-        Err(e) => crate::io::report_open_error(app, &fileio::file_name(path), &e),
+    let opened = r.and_then(|file| crate::dialogs::profile_mismatch::open_or_ask(app, file, Some(path.to_string()), true));
+    if let Err(e) = opened {
+        crate::io::report_open_error(app, &fileio::file_name(path), &e);
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

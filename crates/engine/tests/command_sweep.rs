@@ -5,17 +5,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::{Location, ParamsPlace};
 use vectorcraft_engine::{Session, command_specs};
 use vectorcraft_testkit::catch_quiet;
 use vectorcraft_testkit::fixtures::Fixture;
 use vectorcraft_testkit::invariants::{check_all, check_session, doc_json};
-use vectorcraft_testkit::strategies::{junk_params, junk_values, param_keys, safe_value};
+use vectorcraft_testkit::strategies::{command_param_keys, junk_params_for_command, junk_values, param_keys, safe_value_for_command};
 
-/// Commands that replace/close the active document or touch the filesystem are fine to call, but a
-/// few need their file and folder params redirected into a temp dir (`safe_value`, which
-/// `junk_params` applies).
-fn safe_path() -> String {
-    vectorcraft_testkit::temp_dir("sweep").join("out.bin").to_string_lossy().to_string()
+/// Commands that replace/close the active document or touch the filesystem are fine to call, but
+/// their file and folder params are redirected into the test's temp dir `dir` (`safe_value_for_command`,
+/// which `junk_params_for_command` applies, by the keys the command catalog names as files and folders).
+fn safe_path(dir: &std::path::Path) -> String {
+    dir.join("out.bin").to_string_lossy().to_string()
 }
 
 /// `r`, after failing the case if the command panicked. The engine's guard reports a panic as
@@ -29,17 +30,27 @@ fn no_panic(r: Result<Value, vectorcraft_engine::EngineError>) -> Result<Value, 
 
 /// Run one call; returns a failure description or None.
 fn probe(fx: Fixture, id: &str, params: &Value) -> Option<String> {
+    probe_and_compare(fx, id, params, false).0
+}
+
+/// Run one call as [`probe`] does, returning its failure description, and with `compare`, also
+/// `id params [fixture]` when the call changed the session's [`tool_edit_state`], panic or not.
+fn probe_and_compare(fx: Fixture, id: &str, params: &Value, compare: bool) -> (Option<String>, Option<String>) {
     let mut s = fx.session();
+    let before = compare.then(|| tool_edit_state(&s));
     let r = catch_quiet(|| no_panic(s.execute(id, params)));
-    match r {
+    let changed = before.filter(|b| tool_edit_state(&s) != *b).map(|_| format!("{id} {params} [{fx:?}]"));
+    let failure = match r {
         Err(msg) => Some(format!("PANIC {id} {params} [{fx:?}]: {msg}")),
         Ok(_) => {
             if s.in_interaction() {
-                return Some(format!("{id} {params} [{fx:?}]: left an interaction open"));
+                Some(format!("{id} {params} [{fx:?}]: left an interaction open"))
+            } else {
+                check_session(&s).err().map(|e| format!("{id} {params} [{fx:?}]: {e}"))
             }
-            check_session(&s).err().map(|e| format!("{id} {params} [{fx:?}]: {e}"))
         }
-    }
+    };
+    (failure, changed)
 }
 
 #[test]
@@ -92,7 +103,7 @@ fn every_command_without_a_document() {
 }
 
 /// Regression: huge column counts used to panic with `capacity overflow`; in every layout and
-/// order (#681), with huge and negative spacing too.
+/// order (#681), with huge and negative spacing too, and with `indices` and `at`.
 #[test]
 fn artboard_rearrange_huge_columns() {
     for fx in Fixture::ALL {
@@ -104,6 +115,11 @@ fn artboard_rearrange_huge_columns() {
                     assert_eq!(probe(fx, "artboard.rearrange", &p), None);
                 }
             }
+        }
+        // Listed artboards, out of range, and the grid's top-left at the far ends of the plane.
+        for (indices, at) in [(json!([0]), json!([1e308, -1e308])), (json!([0, u64::MAX]), json!([0, 0])), (json!([]), json!([-1e308, 1e308]))] {
+            let p = json!({ "indices": indices, "at": at, "columns": u64::MAX, "spacing": 1e308 });
+            assert_eq!(probe(fx, "artboard.rearrange", &p), None);
         }
     }
 }
@@ -190,33 +206,70 @@ fn heavy(id: &str) -> bool {
     id.starts_with("document.serialize") || id.starts_with("document.export") || id == "document.open"
 }
 
+/// Is `p` a params object with `k` as its only key?
+fn sends_alone(p: &Value, k: &str) -> bool {
+    p.as_object().is_some_and(|o| o.len() == 1 && o.contains_key(k))
+}
+
+/// The junk params the sweeps send `c`: all of them, or for a [`heavy`] command the first 12 and,
+/// for each key the command catalog names as a file or folder that no case among those sends alone
+/// ([`sends_alone`]), the first case that sends a string under it alone (or any value when none
+/// does).
+fn junk_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value> {
+    let mut cases = junk_params_for_command(c, path);
+    if heavy(c.id) {
+        let rest = cases.split_off(cases.len().min(12));
+        for (k, _) in vectorcraft_engine::cmd::location_keys(c) {
+            if cases.iter().any(|p| sends_alone(p, k)) {
+                continue;
+            }
+            let alone = || rest.iter().filter(|p| sends_alone(p, k));
+            let found = alone().find(|p| p.get(k).is_some_and(Value::is_string)).or_else(|| alone().next());
+            if let Some(p) = found {
+                cases.push(p.clone());
+            }
+        }
+    }
+    cases
+}
+
+/// Every command with every junk case in every fixture: no panic, no interaction left open and no
+/// broken invariant ([`probe`]). In `Single` and `Multi`, every command that runs at once while the
+/// active tool computes an edit on another thread (it does not `waits_for_tool_edit`) also leaves
+/// the documents' revisions and selections, the active document and the current paint as they were
+/// ([`tool_edit_state`]), as `commands_that_do_not_wait_for_a_tool_edit_change_no_document` checks
+/// for the cases that turn each option on and off.
 #[test]
 fn every_command_with_junk_params() {
-    let path = safe_path();
+    let dir = vectorcraft_testkit::TempDir::new("sweep");
+    let path = safe_path(&dir);
     let mut failures = vec![];
+    let mut changed = vec![];
     let mut calls = 0usize;
     for fx in Fixture::ALL {
         for c in command_specs() {
-            let mut cases = junk_params(c.params, &path);
-            if heavy(c.id) {
-                cases.truncate(12);
-            }
+            let compare = matches!(fx, Fixture::Single | Fixture::Multi) && !vectorcraft_engine::waits_for_tool_edit(c.id);
+            let cases = junk_cases(c, &path);
             for p in &cases {
                 calls += 1;
-                if let Some(f) = probe(fx, c.id, p) {
-                    failures.push(f);
-                }
+                let (failure, change) = probe_and_compare(fx, c.id, p, compare);
+                failures.extend(failure);
+                changed.extend(change);
             }
         }
     }
     assert!(calls > 5_000, "only {calls} calls");
     failures.sort();
     failures.dedup();
+    changed.sort();
+    changed.dedup_by(|a, b| a.split(' ').next() == b.split(' ').next());
     assert!(
-        failures.is_empty(),
-        "{} failures (of {calls} calls):\n{}",
+        failures.is_empty() && changed.is_empty(),
+        "{} failures (of {calls} calls):\n{}\n{} commands change a document without waiting for a tool edit:\n{}",
         failures.len(),
-        failures.iter().take(60).cloned().collect::<Vec<_>>().join("\n")
+        failures.iter().take(60).cloned().collect::<Vec<_>>().join("\n"),
+        changed.len(),
+        changed.join("\n")
     );
 }
 
@@ -231,16 +284,14 @@ fn tool_edit_state(s: &Session) -> ToolEditState {
     (docs, s.active_index(), s.paint.clone())
 }
 
-/// The params the tool-edit sweep sends `c`: junk params, then each documented key turned on and
-/// off, with a string under a file or folder key replaced by a location inside `path`'s folder.
-fn tool_edit_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value> {
-    let mut cases = junk_params(c.params, path);
-    if heavy(c.id) {
-        cases.truncate(12);
-    }
-    for k in param_keys(c.params) {
+/// The params the tool-edit sweep sends `c` beyond its junk cases, which the junk sweep checks:
+/// each documented key turned on and off, with a string under a file or folder key replaced by a
+/// location inside `path`'s folder.
+fn option_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value> {
+    let mut cases = vec![];
+    for k in command_param_keys(c) {
         for v in [json!(true), json!(false), json!(1), json!("on")] {
-            cases.push(json!({ k.as_str(): safe_value(&k, &v, path) }));
+            cases.push(json!({ k.as_str(): safe_value_for_command(c, &k, &v, path) }));
         }
     }
     // Find Objects selects only with a filter, which one key at a time does not give it.
@@ -250,47 +301,227 @@ fn tool_edit_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value
     cases
 }
 
-/// Every string the sweeps send under a key that names a file or folder to write is inside the
-/// sweep's temp folder, so no run writes into the working directory.
+/// The strings in `v`, the value at `at` (found at `place`) in a case of command `id`, that name a
+/// place on disk outside `dir`, as `id at: value`: `v` itself and the members of arrays in it when
+/// `named` (it is under a key that names a file or folder), and in objects at any depth, the values
+/// under such keys as the command reads them (`vectorcraft_engine::cmd::ParamsPlace`).
+fn outside_locations(
+    id: &str,
+    at: &str,
+    v: &Value,
+    place: ParamsPlace,
+    named: bool,
+    dir: &std::path::Path,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    match v {
+        Value::String(s) if named && !std::path::Path::new(s).starts_with(dir) => {
+            out.insert(format!("{id} {at}: {v}"));
+        }
+        Value::Array(a) => {
+            let step = ParamsPlace::step(a);
+            for (i, x) in a.iter().enumerate() {
+                outside_locations(id, &format!("{at}[{i}]"), x, place.item(i, step), named, dir, out);
+            }
+        }
+        Value::Object(o) => {
+            let carried = ParamsPlace::carried(o);
+            for (k, x) in o {
+                let (below, location) = place.member(k, carried);
+                outside_locations(id, &format!("{at}.{k}"), x, below, location.is_some(), dir, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every string the sweeps send under a key that names a file or folder, in the command catalog
+/// (`vectorcraft_engine::cmd::location_keys`, so a command added later is checked too) or inside
+/// an object or an array at any depth, is inside the sweep's temp folder, so no run reads or
+/// writes in the working directory. `every_command_with_junk_params` sends every such key of every
+/// command alone in at least one case ([`junk_cases`]). Which catalog keys name a file or folder is
+/// checked on its own by [`catalog_path_keys_match_location_policy`].
 #[test]
 fn sweep_cases_name_files_only_inside_the_temp_folder() {
-    let path = safe_path();
-    let dir = vectorcraft_testkit::temp_dir("sweep");
-    let keys = ["path", "diffPath", "folder", "destinationFolder"];
-    let mut seen = std::collections::BTreeSet::new();
+    let dir = vectorcraft_testkit::TempDir::new("sweep");
+    let path = safe_path(&dir);
+    let mut unsent = vec![];
     let mut outside = std::collections::BTreeSet::new();
     for c in command_specs() {
-        let mut cases = junk_params(c.params, &path);
-        cases.extend(tool_edit_cases(c, &path));
+        let keys = vectorcraft_engine::cmd::location_keys(c);
+        let run = junk_cases(c, &path);
+        for (k, _) in &keys {
+            if !run.iter().any(|p| sends_alone(p, k)) {
+                unsent.push(format!("{} {k}", c.id));
+            }
+        }
+        let mut cases = junk_params_for_command(c, &path);
+        cases.extend(option_cases(c, &path));
+        cases.extend(serializable_cases(c, &path));
         for p in &cases {
             let Some(o) = p.as_object() else { continue };
-            for (k, v) in o.iter().filter(|(k, _)| keys.contains(&k.as_str())) {
-                seen.insert(k.clone());
-                if let Some(s) = v.as_str()
-                    && !std::path::Path::new(s).starts_with(&dir)
-                {
-                    outside.insert(format!("{} {{\"{k}\": {v}}}", c.id));
-                }
+            for (k, v) in o {
+                let (below, location) = ParamsPlace::top(Some(c)).member(k, None);
+                outside_locations(c.id, k, v, below, location.is_some(), &dir, &mut outside);
             }
         }
     }
-    assert_eq!(seen.len(), keys.len(), "the sweeps send only {seen:?}");
+    assert!(unsent.is_empty(), "every_command_with_junk_params sends no case for {unsent:?}");
     let outside: Vec<String> = outside.into_iter().collect();
     assert!(outside.is_empty(), "{} cases name a location outside {}:\n{}", outside.len(), dir.display(), outside.join("\n"));
+}
+
+/// The param keys that name a file or a folder, and which.
+const LOCATION_KEYS: &[(&str, Location)] = &[
+    ("path", Location::File),
+    ("paths", Location::File),
+    ("file", Location::File),
+    ("files", Location::File),
+    ("diffPath", Location::File),
+    ("xrefPaths", Location::File),
+    ("folder", Location::Folder),
+    ("dir", Location::Folder),
+    ("directory", Location::Folder),
+    ("destinationFolder", Location::Folder),
+    ("sourceFolder", Location::Folder),
+    ("fontsFolder", Location::Folder),
+    ("pluginsFolder", Location::Folder),
+    ("recoveryFolder", Location::Folder),
+    ("templatesFolder", Location::Folder),
+];
+
+/// Param keys that read like a file or folder key ([`reads_like_a_location`]) and name neither:
+/// web links, an export's grouping of its files, and choices and switches.
+const NOT_LOCATIONS: &[&str] = &[
+    "url",
+    "copyrightUrl",
+    "folders",
+    "alignToPath",
+    "wholePaths",
+    "emptyTextPaths",
+    "sortPaths",
+    "alterPaths",
+    "compoundPaths",
+    "includeLinkedFiles",
+    "requireSavePath",
+    "linksFolder",
+];
+
+/// Commands and the key in [`LOCATION_KEYS`] that, at the top of their params, names part of the
+/// document (a path of its art, a result field), not a file.
+const DOCUMENT_PARTS: &[(&str, &str)] = &[
+    ("object.setLiveShape", "path"),
+    ("path.reverse", "paths"),
+    ("object.pathfinder.options", "paths"),
+    ("object.maskImage", "path"),
+    ("text.createInPath", "path"),
+    ("symbol.instance.setAppearance", "path"),
+    ("symbol.instance.selectPart", "path"),
+    ("object.objectsOnPath.attach", "path"),
+    ("svgInteractivity.info", "files"),
+    ("addon.cleanup.rejoin", "paths"),
+];
+
+/// Does param key `k` read like one that names a file, a folder or a link: a bare name for one, or a
+/// name that ends like one?
+fn reads_like_a_location(k: &str) -> bool {
+    const ENDS: &[&str] = &["Path", "Paths", "File", "Files", "Folder", "Folders", "Dir", "Directory", "Url", "URL"];
+    matches!(k, "path" | "paths" | "file" | "files" | "folder" | "folders" | "dir" | "directory" | "url") || ENDS.iter().any(|end| k.ends_with(end))
+}
+
+/// Every key of every command that reads like a file or folder key (in its params description, the
+/// commands its `…` entries name and its schema) is in [`LOCATION_KEYS`] or [`NOT_LOCATIONS`], so a
+/// command that adds one fails here until it is sorted. The generic classifications
+/// (`vectorcraft_engine::cmd::key_location`, `vectorcraft_engine::file_access::is_path_key`) agree
+/// with those lists, and each command reads such a key as they say (`location_in`), less
+/// [`DOCUMENT_PARTS`].
+#[test]
+fn catalog_path_keys_match_location_policy() {
+    use vectorcraft_engine::cmd::{key_location, location_in, params::takes_key};
+    let catalog: Vec<(&vectorcraft_engine::CommandSpec, Vec<String>)> = command_specs().iter().map(|c| (c, command_param_keys(c))).collect();
+    let mut keys: std::collections::BTreeSet<String> =
+        catalog.iter().flat_map(|(_, keys)| keys.iter().filter(|k| reads_like_a_location(k)).cloned()).collect();
+    keys.extend(LOCATION_KEYS.iter().map(|(k, _)| k.to_string()).chain(NOT_LOCATIONS.iter().map(|k| k.to_string())));
+    let mut wrong = vec![];
+    for k in &keys {
+        let want = LOCATION_KEYS.iter().find(|(l, _)| l == k).map(|(_, l)| *l);
+        if want.is_none() && !NOT_LOCATIONS.contains(&k.as_str()) {
+            wrong.push(format!("`{k}` is in neither LOCATION_KEYS nor NOT_LOCATIONS"));
+            continue;
+        }
+        if key_location(k) != want {
+            wrong.push(format!("key_location(`{k}`) is {:?}, not {want:?}", key_location(k)));
+        }
+        if vectorcraft_engine::file_access::is_path_key(k) != want.is_some() {
+            wrong.push(format!("is_path_key(`{k}`) is {}", want.is_none()));
+        }
+        for (c, named) in &catalog {
+            if !named.contains(k) && !(c.params.contains('…') && takes_key(c.params, k)) {
+                continue;
+            }
+            let here = if DOCUMENT_PARTS.contains(&(c.id, k.as_str())) { None } else { want };
+            if location_in(c, k) != here {
+                wrong.push(format!("{}: location_in(`{k}`) is {:?}, not {here:?}", c.id, location_in(c, k)));
+            }
+        }
+    }
+    for (id, key) in DOCUMENT_PARTS {
+        let named = catalog.iter().any(|(c, _)| c.id == *id && c.params.contains(key));
+        assert!(named, "{id} doesn't name `{key}`");
+    }
+    assert!(wrong.is_empty(), "{} keys are classified unlike the reviewed lists:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The cases sweep keys the command catalog names as files and folders: `document.open`'s
+/// `{path | name …}`, `addon.document.saveTimestampedCopy`'s `{folder? (…)}`, `document.compare`'s
+/// `diffPath`, `file.saveAs`'s `path` after `{…as document.save}` and `links.relink`'s
+/// `paths: [{ids, path}]`, each with a string in the temp folder, and a folder key a folder there.
+#[test]
+fn sweep_cases_send_the_file_keys_of_the_command_catalog() {
+    let dir = vectorcraft_testkit::TempDir::new("sweep");
+    let path = safe_path(&dir);
+    let spec = |id: &str| command_specs().iter().find(|c| c.id == id).unwrap();
+    let inside = |v: &Value| v.as_str().is_some_and(|s| std::path::Path::new(s).starts_with(&dir));
+    for (id, key) in [
+        ("document.open", "path"),
+        ("addon.document.saveTimestampedCopy", "folder"),
+        ("document.compare", "diffPath"),
+        ("text.addFontFiles", "files"),
+        ("file.saveAs", "path"),
+    ] {
+        let cases = junk_params_for_command(spec(id), &path);
+        let sent: Vec<&Value> = cases.iter().filter_map(|p| p.get(key)).collect();
+        assert!(sent.iter().any(|v| inside(v) || v.as_array().is_some_and(|a| a.iter().any(inside))), "{id} sends no `{key}` in the temp folder");
+    }
+    for (id, key) in
+        [("document.open", "path"), ("document.open", "name"), ("addon.document.saveTimestampedCopy", "folder"), ("links.relink", "folder")]
+    {
+        assert!(param_keys(spec(id).params).iter().any(|k| k == key), "{id} has no `{key}` key");
+    }
+    let folder = junk_params_for_command(spec("addon.document.saveTimestampedCopy"), &path);
+    assert!(folder.iter().filter_map(|p| p.get("folder")?.as_str()).all(|s| s != path && std::path::Path::new(s).starts_with(&dir)));
+    let relink = junk_params_for_command(spec("links.relink"), &path);
+    let nested = relink.iter().filter_map(|p| p.get("paths")?.as_array()).flatten().filter_map(|e| e.get("path")).filter(|v| v.is_string());
+    assert!(nested.clone().count() > 0 && nested.clone().all(inside), "links.relink sends no `paths[].path` in the temp folder");
+    // A key that names part of the document in a command keeps its junk there.
+    let on_path = junk_params_for_command(spec("text.createInPath"), &path);
+    assert!(on_path.iter().any(|p| p.get("path") == Some(&json!("junk"))));
 }
 
 /// Every command that runs at once while the active tool computes an edit on another thread (a
 /// Shape Builder merge), rather than applying the edit first (`waits_for_tool_edit`), leaves the
 /// documents' revisions and selections, the active document and the current paint as they were,
-/// with `{}`, junk params and params that turn its options on and off: the edit, computed for the
-/// document as it was, still applies after it.
+/// with params that turn its options on and off ([`option_cases`]; `every_command_with_junk_params`
+/// checks the same with the junk cases): the edit, computed for the document as it was, still
+/// applies after it.
 #[test]
 fn commands_that_do_not_wait_for_a_tool_edit_change_no_document() {
-    let path = safe_path();
+    let dir = vectorcraft_testkit::TempDir::new("sweep");
+    let path = safe_path(&dir);
     let mut failures = vec![];
     for fx in [Fixture::Single, Fixture::Multi] {
         for c in command_specs().iter().filter(|c| !vectorcraft_engine::waits_for_tool_edit(c.id)) {
-            let cases = tool_edit_cases(c, &path);
+            let cases = option_cases(c, &path);
             for p in &cases {
                 let mut s = fx.session();
                 let before = tool_edit_state(&s);
@@ -334,6 +565,8 @@ fn structured_junk() {
         ("addon.select.byLinkStatus", json!({"status": "embedded", "ids": {"a": 1}, "add": [1], "zoom": "yes"})),
         ("addon.select.byLinkStatus", json!({"status": ["modified", "embedded"], "ids": [], "add": true, "zoom": true})),
         ("addon.select.byLinkStatus", json!({"status": [[["linked"]]], "ids": null})),
+        ("addon.select.editPointsOnly", json!({"segmentEnds": "yes"})),
+        ("addon.select.editPointsOnly", json!({"segmentEnds": [true], "ids": [2, u64::MAX]})),
         ("links.relink", json!({"scope": "each", "paths": [{"ids": [2, u64::MAX, -1, "x"], "path": ""}, null, 7, {"path": [1]}]})),
         ("links.relink", json!({"scope": ["all"], "path": "/no/such/file.png", "ids": {"a": 1}})),
         ("links.relink", json!({"scope": "missingInFolder", "path": "", "folder": [], "paths": "x"})),
@@ -405,6 +638,17 @@ fn structured_junk() {
         ("brush.options", json!({"name": "Arrow", "params": {"width": -5, "direction": "diagonal", "flip_along": "yes"}})),
         ("brush.options", json!({"name": "Chain", "params": {"scale": 1e308, "spacing": -1e308, "fit": "approximate", "flip_across": true}})),
         ("brush.options", json!({"name": "Chain", "params": {"scale": 0, "spacing": 1e308, "fit": "nope", "side": null}})),
+        ("brush.apply", json!({"name": "Chain", "id": 2})),
+        (
+            "brush.objectOptions",
+            json!({"id": 2, "params": {"scale": 1e308, "spacing": -1e308, "fit": "approximate", "colorization": {"method": "hueShift"}}}),
+        ),
+        ("brush.objectOptions", json!({"id": 2, "params": {"scale": "x", "fit": "nope", "side": null}})),
+        (
+            "brush.objectOptions",
+            json!({"id": 2, "params": {"colorization": {"method": "hueShift", "key": {"model": "rgb", "r": 1e308, "g": -1e308, "b": 0}}}}),
+        ),
+        ("brush.objectOptions", json!({"ids": [1e308, -1], "params": {}, "reset": true})),
         ("path.curvature", json!({"points": [{"x": 0, "y": 0}]})),
         ("path.curvatureEdit", json!({"id": 2, "op": "move", "anchor": 1000, "x": 0, "y": 0})),
         ("path.curvatureEdit", json!({"id": 2, "op": "move", "anchor": 0, "x": 1e308, "y": -1e308})),
@@ -425,6 +669,7 @@ fn structured_junk() {
         ("paint.setFill", json!({"color": [1e308, -1e308, 2]})),
         ("paint.setFill", json!({"color": {"c": 200, "m": -1, "y": 0, "k": 1e9}})),
         ("paint.setGradientGeom", json!({"start": [0, 0], "end": [0, 0]})),
+        ("gradient.selectMidpoint", json!({"index": u64::MAX})),
         ("stroke.set", json!({"weight": -5, "dash": [0, 0, 0], "miterLimit": -1})),
         ("stroke.set", json!({"weight": 1e308, "dash": [-1, -2], "dashOffset": 1e308})),
         ("stroke.set", json!({"dash": [1e-12]})),
@@ -438,6 +683,7 @@ fn structured_junk() {
         ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 0, 0], "depth": -1e9, "plane": "left", "copy": true})),
         ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 1e300, 0], "plane": "left"})),
         ("perspective.nudge", json!({"dx": 1e308, "dy": -1e308, "big": true, "copy": true})),
+        ("perspective.nudge", json!({"dx": 1e308, "dy": -1e308, "fine": true})),
         ("perspective.plane.move", json!({"plane": "ground", "offset": 1e308, "objects": "copy"})),
         ("perspective.plane.move", json!({"plane": "left", "by": -1e7, "objects": "move"})),
         ("perspective.plane.move", json!({"plane": "none", "offset": 0})),
@@ -553,6 +799,10 @@ fn structured_junk() {
             )}),
         ),
         ("svgFilter.apply", json!({"name": "\u{0}", "ids": [u64::MAX]})),
+        ("svgFilter.apply", json!({"name": "Glow", "index": u64::MAX, "item": -1})),
+        ("svgFilter.apply", json!({"name": "Rough Edges", "index": [0], "ids": "x"})),
+        ("svgFilter.define", json!({"xml": "<filter id=\"x\"/>", "replace": "Glow"})),
+        ("svgFilter.delete", json!({"name": "Glow"})),
         ("svgFilter.delete", json!({"name": ["a"]})),
         (
             "effect.apply",
@@ -586,6 +836,9 @@ fn structured_junk() {
         ("addon.color.nearestSwatch", json!({"library": "spectrum-gradients", "fill": "x", "ids": [u64::MAX]})),
         ("addon.color.applyNearestSwatch", json!({"library": "web-safe-216", "fill": true, "stroke": true})),
         ("addon.color.applyNearestSwatch", json!({"library": "nope", "ids": "x", "stroke": 3})),
+        ("addon.color.randomFill", json!({"seed": u64::MAX})),
+        ("addon.color.randomFill", json!({"scheme": "gray", "min": f64::MAX, "max": -1e308, "seed": -1, "ids": [u64::MAX]})),
+        ("addon.color.randomFill", json!({"scheme": "tint", "swatch": "[Registration]", "min": 100, "max": 0, "seed": 1e308, "ids": []})),
         ("effect.apply", json!({"effect": "no.such.effect"})),
         ("effect.remove", json!({"index": 99})),
         ("effect.remove", json!({"indices": [0, 99, u64::MAX]})),
@@ -638,6 +891,11 @@ fn structured_junk() {
         ("node.move", json!({"id": 1, "parent": null, "index": 1000})),
         ("layer.setProps", json!({"id": 1, "color": 1000})),
         ("layer.newSublayer", json!({"parent": 2})),
+        ("color.parse", json!({"text": "rgb(1e308 -1e308 1e-400 / 1e308)"})),
+        ("color.parse", json!({"text": "hsl(1e308turn 1e308% -1e308%)"})),
+        ("color.parse", json!({"text": "oklch(1e308 1e308 -1e308rad / -1)"})),
+        ("color.parse", json!({"text": "#\u{1F600}\u{0}\u{FFFF}"})),
+        ("color.parse", json!({"text": "rgb(((((((((((("})),
         ("text.create", json!({"x": 0, "y": 0, "text": "\u{0}\u{FFFF}\u{1F600}", "size": -1})),
         ("text.create", json!({"x": 0, "y": 0, "text": "a", "size": 1e308, "area": {"width": -1, "height": 0}})),
         ("text.setStyle", json!({"size": 0, "leading": -1, "tracking": 1e308})),
@@ -674,6 +932,8 @@ fn structured_junk() {
         ("object.blend.options", json!({"spacing": "distance", "value": -1e308, "orientation": 5})),
         ("object.blend.options", json!({"ramp": 1e308, "colorShift": -1e308, "easingType": [1]})),
         ("object.blend.make", json!({"ids": [1, 2], "ramp": f64::NAN, "colorShift": [1]})),
+        ("object.blend.make", json!({"ids": [1, 2], "createSpine": ["never"], "easingType": "easeIn"})),
+        ("object.blend.createSpine", json!({"mode": 1e308})),
         ("object.blend.spine.moveAnchor", json!({"id": 2, "anchor": u64::MAX, "x": 1e308, "y": -1e308, "handle": "sideways"})),
         ("object.blend.spine.addAnchor", json!({"id": u64::MAX, "x": 0, "y": 0})),
         ("object.blend.spine.reshapeSegment", json!({"id": 2, "segment": u64::MAX, "t": f64::NAN, "dx": 1e308, "dy": -1e308})),
@@ -750,16 +1010,39 @@ fn structured_junk() {
         ("addon.pathtools.movePointsTogether", json!({"enabled": true})),
         ("addon.pathtools.slideAnchor", json!({"id": 2, "anchor": 1, "t": 0.5})),
         ("addon.pathtools.movePointsTogether", json!({"enabled": false})),
+        // Path Precision Tools: Trim at Crossings.
+        ("addon.pathtools.trim", json!({"at": [1e308, -1e308], "tolerance": 1e308})),
+        ("addon.pathtools.trim", json!({"at": ["x", null], "rect": [0, 0, f64::NAN, 1], "points": "all"})),
+        ("addon.pathtools.trim", json!({"rect": [-1e7, -1e7, 2e7, 2e7]})),
+        ("addon.pathtools.trim", json!({"rect": [0, 0, -1e308, 1e308]})),
+        ("addon.pathtools.trim", json!({"points": [[0, 0], [1e7, 1e7], [-1e7, 5], [0, 0]]})),
+        ("addon.pathtools.trim", json!({"points": [[0, 0], [1, "y"], null]})),
+        ("addon.pathtools.trim", json!({"at": [50, 50], "tolerance": 100})),
+        // Path Precision Tools: Tangent Circle.
+        ("addon.pathtools.tangentCircle", json!({"ids": [2, 3], "radius": 1e6, "circle": u64::MAX})),
+        ("addon.pathtools.tangentCircle", json!({"ids": [2, 3, 4], "radius": f64::MIN_POSITIVE, "circle": -1})),
+        ("addon.pathtools.tangentCircle", json!({"ids": [2, 2], "radius": "1 mm"})),
+        ("addon.pathtools.tangentCircle", json!({"ids": [2, 3], "radius": 0.01, "circle": 64})),
+        ("addon.pathtools.tangentCircle", json!({"ids": [2, 3, 4]})),
+        ("addon.pathtools.tangentCircle", json!({"ids": "x", "radius": f64::NAN, "circle": 1.5})),
         // Arrange Tools add-on.
         ("addon.arrange.grid", json!({"columns": u64::MAX, "gapX": 1e6, "gapY": -1e6, "centerOnArtboard": true})),
         ("addon.arrange.grid", json!({"layout": "row", "gapX": f64::MAX, "columns": -1})),
         ("addon.arrange.grid", json!({"layout": "column", "gapX": -1e6})),
+        ("addon.arrange.offset", json!({"direction": "column", "gap": -1e6, "order": "position", "reverse": true})),
+        ("addon.arrange.offset", json!({"direction": "diagonal", "gap": f64::MAX, "order": 3, "reverse": "x"})),
         ("addon.arrange.swap", json!({"size": true, "scaleStrokes": true})),
         ("addon.arrange.replace", json!({"fit": "proportional", "keep": true})),
         ("addon.arrange.replace", json!({"fit": "bounds", "scaleStrokes": true})),
         ("addon.arrange.size", json!({"width": 1e6, "height": 0.001, "reference": 8, "scaleStrokes": true})),
         ("addon.arrange.size", json!({"width": 0.001, "proportional": true, "reference": u64::MAX})),
+        ("addon.arrange.match", json!({"size": "both", "rotate": true, "stacking": true, "reference": 8, "scaleStrokes": true})),
+        ("addon.arrange.match", json!({"source": "bottom", "size": "width", "patterns": true})),
+        ("addon.arrange.match", json!({"source": "key", "rotate": true})),
+        ("addon.arrange.match", json!({"source": "nope", "size": 3, "rotate": "x", "reference": u64::MAX})),
         ("addon.arrange.groupOverlapping", json!({"ids": "x", "junk": f64::MAX})),
+        ("addon.arrange.groupRows", json!({"direction": "column"})),
+        ("addon.arrange.groupRows", json!({"direction": "diagonal", "junk": f64::MAX})),
         ("addon.arrange.randomizeOpacity", json!({"min": 0, "max": 100, "seed": u64::MAX})),
         ("addon.arrange.randomizeOpacity", json!({"min": f64::MAX, "max": -1e308, "seed": -1, "ids": [u64::MAX]})),
         ("addon.arrange.randomizeOpacity", json!({"min": 100, "max": 0, "seed": 1e308, "ids": []})),
@@ -768,18 +1051,44 @@ fn structured_junk() {
         ("addon.arrange.sort", json!({"by": "opacity", "apply": "y", "order": "descending", "ids": [u64::MAX]})),
         ("addon.arrange.sort", json!({"by": "x", "apply": "opacity", "distribute": true, "seed": 1e308, "ids": []})),
         ("addon.arrange.sort", json!({"by": "nope", "apply": null, "order": 3, "distribute": "x"})),
+        ("addon.arrange.markBounds", json!({"style": "rectangle", "bounds": "visual", "weight": 1000, "color": "cmyk 0 100 100 0"})),
+        ("addon.arrange.markBounds", json!({"length": 1e6, "weight": 0.01, "color": [0, 0, 1]})),
+        ("addon.arrange.markBounds", json!({"length": f64::MAX, "weight": -1, "color": "#ff000080", "style": 3})),
+        ("addon.arrange.markBounds", json!({"length": 1e-308, "bounds": "nope", "color": {"swatch": 1}})),
         ("addon.pathtools.divideDashes", json!({"dash": 1e-308, "gap": -1e308, "fit": "x"})),
         ("addon.pathtools.divideDashes", json!({"dash": 0.01, "gap": 1e6, "fit": true, "removeGaps": false})),
         ("addon.pathtools.divideDashes", json!({"dash": f64::MAX, "gap": [0], "removeGaps": null})),
+        ("addon.pathtools.commonTangents", json!({"tangents": "all", "centerline": true})),
+        ("addon.pathtools.commonTangents", json!({"tangents": "x", "centerline": "y", "ids": [u64::MAX, -1]})),
+        ("addon.pathtools.commonTangents", json!({"tangents": null, "ids": [1, 2, 3, 4], "centerline": null})),
+        ("addon.pathtools.commonTangents", json!({"tangents": ["external"], "ids": "all"})),
         ("addon.pathtools.expandDashes", json!({})),
         ("addon.pathtools.expandDashes", json!({"ids": [0, 1, 2, 3, u64::MAX]})),
         ("addon.pathtools.expandDashes", json!({"ids": "x", "junk": f64::MAX})),
+        ("addon.pathtools.bridge", json!({"radius": 1e-308, "keepOriginals": "x"})),
+        ("addon.pathtools.bridge", json!({"radius": 1000, "keepOriginals": true, "ids": [0, 1, 2, 3, u64::MAX]})),
+        ("addon.pathtools.bridge", json!({"radius": f64::MAX, "ids": [1, 1], "junk": [0]})),
+        ("addon.pathtools.bridge", json!({"gap": -1e308, "reach": f64::MAX, "ids": [0, 1, 2]})),
+        ("addon.pathtools.bridge", json!({"gap": 1000, "reach": 10000, "radius": null, "keepOriginals": true})),
         // Refused before anything is written: no format of that name, a time that is no time.
         ("addon.document.saveTimestampedCopy", json!({"format": "png", "folder": 7})),
         ("addon.document.saveTimestampedCopy", json!({"format": "svg", "time": [1e308], "folder": null})),
         ("addon.document.symbolsFromLayers", json!({"layers": "x", "replace": 3})),
         ("addon.document.symbolsFromLayers", json!({"layers": [1e308, -1, null, u64::MAX], "replace": true})),
         ("addon.document.symbolsFromLayers", json!({"layers": [], "replace": true})),
+        ("addon.document.floodFillArtboards", json!({"artboards": [1e308, -1, null, u64::MAX], "color": [1e308]})),
+        ("addon.document.floodFillArtboards", json!({"all": true, "artboards": "x", "layer": {"name": 3}})),
+        ("addon.document.floodFillArtboards", json!({"color": {"c": f64::MAX, "m": -1e308, "y": 0, "k": 0}, "layer": "\u{0}"})),
+        // Packaging Tools add-on.
+        ("addon.packaging.setRole", json!({"role": "cut", "ids": [u64::MAX], "overprint": "no"})),
+        ("addon.packaging.setRole", json!({"role": ["crease"], "ids": "all"})),
+        ("addon.packaging.setRole", json!({"role": "none", "overprint": null})),
+        ("addon.packaging.roles", json!({"ids": [-1, 1e300]})),
+        ("addon.packaging.setRoleSwatch", json!({"role": "perforation", "swatch": "[Registration]"})),
+        ("addon.packaging.setRoleSwatch", json!({"role": "cut", "swatch": 5})),
+        ("addon.packaging.check", json!({"ids": [u64::MAX, -1], "select": "yes", "tolerance": 1e308})),
+        ("addon.packaging.check", json!({"tolerance": "-5 mm", "select": true})),
+        ("addon.packaging.check", json!({"ids": [], "tolerance": null})),
         // Smart Pen add-on.
         ("addon.pen.append", json!({"id": 2, "x": 1e308, "y": 0, "in": [1e308, -1e308]})),
         ("addon.pen.append", json!({"id": 2, "subpath": u64::MAX, "x": 0, "y": 0, "segment": "curved"})),
@@ -796,6 +1105,23 @@ fn structured_junk() {
         ("addon.pen.reshape", json!({"id": 2, "segment": 0, "t": "x", "dx": 1, "dy": 1, "mode": "symmetric"})),
         ("addon.pen.nextSegment", json!({"curved": "yes"})),
         ("addon.pen.closeJoin", json!({"ids": [u64::MAX]})),
+        // Cutting Tools add-on.
+        ("addon.cutting.weed", json!({"margin": 1e5, "count": 1000, "gap": 1e5, "direction": "both"})),
+        ("addon.cutting.weed", json!({"margin": -1, "count": 1.5, "spacing": 0, "gap": f64::MAX, "weight": 1e308})),
+        ("addon.cutting.weed", json!({"spacing": 1e-300, "box": "no", "direction": ["both"], "swatch": 5})),
+        ("addon.cutting.weed", json!({"spacing": "1 mm", "box": false, "direction": "vertical", "swatch": "no such swatch"})),
+        ("addon.cutting.weed", json!({"count": u64::MAX, "margin": "x", "gap": null, "weight": 0})),
+        ("addon.cutting.banner", json!({"hem": 1e5, "grommetInset": 1e5, "spacing": 1e-300, "diameter": 1000})),
+        ("addon.cutting.banner", json!({"hem": -1, "spacing": f64::MAX, "weight": 1e308, "top": "no", "allArtboards": 1})),
+        ("addon.cutting.banner", json!({"hem": 0, "grommetInset": 0, "spacing": 0.01, "allArtboards": true})),
+        ("addon.cutting.banner", json!({"spacing": "1 mm", "grommets": false, "swatch": 5, "left": null})),
+        ("addon.cutting.banner", json!({"top": false, "right": false, "bottom": false, "left": false, "allArtboards": false})),
+        ("addon.cutting.nest", json!({"width": 1e6, "height": 1e6, "margin": 1e5, "spacing": 1e5, "roll": true})),
+        ("addon.cutting.nest", json!({"width": 1e-300, "height": f64::MAX, "margin": -1, "spacing": "1 mm", "artboard": u64::MAX})),
+        ("addon.cutting.nest", json!({"width": 0, "height": 0, "margin": 0, "spacing": 0, "usePreviewBounds": "no", "patterns": 1})),
+        ("addon.cutting.nest", json!({"roll": null, "artboard": -1, "width": "1 in", "height": [1]})),
+        ("addon.cutting.nest", json!({"rotate": true, "roll": true, "width": 1e-6, "margin": 0, "spacing": 0, "usePreviewBounds": true})),
+        ("addon.cutting.nest", json!({"rotate": "yes", "width": f64::NAN, "spacing": -0.0})),
         // Type Tools add-on.
         ("addon.type.textTweaker", json!({"attribute": "size", "from": 1296, "to": 0.1, "shape": "random", "seed": u64::MAX})),
         ("addon.type.textTweaker", json!({"attribute": "tracking", "from": f64::MAX, "to": -1e308, "shape": "spike"})),
@@ -807,6 +1133,18 @@ fn structured_junk() {
         ("addon.type.releasePath", json!({"mode": "text", "keepOriginal": false, "id": 2})),
         ("addon.type.releasePath", json!({"mode": ["both"], "keepOriginal": "no", "ids": "all", "id": -1})),
         ("addon.type.releasePath", json!({"mode": "nope", "keepOriginal": 1e308, "ids": [1.5, null, "x"]})),
+        // Unit Converter add-on.
+        ("addon.units.convert", json!({"value": f64::MAX, "unit": "yards"})),
+        ("addon.units.convert", json!({"value": "1e308m*1e308", "unit": "q"})),
+        ("addon.units.convert", json!({"value": "-2p6/0", "unit": ["mm"]})),
+        ("addon.units.convert", json!({"value": [1], "unit": 5})),
+        ("addon.units.selectionSize", json!({"ids": [u64::MAX]})),
+        // Cutting Tools add-on: Stencil Bridges.
+        ("addon.cutting.bridges", json!({"width": 0.01, "count": 16, "direction": "shortest", "keepOriginal": true})),
+        ("addon.cutting.bridges", json!({"width": 1000, "count": 1, "direction": "horizontal", "keepOriginal": false})),
+        ("addon.cutting.bridges", json!({"width": "3 mm", "direction": "vertical"})),
+        ("addon.cutting.bridges", json!({"width": f64::MAX, "count": 1e308, "direction": ["vertical"], "keepOriginal": "no"})),
+        ("addon.cutting.bridges", json!({"width": -1, "count": -3, "direction": "diagonal", "keepOriginal": 1e308})),
         ("addon.cleanup.breakText", json!({"by": "glyphs", "ids": [0, 1, 2, 3, 4, 5, 6, 7, 8, u64::MAX]})),
         ("addon.cleanup.breakText", json!({"by": ["lines"]})),
         ("addon.cleanup.breakText", json!({"by": "paragraphs"})),
@@ -999,28 +1337,100 @@ fn polygon_properties_junk() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// After a successful fuzzed call, the document still round-trips and exports.
+/// A live rectangle's and ellipse's Rectangle and Ellipse Angle with junk values, drawn plain,
+/// scaled unevenly, flattened to nothing and sheared: never a panic, and the document stays sound.
 #[test]
-fn fuzzed_calls_keep_documents_serializable() {
-    let path = safe_path();
+fn rectangle_and_ellipse_angle_junk() {
     let mut failures = vec![];
-    for c in command_specs() {
-        if heavy(c.id) || c.id.starts_with("file.") {
-            continue;
-        }
-        for v in junk_values().iter().take(8) {
-            for k in param_keys(c.params) {
-                let k = if k == "path" { continue } else { k };
+    for (shape, key) in [("shape.rectangle", "rectangleAngle"), ("shape.ellipse", "ellipseAngle")] {
+        for xf in [
+            None,
+            Some(("object.scale", json!({"sx": 300, "sy": 20}))),
+            Some(("object.scale", json!({"sx": 1e-300, "sy": 100}))),
+            Some(("object.shear", json!({"angle": 40}))),
+        ] {
+            for v in junk_values() {
+                let p = json!({ key: v });
                 let mut s = Fixture::Multi.session();
-                let p = json!({ k.clone(): v });
-                let ok = catch_quiet(|| s.execute(c.id, &p)).map(|r| r.is_ok()).unwrap_or(false);
-                if ok && let Err(e) = catch_quiet(|| check_all(&mut s)).unwrap_or_else(|m| Err(format!("panic in checks: {m}"))) {
-                    failures.push(format!("{} {p}: {e}", c.id));
+                let Ok(_) = no_panic(s.execute(shape, &json!({"x": 60, "y": 60, "width": 80, "height": 50}))) else { continue };
+                if let Some((cmd, q)) = &xf {
+                    let _ = no_panic(s.execute(cmd, q));
+                }
+                match catch_quiet(|| no_panic(s.execute("object.setLiveShape", &p))) {
+                    Err(m) => failures.push(format!("PANIC object.setLiveShape {p} [{xf:?}]: {m}")),
+                    Ok(_) => {
+                        if let Err(e) = catch_quiet(|| check_all(&mut s)).unwrap_or_else(|m| Err(format!("panic in checks: {m}"))) {
+                            failures.push(format!("object.setLiveShape {p} [{xf:?}]: {e}"));
+                        }
+                    }
                 }
             }
         }
     }
-    let _ = path;
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// A live line's Line Properties with junk values (the fixtures have no line), on a line, a line
+/// whose ends meet and one at the coordinate limit: never a panic, and the document stays sound.
+#[test]
+fn line_properties_junk() {
+    let mut cases: Vec<Value> = vec![json!({"lineLength": 4.0e6, "lineAngle": 45})];
+    for key in ["lineLength", "lineAngle"] {
+        for v in junk_values() {
+            cases.push(json!({ key: v }));
+        }
+    }
+    let mut failures = vec![];
+    for (a, b) in [((10.0, 20.0), (110.0, 70.0)), ((50.0, 50.0), (50.0, 50.0)), ((-4.0e6, 4.0e6), (4.0e6, -4.0e6))] {
+        for p in &cases {
+            let mut s = Fixture::Multi.session();
+            let Ok(_) = no_panic(s.execute("shape.line", &json!({"x1": a.0, "y1": a.1, "x2": b.0, "y2": b.1}))) else {
+                continue;
+            };
+            match catch_quiet(|| no_panic(s.execute("object.setLiveShape", p))) {
+                Err(m) => failures.push(format!("PANIC object.setLiveShape {p} [{a:?} {b:?}]: {m}")),
+                Ok(_) => {
+                    if let Err(e) = catch_quiet(|| check_all(&mut s)).unwrap_or_else(|m| Err(format!("panic in checks: {m}"))) {
+                        failures.push(format!("object.setLiveShape {p} [{a:?} {b:?}]: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The params `fuzzed_calls_keep_documents_serializable` sends `c`: each key with each of the
+/// first junk values, a string under a file or folder key replaced by a location inside `path`'s
+/// folder.
+fn serializable_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value> {
+    if heavy(c.id) || c.id.starts_with("file.") {
+        return vec![];
+    }
+    let mut cases = vec![];
+    for v in junk_values().iter().take(8) {
+        for k in command_param_keys(c) {
+            cases.push(json!({ k.as_str(): safe_value_for_command(c, &k, v, path) }));
+        }
+    }
+    cases
+}
+
+/// After a successful fuzzed call, the document still round-trips and exports.
+#[test]
+fn fuzzed_calls_keep_documents_serializable() {
+    let dir = vectorcraft_testkit::TempDir::new("sweep");
+    let path = safe_path(&dir);
+    let mut failures = vec![];
+    for c in command_specs() {
+        for p in serializable_cases(c, &path) {
+            let mut s = Fixture::Multi.session();
+            let ok = catch_quiet(|| s.execute(c.id, &p)).map(|r| r.is_ok()).unwrap_or(false);
+            if ok && let Err(e) = catch_quiet(|| check_all(&mut s)).unwrap_or_else(|m| Err(format!("panic in checks: {m}"))) {
+                failures.push(format!("{} {p}: {e}", c.id));
+            }
+        }
+    }
     failures.sort();
     failures.dedup();
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
@@ -1079,11 +1489,12 @@ fn recovery_commands_with_a_damaged_store_and_junk_params() {
     ] {
         store.write(name, bytes).unwrap();
     }
-    let path = safe_path();
+    let dir = vectorcraft_testkit::TempDir::new("sweep");
+    let path = safe_path(&dir);
     for fx in Fixture::ALL {
         for id in ["file.recovery.save", "file.recovery.list", "file.recovery.restore", "file.recovery.discard"] {
             let spec = command_specs().iter().find(|c| c.id == id).unwrap();
-            for p in std::iter::once(json!({})).chain(junk_params(spec.params, &path)) {
+            for p in std::iter::once(json!({})).chain(junk_params_for_command(spec, &path)) {
                 let mut s = fx.session();
                 s.recovery.set_store(store.clone());
                 let r = catch_quiet(|| no_panic(s.execute(id, &p)));
@@ -1099,7 +1510,8 @@ fn recovery_commands_with_a_damaged_store_and_junk_params() {
 /// interaction or a broken tree.
 #[test]
 fn envelope_commands_with_junk_params_on_envelopes() {
-    let path = safe_path();
+    let dir = vectorcraft_testkit::TempDir::new("sweep");
+    let path = safe_path(&dir);
     let makes: [(&str, Value); 3] = [
         ("object.envelope.makeWithWarp", json!({"style": "twist", "bend": 80})),
         ("object.envelope.makeWithMesh", json!({"rows": 2, "cols": 3})),
@@ -1112,7 +1524,7 @@ fn envelope_commands_with_junk_params_on_envelopes() {
                 command_specs().iter().map(|c| c.id).filter(|id| id.starts_with("object.envelope.") || id.starts_with("object.mesh.")).collect();
             for id in ids {
                 let spec = command_specs().iter().find(|c| c.id == id).unwrap();
-                for p in std::iter::once(json!({})).chain(junk_params(spec.params, &path)) {
+                for p in std::iter::once(json!({})).chain(junk_params_for_command(spec, &path)) {
                     let mut s = Fixture::Multi.session();
                     if s.execute(make, mp).is_err() {
                         failures.push(format!("{make} failed on the Multi fixture"));
@@ -1145,7 +1557,8 @@ fn envelope_commands_with_junk_params_on_envelopes() {
 #[test]
 fn text_commands_with_junk_params_on_inline_graphics() {
     use vectorcraft_testkit::fixtures::{ellipse, exec, id_of, select};
-    let path = safe_path();
+    let dir = vectorcraft_testkit::TempDir::new("sweep");
+    let path = safe_path(&dir);
     let setup = || {
         let mut s = Fixture::Multi.session();
         let e = ellipse(&mut s, 400.0, 300.0, 20.0, 20.0);
@@ -1209,7 +1622,7 @@ fn text_commands_with_junk_params_on_inline_graphics() {
     }
     for id in ["text.insertInline", "text.editRange", "text.getRange", "text.setRangeStyle", "type.insert"] {
         let spec = command_specs().iter().find(|c| c.id == id).unwrap();
-        for p in std::iter::once(json!({})).chain(junk_params(spec.params, &path)) {
+        for p in std::iter::once(json!({})).chain(junk_params_for_command(spec, &path)) {
             run(id, &p);
         }
     }
@@ -1220,11 +1633,45 @@ fn text_commands_with_junk_params_on_inline_graphics() {
 /// transform) with junk rows and columns: never a panic or a broken tree.
 #[test]
 fn gradient_mesh_from_images_with_junk_params() {
+    use craft_geom::Affine;
     use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
-    use vectorcraft_geom::Affine;
     let img = image::RgbaImage::from_fn(5, 3, |x, y| image::Rgba([x as u8 * 50, y as u8 * 90, 7, if x == 2 { 0 } else { 255 }]));
     let mut png = vec![];
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = img.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
     let params = [
         json!({}),
         json!({"rows": 1, "cols": 1}),

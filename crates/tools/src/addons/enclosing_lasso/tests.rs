@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
+use craft_geom::{Rect, shapes};
 use vectorcraft_doc::{Appearance, Document, NodeId, Selection};
-use vectorcraft_geom::{Rect, shapes};
 
 fn gesture(d: &Document, s: &Selection, points: &[(f64, f64)], mods: Mods, isolation: Option<NodeId>) -> Vec<Action> {
     let p = paint();
@@ -209,12 +209,12 @@ fn enclosing_lasso_accepts_a_figure_eight_with_zero_signed_area() {
 #[test]
 fn enclosing_lasso_checks_nonpath_box_interiors_as_well_as_edges() {
     let (d, _) = doc_with_rect();
-    let mut n = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "missing".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let mut n = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "missing".into(), xf: craft_geom::Affine::IDENTITY });
     // Place the missing-symbol fallback box exactly inside the outer loop.
     let b = n.geometric_bounds().unwrap();
-    let xf = vectorcraft_geom::Affine::translate((2.0, 2.0))
-        * vectorcraft_geom::Affine::scale_non_uniform(6.0 / b.width(), 6.0 / b.height())
-        * vectorcraft_geom::Affine::translate((-b.x0, -b.y0));
+    let xf = craft_geom::Affine::translate((2.0, 2.0))
+        * craft_geom::Affine::scale_non_uniform(6.0 / b.width(), 6.0 / b.height())
+        * craft_geom::Affine::translate((-b.x0, -b.y0));
     n.kind = NodeKind::SymbolInstance { symbol: "missing".into(), xf };
     let region = Region::new(loop_with_hole()).unwrap();
     assert!(!node_inside(&n, &d.symbol_boxes(), &region));
@@ -366,4 +366,26 @@ fn enclosing_lasso_considers_the_geometry_a_visible_compound_paints() {
             "a compound with an outside member is not enclosed: {visible:?}"
         );
     }
+}
+
+/// A loop around clipped art that the clipping path's own shape holds, but not the region a live
+/// effect moved it to, selects the art in Outline view only, which draws the clipping path without
+/// its effects.
+#[test]
+fn outline_view_loops_measure_clipped_art_by_the_plain_clipping_path() {
+    let (d, _, art) = doc_with_moved_clip_region();
+    let s = Selection::default();
+    let p = paint();
+    let around = [(410.0, 410.0), (490.0, 410.0), (490.0, 490.0), (410.0, 490.0)];
+    let gesture = |outline: bool| {
+        let cx = ToolContext { outline, ..cx(&d, &s, &p) };
+        let mut tool = crate::create(ID);
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 410.0, 410.0));
+        for &(x, y) in &around[1..] {
+            tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, y));
+        }
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Up, 410.0, 490.0))
+    };
+    assert_eq!(gesture(true), vec![Action::Exec("select.set".into(), json!({"ids": [art.0]}))]);
+    assert_eq!(gesture(false), vec![Action::Exec("select.set".into(), json!({"ids": []}))]);
 }

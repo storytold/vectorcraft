@@ -1,6 +1,6 @@
 //! The script extensions a host adds with [`crate::Realm::add_script_extensions`]: the global
-//! `localize`, the global `toSource` and `Object.prototype.toSource`, and the getters behind
-//! [`crate::ScriptItem`]. `localize` and `Object.prototype.toString` read the locale of
+//! `localize`, the global `toSource` and `Object.prototype.toSource`, `Object.prototype.reflect`
+//! ([`crate::reflect`]), and the getters behind [`crate::ScriptItem`]. `localize` and `Object.prototype.toString` read the locale of
 //! [`Localization`].
 //!
 //! `toSource` writes primitives, arrays and plain objects as the text of a JavaScript expression
@@ -9,14 +9,18 @@
 //! a script's own method: a getter, a function, a date, a regular expression, an error, a boxed
 //! primitive, an array with properties besides its elements, an object whose prototype is not
 //! `Object.prototype`, a property that is not enumerable or any other object that is not plain
-//! data throws a `TypeError`, and so does an object that contains itself. A value nested deeper, with more entries or longer text than the
+//! data throws a `TypeError`, and so does an object that contains itself. A literal makes an
+//! extensible object whose properties are writable and configurable and an array whose `length`
+//! is writable, so a property that is not writable or not configurable, an object or array that is
+//! not extensible (after `Object.preventExtensions`, `Object.seal` or `Object.freeze`) and an
+//! array with a read-only `length` throw a `TypeError` too. A value nested deeper, with more entries or longer text than the
 //! realm's [`crate::DataLimits`] allow throws a `RangeError`. Every value written takes fuel.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::{Builder, arg, method};
-use crate::heap::{Class, NativeFn, ObjId, Prop, key};
+use crate::heap::{CONFIGURABLE, Class, NativeFn, ObjId, Object, Prop, WRITABLE, key};
 use crate::interp::{ErrorType, Interp, JsResult};
 use crate::value::{Value, array_index, index_key, number_to_str};
 use crate::{ScriptItem, bytecode::Code};
@@ -92,13 +96,14 @@ pub(crate) fn install(interp: &mut Interp) -> JsResult<()> {
     method(interp, global, "localize", localize, 1)?;
     method(interp, global, "toSource", to_source, 1)?;
     let object_proto = interp.intrinsics.object_proto;
-    method(interp, object_proto, "toSource", to_source_method, 0)
+    method(interp, object_proto, "toSource", to_source_method, 0)?;
+    crate::reflect::install(interp)
 }
 
 /// The text of the localization object `id` for the current locale: the string value of the first
 /// of [`Localization::keys`] that the object has as its own data property. No getter runs.
 pub(crate) fn localized_text(interp: &mut Interp, id: ObjId) -> JsResult<Option<Value>> {
-    if !matches!(interp.object(id)?.class, Class::Ordinary) {
+    if !matches!(interp.object(id)?.class, Class::Ordinary | Class::FsEntry(..)) {
         return Ok(None);
     }
     for k in interp.localization.keys() {
@@ -231,6 +236,7 @@ impl Source {
             }
             Value::String(s) => self.quoted(interp, &s.flat()),
             Value::Object(id) => self.object(interp, *id),
+            Value::Symbol(_) => Err(interp.type_error("toSource: a Symbol cannot be written as source")),
         }
     }
 
@@ -276,23 +282,34 @@ impl Source {
         // only, so an array with other properties, an object with another prototype and a property
         // that is not enumerable are refused.
         let enumerable = o.props.iter().all(|(_, p)| p.enumerable());
+        let has_symbols = o.syms.as_ref().is_some_and(|m| m.len() > 0);
         let shape = match &o.class {
             Class::Array { length, .. }
-                if o.proto == Some(array_proto) && enumerable && o.props.iter().all(|(k, _)| array_index(k).is_some_and(|i| i < *length)) =>
+                if o.proto == Some(array_proto)
+                    && enumerable
+                    && !has_symbols
+                    && o.props.iter().all(|(k, _)| array_index(k).is_some_and(|i| i < *length)) =>
             {
                 Some(Err(*length))
             }
             Class::Array { .. } => return Err(interp.type_error(NOT_PLAIN_ARRAY)),
-            Class::Ordinary if o.proto == Some(object_proto) && enumerable => {
+            Class::Ordinary | Class::FsEntry(..) if has_symbols => {
+                return Err(interp.type_error("toSource: an object with a Symbol property cannot be written as source"));
+            }
+            Class::Ordinary | Class::FsEntry(..) if o.proto == Some(object_proto) && enumerable => {
                 Some(Ok(o.props.iter().map(|(k, p)| (k.clone(), p.clone())).collect::<Vec<_>>()))
             }
-            Class::Ordinary => return Err(interp.type_error(NOT_PLAIN_OBJECT)),
+            Class::Ordinary | Class::FsEntry(..) => return Err(interp.type_error(NOT_PLAIN_OBJECT)),
             _ => None,
         };
+        let fixed = shape.as_ref().and(fixed_state(o));
         let Some(shape) = shape else {
             let what = format!("toSource: a {} cannot be written as source", interp.object(id)?.class.name());
             return Err(interp.type_error(&what));
         };
+        if let Some(what) = fixed {
+            return Err(interp.type_error(what));
+        }
         self.ancestors.push(id);
         let r = match shape {
             Err(length) => self.array(interp, id, length),
@@ -347,6 +364,23 @@ const NOT_PLAIN_ARRAY: &str =
     "toSource: an array with properties besides its elements, a property that is not enumerable or another prototype cannot be written as source";
 const NOT_PLAIN_OBJECT: &str =
     "toSource: an object with a property that is not enumerable, or whose prototype is not Object.prototype, cannot be written as source";
+const NOT_EXTENSIBLE: &str = "toSource: a non-extensible object cannot be written as source";
+const READ_ONLY_LENGTH: &str = "toSource: an array with a read-only length cannot be written as source";
+const FIXED_PROPERTY: &str = "toSource: a property that is not writable or configurable cannot be written as source";
+
+/// Why the literal for the array or plain object `o` would not make it again: `o` is not
+/// extensible, its `length` is read-only, or one of its data properties is not writable or not
+/// configurable. A literal makes each of these open.
+fn fixed_state(o: &Object) -> Option<&'static str> {
+    if !o.extensible {
+        return Some(NOT_EXTENSIBLE);
+    }
+    if matches!(o.class, Class::Array { length_writable: false, .. }) {
+        return Some(READ_ONLY_LENGTH);
+    }
+    let open = WRITABLE | CONFIGURABLE;
+    o.props.iter().any(|(_, p)| matches!(p, Prop::Data { flags, .. } if flags & open != open)).then_some(FIXED_PROPERTY)
+}
 
 /// The getter behind `item`; [`ScriptItem::Global`] is a value and has none.
 pub(crate) fn getter(item: ScriptItem) -> Option<(&'static str, NativeFn)> {
@@ -363,27 +397,48 @@ fn last_error(interp: &mut Interp, _: Value, _: &[Value], _: bool) -> JsResult<V
 }
 
 fn line(interp: &mut Interp, _: Value, _: &[Value], _: bool) -> JsResult<Value> {
-    let line = interp.script_frames().last().map_or(0, |(code, pc, _)| code.line_column(pc.saturating_sub(1)).0);
+    let line = interp.script_frames().last().map_or(0, |(code, pc, _)| place(interp.locator.as_ref(), code, pc).1);
     Ok(Value::Number(f64::from(line)))
+}
+
+/// Where the instruction before `pc` in `code` came from: the file the realm's locator names
+/// (`None` without one) and the line there, or the line in the compiled source without a locator.
+fn place(locator: Option<&crate::realm::SourceLocator>, code: &Code, pc: usize) -> (Option<String>, u32) {
+    let line = code.line_column(pc.saturating_sub(1)).0;
+    match locator {
+        Some(locate) => {
+            let (file, line) = locate(code.source.tag, line);
+            (Some(file), line)
+        }
+        None => (None, line),
+    }
 }
 
 /// The most frames `$.stack` lists, and the most characters of a function's name it shows.
 const STACK_FRAMES: usize = 64;
 const STACK_NAME_UNITS: usize = 64;
 
-/// The script's frames, outermost first, one a line: the function's name and the line it is at.
+/// The script's frames, outermost first, one a line: the function's name and the line it is at,
+/// as `name:line`, or as `name@file:line` with the file the realm's locator names. A first line
+/// `[script]` names the running script when the realm has its name.
 fn stack(interp: &mut Interp, _: Value, _: &[Value], _: bool) -> JsResult<Value> {
     let frames: Vec<(Rc<Code>, usize, bool)> = interp.script_frames().map(|(c, pc, f)| (c.clone(), pc, f)).collect();
     let skip = frames.len().saturating_sub(STACK_FRAMES);
+    let locator = interp.locator.clone();
     let mut text = String::new();
+    if let Some(script) = &interp.script_name {
+        text.push_str(&format!("[{script}]\n"));
+    }
     if skip > 0 {
         text.push_str("…\n");
     }
     for (code, pc, function) in frames.iter().skip(skip) {
         interp.use_fuel()?;
         let name = if *function { function_name(code) } else { "[global]".to_string() };
-        let line = code.line_column(pc.saturating_sub(1)).0;
-        text.push_str(&format!("{name}:{line}\n"));
+        match place(locator.as_ref(), code, *pc) {
+            (Some(file), line) => text.push_str(&format!("{name}@{file}:{line}\n")),
+            (None, line) => text.push_str(&format!("{name}:{line}\n")),
+        }
     }
     let mut out = Builder::new();
     out.push_str(interp, &text)?;
@@ -396,5 +451,55 @@ fn function_name(code: &Code) -> String {
     match code.self_name.as_ref().or(code.decl_name.as_ref()) {
         Some(name) => String::from_utf16_lossy(name.get(..STACK_NAME_UNITS).unwrap_or(&**name)),
         None => "[anonymous]".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heap::{OPEN, PropMap};
+    use crate::interp::Abrupt;
+
+    fn source_error(interp: &mut Interp, id: ObjId) -> String {
+        let Err(Abrupt::Throw(error)) = write_source(interp, Value::Object(id)) else { panic!("expected a source error") };
+        let Value::String(message) = interp.get_value(&error, &key("message")).unwrap() else { panic!("expected an error message") };
+        message.to_rust_string()
+    }
+
+    #[test]
+    fn to_source_uses_ordinary_properties_and_guards_for_files() {
+        for file in [false, true] {
+            let mut interp = Interp::new(crate::Options { es2015: true, ..crate::Options::default() }, crate::Limits::default());
+            let class = if file {
+                let Value::String(path) = Value::str("native path") else { panic!("expected a string") };
+                let mut slots = PropMap::default();
+                slots.insert(key("__vcError"), Value::str(""));
+                Class::FsEntry(path, Box::new(slots))
+            } else {
+                Class::Ordinary
+            };
+            let mut object = Object::new(class, Some(interp.intrinsics.object_proto));
+            object.props.insert(key("label"), Prop::Data { value: Value::str("public"), flags: OPEN });
+            let id = interp.heap.alloc_object(object);
+            let Value::String(source) = write_source(&mut interp, Value::Object(id)).unwrap() else { panic!("expected source text") };
+            assert_eq!(source.to_rust_string(), r#"({"label":"public"})"#);
+            interp.object_mut(id).unwrap().props.insert(key("__vcPath"), Prop::Data { value: Value::str("own path"), flags: OPEN });
+            let Value::String(source) = write_source(&mut interp, Value::Object(id)).unwrap() else { panic!("expected source text") };
+            assert_eq!(source.to_rust_string(), r#"({"label":"public", "__vcPath":"own path"})"#);
+            interp.object_mut(id).unwrap().proto = None;
+            assert_eq!(source_error(&mut interp, id), NOT_PLAIN_OBJECT);
+            interp.object_mut(id).unwrap().proto = Some(interp.intrinsics.object_proto);
+            interp.object_mut(id).unwrap().props.insert(key("hidden"), Prop::Data { value: Value::Bool(true), flags: 0 });
+            assert_eq!(source_error(&mut interp, id), NOT_PLAIN_OBJECT);
+            interp.object_mut(id).unwrap().props.insert(key("hidden"), Prop::Data { value: Value::Bool(true), flags: crate::heap::ENUMERABLE });
+            assert_eq!(source_error(&mut interp, id), FIXED_PROPERTY);
+            interp.object_mut(id).unwrap().props.insert(key("hidden"), Prop::Data { value: Value::Bool(true), flags: OPEN });
+            interp.object_mut(id).unwrap().extensible = false;
+            assert_eq!(source_error(&mut interp, id), NOT_EXTENSIBLE);
+            interp.object_mut(id).unwrap().extensible = true;
+            let symbol = interp.well_known(|w| &w.iterator).unwrap();
+            interp.define_sym(id, symbol, Prop::Data { value: Value::Bool(true), flags: OPEN }).unwrap();
+            assert_eq!(source_error(&mut interp, id), "toSource: an object with a Symbol property cannot be written as source");
+        }
     }
 }

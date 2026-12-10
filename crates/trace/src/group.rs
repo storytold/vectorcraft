@@ -263,7 +263,7 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::PathData;
+    use craft_geom::PathData;
 
     fn disc(c: (f64, f64), r: f64, color: u8) -> TracedPath {
         let path = PathData::from_bezpath(&kurbo::Shape::to_path(&kurbo::Circle::new(c, r), 0.01));
@@ -420,13 +420,13 @@ mod tests {
 
     #[test]
     fn a_dense_trace_is_grouped_with_a_few_box_tests_per_path() {
-        let img = noise(120, 120);
+        let img = noise(150, 150);
         for (method, stacked) in [(crate::Method::Abutting, false), (crate::Method::Overlapping, true)] {
             let paths = traced(&img, method);
             let n = paths.len();
             let counted = |by_pairs: bool| {
                 BOX_TESTS.with(|n| n.set(0));
-                let found = if by_pairs { parents_by_pairs(&paths, 120, 120, stacked) } else { parents(&paths, 120, 120, stacked) };
+                let found = if by_pairs { parents_by_pairs(&paths, 150, 150, stacked) } else { parents(&paths, 150, 150, stacked) };
                 (found, BOX_TESTS.with(std::cell::Cell::get))
             };
             let (found, tests) = counted(false);
@@ -451,7 +451,9 @@ mod tests {
             let want = parents_by_pairs(&paths, 200, 200, stacked);
             let pairs = BOX_TESTS.with(std::cell::Cell::get);
             assert_eq!(found, want, "stacked {stacked}");
-            assert!(want.iter().skip(1).all(Option::is_some), "stacked {stacked}: {want:?}");
+            // Each disc lies inside the one below it, the smallest that holds it.
+            let chain: Vec<Option<usize>> = (0..paths.len()).map(|i| i.checked_sub(1)).collect();
+            assert_eq!(want, chain, "stacked {stacked}");
             assert!(tests <= pairs, "stacked {stacked}: {tests} box tests, {pairs} by pairs");
         }
     }

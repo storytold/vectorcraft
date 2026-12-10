@@ -11,9 +11,9 @@ mod tests;
 
 use std::collections::BTreeSet;
 
+use craft_geom::{Anchor, AnchorKind, Point, SubPath, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{Anchor, AnchorKind, Point, SubPath, Vec2};
 use vectorcraft_pathops::addons::{self as po, pathtools as pt, pen};
 use vectorcraft_tools::addons::smart_pen;
 

@@ -32,14 +32,14 @@ impl Renderer {
             return;
         }
         for r in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
-            if !f.doc.symbols.iter().any(|s| s.name == r.symbol) && !MISSING_INLINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if f.symbols.symbol(&r.symbol).is_none() && !MISSING_INLINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 log::warn!("inline graphic shows symbol {:?}, which the document doesn't have: it draws nothing", r.symbol);
             }
         }
         self.inline_depth += 1;
         for ig in &g.inlines {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
-            let Some(sym) = f.doc.symbols.iter().find(|s| s.name == art.symbol) else { continue };
+            let Some(sym) = f.symbols.symbol(&art.symbol) else { continue };
             // Strokes scale with the art (it is sized to the type, as in the SVG `<use>`).
             let (node, kept) = self.placed_art(&sym.art, t.xf * ig.xf * f.doc.symbol_natural_xf(&art.symbol), true, None);
             self.draw_placed_art(ctx, f, &node, kept);
@@ -55,7 +55,7 @@ impl Renderer {
     /// objects) hit for them. Other art is placed again in every frame, and so is art that holds
     /// symbol instances, type with inline graphics, images, placed documents or raster effects
     /// ([`depends_on_document`]), and art that the cache has no room for. Art that holds type is
-    /// placed again when the fonts change.
+    /// placed again when the fonts or the hyphenation exceptions change.
     pub(super) fn placed_art(&mut self, art: &Arc<Node>, xf: Affine, scale_strokes: bool, inst: Option<&Node>) -> (Arc<Node>, bool) {
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
         // An instance with appearance changes of its own isn't kept: the key doesn't tell them apart.
@@ -67,7 +67,7 @@ impl Renderer {
         let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), scale_strokes, stain);
         if let Some(e) = self.placed_arts.get(&key, self.stamp)
             && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
-            && e.fonts.is_none_or(|g| g == vectorcraft_text::FontDb::global().generation())
+            && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
             && e.slice.is_none()
         {
             return match &e.placed {
@@ -106,7 +106,7 @@ impl Renderer {
         if keeps
             && let Some(e) = self.placed_arts.get(&key, self.stamp)
             && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
-            && e.fonts.is_none_or(|g| g == vectorcraft_text::FontDb::global().generation())
+            && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
             && e.slice.as_ref() == Some(map)
         {
             match e.placed.clone() {
@@ -134,7 +134,7 @@ impl Renderer {
     fn keep_placed(&mut self, key: PlacedKey, art: &Arc<Node>, placed: &Arc<Node>, slice: Option<vectorcraft_doc::NineSliceMap>) -> bool {
         let kept = (!depends_on_document(art)).then(|| placed.clone());
         let keeps = kept.is_some();
-        let fonts = (keeps && holds_type(art)).then(|| vectorcraft_text::FontDb::global().generation());
+        let fonts = (keeps && holds_type(art)).then(vectorcraft_text::layout_inputs);
         // The bytes count the key and the entry, the art's allocation that the weak reference
         // keeps, and the kept art.
         let bytes = size_of::<(PlacedKey, PlacedEntry, Node)>() + kept.as_deref().map_or(0, lru::node_bytes);
@@ -150,7 +150,7 @@ impl Renderer {
         if !matches!(&a.kind, NodeKind::Text(own) if std::ptr::eq(&**own, t)) {
             return (Arc::new(text_geom(t)), false);
         }
-        let fonts = vectorcraft_text::FontDb::global().generation();
+        let fonts = vectorcraft_text::layout_inputs();
         if fonts != self.text_fonts {
             self.texts.clear();
             self.text_ids.clear();
@@ -179,17 +179,21 @@ impl Renderer {
         {
             // Kept under this node from here on: the next frames find it without comparing.
             self.texts.remove(&previous);
-            let kept = self.keep_text(a, g.clone());
+            let kept = self.keep_text(a, t, g.clone());
             return (g, kept);
         }
         let g = Arc::new(text_geom(t));
-        let kept = self.keep_text(a, g.clone());
+        let kept = self.keep_text(a, t, g.clone());
         (g, kept)
     }
 
     /// Keep glyph geometry `g` of text node `a`, as the latest of its id. Whether it was kept.
-    fn keep_text(&mut self, a: &Arc<Node>, g: Arc<TextGeom>) -> bool {
+    fn keep_text(&mut self, a: &Arc<Node>, t: &TextObject, g: Arc<TextGeom>) -> bool {
         let key = Arc::as_ptr(a) as usize;
+        // An object stroke can be added while reusing the preceding fill-only glyph geometry.
+        if has_object_stroke(a) || t.runs.iter().any(|run| run.style.has_stroke()) {
+            g.stroke_outlines();
+        }
         let bytes = g.bytes();
         let kept = self.texts.insert(key, (a.clone(), g), bytes, self.stamp);
         if kept {
@@ -205,11 +209,15 @@ impl Renderer {
     pub(super) fn draw_text_geom(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &Arc<TextGeom>, kept: bool) {
         let xf = f.view * t.xf;
         if f.opts.outline {
+            // Live type draws its characters filled black, edged with the hairline so small type
+            // still shows; type converted to outlines draws as hollow paths.
             let mut p = g.all.clone();
             p.apply_affine(xf);
             ctx.set_transform(Affine::IDENTITY);
-            ctx.set_stroke(kurbo::Stroke::new(self.hairline));
             ctx.set_paint(peniko::Color::BLACK);
+            ctx.set_fill_rule(peniko::Fill::NonZero);
+            ctx.fill_path(&p);
+            ctx.set_stroke(kurbo::Stroke::new(self.hairline));
             ctx.stroke_path(&p);
             // Colour bitmap glyphs: their boxes, as images show in outline mode.
             for (_, image, to_text) in &g.images {
@@ -217,7 +225,7 @@ impl Renderer {
                 b.apply_affine(t.xf * *to_text);
                 self.hairline(ctx, f, &b, [0, 0, 0, 255]);
             }
-            // COLR glyphs: their layers' outlines.
+            // COLR glyphs draw their layers filled black.
             for (_, art) in &g.colours {
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
@@ -244,8 +252,16 @@ impl Renderer {
             all.apply_affine(t.xf);
             all
         });
+        let stroke_all = if has_object_stroke(n)
+            && let std::borrow::Cow::Owned(mut stroke) = g.stroke(None)
+        {
+            stroke.apply_affine(t.xf);
+            Some(stroke)
+        } else {
+            None
+        };
         if let Some(all) = &all {
-            self.draw_text_items(ctx, f, n, below, all, tb);
+            self.draw_text_items(ctx, f, n, below, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }
         if f.opts.highlight_substitutions {
             for (on, path) in [
@@ -288,13 +304,14 @@ impl Renderer {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 overprint(ctx, run.style.overprint_stroke);
                 let chars = kept.then_some((g, i));
-                self.draw_stroke(ctx, f, t.xf, path, FillRule::NonZero, &run.style.stroke_layer(), chars, g.bounds);
+                let stroke = g.stroke(Some(i));
+                self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &run.style.stroke_layer(), chars, g.bounds);
             }
         }
         overprint(ctx, false);
         self.draw_inlines(ctx, f, t, g);
         if let Some(all) = &all {
-            self.draw_text_items(ctx, f, n, above, all, tb);
+            self.draw_text_items(ctx, f, n, above, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }
     }
 
@@ -327,6 +344,10 @@ impl Renderer {
     /// characters'. It also returns false for type whose offscreen drawing would be more than
     /// [`MAX_RASTER_SIDE`] pixels a side or more than [`fx::PIXEL_BUDGET`] pixels in all.
     fn draw_type_edges(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &Arc<TextGeom>, geom_kept: bool) -> bool {
+        // A smaller frame can fit the offscreen type that a full frame draws as Sharp.
+        if f.reject_patch() {
+            return true;
+        }
         if proof::overprints(f.opts) && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke) {
             return false;
         }
@@ -528,7 +549,15 @@ impl Renderer {
     /// Paint some of type `n`'s own fills and strokes (`items`) on its glyph outlines `all`
     /// (document space; `tb` their bounds). Fills composite with their own opacity and blend mode;
     /// strokes take every stroke option, as on paths.
-    fn draw_text_items(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, items: &[AppearanceItem], all: &BezPath, tb: Rect) {
+    fn draw_text_items(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        n: &Node,
+        items: &[AppearanceItem],
+        (all, stroke): (&BezPath, &BezPath),
+        tb: Rect,
+    ) {
         for item in items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
             match item {
                 AppearanceItem::Fill(fl) => {
@@ -547,8 +576,8 @@ impl Renderer {
                     }
                 }
                 AppearanceItem::Stroke(st) if st.width > 0.0 => {
-                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, all, st) {
-                        self.draw_stroke(ctx, f, Affine::IDENTITY, all, FillRule::NonZero, st, None, tb);
+                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st) {
+                        self.draw_stroke(ctx, f, Affine::IDENTITY, stroke, FillRule::NonZero, st, None, tb);
                     }
                 }
                 AppearanceItem::Stroke(_) => {}
@@ -561,7 +590,10 @@ impl Renderer {
     fn draw_colour_glyph(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, xf: Affine) {
         let (node, kept) = self.placed_art(art, xf, true, None);
         let outer = std::mem::replace(&mut self.made_again, !kept);
+        let type_outer = self.outline_type;
+        self.outline_type |= f.opts.outline;
         self.draw_node(ctx, f, &node, true);
+        self.outline_type = type_outer;
         self.made_again = outer;
     }
 
@@ -609,6 +641,10 @@ pub(crate) fn edge_coverage(m: TypeAntiAlias, c: u8) -> u8 {
         TypeAntiAlias::Strong => 2 * c,
     };
     shown.clamp(0, 255) as u8
+}
+
+fn has_object_stroke(n: &Node) -> bool {
+    n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(st) if item.visible() && !item.paint().is_none() && st.width > 0.0))
 }
 
 /// Where (document space) type `t` of node `n`, laid out in `g`, paints: its glyphs grown by the

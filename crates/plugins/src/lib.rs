@@ -26,34 +26,61 @@
 //! time it is drawn, from an appearance stack, and at `api` 2 may paint what it returns
 //! ([`painted`]); an **exporter** ([`export`]) writes the whole
 //! document in a file format of its own; an **importer** ([`import`]) reads a file in a format of
-//! its own into a new document. The process-wide [`registry`] holds the installed
+//! its own into a new document, and at `api` 4 may also return type, embedded images, layers and
+//! artboards ([`OutputKind`]); a **generator** ([`generate`]) draws art from its parameters alone,
+//! which the document keeps with them so the art can be drawn again; a **panel** ([`panel`]) has a
+//! panel of its own, whose events it answers with new contents and host commands to run. The
+//! process-wide [`registry`] holds the installed
 //! plug-ins; in [`safe_mode`] none of them loads or runs. A plug-in's parameters ([`manifest`]) come with what the host's dialogs need to show
 //! them well: labels, units, groups, help and conditions ([`dialog`]). What a plug-in may do is
 //! the set of [`permissions`] its manifest lists, which the user approves when it is installed. A
 //! filter or a live effect may also add menu commands of its own ([`Command`]), which the host
-//! runs through `vc_run` with the command's id in `_context`.
+//! runs through `vc_run` with the command's id in `_context`. Its name, command labels and
+//! parameter text may come in other languages too ([`translations`]). Any kind may also react to the
+//! [`events`] its manifest names, through `vc_event`, without changing the document. The web
+//! build checks modules and runs filters in a worker of its own ([`worker`]).
+//!
+//! An object filter may also be written in JavaScript ([`js`]): its manifest gives
+//! `"runtime": "js"` and names a `.js` file, which runs in a fresh `vectorcraft-js` realm for each
+//! run, with the same input, output, permissions and budgets.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod deferred;
 pub mod dialog;
 pub mod effect;
+pub mod events;
 pub mod export;
+pub mod generate;
 pub mod host;
 pub mod import;
+pub mod js;
+pub mod loader;
 pub mod manifest;
 pub mod objects;
 pub mod painted;
+pub mod panel;
 pub mod permissions;
 pub mod registry;
 mod runtime;
 pub mod safe_mode;
+#[cfg(any(test, feature = "test-steady"))]
+pub mod steady;
 pub mod storage;
+pub mod translations;
 pub mod wat;
+pub mod worker;
 
 pub use dialog::ParamUi;
+pub use events::Event;
 pub use host::{LogLevel, LogLine, Report};
-pub use manifest::{Budget, Command, InputKind, Kind, Manifest, Param, ParamSpec};
-pub use runtime::{ABI_VERSION, HEAVY_FUEL, HEAVY_WALL_TIME_MS, Limits, Plugin, heavy_terms};
+pub use manifest::{
+    Budget, Command, ContextMenu, ContextPlace, ContextSection, ContextWhen, InputKind, Kind, Manifest, MenuPlace, OutputKind, PanelEvent, Param,
+    ParamSpec, Runtime,
+};
+pub use runtime::{ABI_VERSION, HEAVY_FUEL, HEAVY_WALL_TIME_MS, LARGE_FUEL, Limits, Plugin, RunJob, Step, heavy_terms, keep_modules};
+#[doc(hidden)]
+pub use runtime::{BYTES_COPIED_PER_FUEL, FUEL_SLICE};
 
 /// What the host puts before a plug-in's id to name what it adds: its live effect
 /// (`plugin.<id>`, [`effect`]) or its file format ([`export`], [`import`]).
@@ -87,6 +114,10 @@ pub enum Error {
     /// Safe Mode is on ([`safe_mode`]): no plug-in loads or runs.
     #[error("Safe Mode is on: plug-ins don't load or run until VectorCraft starts normally")]
     SafeMode,
+    /// The module lists permissions that no recorded grant gives this very module
+    /// ([`registry::approved`]): it names them, comma-separated.
+    #[error("needs approval: it asks for {0}, which the user grants when installing it on its own")]
+    NeedsApproval(String),
     #[error("{0}")]
     Io(String),
 }

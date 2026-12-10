@@ -1,10 +1,14 @@
 //! The dock area as the user sees it: whole-window frames driven by pointer and key events.
 
-use craft_ui::docking::Hit;
-use egui::{Event, PointerButton, Pos2, Rect, pos2, vec2};
+use egui::{Event, PointerButton, Pos2, Rect, ViewportId, pos2, vec2};
 use vectorcraft_engine::Session;
 
+use craft::keymap::Trigger;
+use craft::ui::runtime::commands;
+use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
+
 use super::*;
+use crate::tests_synthetic::key_frame;
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
 
@@ -12,8 +16,10 @@ struct Harness {
     app: VectorcraftApp,
     ctx: egui::Context,
     time: f64,
-    cursor: egui::CursorIcon,
     nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
+    /// The node with key focus in the last frame's accessibility update.
+    focus: Option<egui::accesskit::NodeId>,
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 impl Harness {
@@ -21,10 +27,10 @@ impl Harness {
     fn new() -> Self {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        let mut h = Self { app, ctx: egui::Context::default(), time: 0.0, cursor: egui::CursorIcon::Default, nodes: Vec::new() };
-        for _ in 0..3 {
-            h.frame(vec![]);
-        }
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new() };
+        h.frames(3);
         h
     }
 
@@ -34,33 +40,54 @@ impl Harness {
         self.run(input);
     }
 
-    /// A frame whose input first goes through [`VectorcraftApp::release_lost_buttons`], with the
-    /// system reporting a mouse button down or not.
-    fn frame_with_system_buttons(&mut self, events: Vec<Event>, system_held: bool) {
-        self.time += 0.05;
-        let mut input = egui::RawInput { time: Some(self.time), events, screen_rect: Some(SCREEN), ..Default::default() };
-        self.app.release_lost_buttons(&self.ctx, &mut input, system_held);
-        self.run(input);
+    fn frames(&mut self, n: usize) {
+        for _ in 0..n {
+            self.frame(vec![]);
+        }
     }
 
-    /// Draw one application frame and retain its cursor and accessibility output for assertions.
+    /// Draw one application frame and retain its accessibility output and shapes for assertions.
     fn run(&mut self, input: egui::RawInput) {
-        let app = &mut self.app;
-        let mut out = self.ctx.run_ui(input, |ui| {
-            app.logic(ui.ctx());
-            app.ui(ui);
-        });
-        out.textures_delta.clear();
-        self.cursor = out.platform_output.cursor_icon;
-        self.nodes = out.platform_output.accesskit_update.map_or_else(Vec::new, |update| update.nodes);
+        let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
+        let update = out.platform_output.accesskit_update;
+        self.focus = update.as_ref().map(|update| update.focus);
+        self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
+        self.shapes = out.shapes;
     }
 
-    fn hit(&self, hit: &Hit<String>) -> Option<Rect> {
-        hit_rects(&self.ctx).into_iter().find(|(h, _)| h == hit).map(|(_, r)| r)
+    /// The rect of the node of `role` named like `panel` (its title, ignoring case and spaces) in the last frame.
+    // PLAN: assumed the dock names a tab and an icon by the panel's title, with the roles Tab and Button.
+    fn named(&self, panel: &str, role: egui::accesskit::Role) -> Option<Rect> {
+        // A library panel's title is its library's name.
+        let title = crate::panels::library_panel::tab_label(&self.app, panel).unwrap_or_else(|| panel.to_owned());
+        let wanted = title.to_lowercase().replace(' ', "");
+        self.nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role && node.label().is_some_and(|l| l.to_lowercase().replace(' ', "") == wanted))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+    }
+
+    /// The centre of the text field named `label` in the last frame.
+    fn text_field(&self, label: &str) -> Option<Pos2> {
+        self.nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some(label))
+            .find_map(|(_, n)| n.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
     }
 
     fn tab(&self, panel: &str) -> Option<Rect> {
-        self.hit(&Hit::Tab(panel.into()))
+        self.named(panel, egui::accesskit::Role::Tab)
+    }
+
+    fn icon(&self, panel: &str) -> Option<Rect> {
+        self.named(panel, egui::accesskit::Role::Button)
+    }
+
+    /// The canvas rect as the last frame drew it.
+    fn canvas(&self) -> Rect {
+        self.app.canvas_view().expect("the canvas was drawn").rect
     }
 
     fn click(&mut self, at: Pos2) {
@@ -69,9 +96,46 @@ impl Harness {
         self.frame(vec![]);
     }
 
+    /// Click `at` the way [`Self::click`] does, and discard the first pass of the release frame.
+    /// That is the pass the Stroke link click is handled in, and the release is not replayed.
+    /// The harness keeps the rerun pass's output, so a check right after reads that frame.
+    fn click_in_discarded_pass(&mut self, at: Pos2) -> usize {
+        let flag = egui::Id::unique("panel_docking_discard_next_pass");
+        let hook = egui::Id::unique("panel_docking_discard_hook");
+        if !self.ctx.data(|d| d.get_temp::<bool>(hook).unwrap_or(false)) {
+            self.ctx.data_mut(|d| d.insert_temp(hook, true));
+            self.ctx.on_begin_pass(
+                "panel docking test discard",
+                std::sync::Arc::new(move |ui: &mut egui::Ui| {
+                    let ctx = ui.ctx();
+                    let armed = ctx.data(|d| d.get_temp::<bool>(flag).unwrap_or(false));
+                    if armed && ctx.current_pass_index() == 0 {
+                        ctx.request_discard("stroke link click");
+                        ctx.data_mut(|d| d.insert_temp(flag, false));
+                    }
+                }),
+            );
+        }
+        self.frame(vec![Event::PointerMoved(at), button(at, true)]);
+        self.ctx.data_mut(|d| d.insert_temp(flag, true));
+        self.time += 0.05;
+        let input = egui::RawInput { time: Some(self.time), events: vec![button(at, false)], screen_rect: Some(SCREEN), ..Default::default() };
+        let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
+        let passes = out.platform_output.num_completed_passes;
+        let update = out.platform_output.accesskit_update;
+        self.focus = update.as_ref().map(|update| update.focus);
+        self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
+        self.shapes = out.shapes;
+        passes
+    }
+
     fn press(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
         self.frame(vec![Event::ModifiersChanged(modifiers), Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
         self.frame(vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
+    }
+
+    fn f7(&mut self) {
+        self.press(egui::Key::F7, egui::Modifiers::NONE);
     }
 
     /// Press at `from` and move to `to` in steps, holding the button.
@@ -86,12 +150,30 @@ impl Harness {
     fn drag(&mut self, from: Pos2, to: Pos2) {
         self.press_and_move(from, to);
         self.frame(vec![button(to, false)]);
-        self.frame(vec![]);
-        self.frame(vec![]);
+        self.frames(2);
     }
 
     fn layout(&self) -> Layout<String> {
-        layout_of(&self.app.ui)
+        layout_of(&self.app.ui).clone()
+    }
+
+    /// Whether the workspace remembers `panel` as hidden.
+    fn hidden(&self, panel: &str) -> bool {
+        self.app.ui.dock_workspace.hidden().iter().any(|(id, _)| id == panel)
+    }
+
+    /// Puts `layout` in place of the workspace's, keeping the closed and floated panels' records.
+    fn set_layout(&mut self, layout: Layout<String>) {
+        let ws = &self.app.ui.dock_workspace;
+        let next = Workspace::from_parts(layout, ws.hidden().to_vec(), ws.floated().to_vec());
+        Arc::make_mut(&mut self.app.ui.dock_workspace).replace(next);
+    }
+
+    /// Hides the panels the way Tab (`Panels`) or Shift+Tab (`PanelsKeepTools`) does.
+    fn hide_panels(&mut self, toggle: ChromeToggle) {
+        request_chrome_toggle(&self.ctx, ViewportId::ROOT, toggle);
+        self.frames(2);
+        assert!(!panels_shown(&self.app), "the panels are hidden");
     }
 }
 
@@ -103,21 +185,70 @@ fn main_panels(layout: &Layout<String>) -> Vec<String> {
     dock_columns(layout).first().map(|c| c.groups.iter().flat_map(|g| g.panels.clone()).collect()).unwrap_or_default()
 }
 
+/// The columns of the dock at the window's end edge, from the edge inwards.
+fn end_columns(layout: &Layout<String>) -> &[Column<String>] {
+    edge_columns(layout, DockEdge::End)
+}
+
+/// The columns of the end dock, to set a layout no command makes.
+fn end_dock_mut(layout: &mut Layout<String>) -> Option<&mut Vec<Column<String>>> {
+    let path = layout.dock_path(DockEdge::End)?;
+    let mut node = layout.root.as_mut()?;
+    for second_child in path {
+        let Node::Split { first, second, .. } = node else { return None };
+        node = if second_child { second } else { first };
+    }
+    match node {
+        Node::Dock { columns, .. } => Some(columns),
+        _ => None,
+    }
+}
+
+/// The panels of the group holding `panel`, docked or floating.
+fn group_of(layout: &Layout<String>, panel: &String) -> Vec<String> {
+    layout.place(panel).and_then(|place| layout.group(&place)).map(|group| group.panels.clone()).unwrap_or_default()
+}
+
+/// Is `panel` in a column collapsed to icons?
+fn in_iconic_column(layout: &Layout<String>, panel: &str) -> bool {
+    layout.opens_in_flyout(&panel.to_owned())
+}
+
+/// Answers the topmost open dialog with OK or Cancel, then runs the frame's dialog pump. A held OK is answered
+/// through the pump.
+fn answer(app: &mut VectorcraftApp, ok: bool) {
+    let ctx = app.ui_ctx.clone().expect("a frame ran");
+    let id = app.dialogs().expect("a window").with(|host| host.open_dialogs().last().map(|d| d.id)).expect("a dialog is open");
+    if ok {
+        crate::tests::picks::answer_dialog(app, id, &[], true);
+    } else {
+        assert!(app.dialogs().expect("a window").with(|host| host.cancel_by_id(&ctx, id)), "the dialog took the answer");
+        crate::dialogs::host::pump(app, &ctx);
+    }
+    let still = app.dialogs().expect("a window").with(|host| host.open_dialogs().iter().any(|d| d.id == id));
+    assert!(!still, "the dialog took the answer");
+}
+
+fn first_column_iconic(h: &Harness) -> bool {
+    let layout = h.layout();
+    dock_columns(&layout).first().is_some_and(|c| c.iconic)
+}
+
 #[test]
 fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column() {
     let mut h = Harness::new();
     let layout = h.layout();
-    assert!(h.app.ui.docking.is_none(), "an untouched workspace has no saved layout");
+    assert!(layout.contains(&CANVAS.to_string()), "the canvas is in the layout");
     let columns = dock_columns(&layout);
     assert_eq!(main_panels(&layout), ["properties", "layers", "libraries"]);
     let icons = columns.get(1).expect("an icon column");
     assert!(icons.iconic && !columns[0].iconic);
     assert_eq!(icons.groups.len(), ICON_PANEL_GROUPS.len());
     let properties = h.tab("properties").expect("the main column's tabs are drawn");
-    let swatches = h.hit(&Hit::Icon("swatches".into())).expect("the icon column is drawn");
+    let swatches = h.icon("swatches").expect("the icon column is drawn");
     assert!(swatches.right() <= properties.left(), "the icon column is inside the main column");
     // The canvas takes the rest and gets the pointer: the Rectangle tool draws on it.
-    let canvas = h.app.canvas_rect.expect("the canvas is drawn");
+    let canvas = h.canvas();
     assert!(canvas.right() <= swatches.left() + 1.0 && canvas.width() > 800.0);
     h.app.select_tool("rectangle");
     let count = |h: &Harness| h.app.session.active().unwrap().doc.node_count();
@@ -126,566 +257,427 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     assert_eq!(count(&h), before + 1);
 }
 
-#[test]
-fn an_icon_opens_its_flyout_and_open_panel_follows() {
-    let mut h = Harness::new();
-    let icon = h.hit(&Hit::Icon("swatches".into())).unwrap();
-    h.click(icon.center());
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("swatches"));
-    assert!(h.tab("swatches").is_some(), "the flyout shows its group's tabs");
-    // Window › Brushes switches the flyout on the next frame.
-    h.app.run("window.panel", json!({"panel": "brushes"})).unwrap();
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert_eq!(craft_ui::docking::flyout::<String>(&h.ctx, area_id()).as_deref(), Some("brushes"));
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("brushes"));
-    h.app.run("window.panel", json!({"panel": "brushes"})).unwrap();
-    h.frame(vec![]);
-    assert_eq!(craft_ui::docking::flyout::<String>(&h.ctx, area_id()), None);
+/// The floating window holding `panel`, by its panels.
+fn window_of(layout: &Layout<String>, panel: &str) -> Vec<String> {
+    floating_window(layout, panel).map(window_panels).unwrap_or_default()
 }
 
-/// #5713: real Glyphs and Artboards bodies must retain a flyout resize through
-/// content fitting, closing/reopening and serialization of the workspace layout.
+fn column_panels(layout: &Layout<String>) -> Vec<Vec<String>> {
+    end_columns(layout).iter().map(|c| c.groups.iter().flat_map(|g| g.panels.clone()).collect()).collect()
+}
+
+/// Window › Layers: the menu item's command and params.
+fn window_layers() -> Value {
+    json!({"panel": "layers", "toggle": true})
+}
+
+fn checked(h: &Harness, params: &Value) -> Option<bool> {
+    crate::menus::checked(&h.app, "window.panel", params)
+}
+
+fn group_hidden_all(h: &Harness) -> bool {
+    ["properties", "layers", "libraries"].iter().all(|panel| !h.layout().contains(&panel.to_string()))
+}
+
+type Case = (&'static str, fn(&mut Harness));
+
+/// Each panel command (and key) gives the placement it gave before the dock was the framework's: the
+/// command goes in, the placement comes out of the layout.
 #[test]
-fn glyphs_and_artboards_flyouts_keep_user_sizes() {
-    for panel in ["glyphs", "artboards"] {
-        let mut h = Harness::new();
-        let icon = h.hit(&Hit::Icon(panel.into())).unwrap().center();
-        h.click(icon);
-        // Glyphs reserves space from the available height, so its untouched auto-fit
-        // converges over several frames before the first user resize.
-        for _ in 0..30 {
-            h.frame(vec![]);
-        }
-        // Area memory can include a panel body's minimum allocation beyond its clip.
-        // The frame's actual edge widgets describe the visible, resizable rectangle.
-        let rect = |h: &Harness| {
-            let id = area_id().with("flyout");
-            let left = h.ctx.read_response(id.with("resize-left")).unwrap().rect;
-            let bottom = h.ctx.read_response(id.with("resize-bottom")).unwrap().rect;
-            Rect::from_min_max(pos2(left.left(), left.top() - 12.0), pos2(bottom.right() + 12.0, bottom.bottom()))
-        };
-        let before = rect(&h);
-        for (at, cursor) in [
-            (before.left_center() + vec2(2.0, 0.0), egui::CursorIcon::ResizeHorizontal),
-            (before.center_bottom() - vec2(0.0, 2.0), egui::CursorIcon::ResizeVertical),
-        ] {
-            h.frame(vec![Event::PointerMoved(at)]);
-            h.frame(vec![]);
-            assert_eq!(h.cursor, cursor, "{panel} at {at:?}, frame {before:?}");
-        }
-        let from = before.left_bottom() + vec2(2.0, -2.0);
-        h.drag(from, from + vec2(-100.0, 150.0));
-        for _ in 0..3 {
-            h.frame(vec![]);
-        }
-        let grown = rect(&h);
-        assert!((grown.width() - before.width() - 100.0).abs() < 1.0, "{panel}: {before:?} -> {grown:?}");
-        assert!((grown.height() - before.height() - 150.0).abs() < 1.0, "{panel}: {before:?} -> {grown:?}");
-        assert_eq!(grown.right(), before.right(), "the icon-column edge stays anchored");
-        h.click(icon);
-        assert_eq!(craft_ui::docking::flyout::<String>(&h.ctx, area_id()), None);
-        h.click(icon);
-        for _ in 0..3 {
-            h.frame(vec![]);
-        }
-        assert_eq!(rect(&h).size(), grown.size());
-        let saved = serde_json::to_string(&h.layout()).unwrap();
-        let mut restored = Harness::new();
-        restored.app.ui.docking = Some(serde_json::from_str(&saved).unwrap());
-        for _ in 0..3 {
-            restored.frame(vec![]);
-        }
-        restored.click(restored.hit(&Hit::Icon(panel.into())).unwrap().center());
-        for _ in 0..3 {
-            restored.frame(vec![]);
-        }
-        assert_eq!(rect(&restored).size(), grown.size(), "{panel} saved layout");
+fn panel_commands_give_the_placement_the_old_tests_checked() {
+    let cases: [Case; 21] = [
+        ("reveal brings the panel to the front of its open flyout", |h| {
+            h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+            h.app.run("window.panel", json!({"panel": "properties"})).unwrap();
+            h.frames(1);
+            apply(&mut h.app, Some(&h.ctx), vec![Action::activate("layers".into())]).unwrap();
+            h.frames(1);
+            assert_eq!(h.app.ui.open_panel.as_deref(), Some("properties"), "the flyout is still named for its opening icon");
+            assert_eq!(flyout_tab(&h.layout(), "properties").as_deref(), Some("layers"), "Layers is in front");
+            reveal_panel(&mut h.app, "properties").unwrap();
+            h.frames(1);
+            assert_eq!(h.app.ui.open_panel.as_deref(), Some("properties"), "the flyout stays open");
+            assert_eq!(flyout_tab(&h.layout(), "properties").as_deref(), Some("properties"), "Properties is in front");
+            reveal_panel(&mut h.app, "properties").unwrap();
+            assert_eq!(h.app.ui.open_panel.as_deref(), Some("properties"), "revealed while in front, it stays");
+        }),
+        ("a character field shortcut raises the floating character panel", |h| {
+            let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX"})).unwrap()["id"].clone();
+            h.app.run("select.set", json!({"ids": [id]})).unwrap();
+            h.app.run("window.panel.float", json!({"panel": "character"})).unwrap();
+            h.frames(1);
+            assert!(showing(&h.app.ui, "character"));
+            assert_eq!(h.app.dock_rt.raise, None);
+            for command in ["type.highlightKerning", "type.highlightTracking", "type.highlightFontName", "type.highlightFontSize"] {
+                h.app.run(command, json!({})).unwrap();
+                assert_eq!(h.app.dock_rt.raise.as_deref(), Some("character"), "{command}");
+                h.frames(1);
+                assert!(showing(&h.app.ui, "character"), "{command} leaves the panel showing");
+            }
+        }),
+        ("a character field shortcut ends the hide of the panels", |h| {
+            let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX"})).unwrap()["id"].clone();
+            h.app.run("select.set", json!({"ids": [id]})).unwrap();
+            h.app.run("window.panel.float", json!({"panel": "character"})).unwrap();
+            h.frames(1);
+            let rect = floating_window(&h.layout(), "character").map(|w| w.rect);
+            h.hide_panels(ChromeToggle::Panels);
+            h.app.run("type.highlightKerning", json!({})).unwrap();
+            h.frames(2);
+            assert!(panels_shown(&h.app) && visible(&h.app, "character"), "the panel shows");
+            assert_eq!(floating_window(&h.layout(), "character").map(|w| w.rect), rect, "where it was");
+            // In Presentation Mode the shortcut still focuses the field, and the panel shows when the mode ends.
+            h.app.ui.screen_mode = 3;
+            assert_eq!(h.app.run("type.highlightTracking", json!({})).unwrap(), json!({"field": "tracking"}));
+            h.app.ui.screen_mode = 0;
+            assert!(visible(&h.app, "character"), "the panel stays in place");
+        }),
+        ("the dock collapses to icons and back", |h| {
+            assert!(!first_column_iconic(h));
+            h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+            h.frames(1);
+            assert!(first_column_iconic(h) && h.icon("properties").is_some());
+            h.app.run("window.collapseDock", json!({"collapsed": false})).unwrap();
+            h.frames(1);
+            assert!(!first_column_iconic(h) && h.tab("properties").is_some());
+        }),
+        ("float onto, above and below stack with a floating group", |h| {
+            h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+            h.app.run("window.panel.float", json!({"panel": "stroke", "onto": "Swatches"})).unwrap();
+            assert_eq!(group_of(&h.layout(), &"stroke".into()), vec!["swatches".to_string(), "stroke".into()], "a tab of its group");
+            h.app.run("window.panel.float", json!({"panel": "color", "below": "swatches"})).unwrap();
+            h.app.run("window.panel.float", json!({"panel": "gradient", "above": "swatches"})).unwrap();
+            let layout = h.layout();
+            let window = window_of(&layout, "swatches");
+            for panel in ["color", "gradient", "stroke"] {
+                assert!(window.contains(&panel.to_string()), "{panel} in the window: {window:?}");
+            }
+            assert_eq!(group_of(&layout, &"color".into()), vec!["color".to_string()], "a group of its own below");
+            assert_eq!(group_of(&layout, &"gradient".into()), vec!["gradient".to_string()]);
+            h.frames(1);
+            // The window floats at the theme's float size, where the strip of Swatches' group shows its front tab,
+            // Stroke, and lists Swatches in its overflow.
+            let (top, middle, bottom) = (h.tab("gradient").unwrap(), h.tab("stroke").unwrap(), h.tab("color").unwrap());
+            assert!(top.top() < middle.top() && middle.top() < bottom.top(), "gradient above, color below");
+            // `onto` names a floating group; a docked one is refused.
+            assert!(h.app.run("window.panel.float", json!({"panel": "stroke", "onto": "layers"})).is_err());
+        }),
+        ("float collapsed minimizes its window", |h| {
+            h.app.run("window.panel.float", json!({"panel": "swatches", "collapsed": true})).unwrap();
+            assert!(floating_window(&h.layout(), "swatches").is_some() && group_minimized(&h.layout(), "swatches"));
+            h.app.run("window.panel.float", json!({"panel": "swatches", "collapsed": false})).unwrap();
+            assert!(floating_window(&h.layout(), "swatches").is_some() && !group_minimized(&h.layout(), "swatches"));
+            let r = h.app.run("window.panel.collapse", json!({"panel": "Layers"})).unwrap();
+            assert_eq!((r["panel"].clone(), r["collapsed"].clone()), (json!("layers"), json!(true)), "a docked group minimizes too");
+        }),
+        ("dock column n docks a column at that place", |h| {
+            let before = end_columns(&h.layout()).len();
+            h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+            h.app.run("window.panel.float", json!({"panel": "color", "below": "swatches"})).unwrap();
+            h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
+            let layout = h.layout();
+            let columns = end_columns(&layout);
+            assert_eq!(columns.len(), before + 1);
+            let panels: Vec<&String> = columns[2].groups.iter().flat_map(|g| &g.panels).collect();
+            assert_eq!(panels, ["swatches", "color"], "the whole floating window, next to the icon column");
+            assert!(layout.floating.is_empty());
+            // `true` docks at the innermost place; without `group`, the panel leaves its group.
+            h.app.run("window.panel.dock", json!({"panel": "layers", "column": true})).unwrap();
+            let layout = h.layout();
+            let columns = end_columns(&layout);
+            assert_eq!(columns.len(), before + 2);
+            assert_eq!(columns.last().unwrap().groups[0].panels, vec!["layers".to_string()]);
+            assert_eq!(main_panels(&layout), ["properties", "libraries"]);
+        }),
+        ("dock icon puts a panel in the icon column", |h| {
+            h.app.run("window.panel.dock", json!({"panel": "layers", "icon": true})).unwrap();
+            let layout = h.layout();
+            assert!(in_iconic_column(&layout, "layers"));
+            assert!(!main_panels(&layout).contains(&"layers".to_string()));
+            assert_eq!(group_of(&layout, &"layers".into()), vec!["layers".to_string()], "a row of its own");
+        }),
+        ("a docked column moves to a later place and back", |h| {
+            h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
+            h.app.run("window.panel.dock", json!({"panel": "color", "column": 2})).unwrap();
+            assert_eq!(column_panels(&h.layout())[2..], [vec!["swatches".to_string()], vec!["color".to_string()]]);
+            h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 2})).unwrap();
+            assert_eq!(column_panels(&h.layout())[2..], [vec!["color".to_string()], vec!["swatches".to_string()]], "swatches moved inwards");
+            h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
+            assert_eq!(column_panels(&h.layout())[2..], [vec!["swatches".to_string()], vec!["color".to_string()]], "and back");
+            let before = h.layout();
+            h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
+            assert_eq!(h.layout(), before, "already there");
+        }),
+        ("column places and icon count from the icon column", |h| {
+            // A layout converted from an old dock split side by side, with the dock collapsed: two
+            // collapsed tree columns before the icon column. No command makes it, so it is set directly.
+            let mut layout = h.layout();
+            {
+                let columns = end_dock_mut(&mut layout).expect("the layout has an end dock");
+                let libraries = columns[0].groups[0].panels.pop().unwrap();
+                assert_eq!(libraries, "libraries");
+                columns.insert(1, Column::new(vec![Group::new(vec![libraries], 0)]).with_iconic(true));
+                columns[0].iconic = true;
+            }
+            assert!(layout.validate().is_ok());
+            h.set_layout(layout);
+            h.app.run("window.panel.dock", json!({"panel": "layers", "icon": true})).unwrap();
+            let columns = column_panels(&h.layout());
+            assert!(columns[2].contains(&"layers".to_string()), "{columns:?}");
+            h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
+            let columns = column_panels(&h.layout());
+            assert_eq!(columns[..2], [vec!["properties".to_string()], vec!["libraries".to_string()]]);
+            assert_eq!(columns[3], ["swatches"], "next to the icon column: {columns:?}");
+
+            // No icon column: `icon` makes one.
+            let mut layout = h.layout();
+            {
+                let columns = end_dock_mut(&mut layout).expect("the layout has an end dock");
+                columns.remove(2);
+            }
+            h.set_layout(layout);
+            assert_eq!(icon_column(end_columns(&h.layout())), None);
+            h.app.run("window.panel.dock", json!({"panel": "properties", "icon": true})).unwrap();
+            let layout = h.layout();
+            assert!(in_iconic_column(&layout, "properties"));
+            assert!(icon_column(end_columns(&layout)).is_none_or(|k| column_panels(&layout)[k].contains(&"properties".to_string())));
+        }),
+        ("F7 hides and restores the expanded Layers tab", |h| {
+            h.f7();
+            assert!(showing(&h.app.ui, "layers"), "the first press activates the tab");
+            h.f7();
+            assert!(!showing(&h.app.ui, "layers"), "a second press hides the active tab");
+            assert!(h.hidden("layers"));
+            h.f7();
+            assert!(showing(&h.app.ui, "layers"), "the next press restores it");
+            assert_eq!(main_panels(&h.layout()), ["properties", "layers", "libraries"]);
+
+            h.app.run("window.panel.collapse", json!({"panel": "layers", "collapsed": true})).unwrap();
+            let group_minimized = |h: &Harness| {
+                let layout = h.layout();
+                dock_columns(&layout).iter().flat_map(|c| &c.groups).find(|g| g.panels.contains(&"layers".to_string())).unwrap().minimized
+            };
+            assert!(group_minimized(h));
+            h.f7();
+            assert!(!group_minimized(h), "the first press expands a collapsed group");
+            h.f7();
+            assert!(!showing(&h.app.ui, "layers"), "the following press hides the expanded group");
+        }),
+        ("F7 activates a background tab before hiding it", |h| {
+            h.app.run("window.panel.move", json!({"panel": "layers", "anchor": "properties"})).unwrap();
+            h.app.run("window.panel.activate", json!({"panel": "properties"})).unwrap();
+            let before = group_of(&h.layout(), &"layers".into());
+            assert!(!showing(&h.app.ui, "layers"));
+            h.f7();
+            assert!(showing(&h.app.ui, "layers"));
+            h.f7();
+            assert!(group_hidden_all(h));
+            h.f7();
+            assert!(showing(&h.app.ui, "layers"));
+            assert_eq!(group_of(&h.layout(), &"layers".into()), before);
+        }),
+        ("F7 hides and restores the whole expanded group", |h| {
+            h.f7();
+            h.f7();
+            assert!(group_hidden_all(h));
+            h.f7();
+            assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers", "libraries"]);
+            assert!(showing(&h.app.ui, "layers"));
+            h.f7();
+            h.app.run("window.panel", json!({"panel": "properties", "toggle": true})).unwrap();
+            assert_eq!(group_of(&h.layout(), &"properties".into()), ["properties", "layers", "libraries"]);
+            assert!(showing(&h.app.ui, "properties"));
+        }),
+        ("a tool's panel request shows the panel and a second keeps it shown", |h| {
+            // A tool's request for the Transform panel (a double-click on a shape's corner widget) shows and
+            // selects it wherever it is: closed, floating, behind another tab, in an icon column or in a hidden dock.
+            let ask_twice = |h: &mut Harness, case: &str| {
+                for n in 1..=2 {
+                    crate::canvas::apply_requests(&mut h.app, Ok(vec![vectorcraft_engine::UiRequest::Panel("transform".into())]));
+                    h.frames(2);
+                    assert!(visible(&h.app, "transform"), "{case}: request {n}");
+                }
+            };
+            if h.layout().contains(&"transform".to_string()) {
+                h.app.run("window.panel.close", json!({"panel": "transform"})).unwrap();
+            }
+            assert!(!visible(&h.app, "transform"));
+            ask_twice(h, "closed");
+            h.app.run("window.panel.float", json!({"panel": "transform"})).unwrap();
+            h.frames(1);
+            ask_twice(h, "floating");
+            h.app.run("window.panel.move", json!({"panel": "transform", "anchor": "properties"})).unwrap();
+            h.app.run("window.panel.activate", json!({"panel": "properties"})).unwrap();
+            h.frames(1);
+            assert!(!visible(&h.app, "transform"));
+            ask_twice(h, "behind another tab");
+            h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+            h.frames(1);
+            assert!(in_iconic_column(&h.layout(), "transform"));
+            ask_twice(h, "in an icon column");
+            h.hide_panels(ChromeToggle::Panels);
+            ask_twice(h, "in a hidden dock");
+            assert!(panels_shown(&h.app), "the request ends the hide");
+        }),
+        ("F7 hides and restores a floating tab group", |h| {
+            h.app.run("window.panel.float", json!({"panel": "layers", "group": true})).unwrap();
+            h.app.run("window.panel.activate", json!({"panel": "layers"})).unwrap();
+            h.frames(1);
+            let before = h.layout();
+            let rect = floating_window(&before, "layers").unwrap().rect;
+            assert_eq!(group_of(&before, &"layers".into()), ["properties", "layers", "libraries"]);
+            h.f7();
+            assert!(floating_window(&h.layout(), "layers").is_none());
+            assert!(group_hidden_all(h));
+            h.f7();
+            assert_eq!(floating_window(&h.layout(), "layers").unwrap().rect, rect);
+            assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers", "libraries"]);
+            assert!(showing(&h.app.ui, "layers"));
+        }),
+        ("F7 toggles a multi-tab icon flyout", |h| {
+            h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+            h.frames(1);
+            assert!(in_iconic_column(&h.layout(), "layers"));
+            assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers", "libraries"]);
+            h.f7();
+            assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"));
+            h.f7();
+            assert_eq!(h.app.ui.open_panel, None);
+            assert!(in_iconic_column(&h.layout(), "layers"));
+            assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers", "libraries"]);
+        }),
+        ("panel function keys toggle icon flyouts and floating groups", |h| {
+            h.press(egui::Key::F5, egui::Modifiers::NONE);
+            assert_eq!(h.app.ui.open_panel.as_deref(), Some("brushes"));
+            h.press(egui::Key::F5, egui::Modifiers::NONE);
+            assert_eq!(h.app.ui.open_panel, None);
+            h.press(egui::Key::F5, egui::Modifiers::NONE);
+            assert_eq!(h.app.ui.open_panel.as_deref(), Some("brushes"));
+
+            h.app.run("window.panel.float", json!({"panel": "layers"})).unwrap();
+            h.frames(1);
+            let rect = floating_window(&h.layout(), "layers").unwrap().rect;
+            h.f7();
+            assert!(floating_window(&h.layout(), "layers").is_none());
+            h.f7();
+            assert_eq!(floating_window(&h.layout(), "layers").unwrap().rect, rect);
+            h.app.run("window.panel.dock", json!({"panel": "layers"})).unwrap();
+            h.f7();
+            assert!(!showing(&h.app.ui, "layers"), "the expanded dock also toggles");
+        }),
+        ("Window > Layers from a Tab-hidden dock reveals the named front tab", |h| {
+            // Choosing it shows the dock with Layers where it was instead of closing the tab.
+            let item = window_layers();
+            h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+            assert_eq!(checked(h, &item), Some(true));
+            let before = h.layout();
+            h.hide_panels(ChromeToggle::Panels);
+            assert_eq!(checked(h, &item), Some(false), "no check mark while Tab hides the panels");
+            h.app.run("window.panel", item.clone()).unwrap();
+            h.frames(2);
+            assert!(panels_shown(&h.app) && visible(&h.app, "layers"), "Layers shows");
+            assert_eq!(h.layout(), before, "in its place");
+            assert_eq!(checked(h, &item), Some(true));
+            h.app.run("window.panel", item.clone()).unwrap();
+            assert!(!h.layout().contains(&"layers".to_string()), "a visible panel closes");
+            assert!(h.layout().contains(&"properties".to_string()), "only the panel named");
+            assert_eq!(checked(h, &item), Some(false));
+        }),
+        ("Window > Layers from a Shift+Tab-hidden floating window reveals it", |h| {
+            let item = window_layers();
+            h.app.run("window.panel.float", json!({"panel": "layers"})).unwrap();
+            h.frames(1);
+            let rect = floating_window(&h.layout(), "layers").map(|w| w.rect);
+            assert!(rect.is_some());
+            for params in [item.clone(), json!({"panel": "layers"})] {
+                h.hide_panels(ChromeToggle::PanelsKeepTools);
+                assert_eq!(checked(h, &item), Some(false), "{params}: no check mark while Shift+Tab hides the panels");
+                h.app.run("window.panel", params.clone()).unwrap();
+                h.frames(2);
+                assert!(panels_shown(&h.app) && visible(&h.app, "layers"), "{params}: Layers shows");
+                assert_eq!(floating_window(&h.layout(), "layers").map(|w| w.rect), rect, "{params}: where it was");
+            }
+        }),
+        ("Window > Layers with a hidden iconic or closed panel", |h| {
+            let item = window_layers();
+            h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+            h.app.run("window.panel", item.clone()).unwrap();
+            assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"));
+            assert_eq!(checked(h, &item), Some(true));
+            h.hide_panels(ChromeToggle::Panels);
+            assert_eq!(checked(h, &item), Some(false), "no check mark with the dock hidden");
+            h.app.run("window.panel", item.clone()).unwrap();
+            h.frames(2);
+            assert!(panels_shown(&h.app), "the dock shows");
+            assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "the flyout stays open");
+            assert_eq!(checked(h, &item), Some(true));
+            h.app.run("window.panel", item.clone()).unwrap();
+            assert_eq!(h.app.ui.open_panel, None, "a visible flyout puts away");
+
+            *h = Harness::new();
+            let libraries = json!({"panel": "libraries", "toggle": true});
+            h.app.run("window.panel.close", json!({"panel": "libraries"})).unwrap();
+            h.app.run("window.panel.activate", json!({"panel": "properties"})).unwrap();
+            h.hide_panels(ChromeToggle::Panels);
+            assert_eq!((checked(h, &libraries), checked(h, &item)), (Some(false), Some(false)));
+            h.app.run("window.panel", libraries.clone()).unwrap();
+            h.frames(2);
+            assert!(panels_shown(&h.app) && visible(&h.app, "libraries"), "a closed panel comes back");
+            h.app.run("window.panel", item.clone()).unwrap();
+            assert!(visible(&h.app, "layers") && !visible(&h.app, "properties"), "a background tab comes to the front");
+            assert_eq!((checked(h, &libraries), checked(h, &item)), (Some(false), Some(true)), "the tab in front is checked");
+        }),
+        ("F7 from a Tab-hidden dock reveals the named group", |h| {
+            h.f7();
+            assert!(visible(&h.app, "layers"));
+            let before = h.layout();
+            h.hide_panels(ChromeToggle::Panels);
+            h.f7();
+            h.frames(2);
+            assert!(panels_shown(&h.app) && visible(&h.app, "layers"), "F7 shows the hidden group");
+            assert_eq!(h.layout(), before);
+            h.f7();
+            assert!(group_hidden_all(h), "the next press hides the group");
+        }),
+    ];
+    for (name, case) in cases {
+        eprintln!("case: {name}");
+        case(&mut Harness::new());
     }
 }
 
-/// Footer controls stay at the resized panel's bottom, including empty or short lists.
-/// The same shared footer is used by the other icon panels and library windows.
 #[test]
-fn expanded_panel_footers_stay_at_the_bottom_with_short_and_long_lists() {
-    for (panel, label, artboards) in [
-        ("artboards", "New Artboard", 1),
-        ("artboards", "New Artboard", 30),
-        ("brushes", "New Brush", 1),
-        ("swatches", "New Swatch", 1),
-        ("symbols", "New Symbol", 1),
-        ("graphicStyles", "New Graphic Style (Alt-click to name it)", 1),
-        ("appearance", "Add New Stroke", 1),
-        ("charStyles", "Create New Character Style", 1),
-        ("paraStyles", "Create New Paragraph Style", 1),
-        ("colorGuide", "Save color group to Swatch panel", 1),
-        ("links", "Show Link Info", 1),
-        ("actions", "Create New Action", 1),
-        ("variables", "Capture Data Set", 1),
-        ("assetExport", "Export for Screens…", 1),
-        ("cssProperties", "Generate CSS: the whole document's CSS while nothing is selected", 1),
-        ("svgInteractivity", "Link JavaScript Files…", 1),
-        ("colorThemes", "Add to Swatches", 1),
-        ("glyphs", "Zoom In", 1),
-    ] {
-        let mut h = Harness::new();
-        h.ctx.enable_accesskit();
-        for _ in 1..artboards {
-            h.app.run("artboard.new", json!({})).unwrap();
-        }
-        h.app.run("window.panel.dock", json!({"panel":panel,"icon":true})).unwrap();
-        let mut layout = h.layout();
-        layout.apply(Action::ResizeGroup { panel: panel.into(), height: Some(540.0) }).unwrap();
-        layout.apply(Action::ResizeFlyoutWidth { panel: panel.into(), width: Some(420.0) }).unwrap();
-        h.app.ui.docking = Some(layout);
-        h.app.ui.open_panel = Some(panel.into());
-        for _ in 0..5 {
-            h.frame(vec![]);
-        }
-        let bottom = h.ctx.read_response(area_id().with("flyout").with("resize-bottom")).unwrap().rect.bottom();
-        let control = h
-            .nodes
-            .iter()
-            .find(|(_, node)| node.label() == Some(label))
-            .and_then(|(_, node)| node.bounds())
-            .unwrap_or_else(|| panic!("missing {label} in {panel}"));
-        assert!((control.y1 as f32 - (bottom - 10.0)).abs() < 2.0, "{panel}/{artboards}: footer {control:?}, bottom {bottom}");
-        if panel == "artboards" && artboards == 1 {
-            let at = pos2(((control.x0 + control.x1) * 0.5) as f32, ((control.y0 + control.y1) * 0.5) as f32);
-            h.click(at);
-            assert_eq!(h.app.session.active().unwrap().doc.artboards.len(), 2, "the pinned New button works");
-        }
+fn window_panels_peek_rejects_what_it_cannot_show_and_changes_nothing() {
+    let mut h = Harness::new();
+    assert_eq!(h.app.run("window.panels.peek", json!({"side": "right"})).unwrap_err(), "the panels are not hidden");
+    h.hide_panels(ChromeToggle::Panels);
+    for side in [json!("up"), json!(1), json!(true), json!("Right")] {
+        assert_eq!(h.app.run("window.panels.peek", json!({"side": side})).unwrap_err(), "`side` must be left, right or null", "{side}");
     }
-}
-
-#[test]
-fn a_tab_dragged_out_floats_and_comes_back_where_it_was_after_its_window_closes() {
-    let mut h = Harness::new();
-    let tab = h.tab("layers").unwrap();
-    let canvas = h.app.canvas_rect.unwrap();
-    h.drag(tab.center(), canvas.center());
-    let layout = h.layout();
-    let window = floating_window(&layout, "layers").expect("Layers floats");
-    assert_eq!(window_panels(window), ["layers"]);
-    let rect = window.rect;
-    assert_eq!(main_panels(&layout), ["properties", "libraries"]);
-    let close = h.hit(&Hit::Close("layers".into())).expect("the floating window has a close button");
-    h.click(close.center());
-    assert!(!h.layout().contains(&"layers".to_string()), "× hides its panels");
-    assert!(h.app.ui.docking_hidden.contains_key("layers"));
-    h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
-    h.frame(vec![]);
-    let layout = h.layout();
-    let window = floating_window(&layout, "layers").expect("Window › Layers brings it back where it was");
-    assert_eq!(window.rect, rect);
-    assert!(h.tab("layers").is_some());
-}
-
-#[test]
-fn thumbnail_work_is_needed_only_while_layers_or_links_can_be_seen() {
-    let mut h = Harness::new();
-    h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
-    assert!(thumbnail_panel_showing(&h.app.ui, &h.ctx));
-    h.app.ui.dock = false;
-    assert!(!thumbnail_panel_showing(&h.app.ui, &h.ctx), "Tab hides every panel");
-    h.app.ui.dock = true;
+    assert_eq!(h.app.run("window.panels.peek", json!({"side": "left"})).unwrap_err(), "no panels are docked on the left side");
+    assert_eq!(h.app.run("window.panels.peek", json!({})).unwrap(), Value::Null, "nothing to hide");
+    h.frames(2);
+    assert!(h.tab("properties").is_none() && !panels_shown(&h.app), "the refusals changed nothing");
+    assert_eq!(h.app.run("window.panels.peek", json!({"side": "right"})).unwrap(), json!("right"));
+    assert_eq!(h.app.run("window.panels.peek", json!({"side": null})).unwrap(), Value::Null);
     h.app.ui.screen_mode = 3;
-    assert!(!thumbnail_panel_showing(&h.app.ui, &h.ctx), "presentation mode hides panels");
+    assert_eq!(h.app.run("window.panels.peek", json!({"side": "right"})).unwrap_err(), "panels can't be shown in Presentation Mode");
     h.app.ui.screen_mode = 0;
-    h.app.run("window.panel.float", json!({"panel": "layers"})).unwrap();
-    assert!(thumbnail_panel_showing(&h.app.ui, &h.ctx), "a floating Layers panel still needs thumbnails");
-    h.app.run("window.panel", json!({"panel": "layers", "toggle": true})).unwrap();
-    assert!(!thumbnail_panel_showing(&h.app.ui, &h.ctx));
-    h.app.run("window.panel", json!({"panel": "links"})).unwrap();
-    h.frame(vec![]);
-    assert!(thumbnail_panel_showing(&h.app.ui, &h.ctx), "the Links flyout also uses row thumbnails");
 }
 
 #[test]
-fn a_collapsed_dock_uses_the_flyouts_active_tab_for_thumbnail_work() {
-    let mut h = Harness::new();
-    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
-    // A customized layout keeps the group's active tab independent of the icon that opened it.
-    h.app.ui.docking = Some(layout_of(&h.app.ui));
-    h.app.run("window.panel", json!({"panel": "properties"})).unwrap();
-    h.frame(vec![]);
-    assert!(!thumbnail_panel_showing(&h.app.ui, &h.ctx), "Properties does not use row thumbnails");
-    // A tab press emits Activate without revealing a different flyout anchor.
-    gesture(&mut h.app, Action::Activate { panel: "layers".into() }).unwrap();
-    h.frame(vec![]);
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("properties"), "the flyout is still named for its opening icon");
-    assert!(thumbnail_panel_showing(&h.app.ui, &h.ctx), "the active Layers tab keeps thumbnail jobs");
-    gesture(&mut h.app, Action::Activate { panel: "properties".into() }).unwrap();
-    h.frame(vec![]);
-    assert!(!thumbnail_panel_showing(&h.app.ui, &h.ctx), "returning to Properties drops hidden Layers jobs");
-    h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
-    h.frame(vec![]);
-    assert!(thumbnail_panel_showing(&h.app.ui, &h.ctx));
-    gesture(&mut h.app, Action::Activate { panel: "properties".into() }).unwrap();
-    h.frame(vec![]);
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"));
-    assert!(!thumbnail_panel_showing(&h.app.ui, &h.ctx), "a Properties tab under the Layers icon does not need thumbnails");
-}
-
-/// A Character field shortcut with the Character panel in front of its floating window brings
-/// that window forward and leaves the panel showing.
-#[test]
-fn a_character_field_shortcut_brings_the_floating_character_panel_forward() {
-    let mut h = Harness::new();
-    let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX"})).unwrap()["id"].clone();
-    h.app.run("select.set", json!({"ids": [id]})).unwrap();
-    h.app.run("window.panel.float", json!({"panel": "character"})).unwrap();
-    h.frame(vec![]);
-    assert!(showing(&h.app.ui, "character"));
-    assert_eq!(h.app.dock_rt.raise, None);
-    for command in ["type.highlightKerning", "type.highlightTracking", "type.highlightFontName"] {
-        h.app.run(command, json!({})).unwrap();
-        assert_eq!(h.app.dock_rt.raise.as_deref(), Some("character"), "{command}");
-        h.frame(vec![]);
-        assert!(showing(&h.app.ui, "character"), "{command} leaves the panel showing");
-    }
-}
-
-#[test]
-fn the_dock_collapses_to_icons_and_back() {
-    let mut h = Harness::new();
-    let collapse = h.hit(&Hit::Collapse("properties".into())).expect("the main column's double arrow");
-    h.click(collapse.center());
-    assert!(dock_collapsed(&h.app.ui) && h.app.ui.dock_collapsed);
-    assert!(h.app.ui.docking.is_none(), "collapsing keeps the workspace's default layout");
-    assert!(h.tab("properties").is_none() && h.hit(&Hit::Icon("properties".into())).is_some());
-    assert!(h.app.run("window.collapseDock", json!({"collapsed": false})).is_ok());
-    h.frame(vec![]);
-    assert!(!dock_collapsed(&h.app.ui));
-    assert!(h.tab("properties").is_some());
-}
-
-#[test]
-fn tab_hides_the_panels_and_the_canvas_keeps_drawing() {
-    let mut h = Harness::new();
-    let narrow = h.app.canvas_rect.unwrap();
-    h.app.run("window.dock", json!({})).unwrap();
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert!(h.tab("properties").is_none() && h.hit(&Hit::Icon("swatches".into())).is_none());
-    let wide = h.app.canvas_rect.expect("the canvas still draws");
-    assert!(wide.width() > narrow.width(), "the canvas takes the panels' room");
-    h.app.run("window.dock", json!({})).unwrap();
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert!(h.tab("properties").is_some());
-}
-
-#[test]
-fn switching_workspace_during_a_tab_drag_keeps_the_new_workspace_layout() {
-    let mut h = Harness::new();
-    let tab = h.tab("layers").unwrap();
-    let canvas = h.app.canvas_rect.unwrap();
-    h.press_and_move(tab.center(), canvas.center());
-    h.app.run("window.workspace", json!({"name": "Layout"})).unwrap();
-    h.frame(vec![Event::PointerMoved(canvas.center())]);
-    h.frame(vec![button(canvas.center(), false)]);
-    h.frame(vec![]);
-    assert!(h.app.ui.docking.is_none(), "the drag ended with the switch");
-    assert!(h.layout().floating.is_empty());
-    assert_eq!(main_panels(&h.layout()), ["properties", "layers", "libraries"]);
-}
-
-#[test]
-fn the_tools_panel_floats_by_its_title_bar_and_docks_on_the_left_edge() {
-    let mut h = Harness::new();
-    let zone = docked_tools(&h);
-    let title = zone.min + vec2(20.0, 12.0);
-    h.drag(title, pos2(600.0, 400.0));
-    let [x, y] = h.app.ui.toolbar_pos.expect("the Tools panel floats");
-    assert!((300.0..700.0).contains(&x) && (250.0..450.0).contains(&y), "{x} {y}");
-    let title = pos2(x + 20.0, y + 7.0);
-    h.drag(title, zone.center());
-    assert_eq!(h.app.ui.toolbar_pos, None, "dropped on the left edge, it docks");
-}
-
-/// The Tools panel also docks on the right, left of the panels: dropped on the window's right edge
-/// it stands between the canvas and the panels, its flyouts open toward the canvas, the side is
-/// kept with the preferences, and it drags back to the left edge.
-#[test]
-fn the_tools_panel_docks_on_the_right_left_of_the_panels() {
-    let mut h = Harness::new();
-    let zone = docked_tools(&h);
-    h.drag(zone.min + vec2(20.0, 12.0), pos2(600.0, 400.0));
-    let [x, y] = h.app.ui.toolbar_pos.expect("the Tools panel floats");
-    h.drag(pos2(x + 20.0, y + 7.0), pos2(SCREEN.right() - 10.0, 500.0));
-    assert_eq!((h.app.ui.toolbar_pos, h.app.ui.toolbar_right), (None, true), "dropped on the right edge, it docks on the right");
-    settle(&mut h);
-    let bar = docked_tools(&h);
-    let canvas = h.app.canvas_rect.expect("the canvas");
-    let layers = h.tab("layers").expect("the Layers panel, docked right");
-    assert!(canvas.right() <= bar.left() + 1.0 && bar.right() <= layers.left() + 1.0, "canvas {canvas:?}, Tools {bar:?}, Layers {layers:?}");
-    assert!(SCREEN.right() - bar.right() > 100.0, "the panels keep the window's right edge: {bar:?}");
-    // Its flyouts and drawer open toward the canvas, not over the panels.
-    let room = crate::toolbar::room(&h.app, &h.ctx);
-    assert!(room.right() <= bar.right() + 0.5, "{room:?}");
-    let left = crate::toolbar::beside(bar, 160.0, 8.0, room);
-    assert!(left + 160.0 <= bar.left() - 7.0, "left of the toolbar: {left}");
-    let prefs: crate::state::UiState = serde_json::from_slice(&serde_json::to_vec(&h.app.ui).unwrap()).unwrap();
-    assert!(prefs.toolbar_right, "kept with the preferences");
-    // Dragged back to the window's left edge, it docks there again.
-    h.drag(bar.min + vec2(20.0, 12.0), pos2(600.0, 400.0));
-    let [x, y] = h.app.ui.toolbar_pos.expect("floats again");
-    h.drag(pos2(x + 20.0, y + 7.0), pos2(12.0, 500.0));
-    assert_eq!((h.app.ui.toolbar_pos, h.app.ui.toolbar_right), (None, false));
-    settle(&mut h);
-    assert!(docked_tools(&h).left() < 10.0, "at the window's left edge again");
-    // Agents: window.panel.dock takes the side (left/right, or Start/End as panels do).
-    let r = h.app.run("window.panel.dock", json!({"panel": "tools", "side": "End"})).unwrap();
-    assert_eq!((r["side"].as_str(), h.app.ui.toolbar_right), (Some("right"), true));
-    h.app.run("window.panel.float", json!({"panel": "tools"})).unwrap();
-    assert_eq!(h.app.run("window.panel.dock", json!({"panel": "tools"})).unwrap()["side"], "right", "back on the side it docked at last");
-    assert!(h.app.run("window.panel.dock", json!({"panel": "tools", "side": "top"})).is_err());
-    // A side that isn't text is an error too, not the last side: it leaves Tools where it is.
-    h.app.run("window.panel.float", json!({"panel": "tools"})).unwrap();
-    for side in [json!(5), json!(true), json!(["left"])] {
-        assert!(h.app.run("window.panel.dock", json!({"panel": "tools", "side": side})).is_err(), "{side}");
-        assert!(h.app.ui.toolbar_pos.is_some(), "still floating after side {side}");
-    }
-    assert_eq!(h.app.run("window.panel.dock", json!({"panel": "tools", "side": null})).unwrap()["side"], "right", "null: the last side");
-}
-
-/// The docked Tools panel as last drawn.
-fn docked_tools(h: &Harness) -> Rect {
-    h.ctx.data(|d| d.get_temp::<Rect>(crate::toolbar::docked_rect_id())).expect("the docked Tools panel")
-}
-
-fn settle(h: &mut Harness) {
-    for _ in 0..3 {
-        h.frame(vec![]);
-    }
-}
-
-fn keep_tools_beside_canvas(h: &mut Harness, on: bool) {
-    assert_eq!(h.app.run("window.toolsBesideCanvas", json!({"on": on})).unwrap(), json!(on));
-    settle(h);
-}
-
-/// Where docked Tools sits with a left-side dock: `Some(true)` between the dock and the canvas,
-/// `Some(false)` at the window's edge outside the dock.
-fn tools_place(h: &Harness) -> Option<bool> {
-    let tools = docked_tools(h);
-    let layers = h.tab("layers")?;
-    let canvas = h.app.canvas_rect?;
-    if layers.right() <= tools.left() && tools.right() <= canvas.left() && canvas.left() - tools.right() < 40.0 {
-        Some(true)
-    } else if tools.left() < 10.0 && tools.right() <= layers.left() {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// Off by default: docked Tools stays at the window's edge, outside a left-side dock, and the
-/// setting moves it between the dock and the canvas and back.
-#[test]
-fn docked_tools_keep_the_window_edge_unless_kept_beside_the_canvas() {
-    let mut h = Harness::new();
-    assert!(!h.app.ui.tools_beside_canvas);
-    assert_eq!(crate::menus::checked(&h.app, "window.toolsBesideCanvas", &json!({})), Some(false));
-    h.app.run("window.panel.dock", json!({"panel": "layers", "side": "Start"})).unwrap();
-    settle(&mut h);
-    assert_eq!(tools_place(&h), Some(false), "Tools, then the left dock, then the canvas");
-    assert_eq!(crate::toolbar::docked_width(&h.app.ui), 0.0, "the canvas reserves no room for Tools");
-    keep_tools_beside_canvas(&mut h, true);
-    assert_eq!(crate::menus::checked(&h.app, "window.toolsBesideCanvas", &json!({})), Some(true));
-    assert_eq!(tools_place(&h), Some(true), "the left dock, then Tools, then the canvas");
-    keep_tools_beside_canvas(&mut h, false);
-    assert_eq!(tools_place(&h), Some(false), "back at the window's edge");
-}
-
-#[test]
-fn keep_tools_beside_the_canvas_toggles_and_rejects_a_value_that_is_not_true_or_false() {
-    let mut h = Harness::new();
-    assert_eq!(h.app.run("window.toolsBesideCanvas", json!({})).unwrap(), json!(true));
-    assert_eq!(h.app.run("window.toolsBesideCanvas", json!({})).unwrap(), json!(false));
-    assert!(h.app.run("window.toolsBesideCanvas", json!({"on": "yes"})).is_err());
-    assert!(!h.app.ui.tools_beside_canvas, "a bad value changes nothing");
-}
-
-/// Off, only the window's edge docks a floating Tools panel; on, the canvas's edge does too, and
-/// both dock it beside the canvas.
-#[test]
-fn tools_redock_at_the_targets_of_the_chosen_placement() {
-    for beside in [false, true] {
-        let mut h = Harness::new();
-        keep_tools_beside_canvas(&mut h, beside);
-        h.app.run("window.panel.dock", json!({"panel": "layers", "side": "Start"})).unwrap();
-        for at_window_edge in [false, true] {
-            h.app.run("window.panel.float", json!({"panel": "tools", "x": 600, "y": 300})).unwrap();
-            settle(&mut h);
-            let canvas = h.app.canvas_rect.unwrap();
-            let canvas_edge = h.ctx.data(|d| d.get_temp::<Rect>(crate::tools_float::tools_zone_id()));
-            assert_eq!(canvas_edge.is_some(), beside, "a canvas-edge target only while kept beside the canvas");
-            let canvas_edge = canvas_edge.map_or(pos2(canvas.left() + 12.0, canvas.center().y), |r| r.center());
-            let target = if at_window_edge { pos2(12.0, canvas.center().y) } else { canvas_edge };
-            h.drag(pos2(620.0, 307.0), target);
-            if !beside && !at_window_edge {
-                assert!(h.app.ui.toolbar_pos.is_some(), "the canvas's edge does not dock Tools while the setting is off");
-                continue;
-            }
-            assert_eq!(h.app.ui.toolbar_pos, None, "beside: {beside}, at the window edge: {at_window_edge}");
-            settle(&mut h);
-            assert_eq!(tools_place(&h), Some(beside), "beside: {beside}, at the window edge: {at_window_edge}");
-        }
-    }
-}
-
-/// Turning the setting off while Tools floats forgets the canvas-edge target, and turning it on
-/// leaves a floating Tools panel floating.
-#[test]
-fn toggling_while_tools_floats_keeps_it_floating_and_drops_the_canvas_target() {
-    let mut h = Harness::new();
-    h.app.run("window.panel.dock", json!({"panel": "layers", "side": "Start"})).unwrap();
-    keep_tools_beside_canvas(&mut h, true);
-    h.app.run("window.panel.float", json!({"panel": "tools", "x": 600, "y": 300})).unwrap();
-    settle(&mut h);
-    let zone = h.ctx.data(|d| d.get_temp::<Rect>(crate::tools_float::tools_zone_id())).expect("the canvas-edge target");
-    keep_tools_beside_canvas(&mut h, false);
-    assert!(h.app.ui.toolbar_pos.is_some(), "turning it off leaves Tools floating");
-    assert!(h.ctx.data(|d| d.get_temp::<Rect>(crate::tools_float::tools_zone_id())).is_none(), "the canvas-edge target is gone");
-    h.drag(pos2(620.0, 307.0), zone.center());
-    assert!(h.app.ui.toolbar_pos.is_some(), "the old canvas-edge strip docks nothing");
-    let [x, y] = h.app.ui.toolbar_pos.unwrap();
-    keep_tools_beside_canvas(&mut h, true);
-    assert_eq!(h.app.ui.toolbar_pos, Some([x, y]), "turning it on leaves Tools floating where it was");
-    keep_tools_beside_canvas(&mut h, false);
-    h.drag(pos2(x + 20.0, y + 7.0), pos2(12.0, zone.center().y));
-    assert_eq!(h.app.ui.toolbar_pos, None);
-    settle(&mut h);
-    assert_eq!(tools_place(&h), Some(false));
-}
-
-/// The setting is kept with a workspace; state and workspaces saved without it keep Tools at the
-/// window's edge.
-#[test]
-fn keep_tools_beside_the_canvas_is_saved_and_off_in_state_saved_without_it() {
-    let mut saved = serde_json::to_value(crate::state::UiState { tools_beside_canvas: true, ..Default::default() }).unwrap();
-    assert_eq!(saved["tools_beside_canvas"], json!(true));
-    let reloaded: crate::state::UiState = serde_json::from_value(saved.clone()).unwrap();
-    assert!(reloaded.tools_beside_canvas);
-    saved.as_object_mut().unwrap().remove("tools_beside_canvas");
-    let old: crate::state::UiState = serde_json::from_value(saved).unwrap();
-    assert!(!old.tools_beside_canvas && old.toolbar_pos.is_none(), "older state docks Tools at the window's edge");
-
-    let mut h = Harness::new();
-    h.app.run("window.panel.dock", json!({"panel": "layers", "side": "Start"})).unwrap();
-    keep_tools_beside_canvas(&mut h, true);
-    let mut workspace = serde_json::to_value(crate::workspaces::capture(&h.app.ui, "Mine")).unwrap();
-    assert_eq!(workspace["toolsBesideCanvas"], json!(true));
-    workspace.as_object_mut().unwrap().remove("toolsBesideCanvas");
-    let old: crate::workspaces::Workspace = serde_json::from_value(workspace).unwrap();
-    assert!(!old.tools_beside_canvas, "a workspace saved without it docks Tools at the window's edge");
-
-    h.app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
-    h.app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
-    settle(&mut h);
-    assert!(!h.app.ui.tools_beside_canvas, "built-in workspaces keep Tools at the window's edge");
-    h.app.run("window.workspace", json!({"name": "Mine"})).unwrap();
-    settle(&mut h);
-    assert!(h.app.ui.tools_beside_canvas);
-    assert_eq!(tools_place(&h), Some(true), "the saved workspace brings Tools back beside the canvas");
-}
-
-#[test]
-fn tools_follow_left_panels_when_resized_hidden_and_restored() {
-    for (beside, double) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut h = Harness::new();
-        keep_tools_beside_canvas(&mut h, beside);
-        h.app.run("window.panel.dock", json!({"panel": "layers", "side": "Start"})).unwrap();
-        gesture(&mut h.app, Action::ResizeColumn { panel: "layers".into(), width: 430.0 }).unwrap();
-        h.app.ui.toolbar_double = double;
-        let width = if double { 80.0 } else { 48.0 };
-        for hidden in [false, true, false] {
-            if hidden == h.app.ui.dock {
-                h.app.run("window.panels", json!({})).unwrap();
-            }
-            settle(&mut h);
-            let tools = docked_tools(&h);
-            assert!((tools.width() - (width + 6.0)).abs() < 1.0, "{} columns: {tools:?}", if double { 2 } else { 1 });
-            if hidden {
-                assert!(h.tab("layers").is_none());
-                assert!(tools.left() < 10.0);
-            } else {
-                assert_eq!(tools_place(&h), Some(beside), "beside: {beside}, double: {double}");
-                assert!(h.tab("layers").unwrap().width() > 0.0);
-            }
-            let canvas = h.app.canvas_rect.unwrap();
-            assert!(canvas.left() - tools.left() >= width, "Tools has its own room: {tools:?}, {canvas:?}");
-            assert!(canvas.width() > 200.0);
-        }
-    }
-}
-
-/// A layout with panels above or below the canvas: the full-height strip along the window's left
-/// edge docks Tools in both placements; off, Tools runs the window's height beside those panels,
-/// and on, it stays in the canvas's row.
-#[test]
-fn tools_redock_at_window_edge_above_and_below_canvas() {
-    for (beside, above) in [(false, true), (false, false), (true, true), (true, false)] {
-        let mut h = Harness::new();
-        keep_tools_beside_canvas(&mut h, beside);
-        let tabs = |panel: &str| Box::new(Node::Tabs { panels: vec![panel.to_string()], active: 0 });
-        h.app.ui.docking = Some(Layout {
-            root: Some(Node::Split {
-                axis: craft_ui::layout::SplitAxis::Vertical,
-                size: craft_ui::layout::SplitSize::FixedFirst(180.0),
-                first: tabs("layers"),
-                second: Box::new(Node::Split {
-                    axis: craft_ui::layout::SplitAxis::Vertical,
-                    size: craft_ui::layout::SplitSize::FixedSecond(180.0),
-                    first: tabs(CANVAS),
-                    second: tabs("properties"),
-                }),
-            }),
-            floating: vec![],
-        });
-        assert!(valid(&h.layout()));
-        h.app.run("window.panel.float", json!({"panel": "tools", "x": 600, "y": 300})).unwrap();
-        for _ in 0..3 {
-            h.frame(vec![]);
-        }
-        let panel = h.tab(if above { "layers" } else { "properties" }).unwrap();
-        let canvas = h.app.canvas_rect.unwrap();
-        assert!(panel.center().y < canvas.top() || panel.center().y > canvas.bottom());
-        h.drag(pos2(620.0, 307.0), pos2(12.0, panel.center().y));
-        assert_eq!(h.app.ui.toolbar_pos, None, "window-edge drop, beside: {beside}, above the canvas: {above}");
-        settle(&mut h);
-        let tools = docked_tools(&h);
-        let panel = h.tab(if above { "layers" } else { "properties" }).unwrap();
-        assert!(tools.left() < 10.0 && tools.right() <= panel.left() + 60.0, "{tools:?}");
-        match (beside, above) {
-            (false, true) => assert!(tools.top() <= panel.top(), "Tools runs past the panel above: {tools:?}, {panel:?}"),
-            (false, false) => assert!(tools.bottom() >= panel.bottom(), "Tools runs past the panel below: {tools:?}, {panel:?}"),
-            (true, true) => assert!(tools.top() >= panel.bottom(), "Tools stays below the panel above: {tools:?}, {panel:?}"),
-            (true, false) => assert!(tools.bottom() <= panel.top(), "Tools stays above the panel below: {tools:?}, {panel:?}"),
-        }
-    }
-}
-
-#[test]
-#[ignore = "manual visual check; set LEFT_TOOLS_SCREENSHOTS to an existing harness directory"]
-fn capture_tools_beside_left_panels() {
-    let dir = std::path::PathBuf::from(std::env::var_os("LEFT_TOOLS_SCREENSHOTS").unwrap());
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.run("window.toolsBesideCanvas", json!({"on": true})).unwrap();
-    app.run("window.panel.dock", json!({"panel": "layers", "side": "Start"})).unwrap();
-    let mut h = egui_kittest::Harness::builder()
-        .with_size(vec2(1200.0, 800.0))
-        .with_accessibility_check(false)
-        .wgpu()
-        .build_ui_state(|ui, app: &mut VectorcraftApp| app.ui(ui), app);
-    h.run_steps(6);
-    h.render().unwrap().save(dir.join("tools-inside-left-dock.png")).unwrap();
-    h.state_mut().ui.toolbar_double = true;
-    h.run_steps(3);
-    h.render().unwrap().save(dir.join("tools-inside-left-dock-double.png")).unwrap();
+fn edge_panels_are_the_docked_panels_on_each_side_of_the_canvas() {
+    let layout = default_workspace(&[]).layout().clone();
+    let right = peek::edge_panels(&layout, peek::Edge::Right);
+    assert!(right.contains(&"properties".to_string()) && right.contains(&"swatches".to_string()));
+    assert!(!right.contains(&CANVAS.to_string()));
+    assert!(peek::edge_panels(&layout, peek::Edge::Left).is_empty());
+    let mirrored = Layout::new(
+        Some(Node::split(Axis::X, SplitSize::FixedFirst(310.0), Node::tabs(vec!["layers".to_string()], 0), Node::tabs(vec![CANVAS.to_string()], 0))),
+        Vec::new(),
+    );
+    assert_eq!(peek::edge_panels(&mirrored, peek::Edge::Left), ["layers"]);
+    assert!(peek::edge_panels(&mirrored, peek::Edge::Right).is_empty());
 }
 
 #[test]
@@ -704,146 +696,6 @@ fn a_library_panel_opens_renames_and_closes() {
     h.app.run("window.panel.close", json!({"panel": web})).unwrap();
     h.frame(vec![]);
     assert!(!h.layout().contains(&web));
-}
-
-/// The floating window holding `panel`, by its panels.
-fn window_of(layout: &Layout<String>, panel: &str) -> Vec<String> {
-    floating_window(layout, panel).map(window_panels).unwrap_or_default()
-}
-
-#[test]
-fn float_onto_above_and_below_stack_with_a_floating_group() {
-    let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
-    h.app.run("window.panel.float", json!({"panel": "stroke", "onto": "Swatches"})).unwrap();
-    let layout = h.layout();
-    assert_eq!(group_of(&layout, &"stroke".into()), vec!["swatches".to_string(), "stroke".into()], "a tab of its group");
-
-    h.app.run("window.panel.float", json!({"panel": "color", "below": "swatches"})).unwrap();
-    h.app.run("window.panel.float", json!({"panel": "gradient", "above": "swatches"})).unwrap();
-    let layout = h.layout();
-    let window = window_of(&layout, "swatches");
-    for panel in ["color", "gradient", "stroke"] {
-        assert!(window.contains(&panel.to_string()), "{panel} in the window: {window:?}");
-    }
-    assert_eq!(group_of(&layout, &"color".into()), vec!["color".to_string()], "a group of its own below");
-    assert_eq!(group_of(&layout, &"gradient".into()), vec!["gradient".to_string()]);
-    h.frame(vec![]);
-    let (top, middle, bottom) = (h.tab("gradient").unwrap(), h.tab("swatches").unwrap(), h.tab("color").unwrap());
-    assert!(top.top() < middle.top() && middle.top() < bottom.top(), "gradient above, color below");
-
-    // `onto` names a floating group; a docked one is refused.
-    assert!(h.app.run("window.panel.float", json!({"panel": "stroke", "onto": "layers"})).is_err());
-}
-
-#[test]
-fn float_collapsed_minimizes_its_window() {
-    let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "swatches", "collapsed": true})).unwrap();
-    assert!(floating_window(&h.layout(), "swatches").unwrap().minimized);
-    h.app.run("window.panel.float", json!({"panel": "swatches", "collapsed": false})).unwrap();
-    assert!(!floating_window(&h.layout(), "swatches").unwrap().minimized);
-    let r = h.app.run("window.panel.collapse", json!({"panel": "Layers"})).unwrap();
-    assert_eq!((r["panel"].clone(), r["collapsed"].clone()), (json!("layers"), json!(true)), "a docked group minimizes too");
-}
-
-#[test]
-fn dock_column_n_docks_a_column_at_that_place() {
-    let mut h = Harness::new();
-    let before = end_columns(&h.layout()).len();
-    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
-    h.app.run("window.panel.float", json!({"panel": "color", "below": "swatches"})).unwrap();
-    h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
-    let layout = h.layout();
-    let columns = end_columns(&layout);
-    assert_eq!(columns.len(), before + 1);
-    let panels: Vec<&String> = columns[2].groups.iter().flat_map(|g| &g.panels).collect();
-    assert_eq!(panels, ["swatches", "color"], "the whole floating window, next to the icon column");
-    assert!(layout.floating.is_empty());
-
-    // `true` docks at the innermost place; without `group`, the panel leaves its group.
-    h.app.run("window.panel.dock", json!({"panel": "layers", "column": true})).unwrap();
-    let layout = h.layout();
-    let columns = end_columns(&layout);
-    assert_eq!(columns.len(), before + 2);
-    assert_eq!(columns.last().unwrap().groups[0].panels, vec!["layers".to_string()]);
-    assert_eq!(main_panels(&layout), ["properties", "libraries"]);
-}
-
-#[test]
-fn dock_icon_puts_a_panel_in_the_icon_column() {
-    let mut h = Harness::new();
-    h.app.run("window.panel.dock", json!({"panel": "layers", "icon": true})).unwrap();
-    let layout = h.layout();
-    assert!(in_iconic_column(&layout, "layers"));
-    assert!(!main_panels(&layout).contains(&"layers".to_string()));
-    assert_eq!(group_of(&layout, &"layers".into()), vec!["layers".to_string()], "a row of its own");
-}
-
-fn column_panels(layout: &Layout<String>) -> Vec<Vec<String>> {
-    end_columns(layout).iter().map(|c| c.groups.iter().flat_map(|g| g.panels.clone()).collect()).collect()
-}
-
-#[test]
-fn a_docked_column_moves_to_a_later_place_and_back() {
-    let mut h = Harness::new();
-    h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
-    h.app.run("window.panel.dock", json!({"panel": "color", "column": 2})).unwrap();
-    let columns = column_panels(&h.layout());
-    assert_eq!(columns[2..], [vec!["swatches".to_string()], vec!["color".to_string()]]);
-    h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 2})).unwrap();
-    let columns = column_panels(&h.layout());
-    assert_eq!(columns[2..], [vec!["color".to_string()], vec!["swatches".to_string()]], "swatches moved inwards");
-    h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
-    let columns = column_panels(&h.layout());
-    assert_eq!(columns[2..], [vec!["swatches".to_string()], vec!["color".to_string()]], "and back");
-    let before = h.layout();
-    h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
-    assert_eq!(h.layout(), before, "already there");
-}
-
-/// A layout converted from an old dock split side by side, with the dock collapsed: two
-/// collapsed tree columns before the icon column.
-#[test]
-fn column_places_and_icon_count_from_the_icon_column() {
-    let mut h = Harness::new();
-    let mut layout = h.layout();
-    if let Some(Node::Split { second, .. }) = layout.root.as_mut()
-        && let Node::Dock { columns, .. } = second.as_mut()
-    {
-        let libraries = columns[0].groups[0].panels.pop().unwrap();
-        assert_eq!(libraries, "libraries");
-        columns.insert(1, Column { groups: vec![Group::new(vec![libraries], 0)], width: 200.0, iconic: true, iconic_width: Some(ICON_WIDTH) });
-        columns[0].iconic = true;
-    }
-    let width: f32 = end_columns(&layout).iter().map(|c| c.iconic_width.unwrap_or(ICON_WIDTH)).sum();
-    if let Some(Node::Split { size, .. }) = layout.root.as_mut() {
-        *size = craft_ui::layout::SplitSize::FixedSecond(width);
-    }
-    assert!(valid(&layout));
-    h.app.ui.docking = Some(layout);
-    h.app.run("window.panel.dock", json!({"panel": "layers", "icon": true})).unwrap();
-    let layout = h.layout();
-    let columns = column_panels(&layout);
-    assert!(columns[2].contains(&"layers".to_string()), "{columns:?}");
-    h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
-    let columns = column_panels(&h.layout());
-    assert_eq!(columns[..2], [vec!["properties".to_string()], vec!["libraries".to_string()]]);
-    assert_eq!(columns[3], ["swatches"], "next to the icon column: {columns:?}");
-
-    // No icon column: `icon` makes one.
-    let mut layout = h.layout();
-    if let Some(Node::Split { second, .. }) = layout.root.as_mut()
-        && let Node::Dock { columns, .. } = second.as_mut()
-    {
-        columns.remove(2);
-    }
-    h.app.ui.docking = Some(layout);
-    assert_eq!(icon_column(&end_columns(&h.layout())), None);
-    h.app.run("window.panel.dock", json!({"panel": "properties", "icon": true})).unwrap();
-    let layout = h.layout();
-    assert!(in_iconic_column(&layout, "properties"));
-    assert!(icon_column(&end_columns(&layout)).is_none_or(|k| column_panels(&layout)[k].contains(&"properties".to_string())));
 }
 
 #[test]
@@ -869,67 +721,24 @@ fn invalid_docking_parameters_change_nothing() {
 }
 
 #[test]
-fn ui_docking_reports_the_layout_and_hit_rects() {
+fn ui_docking_reports_the_layout_and_the_dock_state() {
     let mut h = Harness::new();
     h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
     h.frame(vec![]);
     let tab = h.tab("layers").unwrap();
     h.click(tab.center());
+    // A press on a tab leaves the keys where they were (the dock's TabStrip::keeps_focus); a click in the panel's
+    // search field gives the panel the keys.
+    h.click(h.text_field("Search layers").expect("the Layers panel's search field"));
     let report = inspect(&h.app, &h.ctx);
     assert_eq!(report["layout"], serde_json::to_value(h.layout()).unwrap());
     assert_eq!(report["focused"], json!("layers"));
-    let hits = report["hitRects"].as_array().unwrap();
-    for hit in [json!({"Tab": "layers"}), json!({"Title": "swatches"})] {
-        let found = hits.iter().find(|h| h["hit"] == hit).unwrap_or_else(|| panic!("{hit} in {hits:?}"));
-        assert_eq!(found["rect"].as_array().unwrap().len(), 4);
+    for key in ["flyout", "hidden", "columns", "windows", "peek", "panelsShown"] {
+        assert!(report.get(key).is_some(), "{key} in the report");
     }
-}
-
-/// Press on the main column's divider and drag it 60 pt toward the canvas, holding the button.
-fn press_on_the_main_column_divider(h: &mut Harness) -> f32 {
-    let edge =
-        hit_rects(&h.ctx).into_iter().filter(|(hit, _)| matches!(hit, Hit::Divider(_))).map(|(_, r)| r.center().x).fold(f32::NEG_INFINITY, f32::max);
-    h.press_and_move(pos2(edge, 600.0), pos2(edge - 60.0, 600.0));
-    dock_columns(&h.layout())[0].width
-}
-
-#[test]
-fn a_column_resize_whose_release_was_lost_ends_when_the_system_reports_no_button_down() {
-    let mut h = Harness::new();
-    let width = press_on_the_main_column_divider(&mut h);
-    for x in [900.0, 1000.0, 850.0, 1100.0] {
-        h.frame_with_system_buttons(vec![Event::PointerMoved(pos2(x, 600.0))], false);
-        assert_eq!(dock_columns(&h.layout())[0].width, width, "the column followed the pointer to {x}");
-    }
-    assert!(!h.ctx.input(|i| i.pointer.any_down()));
-}
-
-#[test]
-fn a_column_resize_continues_while_the_system_reports_the_button_down() {
-    let mut h = Harness::new();
-    let width = press_on_the_main_column_divider(&mut h);
-    h.frame_with_system_buttons(vec![Event::PointerMoved(pos2(900.0, 600.0))], true);
-    assert_ne!(dock_columns(&h.layout())[0].width, width);
-    assert!(h.ctx.input(|i| i.pointer.primary_down()));
-}
-
-#[test]
-fn a_lost_release_after_the_pointer_moved_away_is_not_a_click() {
-    let mut h = Harness::new();
-    h.frame(vec![Event::PointerMoved(pos2(800.0, 600.0)), button(pos2(800.0, 600.0), true)]);
-    h.frame_with_system_buttons(vec![Event::PointerMoved(pos2(1000.0, 600.0))], false);
-    assert!(!h.ctx.input(|i| i.pointer.any_down()));
-    assert!(!h.ctx.input(|i| i.pointer.any_click()), "the release at the press position made a click");
-}
-
-#[test]
-fn control_channel_drags_keep_their_button_between_steps() {
-    let mut h = Harness::new();
-    h.frame(vec![Event::PointerMoved(pos2(800.0, 600.0)), button(pos2(800.0, 600.0), true)]);
-    h.app.synthetic.push(button(pos2(820.0, 600.0), false));
-    let mut input = egui::RawInput { events: vec![Event::PointerMoved(pos2(810.0, 600.0))], ..Default::default() };
-    h.app.release_lost_buttons(&h.ctx, &mut input, false);
-    assert_eq!(input.events, [Event::PointerMoved(pos2(810.0, 600.0))]);
+    assert!(report.get("hitRects").is_none() && report.get("customized").is_none(), "the dock-only hit list is gone");
+    assert!(report["columns"].as_array().is_some_and(|columns| !columns.is_empty()), "the columns follow the layout");
+    assert_eq!(report["panelsShown"], json!(panels_shown(&h.app)));
 }
 
 #[test]
@@ -937,9 +746,9 @@ fn window_menu_panels_without_a_place_open_in_their_icon_group_or_float() {
     let mut h = Harness::new();
     // A saved layout that lost Swatches without remembering where it was.
     let mut layout = h.layout();
-    layout.apply(Action::Close { panel: "swatches".into() }).unwrap();
-    h.app.ui.docking = Some(layout);
-    h.app.ui.docking_hidden.clear();
+    layout.apply(Action::close("swatches".into())).unwrap();
+    h.set_layout(layout);
+    Arc::make_mut(&mut h.app.ui.dock_workspace).forget_hidden(|_| true);
     h.app.run("window.panel", json!({"panel": "Swatches"})).unwrap();
     let layout = h.layout();
     assert!(in_iconic_column(&layout, "swatches"), "back in the icon column");
@@ -953,70 +762,39 @@ fn window_menu_panels_without_a_place_open_in_their_icon_group_or_float() {
     assert!(h.tab("openType").is_some());
 }
 
-#[test]
-fn f7_hides_and_restores_the_expanded_layers_tab() {
-    let mut h = Harness::new();
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(showing(&h.app.ui, "layers"), "the first press activates the tab");
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(!showing(&h.app.ui, "layers"), "a second press hides the active tab");
-    assert!(h.app.ui.docking_hidden.contains_key("layers"));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(showing(&h.app.ui, "layers"), "the next press restores it");
-    assert_eq!(main_panels(&h.layout()), ["properties", "layers", "libraries"]);
-
-    h.app.run("window.panel.collapse", json!({"panel": "layers", "collapsed": true})).unwrap();
-    let layout = h.layout();
-    let group = dock_columns(&layout).iter().flat_map(|c| &c.groups).find(|g| g.panels.contains(&"layers".to_string())).unwrap();
-    assert!(group.minimized);
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    let layout = h.layout();
-    let group = dock_columns(&layout).iter().flat_map(|c| &c.groups).find(|g| g.panels.contains(&"layers".to_string())).unwrap();
-    assert!(!group.minimized, "the first press expands a collapsed group");
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(!showing(&h.app.ui, "layers"), "the following press hides the expanded group");
+/// The tab in front of the docked group that holds `panel`.
+fn front_of_group(layout: &Layout<String>, panel: &str) -> Option<String> {
+    dock_columns(layout).into_iter().flat_map(|c| &c.groups).find(|g| g.panels.iter().any(|p| p == panel)).and_then(|g| g.active_panel()).cloned()
 }
 
 #[test]
-fn f7_activates_a_background_tab_before_hiding_it() {
+fn a_panel_that_opens_floating_leaves_the_docked_tabs_as_they_were() {
     let mut h = Harness::new();
-    h.app.run("window.panel.move", json!({"panel": "layers", "anchor": "properties"})).unwrap();
-    h.app.run("window.panel.activate", json!({"panel": "properties"})).unwrap();
-    let before = group_of(&h.layout(), &"layers".into());
-    assert!(!showing(&h.app.ui, "layers"));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(showing(&h.app.ui, "layers"));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(["properties", "layers", "libraries"].iter().all(|panel| !h.layout().contains(&panel.to_string())));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(showing(&h.app.ui, "layers"));
-    assert_eq!(group_of(&h.layout(), &"layers".into()), before);
-}
-
-#[test]
-fn f7_hides_and_restores_the_whole_expanded_group() {
-    let mut h = Harness::new();
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(["properties", "layers", "libraries"].iter().all(|panel| !h.layout().contains(&panel.to_string())));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers", "libraries"]);
-    assert!(showing(&h.app.ui, "layers"));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    h.app.run("window.panel", json!({"panel": "properties", "toggle": true})).unwrap();
-    assert_eq!(group_of(&h.layout(), &"properties".into()), ["properties", "layers", "libraries"]);
-    assert!(showing(&h.app.ui, "properties"));
+    assert_eq!(front_of_group(&h.layout(), "properties").as_deref(), Some("properties"));
+    for panel in ["openType", "docInfo", "attributes", "imageTrace"] {
+        h.app.run("window.panel", json!({"panel": panel})).unwrap();
+        h.frame(vec![]);
+        let layout = h.layout();
+        assert!(floating_window(&layout, panel).is_some(), "{panel} floats");
+        assert_eq!(main_panels(&layout), ["properties", "layers", "libraries"], "after {panel}");
+        assert_eq!(front_of_group(&layout, "properties").as_deref(), Some("properties"), "Properties stays in front after {panel}");
+    }
+    // A panel placed in a window of its own at a point leaves them as well.
+    place_floating(&mut h.app, "magicWand", pos2(200.0, 200.0), 0.0).unwrap();
+    let layout = h.layout();
+    assert!(floating_window(&layout, "magicWand").is_some());
+    assert_eq!(front_of_group(&layout, "properties").as_deref(), Some("properties"), "Properties stays in front after a placed panel");
 }
 
 #[test]
 fn f7_restores_only_tabs_hidden_with_the_group() {
     let mut h = Harness::new();
     h.app.run("window.panel.close", json!({"panel": "libraries"})).unwrap();
-    assert!(h.app.ui.docking_hidden.contains_key("libraries"));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(["properties", "layers"].iter().all(|panel| h.app.ui.docking_hidden.contains_key(*panel)));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
+    assert!(h.hidden("libraries"));
+    h.f7();
+    h.f7();
+    assert!(["properties", "layers"].iter().all(|panel| h.hidden(panel)));
+    h.f7();
     assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers"]);
     assert!(!h.layout().contains(&"libraries".to_string()));
     assert!(showing(&h.app.ui, "layers"));
@@ -1025,40 +803,21 @@ fn f7_restores_only_tabs_hidden_with_the_group() {
 #[test]
 fn independently_reopened_tab_is_not_restored_by_the_group_key() {
     let mut h = Harness::new();
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
+    h.f7();
     assert!(showing(&h.app.ui, "layers"));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(["properties", "layers", "libraries"].iter().all(|panel| h.app.ui.docking_hidden.contains_key(*panel)));
-    assert!(["properties", "layers", "libraries"].iter().all(|panel| !h.layout().contains(&panel.to_string())));
+    h.f7();
+    assert!(["properties", "layers", "libraries"].iter().all(|panel| h.hidden(panel)));
+    assert!(group_hidden_all(&h));
     h.app.run("window.panel.activate", json!({"panel": "libraries"})).unwrap();
     assert!(h.layout().contains(&"libraries".to_string()));
-    assert!(!h.app.ui.docking_hidden.contains_key("libraries"));
-    assert!(["properties", "layers"].iter().all(|panel| h.app.ui.docking_hidden.contains_key(*panel)));
+    assert!(!h.hidden("libraries"));
+    assert!(["properties", "layers"].iter().all(|panel| h.hidden(panel)));
     h.app.run("window.panel.close", json!({"panel": "libraries"})).unwrap();
-    assert!(h.app.ui.docking_hidden.contains_key("libraries"));
+    assert!(h.hidden("libraries"));
     assert!(!h.layout().contains(&"libraries".to_string()));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
+    h.f7();
     assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers"]);
     assert!(!h.layout().contains(&"libraries".to_string()));
-    assert!(showing(&h.app.ui, "layers"));
-}
-
-#[test]
-fn f7_hides_and_restores_a_floating_tab_group() {
-    let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "layers", "group": true})).unwrap();
-    h.app.run("window.panel.activate", json!({"panel": "layers"})).unwrap();
-    h.frame(vec![]);
-    let before = h.layout();
-    let window = floating_window(&before, "layers").unwrap();
-    let rect = window.rect;
-    assert_eq!(group_of(&before, &"layers".into()), ["properties", "layers", "libraries"]);
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(floating_window(&h.layout(), "layers").is_none());
-    assert!(["properties", "layers", "libraries"].iter().all(|panel| !h.layout().contains(&panel.to_string())));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert_eq!(floating_window(&h.layout(), "layers").unwrap().rect, rect);
-    assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers", "libraries"]);
     assert!(showing(&h.app.ui, "layers"));
 }
 
@@ -1069,75 +828,74 @@ fn showing_a_hidden_floating_group_returns_its_window_panels() {
     h.app.run("window.panel.float", json!({"panel": "layers", "group": true})).unwrap();
     h.app.run("window.panel.activate", json!({"panel": "layers"})).unwrap();
     h.frame(vec![]);
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
+    h.f7();
     assert!(floating_window(&h.layout(), "layers").is_none());
     let reply = h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
     assert_eq!(reply, json!({"floating": ["properties", "layers", "libraries"]}), "only the restored window's panels");
 }
 
+/// Presentation Mode hides every panel: no panel is checked, `window.panel` fails and changes
+/// nothing, and F7 is ignored. The other full screen modes show the panels as Normal does.
 #[test]
-fn f7_toggles_a_multi_tab_icon_flyout() {
+fn presentation_panel_command_reports_unavailable_without_mutating_layout() {
     let mut h = Harness::new();
-    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
-    h.frame(vec![]);
-    assert!(in_iconic_column(&h.layout(), "layers"));
-    assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers", "libraries"]);
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert_eq!(h.app.ui.open_panel, None);
-    assert!(in_iconic_column(&h.layout(), "layers"));
-    assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers", "libraries"]);
-}
-
-#[test]
-fn panel_function_keys_toggle_icon_flyouts_and_floating_groups() {
-    let mut h = Harness::new();
-    h.press(egui::Key::F5, egui::Modifiers::NONE);
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("brushes"));
-    h.press(egui::Key::F5, egui::Modifiers::NONE);
-    assert_eq!(h.app.ui.open_panel, None);
-    h.press(egui::Key::F5, egui::Modifiers::NONE);
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("brushes"));
-
-    h.app.run("window.panel.float", json!({"panel": "layers"})).unwrap();
-    h.frame(vec![]);
-    let rect = floating_window(&h.layout(), "layers").unwrap().rect;
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(floating_window(&h.layout(), "layers").is_none());
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert_eq!(floating_window(&h.layout(), "layers").unwrap().rect, rect);
-    h.app.run("window.panel.dock", json!({"panel": "layers"})).unwrap();
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
-    assert!(!showing(&h.app.ui, "layers"), "the expanded dock also toggles");
+    let item = window_layers();
+    h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    h.app.run("window.panel.close", json!({"panel": "swatches"})).unwrap();
+    h.app.run("view.presentation", json!({})).unwrap();
+    assert_eq!(h.app.ui.screen_mode, 3);
+    assert_eq!(checked(&h, &item), Some(false), "no check mark in Presentation Mode");
+    let state = |h: &Harness| (h.layout(), panels_shown(&h.app), h.app.ui.open_panel.clone(), h.app.ui.dock_workspace.hidden().len());
+    let before = state(&h);
+    for params in [item.clone(), json!({"panel": "layers"}), json!({"panel": "swatches"}), json!({"panel": "brushes"})] {
+        let error = h.app.run("window.panel", params.clone()).unwrap_err();
+        assert_eq!(error, "panels can't be shown in Presentation Mode", "{params}");
+        assert_eq!(state(&h), before, "{params} changed nothing");
+    }
+    h.f7();
+    assert_eq!(h.app.ui.screen_mode, 3);
+    assert_eq!(h.layout(), before.0, "F7 is ignored");
+    for mode in [1, 2] {
+        h.app.run("view.screenMode", json!({"mode": mode})).unwrap();
+        assert_eq!(checked(&h, &item), Some(true), "mode {mode}");
+        h.app.run("window.panel", item.clone()).unwrap();
+        assert!(!visible(&h.app, "layers"), "mode {mode}: the checked item hides the panel");
+        h.app.run("window.panel", item.clone()).unwrap();
+        assert!(visible(&h.app, "layers"), "mode {mode}: and shows it again");
+    }
 }
 
 #[test]
 fn other_function_keys_and_keyboard_guards_keep_their_routes() {
     let mut h = Harness::new();
     h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
-    let keymap = crate::shortcut_editor::current();
+    let platform = crate::keymap::platform();
+    let keymap = commands::keymap(&h.ctx).expect("a frame ran");
     for (chord, command) in [("F8", "ui.symbolOptions"), ("F12", "file.revert")] {
-        let bound = crate::keymap::vc_chord(chord).and_then(|c| crate::keymap::lookup(&keymap.keymap, &c)).unwrap();
-        assert_eq!(bound.id, command);
+        let want = Trigger::parse(chord).expect("a trigger").effective(platform);
+        assert!(keymap.bindings(&CommandRef::new(command)).iter().any(|b| b.trigger.effective(platform) == want), "{chord} runs {command}");
     }
     h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     h.press(egui::Key::F8, egui::Modifiers::NONE);
-    assert_eq!(h.app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some("symbolOptions"));
-    crate::dialogs::confirm(&mut h.app).unwrap();
+    assert!(h.app.any_dialog_open(), "F8 opens the Symbol Options dialog");
+    answer(&mut h.app, true);
     assert_eq!(h.app.session.doc().unwrap().doc.symbols.len(), 1);
     crate::menus::invoke(&mut h.app, "view.rotate", json!({}));
-    assert!(h.app.ui.dialog.is_some());
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
+    assert!(h.app.any_dialog_open());
+    h.f7();
     assert!(showing(&h.app.ui, "layers"), "F7 does nothing while a dialog is open");
-    h.app.ui.dialog = None;
+    answer(&mut h.app, false);
 
-    let field = egui::Id::unique("panel-shortcut-text-focus");
-    h.ctx.memory_mut(|m| m.request_focus(field));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
+    // The Layers panel's search field, clicked once the dialog has gone: it has the keys until a click on the canvas
+    // takes them.
+    h.frames(2);
+    let field = h.text_field("Search layers").expect("the Layers panel's search field");
+    h.click(field);
+    h.f7();
     assert!(showing(&h.app.ui, "layers"), "F7 does nothing while a text field has focus");
-    h.ctx.memory_mut(|m| m.surrender_focus(field));
-    h.press(egui::Key::F7, egui::Modifiers::NONE);
+    let canvas = h.canvas();
+    h.click(canvas.right_bottom() - vec2(20.0, 20.0));
+    h.f7();
     assert!(!showing(&h.app.ui, "layers"), "F7 toggles when the field releases focus");
 
     let dir = vectorcraft_testkit::temp_dir("panel-shortcut-revert");
@@ -1153,128 +911,605 @@ fn other_function_keys_and_keyboard_guards_keep_their_routes() {
     saved.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
     saved.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap();
     assert_eq!(saved.session.doc().unwrap().doc.node_count(), 3);
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     let key = Event::Key { key: egui::Key::F12, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-    ctx.run_ui(egui::RawInput { events: vec![key], ..Default::default() }, |ui| crate::shortcuts::handle(&mut saved, ui.ctx()))
-        .textures_delta
-        .clear();
-    assert_eq!(saved.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some(crate::dialogs::confirm::KIND));
-    crate::dialogs::confirm(&mut saved).unwrap();
+    // The first frame builds the keymap the press goes through.
+    key_frame(&mut saved, &ctx, vec![]);
+    key_frame(&mut saved, &ctx, vec![key]);
+    assert!(saved.any_dialog_open(), "F12 asks before reverting");
+    answer(&mut saved, true);
     assert_eq!(saved.session.doc().unwrap().doc.node_count(), 2, "F12 reloads the saved document");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn collapse_to_icons_button(h: &Harness, panel: &str) -> Option<Rect> {
-    let panel = panel.to_string();
-    h.ctx.read_response(area_id().with(("header", &panel)).with(("collapse-to-icons", &panel))).map(|r| r.rect)
-}
-
+/// Each panel with display sizes steps through them and the smallest size goes back to the largest.
 #[test]
-fn floating_collapse_arrow_moves_the_whole_group_into_the_icon_rail() {
+fn cycle_options_steps_through_the_sizes_and_returns_to_the_largest() {
     let mut h = Harness::new();
-    assert!(collapse_to_icons_button(&h, "properties").is_none(), "docked headers have no extra button");
-    h.app.run("window.panel.float", json!({"panel": "layers", "group": true})).unwrap();
-    h.app.run("window.panel.activate", json!({"panel": "layers"})).unwrap();
-    for _ in 0..3 {
-        h.frame(vec![]);
+    for panel in ["align", "attributes", "character", "color", "gradient", "info", "paragraph", "stroke", "transform"] {
+        let r = h.app.run("window.panel.cycleOptions", json!({"panel": panel})).unwrap();
+        assert_eq!(r, json!({"panel": panel, "size": 1, "sizes": 2}), "{panel}");
+        let r = h.app.run("window.panel.cycleOptions", json!({"panel": panel})).unwrap();
+        assert_eq!(r["size"], 0, "{panel}");
     }
-    let before = h.layout();
-    let members = group_of(&before, &"layers".into());
-    let columns = end_columns(&before).len();
-    let arrow = collapse_to_icons_button(&h, "layers").expect("floating header offers collapse to icons");
-    assert!(arrow.width() <= 24.0 && arrow.height() <= 24.0, "a compact header control: {arrow:?}");
-    h.click(arrow.center());
-    let layout = h.layout();
-    assert!(floating_window(&layout, "layers").is_none(), "the old floating window is removed");
-    assert_eq!(group_of(&layout, &"layers".into()), members, "all tabs move together");
-    assert!(members.iter().all(|p| in_iconic_column(&layout, p)));
-    assert_eq!(end_columns(&layout).len(), columns, "reuse the existing icon rail");
-    assert!(h.app.ui.open_panel.is_none(), "the group stays collapsed until its icon is clicked");
-    let icon = h.hit(&Hit::Icon("layers".into())).expect("Layers now has a rail icon");
-    h.click(icon.center());
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"));
-    assert!(h.tab("layers").is_some(), "the collapsed group can reopen as a flyout");
-    assert!(collapse_to_icons_button(&h, "layers").is_some(), "the reopened flyout also offers collapse to icons");
-}
-
-#[test]
-fn floating_collapse_arrow_leaves_other_floating_groups_alone() {
-    let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "layers"})).unwrap();
-    h.app.run("window.panel.float", json!({"panel": "color", "below": "layers"})).unwrap();
-    for _ in 0..3 {
-        h.frame(vec![]);
+    // The Flattener Preview's options start hidden: its first step shows them.
+    assert!(!h.app.ui.flattener_preview.show_options);
+    let r = h.app.run("window.panel.cycleOptions", json!({"panel": "Flattener Preview"})).unwrap();
+    assert_eq!(r, json!({"panel": crate::panels::flattener_preview::ID, "size": 0, "sizes": 2}));
+    assert!(h.app.ui.flattener_preview.show_options);
+    h.app.run("window.panel.cycleOptions", json!({"panel": crate::panels::flattener_preview::ID})).unwrap();
+    assert!(!h.app.ui.flattener_preview.show_options);
+    // Transparency: thumbnails and options, thumbnails alone, neither, and back.
+    for size in [1, 2, 0] {
+        let r = h.app.run("window.panel.cycleOptions", json!({"panel": "transparency"})).unwrap();
+        assert_eq!((r["size"].clone(), r["sizes"].clone()), (json!(size), json!(3)));
     }
-    let arrow = collapse_to_icons_button(&h, "layers").expect("floating group has its own arrow");
-    h.click(arrow.center());
-    let layout = h.layout();
-    assert!(in_iconic_column(&layout, "layers"));
-    assert!(floating_window(&layout, "color").is_some(), "another group in the same window stays floating");
-    assert!(!in_iconic_column(&layout, "color"));
-    assert_eq!(main_panels(&layout), ["properties", "libraries"]);
+    // Thumbnails hidden with the options shown matches no size, so the next step is the largest.
+    crate::panels::set_part_hidden(&mut h.app, "tr-hide-thumbs", true);
+    assert_eq!(h.app.run("window.panel.cycleOptions", json!({"panel": "transparency"})).unwrap()["size"], 0);
+    assert!(!crate::panels::part_hidden(&h.app, "tr-hide-thumbs"), "the largest size shows the thumbnails");
 }
 
+/// The tab strip's Cycle Display Sizes button is named by its label, and no button of a panel's tab
+/// strip is named by a command id.
 #[test]
-fn floating_collapse_arrow_creates_a_rail_when_none_exists_and_keeps_the_menu() {
+fn tab_strip_buttons_are_named_by_their_labels() {
     let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "layers"})).unwrap();
-    let mut layout = h.layout();
-    if let Some(Node::Split { second, .. }) = layout.root.as_mut()
-        && let Node::Dock { columns, .. } = second.as_mut()
+    h.app.run("window.panel.activate", json!({"panel": "stroke"})).unwrap();
+    h.frames(3);
+    let buttons: Vec<&str> = h.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Button).filter_map(|(_, n)| n.label()).collect();
+    assert!(buttons.contains(&"Cycle Display Sizes"), "{buttons:?}");
+    let ids: Vec<&&str> = buttons.iter().filter(|l| !l.contains(' ') && l.contains('.') && l.starts_with(|c: char| c.is_ascii_lowercase())).collect();
+    assert!(ids.is_empty(), "buttons named by a command id: {ids:?}");
+}
+
+/// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
+/// and Fold Lines, and every Image Trace control down to the top of its Advanced section, lies
+/// between the body's top and bottom, none scrolled or clipped away.
+#[test]
+fn window_menu_floats_open_tall_enough_for_their_content() {
+    for (panel, title, until) in
+        [("assetExport", "Asset Export", None), ("foldLines", "Fold Lines", None), ("imageTrace", "Image Trace", Some("Advanced"))]
     {
-        columns.retain(|column| !column.iconic);
+        let mut h = Harness::new();
+        h.app.run("window.panel", json!({"panel": panel})).unwrap();
+        assert!(floating_window(&h.layout(), panel).is_some(), "{panel} floats");
+        h.frames(3);
+        let nodes: HashMap<_, _> = h.nodes.iter().map(|(id, node)| (*id, node)).collect();
+        let rect =
+            |node: &egui::accesskit::Node| node.bounds().map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
+        let (body_id, body) = h
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::TabPanel && node.label() == Some(title))
+            .and_then(|(id, node)| Some((*id, rect(node)?)))
+            .unwrap_or_else(|| panic!("{panel}'s body is drawn"));
+        // Every node drawn under the panel's body; its controls are the ones without children.
+        let mut drawn = Vec::new();
+        let mut stack = vec![body_id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = nodes.get(&id) else { continue };
+            stack.extend(node.children().iter().copied());
+            if let Some(r) = rect(node).filter(|r| r.is_positive()) {
+                drawn.push((node, r));
+            }
+        }
+        let limit = until.map_or(f32::INFINITY, |section| {
+            let found = drawn.iter().find(|(node, _)| node.role() == egui::accesskit::Role::Group && node.label() == Some(section));
+            found.unwrap_or_else(|| panic!("{panel} draws its {section} section")).1.top()
+        });
+        let outside: Vec<_> = drawn
+            .iter()
+            .filter(|(node, r)| node.children().is_empty() && r.top() <= limit && (r.top() < body.top() - 0.5 || r.bottom() > body.bottom() + 0.5))
+            .map(|(node, r)| (node.role(), node.label().map(str::to_owned), *r))
+            .collect();
+        assert!(outside.is_empty(), "{panel}: controls outside its body {body:?}: {outside:?}");
     }
-    assert!(icon_column(&end_columns(&layout)).is_none());
-    h.app.ui.docking = Some(layout);
-    for _ in 0..3 {
-        h.frame(vec![]);
+}
+
+/// An unknown panel, a panel without display sizes or a missing `panel` is an error, and the
+/// panels keep their sizes.
+#[test]
+fn cycle_options_rejects_panels_without_sizes() {
+    let mut h = Harness::new();
+    let before = h.layout();
+    for (params, error) in [
+        (json!({"panel": "nope"}), "unknown panel `nope`"),
+        (json!({}), "unknown panel ``"),
+        (json!({"panel": 3}), "unknown panel ``"),
+        (json!({"panel": "layers"}), "`layers` has no display sizes to cycle"),
+        (json!({"panel": "swatches"}), "`swatches` has no display sizes to cycle"),
+    ] {
+        assert_eq!(h.app.run("window.panel.cycleOptions", params.clone()).unwrap_err(), error, "{params}");
     }
-    let panel = "layers".to_string();
-    let menu =
-        h.ctx.read_response(area_id().with(("header", &panel)).with(("panel-menu", &panel))).expect("the existing panel menu remains available").rect;
-    let arrow = collapse_to_icons_button(&h, "layers").expect("floating group offers collapse");
-    assert!(!menu.intersects(arrow), "menu and arrow have separate hit targets");
-    h.click(menu.center());
-    assert!(egui::Popup::is_any_open(&h.ctx), "the existing menu still opens");
-    h.press(egui::Key::Escape, egui::Modifiers::NONE);
-    h.click(arrow.center());
-    let layout = h.layout();
-    assert!(in_iconic_column(&layout, "layers"));
-    assert!(floating_window(&layout, "layers").is_none());
-    assert!(h.app.ui.open_panel.is_none(), "collapse does not immediately open a flyout");
-    assert_eq!(main_panels(&layout), ["properties", "libraries"]);
+    assert_eq!(h.layout(), before, "a refusal changes nothing");
+}
+
+/// The width of the body of the panel titled `title` as the last frame drew it.
+fn body_width(h: &Harness, title: &str) -> f32 {
+    h.nodes
+        .iter()
+        .find(|(_, node)| node.role() == egui::accesskit::Role::TabPanel && node.label() == Some(title))
+        .and_then(|(_, node)| node.bounds())
+        .map(|b| (b.x1 - b.x0) as f32)
+        .unwrap_or_else(|| panic!("{title}'s body is drawn"))
+}
+
+/// A floating panel's side dragged in past `PANEL_MIN_WIDTH` stops at the minimum.
+#[test]
+fn a_floating_panel_resized_past_the_panel_minimum_stops_at_it() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": "stroke", "x": 300, "y": 200, "width": 400, "height": 300})).unwrap();
+    h.frames(3);
+    let before = body_width(&h, "Stroke");
+    assert!((before - 400.0).abs() < 1.0, "a float wider than the minimum keeps its width: {before}");
+    let rect = floating_window(&h.layout(), "stroke").expect("Stroke floats").rect;
+    // The window's right side is its resize grip; the drag goes 300 pt in, well past the minimum.
+    let grip = pos2(rect.right() - 1.0, rect.center().y);
+    h.drag(grip, grip - vec2(300.0, 0.0));
+    let after = body_width(&h, "Stroke");
+    assert!(after < before - 1.0, "the drag narrowed the window: {before} to {after}");
+    assert!(after >= PANEL_MIN_WIDTH - 0.5, "dragged in past the minimum: {after}");
+}
+
+/// #8307: Swatches with more swatches than fit, floating or docked above Transparency and sized
+/// short, keeps its footer buttons inside the panel, and scrolled to its end shows nothing from its
+/// list in the strip between those buttons and the panel's bottom edge.
+#[test]
+fn a_short_swatches_panel_keeps_its_footer_inside_and_its_rows_out_of_the_strip_under_it() {
+    for (docked, below, height) in
+        [(false, false, None), (false, true, None), (true, false, None), (true, true, None), (true, true, Some(200.0)), (true, true, Some(150.0))]
+    {
+        let case = format!("docked {docked}, above Transparency {below}, height {height:?}");
+        let mut h = Harness::new();
+        h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+        if below {
+            h.app.run("window.panel.float", json!({"panel": "transparency", "below": "swatches"})).unwrap();
+        }
+        if docked {
+            h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
+        }
+        if height.is_some() {
+            let mut layout = h.layout();
+            layout.apply(Action::resize_group("swatches".into(), height)).unwrap();
+            h.set_layout(layout);
+        }
+        h.frames(3);
+        footer_strip_shows_no_rows(&mut h, &case);
+    }
+}
+
+/// Scrolls the Swatches list to its end and checks its footer and the strip under the footer.
+fn footer_strip_shows_no_rows(h: &mut Harness, case: &str) {
+    let rect = |b: egui::accesskit::Rect| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+    // The wheel turns over the list, or over the panel when it is too short to show any row.
+    let named =
+        |h: &Harness, role| h.nodes.iter().find(|(_, n)| n.role() == role && n.label() == Some("Swatches")).and_then(|(_, n)| n.bounds()).map(rect);
+    let over = named(h, egui::accesskit::Role::ListBox)
+        .or_else(|| named(h, egui::accesskit::Role::TabPanel))
+        .unwrap_or_else(|| panic!("{case}: the panel is drawn"));
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..10 {
+        h.frame(vec![Event::PointerMoved(over.center()), wheel.clone()]);
+    }
+    h.frames(10);
+    let footer = ["Swatch Libraries Menu", "Show Swatch Kinds", "Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"]
+        .iter()
+        .map(|label| {
+            let found = h.nodes.iter().find(|(_, n)| n.label() == Some(*label)).and_then(|(_, n)| n.bounds()).map(rect);
+            found.unwrap_or_else(|| panic!("{case}: the footer's {label} button is drawn"))
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap_or(Rect::NOTHING);
+    let body = named(h, egui::accesskit::Role::TabPanel).unwrap_or_else(|| panic!("{case}: the panel body is drawn"));
+    assert!(body.contains_rect(footer), "{case}: the footer buttons {footer:?} lie outside the panel {body:?}");
+    // A shape of the list starts above the footer; any part of it seen in the strip is a row showing through.
+    let strip = Rect::from_min_max(pos2(body.left(), footer.bottom()), body.right_bottom());
+    let transparent = |shape: &egui::Shape| match shape {
+        egui::Shape::Noop => true,
+        egui::Shape::Rect(r) => r.fill.a() == 0,
+        egui::Shape::Mesh(m) => m.vertices.iter().all(|v| v.color.a() == 0),
+        _ => false,
+    };
+    let showing: Vec<Rect> = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter(|(shape, ..)| !transparent(shape))
+        .map(|(shape, transform, clip)| (transform * shape.visual_bounding_rect(), clip))
+        .filter(|(bounds, clip)| {
+            let seen = clip.intersect(*bounds).intersect(strip);
+            bounds.height() < 60.0 && bounds.top() < footer.top() && seen.is_positive() && seen.height() > 0.5
+        })
+        .map(|(bounds, _)| bounds)
+        .collect();
+    assert!(showing.is_empty(), "{case}: list shapes show in the strip {strip:?} under the footer: {showing:?}");
+}
+
+/// A docked column saved narrower than `PANEL_MIN_WIDTH` is drawn at the minimum.
+#[test]
+fn a_docked_column_is_never_narrower_than_the_panel_minimum() {
+    let mut h = Harness::new();
+    let mut layout = h.layout();
+    let columns = end_dock_mut(&mut layout).expect("the default layout has an end dock");
+    for column in columns.iter_mut().filter(|column| !column.iconic) {
+        column.width = Some(100.0);
+    }
+    h.set_layout(layout);
+    h.frames(3);
+    assert!(body_width(&h, "Properties") >= PANEL_MIN_WIDTH - 0.5, "saved 100 pt wide: {}", body_width(&h, "Properties"));
+}
+
+/// The opaque rects the last frame painted inside `cell`.
+fn opaque_rects_in(shapes: &[egui::epaint::ClippedShape], cell: Rect) -> Vec<egui::epaint::RectShape> {
+    crate::tests_labels::painted_shapes(shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| match shape {
+            egui::Shape::Rect(r) if r.fill.a() == 255 => {
+                let mut r = r.clone();
+                r.rect = transform * r.rect;
+                cell.expand(0.75).contains_rect(r.rect).then_some(r)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The docked Tools card, in each color scheme and at UI Scaling 100% and 200%: its bar and its body keep to the
+/// card's rounded top corners. Every opaque surface that reaches a top corner of the card is rounded there at least as
+/// much as the card's foot is, so no square corner shows past the bar's rounded one.
+#[test]
+fn the_docked_tools_card_keeps_its_rounded_top_corners() {
+    let near = |a: f32, b: f32| (a - b).abs() <= 0.75;
+    for scheme in ["classic", "modern"] {
+        for scaling in [1.0, 2.0] {
+            let case = format!("{scheme} at {scaling}");
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.session.prefs.ui_color_scheme = scheme.into();
+            app.session.prefs.ui_scaling = scaling;
+            Arc::make_mut(&mut app.ui.dock_workspace).replace(builtin_workspace(&[], 2));
+            let ctx = crate::testing::ui_context();
+            let mut shapes = Vec::new();
+            for frame in 0..4 {
+                let input = egui::RawInput { time: Some(f64::from(frame) * 0.05), screen_rect: Some(SCREEN), ..Default::default() };
+                shapes = crate::testing::app_frame(&mut app, &ctx, input).shapes;
+            }
+            let cell = app.dock_rt.columns.iter().find(|(panel, _)| panel == crate::toolbar::TOOLS).map(|(_, rect)| *rect);
+            let cell = cell.unwrap_or_else(|| panic!("{case}: the Tools column is docked"));
+            let rects = opaque_rects_in(&shapes, cell);
+            // The card's foot: the largest surface in the column with rounded lower corners.
+            let foot = rects
+                .iter()
+                .filter(|r| r.corner_radius.sw > 0 && r.corner_radius.se > 0)
+                .max_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                .unwrap_or_else(|| panic!("{case}: the Tools card is painted: {rects:?}"));
+            let spans = |r: &&egui::epaint::RectShape| near(r.rect.left(), foot.rect.left()) && near(r.rect.right(), foot.rect.right());
+            let top = rects.iter().filter(spans).map(|r| r.rect.top()).fold(foot.rect.top(), f32::min);
+            let at_top: Vec<_> = rects.iter().filter(|r| near(r.rect.top(), top)).collect();
+            let left: Vec<_> = at_top.iter().filter(|r| near(r.rect.left(), foot.rect.left())).collect();
+            let right: Vec<_> = at_top.iter().filter(|r| near(r.rect.right(), foot.rect.right())).collect();
+            assert!(!left.is_empty() && !right.is_empty(), "{case}: the card's top is painted: {at_top:?}");
+            for r in left {
+                assert!(r.corner_radius.nw >= foot.corner_radius.sw, "{case}: a square corner shows at the card's top left: {r:?}");
+            }
+            for r in right {
+                assert!(r.corner_radius.ne >= foot.corner_radius.se, "{case}: a square corner shows at the card's top right: {r:?}");
+            }
+        }
+    }
+}
+
+impl Harness {
+    /// The node with key focus in the last frame.
+    fn focused_node(&self) -> Option<&egui::accesskit::Node> {
+        let focus = self.focus?;
+        self.nodes.iter().find(|(id, _)| *id == focus).map(|(_, node)| node)
+    }
+
+    /// The first node named `label` in the last frame.
+    fn node_named(&self, label: &str) -> Option<&egui::accesskit::Node> {
+        self.nodes.iter().map(|(_, node)| node).find(|node| node.label() == Some(label))
+    }
+
+    /// Whether key focus is on the tab strip of a panel group: the strip or one of its tabs.
+    fn strip_has_focus(&self) -> bool {
+        use egui::accesskit::Role;
+        self.focused_node().is_some_and(|node| node.role() == Role::Tab && !node.label().is_some_and(|l| l.starts_with("Untitled")))
+            || self.focused_node().is_some_and(|node| node.role() == Role::TabList && node.label() == Some("Panels"))
+    }
+}
+
+/// The tabs of a docked group that does not fit them are reached from the keyboard through the strip's More tabs menu:
+/// Tab moves key focus onto the strip, Alt+Down opens the menu with the focus on its first row, the arrow keys move
+/// through its rows, Escape closes it and gives the focus back to the strip, and Enter shows the picked panel, with
+/// the focus still on the strip. More tabs is announced as a button that opens a menu, expanded only while the menu is
+/// open, and Alt+Down opens this menu and not the group's other menus.
+#[test]
+fn the_overflow_menu_of_a_docked_group_is_reached_and_used_from_the_keyboard() {
+    use egui::accesskit::Role;
+    use egui::{Key, Modifiers};
+
+    let mut h = Harness::new();
+    let panels =
+        "swatches stroke color gradient character paragraph appearance align pathfinder brushes symbols transparency graphicStyles transform";
+    for panel in panels.split(' ') {
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+    }
+    h.frames(3);
+    assert!(showing(&h.app.ui, "transform"), "the last panel docked onto the group shows");
+    let more = h.node_named("More tabs").expect("the group's tabs do not fit, so the strip has a More tabs button");
+    assert_eq!(more.role(), Role::Button, "More tabs is a button");
+    assert_eq!(more.has_popup(), Some(egui::accesskit::HasPopup::Menu), "More tabs announces the menu it opens");
+    assert_eq!(more.is_expanded(), Some(false), "More tabs starts collapsed");
+    assert!(h.tab("swatches").is_none(), "Swatches is one of the tabs that do not fit");
+    let expanded = |h: &Harness| h.node_named("More tabs").and_then(|node| node.is_expanded());
+    let menu_focus = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::MenuItem).and_then(|node| node.label()).map(str::to_owned);
+
+    // A press inside the group gives its strip key focus; Shift+Tab leaves the strip and Tab comes back to it.
+    let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
+    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip: {:?}", h.focused_node().map(|n| (n.role(), n.label())));
+    h.press(Key::Tab, Modifiers::SHIFT);
+    assert!(!h.strip_has_focus(), "Shift+Tab moves the focus off the strip");
+    h.press(Key::Tab, Modifiers::NONE);
+    assert!(h.strip_has_focus(), "Tab moves the focus back onto the strip");
+
+    // Alt+Down opens the overflow menu, listing the tabs that do not fit, with the focus on a row.
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert_eq!(expanded(&h), Some(true), "More tabs is expanded while its menu is open");
+    let first = menu_focus(&h).expect("the focus enters the overflow menu");
+    let rows: Vec<&str> = h.nodes.iter().filter(|(_, n)| n.role() == Role::MenuItem).filter_map(|(_, n)| n.label()).collect();
+    assert!(rows.contains(&"Swatches"), "the menu lists a tab that does not fit: {rows:?}");
+    assert!(first != "Transform" && h.tab(&first).is_none(), "the focused row names a panel whose tab does not fit: {first}");
+    h.press(Key::ArrowDown, Modifiers::NONE);
+    let second = menu_focus(&h).expect("the focus stays in the menu");
+    assert_ne!(second, first, "Down moves the focus to the next row");
+    h.press(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(menu_focus(&h).as_deref(), Some(first.as_str()), "Up moves it back");
+
+    // Escape closes the menu and gives the focus back to the strip, with the shown panel unchanged.
+    h.press(Key::Escape, Modifiers::NONE);
+    assert_eq!(expanded(&h), Some(false), "Escape closes the overflow menu");
+    assert!(h.strip_has_focus(), "Escape gives the focus back to the strip");
+    assert!(showing(&h.app.ui, "transform"), "Escape picks nothing");
+
+    // Enter on a row shows that panel; its tab is drawn and selected, and the focus stays on the strip.
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    h.press(Key::ArrowDown, Modifiers::NONE);
+    let picked = menu_focus(&h).expect("a row has the focus");
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(expanded(&h), Some(false), "Enter closes the overflow menu");
+    assert!(!showing(&h.app.ui, "transform"), "the picked panel replaces Transform");
+    let tab = h.nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Tab && n.label() == Some(picked.as_str()));
+    assert_eq!(tab.and_then(|n| n.is_selected()), Some(true), "the picked panel's tab, {picked}, is drawn and selected");
+    assert!(h.strip_has_focus(), "the focus stays on the strip after the pick");
+}
+
+/// A panel picked from a docked group's More tabs menu takes the strip's keyboard focus: the picked tab is the focused
+/// node, Space on the strip keeps that panel shown, and Escape from the menu leaves the focus on the picked tab. A tab
+/// a command shows takes the focus the same way.
+#[test]
+fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
+    use egui::accesskit::Role;
+    use egui::{Key, Modifiers};
+
+    let mut h = Harness::new();
+    let panels =
+        "swatches stroke color gradient character paragraph appearance align pathfinder brushes symbols transparency graphicStyles transform";
+    for panel in panels.split(' ') {
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+    }
+    h.frames(3);
+    assert!(showing(&h.app.ui, "transform"), "the last panel docked onto the group shows");
+    let focused_tab = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::Tab).and_then(|node| node.label()).map(str::to_owned);
+    let menu_focus = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::MenuItem).and_then(|node| node.label()).map(str::to_owned);
+    let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
+    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip");
+
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    h.press(Key::ArrowDown, Modifiers::NONE);
+    let picked = menu_focus(&h).expect("a row has the focus");
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(1);
+    assert!(!showing(&h.app.ui, "transform"), "the picked panel replaces Transform");
+    assert_eq!(focused_tab(&h), Some(picked.clone()), "the picked panel's tab has the focus");
+    h.press(Key::Space, Modifiers::NONE);
+    h.frames(1);
+    assert!(!showing(&h.app.ui, "transform"), "Space on the strip does not show Transform again");
+    let tab = h.nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Tab && n.label() == Some(picked.as_str()));
+    assert_eq!(tab.and_then(|n| n.is_selected()), Some(true), "Space on the strip keeps {picked} selected");
+
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert!(menu_focus(&h).is_some(), "a More tabs menu row has the focus before Escape");
+    h.press(Key::Escape, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(focused_tab(&h), Some(picked), "Escape leaves the focus on the picked tab");
+
+    h.app.run("window.panel.activate", json!({"panel": "transform"})).unwrap();
+    h.frames(1);
+    assert!(showing(&h.app.ui, "transform"), "the command shows Transform");
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert!(menu_focus(&h).is_some(), "a More tabs menu row has the focus before Escape");
+    h.press(Key::Escape, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(focused_tab(&h).as_deref(), Some("Transform"), "Escape leaves the focus on the tab a command showed");
+}
+
+/// A key that a panel's control takes builds the menus' states again: the control can change what a panel menu row
+/// reads without running a command.
+#[test]
+fn a_key_a_panel_control_takes_rebuilds_the_menus() {
+    let mut h = Harness::new();
+    let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
+    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip");
+    let before = h.app.menus.rebuilds;
+    h.press(egui::Key::F20, egui::Modifiers::NONE);
+    h.frames(2);
+    assert!(h.app.menus.rebuilds > before, "the key the strip took rebuilds the menus");
+}
+
+/// A tab group dragged out of the icon column by its grip floats as an expanded panel: its tabs show
+/// in the window, and a click on each tab shows that panel.
+#[test]
+fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() {
+    for (icon, tabs) in [("stroke", ["gradient", "transparency", "stroke"]), ("transform", ["align", "pathfinder", "transform"])] {
+        let mut h = Harness::new();
+        h.click(h.icon(icon).expect("the icon column is drawn").center());
+        h.frames(2);
+        let tab = h.tab(icon).expect("the flyout's tabs are drawn");
+        let grip = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Move tab group"))
+            .filter_map(|(_, node)| node.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+            .rfind(|grip| (grip.center().y - tab.center().y).abs() < 20.0)
+            .expect("the flyout's grip");
+        h.drag(grip.center(), h.canvas().center());
+        h.frames(2);
+        let layout = h.layout();
+        let window = floating_window(&layout, icon).unwrap_or_else(|| panic!("{icon}: the group floats"));
+        assert_eq!(window_panels(window).len(), 3, "{icon}: the whole group floats");
+        assert!(!window.column.iconic, "{icon}: the window is expanded");
+        assert!(in_iconic_column(&layout, "swatches"), "{icon}: the icon column stays collapsed");
+        for panel in tabs {
+            let tab = h.tab(panel).unwrap_or_else(|| panic!("{icon}: the {panel} tab is drawn"));
+            h.click(tab.center());
+            h.frames(1);
+            assert!(showing(&h.app.ui, panel), "{icon}: a click on the {panel} tab shows it");
+        }
+    }
+}
+
+/// Right-click `panel`'s tab and return the label of each menu row drawn with the x of its first
+/// glyph, on the screen and within the row's bounds.
+fn tab_menu_texts(h: &mut Harness, panel: &str) -> Vec<(String, f32, f32)> {
+    let tab = h.tab(panel).expect("the tab is drawn").center();
+    let secondary = |pressed| Event::PointerButton { pos: tab, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    h.frame(vec![Event::PointerMoved(tab), secondary(true)]);
+    h.frame(vec![secondary(false)]);
+    h.frames(2);
+    // Each menu row's label with the x of its first glyph, and that x within the row's bounds.
+    let shown = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| {
+            let egui::Shape::Text(t) = shape else { return None };
+            let text = t.galley.text().to_string();
+            let first = t.galley.rows.first().and_then(|r| Some(r.pos.x + r.row.glyphs.first()?.pos.x))?;
+            let x = (transform * t.pos).x + first * transform.scaling;
+            let row = h
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some(text.as_str()))
+                .find_map(|(_, n)| n.bounds())?;
+            Some((text, x, x - row.x0 as f32))
+        })
+        .collect();
+    h.press(egui::Key::Escape, Default::default());
+    shown
 }
 
 #[test]
-fn rail_flyout_collapse_arrow_folds_the_panel_back_without_moving_it() {
+fn a_tab_menus_stock_items_start_at_the_panel_items_check_column() {
     let mut h = Harness::new();
-    let icon = h.hit(&Hit::Icon("swatches".into())).unwrap();
-    h.click(icon.center());
-    let before = h.layout();
-    let arrow = collapse_to_icons_button(&h, "swatches").expect("opened rail panels offer collapse to icons");
-    h.click(arrow.center());
-    assert!(h.app.ui.open_panel.is_none());
-    assert!(craft_ui::docking::flyout::<String>(&h.ctx, area_id()).is_none());
-    assert_eq!(h.layout(), before, "folding a flyout leaves the dock layout intact");
-    let icon = h.hit(&Hit::Icon("swatches".into())).expect("the rail icon stays available");
-    h.click(icon.center());
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("swatches"));
-    assert!(h.tab("swatches").is_some());
+    let find = |shown: &[(String, f32, f32)], label: &str| {
+        shown.iter().find(|(t, ..)| t == label).map(|(_, x, within)| (*x, *within)).unwrap_or_else(|| panic!("{label} missing from {shown:?}"))
+    };
+    let shown = tab_menu_texts(&mut h, "layers");
+    let (panel_item, stock) = (find(&shown, "New Layer…"), find(&shown, "Float"));
+    assert!((panel_item.0 - stock.0).abs() < 0.5, "\"Float\" starts at {}, the panel's \"New Layer…\" at {}", stock.0, panel_item.0);
+    // With no document the Layers menu has no rows of its own, so nothing is indented for them.
+    h.app.run("file.close", json!({})).unwrap();
+    h.frame(vec![]);
+    let shown = tab_menu_texts(&mut h, "layers");
+    assert!(!shown.iter().any(|(t, ..)| t == "New Layer…"), "no Layers rows without a document");
+    let within = find(&shown, "Float").1;
+    assert!(within < stock.1 - 0.5, "\"Float\" starts {within} into its row with no rows before it, as far as {} after them", stock.1);
 }
 
+/// With Auto-Collapse Iconic Panels on, the popover the Gradient panel's stop chip opens from the panel's flyout leaves
+/// the flyout open while it shows; once it closes, a click away from the flyout still closes it, and a press away from
+/// both closes the popover and the flyout together.
 #[test]
-fn rail_flyout_collapse_arrow_closes_the_opening_icon_after_switching_tabs() {
+fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     let mut h = Harness::new();
-    h.app.ui.docking = Some(h.layout());
-    let icon = h.hit(&Hit::Icon("swatches".into())).unwrap();
-    h.click(icon.center());
-    let brushes = h.tab("brushes").unwrap();
-    h.click(brushes.center());
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("swatches"));
-    let before = h.layout();
-    let arrow = collapse_to_icons_button(&h, "brushes").expect("the active tab has a collapse arrow");
-    h.click(arrow.center());
-    assert!(h.app.ui.open_panel.is_none());
-    assert!(craft_ui::docking::flyout::<String>(&h.ctx, area_id()).is_none());
-    assert_eq!(h.layout(), before, "all tabs and their active state stay in the rail");
+    h.app.session.prefs.auto_collapse_icon_panels = true;
+    h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#2468ac"}, {"offset": 1, "color": "#e09020"}]);
+    h.app.run("paint.setFill", json!({"keepModel": true, "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    h.app.run("paint.setStroke", json!({"none": true, "focus": false})).unwrap();
+    h.app.select_tool("directSelection");
+    h.app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    h.app.run("window.panel", json!({"panel": "gradient"})).unwrap();
+    h.frames(3);
+    let flyout = h.app.ui.open_panel.clone();
+    assert!(flyout.is_some(), "the Gradient panel opens in its icon column's flyout");
+    let popover = craft::ui::dialog::dialog_id(crate::dialogs::gradient_stop::KIND);
+    let popover_open = |h: &Harness| h.app.dialogs().unwrap().with(|host| host.stack().contains(popover));
+    let chip = h
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Edit the stop"))
+        .find_map(|(_, node)| node.bounds())
+        .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+        .expect("the flyout's stop chip");
+    h.click(chip.center());
+    h.frames(3);
+    assert!(popover_open(&h), "the chip opens the stop popover");
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout stays open while its panel's popover shows");
+    h.press(egui::Key::Escape, Default::default());
+    h.frames(2);
+    assert!(!popover_open(&h), "Escape closes the popover");
+    assert_eq!(h.app.ui.open_panel, flyout, "closing the popover leaves the flyout open");
+    h.click(h.canvas().center());
+    assert_eq!(h.app.ui.open_panel, None, "a click away from the flyout still closes it");
+
+    // With the popover open again, one press away from both closes the popover and the flyout.
+    h.app.run("window.panel", json!({"panel": "gradient"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout opens again");
+    h.click(chip.center());
+    h.frames(3);
+    assert!(popover_open(&h), "the chip opens the stop popover again");
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout stays open while the popover shows");
+    h.click(h.canvas().center());
+    h.frames(2);
+    assert!(!popover_open(&h), "a press away closes the popover");
+    assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
+}
+
+/// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not
+/// replayed, so the rerun reads the open state saved on the discarded pass; the save runs on
+/// every pass. A closed popover's body still runs through its exit fade, so the last check is
+/// made a second later, after any fade has ended.
+#[test]
+fn a_discarded_stroke_link_click_opens_stroke_options() {
+    for (control_bar, label) in [(true, "Stroke:"), (false, "Stroke")] {
+        let mut h = Harness::new();
+        h.app.ui.control_bar = control_bar;
+        h.app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap();
+        h.app.select_tool("selection");
+        h.frames(3);
+        let link = h
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Link && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("{label} link is shown"));
+        let pos = pos2(((link.x0 + link.x1) / 2.0) as f32, ((link.y0 + link.y1) / 2.0) as f32);
+        let has_stroke_options = |h: &Harness| h.nodes.iter().any(|(_, n)| n.label() == Some("Stroke Options"));
+        let passes = h.click_in_discarded_pass(pos);
+        assert!(passes > 1, "{label}: the click's pass was discarded and run again");
+        assert!(has_stroke_options(&h), "{label}: Stroke Options opens after the discarded click");
+        h.time += 1.0;
+        h.frames(2);
+        assert!(has_stroke_options(&h), "{label}: Stroke Options is still open once any exit fade has ended");
+    }
 }

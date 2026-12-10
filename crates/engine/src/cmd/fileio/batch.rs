@@ -13,36 +13,73 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_param(p, "label").unwrap_or("Batch").to_string();
     // The active artboard the app passes, for the steps that act on it.
     let artboard = p.get("artboard").and_then(Value::as_u64);
+    // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
+    // journal entry keeps it, so a replay skips the same files.
+    let no_files = match p.get("fileAccess") {
+        None | Some(Value::Null | Value::Bool(true)) => None,
+        Some(Value::Bool(false)) => Some(crate::file_access::AutomationRoots::none()),
+        Some(_) => return Err(bad("command.batch", "`fileAccess` must be true or false")),
+    };
+    let require_save_path = match p.get("requireSavePath") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad("command.batch", "`requireSavePath` must be true or false")),
+    };
     // What an error rolls back besides the documents: session-level state a step may change
-    // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group).
+    // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
+    // Concept to Vector jobs, the selected gradient stop, midpoint and freeform point, the
+    // Appearance panel's active row).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
+        let open = s.holds_interaction() || s.docs.iter().any(|d| d.interaction.is_some());
         super::super::edit::settle_interaction(s)?;
+        s.plugin_events_batch_settled(open);
     }
     let saved = (s.paint.clone(), s.fill_active, s.draw_mode, s.draw_inside, s.clipboard.clone(), s.untitled_counter, s.explicit_undo_group.clone());
+    let (clipboard_copied, copies) = (s.clipboard_copied, s.copies);
+    let gradient_marks = s.gradient_marks();
+    let appearance_item = s.active_appearance_item.clone();
+    let concept_jobs = s.concept_jobs_snapshot();
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
     let active = s.active;
+    let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
+    // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
+    let swatch_renames = s.swatch_renames.clone();
+    let opens = s.plugin_events_mark();
     s.batch_stash = Some(vec![]);
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
-    let r = run_steps(s, &label, artboard, &mut cmds, &mut grouped);
+    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, artboard, require_save_path, &mut cmds, &mut grouped));
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
             s.notify_text_tool("batch.end");
             s.batch_steps = Some(grouped);
+            s.prune_concept_jobs();
             results
         }
         Err(e) => {
+            s.swatch_renames = swatch_renames;
             roll_back(s, start, &stash);
+            if let Some(mut trail) = style_trail {
+                trail.resources_scanned = s.script_style_trail.resources_scanned;
+                s.script_style_trail = trail;
+            }
+            // The documents the steps opened are closed again: plug-ins are not told of them.
+            s.forget_plugin_opens_since(opens);
             s.notify_text_tool("batch.rollBack");
             s.active = active;
+            s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
+            (s.clipboard_copied, s.copies) = (clipboard_copied, copies);
+            s.put_gradient_marks(gradient_marks);
+            s.active_appearance_item = appearance_item;
             s.pending_paint = None;
+            s.restore_concept_jobs(concept_jobs);
             return Err(e);
         }
     };
@@ -67,6 +104,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         o.insert("commands".into(), Value::Array(cmds));
     }
     if !s.previewing {
+        s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry));
     }
     Ok(json!({ "results": results }))
@@ -76,13 +114,22 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
 /// starts (one for all the steps in that document), so a step may open, switch or close documents.
 /// A step that acts on the active artboard ([`crate::ON_ACTIVE_ARTBOARD`]) and names none gets
 /// `artboard`, as the Artboards panel shows it in the document the step runs in: past that
-/// document's last artboard, the last one. A step that resizes the active artboard
-/// ([`crate::FIT_ACTIVE_ARTBOARD`]) and names no `index` gets that artboard as its `index`.
+/// document's last artboard, the last one; a Paste in Place, in Front or in Back step that names
+/// `artboards` keeps them, and one that names neither, while the Artboard tool is chosen with
+/// several artboards selected, pastes on those. A Fit to Artwork Bounds step that names neither
+/// `index` nor `indices`, while the Artboard tool is chosen with two or more artboards selected when
+/// the step runs, gets those as its `indices`. Otherwise a step that resizes the active artboard
+/// ([`crate::FIT_ACTIVE_ARTBOARD`]) and names no `index` (nor `indices`, for Fit to Artwork Bounds)
+/// gets that artboard as its `index`. A Fit to Artwork Bounds step that still names neither gets
+/// `index` 0, the command's default. A Fit to Artwork Bounds step's journal entry records the
+/// `indices` or `index` it got.
+/// With `require_save_path`, a `document.save` step must write a file.
 /// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them.
 fn run_steps(
     s: &mut Session,
     label: &str,
     artboard: Option<u64>,
+    require_save_path: bool,
     cmds: &mut [Value],
     grouped: &mut Vec<(Vec<u64>, Option<usize>)>,
 ) -> Result<Vec<Value>> {
@@ -98,32 +145,62 @@ fn run_steps(
         if s.active().is_some() {
             s.begin_interaction(label)?;
         }
-        let mut params = c.get("params").cloned().unwrap_or(json!({}));
+        // `"params": null` reads as no params, so the artboards below can still be added.
+        let mut params = c.get("params").filter(|v| !v.is_null()).cloned().unwrap_or(json!({}));
         let key = if crate::ON_ACTIVE_ARTBOARD.contains(&id.as_str()) {
             Some("artboard")
         } else {
             crate::FIT_ACTIVE_ARTBOARD.contains(&id.as_str()).then_some("index")
         };
+        // A paste step that names its `artboards` keeps them; one that names neither key, while the
+        // Artboard tool is chosen with several artboards selected, pastes on those.
+        let names_artboards = id.starts_with("edit.pasteIn")
+            && (params.get("artboards").is_some() || (params.get("artboard").is_none() && !crate::cmd::edit::artboard_tool_picks(s).is_empty()));
+        // A Fit to Artwork Bounds step that names neither `index` nor `indices`, while the Artboard
+        // tool is chosen with two or more artboards selected, fits those.
+        let fit_unnamed = id == "artboard.fitToArt" && params.get("index").is_none() && params.get("indices").is_none();
+        let fit_picks = if fit_unnamed { crate::cmd::edit::artboard_tool_picks(s) } else { Vec::new() };
+        if !fit_picks.is_empty()
+            && let Some(o) = params.as_object_mut()
+        {
+            o.insert("indices".into(), json!(fit_picks));
+        }
         if let Some(a) = artboard
             && let Some(key) = key
             && params.get(key).is_none()
+            && !(id == "artboard.fitToArt" && params.get("indices").is_some())
+            && !names_artboards
             && let Some(last) = s.active().and_then(|d| d.doc.artboards.len().checked_sub(1))
             && let Some(o) = params.as_object_mut()
         {
             o.insert(key.into(), json!(usize::try_from(a).map_or(last, |a| a.min(last))));
         }
+        // With neither, the step fits the command's default, the first artboard, named here so the
+        // journal records it.
+        if fit_unnamed
+            && params.get("index").is_none()
+            && params.get("indices").is_none()
+            && let Some(o) = params.as_object_mut()
+        {
+            o.insert("index".into(), json!(0));
+        }
         // The documents with an undo group open, held so that the step's first edit in one copies it.
         let start = s.active().map(|d| d.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
-        let (v, noted) =
-            s.execute_step(&id, &params).map_err(|e| EngineError::Other(format!("batch step {} (`{id}`) failed: {e}", results.len())))?;
+        let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
+        let (v, noted) = s.execute_step(&id, &params).map_err(|e| step_error(&e.to_string()))?;
+        if require_save_path && id == "document.save" && v.get("path").is_none() && v.get("dataBase64").is_some() {
+            return Err(step_error("the document has no file of its own to save to"));
+        }
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }
         grouped.push(step_groups(s, start, &held));
         // The step's journal entry records what it took from the preferences or the clock (a
-        // save's date, a new document's), as a command of its own would.
-        if noted != params
+        // save's date, a new document's), as a command of its own would, and the artboards a Fit to
+        // Artwork Bounds step took from the Artboard tool, the batch or the command's default, so a
+        // replay does not fit the artboards the Artboard tool has selected then.
+        if (noted != params || fit_unnamed)
             && let Some(c) = c.as_object_mut()
         {
             c.insert("params".into(), noted);

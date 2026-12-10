@@ -1,13 +1,13 @@
 //! Character panel › Anti-aliasing Method: type drawn as pixels with None, Sharp, Crisp or Strong
 //! edges.
 
+use craft_geom::Point;
+use craft_geom::shapes::rectangle;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::{PatternDef, PatternEdit};
 use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun, TypeAntiAlias};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, Node, NodeKind, TextKind};
-use vectorcraft_geom::Point;
-use vectorcraft_geom::shapes::rectangle;
 
 use crate::options::MAX_CONTEXT_SIDE;
 use crate::*;
@@ -41,6 +41,17 @@ fn alphas(d: &Document, opts: &RenderOptions) -> Vec<u8> {
 /// Pixels the type covers only in part.
 fn partial(a: &[u8]) -> usize {
     a.iter().filter(|v| **v > 0 && **v < 255).count()
+}
+
+#[test]
+fn a_plain_patch_defers_frame_sensitive_type_edges() {
+    let mut renderer = Renderer::new();
+    renderer.threads = 0;
+    let opts = RenderOptions::default();
+    let sharp = page(TypeAntiAlias::Sharp, None);
+    let crisp = page(TypeAntiAlias::Crisp, None);
+    assert!(renderer.render_plain_patch(&sharp, W, H, Affine::IDENTITY, &opts).is_some());
+    assert!(renderer.render_plain_patch(&crisp, W, H, Affine::IDENTITY, &opts).is_none());
 }
 
 /// The first pixels of `drawn` (type drawn with `m`) that are not the share `edge_coverage` gives
@@ -660,7 +671,7 @@ fn type_in_a_translucent_scatter_brush_stroke_keeps_its_opacity() {
         if let Some(st) = ap.stroke_mut() {
             st.brush = Some("Letters".into());
         }
-        let line = vectorcraft_geom::shapes::line(Point::new(20.0, 45.0), Point::new(240.0, 45.0));
+        let line = craft_geom::shapes::line(Point::new(20.0, 45.0), Point::new(240.0, 45.0));
         let mut n = Node::path(d.alloc_id(), line, ap);
         n.opacity = opacity;
         let l = d.layers[0].id;
@@ -859,7 +870,7 @@ fn type_outside_its_frame_is_drawn() {
 fn a_pan_draws_the_type_from_the_kept_pixels() {
     let _fonts = crate::tests_fontchange::fonts_steady();
     let opts = RenderOptions::default();
-    let fonts = || vectorcraft_text::FontDb::global().generation();
+    let fonts = vectorcraft_text::layout_inputs;
     // How many type objects a renderer drew offscreen for `b` in `second` after drawing `a` in
     // `first`. The second frame's pixels are a new renderer's, each channel within `near`. The
     // frames are drawn again while the fonts change between them (other tests load fonts, and the

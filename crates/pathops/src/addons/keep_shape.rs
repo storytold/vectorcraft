@@ -4,8 +4,8 @@
 //! [`simplify_keep_shape`] removes as many as it can while every new segment stays within a
 //! tolerance of the original outline.
 
+use craft_geom::{Anchor, PathData, SubPath};
 use kurbo::{CubicBez, ParamCurve, ParamCurveNearest};
-use vectorcraft_geom::{Anchor, PathData, SubPath};
 
 use crate::edit::remove_anchor;
 use crate::fit::{end_tangent, start_tangent};
@@ -27,7 +27,7 @@ const ACCURACY: f64 = 1e-6;
 fn merged(prev: &Anchor, cur: &Anchor, next: &Anchor) -> CubicBez {
     let mut run = SubPath::new(vec![*prev, *cur, *next], false);
     remove_anchor(&mut run, 1);
-    match run.anchors.as_slice() {
+    match &*run.anchors.contiguous() {
         [a, b] => CubicBez::new(prev.p, a.h_out, b.h_in, next.p),
         _ => CubicBez::new(prev.p, prev.h_out, next.h_in, next.p),
     }
@@ -215,8 +215,8 @@ impl<'a> Reducer<'a> {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Anchor, PathData, SubPath};
     use kurbo::{ParamCurveNearest, Point, Vec2};
-    use vectorcraft_geom::{Anchor, PathData, SubPath};
 
     use super::{remove_anchor_keep_shape, simplify_keep_shape};
 

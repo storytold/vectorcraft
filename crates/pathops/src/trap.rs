@@ -2,8 +2,8 @@
 //! area of an adjoining colour, so a slight misregistration on press leaves no paper gap between
 //! them. See `vectorcraft_effects::trap` for which colour spreads and how the strip is painted.
 
+use craft_geom::{FillRule, PathData};
 use kurbo::Affine;
-use vectorcraft_geom::{FillRule, PathData};
 
 use crate::boolean::{BoolOp, try_boolean, try_normalize};
 use crate::offset::{Cap, Join, outline_stroke};
@@ -67,8 +67,8 @@ pub fn trap_band(
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_geom::Rect;
-    use vectorcraft_geom::shapes::rectangle;
+    use craft_geom::Rect;
+    use craft_geom::shapes::rectangle;
 
     use super::*;
 

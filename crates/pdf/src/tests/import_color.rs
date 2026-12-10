@@ -1,10 +1,10 @@
 //! Imported colours keep their model: CMYK, Gray, spot inks (Separation, DeviceN) at a tint, in
 //! solid paints and shading stops; a CMYK file opens as a CMYK document.
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, shapes};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
 
 use crate::import_color::{Colors, Space};
@@ -472,7 +472,7 @@ fn ink_names_never_clash_with_the_document_swatches() {
 
 #[test]
 fn colour_spaces_are_read_from_the_interpreters_debug_form() {
-    let pdf = craft_pdf::syntax::Pdf::new(pdf(&[PdfPage::new(10.0, 10.0, "")], None)).unwrap();
+    let pdf = craft::pdf::syntax::Pdf::new(pdf(&[PdfPage::new(10.0, 10.0, "")], None)).unwrap();
     let mut c = Colors::new(&pdf, vec![]);
     for (text, n, want) in [
         ("ColorSpace(DeviceCmyk)", 4, Space::Cmyk),
@@ -497,14 +497,14 @@ fn colour_spaces_are_read_from_the_interpreters_debug_form() {
 /// stray `-`) is left out when the file's ink spaces are looked for, and the inks after it are found.
 #[test]
 fn inks_are_found_past_dictionary_values_the_reader_cannot_parse() {
-    use craft_pdf::interpret::Function;
-    use craft_pdf::syntax::object::{FromBytes, Object};
+    use craft::pdf::interpret::Function;
+    use craft::pdf::syntax::object::{FromBytes, Object};
     let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 1 0] /N 1 >>";
     let key = format!("{:?}", Function::new(&Object::from_bytes(tint.as_bytes()).unwrap()).unwrap());
     for junk in ["/#zz", "12-.5"] {
         let page = page_with(&format!("/A {junk} /CS0 [/Separation /Gold /DeviceCMYK {tint}]"), &[("CS0", "1")]);
         // Opened by the reader alone, without the checks of `pages::open`.
-        let pdf = craft_pdf::syntax::Pdf::new(pdf(&[page], None)).unwrap();
+        let pdf = craft::pdf::syntax::Pdf::new(pdf(&[page], None)).unwrap();
         let mut c = Colors::new(&pdf, vec![]);
         let space = c.space_of(&format!("ColorSpace(Separation(Separation {{ tint_transform: {key} }}))"), 1, None);
         assert_eq!(space, Space::Inks(0), "{junk}");
@@ -559,4 +559,64 @@ fn rgb_numbers_stand_in_editor_documents_only() {
     };
     assert!(near(color(true), Color::rgb(0.2, 0.6, 0.4)), "{:?}", color(true));
     assert!(!near(color(false), Color::rgb(0.2, 0.6, 0.4)), "{:?}", color(false));
+}
+
+/// The space the scan of a page holding colour spaces `spaces` finds for a Gold Separation (tint
+/// transform [`GOLD_TINT`]).
+fn gold_space(spaces: &str) -> Space {
+    use craft::pdf::interpret::Function;
+    use craft::pdf::syntax::object::{FromBytes, Object};
+    let key = format!("{:?}", Function::new(&Object::from_bytes(GOLD_TINT.as_bytes()).unwrap()).unwrap());
+    let pdf = craft::pdf::syntax::Pdf::new(pdf(&[page_with(spaces, &[])], None)).unwrap();
+    Colors::new(&pdf, vec![]).space_of(&format!("ColorSpace(Separation(Separation {{ tint_transform: {key} }}))"), 1, None)
+}
+
+const GOLD_TINT: &str = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 1 0] /N 1 >>";
+
+/// The scan for ink spaces looks 32 levels into an object and no deeper.
+#[test]
+fn ink_spaces_nested_past_the_scan_depth_are_not_found() {
+    let gold = format!("[/Separation /Gold /DeviceCMYK {GOLD_TINT}]");
+    let nested = |levels: usize| format!("/A {}{gold}{}", "[".repeat(levels), "]".repeat(levels));
+    assert_eq!(gold_space(&nested(20)), Space::Inks(0));
+    assert_eq!(gold_space(&nested(40)), Space::Other);
+}
+
+/// The scan keeps 4,096 ink spaces: a space after that many others is not found.
+#[test]
+fn ink_spaces_past_the_scan_count_are_not_found() {
+    let filler = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>";
+    let spaces = |n: usize| -> String {
+        let fillers: String = (0..n).map(|i| format!("[/Separation /Ink{i} /DeviceCMYK {filler}]")).collect();
+        format!("/A [{fillers}[/Separation /Gold /DeviceCMYK {GOLD_TINT}]]")
+    };
+    assert_eq!(gold_space(&spaces(4095)), Space::Inks(4095));
+    assert_eq!(gold_space(&spaces(4096)), Space::Other);
+}
+
+/// A one-ink image of more pixels than a CMYK image may have is refused before its samples are
+/// decoded; the same samples read at a smaller size are not.
+#[test]
+fn one_ink_images_past_the_pixel_cap_are_refused() {
+    use std::io::Write;
+    let side = 8193u32;
+    let row = (side as usize).div_ceil(8);
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    z.write_all(&vec![0u8; row * side as usize]).unwrap();
+    let hex: String = z.finish().unwrap().iter().map(|b| format!("{b:02x}")).collect();
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width {side} /Height {side} /BitsPerComponent 1 /ColorSpace [/Separation /Gold /DeviceCMYK {GOLD_TINT}] /Filter [/ASCIIHexDecode /FlateDecode] /Length {} >>\nstream\n{hex}>\nendstream",
+        hex.len() + 1
+    );
+    let file = craft::pdf::syntax::Pdf::new(pdf_with(&[PdfPage::new(10.0, 10.0, "")], &[&image], None)).unwrap();
+    let st = file
+        .objects()
+        .into_iter()
+        .find_map(|o| match o {
+            craft::pdf::syntax::object::Object::Stream(s) if s.dict().contains_key(b"Width") => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(crate::import_image::tint_gray(&st, side, side).map(|g| g.len()), Err(crate::import_image::UNREAD_TINTS));
+    assert_eq!(crate::import_image::tint_gray(&st, 16, 2), Ok(vec![255; 32]));
 }

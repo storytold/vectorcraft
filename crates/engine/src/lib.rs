@@ -5,13 +5,18 @@
 //! server all go through [`Session::execute`]. Tools (pointer gestures) are hosted here too and
 //! reduce to commands, so every gesture is journaled and replayable.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod cmd;
+pub mod concept_vector;
 pub mod file_access;
 pub mod guard;
 pub mod inspect;
 pub mod journal;
 pub mod link_watch;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod packs;
+pub mod plugin_events;
 pub mod schemas;
 pub mod steps;
 pub mod store;
@@ -20,22 +25,31 @@ pub mod units;
 
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::Value;
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
-use vectorcraft_geom::Affine;
 use vectorcraft_tools::{PaintDefaults, Tool};
 
-pub use cmd::clipboard::Clipboard;
+pub use cmd::clipboard::{Clipboard, SourceLayer};
 pub use cmd::create::constrain_click;
-pub use cmd::distortcmds::perspective_click;
+pub use cmd::distortcmds::{perspective_click, width_point_pair};
+pub use cmd::flare::flare_settings;
+pub use cmd::gradient::{GradientEditPaints, StopOwner};
+pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
-pub use cmd::pathops::auto_simplify_level;
+pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_simplify_level, can_outline_stroke};
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects};
+pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
+pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
+pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use journal::Journal;
 pub use tooling::{UiRequest, ViewInfo};
+/// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
+/// `main` and `dwg::use_own_worker` at startup.
+pub use vectorcraft_cad::dwg;
 pub use vectorcraft_doc as doc;
 pub use vectorcraft_doc::cancel;
 pub use vectorcraft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
@@ -45,18 +59,35 @@ pub use vectorcraft_tools as tools;
 pub use vectorcraft_doc::MAX_COORD;
 const _: () = assert!(vectorcraft_doc::MAX_DEPTH == 32, "TOO_DEEP (and its catalog rows) names the cap");
 
+pub struct ArtboardDeletionGuard {
+    pub document: (u64, u64),
+    pub artboard: u32,
+    pub message: String,
+}
+
+/// The maximum number of newest swatch renames a session keeps until they are taken.
+pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
+
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
     pub prefs: Prefs,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
+    pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
     /// Fill/stroke for new art (the toolbar proxy).
     pub paint: PaintDefaults,
     /// Which proxy is in front (true = Fill, false = Stroke) — the X key toggles.
     pub fill_active: bool,
     /// Internal clipboard: the copied objects and the document resources they use.
     pub clipboard: Clipboard,
+    /// How many times Copy or Cut has put art, guides or artboards on [`Self::clipboard`].
+    pub(crate) copies: u64,
+    /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
+    pub(crate) clipboard_copied: bool,
+    /// The host's system clipboard carries enhanced metafiles (Windows): Copy offers other apps an
+    /// EMF of the copied objects besides its other formats. Off by default.
+    pub clipboard_metafile: bool,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,
     /// About the most memory the undo steps of all the open documents may keep together
@@ -70,6 +101,18 @@ pub struct Session {
     /// While Cmd lends `tool` (a selection tool) for a drag: the tool it was lent to, which comes
     /// back as it was at the release ([`Session::pointer`]).
     pub(crate) lender: Option<Box<dyn Tool>>,
+    /// While tool actions that end by switching back to a tool that paints with the chosen colors
+    /// are applied (the Eyedropper's sample into a stop of the Live Paint Bucket's gradient), and
+    /// while a tool such a tool lent is deactivated as it goes back, that tool's id: their paint
+    /// commands change the colors it paints with ([`Session::tool_paints`]).
+    pub(crate) back_to_painter: Option<&'static str>,
+    /// Whose gradient the stop was on when the Eyedropper was last armed to sample into one
+    /// (`tool.setOption {stop}`), when it was the gradient a tool paints with
+    /// ([`Session::painting_tool`]); None for a stop of the selection's paint. A pick armed for
+    /// such a stop samples only into a stop selected on that gradient, and otherwise ends.
+    pub(crate) stop_pick: Option<cmd::gradient::StopOwner>,
+    /// The point and document revision the Eyedropper was armed for.
+    freeform_point_pick: Option<tooling::FreeformPointPick>,
     /// Pointer and key input that came while the tool computed an edit on another thread, each with
     /// its number and view, made in order once the edit is applied.
     held_input: std::collections::VecDeque<(u64, tooling::HeldInput, ViewInfo)>,
@@ -98,6 +141,23 @@ pub struct Session {
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection): the one Cmd
     /// lends the other tools. None until one is chosen.
     pub(crate) last_selection_tool: Option<&'static str>,
+    /// Direct Selection or Group Selection, whichever was chosen last: the one Cmd lends the
+    /// Selection tool. None until one is chosen.
+    pub(crate) last_part_selection_tool: Option<&'static str>,
+    /// The selection tool Cmd lent the last press, which also takes the double-click or
+    /// triple-click that follows it, with the uid of the document and the id of the tool it was
+    /// lent from: a follow-up in another document, after a tool switch (also one back to the same
+    /// tool) or after the tool starts afresh is not lent. None when the press was not lent.
+    pub(crate) press_lent: Option<(Option<u64>, &'static str, &'static str)>,
+    /// The uid of the document in which a Cmd press with the Selection tool armed Select Behind
+    /// ([`Session::behind_armed`]): Cmd has been held since. None once Cmd is let go, the tool
+    /// changes or another document becomes active.
+    pub(crate) behind_armed: Option<Option<u64>>,
+    /// The selection tool a Cmd press would borrow at the pointer, as [`Session::hover_tool_at`]
+    /// or [`Session::cursor`] last found it with Cmd held (None inside when it found none), with
+    /// the document state, active tool and keys it was found for. None when it was last asked
+    /// without Cmd.
+    pub(crate) hover_lent: Option<(tooling::HoverKey, Option<&'static str>)>,
     pub(crate) last_view: ViewInfo,
     /// The selection tools' measurements for the active document as it is: a pointer move or a
     /// cursor asked for again over an unchanged document and selection measures nothing again.
@@ -106,6 +166,11 @@ pub struct Session {
     /// Set while saved steps play ([`Session::replay`]): [`Session::execute`] then takes keys the
     /// command's params description doesn't name instead of refusing them.
     replaying: bool,
+    /// Set when a command that draws a shape was journaled outside saved steps
+    /// ([`Session::take_shape_drawn`]).
+    shape_drawn: bool,
+    /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
+    prefs_resets: Vec<Option<&'static str>>,
     /// Set when the active tool panicked (see [`guard`]); reported by the next tool event.
     tool_panic: Option<EngineError>,
     /// How many times switching or closing documents, or replacing the active one, has started the
@@ -125,6 +190,9 @@ pub struct Session {
     /// shared by the Gradient tool's annotator, the Gradient and Color panels and agents: read it
     /// with [`Session::selected_stop`].
     pub(crate) gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    /// The Gradient panel's selected midpoint diamond (the one after that stop) and whose gradient it was selected
+    /// on: read it with [`Session::selected_gradient_midpoint`].
+    pub(crate) gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,
@@ -142,6 +210,9 @@ pub struct Session {
     pub(crate) pending_paint: Option<Paint>,
     /// User Defined and loaded swatch libraries (Window → Swatch Libraries); not saved.
     pub swatch_libraries: cmd::swatchlib::Libraries,
+    /// The graph designs of the documents loaded as swatch libraries (Window → Swatch Libraries →
+    /// Other Library…), for the Graph Column and Graph Marker dialogs; not saved.
+    pub graph_design_libraries: cmd::swatchlib::DesignLibraries,
     /// The selected freeform gradient point (`paint.freeform.selectPoint`) and whose gradient it
     /// was selected on: read it with [`Session::selected_freeform_point`].
     pub(crate) freeform_point: Option<(usize, cmd::gradient::StopOwner)>,
@@ -151,6 +222,13 @@ pub struct Session {
     pub symbol_libraries: cmd::symbollib::Libraries,
     /// User Defined and loaded brush libraries (Window → Brush Libraries); not saved.
     pub brush_libraries: cmd::brushlib::Libraries,
+    /// The custom arrowheads of the arrowheads file (`stroke.arrowheads.*`); none without one.
+    pub arrowheads: cmd::arrowheads::Arrowheads,
+    /// The custom bevels of the bevels file (`threeD.bevels.*`); none without one.
+    pub bevels: cmd::bevels::Bevels,
+    /// The id each loaded library outside a request's read roots has been shown under, by its own id
+    /// ([`cmd::swatchlib::concealed_library_ids`]), kept for the session.
+    shown_library_ids: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// The Libraries panel's libraries of graphics, colours and text styles (`library.*`).
     pub libraries: cmd::library::Libraries,
     /// Where the saved PDF presets are kept, one file each; `None`: only for the session
@@ -168,23 +246,60 @@ pub struct Session {
     /// Where the plug-ins `plugin.install` installs are kept; `None`: only for the process
     /// ([`Session::attach_plugin_store`]).
     plugin_dir: Option<std::path::PathBuf>,
+    /// Plug-in loads running on worker threads, oldest first ([`Session::poll_plugin_loads`]).
+    plugin_loads: std::collections::VecDeque<store::PluginLoad>,
+    /// Whether the loads of the stored plug-ins and of the plug-ins folder go on after the call
+    /// that starts them ([`Session::load_plugins_in_background`]).
+    plugin_loads_in_background: bool,
+    /// The Language packs' generation the documents were last laid out for
+    /// ([`Session::poll_language_packs`]).
+    packs_seen: u64,
     /// The Scripts folder, whose scripts File › Scripts lists; `None`: no folder
     /// ([`Session::attach_scripts_dir`]).
     scripts_dir: Option<std::path::PathBuf>,
-    /// The plug-in ids whose grant in the plug-in store should be gone but could not be removed:
-    /// [`Session::plugin_approver`] and a load of the store do not count those grants, and a successful
-    /// [`Session::store_grant`] for the id takes it out.
-    ignored_plugin_grants: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// The Startup Scripts folder, whose scripts `script.startup.run` runs; `None`: no folder
+    /// ([`Session::attach_startup_scripts_dir`]).
+    startup_scripts_dir: Option<std::path::PathBuf>,
+    /// How listings of the Scripts and Startup Scripts folders measure their time
+    /// ([`Session::set_script_listing_clock`]).
+    script_listing_clock: script::folder::Clock,
+    /// The folder of File Info's metadata templates; `None`: no folder
+    /// ([`Session::attach_metadata_templates_dir`]).
+    metadata_templates_dir: Option<std::path::PathBuf>,
+    /// The folder of the New Document profiles `file.new` starts documents from; `None`: none,
+    /// every document starts with the defaults ([`Session::attach_new_doc_profiles`]).
+    new_doc_profile_dir: Option<std::path::PathBuf>,
+    /// The folder of the proof setups `view.proofSetup.save` saves by name and View → Proof Setup
+    /// lists; `None`: no folder ([`Session::attach_proof_setups`]).
+    proof_setup_dir: Option<std::path::PathBuf>,
+    /// How many proof setup files `view.proofSetup.save` wrote ([`Session::proof_setup_saves`]).
+    proof_setup_saves: u64,
+    /// The folder of each script's data folder (`Folder.userData`), beside which the grants file
+    /// keeps the file access people allowed scripts; `None`: no folder
+    /// ([`Session::attach_script_data`]).
+    script_data_dir: Option<std::path::PathBuf>,
     /// A filter's output that a run made in the background handed in for `plugin.run` to apply
     /// ([`cmd::plugin::FilterRun::hand_in`]); the next `plugin.run` takes it.
     plugin_output: Option<cmd::plugin::HandedIn>,
+    /// What each panel plug-in keeps between its events, by plug-in id (`plugin.panelEvent`): the
+    /// `state` it last returned, handed back with its next event, with the plug-in's
+    /// [`vectorcraft_plugins::registry::removed_at`] when it was given the state it answered: a
+    /// removal in any session since ends it. Not saved.
+    panel_states: std::collections::BTreeMap<String, (u64, serde_json::Value)>,
+    /// The modules a load in another place checked, with the manifest it read
+    /// ([`Session::hand_in_checked_plugin`]), the newest last.
+    plugin_checked: Vec<cmd::plugin::Checked>,
+    /// The run of a filter that calls commands that holds the documents while the web build's
+    /// plug-in worker runs it ([`cmd::plugin::FilterRun::begin_calls`]).
+    plugin_calling: Option<cmd::plugin::Calling>,
     /// What a person approved for the next `plugin.install` ([`Session::approve_plugin_install`]);
     /// that install spends it, whatever it does.
     plugin_install_approval: Option<cmd::plugin::InstallApproval>,
     /// `plugin.install` takes `grant` and `allowHeavy` from any request
     /// ([`Session::allow_plugin_grants_from_requests`]).
     plugin_grants_from_requests: bool,
-    /// URLs recently given in the Attributes panel (`attributes.set {url}`), newest first; not saved.
+    /// URLs recently given in the Attributes panel (`attributes.set {url}`), newest first, at most
+    /// [`cmd::RECENT_URLS`]; not saved.
     pub recent_urls: Vec<String>,
     /// The saved tracing presets' revision and latest changes ([`Session::trace_presets_revision`]).
     pub(crate) trace_preset_changes: cmd::TracePresetChanges,
@@ -201,6 +316,11 @@ pub struct Session {
     /// The running top-level query command changed the selection and is journaled like any other
     /// command ([`Session::journal_query`]).
     journal_query: bool,
+    /// The running top-level command changed only the paint defaults, as the Live Paint Bucket
+    /// or `defaultsOnly: true` has a paint command do, when new art would have taken this
+    /// appearance (none: nothing selected): unless a later batch step changes it, the selection's
+    /// appearance does not replace the defaults afterwards ([`Session::inherit_new_art`]).
+    pub(crate) defaults_only_ran: Option<Option<cmd::newart::NewArtSource>>,
     /// From `edit.undoGroup.begin` to `edit.undoGroup.end`: the name of the undo step (`None`: after
     /// its first edit). Each document opened or created meanwhile opens an undo group of its own
     /// ([`Session::add_document`]). `None` otherwise.
@@ -212,10 +332,14 @@ pub struct Session {
     /// groups: for each step, the documents ([`DocState::uid`]) whose undo groups it belongs to, and
     /// the index of the document it left active when it changed the active document.
     pub(crate) batch_steps: Option<Vec<(Vec<u64>, Option<usize>)>>,
-    /// After `command.batch` kept a color-mode step's new-art colors, until the top-level command
-    /// has inherited the selection's appearance: the documents ([`DocState::uid`]) whose newest
-    /// history step takes the colors the batch finally left.
+    /// After `command.batch` kept a color-mode step's new-art colors, or a pattern command recorded
+    /// the new-art paints it changed, until the top-level command has inherited the selection's
+    /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
+    /// command finally left.
     pub(crate) batch_paint_docs: Vec<u64>,
+    /// Committed swatch renames as (document uid, old name, new name), in execution order until taken by the frontend.
+    /// The uid is [`DocState::uid`]; the record is never saved in documents or history.
+    pub(crate) swatch_renames: Vec<(u64, String, String)>,
     /// The composite fonts (lowercase names) that the open documents defined when the font
     /// database was last brought in step with them ([`cmd::compositefonts::sync`]).
     pub(crate) composite_names: Vec<String>,
@@ -229,6 +353,10 @@ pub struct Session {
     /// While [`Session::place_read`] runs `file.place`: the file read for it, which the command
     /// places instead of reading the file; `None` otherwise.
     pub(crate) place_hand_off: Option<cmd::place::PlaceRead>,
+    /// While a script places or relinks a file as an image: `Some(true)`, and `file.place` or
+    /// `links.relink` refuses a file that holds no image before the document changes, setting it to
+    /// `Some(false)`; `None` otherwise.
+    pub(crate) image_only: std::cell::Cell<Option<bool>>,
     /// While [`Session::place_queue_read`] runs `file.place.queue`: the files read for it, which
     /// the command loads the place cursor with instead of reading them; `None` otherwise.
     pub(crate) queue_hand_off: Option<cmd::place::QueueRead>,
@@ -237,12 +365,20 @@ pub struct Session {
     /// keyboard: those files, and the files they link to, are read under these roots, so a queue
     /// an agent loaded never reads beyond what it was given.
     pub(crate) place_queue_roots: Option<std::sync::Arc<file_access::AutomationRoots>>,
+    /// How many times the place cursor has been loaded ([`Session::place_queue_loads`]).
+    pub(crate) place_queue_loads: u64,
     /// While [`Session::import_image_read`] runs `clipboard.importImage`: the image read for it,
     /// which the command loads instead of reading `dataBase64`; `None` otherwise.
     pub(crate) image_hand_off: Option<cmd::clipboard::ImageRead>,
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
+    /// saved.
+    pub(crate) concept: cmd::conceptvector::ConceptState,
+    /// The installed fonts a [`cmd::RetypeSearch`] found, until the next `type.retype` or
+    /// `type.retypeFonts` takes it ([`cmd::RetypeFound::hand_in`]).
+    pub(crate) retype_hand_off: Option<cmd::RetypeFound>,
     /// Whether a click or drag of the place cursor asks the frontend to place its file
     /// ([`UiRequest::Place`]) instead of running `file.place`: the desktop app sets it to read the
     /// file off the UI thread. False: the file is placed at once.
@@ -258,6 +394,8 @@ pub struct Session {
     pub recovery: cmd::recovery::Recovery,
     /// The running script's job, while there is one: the mutation lease ([`script`]).
     pub(crate) script_key: Option<script::JobKey>,
+    /// The named script engines this session keeps ([`script`]).
+    pub(crate) script_engines: script::EnginesKey,
     /// Stops the running script at its next instruction; the same flag for every run.
     pub(crate) script_stop: vectorcraft_js::Interrupt,
     /// The report of the run that ended last.
@@ -269,17 +407,70 @@ pub struct Session {
     /// `script.run` starts the job and returns, and the frontend advances it once per frame
     /// ([`Session::script_pump`]). Off, `script.run` advances it to its end.
     pub script_frames: bool,
+    /// The runs `script.startup.run` queued in the app, each started when the run before it ends
+    /// ([`Session::script_pump`]).
+    pub(crate) script_queue: std::collections::VecDeque<script::startup::Queued>,
+    /// The file access scope of the request that queued [`Self::script_queue`], in which each queued
+    /// run starts and is read.
+    pub(crate) script_queue_scope: Option<file_access::ScopeHandle>,
+    pub(crate) script_queue_then: Option<script::Request>,
+    /// While a startup script runs: the launch marker's entry naming it
+    /// ([`vectorcraft_plugins::safe_mode::loading`]).
+    pub(crate) startup_loading: Option<vectorcraft_plugins::safe_mode::Loading>,
+    /// The queued runs that could not start, as (name, error), until the frontend takes them
+    /// ([`Session::take_startup_failures`]).
+    pub(crate) startup_failures: Vec<(String, String)>,
     /// Each open document's highest next id a run has seen, by [`DocState::uid`].
     pub(crate) script_high_water: std::collections::HashMap<u64, u64>,
+    /// The styles the steps of a batch a script runs removed or renamed and the documents they
+    /// reverted ([`script::note_style_lists`]).
+    pub(crate) script_style_trail: script::StyleTrail,
     /// While a slice of a script runs in this session.
     pub(crate) script_in_run: bool,
+    /// The ScriptUI palettes the named engines' runs showed, and the events that wait for a run
+    /// ([`script::palettes`]).
+    pub(crate) script_palettes: script::palettes::Palettes,
+    /// A script's `file.new` asked for Overprint Preview, which is turned on when the run ends and
+    /// is not turned on when the run fails.
+    pub(crate) overprint_after_run: bool,
+    /// The one command a member of the script object model runs past
+    /// [`script::refused_to_scripts`] while it is set: `file.print` for `Document.print`, after the
+    /// member checked its options and its file.
+    pub(crate) script_unfenced: Option<&'static str>,
+    /// The printers the frontend lists for the next run, which takes them: `app.printerList` and
+    /// `Document.print` to a printer read them. `None`: scripts cannot print to a printer here.
+    pub script_printers: Option<script::printing::Printers>,
+    /// The jobs the last run that printed to a printer prepared, until the frontend takes them
+    /// ([`Session::take_script_prints`]).
+    pub(crate) script_prints: Vec<script::printing::PreparedPrint>,
+    /// The desktop app supplies each window by (document uid, runtime window identity) while a
+    /// script runs. Scripts read them as `Document.views`, and the app applies their zoom, center,
+    /// and screen mode. This list is empty without windows (headless).
+    /// View state: not saved, not undoable, and a run that fails keeps what it changed.
+    pub window_views: Vec<((u64, u64), WindowView)>,
     /// Write recovery copies of the unsaved documents before a run, and don't start without them.
     pub script_copy_first: bool,
     /// While the active tool's actions run: their commands aren't "a command from outside the
     /// tool" ([`Session::after_command`]).
     pub(crate) in_tool_actions: bool,
+    /// The events plug-ins react to that wait for delivery, and how the documents were at the last
+    /// check ([`plugin_events`]).
+    pub(crate) plugin_events: plugin_events::PluginEvents,
+    /// The frontend delivers plug-in events by the frame ([`Session::deliver_plugin_events`]). Off,
+    /// each top-level command delivers them when it ends. When on, the frontend calls
+    /// [`Session::begin_plugin_event_frame`] once before each frame's deliveries.
+    pub plugin_event_frames: bool,
+    /// The warnings of the previews that settling an interaction applied, while a top-level command
+    /// or the tool's actions collect them ([`Session::collect_settled_warnings`]).
+    settled_warnings: Option<Vec<String>>,
+    /// The interaction a command from outside the tool set aside while it runs
+    /// ([`Session::outside_interaction`]).
+    held_interaction: Option<HeldInteraction>,
     /// While [`Session::preview`] runs its command: its edits are the interaction's own.
     previewing: bool,
+    /// The images Remove Background decoded during the interaction's preview steps, emptied when
+    /// it ends ([`cmd::DecodedImages`]).
+    pub(crate) decoded_images: cmd::DecodedImages,
     /// Envelope Options with no envelope selected: the options and fidelity new envelopes get
     /// (`None`: the reference app's defaults, fidelity 50); not saved.
     pub(crate) envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
@@ -291,9 +482,19 @@ pub struct Session {
     /// The pointer button is held: the last pointer event was a press or a drag, not a release or
     /// a move ([`Session::pointer_held`]).
     pub(crate) pointer_held: bool,
+    /// While [`Session::pointer_samples`] feeds a pass's samples to the tool, the tool's previews are
+    /// held in [`Self::sampled_preview`] instead of being applied.
+    pub(crate) holds_previews: bool,
+    /// The last preview the tool asked for during [`Session::pointer_samples`], not yet applied. It is
+    /// applied before any other action of the tool, before a preview of another command, and when the
+    /// samples end.
+    pub(crate) sampled_preview: Option<(String, serde_json::Value)>,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).
     pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,
+    /// An option of the active tool was set during the press under way, which stored all of its
+    /// options, so a dropped press stores the options it puts back.
+    pub(crate) press_options_stored: bool,
     /// The engine saves the selection and active layer before a Type press and restores them if it drops.
     pub(crate) press_type_selection: Option<(Selection, Option<NodeId>)>,
     /// The freeform gradient point selected once the tool took the press under way, which a
@@ -301,6 +502,8 @@ pub struct Session {
     pub(crate) press_point: Option<Option<(usize, cmd::gradient::StopOwner)>>,
     /// A guide being dragged out of a ruler ([`Session::ruler_guide`]).
     pub(crate) ruler_guide: Option<vectorcraft_tools::rulerguide::NewGuide>,
+    /// The rulers' origin being dragged out of their corner ([`Session::ruler_origin_drag`]).
+    pub(crate) ruler_origin: Option<vectorcraft_tools::rulerguide::OriginDrag>,
     /// Which selected type overflows its frame, for the ports every tool but the Type tools shows.
     pub(crate) port_marks: vectorcraft_tools::text::PortMarks,
     /// The last search for the files of missing fonts (`text.findFontFiles`), until another
@@ -327,9 +530,14 @@ pub struct Session {
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
     /// saved.
     pub global_edit_options: cmd::globaledit::Options,
+    /// The attribute Select Similar Objects selects by (`select.similar`), one of
+    /// [`cmd::SIMILAR`]; not saved.
+    pub select_similar: &'static str,
     /// Set while [`Session::tool_typed_text`] passes keyboard input to the active tool
     /// ([`vectorcraft_tools::ToolContext::typed_from_keyboard`]).
     keyboard_text: bool,
+    /// The messages `app.toast` and [`Session::toast`] queued for the app to show; not saved.
+    pub(crate) toasts: cmd::toast::Queue,
 }
 
 impl Default for Session {
@@ -345,6 +553,15 @@ impl Default for Session {
 pub(crate) fn adding_fonts() -> std::sync::MutexGuard<'static, ()> {
     static FONTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     FONTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the tests that run every command with `{}` run command `id`. `plugin.clearCache` is
+/// left out: without an id it empties the cache of every plug-in installed in the process, which
+/// includes the caches that the plug-in storage tests check while they run.
+/// `tests/plugin_clear_cache.rs` runs it with `{}` in a test binary of its own.
+#[cfg(test)]
+pub(crate) fn runs_with_empty_params(id: &str) -> bool {
+    id != "plugin.clearCache"
 }
 
 #[cfg(test)]
@@ -368,15 +585,15 @@ mod session;
 pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
-pub use command_sets::{FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, waits_for_tool_edit};
-pub use doc_state::{DocState, OpenRows, RecalledSelection};
-pub use error::{EngineError, Result, SCRIPT_BUSY};
+pub use command_sets::{DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, waits_for_plugin_loads, waits_for_tool_edit};
+pub use doc_state::{DocState, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
+pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 use history::history_budget_for;
 pub use history::{History, HistoryEntry, NamedStep, default_history_budget};
-pub(crate) use interaction::PreviewCopies;
+pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
-pub use prefs::{DrawMode, Prefs};
+pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 #[cfg(test)]

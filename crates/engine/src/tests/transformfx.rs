@@ -33,7 +33,7 @@ fn stroked_square(s: &mut Session) -> NodeId {
 fn render(s: &Session) -> vectorcraft_render::Rendered {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts)
+    vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts)
 }
 
 fn dark(px: [u8; 4]) -> bool {

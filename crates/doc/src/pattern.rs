@@ -15,9 +15,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::Paint;
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::Document;
 use crate::appearance::AppearanceItem;
@@ -173,6 +173,10 @@ pub struct PatternDef {
     /// Size Tile to Art: the tile is the art bounds grown by the spacing.
     #[serde(default)]
     pub size_tile_to_art: bool,
+    /// Move Tile with Art: in pattern editing mode, a move of all of the tile art moves the tile by
+    /// the same offset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub move_tile_with_art: bool,
     #[serde(default)]
     pub h_spacing: f64,
     #[serde(default)]
@@ -202,6 +206,7 @@ impl PatternDef {
             art,
             overlap: Overlap::default(),
             size_tile_to_art: false,
+            move_tile_with_art: false,
             h_spacing: 0.0,
             v_spacing: 0.0,
             copies: 5,
@@ -218,7 +223,7 @@ impl PatternDef {
     }
     /// Visual bounds of the art (stroke included).
     pub fn art_bounds(&self) -> Option<Rect> {
-        self.art.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.visual_bounds()))
+        self.art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds()))
     }
     /// Re-derive the tile from the art (Size Tile to Art).
     pub fn fit_tile_to_art(&mut self) {
@@ -420,9 +425,13 @@ pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
 }
 
 /// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
-/// everything inside it, and the art stays where it is.
+/// everything inside it, and the art stays where it is. A generated art object keeps the move, so
+/// its art drawn again has its tiles moved too.
 pub fn transform_patterns_only(n: &mut Node, m: Affine) {
     transform_pattern_paints(n, m);
+    if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
+        g.pattern_transform = m * g.pattern_transform;
+    }
     for c in n.children_mut().into_iter().flatten() {
         transform_patterns_only(Arc::make_mut(c), m);
     }
@@ -584,6 +593,8 @@ impl<'a> NestedCount<'a> {
                 (NodeKind::Repeat(r), _) => r.in_all(self),
                 (NodeKind::SymbolInstance { symbol, .. }, _) => Cost { instances: self.symbol(symbol), copies: 1 },
                 (NodeKind::Path { path, .. }, _) => Cost { instances: 0, copies: path.anchor_count().saturating_add(1) },
+                // A ruler guide draws nothing, so a repeat makes no copies of it.
+                (NodeKind::RulerGuide { .. }, _) => Cost::default(),
                 (_, Some(c)) => self.nodes(c).plus(Cost { instances: 0, copies: 1 }),
                 _ => Cost { instances: 0, copies: 1 },
             };
@@ -716,7 +727,7 @@ impl RepeatSpec {
     pub(crate) fn copies_bounds(&self, source: Rect, doc: Option<&Document>) -> Option<Rect> {
         // Without a document the source's bounds are the ones `source` is: not measured twice.
         let transforms = if doc.is_none() { self.transforms_from(None, Some(source)) } else { self.transforms(doc) };
-        transforms.into_iter().fold(None, |acc, m| vectorcraft_geom::union_opt(acc, Some(m.transform_rect_bbox(source))))
+        transforms.into_iter().fold(None, |acc, m| craft_geom::union_opt(acc, Some(m.transform_rect_bbox(source))))
     }
     /// Apply a document transform (source + arrangement parameters).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<crate::node::Scaling>) {
@@ -772,7 +783,7 @@ pub fn is_repeat(n: &Node) -> bool {
 mod tests {
     use super::*;
     use crate::Appearance;
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn sq(x: f64, y: f64, s: f64) -> Arc<Node> {
         Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(x, y, x + s, y + s)), Appearance::default()))

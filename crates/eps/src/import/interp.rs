@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use vectorcraft_geom::Affine;
+use craft_geom::Affine;
 
 use super::data::Stream;
 use super::graphics::{GState, Out};
@@ -17,6 +17,39 @@ use super::obj::{Dict, DictRef, Key, Obj, Op, PsError, Res, Shared, ps_err};
 
 /// Most operations one file may run, whatever its length.
 const MAX_OPS: u64 = 50_000_000;
+
+#[cfg(test)]
+thread_local! {
+    /// The most operations one file may run on this thread, whatever its length ([`MAX_OPS`] unless
+    /// a test lowered it).
+    static OPS_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_OPS) };
+}
+
+/// The most operations one file may run, whatever its length: [`MAX_OPS`].
+#[cfg(not(test))]
+const fn max_ops() -> u64 {
+    MAX_OPS
+}
+
+/// The most operations one file may run, whatever its length: [`OPS_LIMIT`] of this thread.
+#[cfg(test)]
+pub(crate) fn max_ops() -> u64 {
+    OPS_LIMIT.get()
+}
+
+/// Runs `f` with [`max_ops`] set to `limit` on this thread, and restores it afterwards.
+#[cfg(test)]
+pub(crate) fn with_ops_limit<R>(limit: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OPS_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(OPS_LIMIT.replace(limit));
+    f()
+}
+
 /// More operations a file may run for each byte of its program: a large file that draws a lot
 /// runs proportionally more, and stays bounded by its length.
 const OPS_PER_BYTE: u64 = 64;
@@ -92,6 +125,15 @@ pub(crate) struct Interp<'a> {
     pub cid_subrs: super::cid::CidSubrs,
     /// The font number `usefont` gave the CMap mappings that follow.
     pub cmap_font: i64,
+    /// The predefined CMaps type was set in so far, by name, with how their strings decode
+    /// (`None` when one can't be read; see `text`).
+    pub predefined_cmaps: Vec<(Rc<str>, Option<Rc<super::predefined_cmap::CMapCodes>>)>,
+    /// The font a `kshow` procedure sees as current while type in a CIDFont only named is set in
+    /// a font of its own (see `text`).
+    pub kshow_font: Option<DictRef>,
+    /// The `cshow` procedure running over a composite font's type, with the font it sees as
+    /// current (see `text`).
+    pub cshow: Option<super::text::CShowFont>,
     pub g: GState,
     pub saved: Vec<GState>,
     pub out: Out,
@@ -219,7 +261,7 @@ impl<'a> Interp<'a> {
             resources,
             depth: 0,
             ops: 0,
-            max_ops: MAX_OPS.saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
+            max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
             allocated: 0,
             seed: 1,
             saves: vec![],
@@ -232,6 +274,9 @@ impl<'a> Interp<'a> {
             cff: vec![],
             cid_subrs: vec![],
             cmap_font: 0,
+            predefined_cmaps: vec![],
+            kshow_font: None,
+            cshow: None,
             type42_counted: HashSet::new(),
             g,
             saved: vec![],
@@ -550,8 +595,28 @@ impl<'a> Interp<'a> {
 
     /// An object as the scanner gives it: with `immediate`, its `//name`s replaced by their
     /// values (down through procedures), as they are when read.
-    pub fn scanned(&self, o: Obj, immediate: bool) -> Res<Obj> {
+    pub fn scanned(&mut self, o: Obj, immediate: bool) -> Res<Obj> {
+        // Every scan builds a fresh string or procedure, so a loop that rescans one text is charged
+        // for each copy it keeps, not only for the text.
+        self.charge_scanned(&o, 0)?;
         if immediate { self.resolve(o, 0) } else { Ok(o) }
+    }
+
+    /// Count the storage of the string or procedure the scanner just made against [`MAX_MEMORY`],
+    /// and the time to build it.
+    fn charge_scanned(&mut self, o: &Obj, depth: usize) -> Res {
+        match o {
+            Obj::Str(s) => {
+                self.alloc(s.len())?;
+                self.spend_bytes(s.len())
+            }
+            Obj::Array { items, .. } if depth < MAX_DEPTH as usize => {
+                self.alloc(items.len().saturating_mul(std::mem::size_of::<Obj>()))?;
+                self.spend_bytes(items.len())?;
+                items.borrow().iter().try_for_each(|i| self.charge_scanned(i, depth + 1))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn resolve(&self, o: Obj, depth: usize) -> Res<Obj> {
@@ -721,21 +786,25 @@ impl<'a> Interp<'a> {
     }
 
     fn search_string(&mut self, op: Op) -> Res {
-        let seek = self.pop_str()?.to_vec();
+        let seek = self.pop_str()?;
         let s = self.pop_str()?;
-        let text = s.to_vec();
-        self.spend((text.len() / 64) as u64)?;
-        let at = if op == Op::Search { super::lex::find(&text, &seek) } else { text.starts_with(&seek).then_some(0) };
+        // Both strings are read in place, and the borrows end before the results are pushed.
+        let (len, n, at) = {
+            let (text, seek) = (s.borrow(), seek.borrow());
+            self.spend((text.len() / 64) as u64)?;
+            let at = if op == Op::Search { super::lex::find(&text, &seek) } else { text.starts_with(&seek).then_some(0) };
+            (text.len(), seek.len(), at)
+        };
         match at {
             Some(i) => {
                 let o = Obj::Str(s);
                 if op == Op::Search {
-                    self.push_interval(o.clone(), i + seek.len(), text.len() - i - seek.len())?;
-                    self.push_interval(o.clone(), i, seek.len())?;
+                    self.push_interval(o.clone(), i + n, len - i - n)?;
+                    self.push_interval(o.clone(), i, n)?;
                     self.push_interval(o, 0, i)?;
                 } else {
-                    self.push_interval(o.clone(), seek.len(), text.len() - seek.len())?;
-                    self.push_interval(o, 0, seek.len())?;
+                    self.push_interval(o.clone(), n, len - n)?;
+                    self.push_interval(o, 0, n)?;
                 }
                 self.push(Obj::Bool(true))?;
             }

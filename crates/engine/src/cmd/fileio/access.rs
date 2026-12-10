@@ -1,5 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
-use super::write_atomic;
 use super::{EngineError, Result, Session, Value, bad, json};
 
 // ---------- the file system (none on the web, where commands take and return bytes) ----------
@@ -42,20 +40,312 @@ pub(crate) fn touched<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     (out, seen)
 }
 
+/// May a reply to the request being served name `path`, a file or folder the client did not give?
+/// Always without roots in force; with them, only inside the read roots ([`crate::file_access::check_read`]).
+pub(crate) fn shown(path: &str) -> bool {
+    crate::file_access::check_read(path).is_ok()
+}
+
+/// `path` as a reply to the request being served names it: whole when [`shown`], else its file name,
+/// after the last `/` or `\` whichever platform wrote it (empty for a path that ends in no name, such
+/// as `..` or a folder ending in a separator).
+pub(crate) fn shown_path(path: &str) -> std::borrow::Cow<'_, str> {
+    shown_link(path, None)
+}
+
+/// A link's `stored` path as a reply to the request being served names it: whole when the file it
+/// names (`resolved`, else `stored` itself) is [`shown`], else its file name as [`shown_path`] gives it.
+pub(crate) fn shown_link<'a>(stored: &'a str, resolved: Option<&str>) -> std::borrow::Cow<'a, str> {
+    if shown(resolved.unwrap_or(stored)) {
+        return std::borrow::Cow::Borrowed(stored);
+    }
+    let name = stored.rsplit(vectorcraft_doc::links::path_separators(stored)).next().unwrap_or_default();
+    std::borrow::Cow::Borrowed(if matches!(name, "." | "..") { "" } else { name })
+}
+
+/// What an error names a file or folder outside the read roots by when [`shown_path`] gives no
+/// name for it, or gives one that is not valid text.
+pub(crate) const UNNAMED: &str = "a file or folder outside the read roots";
+
+/// An error about `path`, a file or folder the client did not give, as the request being served
+/// may see it: where the message names `path` ([`naming_in_message`]), it names it as
+/// [`shown_path`] does, or as [`UNNAMED`] when that is empty or holds a replacement character. The
+/// roots the message names and the reason stay whole. Unchanged when `path` is [`shown`].
+pub(crate) fn naming_in_error(e: EngineError, path: &str) -> EngineError {
+    if path.is_empty() || shown(path) {
+        return e;
+    }
+    naming_as(e, path, &error_name(path))
+}
+
+/// What an error names `path` by when it is outside the read roots: [`shown_path`], or
+/// [`UNNAMED`] when that is empty or holds a replacement character.
+pub(crate) fn error_name(path: &str) -> String {
+    let name = shown_path(path);
+    if name.is_empty() || name.contains('\u{FFFD}') { UNNAMED.to_string() } else { name.into_owned() }
+}
+
+/// [`naming_in_error`] with `path` named `name`, whether or not it is [`shown`] (a name worked out
+/// earlier, for the request that prepared the work).
+pub(crate) fn naming_as(e: EngineError, path: &str, name: &str) -> EngineError {
+    match e {
+        EngineError::Other(msg) => EngineError::Other(naming_in_message(&msg, path, name)),
+        EngineError::BadParams { cmd, msg } => EngineError::BadParams { cmd, msg: naming_in_message(&msg, path, name) },
+        EngineError::ReadOnlyLocation(msg) => EngineError::ReadOnlyLocation(naming_in_message(&msg, path, name)),
+        e => e,
+    }
+}
+
+/// `msg` with `path` given as `name` where it begins a path the message is about: at the start of
+/// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`) or after
+/// `cannot resolve `, followed by the end, a separator, a `:` or a space. A root the message names
+/// stays whole, even one inside `path`.
+pub(crate) fn naming_in_message(msg: &str, path: &str, name: &str) -> String {
+    const BEFORE: [&str; 2] = [": ", "cannot resolve "];
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    loop {
+        if let Some(after) = rest.strip_prefix(path)
+            && after.chars().next().is_none_or(|c| matches!(c, '/' | '\\' | ':' | ' '))
+        {
+            out.push_str(name);
+            rest = after;
+        }
+        let Some((i, len)) = BEFORE.iter().filter_map(|b| rest.find(b).map(|i| (i, b.len()))).min() else { break };
+        out.push_str(&rest[..i + len]);
+        rest = &rest[i + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The error for a file that would name a JavaScript file the document links outside the read roots.
+pub(crate) const SCRIPT_OUTSIDE: &str = "a linked JavaScript file is outside the read roots";
+
+/// `cmd` may write `st`'s document in format `format` (a format id) with options `p` (presets
+/// written out): always, unless read roots are in force, the document links a JavaScript file
+/// outside them (`svg_scripts`, a relative path taken from the document's folder; a URL is not
+/// checked) and the file names it ([`names_linked_scripts`], with the artboards `p` picks counted
+/// in `st`'s document): an SVG's `<script>` element, or the native document that a native file, a
+/// `.ai` file, an EPS file or a PDF with Preserve Editing carries. The error names no file or folder.
+pub fn check_linked_scripts(cmd: &str, format: &str, st: &crate::DocState, p: &Value) -> Result<()> {
+    check_scripts_of(cmd, &st.doc, st.path.as_deref(), || names_linked_scripts(cmd, format, p, st.doc.artboards.len()))
+}
+
+/// `doc`, saved at `doc_path`, may be written by `cmd` in a file that names its linked JavaScript
+/// files when `names` says so: as [`check_linked_scripts`] allows it.
+pub(crate) fn check_scripts_of(cmd: &str, doc: &vectorcraft_doc::Document, doc_path: Option<&str>, names: impl FnOnce() -> bool) -> Result<()> {
+    if crate::file_access::current().is_none() || !doc.svg_scripts.iter().any(|f| crate::cmd::links::script_hidden(f, doc_path)) || !names() {
+        return Ok(());
+    }
+    Err(bad(cmd, SCRIPT_OUTSIDE))
+}
+
+/// Does a file of a document with `artboards` artboards, written in format `format` with options
+/// `p`, name the JavaScript files the document links? SVG, SVGZ, native files, native templates,
+/// EPS files and the files of an exporter plug-in's format (`plugin.<id>`, whose plug-in is given
+/// the native document's JSON) always do. A `.ai` or `.ait` file does unless it is a legacy version 7 `.ai` file or `p`
+/// picks only some of the artboards; a PDF does with Preserve Editing on (as its preset, standard and
+/// options leave it) unless `p` picks only some of the artboards. Neither a `.ai` file nor a PDF
+/// does when `useArtboards` is false in `p` (one page, the bounds of the art). Options the encoder
+/// refuses count as naming them.
+pub(crate) fn names_linked_scripts(cmd: &str, format: &str, p: &Value, artboards: usize) -> bool {
+    use serde::Deserialize;
+    let every_artboard = || {
+        let pick = if p.is_object() { super::ArtboardPick::deserialize(p).ok() } else { Some(super::ArtboardPick::default()) };
+        pick.and_then(|pick| pick.resolve(artboards).ok()).is_none_or(|v| v.is_none_or(|v| v.iter().copied().eq(0..artboards)))
+    };
+    let art_page = || super::encode::use_artboards(cmd, p).is_ok_and(|u| u == Some(false));
+    match format {
+        "svg" | "svgz" | "vectorcraft" | "template" | "eps" => true,
+        _ if vectorcraft_plugins::export::plugin_id(format).is_some() => true,
+        "ai" | "ait" => {
+            let legacy = super::format(format).is_some_and(|f| super::legacy_ai::wanted(cmd, f, p).unwrap_or(false));
+            !legacy && !(format == "ai" && art_page()) && every_artboard()
+        }
+        "pdf" => {
+            let editing = super::pdf::settings(cmd, p).ok().is_none_or(|s| s.preserve_editing);
+            editing && !art_page() && every_artboard()
+        }
+        _ => false,
+    }
+}
+
+/// The error for a file that would name a linked image's file outside the read roots.
+pub(crate) const IMAGE_OUTSIDE: &str = "a linked image file is outside the read roots";
+
+/// `cmd` may write `d`, the document an output of `st` writes (all of it, or the objects it
+/// exports), in format `format` (a format id) with options `p`: always, unless read roots are in
+/// force and the file would name a linked image's file outside them (a relative path taken from
+/// `st`'s folder; a URL is not checked). In any format but SVG and SVGZ, the file names them when it
+/// carries the native document ([`check_native_images`]). An `<image>` names the
+/// file with SVG Options › Images set to Link, and with Embed when the document holds no pixels for
+/// the image, for the images of the art each file draws (with chosen artboards, the art over each
+/// one; hidden layers and objects only with `hiddenLayers`, template layers and the opacity-mask
+/// and symbol editing layers never, opacity masks not with SVG Tiny 1.2, and objects with effects
+/// SVG has no filters for as the images the file draws of them), of the art the file draws for each
+/// placed document, and of the symbols, patterns and brushes that art uses; with
+/// Preserve Editing Capabilities, the native document the file carries names every linked file, the relative paths kept of them
+/// and each data set's image. The error names no file or folder.
+pub fn check_linked_images(cmd: &str, format: &str, st: &crate::DocState, d: &vectorcraft_doc::Document, p: &Value) -> Result<()> {
+    check_images_in(cmd, format, d, crate::cmd::links::LinkBase::of(st), p)
+}
+
+/// [`check_linked_images`] for `d`, a document whose links are looked for from `base` (the
+/// objects on the clipboard, looked for from the document they came from).
+pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Document, base: crate::cmd::links::LinkBase, p: &Value) -> Result<()> {
+    if crate::file_access::current().is_none() {
+        return Ok(());
+    }
+    if !matches!(format, "svg" | "svgz") {
+        return check_native_images(cmd, format, d, base, p);
+    }
+    // Options that don't read as the encoder's choices count as Link, Preserve Editing, hidden
+    // layers kept and SVG 1.1: the encoder refuses them anyway.
+    let (link, preserve, hidden, tiny) = match super::svg::options_map(p) {
+        Ok(m) => {
+            let on = |k: &str| m.get(k).is_some_and(|v| v.as_bool() != Some(false));
+            let tiny = m.get("profile").and_then(Value::as_str) == Some("tiny12");
+            (m.get("images").is_some_and(|v| v.as_str() != Some("embed")), on("preserveEditing"), on("hiddenLayers"), tiny)
+        }
+        Err(_) => (true, true, true, false),
+    };
+    // The opacity-mask and symbol editing layers are never written.
+    let d = &*d.without_edit_modes();
+    let names = |d: &vectorcraft_doc::Document| crate::cmd::links::svg_names_hidden_image(d, base, link, hidden, tiny);
+    // The SVG draws the objects with effects it has no filters for as images of them, as the
+    // encoder and the clipboard prepare them.
+    let drawing_names = || {
+        let flat = crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny);
+        let d = flat.as_ref().unwrap_or(d);
+        names(d) && super::svg::drawn(d, p).is_none_or(|files| files.iter().any(|f| names(f)))
+    };
+    if preserve && crate::cmd::links::names_hidden_file(d, base) || names(d) && drawing_names() {
+        return Err(bad(cmd, IMAGE_OUTSIDE));
+    }
+    Ok(())
+}
+
+/// `cmd` may write `d` in format `format` (a format id other than SVG and SVGZ) with options `p`:
+/// always, unless read roots are in force, the file carries the native document (a native file or
+/// template, an EPS file, a `.ai` or `.ait` file, a PDF with Preserve Editing or an exporter
+/// plug-in's file, as
+/// [`names_linked_scripts`] counts them with `d`'s artboards) and that document names a file
+/// outside them ([`crate::cmd::links::names_hidden_file`]: a linked image or placed file, the
+/// relative path kept of one taken from `base`, a data set's image, or stored brushes that can't be
+/// read). The error names no file or folder.
+pub(crate) fn check_native_images(
+    cmd: &str,
+    format: &str,
+    d: &vectorcraft_doc::Document,
+    base: crate::cmd::links::LinkBase,
+    p: &Value,
+) -> Result<()> {
+    let carried =
+        crate::file_access::current().is_some() && !matches!(format, "svg" | "svgz") && names_linked_scripts(cmd, format, p, d.artboards.len());
+    if carried && crate::cmd::links::names_hidden_file(d, base) { Err(bad(cmd, IMAGE_OUTSIDE)) } else { Ok(()) }
+}
+
+/// `doc` as a file written for the request being served carries it: without an Export for Screens
+/// `folder` outside the read roots ([`super::screens::leave_out_unreadable_settings_folder`]). The
+/// open document keeps it.
+pub(crate) fn with_readable_settings_folder(doc: &vectorcraft_doc::Document) -> std::borrow::Cow<'_, vectorcraft_doc::Document> {
+    let settings = super::screens::leave_out_unreadable_settings_folder(doc.export_settings.clone());
+    if settings.len() == doc.export_settings.len() {
+        return std::borrow::Cow::Borrowed(doc);
+    }
+    let mut kept = doc.clone();
+    kept.export_settings = settings;
+    std::borrow::Cow::Owned(kept)
+}
+
 /// `path` checked for writing against the automation roots in force.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn may_write(path: &str) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Other)
 }
 
+/// [`may_write`], and an error when something other than a regular file is at `path` (a folder):
+/// the check each file of a set gets before the first of them is written.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_write_file(path: &str) -> Result<()> {
+    may_write(path)?;
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_file() => Err(EngineError::Other(format!("{path}: not a file"))),
+        _ => Ok(()),
+    }
+}
+
+/// The most a file read during a script command holds, the limit an importer reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SCRIPT_OPEN_MAX_BYTES: usize = vectorcraft_plugins::import::MAX_INPUT_BYTES;
+/// The error of a file past [`SCRIPT_OPEN_MAX_BYTES`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SCRIPT_OPEN_TOO_LARGE: &str = "file exceeds 128 MiB";
+
+thread_local! {
+    static READ_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) const READ_TOO_LARGE: &str = "File exceeds scoped read limit";
+
+pub(crate) fn with_read_limit<T>(max: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READ_LIMIT.with(|limit| limit.set(self.0));
+        }
+    }
+    let _restore = Restore(READ_LIMIT.with(|limit| limit.replace(Some(limit.get().map_or(max, |outer| outer.min(max))))));
+    f()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// The paths [`read_file`] has read on this thread, in order.
+    pub(crate) static FILES_READ: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
     may_read(path)?;
+    #[cfg(test)]
+    FILES_READ.with(|r| r.borrow_mut().push(path.to_string()));
     // A device or pipe may never end: only a regular file is read to its end.
     if !std::fs::metadata(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?.is_file() {
         return Err(EngineError::Other(format!("{path}: not a file")));
     }
-    std::fs::read(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    // A script command reads at most `SCRIPT_OPEN_MAX_BYTES`, and a scoped limit
+    // (`with_read_limit`) at most its own count, whichever is smaller.
+    let script = crate::file_access::in_script_command().then_some(SCRIPT_OPEN_MAX_BYTES);
+    let scoped = READ_LIMIT.with(std::cell::Cell::get);
+    let Some(cap) = [script, scoped].into_iter().flatten().min() else {
+        return std::fs::read(path).map_err(|e| EngineError::Other(format!("{path}: {e}")));
+    };
+    let too_large = |bytes: u64| {
+        if script.is_some_and(|max| bytes > max as u64) {
+            Some(EngineError::Other(format!("{path}: {SCRIPT_OPEN_TOO_LARGE}")))
+        } else if scoped.is_some_and(|max| bytes > max as u64) {
+            Some(EngineError::Other(READ_TOO_LARGE.into()))
+        } else {
+            None
+        }
+    };
+    let file = std::fs::File::open(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let meta = file.metadata().map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    if !meta.is_file() {
+        return Err(EngineError::Other(format!("{path}: not a file")));
+    }
+    if let Some(e) = too_large(meta.len()) {
+        return Err(e);
+    }
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    match too_large(bytes.len() as u64) {
+        Some(e) => Err(e),
+        None => Ok(bytes),
+    }
 }
 
 /// The first `max` bytes of the file at `path` (all of it when it is shorter). Anything but a
@@ -77,8 +367,40 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     // Work that stops early for a cancel can leave a truncated result: none of it is written.
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    // Never a half-written file: see [`write_atomic`].
-    write_atomic(std::path::Path::new(path), bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    // Never a half-written file: see [`vectorcraft_format::write_atomic`].
+    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+}
+
+/// [`vectorcraft_format::write_atomic_with`] for `path`, which [`may_write`] allowed. While writes
+/// are checked ([`crate::file_access::writes_checked`]), the folder that receives the file is
+/// checked again as it is opened, and the file goes into that open folder
+/// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
+/// check does not redirect the write.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    if !crate::file_access::writes_checked() {
+        return vectorcraft_format::write_atomic_with(path, fill);
+    }
+    vectorcraft_format::write_atomic_checked(path, fill, |opened| {
+        // On Unix `opened` is the open folder's real path with the file's name: compared as it is,
+        // without looking the folder up again. Elsewhere it is `path` itself.
+        #[cfg(unix)]
+        let checked = crate::file_access::check_write_real(opened);
+        #[cfg(not(unix))]
+        let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+        checked.map_err(std::io::Error::other)
+    })
+}
+
+/// The error writing `path` failed with: [`EngineError::Cancelled`] for work canceled before the
+/// file was put in place ([`vectorcraft_format::write_atomic_with`]), otherwise the path and the reason.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_error(path: &str, error: std::io::Error) -> EngineError {
+    if error.get_ref().is_some_and(|e| e.is::<vectorcraft_doc::cancel::Cancelled>()) {
+        return EngineError::Cancelled;
+    }
+    EngineError::Other(format!("{path}: {error}"))
 }
 
 /// [`write_file`] with what `fill` writes into the file (a save streamed into it).
@@ -86,7 +408,34 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    vectorcraft_format::write_atomic_with(std::path::Path::new(path), |f| fill(f)).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    write_checked(path, |f| fill(f)).map_err(|e| write_error(path, e))
+}
+
+/// The save commands' writer: preserves a filesystem location refusal as a typed error. Other
+/// writers keep their existing errors; an automation-root refusal is never reclassified.
+pub fn write_save_file(path: &str, bytes: &[u8]) -> Result<()> {
+    write_save_file_with(path, &mut |w| w.write_all(bytes))
+}
+
+/// [`write_save_file`] for a streamed save.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
+    vectorcraft_doc::cancel::check()?;
+    may_write(path)?;
+    write_checked(path, |f| fill(f)).map_err(|e| save_write_error(path, e))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn save_write_error(path: &str, error: std::io::Error) -> EngineError {
+    if !vectorcraft_format::read_only_location(&error) {
+        return write_error(path, error);
+    }
+    EngineError::ReadOnlyLocation(format!("{path}: {error}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
+    write_file_with(path, fill)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -417,4 +766,114 @@ pub(crate) fn create_dir(path: &str) -> Result<()> {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
     Err(no_fs(path))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::file_access::{AutomationRoots, confine};
+
+    #[test]
+    fn scoped_read_limit_bounds_reads_and_restores_the_previous_limit() {
+        let path = std::env::temp_dir().join(format!("vc-access-read-limit-{}", std::process::id()));
+        std::fs::write(&path, b"12345").unwrap();
+        let path_text = path.to_str().unwrap();
+        assert_eq!(read_file(path_text).unwrap(), b"12345");
+        with_read_limit(5, || {
+            assert_eq!(read_file(path_text).unwrap(), b"12345");
+            with_read_limit(4, || {
+                assert_eq!(read_file(path_text).unwrap_err().to_string(), READ_TOO_LARGE);
+                with_read_limit(6, || assert!(read_file(path_text).is_err()));
+            });
+            assert_eq!(read_file(path_text).unwrap(), b"12345");
+            std::fs::write(&path, b"123456").unwrap();
+            assert_eq!(read_file(path_text).unwrap_err().to_string(), READ_TOO_LARGE);
+        });
+        assert_eq!(read_file(path_text).unwrap(), b"123456");
+        let _ = std::panic::catch_unwind(|| with_read_limit(0, || panic!("test unwind")));
+        assert_eq!(read_file(path_text).unwrap(), b"123456");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// An error about a path the client did not give, under roots that don't let it be read: the
+    /// path is named by its file name (after a `/` or a `\`), or as [`UNNAMED`] when it ends in no
+    /// name or its name is not valid text, and every root and the reason stay whole. A path inside the
+    /// read roots, and any path without roots in force, stay whole.
+    #[test]
+    fn an_error_names_a_path_outside_the_read_roots_by_its_name() {
+        let base = std::env::temp_dir().join(format!("vc-access-naming-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b, out) = (base.join("a"), base.join("b"), base.join("kept-out"));
+        for f in [&a, &b, &out] {
+            std::fs::create_dir_all(f).unwrap();
+        }
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let roots = AutomationRoots::new(&[a.as_path(), b.as_path()], &[a.as_path(), b.as_path()]).unwrap();
+        let file = text(&out.join("doc.svg"));
+        let raw = confine(roots.as_ref(), || crate::file_access::check_write(&file)).unwrap_err();
+        let shown_root = |p: &std::path::Path| crate::cmd::findfiles::plain(std::fs::canonicalize(p).unwrap()).display().to_string();
+        let (ra, rb) = (shown_root(&a), shown_root(&b));
+        let named = |e: EngineError, path: &str| confine(roots.as_ref(), || naming_in_error(e, path)).to_string();
+
+        assert_eq!(named(EngineError::Other(raw.clone()), &file), format!("automation path rejected: outside the write roots {ra}, {rb}: doc.svg"));
+        let io = named(EngineError::Other(format!("{file}: disk full")), &file);
+        assert_eq!(io, "doc.svg: disk full");
+        let bad = named(EngineError::BadParams { cmd: "x".into(), msg: format!("{file}: not a file") }, &file);
+        assert_eq!(bad, "invalid parameters for `x`: doc.svg: not a file");
+        // A save refused by the file system keeps its type and its code.
+        let read_only = confine(roots.as_ref(), || naming_in_error(EngineError::ReadOnlyLocation(format!("{file}: Permission denied")), &file));
+        assert!(matches!(&read_only, EngineError::ReadOnlyLocation(_)));
+        assert_eq!(read_only.to_string(), format!("{}: doc.svg: Permission denied", crate::READ_ONLY_LOCATION));
+        // A Windows path written with `\`, a path that ends in no name and a name that isn't text.
+        let win = r"C:\Users\me\secret\doc.svg";
+        assert_eq!(named(EngineError::Other(format!("{win}: denied")), win), "doc.svg: denied");
+        let folder = format!("{}/", text(&out));
+        assert_eq!(named(EngineError::Other(format!("{folder}: denied")), &folder), format!("{UNNAMED}: denied"));
+        let lossy = text(&out.join("bad\u{FFFD}.svg"));
+        assert_eq!(named(EngineError::Other(format!("{lossy}: denied")), &lossy), format!("{UNNAMED}: denied"));
+        // Readable, or nothing confined: whole.
+        let inside = text(&a.join("x.svg"));
+        assert_eq!(named(EngineError::Other(format!("{inside}: denied")), &inside), format!("{inside}: denied"));
+        assert_eq!(naming_in_error(EngineError::Other(raw.clone()), &file).to_string(), raw);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The second check of a checked write compares the open folder's real path as it is: a folder
+    /// on that path replaced afterwards by a link into the write root does not make a place outside
+    /// the root pass.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_compares_the_open_folder_without_looking_it_up_again() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(out.join("x")).unwrap();
+        let real = out.join("x/doc.svg");
+        std::fs::remove_dir(out.join("x")).unwrap();
+        std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
+        let roots = AutomationRoots::new(&[], &[root.as_path()]).unwrap();
+        assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real.to_string_lossy())).is_ok(), "looked up, it passes");
+        let checked = confine(roots.as_ref(), || crate::file_access::check_write_real(&real));
+        assert!(checked.is_err_and(|e| e.contains("outside the write root")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A checked write through a link to a folder whose name is not valid UTF-8, inside the write
+    /// root, is saved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checked_write_saves_into_a_folder_whose_name_is_not_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bytes = base.join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+        std::fs::create_dir_all(&bytes).unwrap();
+        std::os::unix::fs::symlink(&bytes, base.join("text")).unwrap();
+        let roots = AutomationRoots::new(&[], &[base.as_path()]).unwrap();
+        let path = base.join("text/doc.svg").to_string_lossy().into_owned();
+        confine(roots.as_ref(), || write_file(&path, b"new")).unwrap();
+        assert_eq!(std::fs::read(bytes.join("doc.svg")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(base);
+    }
 }

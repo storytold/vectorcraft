@@ -1,11 +1,11 @@
 //! The built-in [Registration] swatch (every plate, PDF `/Separation /All`), Object → Create Trim
 //! Marks (Registration, every artboard, Japanese marks) and Effect → Crop Marks.
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_doc::{Document, Node};
-use vectorcraft_geom::Affine;
 use vectorcraft_render::proof::ProofSetup;
 use vectorcraft_render::{RenderOptions, Renderer};
 

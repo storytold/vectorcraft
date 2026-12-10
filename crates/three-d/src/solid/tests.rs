@@ -1,4 +1,4 @@
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect};
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect};
 
 use super::*;
 
@@ -98,6 +98,33 @@ fn hidden_faces_draw_every_face_of_the_solid_behind_the_visible_ones() {
     }
 }
 
+/// Each facet says whether it is a piece of the solid's sides and whether it is turned away from
+/// the viewer: a box's walls and bevels are sides and its two caps are not; Inflate's sides are
+/// sides and its front is not.
+#[test]
+fn facets_tell_the_sides_from_the_ends_and_the_faces_turned_away() {
+    let (p, b) = shape(&square(0.0, 0.0, 100.0));
+    let v = View { rotation_x: 20.0, rotation_y: 30.0, ..front() };
+    let bevel = Bevel { width: 10.0, height: 10.0, ..Bevel::default() };
+    for o in [Extrude { hidden: true, ..Extrude::default() }, Extrude { hidden: true, bevel: Some(bevel), ..Extrude::default() }] {
+        let all = extrude(&p, FillRule::EvenOdd, b, o, v).unwrap();
+        let ends: Vec<&Facet> = all.iter().filter(|f| !f.side).collect();
+        let [a, c] = ends[..] else { panic!("two caps among {} facets", all.len()) };
+        let along = a.normal[0] * c.normal[0] + a.normal[1] * c.normal[1] + a.normal[2] * c.normal[2];
+        assert!(close(along, -1.0, 1e-9), "the caps face opposite ways: {along}");
+        assert!(all.len() > 6 || o.bevel.is_none(), "the bevel adds sides");
+        // The faces turned away are drawn first, the others after them.
+        let away = all.iter().take_while(|f| f.away).count();
+        assert!(away > 0 && all[away..].iter().all(|f| !f.away), "{away} of {}", all.len());
+    }
+    let shown = extrude(&p, FillRule::EvenOdd, b, Extrude::default(), v).unwrap();
+    assert!(shown.iter().all(|f| !f.away));
+    let puff = inflate(&p, FillRule::EvenOdd, b, Inflate { depth: 20.0, ..Inflate::default() }, v).unwrap();
+    assert!(puff.iter().any(|f| f.side) && puff.iter().any(|f| !f.side));
+    let flat = inflate(&p, FillRule::EvenOdd, b, Inflate::default(), v).unwrap();
+    assert!(!flat.is_empty() && flat.iter().all(|f| !f.side));
+}
+
 #[test]
 fn taper_shrinks_the_back_and_twist_turns_it() {
     let (p, b) = shape(&square(0.0, 0.0, 100.0));
@@ -127,6 +154,90 @@ fn taper_shrinks_the_back_and_twist_turns_it() {
     assert!(open.len() > 2 * 8, "{}", open.len());
 }
 
+/// A taper only scales each wall's far edge toward the center, so the wall stays one flat face;
+/// cut into slices, each joint between them showed a light tick. A twist bends the walls, which
+/// are still cut into slices.
+#[test]
+fn a_tapered_wall_is_one_flat_face_and_a_twisted_one_is_sliced() {
+    let (p, b) = shape(&square(0.0, 0.0, 100.0));
+    let v = View { rotation_x: -35.0, rotation_y: 25.0, ..front() };
+    // Every side facet, the ones turned away included.
+    let sides = |o: Extrude, v: View| -> Vec<Facet> {
+        extrude(&p, FillRule::NonZero, b, Extrude { hidden: true, ..o }, v).unwrap().into_iter().filter(|f| f.side).collect()
+    };
+    let o = Extrude { depth: 40.0, taper: 0.475, ..Extrude::default() };
+    let walls = sides(o, v);
+    assert_eq!(walls.len(), 4, "one face for each of a square's four walls");
+    for f in &walls {
+        let [ring] = &f.view[..] else { panic!("{} contours", f.view.len()) };
+        let n = super::build::newell(std::slice::from_ref(ring));
+        let len = n.0.hypot(n.1).hypot(n.2);
+        let off = |q: &V3| ((q.0 - ring[0].0) * n.0 + (q.1 - ring[0].1) * n.1 + (q.2 - ring[0].2) * n.2) / len;
+        assert!(ring.iter().all(|q| off(q).abs() < 1e-9), "a flat wall: {:?}", ring.iter().map(off).collect::<Vec<_>>());
+    }
+    // Beveled, in perspective or hollow, a taper adds no faces either.
+    let bevel = Bevel { width: 8.0, height: 8.0, ..Bevel::default() };
+    let perspective = View { perspective: 60.0, ..v };
+    for (o, v) in [
+        (Extrude { bevel: Some(bevel), ..o }, v),
+        (Extrude { bevel: Some(Bevel { both_sides: true, ..bevel }), ..o }, v),
+        (Extrude { bevel: Some(Bevel { inside: true, shape: BevelShape::Step, ..bevel }), ..o }, v),
+        (o, perspective),
+        (Extrude { cap: false, ..o }, perspective),
+    ] {
+        assert_eq!(sides(o, v).len(), sides(Extrude { taper: 1.0, ..o }, v).len(), "{o:?} {v:?}");
+    }
+    // A curved outline's walls take one band each too: a taper adds no faces to a circle's.
+    let (cp, cb) = shape(&circle(Point::new(50.0, 50.0), 50.0));
+    let round = |o: Extrude| extrude(&cp, FillRule::NonZero, cb, Extrude { hidden: true, ..o }, v).unwrap().into_iter().filter(|f| f.side).count();
+    assert_eq!(round(o), round(Extrude { taper: 1.0, ..o }), "a tapered circle's walls");
+    // A twist still cuts each wall into at least 8 slices, tapered or not.
+    for taper in [1.0, o.taper] {
+        let twisted = sides(Extrude { twist: 30.0, taper, ..o }, v).len();
+        assert!(twisted >= 4 * 8, "{twisted} faces for a twisted square's walls");
+    }
+}
+
+/// A flat facet carries its plane: the depth it gives at each corner of its drawing is the corner's
+/// view-space depth, with and without perspective. A piece of a twisted wall whose corners lie off
+/// one plane has none.
+#[test]
+fn a_flat_facet_measures_its_depth_on_its_plane() {
+    let (p, b) = shape(&square(0.0, 0.0, 100.0));
+    let o = Extrude { depth: 60.0, cap: true, ..Extrude::default() };
+    for perspective in [0.0, 50.0] {
+        let view = View { rotation_x: -20.0, rotation_y: 30.0, perspective, ..front() };
+        let flat = extrude(&p, FillRule::EvenOdd, b, o, view).unwrap();
+        assert!(!flat.is_empty());
+        for f in &flat {
+            assert!(f.plane.is_some(), "{perspective}");
+            for (q, v) in f.contours.iter().flatten().zip(f.view.iter().flatten()) {
+                let d = f.depth_at(*q);
+                assert!(d.is_some_and(|d| close(d, v.2, 1e-6)), "{perspective}: {d:?} against {}", v.2);
+            }
+        }
+        let twisted = extrude(&p, FillRule::EvenOdd, b, Extrude { twist: 90.0, ..o }, view).unwrap();
+        assert!(twisted.iter().any(|f| f.side && f.plane.is_none()), "{perspective}");
+    }
+}
+
+/// A flat face with a corner at or past the eye, which the projection holds just in front of the
+/// eye, has no plane: its drawing no longer matches the plane's projection there.
+#[test]
+fn a_face_reaching_past_the_eye_has_no_plane() {
+    use super::build::{Builder, Keep, Order};
+    let (_, b) = shape(&square(0.0, 0.0, 100.0));
+    let camera = Camera::new(View { perspective: 50.0, ..front() }, b, 0.0);
+    let eye = camera.center_and_eye().1.unwrap();
+    for (far, has_plane) in [(eye / 2.0, true), (2.0 * eye, false)] {
+        let mut builder = Builder::new(&camera, false, false, Keep::Facets);
+        let corners = vec![V3(-10.0, -10.0, 0.0), V3(10.0, -10.0, 0.0), V3(0.0, 10.0, far)];
+        builder.face(vec![corners], V3(0.0, -far, 20.0), Order::Depth, crate::MeshPart::Front, |_| super::Attrs::Corners(vec![])).unwrap();
+        assert_eq!(builder.facets.len(), 1, "{far}");
+        assert_eq!(builder.facets[0].plane.is_some(), has_plane, "{far}");
+    }
+}
+
 #[test]
 fn a_bevel_inside_shrinks_the_cap_and_outside_grows_the_walls() {
     let (p, b) = shape(&square(0.0, 0.0, 100.0));
@@ -142,6 +253,78 @@ fn a_bevel_inside_shrinks_the_cap_and_outside_grows_the_walls() {
     assert!(outside.iter().any(|f| close(signed_area(&f.contours[0]).abs(), 100.0 * 100.0, 1e-6)), "the cap is the art");
     // The chamfer's faces lean towards the light differently from the cap.
     assert!(inside.iter().any(|f| !close(f.brightness, inside[inside.len() - 1].brightness, 1e-3)));
+}
+
+/// A bevel past a sharp corner is cut square, as a bevel join cuts a stroke, instead of running
+/// out to a spike along the corner's bisector: seen straight on, no point of the solid lies further
+/// from the art than the miters of its corners of about 90° (14.6 pt for a 10 pt bevel), where the
+/// sharp corner's spike reached 40 pt. The bevel opens the corner of a thin spike (with its
+/// neighbor in the same compound path) when it is outside, and of a narrow notch when it is inside;
+/// the other two cases, where the inset edges meet, keep their limited miters and are checked too.
+#[test]
+fn a_bevel_cuts_sharp_corners_square() {
+    let poly = |pts: &[(f64, f64)]| {
+        let mut b = BezPath::new();
+        b.move_to(pts[0]);
+        pts[1..].iter().for_each(|p| b.line_to(*p));
+        b.close_path();
+        b
+    };
+    let spike = [(50.0, 0.0), (56.0, 100.0), (44.0, 100.0)];
+    let block = [(80.0, 40.0), (120.0, 40.0), (120.0, 100.0), (80.0, 100.0)];
+    let notched = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (52.0, 100.0), (50.0, 20.0), (48.0, 100.0), (0.0, 100.0)];
+    let mut both = poly(&spike);
+    both.extend(poly(&block).elements().iter().copied());
+    let bevel = Bevel { width: 10.0, height: 10.0, ..Bevel::default() };
+    let mut far_cases = vec![];
+    for (name, art, outline) in [("spike", both, vec![spike.to_vec(), block.to_vec()]), ("notch", poly(&notched), vec![notched.to_vec()])] {
+        let (p, b) = shape(&art);
+        let outline: Vec<Vec<Point>> = outline.iter().map(|r| r.iter().map(|q| Point::new(q.0, q.1)).collect()).collect();
+        for inside in [false, true] {
+            for shape in [BevelShape::Classic, BevelShape::Rounded] {
+                let o = Extrude { bevel: Some(Bevel { inside, shape, ..bevel }), ..Extrude::default() };
+                let f = extrude(&p, FillRule::NonZero, b, o, front()).unwrap();
+                let far = f.iter().flat_map(|f| f.contours.iter().flatten()).map(|q| edge_distance(&outline, *q)).fold(0.0, f64::max);
+                if far > 15.0 {
+                    far_cases.push(format!("{name} inside {inside} {shape:?}: a point {far} pt from the art"));
+                }
+                assert!(f.iter().all(|f| f.normal.iter().all(|v| v.is_finite())), "{name} inside {inside} {shape:?}");
+            }
+            // Turned, every face still has a normal it can be lit and sorted by.
+            let o = Extrude { bevel: Some(Bevel { inside, ..bevel }), ..Extrude::default() };
+            let f = extrude(&p, FillRule::NonZero, b, o, View::default()).unwrap();
+            assert!(f.iter().all(|f| f.normal.iter().all(|v| v.is_finite()) && f.brightness.is_finite()), "{name} inside {inside}");
+        }
+    }
+    assert!(far_cases.is_empty(), "{far_cases:#?}");
+}
+
+/// With the bevel outside, the cap is the outline itself, so a corner cut square keeps its two
+/// points together there: the cap's outline draws no straight segment of no length at that corner.
+#[test]
+fn a_cap_draws_no_empty_segment_at_a_corner_cut_square() {
+    use craft_geom::kurbo::PathEl;
+    let mut art = BezPath::new();
+    art.move_to((50.0, 0.0));
+    art.line_to((56.0, 100.0));
+    art.curve_to((56.0, 120.0), (44.0, 120.0), (44.0, 100.0));
+    art.close_path();
+    let (p, b) = shape(&art);
+    let o = Extrude { bevel: Some(Bevel { width: 10.0, height: 10.0, ..Bevel::default() }), ..Extrude::default() };
+    let f = extrude(&p, FillRule::NonZero, b, o, front()).unwrap();
+    let cap = f.iter().find(|f| f.depth == f64::MAX && f.outline.is_some()).unwrap();
+    let mut at = None;
+    for el in cap.path().to_bezpath().elements() {
+        match *el {
+            PathEl::MoveTo(q) => at = Some(q),
+            PathEl::LineTo(q) => {
+                assert_ne!(at, Some(q), "a segment of no length at {q:?}");
+                at = Some(q);
+            }
+            PathEl::QuadTo(_, q) | PathEl::CurveTo(_, _, q) => at = Some(q),
+            PathEl::ClosePath => {}
+        }
+    }
 }
 
 #[test]
@@ -169,6 +352,40 @@ fn bevel_shapes_repeats_and_both_sides_change_the_surface() {
         assert!(close(x, 1.0, 1e-12) && close(y, 1.0, 1e-12), "{shape:?}");
         assert_eq!(BevelShape::parse(shape.id()), Some(shape));
     }
+}
+
+/// A custom bevel's points are its cross-section, joined by straight lines: two points make the
+/// classic chamfer, and the step shape's points make the step shape's solid. Other points change
+/// the surface. A profile must run from (0, 0) to (1, 1) with every share in 0..1.
+#[test]
+fn custom_bevel_profiles_shape_the_bevel() {
+    let (p, b) = shape(&square(0.0, 0.0, 100.0));
+    let v = View { rotation_x: -20.0, rotation_y: 30.0, ..front() };
+    let solid = |shape: BevelShape| {
+        let bevel = Bevel { shape, width: 12.0, height: 12.0, repeat: 2, space: 0.2, both_sides: true, ..Bevel::default() };
+        extrude(&p, FillRule::EvenOdd, b, Extrude { bevel: Some(bevel), ..Extrude::default() }, v).unwrap()
+    };
+    let custom = |pts: &[(f64, f64)]| BevelShape::Custom(BevelProfile::new(pts).unwrap());
+    assert_eq!(solid(custom(&[(0.0, 0.0), (1.0, 1.0)])), solid(BevelShape::Classic));
+    let step = [(0.0, 0.0), (0.0, 0.5), (0.5, 0.5), (0.5, 1.0), (1.0, 1.0)];
+    assert_eq!(solid(custom(&step)), solid(BevelShape::Step));
+    let notch = custom(&[(0.0, 0.0), (0.2, 0.6), (0.7, 0.4), (1.0, 1.0)]);
+    assert_ne!(solid(notch), solid(BevelShape::Classic));
+    assert_eq!(notch.id(), "custom");
+    assert_eq!(BevelShape::parse("custom"), None);
+    assert_eq!(notch.at(0.0), (0.0, 0.0));
+    assert_eq!(notch.at(1.0), (1.0, 1.0));
+    // The point a third of the way along is the second point, kept to 1/32,768.
+    let (x, y) = notch.at(1.0 / 3.0);
+    assert!(close(x, 0.2, 1e-4) && close(y, 0.6, 1e-4), "{x}, {y}");
+    // Inside, the bevel carves the shape with the same points.
+    let inside = Bevel { shape: notch, width: 12.0, height: 12.0, inside: true, ..Bevel::default() };
+    assert!(extrude(&p, FillRule::EvenOdd, b, Extrude { bevel: Some(inside), ..Extrude::default() }, v).is_ok());
+    let too_many = vec![(0.5, 0.5); BevelProfile::MAX_POINTS + 1];
+    for bad in [&[(0.0, 0.0)][..], &[(0.1, 0.0), (1.0, 1.0)], &[(0.0, 0.0), (1.0, 0.9)], &[(0.0, 0.0), (1.2, 0.5), (1.0, 1.0)], &too_many] {
+        assert_eq!(BevelProfile::new(bad), None, "{bad:?}");
+    }
+    assert!(BevelProfile::new(&[(0.0, 0.0), (f64::NAN, 0.5), (1.0, 1.0)]).is_none());
 }
 
 #[test]
@@ -212,7 +429,7 @@ fn a_plane_turns_about_the_given_centre() {
 #[test]
 fn inflate_covers_the_shape_and_puffs_by_the_volume() {
     let mut c = BezPath::new();
-    c.extend(vectorcraft_geom::kurbo::Shape::path_elements(&vectorcraft_geom::kurbo::Circle::new((100.0, 100.0), 50.0), 0.01));
+    c.extend(craft_geom::kurbo::Shape::path_elements(&craft_geom::kurbo::Circle::new((100.0, 100.0), 50.0), 0.01));
     let (p, b) = shape(&c);
     let f = inflate(&p, FillRule::EvenOdd, b, Inflate::default(), front()).unwrap();
     // Straight on, the cushion covers the circle (sampled as a polygon) and nothing else.
@@ -241,6 +458,122 @@ fn inflate_leaves_holes_open() {
 }
 
 #[test]
+fn inflate_marks_where_each_piece_lies_in_the_art_for_graphics() {
+    let (p, r) = shape(&square(0.0, 0.0, 100.0));
+    let on = |o: Inflate, view: View| inflate(&p, FillRule::EvenOdd, r, Inflate { map_surface: true, ..o }, view).unwrap();
+    // Without the request no piece carries a surface point.
+    assert!(inflate(&p, FillRule::EvenOdd, r, Inflate::default(), front()).unwrap().iter().all(|f| f.surface.is_none() && f.membrane.is_none()));
+    // Straight on, every piece is a front triangle whose corners lie where the art does, as
+    // offsets from the center of the bounds, and together they cover the shape.
+    let f = on(Inflate::default(), front());
+    let marked: Vec<&Facet> = f.iter().filter(|f| f.surface.is_some()).collect();
+    assert!(marked.len() > 20, "{}", marked.len());
+    assert!(close(marked.iter().map(|f| signed_area(&f.contours[0]).abs()).sum::<f64>(), 100.0 * 100.0, 1e-3));
+    for f in &marked {
+        let s = f.surface.as_ref().unwrap();
+        assert_eq!(f.membrane, Some(PlanarFace::Front));
+        assert!(s.outward);
+        for (page, uv) in s.page.iter().zip(&s.uv) {
+            assert!(close(page.x, uv.x + 50.0, 1e-6) && close(page.y, uv.y + 50.0, 1e-6), "{page:?} {uv:?}");
+        }
+    }
+    // Both sides puffs a back: seen from behind its pieces show their outside, and under Twist
+    // they keep the untwisted art points while the pieces turn on the page.
+    let behind = View { rotation_y: 180.0, ..front() };
+    let back = |o: Inflate| {
+        on(o, behind)
+            .into_iter()
+            .filter(|f| f.membrane == Some(PlanarFace::Back) && f.surface.as_ref().is_some_and(|s| s.outward))
+            .collect::<Vec<_>>()
+    };
+    let plain = back(Inflate { both_sides: true, ..Inflate::default() });
+    assert!(!plain.is_empty());
+    let twisted = back(Inflate { both_sides: true, twist: 30.0, ..Inflate::default() });
+    assert!(!twisted.is_empty());
+    let uv_extent =
+        |f: &[Facet]| f.iter().flat_map(|f| f.surface.as_ref().unwrap().uv.clone()).fold(Rect::new(0.0, 0.0, 0.0, 0.0), |r, q| r.union_pt(q));
+    assert!(close(uv_extent(&twisted).width(), 100.0, 1e-6) && close(uv_extent(&twisted).height(), 100.0, 1e-6));
+    assert!(extent(&twisted).width() > extent(&plain).width() + 10.0, "{:?} {:?}", extent(&twisted), extent(&plain));
+    // Without Both sides there is no back to mark.
+    assert!(on(Inflate::default(), behind).iter().all(|f| f.membrane != Some(PlanarFace::Back)));
+}
+
+/// A square 0.3 pt across with its corner at the lattice point `(qx, qy)` of the grid of a
+/// 100 pt shape, offset 0.1 pt: it lies inside one quarter cell of that grid.
+fn speck(qx: f64, qy: f64) -> BezPath {
+    let unit = 100.0 / 48.0 / 4.0;
+    square(qx * unit + 0.1, qy * unit + 0.1, 0.3)
+}
+
+/// The area of the pieces marked for graphics on `face`.
+fn mapped_area(f: &[Facet], face: PlanarFace) -> f64 {
+    f.iter().filter(|f| f.membrane == Some(face)).map(|f| signed_area(&f.contours[0]).abs()).sum()
+}
+
+/// A hole inside one cell of the surface's grid leaves that cell's piece with a hole in it:
+/// graphics still map onto the rest of the cell, front and back, and the hole stays open.
+#[test]
+fn inflate_maps_graphics_around_a_hole_inside_one_cell() {
+    let mut b = square(0.0, 0.0, 100.0);
+    b.extend(speck(96.0, 96.0));
+    let (p, r) = shape(&b);
+    let o = Inflate { map_surface: true, both_sides: true, ..Inflate::default() };
+    let f = inflate(&p, FillRule::EvenOdd, r, o, front()).unwrap();
+    let mapped = mapped_area(&f, PlanarFace::Front);
+    assert!(close(mapped, 100.0 * 100.0 - 0.3 * 0.3, 1e-3), "{mapped}");
+    let f = inflate(&p, FillRule::EvenOdd, r, o, View { rotation_y: 180.0, ..front() }).unwrap();
+    let mapped = mapped_area(&f, PlanarFace::Back);
+    assert!(close(mapped, 100.0 * 100.0 - 0.3 * 0.3, 1e-3), "{mapped}");
+}
+
+/// The cells graphics are mapped onto that need their holes cut out share one budget for the
+/// whole surface: past it the surface is refused, however little each cell takes.
+#[test]
+fn inflate_cuts_holed_cells_for_graphics_within_one_budget() {
+    let mut b = square(0.0, 0.0, 100.0);
+    for i in 0..8 {
+        for j in 0..8 {
+            b.extend(speck(20.0 + 20.0 * i as f64, 20.0 + 20.0 * j as f64));
+        }
+    }
+    let (p, r) = shape(&b);
+    let o = Inflate { map_surface: true, ..Inflate::default() };
+    let f = inflate(&p, FillRule::EvenOdd, r, o, front()).unwrap();
+    assert!(close(mapped_area(&f, PlanarFace::Front), 100.0 * 100.0 - 64.0 * 0.3 * 0.3, 1e-3));
+    let all = FLAT_WORK.with(std::cell::Cell::get);
+    assert!(all > 0);
+    // Half the work all 64 cells took is far more than any one of them takes.
+    FLAT_BUDGET.with(|w| w.set(all / 2));
+    let half = inflate(&p, FillRule::EvenOdd, r, o, front());
+    FLAT_BUDGET.with(|w| w.set(MAX_FLAT_WORK));
+    assert_eq!(half.err().as_deref(), Some(TOO_COMPLEX_SOLID));
+    // The art draws without graphics as before.
+    assert!(inflate(&p, FillRule::EvenOdd, r, Inflate::default(), front()).is_ok());
+}
+
+/// A cell graphics are mapped onto whose pieces have more corners than one cut may take refuses
+/// the surface rather than drawing that cell without its graphics.
+#[test]
+fn inflate_refuses_graphics_on_a_cell_with_too_many_corners() {
+    let mut b = square(0.0, 0.0, 100.0);
+    let unit = 100.0 / 48.0 / 4.0;
+    let c = Point::new(96.5 * unit, 96.5 * unit);
+    let n = MAX_FLAT_CORNERS + 10;
+    let mut ring = BezPath::new();
+    for k in 0..n {
+        let a = -std::f64::consts::TAU * k as f64 / n as f64;
+        let q = (c.x + 0.2 * a.cos(), c.y + 0.2 * a.sin());
+        if k == 0 { ring.move_to(q) } else { ring.line_to(q) }
+    }
+    ring.close_path();
+    b.extend(ring);
+    let (p, r) = shape(&b);
+    let mapped = inflate(&p, FillRule::EvenOdd, r, Inflate { map_surface: true, ..Inflate::default() }, front());
+    assert_eq!(mapped.err().as_deref(), Some(TOO_COMPLEX_SOLID));
+    assert!(inflate(&p, FillRule::EvenOdd, r, Inflate::default(), front()).is_ok());
+}
+
+#[test]
 fn malformed_and_degenerate_input_is_bounded() {
     let (p, b) = shape(&square(0.0, 0.0, 100.0));
     for r in [Rect::new(f64::NAN, 0.0, 1.0, 1.0), Rect::new(0.0, 0.0, 1e9, 1.0)] {
@@ -255,15 +588,18 @@ fn malformed_and_degenerate_input_is_bounded() {
         cap: true,
         bevel: Some(Bevel { width: f64::NAN, height: 1e12, repeat: usize::MAX, space: 7.0, ..Bevel::default() }),
         hidden: false,
+        map_surfaces: false,
+        map_surface: true,
     };
     let f = extrude(&p, FillRule::EvenOdd, b, wild, View { rotation_x: f64::NAN, perspective: 900.0, ..front() }).unwrap();
     assert!(f.iter().flat_map(|f| f.contours.iter().flatten()).all(|q| q.x.is_finite() && q.y.is_finite()));
+    assert!(f.iter().filter_map(|f| f.surface.as_ref()).flat_map(|c| c.uv.iter()).all(|q| q.x.is_finite() && q.y.is_finite()));
     assert!(
         inflate(
             &p,
             FillRule::EvenOdd,
             b,
-            Inflate { depth: -5.0, volume: f64::NAN, both_sides: true, twist: f64::INFINITY, taper: f64::NAN, cap: true },
+            Inflate { depth: -5.0, volume: f64::NAN, both_sides: true, twist: f64::INFINITY, taper: f64::NAN, cap: true, map_surface: false },
             front()
         )
         .is_ok()
@@ -353,7 +689,7 @@ fn anatomy(p: &PathData) -> [usize; 4] {
         let count = if sp.closed { sp.anchors.len() } else { sp.anchors.len().saturating_sub(1) };
         n[0] += (0..count).filter(|i| !sp.segment_is_line(*i)).count();
         n[1] += count;
-        n[2] += sp.anchors.iter().filter(|a| a.kind == vectorcraft_geom::AnchorKind::Smooth).count();
+        n[2] += sp.anchors.iter().filter(|a| a.kind == craft_geom::AnchorKind::Smooth).count();
         n[3] += sp.anchors.len();
     }
     n
@@ -362,9 +698,9 @@ fn anatomy(p: &PathData) -> [usize; 4] {
 /// `b` flattened to within 1e-6 pt, each point moved by `map`.
 fn fine(b: &BezPath, map: impl Fn(Point) -> Point) -> Vec<Vec<Point>> {
     let mut out: Vec<Vec<Point>> = vec![];
-    vectorcraft_geom::kurbo::flatten(b, 1e-6, |el| match el {
-        vectorcraft_geom::kurbo::PathEl::MoveTo(p) => out.push(vec![map(p)]),
-        vectorcraft_geom::kurbo::PathEl::LineTo(p) => out.last_mut().into_iter().for_each(|r| r.push(map(p))),
+    craft_geom::kurbo::flatten(b, 1e-6, |el| match el {
+        craft_geom::kurbo::PathEl::MoveTo(p) => out.push(vec![map(p)]),
+        craft_geom::kurbo::PathEl::LineTo(p) => out.last_mut().into_iter().for_each(|r| r.push(map(p))),
         _ => {}
     });
     out
@@ -510,7 +846,7 @@ fn the_inflate_membrane_matches_known_solutions() {
     // ∇²φ = −1, zero on the outline: a disc of radius r peaks at r²/4, a square of side l at
     // about 0.07367 l².
     let mut c = BezPath::new();
-    c.extend(vectorcraft_geom::kurbo::Shape::path_elements(&vectorcraft_geom::kurbo::Circle::new((100.0, 100.0), 50.0), 0.01));
+    c.extend(craft_geom::kurbo::Shape::path_elements(&craft_geom::kurbo::Circle::new((100.0, 100.0), 50.0), 0.01));
     let (p, b) = shape(&c);
     let r = rings(&p, FillRule::EvenOdd, 100.0, MAX_SOLID_POINTS).unwrap();
     let disc = Membrane::solve(&r, &Edges::new(&r).unwrap(), b.origin(), b.width() / 48.0, 49, 49);
@@ -526,6 +862,8 @@ fn the_inflate_membrane_matches_known_solutions() {
     // not a crease. A crease would be one bend far larger than its neighbours.)
     let bends: Vec<f64> = along.windows(3).map(|w| w[0] - 2.0 * w[1] + w[2]).collect();
     let largest = bends.iter().fold(0.0f64, |m, b| m.max(b.abs()));
+    // 17 heights from 10 to 90 in steps of 5 give 15 bends.
+    assert_eq!(bends.len(), 15, "{bends:?}");
     assert!(bends.windows(2).all(|w| (w[1] - w[0]).abs() < 0.4 * largest), "no kink: {bends:?}");
     // Zero (or just below, extrapolated) on the outline.
     assert!(sq.at(Point::new(0.0, 50.0)).abs() < 1.0 && sq.at(Point::new(50.0, 0.0)).abs() < 1.0);
@@ -544,7 +882,7 @@ fn inflate_cells_across_a_hole_edge_are_cut_to_the_shape() {
     let (p, r) = shape(&b);
     let v = View { rotation_x: -21.88, rotation_y: -23.4, rotation_z: 9.06, ..front() };
     let f = inflate(&p, FillRule::EvenOdd, r, Inflate::default(), v).unwrap();
-    assert!(f.iter().all(|f| f.contours.len() == 1), "every facet is one piece of the surface");
+    assert!(!f.is_empty() && f.iter().all(|f| f.contours.len() == 1), "every facet is one piece of the surface");
     // Straight on, the facets still cover exactly the shape.
     let flat = inflate(&p, FillRule::EvenOdd, r, Inflate::default(), front()).unwrap();
     assert!(close(area(&flat), 220.0 * 220.0 - 100.0 * 90.0, 1e-3), "{}", area(&flat));
@@ -584,7 +922,7 @@ fn small_curves_take_few_points_and_rotate_takes_large_outlines() {
     // Each piece stays within the tolerance of the curve: a circle's chords sag at most 0.05 pt
     // here (1/2000 of its 100 pt size is less).
     let mut c = BezPath::new();
-    c.extend(vectorcraft_geom::kurbo::Shape::path_elements(&vectorcraft_geom::kurbo::Circle::new((50.0, 50.0), 50.0), 0.01));
+    c.extend(craft_geom::kurbo::Shape::path_elements(&craft_geom::kurbo::Circle::new((50.0, 50.0), 50.0), 0.01));
     let (p, r) = shape(&c);
     let ring = &rings(&p, FillRule::EvenOdd, 100.0, MAX_SOLID_POINTS).unwrap()[0];
     for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
@@ -919,6 +1257,105 @@ fn a_flat_twisted_inflate_matches_the_extrusion() {
     }
 }
 
+/// With no volume nothing puffs, so each shape's membrane is solved only when its solid is taken:
+/// a caller that stops early (past the object's face limit) solves none after. With volume, the
+/// eye waits on the highest puff, so every membrane is solved first.
+#[test]
+fn a_flat_inflate_solves_each_puff_as_its_solid_is_taken() {
+    let shapes: Vec<PathData> = (0..3).map(|i| shape(&square(120.0 * i as f64, 0.0, 100.0)).0).collect();
+    let shapes: Vec<(&PathData, FillRule)> = shapes.iter().map(|p| (p, FillRule::NonZero)).collect();
+    let b = Rect::new(0.0, 0.0, 340.0, 100.0);
+    let puffed = || PUFFED.with(std::cell::Cell::get);
+    let start = puffed();
+    let mut each = inflate_each(&shapes, b, Inflate { depth: 20.0, volume: 0.0, ..Inflate::default() }, front());
+    assert_eq!(puffed(), start, "no puff is solved before the first solid is taken");
+    assert!(each.next().is_some_and(|f| f.is_ok_and(|f| !f.is_empty())));
+    assert_eq!(puffed(), start + 1, "the later puffs wait until their solids are taken");
+    drop(each);
+    assert_eq!(puffed(), start + 1);
+    let start = puffed();
+    let each = inflate_each(&shapes, b, Inflate { depth: 20.0, ..Inflate::default() }, front());
+    assert_eq!(puffed(), start + 3, "with volume, every puff places the eye");
+    assert_eq!(each.count(), 3);
+}
+
+/// With no volume, solving each puff as its solid is taken gives the very solids that solving
+/// every puff first gives: their facets, their faces before projection and their projection, bit
+/// for bit, with an empty shape and one that cannot be inflated among them.
+#[test]
+fn a_flat_inflate_solved_as_taken_matches_one_solved_first() {
+    let mut frame = square(-10.0, -10.0, 260.0);
+    frame.extend(square(-8.0, -8.0, 256.0));
+    let mut circle = BezPath::new();
+    circle.extend(craft_geom::kurbo::Shape::path_elements(&craft_geom::kurbo::Circle::new((180.0, 60.0), 50.0), 0.01));
+    let mut bad = craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)], true);
+    bad.anchors[1].h_out = Point::new(f64::NAN, 0.0);
+    let paths = [shape(&square(0.0, 0.0, 100.0)).0, shape(&frame).0, PathData::new(vec![]), PathData::new(vec![bad]), shape(&circle).0];
+    let shapes: Vec<(&PathData, FillRule)> = paths.iter().map(|p| (p, FillRule::EvenOdd)).collect();
+    let b = Rect::new(-10.0, -10.0, 250.0, 250.0);
+    let turned = View { rotation_x: -20.0, rotation_y: 30.0, ..front() };
+    let options = [
+        Inflate { volume: 0.0, ..Inflate::default() },
+        Inflate { volume: 0.0, depth: 40.0, twist: 90.0, taper: 0.5, ..Inflate::default() },
+        Inflate { volume: 0.0, depth: 10.0, both_sides: true, cap: false, ..Inflate::default() },
+    ];
+    for view in [front(), turned, View { perspective: 60.0, ..turned }, View { perspective: 100.0, rotation_y: 150.0, ..turned }] {
+        for o in options {
+            for (keep, facets, mesh) in [(build::Keep::Facets, true, false), (build::Keep::Faces, false, true), (build::Keep::Both, true, true)] {
+                let solids = |first: bool| {
+                    SOLVE_FIRST.with(|s| s.set(first));
+                    let out: Vec<Result<build::Built, String>> = inflate_faces(&shapes, b, o, view, keep).collect();
+                    SOLVE_FIRST.with(|s| s.set(false));
+                    out
+                };
+                let (taken, first) = (solids(false), solids(true));
+                assert_eq!(taken.len(), 5);
+                // The solid keeps its facets, its faces before projection, or both, as asked.
+                let built = |r: &Result<build::Built, String>| {
+                    r.as_ref().is_ok_and(|(f, m, _)| (!facets || !f.is_empty()) && (!mesh || m.as_ref().is_ok_and(|m| !m.is_empty())))
+                };
+                assert!(built(&taken[0]) && built(&taken[1]) && built(&taken[4]), "{o:?} {view:?} facets {facets} mesh {mesh}");
+                assert!(
+                    taken[2].as_ref().is_ok_and(|(f, m, p)| f.is_empty() && m.as_ref().is_ok_and(Vec::is_empty) && p.is_none()) && taken[3].is_err()
+                );
+                assert_eq!(format!("{taken:?}"), format!("{first:?}"), "{o:?} {view:?} facets {facets} mesh {mesh}");
+            }
+        }
+    }
+}
+
+/// With no volume, a shape with too many anchors or contours for the solid is refused before it
+/// is kept for later, with the error that solving every puff first gives it.
+#[test]
+fn a_flat_inflate_refuses_a_shape_past_the_point_limit_as_one_solved_first() {
+    use super::inflate::might_fit;
+    let many = MAX_SOLID_POINTS * 3 + 10;
+    let anchors: Vec<Point> = (0..many).map(|i| Point::new((i % 200) as f64, (i / 200) as f64 / 10.0)).collect();
+    let long = PathData::new(vec![craft_geom::SubPath::polyline(&anchors, true)]);
+    let mut nan = anchors.clone();
+    if let Some(last) = nan.last_mut() {
+        *last = Point::new(f64::NAN, 0.0);
+    }
+    let invalid = PathData::new(vec![craft_geom::SubPath::polyline(&nan, true)]);
+    let dots = PathData::new((0..=MAX_SOLID_POINTS).map(|i| craft_geom::SubPath::polyline(&[Point::new(i as f64, 0.0)], false)).collect());
+    let square = shape(&square(0.0, 0.0, 100.0)).0;
+    assert!(might_fit(&square) && !might_fit(&long) && !might_fit(&invalid) && !might_fit(&dots));
+    let paths = [square, long, invalid, dots];
+    let shapes: Vec<(&PathData, FillRule)> = paths.iter().map(|p| (p, FillRule::EvenOdd)).collect();
+    let b = Rect::new(-10.0, -10.0, 250.0, 250.0);
+    let o = Inflate { volume: 0.0, ..Inflate::default() };
+    let solids = |first: bool| {
+        SOLVE_FIRST.with(|s| s.set(first));
+        let out: Vec<Result<build::Built, String>> = inflate_faces(&shapes, b, o, front(), build::Keep::Facets).collect();
+        SOLVE_FIRST.with(|s| s.set(false));
+        out
+    };
+    let (taken, first) = (solids(false), solids(true));
+    assert!(taken[0].as_ref().is_ok_and(|(f, ..)| !f.is_empty()));
+    assert!(taken[1..].iter().all(Result::is_err), "{:?}", taken[1..].iter().map(|r| r.as_ref().err()).collect::<Vec<_>>());
+    assert_eq!(format!("{taken:?}"), format!("{first:?}"));
+}
+
 /// #1724: under the nonzero rule a contour inside another that runs the same way cuts no hole
 /// (the middle is filled, as the art is drawn); one running the other way does, and so does
 /// either under the even-odd rule.
@@ -929,7 +1366,7 @@ fn nonzero_shapes_keep_the_middle_a_same_way_contour_encloses() {
         if clockwise {
             pts.reverse();
         }
-        vectorcraft_geom::SubPath::polyline(&pts, true)
+        craft_geom::SubPath::polyline(&pts, true)
     };
     let (outer, inner) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(25.0, 25.0, 75.0, 75.0));
     let nested = |inner_clockwise: bool| PathData::new(vec![rect(outer, false), rect(inner, inner_clockwise)]);
@@ -979,7 +1416,7 @@ fn many_small_rings_far_apart_are_too_complex() {
 #[test]
 fn crossing_contours_make_one_outline() {
     let rect = |r: Rect| {
-        vectorcraft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
+        craft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
     };
     // The stem, an arm starting inside it, and a leg starting inside the arm.
     let k = PathData::new(vec![
@@ -1007,7 +1444,7 @@ fn crossing_contours_make_one_outline() {
 #[test]
 fn resolving_overlaps_keeps_narrow_contours() {
     let rect = |r: Rect| {
-        vectorcraft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
+        craft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
     };
     // A hairline beside a square, and two bars crossing elsewhere so the profile is resolved.
     let hairline = Rect::new(120.0, 0.0, 120.005, 50.0);
@@ -1070,10 +1507,7 @@ fn contours_meet_when_they_cross_touch_or_fold_back() {
         [Rect::new(0.0, 0.0, 50.0, 50.0), Rect::new(50.0, 0.0, 100.0, 50.0)]
             .iter()
             .map(|r| {
-                vectorcraft_geom::SubPath::polyline(
-                    &[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)],
-                    true,
-                )
+                craft_geom::SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true)
             })
             .collect(),
     );
@@ -1095,11 +1529,10 @@ fn contours_meet_when_they_cross_touch_or_fold_back() {
 /// as it was; and a profile the boolean refuses is built from its contours as drawn.
 #[test]
 fn flat_invalid_and_refused_profiles() {
-    let flat =
-        PathData::new(vec![vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 20.0)], true)]);
+    let flat = PathData::new(vec![craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 20.0)], true)]);
     let crossing_flat = PathData::new(vec![
-        vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 20.0)], true),
-        vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 20.0), Point::new(10.0, 10.0), Point::new(20.0, 0.0)], true),
+        craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 10.0), Point::new(20.0, 20.0)], true),
+        craft_geom::SubPath::polyline(&[Point::new(0.0, 20.0), Point::new(10.0, 10.0), Point::new(20.0, 0.0)], true),
     ]);
     let b = Rect::new(0.0, 0.0, 20.0, 20.0);
     for p in [&flat, &crossing_flat] {
@@ -1119,7 +1552,7 @@ fn flat_invalid_and_refused_profiles() {
             Point::new(100.0 + 100.0 * a.cos(), 100.0 + 100.0 * a.sin())
         })
         .collect();
-    let star = PathData::new(vec![vectorcraft_geom::SubPath::polyline(&star, true)]);
+    let star = PathData::new(vec![craft_geom::SubPath::polyline(&star, true)]);
     assert_eq!(
         vectorcraft_pathops::try_unite_all_with(&[(&star, FillRule::NonZero)], rings::DEBRIS),
         Err(vectorcraft_pathops::PathOpsError::TooComplex)
@@ -1135,7 +1568,7 @@ fn flat_invalid_and_refused_profiles() {
 /// lobes; contours that cancel each other fill nothing. Both go through the boolean.
 #[test]
 fn self_crossing_and_cancelling_profiles_are_resolved() {
-    let poly = |pts: &[(f64, f64)]| vectorcraft_geom::SubPath::polyline(&pts.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true);
+    let poly = |pts: &[(f64, f64)]| craft_geom::SubPath::polyline(&pts.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true);
     let bowtie = PathData::new(vec![poly(&[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)])]);
     let b = bowtie.bounds().unwrap();
     for rule in [FillRule::NonZero, FillRule::EvenOdd] {
@@ -1155,7 +1588,7 @@ fn self_crossing_and_cancelling_profiles_are_resolved() {
 /// a whole, never judged from one point each, so touching parts are kept and holes stay open.
 #[test]
 fn touching_contours_keep_their_parts_and_holes() {
-    let poly = |pts: &[(f64, f64)]| vectorcraft_geom::SubPath::polyline(&pts.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true);
+    let poly = |pts: &[(f64, f64)]| craft_geom::SubPath::polyline(&pts.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true);
     // A triangle whose tip rests on a square's edge.
     let tip = PathData::new(vec![poly(&[(0.0, 10.0), (10.0, 10.0), (10.0, 20.0), (0.0, 20.0)]), poly(&[(0.0, 0.0), (10.0, 0.0), (5.0, 10.0)])]);
     let b = tip.bounds().unwrap();
@@ -1174,26 +1607,26 @@ fn touching_contours_keep_their_parts_and_holes() {
 /// renderer's fill, whether or not other contours meet.
 #[test]
 fn an_open_subpath_closes_straight_whether_or_not_contours_meet() {
-    let open = vectorcraft_geom::SubPath {
-        anchors: vec![
-            vectorcraft_geom::Anchor {
+    let open = craft_geom::SubPath {
+        anchors: craft_geom::anchors![
+            craft_geom::Anchor {
                 p: Point::new(0.0, 0.0),
                 h_in: Point::new(0.0, -50.0),
                 h_out: Point::new(0.0, 0.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
-            vectorcraft_geom::Anchor::corner(Point::new(50.0, 100.0)),
-            vectorcraft_geom::Anchor {
+            craft_geom::Anchor::corner(Point::new(50.0, 100.0)),
+            craft_geom::Anchor {
                 p: Point::new(100.0, 0.0),
                 h_in: Point::new(100.0, 0.0),
                 h_out: Point::new(100.0, -50.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
         ],
         closed: false,
     };
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
-        vectorcraft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
+        craft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
     };
     let alone = PathData::new(vec![open.clone()]);
     let with_bars = PathData::new(vec![open, rect(200.0, 40.0, 260.0, 60.0), rect(220.0, 20.0, 240.0, 80.0)]);
@@ -1208,10 +1641,10 @@ fn an_open_subpath_closes_straight_whether_or_not_contours_meet() {
 #[test]
 fn flat_far_and_too_large_merges() {
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
-        vectorcraft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
+        craft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
     };
     let squares: Vec<_> = (0..12).map(|i| rect(i as f64 * 20.0, 0.0, i as f64 * 20.0 + 10.0, 10.0)).collect();
-    let line = vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 300.0), Point::new(50.0, 300.0), Point::new(100.0, 300.0)], false);
+    let line = craft_geom::SubPath::polyline(&[Point::new(0.0, 300.0), Point::new(50.0, 300.0), Point::new(100.0, 300.0)], false);
     let with_line = PathData::new(squares.iter().cloned().chain([line]).collect());
     assert!(!rings::meets(&rings::sample(&with_line, 300.0, usize::MAX, rings::CURVE_PIECES).unwrap(), &rings::closed_straight(&with_line)));
     assert!(close(area(&plane(&with_line, FillRule::NonZero, with_line.bounds().unwrap(), front()).unwrap()), 1200.0, 1e-6));
@@ -1222,19 +1655,19 @@ fn flat_far_and_too_large_merges() {
     assert_eq!(cap.iter().map(|f| f.contours.len()).sum::<usize>(), 1, "joined into one outline");
     assert!(close(area(&cap), 200.0, 1e-3), "joined, not lost");
     // Handles count too: a lobe whose handles reach 1.3e8 widens the boolean's snapping to 1.85e-6.
-    let lobe = vectorcraft_geom::SubPath {
-        anchors: vec![
-            vectorcraft_geom::Anchor {
+    let lobe = craft_geom::SubPath {
+        anchors: craft_geom::anchors![
+            craft_geom::Anchor {
                 p: Point::new(0.0, 1000.0),
                 h_in: Point::new(0.0, 1000.0),
                 h_out: Point::new(1.3e8, 1000.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
-            vectorcraft_geom::Anchor {
+            craft_geom::Anchor {
                 p: Point::new(0.0, 1100.0),
                 h_in: Point::new(1.3e8, 1100.0),
                 h_out: Point::new(0.0, 1100.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
         ],
         closed: true,
@@ -1276,15 +1709,15 @@ fn flat_far_and_too_large_merges() {
 #[test]
 fn meets_within_twice_the_boolean_tolerance() {
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
-        vectorcraft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
+        craft_geom::SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
     };
     let meets = |p: &PathData| rings::meets(&rings::sample(p, 300.0, usize::MAX, rings::CURVE_PIECES).unwrap(), &rings::closed_straight(p));
     // Two triangles whose facing 45° edges are 1.4e-6 apart, the second's corners 0.99e-6 lower on
     // the page (greater y) than the first's: snapped onto the first's heights, they are joined.
     let d = 0.99e-6;
     let snapped = PathData::new(vec![
-        vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
-        vectorcraft_geom::SubPath::polyline(&[Point::new(10.0 + d, d), Point::new(10.0 + d, 10.0 + d), Point::new(d, 10.0 + d)], true),
+        craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
+        craft_geom::SubPath::polyline(&[Point::new(10.0 + d, d), Point::new(10.0 + d, 10.0 + d), Point::new(d, 10.0 + d)], true),
     ]);
     assert!(meets(&snapped));
     let cap = plane(&snapped, FillRule::NonZero, snapped.bounds().unwrap(), front()).unwrap();
@@ -1294,8 +1727,8 @@ fn meets_within_twice_the_boolean_tolerance() {
     // one drawn: both triangles, two outlines.
     let tri = |g: f64| {
         PathData::new(vec![
-            vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
-            vectorcraft_geom::SubPath::polyline(&[Point::new(10.0 + g, 0.0), Point::new(10.0 + g, 10.0), Point::new(g, 10.0)], true),
+            craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
+            craft_geom::SubPath::polyline(&[Point::new(10.0 + g, 0.0), Point::new(10.0 + g, 10.0), Point::new(g, 10.0)], true),
         ])
     };
     let apart = tri(1.4e-6 * std::f64::consts::SQRT_2);
@@ -1312,8 +1745,8 @@ fn meets_within_twice_the_boolean_tolerance() {
     let lift = 0.999e-6;
     let g = 2.05e-6 * std::f64::consts::SQRT_2 - lift;
     let past = PathData::new(vec![
-        vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
-        vectorcraft_geom::SubPath::polyline(&[Point::new(10.0 + g, lift), Point::new(10.0 + g, 10.0 + lift), Point::new(g, 10.0 + lift)], true),
+        craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
+        craft_geom::SubPath::polyline(&[Point::new(10.0 + g, lift), Point::new(10.0 + g, 10.0 + lift), Point::new(g, 10.0 + lift)], true),
     ]);
     assert!(!meets(&past));
     assert_eq!(vectorcraft_pathops::try_unite_all_with(&[(&past, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
@@ -1321,24 +1754,24 @@ fn meets_within_twice_the_boolean_tolerance() {
     assert!(!meets(&PathData::new(vec![rect(0.0, 0.0, 10.0, 10.0), rect(10.0 + 2.2e-6, 0.0, 20.0, 10.0)])));
     // What the boolean is given decides the tolerance: an open subpath's end handles (closed
     // straight) and a one-anchor subpath (skipped) don't widen it.
-    let ends = vectorcraft_geom::SubPath {
-        anchors: vec![
-            vectorcraft_geom::Anchor {
+    let ends = craft_geom::SubPath {
+        anchors: craft_geom::anchors![
+            craft_geom::Anchor {
                 p: Point::new(0.0, 0.0),
                 h_in: Point::new(1e9, 0.0),
                 h_out: Point::new(0.0, 0.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
-            vectorcraft_geom::Anchor {
+            craft_geom::Anchor {
                 p: Point::new(10.0, 0.0),
                 h_in: Point::new(10.0, 0.0),
                 h_out: Point::new(1e9, 0.0),
-                kind: vectorcraft_geom::AnchorKind::Corner,
+                kind: craft_geom::AnchorKind::Corner,
             },
         ],
         closed: false,
     };
-    let speck = vectorcraft_geom::SubPath { anchors: vec![vectorcraft_geom::Anchor::corner(Point::new(1e9, 1e9))], closed: true };
+    let speck = craft_geom::SubPath { anchors: craft_geom::anchors![craft_geom::Anchor::corner(Point::new(1e9, 1e9))], closed: true };
     let quiet = PathData::new(vec![ends, speck]);
     assert_eq!(rings::touch(&rings::closed_straight(&quiet)), 1e-6);
     // A closing-side handle at either end alone is enough to close the subpath straight.
@@ -1370,12 +1803,12 @@ fn the_merged_rings_are_turned_as_a_whole() {
 /// A subpath of one anchor draws nothing, so it builds nothing, beside other art or not.
 #[test]
 fn a_one_anchor_subpath_builds_nothing() {
-    let loop_ = vectorcraft_geom::SubPath {
-        anchors: vec![vectorcraft_geom::Anchor {
+    let loop_ = craft_geom::SubPath {
+        anchors: craft_geom::anchors![craft_geom::Anchor {
             p: Point::new(0.0, 0.0),
             h_in: Point::new(-20.0, 30.0),
             h_out: Point::new(20.0, 30.0),
-            kind: vectorcraft_geom::AnchorKind::Corner,
+            kind: craft_geom::AnchorKind::Corner,
         }],
         closed: true,
     };

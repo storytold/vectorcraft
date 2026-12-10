@@ -16,12 +16,18 @@ pub(super) const CURVE_PIECES: u32 = 32;
 /// for fewer takes fewer.
 pub(super) const MIN_CURVE_PIECES: u32 = 4;
 
+/// How far an inset corner's miter reaches at most, as a multiple of the inset. [`square_corners`]
+/// cuts a corner whose miter would reach further square across instead.
+const MITER_LIMIT: f64 = 4.0;
+
 const TOO_COMPLEX_SHAPE: &str = "The shape is too complex for a 3D effect";
-pub(super) const TOO_COMPLEX_SURFACE: &str = "The 3D surface is too complex; simplify the shape";
+/// The error a solid past its limits returns, and a 3D effect whose solids together pass
+/// [`crate::MAX_OBJECT_FACES`].
+pub const TOO_COMPLEX_SURFACE: &str = "The 3D surface is too complex; simplify the shape";
 
 /// How many straight pieces follow `c` within `tolerance` (Wang's bound on a cubic's distance from
 /// its chords), 1 to [`CURVE_PIECES`].
-fn pieces(c: vectorcraft_geom::CubicBez, tolerance: f64) -> u32 {
+fn pieces(c: craft_geom::CubicBez, tolerance: f64) -> u32 {
     let d = |a: Point, b: Point, c: Point| (a.to_vec2() - 2.0 * b.to_vec2() + c.to_vec2()).hypot();
     let bend = d(c.p0, c.p1, c.p2).max(d(c.p1, c.p2, c.p3));
     let n = (0.75 * bend / tolerance).sqrt().ceil();
@@ -100,6 +106,7 @@ pub(super) const DEBRIS: f64 = 1e-6;
 /// contours were merged. An empty answer is an answer: contours that cancel (a square drawn twice
 /// under even-odd), or that are all thinner than [`DEBRIS`], fill nothing, so nothing is built.
 /// Each curve takes at most `most` pieces, on the profile as drawn and on the merged outline.
+#[cfg(test)]
 pub(super) fn solid_rings(path: &PathData, rule: FillRule, size: f64, limit: usize, most: u32) -> Result<Vec<Vec<Point>>, String> {
     Ok(solid_rings_traced(path, rule, size, limit, most)?.into_iter().map(|r| r.points).collect())
 }
@@ -127,7 +134,7 @@ pub(super) fn meets(sampled: &[Vec<Point>], closed: &PathData) -> bool {
 pub(super) fn closed_straight(path: &PathData) -> std::borrow::Cow<'_, PathData> {
     // The closing segment (last anchor to first) as the boolean will draw it once closed; the
     // length test comes first, so a subpath of fewer than two anchors never reaches the index.
-    let straight = |sp: &vectorcraft_geom::SubPath| sp.closed || sp.anchors.len() < 2 || sp.segment_is_line(sp.anchors.len() - 1);
+    let straight = |sp: &craft_geom::SubPath| sp.closed || sp.anchors.len() < 2 || sp.segment_is_line(sp.anchors.len() - 1);
     if path.subpaths.iter().all(straight) {
         return std::borrow::Cow::Borrowed(path);
     }
@@ -247,7 +254,7 @@ fn segments_meet(a: Point, b: Point, c: Point, d: Point, touch: f64) -> bool {
 /// to `t1` (`t1` below `t0` on a ring that runs against its curve).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Span {
-    pub(super) curve: vectorcraft_geom::CubicBez,
+    pub(super) curve: craft_geom::CubicBez,
     pub(super) t0: f64,
     pub(super) t1: f64,
 }
@@ -469,9 +476,47 @@ pub(super) fn left(a: Point, b: Point) -> (f64, f64) {
     if l < 1e-12 { (0.0, 0.0) } else { (-dy / l, dx / l) }
 }
 
+/// The safe inward width of a single straight triangle or parallelogram. At the first
+/// collision the whole ring becomes a point or a segment, so no advancing edges remain.
+/// This assumes ordinary miters, whose vertices lie on both inset edge lines.
+pub(super) fn collapse_width(ring: &Ring) -> Option<f64> {
+    let points = ring.points.as_slice();
+    let [a, b, c, ..] = points else { return None };
+    if points.len() > 4 || ring.spans.iter().any(Option::is_some) {
+        return None;
+    }
+    let (u, v) = (*b - *a, *c - *b);
+    let area = u.cross(v);
+    if area <= 0.0 {
+        return None;
+    }
+    // Allow the rounding from a transform of a parallelogram. The final width stays below
+    // the collision by more than this tolerance.
+    let scale = points.iter().map(|p| p.x.abs().max(p.y.abs())).fold(1.0, f64::max);
+    let tolerance = 32.0 * f64::EPSILON * scale;
+    let width = match points {
+        [_, _, _] => area / (u.hypot() + v.hypot() + a.distance(*c)),
+        [_, _, _, d] if (*d - *a - v).hypot() <= tolerance => area / (2.0 * u.hypot().max(v.hypot())),
+        _ => return None,
+    };
+    let cycle = points.iter().copied().cycle();
+    let miters_follow_edges = cycle.clone().zip(cycle.clone().skip(1)).zip(cycle.skip(2)).take(points.len()).all(|((a, b), c)| {
+        let (ax, ay) = left(a, b);
+        let (bx, by) = left(b, c);
+        // The squared cosine of the half angle between the normals is (1 + dot) / 2.
+        ax * bx + ay * by >= 2.0 / (MITER_LIMIT * MITER_LIMIT) - 1.0
+    });
+    // Leave a subpixel cap for the mesh triangulator and room for roundoff in the offset.
+    // The subpixel allowance alone never takes more than half the available width.
+    let margin = 1e-4_f64.min(width / 2.0).max(8.0 * tolerance);
+    miters_follow_edges.then_some((width - margin).max(0.0))
+}
+
 /// `ring` moved `w` points towards its filled side (negative: away from it), each corner along
-/// its bisector, its mitre limited to four times `w` so sharp corners don't shoot off. Each point
-/// stays the partner of its source point, so rings at different insets join face to face.
+/// its bisector, its miter limited to [`MITER_LIMIT`] times `w` so sharp corners don't shoot off.
+/// A point given twice (a corner [`square_corners`] cut) moves each copy along its one edge's
+/// normal. Each point stays the partner of its source point, so rings at different insets join
+/// face to face.
 pub(super) fn inset(ring: &[Point], w: f64) -> Vec<Point> {
     if w == 0.0 {
         return ring.to_vec();
@@ -484,6 +529,12 @@ pub(super) fn inset(ring: &[Point], w: f64) -> Vec<Point> {
             let next = ring[(i + 1) % n];
             let (ax, ay) = left(prev, p);
             let (bx, by) = left(p, next);
+            if ax == 0.0 && ay == 0.0 {
+                return Point::new(p.x + bx * w, p.y + by * w);
+            }
+            if bx == 0.0 && by == 0.0 {
+                return Point::new(p.x + ax * w, p.y + ay * w);
+            }
             let (mut mx, mut my) = (ax + bx, ay + by);
             let ml = mx.hypot(my);
             if ml < 1e-9 {
@@ -491,8 +542,43 @@ pub(super) fn inset(ring: &[Point], w: f64) -> Vec<Point> {
             } else {
                 (mx, my) = (mx / ml, my / ml);
             }
-            let cos = (mx * ax + my * ay).max(0.25);
+            let cos = (mx * ax + my * ay).max(1.0 / MITER_LIMIT);
             Point::new(p.x + mx * w / cos, p.y + my * w / cos)
         })
         .collect()
+}
+
+/// `ring` with each corner whose miter an inset towards `side` (positive: the filled side,
+/// negative: away from it) would reach past [`MITER_LIMIT`] given twice, joined by an edge of no
+/// length that follows no curve. [`inset`] moves the two copies apart along their own edges'
+/// normals, so the inset ring cuts the corner square, as a bevel join does, instead of running out
+/// to a point along the bisector. Corners on the other side of the turn, whose inset edges meet
+/// before the corner, keep one point.
+pub(super) fn square_corners(ring: &Ring, side: f64) -> Ring {
+    let n = ring.points.len();
+    if side == 0.0 || n < 3 || ring.spans.len() != n {
+        return ring.clone();
+    }
+    let mut out = Ring { points: Vec::with_capacity(n), spans: Vec::with_capacity(n) };
+    for (i, (&p, span)) in ring.points.iter().zip(&ring.spans).enumerate() {
+        let prev = ring.points[(i + n - 1) % n];
+        let next = ring.points[(i + 1) % n];
+        let (a, b) = (left(prev, p), left(p, next));
+        let (mx, my) = (a.0 + b.0, a.1 + b.1);
+        let ml = mx.hypot(my);
+        // The cosine of the half angle between the bisector and each edge's normal: the miter
+        // reaches 1 / cos times the inset.
+        let cos = if ml < 1e-9 { 0.0 } else { (mx * a.0 + my * a.1) / ml };
+        // Which way the outline turns at `p`: an inset towards `side` opens the corner when the
+        // turn is against it.
+        let turn = (p - prev).cross(next - p);
+        let edges = (a.0 != 0.0 || a.1 != 0.0) && (b.0 != 0.0 || b.1 != 0.0);
+        out.points.push(p);
+        if edges && cos < 1.0 / MITER_LIMIT && turn * side < 0.0 {
+            out.spans.push(None);
+            out.points.push(p);
+        }
+        out.spans.push(*span);
+    }
+    out
 }

@@ -9,7 +9,7 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::sync::Arc;
 
-use vectorcraft_geom::{Point, Vec2};
+use craft_geom::{Point, Vec2};
 
 use super::loaded::{LOADED, LoadedTexture, texture};
 use super::pixelate::{AROUND, Around, Place, Soft, cell, gap, point_in, rand, value_noise};
@@ -137,7 +137,7 @@ pub enum Light {
 }
 
 impl Light {
-    const ALL: [Light; 8] =
+    pub(super) const ALL: [Light; 8] =
         [Light::Bottom, Light::BottomLeft, Light::Left, Light::TopLeft, Light::Top, Light::TopRight, Light::Right, Light::BottomRight];
 
     /// The direction of `value` (a [`LIGHT_DIRECTIONS`] value, any case); Top otherwise.

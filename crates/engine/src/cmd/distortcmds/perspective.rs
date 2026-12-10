@@ -18,10 +18,41 @@ pub(crate) fn store_grid(d: &mut Document, g: &PerspectiveGrid) {
 
 /// Whether `d` holds `g` as [`store_grid`] writes it (with `attached` cleared): then storing `g`
 /// leaves `d` as it is.
-fn grid_kept(d: &Document, g: &PerspectiveGrid) -> bool {
+pub(crate) fn grid_kept(d: &Document, g: &PerspectiveGrid) -> bool {
     let mut g = g.clone();
     g.attached.clear();
     serde_json::to_value(&g).is_ok_and(|v| d.unknown.get(persp::DOC_KEY) == Some(&v))
+}
+
+/// Whether `now` differs from `before` only in the view state of its perspective grid (whether it
+/// shows, the active plane, the point Automatic Plane Positioning holds and the view options), the
+/// changes [`silent`] makes without an undo step.
+pub(crate) fn only_grid_view_changed(now: &Document, before: &Document) -> bool {
+    let (a, b) = (now.unknown.get(persp::DOC_KEY), before.unknown.get(persp::DOC_KEY));
+    if a == b {
+        return false;
+    }
+    let (mut g, mut was) = (PerspectiveGrid::current(now), PerspectiveGrid::current(before));
+    g.visible = was.visible;
+    g.plane = was.plane;
+    g.inferred = was.inferred;
+    g.locked = was.locked;
+    g.lock_station = was.lock_station;
+    g.snap = was.snap;
+    g.rulers = was.rulers;
+    g.attached.clear();
+    was.attached.clear();
+    if serde_json::to_value(&g).ok() != serde_json::to_value(&was).ok() {
+        return false;
+    }
+    let mut rest = now.clone();
+    let mut normalized_before = before.clone();
+    PerspectiveGrid::current(before).store(&mut normalized_before);
+    match normalized_before.unknown.get(persp::DOC_KEY) {
+        Some(v) => rest.unknown.insert(persp::DOC_KEY.to_string(), v.clone()),
+        None => rest.unknown.remove(persp::DOC_KEY),
+    };
+    rest == normalized_before
 }
 
 /// Change view state of the grid without an undo step.
@@ -32,6 +63,7 @@ pub(crate) fn silent(s: &mut Session, f: impl FnOnce(&mut PerspectiveGrid)) -> R
     store_grid(Arc::make_mut(&mut st.doc), &g);
     if let Some(it) = &mut st.interaction {
         store_grid(Arc::make_mut(&mut it.doc), &g);
+        it.revision = st.revision + 1;
     }
     st.revision += 1;
     Ok(g)
@@ -70,13 +102,26 @@ pub(super) fn grid_show(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(_) => Some(switch_or(p, "visible", false, C)?),
     };
-    let g = silent(s, |g| g.visible = want.unwrap_or(!g.visible))?;
+    // A hidden grid holds no plane for Automatic Plane Positioning.
+    let g = silent(s, |g| {
+        g.visible = want.unwrap_or(!g.visible);
+        if !g.visible {
+            g.inferred = None;
+        }
+    })?;
     Ok(json!({ "visible": g.visible }))
 }
 
 pub(super) fn plane_set(s: &mut Session, p: &Value) -> Result<Value> {
     let plane = str_param(p, "plane").and_then(Plane::parse).ok_or_else(|| bad("perspective.plane.set", "plane must be left|right|ground|none"))?;
-    silent(s, |g| g.plane = plane)?;
+    // The new active plane passes through the point Automatic Plane Positioning holds, unless no
+    // plane is active or that would put the plane behind the viewer.
+    silent(s, |g| {
+        g.plane = plane;
+        if g.inferred.is_some() && (plane == Plane::None || g.validate().is_err()) {
+            g.inferred = None;
+        }
+    })?;
     Ok(json!({ "plane": plane.id() }))
 }
 
@@ -91,9 +136,14 @@ fn plane_param(g: &PerspectiveGrid, p: &Value, cmd: &str) -> Result<Plane> {
     Ok(plane)
 }
 
+/// The objects a perspective command acts on: the outermost of `ids` (each once, in the order first
+/// given), else the selection's roots.
 pub(super) fn roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     match named_ids(p)? {
-        Some(v) => Ok(outermost(&s.doc()?.doc, v)),
+        Some(v) => {
+            let mut seen = std::collections::HashSet::new();
+            Ok(outermost(&s.doc()?.doc, v.into_iter().filter(|id| seen.insert(*id)).collect()))
+        }
         None => selected_roots(s),
     }
 }
@@ -138,6 +188,9 @@ pub(super) fn attach(s: &mut Session, p: &Value) -> Result<Value> {
         store_grid(d, &g);
         Ok(())
     })?;
+    if !ids.is_empty() {
+        crate::cmd::perspgrid::plane_positioning_used(s, plane)?;
+    }
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "plane": plane.id() }))
 }
 
@@ -205,8 +258,13 @@ fn persp_edit(
         return Err(EngineError::Other("select the objects to transform in perspective".into()));
     }
     let mut g = grid_of(&s.doc()?.doc);
-    let kept = if copy && !stores_attachments(&s.doc()?.doc) { crate::cmd::object::preview_copies(s, ids, false)? } else { None };
-    s.edit(label, |d, sel| {
+    // An object not in perspective yet attaches to `fallback` where that plane is now.
+    let attaches = {
+        let d = &s.doc()?.doc;
+        fallback.filter(|_| ids.iter().any(|id| g.attachment_of(d, *id).is_none()))
+    };
+    let kept = if copy && !stores_attachments(&s.doc()?.doc) { crate::cmd::object::preview_copies(s, ids, false, false)? } else { None };
+    let edited = s.edit(label, |d, sel| {
         g.adopt_stored_attachments(d);
         let targets = match &kept {
             // The document becomes the snapshot with the kept copies, not yet mapped, and the loop
@@ -236,7 +294,11 @@ fn persp_edit(
         }
         store_grid(d, &g);
         Ok((targets, first))
-    })
+    })?;
+    if let Some(plane) = attaches {
+        crate::cmd::perspgrid::plane_positioning_used(s, plane)?;
+    }
+    Ok(edited)
 }
 
 /// Where the first of `ids` is in perspective (its plane and depth) when `ids` is not empty, every one
@@ -327,19 +389,19 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
             .and_then(|(plane, depth, correction)| Some((plane, grid_of(&doc).plane_delta(plane, depth, from, to)?, correction)))
     };
     drop(doc);
-    let snapped = move |pl: Plane, raw: vectorcraft_geom::Vec2| {
+    let snapped = move |pl: Plane, raw: craft_geom::Vec2| {
         let raw = fix.filter(|f| f.0 == pl).map_or(raw, |f| f.1);
         let (direction, dv) =
-            if constrain { vectorcraft_tools::distort::perspective::constrain_move_delta(raw) } else { (vectorcraft_geom::Vec2::ZERO, raw) };
-        dv + fix.filter(|f| f.0 == pl).map_or(vectorcraft_geom::Vec2::ZERO, |f| {
+            if constrain { vectorcraft_tools::distort::perspective::constrain_move_delta(raw) } else { (craft_geom::Vec2::ZERO, raw) };
+        dv + fix.filter(|f| f.0 == pl).map_or(craft_geom::Vec2::ZERO, |f| {
             if !constrain {
                 return f.2;
             }
             if direction.x.abs() < 1e-12 {
-                return vectorcraft_geom::Vec2::new(0.0, f.2.y);
+                return craft_geom::Vec2::new(0.0, f.2.y);
             }
             if direction.y.abs() < 1e-12 {
-                return vectorcraft_geom::Vec2::new(f.2.x, 0.0);
+                return craft_geom::Vec2::new(f.2.x, 0.0);
             }
             let (correction, axis) =
                 if f.2.x == 0.0 || (f.2.y != 0.0 && f.2.y.abs() < f.2.x.abs()) { (f.2.y, direction.y) } else { (f.2.x, direction.x) };
@@ -430,6 +492,9 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["offset", "by"], C)?;
     let old = grid_of(&s.doc()?.doc);
     let plane = plane_param(&old, p, C)?;
+    // A plane that Automatic Plane Positioning holds moves from where it is held, and the move
+    // places it there for good: the moved grid holds no plane (undoing the move holds it again).
+    let held = old.inferred;
     let from = old.offset(plane);
     let to = match (p.get("offset").and_then(Value::as_f64), p.get("by").and_then(Value::as_f64)) {
         (Some(o), _) => o,
@@ -440,7 +505,7 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
     if !matches!(objects, "none" | "move" | "copy") {
         return Err(bad(C, "objects must be none, move or copy"));
     }
-    let mut g = old.clone();
+    let mut g = PerspectiveGrid { inferred: None, ..old.clone() };
     g.set_offset(plane, to);
     g.validate().map_err(|e| bad(C, e))?;
     let label = match objects {
@@ -458,8 +523,9 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
             .collect()
     };
     // A plane moved to where it is, with its objects or without them, moves nothing: when the
-    // document holds the grid already, the document and its undo history stay as they are.
-    if to == from && objects != "copy" && grid_kept(&s.doc()?.doc, &g) {
+    // document holds the grid already, the document and its undo history stay as they are (a
+    // plane held where it was placed stays held).
+    if to == from && objects != "copy" && grid_kept(&s.doc()?.doc, &PerspectiveGrid { inferred: held, ..g.clone() }) {
         let ids = if objects == "move" { on_plane(&s.doc()?.doc) } else { vec![] };
         return Ok(json!({ "plane": plane.id(), "offset": to, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }));
     }
@@ -468,7 +534,7 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
     // lists attachments of its own (`stores_attachments`).
     let kept = if objects == "copy" && s.in_interaction() && !stores_attachments(&s.doc()?.doc) {
         let on = on_plane(&s.doc()?.doc);
-        crate::cmd::object::preview_copies(s, &on, false)?
+        crate::cmd::object::preview_copies(s, &on, false, false)?
     } else {
         None
     };
@@ -507,12 +573,19 @@ pub(super) fn plane_match(s: &mut Session, p: &Value) -> Result<Value> {
         named_id(p)?.or_else(|| st.selection.objects.first().copied()).ok_or_else(|| EngineError::Other("select an object in perspective".into()))?;
     let mut g = grid_of(&st.doc);
     let (plane, depth) = g.attachment_of(&st.doc, id).ok_or_else(|| EngineError::Other("the object isn't in perspective".into()))?;
+    // The moved grid holds no plane for Automatic Plane Positioning (undoing the move holds it
+    // again).
+    let held = g.inferred.take();
     g.set_offset(plane, depth);
     g.plane = plane;
     g.validate().map_err(|e| bad("perspective.plane.matchObject", e))?;
     // When the plane is at the object and active already, and the document holds that grid, the
-    // document and its undo history stay as they are.
-    if grid_kept(&st.doc, &g) {
+    // document and its undo history stay as they are; a plane held elsewhere goes back to that
+    // place as view state.
+    if grid_kept(&st.doc, &PerspectiveGrid { inferred: held, ..g.clone() }) {
+        if held.is_some() {
+            silent(s, |g| g.inferred = None)?;
+        }
         return Ok(json!({ "plane": plane.id(), "offset": depth }));
     }
     s.edit("Move Plane to Match Object", |d, _| {
@@ -522,13 +595,16 @@ pub(super) fn plane_match(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "plane": plane.id(), "offset": depth }))
 }
 
+/// `perspective.nudge`, the arrow keys with the Perspective Selection tool: the selection moves
+/// within its plane by [`nudge_step`](crate::cmd::object::nudge_step), measured on the page at the
+/// centre of its perspective box, without Snap to Grid.
 pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.nudge";
     let (dx, dy) = (number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
         return Err(bad(C, "dx and dy give the arrow's direction"));
     }
-    let k = s.prefs.keyboard_increment * if switch_or(p, "big", false, C)? { 10.0 } else { 1.0 };
+    let k = crate::cmd::object::nudge_step(s.prefs.keyboard_increment, switch_or(p, "big", false, C)?, switch_or(p, "fine", false, C)?);
     let copy = switch_or(p, "copy", false, C)?;
     let ids = selected_roots(s)?;
     // The step is measured on the page at the centre of the selection's perspective box.
@@ -536,8 +612,13 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     let g = grid_of(&st.doc);
     let (plane, depth, rect) = g.plane_bounds(&st.doc, &ids).ok_or_else(|| EngineError::Other("the selection isn't in perspective".into()))?;
     let from = g.homography_at(plane, depth).and_then(|h| h.apply(rect.center())).ok_or_else(beyond_horizon)?;
-    let to = from + vectorcraft_geom::Vec2::new(dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0)) * k;
-    persp_move(s, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "from": [from.x, from.y], "to": [to.x, to.y], "copy": copy}))
+    let to = from + craft_geom::Vec2::new(dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0)) * k;
+    // The arrow keys move by the step: Snap to Grid would pull an edge on a gridline back onto it,
+    // so a nudge smaller than a quarter cell would move nothing.
+    persp_move(
+        s,
+        &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "from": [from.x, from.y], "to": [to.x, to.y], "copy": copy, "snap": false}),
+    )
 }
 
 pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
@@ -573,6 +654,7 @@ pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
         st.history.recost_last(&st.doc);
     }
     res?;
+    crate::cmd::perspgrid::plane_positioning_used(s, plane)?;
     Ok(json!({ "id": id.0, "plane": plane.id() }))
 }
 
@@ -623,7 +705,7 @@ pub(super) fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(flat) = t.bounds() else { return Ok(()) };
         let cross = || EngineError::Other("the object would cross the horizon of the perspective plane".into());
         let drawn = h.map_rect_bbox(flat).ok_or_else(cross)?;
-        let shift = vectorcraft_geom::Affine::translate(drawn.center() - flat.center());
+        let shift = craft_geom::Affine::translate(drawn.center() - flat.center());
         let moved = h.checked_then_after(&Homography::from_affine(shift.inverse())).ok_or_else(cross)?;
         t.transform(shift);
         if let Some(rec) = n.extras_if_any().and_then(|e| e.perspective.as_deref_mut()) {
@@ -664,6 +746,7 @@ pub(crate) fn finish_edit_text(st: &mut crate::DocState, id: NodeId) {
     }
     if let Some(it) = &mut st.interaction {
         clear(&mut it.doc);
+        it.revision = st.revision + 1;
     }
     st.revision += 1;
 }

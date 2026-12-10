@@ -65,3 +65,88 @@ fn halftone_options() {
         assert!(s.execute("object.vectorHalftone", &bad).is_err(), "{bad}");
     }
 }
+
+/// The dot path Vector Halftone makes from a gray square with `params`.
+fn dots_of(params: serde_json::Value) -> craft_geom::PathData {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    let r = s.execute("object.vectorHalftone", &params).unwrap();
+    let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    g.children().unwrap()[0].path_data().unwrap().clone()
+}
+
+#[test]
+fn halftone_styles_set_the_shape_and_angle_unless_given() {
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots"})), dots_of(json!({"frequency": 18, "shape": "circle", "angle": 0})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridAngle"})), dots_of(json!({"frequency": 18, "shape": "euclidean", "angle": 45})));
+    assert_ne!(dots_of(json!({"frequency": 18, "style": "grid"})), dots_of(json!({"frequency": 18})));
+    // A given shape or angle wins over the style's.
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "grid", "shape": "circle"})), dots_of(json!({"frequency": 18, "angle": 0})));
+    assert_ne!(dots_of(json!({"frequency": 18, "style": "grid", "shape": "circle"})), dots_of(json!({"frequency": 18, "style": "grid"})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots", "angle": 45})), dots_of(json!({"frequency": 18, "style": "gridDotsAngle"})));
+    // An unknown style is refused and leaves the document as it was.
+    let mut s = session();
+    red_rect(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("object.vectorHalftone", &json!({"style": "checker"})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn halftone_refuses_null_and_non_string_styles() {
+    for style in [json!(null), json!(42), json!(true), json!([]), json!({})] {
+        let mut s = session();
+        red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let result = s.execute("object.vectorHalftone", &json!({"style": style}));
+        assert!(matches!(result, Err(EngineError::BadParams { .. })), "{style}: {result:?}");
+        assert_eq!(s.doc().unwrap().doc, before, "{style}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{style}");
+    }
+    assert_eq!(dots_of(json!({"style": "custom"})), dots_of(json!({})));
+}
+
+/// The live effect refuses an unknown style when applied or edited, and leaves the document as it
+/// was; a known style in another letter case is taken.
+#[test]
+fn halftone_effect_refuses_an_unknown_style() {
+    const HALFTONE: &str = "addon.color.halftone";
+    let mut s = session();
+    red_rect(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "gridDot"}})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "GRIDDOTS"}})).unwrap();
+    let applied = s.doc().unwrap().doc.clone();
+    assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "gridDot"}})).is_err());
+    assert_eq!(s.doc().unwrap().doc, applied);
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "custom"}})).unwrap();
+}
+
+#[test]
+fn halftone_refuses_a_param_of_the_wrong_type() {
+    for bad in [
+        json!({"frequency": "60"}),
+        json!({"angle": "30"}),
+        json!({"shape": 1}),
+        json!({"mode": true}),
+        json!({"invert": "true"}),
+        json!({"clip": "false"}),
+        json!({"keepOriginal": 1}),
+        json!({"color": 0}),
+    ] {
+        let mut s = session();
+        let id = red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(s.execute("object.vectorHalftone", &bad).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad} changed the document");
+        assert!(s.doc().unwrap().doc.node(id).is_some());
+    }
+    // Null stands for an omitted value.
+    let mut s = session();
+    red_rect(&mut s);
+    let p = json!({"frequency": null, "angle": null, "shape": null, "mode": null, "color": null, "invert": null, "clip": null, "keepOriginal": null});
+    assert!(s.execute("object.vectorHalftone", &p).is_ok());
+}

@@ -32,10 +32,10 @@
 //! option ranges; the defaults of 0.25 pt, 100% and 40% are VectorCraft's own choices, the pages
 //! give none).
 
+use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, NodeId};
-use vectorcraft_geom::{FillRule, PathData, Rect};
 use vectorcraft_pathops as po;
 
 use crate::util::{flag, num};
@@ -324,8 +324,8 @@ pub fn trap_node(id: NodeId, piece: TrapPiece) -> Node {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_geom::Rect;
-    use vectorcraft_geom::shapes::rectangle;
+    use craft_geom::Rect;
+    use craft_geom::shapes::rectangle;
 
     use super::*;
 

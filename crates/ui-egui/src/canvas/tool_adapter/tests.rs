@@ -1,0 +1,352 @@
+use craft::behavior::{CanvasView, PointerSample};
+use craft::ui::canvas::{CanvasSpace, ToolContext, ToolPointer};
+use vectorcraft_engine::Session;
+use vectorcraft_tools::PointerKind;
+
+use super::*;
+use crate::VectorcraftApp;
+
+fn context(view: CanvasView) -> ToolContext<'static> {
+    ToolContext::new(view.rect, Some(CanvasSpace::new(view, 1.0)))
+}
+
+fn view() -> CanvasView {
+    CanvasView::new(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)), Point::new(100.0, 100.0), 2.0)
+}
+
+/// The event carries the document point under the pointer and its pressure, whatever its kind.
+#[test]
+fn a_pointer_event_carries_the_document_point_and_pressure() {
+    let view = view();
+    let cx = context(view);
+    let at = egui::pos2(250.0, 175.0);
+    let pointer = ToolPointer::new(at, craft::behavior::PointerButton::Primary, 0.0).sample(PointerSample::new(0.5));
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up, PointerKind::Move, PointerKind::DoubleClick, PointerKind::TripleClick] {
+        let ev = pointer_event(kind, &pointer, &cx);
+        assert_eq!(ev.kind, kind);
+        assert_eq!(ev.pos, view.to_doc(at));
+        assert_eq!(ev.pressure, 0.5);
+        assert_eq!(ev.pen, None, "a mouse has no pose");
+    }
+}
+
+/// A pick that consumed a press is not a click of the run: pick, then a single, then a double.
+#[test]
+fn a_consumed_pick_does_not_count_toward_the_click_run() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.ui.trace_pick_clicks = 1;
+    assert_eq!(run_clicks(&mut app, 2), 1);
+    assert_eq!(run_clicks(&mut app, 3), 2);
+    assert_eq!(run_clicks(&mut app, 1), 1, "a lone press starts a new run");
+    assert_eq!(app.ui.trace_pick_clicks, 0);
+}
+
+fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+    out.textures_delta.clear();
+}
+
+/// A frame where the canvas does not run, as with a dialog or another tab in front.
+fn frame_without_canvas(ctx: &egui::Context, events: Vec<egui::Event>) {
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+    let mut out = ctx.run_ui(raw, |_| {});
+    out.textures_delta.clear();
+}
+
+fn space_key(pressed: bool) -> egui::Event {
+    egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+/// Space let go while the canvas is away for long enough that the shortcut board drops its queued release (two
+/// frames) ends the momentary Hand at the canvas's next pass, and Space still held across such frames keeps it. The
+/// Rectangle tool runs through the session's tool, and the Zoom tool through the framework's.
+#[test]
+fn space_let_go_while_the_canvas_is_away_ends_the_momentary_hand() {
+    for tool in ["rectangle", "zoom"] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool(tool);
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![space_key(true)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(view_tool_held(&app), "{tool}: Space down holds the Hand");
+        frame_without_canvas(&ctx, vec![]);
+        frame_without_canvas(&ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(view_tool_held(&app), "{tool}: Space still down keeps the Hand across frames without the canvas");
+        frame_without_canvas(&ctx, vec![space_key(false)]);
+        frame_without_canvas(&ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!view_tool_held(&app), "{tool}: Space let go while the canvas was away ends the Hand");
+    }
+}
+
+/// A momentary Hand whose key is down at another physical position than the one its shortcut names (another keyboard
+/// layout) stays held across passes while that key is down, and ends once it goes up while the canvas is away.
+#[test]
+fn a_momentary_hand_from_another_layout_position_lasts_while_its_key_is_down() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("rectangle");
+    let ctx = crate::testing::ui_context();
+    let key = |pressed| egui::Event::Key {
+        key: egui::Key::Space,
+        physical_key: Some(egui::Key::Backtick),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![key(true)]);
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    assert!(view_tool_held(&app), "the key still down keeps the Hand");
+    frame_without_canvas(&ctx, vec![key(false)]);
+    frame_without_canvas(&ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    assert!(!view_tool_held(&app), "the key let go while the canvas was away ends the Hand");
+}
+
+/// With the Live Paint Bucket and the pointer still, an Alt-only pass changes the cursor and back.
+#[test]
+fn bucket_modifier_only_hover_updates_the_visible_cursor() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("livePaintBucket");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+    let shown = |app: &mut VectorcraftApp, mods: egui::Modifiers| {
+        frame(app, &ctx, vec![egui::Event::ModifiersChanged(mods)]);
+        craft::ui::runtime::cursor::current(&ctx)
+    };
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    let plain = craft::ui::runtime::cursor::current(&ctx);
+    let alt = shown(&mut app, egui::Modifiers::ALT);
+    assert_ne!(alt, plain, "Alt shows the Eyedropper's cursor");
+    assert_eq!(shown(&mut app, egui::Modifiers::NONE), plain, "and letting go brings the bucket back");
+}
+
+/// The Blob Brush's or the Eraser's tip outline at the pointer, as the canvas draws it this pass.
+fn shows_tip(app: &mut VectorcraftApp) -> bool {
+    let view = app.view_info();
+    app.session.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { .. }))
+}
+
+/// Use Precise Cursors or Caps Lock, or both, gives the Blob Brush and the Eraser only the crosshair: the tool draws no
+/// tip outline around it. With both off, each shows its own pointer and the tip outline.
+#[test]
+fn precise_cursors_hide_the_brush_tip_outline() {
+    use craft::ui::runtime::windows::WindowHost;
+    let crosshair = Some(crate::cursors::tool_cursor(vectorcraft_tools::Cursor::Crosshair));
+    for tool in ["blobBrush", "eraser"] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool(tool);
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+        for (preference, caps_lock) in [(false, false), (true, false), (false, true), (true, true), (false, false)] {
+            app.run("prefs.set", serde_json::json!({"key": "usePreciseCursors", "value": preference})).unwrap();
+            WindowHost::of(&ctx).set_caps_lock(Some(caps_lock));
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
+            let precise = preference || caps_lock;
+            let case = format!("{tool}, Use Precise Cursors {preference}, Caps Lock {caps_lock}");
+            assert_eq!(app.session.caps_lock, caps_lock, "{case}: the session takes the host's Caps Lock state");
+            assert_eq!(app.view_info().precise, precise, "{case}");
+            assert_eq!(shows_tip(&mut app), !precise, "{case}");
+            assert_eq!(craft::ui::runtime::cursor::current(&ctx) == crosshair, precise, "{case}");
+        }
+    }
+}
+
+/// `view.capsLock` sets the Caps Lock state the tools and the canvas's pointer follow until the host's state changes.
+#[test]
+fn the_caps_lock_command_gives_the_brushes_the_crosshair() {
+    use craft::ui::runtime::windows::WindowHost;
+    let crosshair = Some(crate::cursors::tool_cursor(vectorcraft_tools::Cursor::Crosshair));
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("blobBrush");
+    let ctx = crate::testing::ui_context();
+    WindowHost::of(&ctx).set_caps_lock(Some(false));
+    frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(shows_tip(&mut app));
+    app.run("view.capsLock", serde_json::json!({"on": true})).unwrap();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
+    assert!(app.session.caps_lock, "the host's unchanged state leaves the command's in place");
+    assert!(!shows_tip(&mut app));
+    assert_eq!(craft::ui::runtime::cursor::current(&ctx), crosshair);
+    app.run("view.capsLock", serde_json::json!({"on": false})).unwrap();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(shows_tip(&mut app));
+    assert_ne!(craft::ui::runtime::cursor::current(&ctx), crosshair);
+    // With the host's Caps Lock on, the command turns it off for the tools and the canvas's pointer alike.
+    WindowHost::of(&ctx).set_caps_lock(Some(true));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
+    assert!(!shows_tip(&mut app));
+    assert_eq!(craft::ui::runtime::cursor::current(&ctx), crosshair);
+    app.run("view.capsLock", serde_json::json!({"on": false})).unwrap();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(!app.session.caps_lock);
+    assert!(shows_tip(&mut app));
+    assert_ne!(craft::ui::runtime::cursor::current(&ctx), crosshair);
+}
+
+/// A `view.capsLock` call that runs before the first canvas pass stays in place when the host's Caps Lock is off.
+#[test]
+fn the_caps_lock_command_before_the_first_frame_stays_in_place() {
+    use craft::ui::runtime::windows::WindowHost;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("blobBrush");
+    app.run("view.capsLock", serde_json::json!({"on": true})).unwrap();
+    let ctx = crate::testing::ui_context();
+    WindowHost::of(&ctx).set_caps_lock(Some(false));
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.session.caps_lock, "the first host reading is only the baseline");
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.session.caps_lock);
+}
+
+/// The moves of one pass reach the Pencil together: the pass previews the stroke once, and the path the release draws
+/// runs from the press to the last move.
+#[test]
+fn a_pencil_pass_of_four_moves_previews_once() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("pencil");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let view = app.canvas_view().unwrap();
+    let on_wave = |x: f64| Point::new(x, 150.0 + 20.0 * (x / 15.0).sin());
+    let at = |x: f64| view.to_screen(on_wave(x));
+    let button =
+        |x: f64, pressed| egui::Event::PointerButton { pos: at(x), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let moves = |from: f64, n: u32| (1..=n).map(|i| egui::Event::PointerMoved(at(from + 6.0 * f64::from(i)))).collect::<Vec<_>>();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at(100.0)), button(100.0, true)]);
+    frame(&mut app, &ctx, moves(100.0, 4));
+    // Each preview the pass runs moves the revision by the same amount.
+    let revision = |app: &VectorcraftApp| app.session.active().unwrap().revision;
+    let before = revision(&app);
+    frame(&mut app, &ctx, moves(124.0, 1));
+    let one = revision(&app) - before;
+    assert!(one > 0, "a pass of one move previews the stroke");
+    let before = revision(&app);
+    frame(&mut app, &ctx, moves(130.0, 4));
+    assert_eq!(revision(&app) - before, one, "a pass of 4 moves previews the stroke once, as a pass of one move does");
+    frame(&mut app, &ctx, vec![button(154.0, false)]);
+    let mut ends = vec![];
+    app.session.active().unwrap().doc.walk(|n| {
+        if let Some(pd) = n.path_data() {
+            ends.extend(pd.subpaths.iter().filter_map(|sp| Some((sp.anchors.first()?.p, sp.anchors.last()?.p))));
+        }
+    });
+    let near = |a: Point, x: f64| a.distance(on_wave(x)) < 0.5;
+    assert!(matches!(ends.as_slice(), [(first, last)] if near(*first, 100.0) && near(*last, 154.0)), "{ends:?}");
+}
+
+/// The release reaches the Pencil after the moves of its pass: a pass of 4 moves and the release previews the moves
+/// once, as a pass of one move and the release does, and the path runs from the press to the release.
+#[test]
+fn a_pencil_release_with_moves_previews_once() {
+    // The revision's change in the pass that releases after `last` moves, and the ends of the paths drawn.
+    let stroke = |last: u32| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool("pencil");
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let on_wave = |x: f64| Point::new(x, 150.0 + 20.0 * (x / 15.0).sin());
+        let at = |x: f64| view.to_screen(on_wave(x));
+        let button =
+            |x: f64, pressed| egui::Event::PointerButton { pos: at(x), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let moves = |from: f64, n: u32| (1..=n).map(|i| egui::Event::PointerMoved(at(from + 6.0 * f64::from(i)))).collect::<Vec<_>>();
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at(100.0)), button(100.0, true)]);
+        frame(&mut app, &ctx, moves(100.0, 4));
+        let before = app.session.active().unwrap().revision;
+        let end = 124.0 + 6.0 * f64::from(last);
+        let mut pass = moves(124.0, last);
+        pass.push(button(end, false));
+        frame(&mut app, &ctx, pass);
+        let changed = app.session.active().unwrap().revision - before;
+        let mut ends = vec![];
+        app.session.active().unwrap().doc.walk(|n| {
+            if let Some(pd) = n.path_data() {
+                ends.extend(pd.subpaths.iter().filter_map(|sp| Some((sp.anchors.first()?.p, sp.anchors.last()?.p))));
+            }
+        });
+        let near = |a: Point, x: f64| a.distance(on_wave(x)) < 0.5;
+        assert!(matches!(ends.as_slice(), [(first, last)] if near(*first, 100.0) && near(*last, end)), "{ends:?}");
+        changed
+    };
+    let one = stroke(1);
+    assert!(one > stroke(0), "a move in the release's pass previews the stroke");
+    assert_eq!(stroke(4), one, "a pass of 4 moves and the release previews the moves once, as a pass of one move does");
+}
+
+/// The Pencil draws the same path when the moves come in passes of 4, the last one with the release, as when each move
+/// comes in a pass of its own: the moves inside a pass bend the path.
+#[test]
+fn a_pencil_stroke_in_passes_of_four_keeps_every_bend() {
+    let stroke = |grouped: bool| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool("pencil");
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let start = view.to_screen(Point::new(80.0, 150.0));
+        let end = view.to_screen(Point::new(320.0, 150.0));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        // Every fourth move lies on the chord: a path made from the last move of each pass alone has no bend.
+        let moves: Vec<_> = (1..=12)
+            .zip([90.0, 210.0, 90.0, 150.0, 90.0, 210.0, 90.0, 150.0, 90.0, 210.0, 90.0, 150.0])
+            .map(|(i, y)| egui::Event::PointerMoved(view.to_screen(Point::new(80.0 + 20.0 * f64::from(i), y))))
+            .collect();
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        let pass_size = if grouped { 4 } else { 1 };
+        for (i, chunk) in moves.chunks(pass_size).enumerate() {
+            let mut events = chunk.to_vec();
+            if grouped && (i + 1) * pass_size == moves.len() {
+                events.push(button(end, false));
+            }
+            frame(&mut app, &ctx, events);
+        }
+        if !grouped {
+            frame(&mut app, &ctx, vec![button(end, false)]);
+        }
+        let mut paths = vec![];
+        app.session.active().unwrap().doc.walk(|n| {
+            if let Some(pd) = n.path_data() {
+                paths.push(pd.clone());
+            }
+        });
+        paths
+    };
+    let separate = stroke(false);
+    let grouped = stroke(true);
+    assert_eq!(grouped, separate, "grouping moves with the release preserves every path's data");
+    assert_eq!(separate.len(), 1, "the stroke creates one path");
+    assert_eq!(separate[0].subpaths.len(), 1, "the stroke creates one subpath");
+    let anchors = &separate[0].subpaths[0].anchors;
+    let first = anchors.first().unwrap().p;
+    let last = anchors.last().unwrap().p;
+    let chord = first.distance(last);
+    assert!(chord > 1.0, "the stroke has distinct endpoints");
+    assert!(
+        anchors.iter().any(|a| {
+            let cross = (last.x - first.x) * (a.p.y - first.y) - (last.y - first.y) * (a.p.x - first.x);
+            cross.abs() / chord > 1.0
+        }),
+        "the finished path has a bend more than 1 pt from its chord"
+    );
+}

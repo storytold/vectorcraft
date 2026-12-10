@@ -2,15 +2,14 @@
 //! art retained underneath. Recipes select topology regions; source edits re-evaluate them in
 //! the same undo transaction. Rendering and exporters only see ordinary groups and paths.
 use super::pathops::Beside;
-use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, f64_or, has_doc, id_param, object_param, point_param};
-use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
+use super::{
+    CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, f64_or, has_doc, id_param, number_or, object_param, point_param,
 };
+use craft_geom::{FillRule, PathData, Point, Rect, Shape as _};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc};
 use vectorcraft_doc::shaper::{EdgeEdit, FILL_PREFIX, FaceEdit, FaceSelector, SOURCES, STROKE_PREFIX, ShaperSpec};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{FillRule, PathData, Point, Rect, Shape as _};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, changed_nodes};
 use vectorcraft_pathops as po;
 use vectorcraft_tools::builder::{self as b, BuilderMap};
 
@@ -34,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Shaper Face",
             [],
             None,
-            "{point: [x,y], source?: bool} click selects a group, then a face; source enters construction isolation and selects an original (while an opacity mask or a pattern is edited, it selects the original and the editing layer stays isolated); while a group's originals are isolated, it selects one of that group's originals → {id}",
+            "{point: [x,y], source?: bool, tolerance?: pt (3)} click selects a group, then a face; with the group or one of its faces selected, a click within tolerance of an original shape's outline enters construction isolation and selects that original; source enters construction isolation and selects an original (while an opacity mask or a pattern is edited, it selects the original and the editing layer stays isolated); while a group's originals are isolated, it selects one of that group's originals → {id}",
             has_doc,
             select
         ),
@@ -149,7 +148,7 @@ fn selected_face(map: &BuilderMap, src: &[Arc<Node>], selector: &FaceSelector) -
         .map(|(i, _)| i)
 }
 fn piece_point(path: &PathData) -> Option<Point> {
-    use vectorcraft_geom::ParamCurve as _;
+    use craft_geom::ParamCurve as _;
     let sub = path.subpaths.first()?;
     (sub.segment_count() > 0).then(|| sub.segment(sub.segment_count() / 2).eval(0.5))
 }
@@ -287,7 +286,7 @@ fn join_strokes(nodes: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
         }
         let mut end = start;
         let mut prototype = start.0;
-        let mut path = vectorcraft_geom::SubPath::default();
+        let mut path = craft_geom::SubPath::default();
         loop {
             if !seen.insert(end.0) {
                 break;
@@ -301,7 +300,7 @@ fn join_strokes(nodes: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
                 path = next;
             } else {
                 if let Some((a, b)) = path.anchors.last_mut().zip(next.anchors.first()) {
-                    *a = vectorcraft_geom::Anchor::with_handles(a.p, a.h_in, b.h_out);
+                    *a = craft_geom::Anchor::with_handles(a.p, a.h_in, b.h_out);
                 }
                 path.anchors.extend(next.anchors.into_iter().skip(1));
             }
@@ -310,7 +309,7 @@ fn join_strokes(nodes: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
                 if let Some(last) = path.anchors.pop()
                     && let Some(first) = path.anchors.first_mut()
                 {
-                    *first = vectorcraft_geom::Anchor::with_handles(first.p, last.h_in, first.h_out);
+                    *first = craft_geom::Anchor::with_handles(first.p, last.h_in, first.h_out);
                 }
                 path.closed = true;
                 break;
@@ -390,15 +389,7 @@ fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &Build
 }
 
 fn changed_shaper_groups(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if a.extras().shaper.is_some() {
             out.push(a.id);
         }
@@ -734,16 +725,50 @@ fn group_at(d: &Document, point: Point, construction: bool, within: Option<NodeI
     });
     groups.last().copied()
 }
+/// The topmost editable Shaper Group that is selected, or has a face selected, with a visible,
+/// unlocked original shape whose outline lies within `tolerance` of `point`, and the topmost such
+/// shape in it; `None` when a Shaper Group that [`group_at`] finds at `point` lies above it.
+fn outline_at(d: &Document, selection: &vectorcraft_doc::Selection, point: Point, tolerance: f64) -> Option<(NodeId, NodeId)> {
+    let mut hit = None;
+    let editable = d.editable();
+    d.walk(|n| {
+        if n.extras().shaper.is_none() || !editable(n.id) {
+            return;
+        }
+        let picked = selection.contains(n.id) || selection.objects.iter().any(|id| d.parent_of(*id) == Some(n.id));
+        let on_outline =
+            |s: &&Arc<Node>| b::node_outline(s).is_some_and(|(path, _)| path.nearest(point).is_some_and(|(_, _, _, _, dist)| dist <= tolerance));
+        let source = if picked { sources(n).iter().rev().filter(|s| s.visible && !s.locked).find(on_outline).map(|s| s.id) } else { None };
+        if let Some(source) = source {
+            hit = Some((n.id, source));
+        } else if n.geometric_bounds().is_some_and(|b| b.inflate(6.0, 6.0).contains(point)) {
+            hit = None;
+        }
+    });
+    hit
+}
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let point = point_param(p, "point").filter(|p| finite(*p)).ok_or_else(|| bad("shaper.select", "missing point"))?;
     let st = s.doc()?;
     let source = bool_or(p, "source", false);
+    let tolerance = number_or(p, "tolerance", 3.0, "shaper.select")?;
+    if !tolerance.is_finite() || !(0.0..=1000.0).contains(&tolerance) {
+        return Err(bad("shaper.select", "invalid tolerance"));
+    }
     // In Construction mode a source pick stays in the group whose source shapes are isolated.
     let isolated =
         st.isolation.and_then(|i| st.doc.parent_of(i)).filter(|g| st.doc.node(*g).and_then(source_group).is_some_and(|s| st.isolation == Some(s.id)));
-    let Some(group) = group_at(&st.doc, point, source, isolated.filter(|_| source)) else { return Ok(json!({"id": null})) };
+    // With a group or one of its faces selected, a click on one of its original shapes' outlines
+    // enters Construction mode with the topmost such shape selected, wherever the outline lies.
+    let outline = if source { None } else { outline_at(&st.doc, &st.selection, point, tolerance) };
+    let Some(group) = outline.map(|(g, _)| g).or_else(|| group_at(&st.doc, point, source, isolated.filter(|_| source))) else {
+        return Ok(json!({"id": null}));
+    };
     let node = st.doc.node(group).ok_or(EngineError::NoNode(group))?;
-    let target = if source {
+    let source = source || outline.is_some();
+    let target = if let Some((_, id)) = outline {
+        id
+    } else if source {
         sources(node)
             .iter()
             .rev()

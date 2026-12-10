@@ -1,0 +1,7 @@
+# The Rust release CI and contributors build with. Pinning one release avoids a new Rust
+# release invalidating every CI cache key (which embeds `rustc -vV`) simultaneously.
+# `rust-version` in Cargo.toml remains the oldest release the sources support.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

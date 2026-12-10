@@ -65,6 +65,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("scriptcheck", Class::Standalone),
     ("js", Class::Standalone),
     ("apischema", Class::Standalone),
+    ("plugin-worker", Class::Exempt),
+    ("thumbnail-handler", Class::Exempt),
+    ("cut", Class::Layer(3)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
@@ -78,6 +81,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["pathops", "trace"],
     &["text", "effects"],
     &["render", "eps"],
+    // SVG import sizes its element limit from the installed memory the renderer reads (#10165).
+    &["render", "svg"],
     &["metafile", "eps"],
     // Non-native art in Illustrator editing data is a PDF, drawn by the PDF importer.
     &["pdf", "eps"],
@@ -85,6 +90,9 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["three-d", "effects"],
     // Inflate cuts its surface's grid cells to the shape with Pathfinder's booleans.
     &["pathops", "three-d"],
+    // Outline Object on an image's fill or stroke follows the outline Image Trace makes of its
+    // opaque area.
+    &["trace", "effects"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {

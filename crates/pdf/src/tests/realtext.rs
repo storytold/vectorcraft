@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::text::{Bullet, NumberStyle, ParaList};
 use vectorcraft_doc::{CharStyle, Document, Effect, Node, NodeKind, ParaStyle, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use vectorcraft_text::{FALLBACK_FAMILY, FontDb};
 
 use crate::*;
@@ -102,7 +102,7 @@ fn type_copied_by_a_transform_effect_is_written_as_text() {
 /// when `hyphenate` is set.
 fn hyphenated(text: &str, style: CharStyle, hyphenate: bool) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, text, style);
-    t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 280.0)) };
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 280.0)) };
     t.xf = Affine::IDENTITY;
     t.para.hyphenate = hyphenate;
     t
@@ -202,8 +202,7 @@ fn line_break_hyphens_of_right_to_left_lines_are_written_as_text_where_the_canva
 
 /// The kashidas of justified Arabic type (Insert Kashidas), which stand for no character either,
 /// are drawn as paths: reopened, the type holds its letters and no hyphen or tatweel. Skipped
-/// without an OpenType font that covers Arabic and the tatweel, when the layout adds no kashida,
-/// or when PDF text import returns no strings on this platform.
+/// without an OpenType font that covers Arabic and the tatweel.
 #[test]
 fn kashidas_are_not_written_as_hyphens() {
     let db = FontDb::global();
@@ -216,25 +215,22 @@ fn kashidas_are_not_written_as_hyphens() {
     };
     let text = "كتب ورد محمد";
     let mut t = TextObject::point(Point::ZERO, text, CharStyle { font_family: face.family.clone(), ..style(20.0) });
-    t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 320.0, 280.0)) };
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 320.0, 280.0)) };
     t.xf = Affine::IDENTITY;
     t.para.justify = vectorcraft_doc::Justify::JustifyAll;
     t.para.kashida = vectorcraft_doc::text::Kashida::Medium;
     let tatweel = face.glyph_for('\u{0640}');
-    if !vectorcraft_text::layout(db, &t).glyphs.iter().any(|g| g.len == 0 && g.gid == tatweel) {
-        return;
-    }
+    assert!(
+        vectorcraft_text::layout(db, &t).glyphs.iter().any(|g| g.len == 0 && g.gid == tatweel),
+        "{}: justified layout inserts a kashida",
+        face.family
+    );
     let back = texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text));
-    if back.is_empty() {
-        return;
-    }
+    assert!(!back.is_empty(), "{}: the PDF's type comes back", face.family);
     assert!(!back.concat().contains(['-', '\u{2010}', '\u{0640}']), "{back:?}");
     // Every letter comes back, at least as often as the text holds it (the justified words may
     // come back as type objects of their own).
     let all = back.concat();
-    if all.is_empty() {
-        return;
-    }
     let count = |s: &str, c: char| s.chars().filter(|&x| x == c).count();
     for c in text.chars().filter(|c| c.is_alphabetic()) {
         assert!(count(&all, c) >= count(text, c), "{c}: {back:?}");
@@ -302,6 +298,26 @@ fn real_text_lands_within_half_a_point_of_the_outlines() {
         assert!(off < 0.5, "{what}: {a:?} vs {b:?}");
         assert_eq!(texts(&import_as(&pdf(&d, false).bytes, TextAs::Text)).concat().replace(' ', ""), what.replace(' ', ""), "{what}");
     }
+}
+
+/// Type on an open path that starts before the path writes only the characters drawn on the path,
+/// as text and as outlines.
+#[test]
+fn type_starting_before_its_open_path_writes_only_what_is_drawn() {
+    let mut line = BezPath::new();
+    line.move_to((20.0, 150.0));
+    line.line_to((380.0, 150.0));
+    let mut t = TextObject::point(Point::ZERO, "A C DEF", style(20.0));
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+    t.xf = Affine::IDENTITY;
+    let laid = vectorcraft_text::layout(FontDb::global(), &t);
+    // Four glyphs, two of them spaces, and a little more before the start: "DEF" is drawn.
+    let lead: f64 = laid.glyphs.iter().take(4).map(|g| g.advance).sum::<f64>() + 1.0;
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: -lead / 360.0, end: None };
+    let d = doc(vec![t]);
+    assert_eq!(texts(&import_as(&pdf(&d, false).bytes, TextAs::Text)).concat(), "DEF");
+    let outlined = ink(&import_as(&pdf(&d, true).bytes, TextAs::Outlines));
+    assert!(outlined.x0 > 20.0 - 1e-6, "{outlined:?}");
 }
 
 /// Area type 200 points wide holding `text`, its paragraphs in lists `lists`, with an 18 pt
@@ -689,7 +705,7 @@ fn subset_thresholds_below_100_percent_are_accepted_with_a_warning() {
     let d = doc(vec![TextObject::point(Point::new(20.0, 60.0), "Subset", style(24.0))]);
     let settings: PdfSettings = serde_json::from_value(json!({"advanced": {"outlineText": false, "fontSubsetPercent": 40}})).unwrap();
     let r = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("subset")), "{:?}", r.warnings);
+    assert!(r.setting_notes.iter().any(|w| w.contains("subset")), "{:?}", r.setting_notes);
     assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Subset"]);
 }
 
@@ -781,7 +797,7 @@ fn digits_unnamed(text: &str) -> Vec<u8> {
     out
 }
 
-/// #708, #811: a glyph whose ToUnicode value is U+FFFD isn't type showing "�". This subset font
+/// #708, #811: a glyph whose ToUnicode value is U+FFFD isn't type showing `\u{FFFD}`. This subset font
 /// has no character map of its own, but the font is installed: each digit is found by its outline
 /// there, so the whole text stays one type object, with no outlines left behind.
 #[test]
@@ -976,7 +992,10 @@ fn dithered_type_keeps_its_resolution_when_scaled_and_stays_searchable() {
 
 /// Exact craft-fonts face: a substituted Arabic font would miss Noto's dot decomposition.
 fn mark_text(text: &str) -> Option<TextObject> {
-    let face = FontDb::global().face("Noto Sans Arabic", "Regular").filter(|f| f.family == "Noto Sans Arabic");
+    // The craft-fonts build of the face: a system font of the same family (Linux distributions
+    // install one) can lack the Latin and digit glyphs these fixtures shape with it.
+    let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Arabic" && f.style == "Regular");
+    let face = FontDb::global().face("Noto Sans Arabic", "Regular").filter(|f| bundled && f.family == "Noto Sans Arabic");
     let Some(face) = face else {
         assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
         eprintln!("SKIPPED: PDF mark-text regression needs craft-fonts Noto Sans Arabic");
@@ -989,7 +1008,7 @@ fn mark_text(text: &str) -> Option<TextObject> {
 /// CIDs otherwise resolve through the active font's ToUnicode. A shared mark glyph can only
 /// carry one ToUnicode value; its other clusters must still occur exactly once via ActualText.
 fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
-    use craft_pdf::syntax::{
+    use craft::pdf::syntax::{
         Pdf,
         content::UntypedIter,
         object::{Dict, Object, Stream},
@@ -1031,7 +1050,7 @@ fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
             b"BMC" | b"BDC" => {
                 let replacement = op.operands().find_map(|operand| {
                     if let Object::Dict(d) = operand {
-                        d.get::<craft_pdf::syntax::object::String<'_>>(b"ActualText").map(|s| crate::import_scan::text_string(s.as_bytes()))
+                        d.get::<craft::pdf::syntax::object::String<'_>>(b"ActualText").map(|s| crate::import_scan::text_string(s.as_bytes()))
                     } else {
                         None
                     }
@@ -1051,7 +1070,7 @@ fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
                     .operands()
                     .flat_map(|o| match o {
                         Object::String(s) => vec![s.clone()],
-                        Object::Array(a) => a.iter::<craft_pdf::syntax::object::String<'_>>().collect(),
+                        Object::Array(a) => a.iter::<craft::pdf::syntax::object::String<'_>>().collect(),
                         _ => vec![],
                     })
                     .collect();
@@ -1073,7 +1092,7 @@ fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
 
 /// Every contour, including each dot and harakat, must stay at the outline export's position.
 fn mark_placement(real: &[u8], outlined: &[u8]) {
-    use vectorcraft_geom::{PathEl, Shape};
+    use craft_geom::{PathEl, Shape};
     let contours = |bytes: &[u8]| {
         let mut boxes = vec![];
         import_as(bytes, TextAs::Outlines).walk(|n| {

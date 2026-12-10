@@ -151,6 +151,42 @@ fn built_in_views_apply_by_name_or_type() {
 }
 
 #[test]
+fn reapplying_the_current_grid_preset_records_no_undo_step() {
+    let mut s = session();
+    // On a document with no grid defined, a preset defines and shows one: an undo step.
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    assert_eq!(undo_len(&s), 1);
+    let g = grid(&s);
+    // The same preset again, by type or by name, leaves the grid as it is: no undo step.
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    run(&mut s, "perspective.grid.preset", json!({"name": "[2P-Normal View]"}));
+    assert_eq!((grid(&s), undo_len(&s)), (g.clone(), 1));
+    // Another active plane, or a hidden grid, is set back without an undo step.
+    run(&mut s, "perspective.plane.set", json!({"plane": "ground"}));
+    run(&mut s, "perspective.grid.show", json!({"visible": false}));
+    assert_ne!(grid(&s), g);
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    assert_eq!((grid(&s), undo_len(&s)), (g, 1));
+    // Another preset changes the grid.
+    run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+    assert_eq!((grid(&s).kind, undo_len(&s)), (3, 2));
+}
+
+#[test]
+fn define_grid_with_unchanged_fields_records_no_undo_step() {
+    let mut s = session();
+    // On a document with no grid defined, `perspective.grid.set` stores the grid: an undo step,
+    // and the grid no longer follows the first artboard.
+    run(&mut s, "perspective.grid.set", json!({}));
+    assert_eq!((run(&mut s, "perspective.grid.get", json!({}))["defined"].clone(), undo_len(&s)), (json!(true), 1));
+    // The stored grid's own values leave it as it is: no undo step.
+    let g = grid(&s);
+    run(&mut s, "perspective.grid.set", json!({}));
+    run(&mut s, "perspective.grid.set", json!({"cell": g.cell, "horizon": g.horizon}));
+    assert_eq!((grid(&s), undo_len(&s)), (g, 1));
+}
+
+#[test]
 fn presets_save_rename_delete_and_protect_the_built_in_ones() {
     let mut s = session();
     run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
@@ -241,7 +277,7 @@ fn presets_import_refuses_replace_given_as_text() {
 
 // ---------- M8.10: view options ----------
 
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 use vectorcraft_tools::distort::perspective::Plane;
 use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
 
@@ -274,6 +310,91 @@ fn view_options_toggle_without_undo_steps_and_survive_presets() {
     let doc = s.doc().unwrap().doc.clone();
     let back = vectorcraft_format::load(&vectorcraft_format::save(&doc, false)).unwrap();
     assert_eq!(PerspectiveGrid::from_doc(&back), Some(g));
+}
+
+/// The view options are not undo steps, so undo and redo of other steps leave them as they are:
+/// Lock Grid, Lock Station Point, Snap to Grid, Show Rulers and whether the grid shows. Undoing a
+/// grid definition brings back the old grid with the current view options.
+#[test]
+fn undo_and_redo_keep_the_view_options() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let old = grid(&s);
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40}));
+    run(&mut s, "perspective.grid.preset", json!({"kind": 1}));
+    let n = undo_len(&s);
+    for (id, on) in
+        [("perspective.grid.lock", true), ("perspective.grid.lockStation", true), ("perspective.grid.snap", false), ("perspective.grid.rulers", true)]
+    {
+        run(&mut s, id, json!({"on": on}));
+    }
+    run(&mut s, "perspective.grid.show", json!({"visible": false}));
+    assert_eq!(undo_len(&s), n);
+    let view = |g: &PerspectiveGrid| (g.locked, g.lock_station, g.snap, g.rulers, g.visible);
+    let want = (true, true, false, true, false);
+    assert_eq!(view(&grid(&s)), want);
+    // Undo the one-point preset: the two-point grid comes back with today's view options.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let g = grid(&s);
+    assert_eq!((g.kind, g.vp_left, view(&g)), (old.kind, old.vp_left, want));
+    // Undo the rectangle, which left the grid alone.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(view(&grid(&s)), want);
+    // An option changed now holds through the redo steps.
+    run(&mut s, "perspective.grid.lock", json!({"on": false}));
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    let g = grid(&s);
+    assert_eq!((g.kind, view(&g)), (1, (false, true, false, true, false)));
+}
+
+/// The view options set on a document whose steps hold no grid yet stay as they are when undo
+/// brings back a step without one, and the active plane chosen without an undo step stays too.
+#[test]
+fn undo_keeps_the_view_options_of_a_grid_no_step_defined() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40}));
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 10, "width": 50, "height": 40}));
+    assert!(!s.doc().unwrap().doc.unknown.contains_key(vectorcraft_tools::distort::perspective::DOC_KEY));
+    run(&mut s, "perspective.grid.show", json!({"visible": true}));
+    run(&mut s, "perspective.grid.lock", json!({"on": true}));
+    run(&mut s, "perspective.grid.snap", json!({"on": false}));
+    run(&mut s, "perspective.plane.set", json!({"plane": "ground"}));
+    let view = |g: &PerspectiveGrid| (g.visible, g.locked, g.snap, g.plane);
+    let want = (true, true, false, vectorcraft_tools::distort::perspective::Plane::Ground);
+    assert_eq!(view(&grid(&s)), want);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(view(&grid(&s)), want);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(view(&grid(&s)), want);
+}
+
+/// A step that changed a view option itself takes it back on undo and sets it again on redo: a
+/// preset shows the grid, and a grid definition can lock it.
+#[test]
+fn undo_takes_back_the_view_options_a_step_changed() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    run(&mut s, "perspective.grid.show", json!({"visible": false}));
+    run(&mut s, "perspective.grid.preset", json!({"kind": 1}));
+    assert!(grid(&s).visible);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!grid(&s).visible, "the preset showed the grid");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(grid(&s).visible);
+    let cell = grid(&s).cell;
+    run(&mut s, "perspective.grid.set", json!({"locked": true, "cell": cell + 10.0}));
+    assert!(grid(&s).locked);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((grid(&s).locked, grid(&s).cell), (false, cell));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!((grid(&s).locked, grid(&s).cell), (true, cell + 10.0));
+    // An option the step left alone and changed after it stays as it is.
+    run(&mut s, "perspective.grid.snap", json!({"on": false}));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((grid(&s).locked, grid(&s).snap), (false, false));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!((grid(&s).locked, grid(&s).snap), (true, false));
 }
 
 /// Lock Grid, Lock Station Point, Snap to Grid and Show Rulers refuse an `on` given as text or as
@@ -375,12 +496,14 @@ fn snap_to_grid_lands_drawn_and_moved_art_on_gridlines() {
         let n = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
         n.anchors().map(|(_, _, an)| g.to_plane(Plane::Left, an.p).unwrap()).collect()
     };
-    assert!(corners(&s).iter().all(|q| on_line(q.x) && on_line(q.y)), "{:?}", corners(&s));
+    let drawn = corners(&s);
+    assert!(drawn.len() == 4 && drawn.iter().all(|q| on_line(q.x) && on_line(q.y)), "{drawn:?}");
     // Moved a cell and a bit: it lands a whole cell over.
     let from = g.to_page(Plane::Left, Point::new(3.0 * g.cell, 2.0 * g.cell)).unwrap();
     let to = g.to_page(Plane::Left, Point::new(4.0 * g.cell + 2.0, 2.0 * g.cell)).unwrap();
     run(&mut s, "perspective.move", json!({"ids": [id.0], "from": [from.x, from.y], "to": [to.x, to.y]}));
-    assert!(corners(&s).iter().all(|q| on_line(q.x) && on_line(q.y)), "{:?}", corners(&s));
+    let moved = corners(&s);
+    assert!(moved.len() == 4 && moved.iter().all(|q| on_line(q.x) && on_line(q.y)), "{moved:?}");
     // Without snapping it moves exactly.
     let before = corners(&s);
     run(&mut s, "perspective.move", json!({"ids": [id.0], "from": [from.x, from.y], "to": [to.x, to.y], "snap": false}));
@@ -434,8 +557,8 @@ use vectorcraft_tools::{Mods, ScreenFrame, ToolKey};
 fn screen() -> ScreenFrame {
     ScreenFrame {
         origin: Point::new(100.0, 50.0),
-        right: vectorcraft_geom::Vec2::new(0.5, 0.0),
-        down: vectorcraft_geom::Vec2::new(0.0, 0.5),
+        right: craft_geom::Vec2::new(0.5, 0.0),
+        down: craft_geom::Vec2::new(0.0, 0.5),
         size: (1000.0, 700.0),
     }
 }
@@ -484,7 +607,10 @@ fn the_plane_widget_stays_on_screen_and_takes_clicks_with_any_tool() {
     click(&mut s, q, view);
     assert_eq!(grid(&s).plane, Plane::Ground);
     // Perspective Grid Options move it to another corner or hide it.
-    assert_eq!(run(&mut s, "perspective.widget.options", json!({"position": "bottomRight"})), json!({"show": true, "position": "bottomRight"}));
+    assert_eq!(
+        run(&mut s, "perspective.widget.options", json!({"position": "bottomRight"})),
+        json!({"show": true, "position": "bottomRight", "anchorPoint": true, "gridlineIntersection": true})
+    );
     let r = face(&s, view, WidgetCorner::BottomRight, Plane::Left);
     assert!(r.x > 100.0 + 450.0 && r.y > 50.0 + 300.0, "{r:?}");
     click(&mut s, r, view);
@@ -520,7 +646,7 @@ fn ground_level_points_move_the_whole_grid() {
     // The left ground-level point sits 24 px from the origin along the left wall's ground line.
     let towards = g.to_page(Plane::Left, Point::new(g.cell, 0.0)).unwrap();
     let gl = o + (towards - o).normalize() * 24.0;
-    drag(&mut s, "perspectiveGrid", gl, gl + vectorcraft_geom::Vec2::new(30.0, -20.0));
+    drag(&mut s, "perspectiveGrid", gl, gl + craft_geom::Vec2::new(30.0, -20.0));
     let n = grid(&s);
     let moved = [n.origin[0] - o.x, n.origin[1] - o.y, n.horizon - g.horizon, n.vp_left - g.vp_left, n.vp_right - g.vp_right];
     for (got, want) in moved.into_iter().zip([30.0, -20.0, -20.0, 30.0, 30.0]) {
@@ -529,7 +655,7 @@ fn ground_level_points_move_the_whole_grid() {
     assert_eq!((n.cell, n.viewing_angle()), (g.cell, g.viewing_angle()), "the same grid, elsewhere");
     // Shift keeps it on one axis.
     s.execute("edit.undo", &json!({})).unwrap();
-    gesture_mods(&mut s, gl, gl + vectorcraft_geom::Vec2::new(30.0, -8.0), Mods { shift: true, ..Default::default() });
+    gesture_mods(&mut s, gl, gl + craft_geom::Vec2::new(30.0, -8.0), Mods { shift: true, ..Default::default() });
     let n = grid(&s);
     assert!(near(n.origin[0], o.x + 30.0) && n.origin[1] == o.y && n.horizon == g.horizon);
 }

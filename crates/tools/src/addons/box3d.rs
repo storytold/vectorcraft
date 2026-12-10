@@ -6,12 +6,12 @@
 //! polygons, stars, spirals and 3D boxes are stored in the object's `vc-shape-tools` attribute
 //! entry (left out of SVG export) while keeping standard `LiveShape` variants synced.
 
+use craft_geom::corners::cut_corners;
+use craft_geom::shapes::{self, CornerKind, EllipseMode};
+use craft_geom::{Affine, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind};
-use vectorcraft_geom::corners::cut_corners;
-use vectorcraft_geom::shapes::{self, CornerKind, EllipseMode};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, Vec2};
 
 use crate::guides::{DrawSnap, Leave};
 use crate::shape::{box_params, space_moves, turned_box};
@@ -24,8 +24,9 @@ pub const ID: &str = "box3d";
 /// The `vc-` prefix marks it as internal so SVG export omits it from `data-*` attributes.
 pub const KEY: &str = "vc-shape-tools";
 
-/// Maximum stored JSON length read back from a file.
-const MAX_STORED: usize = 4096;
+/// Maximum stored JSON length read back from a file: room for a 1000-point star's 2000 corner
+/// radii and kinds.
+const MAX_STORED: usize = 128 * 1024;
 
 fn whole_mode() -> EllipseMode {
     EllipseMode::Whole
@@ -33,6 +34,11 @@ fn whole_mode() -> EllipseMode {
 
 fn default_pie() -> (f64, f64) {
     (0.0, 360.0)
+}
+
+/// A polygon's sides or a star's points read from a file, clamped as the tools clamp them.
+fn de_sides<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    u32::deserialize(d).map(|n| n.clamp(2, 1000))
 }
 
 /// Parse an [`EllipseMode`] from a command or tool option string (`"slice"`/`"pie"`, `"arc"`/`"open"`,
@@ -86,6 +92,9 @@ pub enum CustomShape {
     },
     Polygon {
         radius: f64,
+        /// Sides, or a star's points: 2–1000, as the Polygon and Star tools give them; a file's
+        /// count is clamped when read.
+        #[serde(deserialize_with = "de_sides")]
         sides: u32,
         xf: Affine,
         #[serde(default)]
@@ -144,7 +153,8 @@ impl CustomShape {
             CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode } => {
                 let raw = match spoke_ratio {
                     Some(ratio) => {
-                        let r2 = (*radius * ratio.clamp(0.01, 1.0)).max(0.01);
+                        // Any ratio a live star takes (0 to 1) draws as it is.
+                        let r2 = *radius * if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.01 };
                         shapes::star_configured(Point::ZERO, *radius, r2, *sides, 0.0, *rounded, *randomized)
                     }
                     None => shapes::polygon_configured(Point::ZERO, *radius, *sides, 0.0, *rounded, *randomized),
@@ -184,7 +194,20 @@ impl CustomShape {
             {
                 Some(LiveShape::Polygon {
                     radius: *radius,
-                    sides: *sides,
+                    sides: (*sides).clamp(3, 1000),
+                    xf: *xf,
+                    radii: radii.clone(),
+                    kinds: kinds.clone(),
+                    radii_relative: *radii_relative,
+                })
+            }
+            CustomShape::Polygon {
+                radius, sides, xf, radii, kinds, radii_relative, spoke_ratio: Some(ratio), rounded, randomized, arc_mode, ..
+            } if (0.0..=1.0).contains(ratio) && rounded.abs() < 1e-9 && randomized.abs() < 1e-9 && *arc_mode == EllipseMode::Whole => {
+                Some(LiveShape::Star {
+                    r1: *radius,
+                    r2: *radius * ratio,
+                    points: (*sides).clamp(2, 1000),
                     xf: *xf,
                     radii: radii.clone(),
                     kinds: kinds.clone(),
@@ -197,7 +220,13 @@ impl CustomShape {
 
     /// Whether this shape uses extended add-on parameters beyond what `LiveShape` stores on its own.
     pub fn needs_extra_storage(&self) -> bool {
-        self.to_live_shape().is_none()
+        // A whole shape's `LiveShape` keeps no angles, so angles set for a later arc mode are
+        // stored with it.
+        let angles = match self {
+            CustomShape::Rectangle { pie, .. } | CustomShape::Ellipse { pie, .. } | CustomShape::Polygon { pie, .. } => *pie != (0.0, 360.0),
+            _ => false,
+        };
+        self.to_live_shape().is_none() || angles
     }
 
     /// Write this shape's regenerated path, `LiveShape` (if standard) and `vc-shape-tools` attribute
@@ -279,9 +308,14 @@ impl CustomShape {
             LiveShape::Ellipse { w, h, pie, xf } => {
                 let span = (pie.1 - pie.0).rem_euclid(360.0);
                 let default_mode = if span < 1e-9 || 360.0 - span < 1e-9 { EllipseMode::Whole } else { EllipseMode::Slice };
-                let arc_mode = match stored {
-                    Some(CustomShape::Ellipse { arc_mode, .. }) if default_mode != EllipseMode::Slice => arc_mode,
-                    _ => default_mode,
+                let (pie, arc_mode) = match stored {
+                    // A whole ellipse's `LiveShape` draws the full turn; its stored angles wait
+                    // for another arc mode.
+                    Some(CustomShape::Ellipse { arc_mode: EllipseMode::Whole, pie: angles, .. }) if default_mode != EllipseMode::Slice => {
+                        (angles, EllipseMode::Whole)
+                    }
+                    Some(CustomShape::Ellipse { arc_mode, .. }) if default_mode != EllipseMode::Slice => (pie, arc_mode),
+                    _ => (pie, default_mode),
                 };
                 Some(CustomShape::Ellipse { w, h, pie, arc_mode, xf })
             }
@@ -293,6 +327,26 @@ impl CustomShape {
                     _ => (None, 0.0, 0.0, (0.0, 360.0), EllipseMode::Whole),
                 };
                 Some(CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode })
+            }
+            LiveShape::Star { r1, r2, points, xf, radii, kinds, radii_relative } => {
+                let (rounded, randomized, pie, arc_mode) = match stored {
+                    Some(CustomShape::Polygon { rounded, randomized, pie, arc_mode, .. }) => (rounded, randomized, pie, arc_mode),
+                    _ => (0.0, 0.0, (0.0, 360.0), EllipseMode::Whole),
+                };
+                let spoke_ratio = Some(if r1 > 0.0 { r2 / r1 } else { 0.0 });
+                Some(CustomShape::Polygon {
+                    radius: r1,
+                    sides: points,
+                    xf,
+                    radii,
+                    kinds,
+                    radii_relative,
+                    spoke_ratio,
+                    rounded,
+                    randomized,
+                    pie,
+                    arc_mode,
+                })
             }
             LiveShape::Line { .. } | LiveShape::Path { .. } => stored,
         }
@@ -431,7 +485,7 @@ impl Box3dTool {
             "polygon" | "star" => {
                 let d = p - start;
                 let r = d.hypot().max(0.01);
-                let rot = if m.shift { vectorcraft_geom::constrain_rotation(base).unwrap_or(0.0) } else { (d.atan2().to_degrees() + 90.0) % 360.0 };
+                let rot = if m.shift { craft_geom::constrain_rotation(base).unwrap_or(0.0) } else { (d.atan2().to_degrees() + 90.0) % 360.0 };
                 let is_star = self.shape == "star" || self.poly_is_star;
                 let count = if is_star { self.points } else { self.sides };
                 let mut v = if is_star {
@@ -534,7 +588,7 @@ impl Tool for Box3dTool {
             PointerKind::Drag => {
                 let Some(mut s) = self.start else { return vec![] };
                 let radial = matches!(self.shape, "polygon" | "star" | "spiral");
-                let leave = (!radial).then(|| Leave::diagonal(s, ev.mods.shift && vectorcraft_geom::constrain_axes(cx.constrain_angle).is_none()));
+                let leave = (!radial).then(|| Leave::diagonal(s, ev.mods.shift && craft_geom::constrain_axes(cx.constrain_angle).is_none()));
                 let pos = self.snap.drag(cx, ev.pos, leave.as_ref());
                 let ev = &PointerEvent { pos, ..*ev };
                 space_moves(&mut s, &mut self.last, ev, self.began);
@@ -728,5 +782,131 @@ impl Tool for Box3dTool {
             "parallelZ" => self.parallel_z = v.as_bool().unwrap_or(self.parallel_z),
             _ => {}
         }
+    }
+
+    /// The options within their ranges. Any finite arc angle is taken: it is kept from 0 to 360°.
+    fn check_option(&self, key: &str, v: &Value) -> Result<(), String> {
+        use crate::option_check as c;
+        let max_radius = crate::shape::MAX_CORNER_RADIUS;
+        match key {
+            "shape" => c::one_of(key, v, &["box3d", "rectangle", "ellipse", "polygon", "star", "spiral"]),
+            "cornerRadius" => c::number(key, v, 0.0, max_radius),
+            "cornerRadii" => {
+                let radii = v.as_array().filter(|a| a.len() == 4);
+                if radii.is_some_and(|a| a.iter().all(|r| r.as_f64().is_some_and(|r| r.is_finite() && (0.0..=max_radius).contains(&r)))) {
+                    Ok(())
+                } else {
+                    Err(format!("`cornerRadii` must be four numbers from 0 to {max_radius}"))
+                }
+            }
+            "arcStart" | "arcEnd" => c::finite(key, v),
+            "arcMode" => c::one_of(key, v, &["whole", "pie", "chord", "arc"]),
+            "sides" | "points" => c::whole(key, v, 3, 1000),
+            "starRatio" => c::number(key, v, 0.01, 1.0),
+            "rounded" | "randomized" => c::number(key, v, -10.0, 10.0),
+            "turns" => c::number(key, v, 0.01, 1024.0),
+            "divergence" => c::number(key, v, 0.0, 1000.0),
+            "innerRadius" => c::number(key, v, 0.0, 0.999),
+            "angleX" | "angleY" | "angleZ" => c::number(key, v, -180.0, 180.0),
+            "cornerSymmetry" | "polyIsStar" | "clockwise" | "parallelX" | "parallelY" | "parallelZ" => c::boolean(key, v),
+            _ => Err(c::unknown(key)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_back(spoke_ratio: Option<f64>, sides: u64) -> CustomShape {
+        let shape = CustomShape::Polygon {
+            radius: 10.0,
+            sides: 5,
+            xf: Affine::IDENTITY,
+            radii: vec![],
+            kinds: vec![],
+            radii_relative: false,
+            spoke_ratio,
+            rounded: 0.0,
+            randomized: 0.0,
+            pie: (0.0, 360.0),
+            arc_mode: EllipseMode::Whole,
+        };
+        let mut v = serde_json::to_value(&shape).unwrap_or_default();
+        v["sides"] = json!(sides);
+        serde_json::from_value(v).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn a_file_point_count_is_clamped_as_the_tools_clamp_it() {
+        let star = read_back(Some(0.5), u64::from(u32::MAX));
+        let CustomShape::Polygon { sides, .. } = &star else { panic!("a polygon") };
+        assert_eq!(*sides, 1000);
+        let CustomShape::Polygon { sides, .. } = read_back(None, 0) else { panic!("a polygon") };
+        assert_eq!(sides, 2);
+        let Some(LiveShape::Star { points, .. }) = star.to_live_shape() else { panic!("a live star") };
+        assert_eq!(points, 1000);
+        assert_eq!(star.to_path().anchor_count(), 2000);
+        let polygon = read_back(None, u64::from(u32::MAX));
+        let Some(LiveShape::Polygon { sides, .. }) = polygon.to_live_shape() else { panic!("a live polygon") };
+        assert_eq!(sides, 1000);
+        let Some(LiveShape::Polygon { sides, .. }) = read_back(None, 0).to_live_shape() else { panic!("a live polygon") };
+        assert_eq!(sides, 3);
+        let Some(LiveShape::Star { points, .. }) = read_back(Some(0.5), 0).to_live_shape() else { panic!("a live star") };
+        assert_eq!(points, 2);
+    }
+
+    /// A whole star draws every point whatever its pie angles hold, so it stays live.
+    #[test]
+    fn a_whole_star_with_other_pie_angles_is_live() {
+        let mut star = read_back(Some(0.5), 5);
+        let CustomShape::Polygon { pie, .. } = &mut star else { panic!("a polygon") };
+        *pie = (0.0, 90.0);
+        assert!(matches!(star.to_live_shape(), Some(LiveShape::Star { points: 5, .. })), "{star:?}");
+    }
+
+    /// A 1000-point star with a radius on each of its 2000 corners, written and read back.
+    fn round_trip(arc_mode: EllipseMode) -> CustomShape {
+        let mut star = read_back(Some(0.5), 1000);
+        let CustomShape::Polygon { radii, kinds, pie, arc_mode: mode, .. } = &mut star else { panic!("a polygon") };
+        *radii = vec![12.0; 2000];
+        *kinds = vec![CornerKind::Round; 2000];
+        *pie = (0.0, 90.0);
+        *mode = arc_mode;
+        let mut node = Node::path(vectorcraft_doc::NodeId(1), PathData::default(), vectorcraft_doc::Appearance::default_art());
+        star.write_to_node(&mut node);
+        CustomShape::read(&node).unwrap_or_else(|| panic!("a shape"))
+    }
+
+    /// A live star's stored entry holds a long corner list, and its pie angles still read back.
+    #[test]
+    fn a_live_star_with_many_corners_keeps_its_pie_angles() {
+        let back = round_trip(EllipseMode::Whole);
+        let CustomShape::Polygon { pie, radii, kinds, .. } = &back else { panic!("a polygon") };
+        assert_eq!(*pie, (0.0, 90.0));
+        assert_eq!(radii.len(), 2000);
+        assert_eq!(kinds.len(), 2000);
+    }
+
+    /// A sliced star has no `LiveShape`, so its stored entry holds every corner and still reads back.
+    #[test]
+    fn a_sliced_star_with_many_corners_reads_back() {
+        let back = round_trip(EllipseMode::Slice);
+        let CustomShape::Polygon { pie, radii, arc_mode, .. } = &back else { panic!("a polygon") };
+        assert_eq!(*pie, (0.0, 90.0));
+        assert_eq!(*arc_mode, EllipseMode::Slice);
+        assert_eq!(radii.len(), 2000);
+    }
+
+    /// The longest corner values a 1000-point star can hold still fit in the stored entry.
+    #[test]
+    fn the_longest_star_entry_fits_the_read_limit() {
+        let mut star = read_back(Some(0.5), 1000);
+        let CustomShape::Polygon { radius, radii, kinds, .. } = &mut star else { panic!("a polygon") };
+        *radius = -f64::MAX;
+        *radii = vec![-1.2345678901234567e-300; 2000];
+        *kinds = vec![CornerKind::InvertedRound; 2000];
+        let len = serde_json::to_string(&star).map(|s| s.len()).unwrap_or(usize::MAX);
+        assert!(len <= MAX_STORED, "{len}");
     }
 }

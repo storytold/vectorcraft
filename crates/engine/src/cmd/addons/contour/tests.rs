@@ -1,8 +1,8 @@
 //! Tests for `addon.contour.set`: a live Offset Path copy of a shape that stays editable until baked.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -218,11 +218,11 @@ fn border_with_a_gap_from_two_contours_and_minus_front() {
     assert!((area - (90.0 * 80.0 - 66.0 * 56.0)).abs() < 1.0, "{area}");
 }
 
-fn ring_path(s: &Session, id: NodeId) -> (vectorcraft_geom::PathData, vectorcraft_geom::FillRule) {
+fn ring_path(s: &Session, id: NodeId) -> (craft_geom::PathData, craft_geom::FillRule) {
     match &node(s, id).kind {
         NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
         NodeKind::Compound { children, rule } => {
-            (vectorcraft_geom::PathData::new(children.iter().flat_map(|c| c.path_data().unwrap().subpaths.clone()).collect()), *rule)
+            (craft_geom::PathData::new(children.iter().flat_map(|c| c.path_data().unwrap().subpaths.clone()).collect()), *rule)
         }
         NodeKind::Group { children, .. } => children.first().map(|c| ring_path(s, c.id)).unwrap(),
         _ => panic!("not a path"),

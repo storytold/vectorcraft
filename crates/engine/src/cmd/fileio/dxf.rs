@@ -1,14 +1,16 @@
-//! DXF export for every DXF path (`document.export {format: dxf}`, `document.exportDxf`, Export As
-//! → DXF Options): the options parsed from the params, one drawing per artboard with Use
-//! Artboards, and the formats that can't be written (DWG, PICT) with what to use instead.
+//! DXF and DWG export for every path (`document.export {format: dxf|dwg}`, `document.exportDxf`,
+//! Export As → DXF Options and DWG Options): the options parsed from the params, one drawing per
+//! artboard with Use Artboards, and the formats that can't be written (PageMaker) with what to use
+//! instead. A DWG file is the DXF drawing converted by craft-dwg (`vectorcraft_cad::dwg::from_dxf`),
+//! from version 2000.
 
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_cad::{ColorDepth, DxfOptions, DxfPreset, DxfVersion, Preserve, RasterFormat};
 use vectorcraft_doc::{Document, Unit};
-use vectorcraft_geom::Rect;
 
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -21,14 +23,27 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export DXF",
         [],
         None,
-        "{path?, dxfPreset?: custom (default)|cnc (CNC / CAM: version 2000, the oldest version that has both lightweight polylines and lineweights; unit mm, scale 1; colors 256, all 2000 holds; preserve editability and alterPaths false, so strokes stay center lines; outlineText true, so type is paths; rasterFormat png; the options given override it), version?: R12|R13|R14|2000|2004|2007|2010|2013|2018 (default), unit?: mm (default; any unit name: pt, in, cm…), scale?: 1 (drawing units per unit), scaleLineweights?: false, colors?: 8|16|256|true (default; true colour needs 2004+, else 256), rasterFormat?: png (default)|jpeg (placed images, written next to the file), preserve?: appearance (default: type as outlines; strokes a CAD line can't draw as filled outlines; brush art)|editability (type as text; every stroke a line with its lineweight and dashes), alterPaths?: false (strokes a CAD line can't draw as their filled outlines, with editability too; also strokes wider than 2.11 mm, and every stroke in R13 and R14), outlineText?: false, selectedOnly?: false (the selected objects, in their layers), artboard?: 0 (the origin is its bottom-left corner), useArtboards?: true (one drawing per chosen artboard, artboards?/range?, holding the art over it: {stem}-{artboard}.dxf) | false (the origin at the art's bounds)} → {path, bytes, warnings, files?, linked?: [image files]}; no path → {dataBase64, …, linked?: [{name, dataBase64}]}. Layers become DXF layers (hidden: off; locked; non-printing: not plotted); paths become polylines and splines, fills their outlines (which laser and cutter software reads) and solid hatches. Same as document.export {format: dxf}. A key DXF doesn't take is refused",
+        "{path?, format?: dxf (default)|dwg (a DWG file of the same drawing, version 2000 to 2018; records the DWG writer can't write in that version are left out with a warning), dxfPreset?: custom (default)|cnc (CNC / CAM: version 2000, the oldest version that has both lightweight polylines and lineweights; unit mm, scale 1; colors 256, all 2000 holds; preserve editability and alterPaths false, so strokes stay center lines; outlineText true, so type is paths; includeImages and includeHatches false, so fills are their outlines and no image files are written; rasterFormat png; the options given override it), version?: R12|R13|R14|2000|2004|2007|2010|2013|2018 (default), unit?: mm (default; any unit name: pt, in, cm…), scale?: 1 (drawing units per unit), scaleLineweights?: false, colors?: 8|16|256|true (default; true colour needs 2004+, else 256), rasterFormat?: png (default)|jpeg (placed images, written next to the file), includeImages?: true (false: placed images and their files are left out), includeHatches?: true (false: fills are their outlines, without solid hatches), preserve?: appearance (default: type as outlines; strokes a CAD line can't draw as filled outlines; brush art)|editability (type as text; every stroke a line with its lineweight and dashes), alterPaths?: false (strokes a CAD line can't draw as their filled outlines, with editability too; also strokes wider than 2.11 mm, and every stroke in R13 and R14), outlineText?: false, groupBlocks?: false (Always Export Group as Block Reference: each group a block of its contents, nested groups blocks inside it, placed by an INSERT on the group's layer), selectedOnly?: false (the selected objects, in their layers), artboard?: 0 (the origin is its bottom-left corner), useArtboards?: true (one drawing per chosen artboard, artboards?/range?, holding the art over it: {stem}-{artboard}.dxf) | false (the origin at the art's bounds)} → {path, bytes, warnings, files?, linked?: [image files]}; no path → {dataBase64, …, linked?: [{name, dataBase64}]}. Layers become DXF layers (hidden: off; locked; non-printing: not plotted); paths become polylines and splines, fills their outlines (which laser and cutter software reads) and solid hatches. Same as document.export {format: dxf} (or dwg). A key DXF doesn't take is refused",
         has_doc,
         export_dxf
     )]
 }
 
 /// The DXF options `document.formats` lists.
-pub(crate) const OPTIONS: &[FormatOption] = &[
+pub(crate) const OPTIONS: &[FormatOption] = &DXF_OPTIONS;
+
+/// The DWG options `document.formats` lists: the DXF ones, with the versions a DWG is written as.
+pub(crate) const DWG_OPTIONS: &[FormatOption] = &{
+    let mut o = DXF_OPTIONS;
+    assert!(matches!(o[VERSION].name.as_bytes(), b"version"), "VERSION is the index of the version option");
+    o[VERSION] = FormatOption { name: "version", ty: "string", default: "\"2018\"", description: "2000, 2004, 2007, 2010, 2013 or 2018" };
+    o
+};
+
+/// Where the version option is in [`DXF_OPTIONS`].
+const VERSION: usize = 5;
+
+const DXF_OPTIONS: [FormatOption; 18] = [
     super::ARTBOARD,
     super::ARTBOARDS,
     super::RANGE,
@@ -37,7 +52,7 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         name: "dxfPreset",
         ty: "string",
         default: "\"custom\"",
-        description: "custom, or cnc (CNC / CAM: version 2000, mm, 256 colors, editability, type as outlines, PNG images); the options given override it",
+        description: "custom, or cnc (CNC / CAM: version 2000, mm, 256 colors, editability, type as outlines, no images, no fill hatches); the options given override it",
     },
     FormatOption { name: "version", ty: "string", default: "\"2018\"", description: "R12, R13, R14, 2000, 2004, 2007, 2010, 2013 or 2018" },
     FormatOption {
@@ -61,6 +76,18 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         description: "png or jpeg: the files placed images are written to, next to the drawing",
     },
     FormatOption {
+        name: "includeImages",
+        ty: "boolean",
+        default: "true",
+        description: "placed images are written, linked to their files; false leaves them and their files out",
+    },
+    FormatOption {
+        name: "includeHatches",
+        ty: "boolean",
+        default: "true",
+        description: "filled areas get a solid hatch after their outlines; false writes the outlines alone",
+    },
+    FormatOption {
         name: "preserve",
         ty: "string",
         default: "\"appearance\"",
@@ -73,6 +100,12 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         description: "Alter Paths for Appearance: strokes a CAD line can't draw as their filled outlines, with editability too; also strokes wider than 2.11 mm, and every stroke in R13 and R14",
     },
     FormatOption { name: "outlineText", ty: "boolean", default: "false", description: "type as glyph outlines (always with preserve: appearance)" },
+    FormatOption {
+        name: "groupBlocks",
+        ty: "boolean",
+        default: "false",
+        description: "Always Export Group as Block Reference: each group is a block, placed by an INSERT on its layer",
+    },
     FormatOption { name: "selectedOnly", ty: "boolean", default: "false", description: "only the selected objects, in their layers" },
 ];
 
@@ -87,31 +120,37 @@ pub struct Unsupported {
 }
 
 /// Formats people ask for that VectorCraft doesn't read or write. Append-only.
-pub const UNSUPPORTED: &[Unsupported] = &[
-    Unsupported {
-        id: "dwg",
-        label: "DWG",
-        extensions: &["dwg"],
-        hint: "DWG is not available (no openly licensed writer exists): export DXF instead, which CAD apps open",
-    },
-    Unsupported {
-        id: "pict",
-        label: "PICT",
-        extensions: &["pict", "pct", "pic"],
-        hint: "PICT is a retired format and is not supported: convert the file to PDF or PNG first",
-    },
-    Unsupported {
-        id: "pmd",
-        label: "PageMaker",
-        extensions: &["pmd"],
-        hint: "PageMaker (.pmd) is not supported: open the layout in PageMaker and export PDF or EPS, or place a PDF export here",
-    },
-];
+pub const UNSUPPORTED: &[Unsupported] = &[Unsupported {
+    id: "pmd",
+    label: "PageMaker",
+    extensions: &["pmd"],
+    hint: "PageMaker (.pmd) is not supported: open the layout in PageMaker and export PDF or EPS, or place a PDF export here",
+}];
 
 /// The unsupported format an id or extension (any case, leading dot allowed) names.
 pub fn unsupported(id_or_ext: &str) -> Option<&'static Unsupported> {
     let k = id_or_ext.trim_start_matches('.').to_ascii_lowercase();
     UNSUPPORTED.iter().find(|u| u.id == k || u.extensions.contains(&k.as_str()))
+}
+
+/// Ids and extensions VectorCraft opens but doesn't write, with what to export instead: `.dws`
+/// drawing standards files and `.dwt` templates are DWG drawings, and only `.dwg` is written.
+const READ_ONLY_HINTS: &[(&[&str], &str)] =
+    &[(&["dws", "dwt"], ".dws and .dwt files open but can't be written: export DWG, or export DXF instead, which CAD apps open")];
+
+/// The hint for an id or extension (any case, leading dot allowed) that names a read-only kind of
+/// file, even when its format is written under another extension (`.dws` is read as `dwg`).
+pub fn read_only_hint(id_or_ext: &str) -> Option<&'static str> {
+    let k = id_or_ext.trim_start_matches('.').to_ascii_lowercase();
+    READ_ONLY_HINTS.iter().find(|(ids, _)| ids.contains(&k.as_str())).map(|(_, hint)| *hint)
+}
+
+/// What to write instead of the format an id or extension (any case, leading dot allowed) names,
+/// when that format can't be written: an unsupported format's hint, or a read-only one's (a `.dws`
+/// or `.dwt` file).
+pub fn write_hint(id_or_ext: &str) -> Option<&'static str> {
+    let k = id_or_ext.trim_start_matches('.').to_ascii_lowercase();
+    unsupported(&k).map(|u| u.hint).or_else(|| read_only_hint(&k))
 }
 
 impl Unsupported {
@@ -133,9 +172,12 @@ struct Params {
     scale_lineweights: Option<bool>,
     colors: Option<Value>,
     raster_format: Option<String>,
+    include_images: Option<bool>,
+    include_hatches: Option<bool>,
     preserve: Option<String>,
     alter_paths: Option<bool>,
     outline_text: Option<bool>,
+    group_blocks: Option<bool>,
 }
 
 /// A string or number param as text (`2018` and `"2018"` alike).
@@ -146,59 +188,71 @@ pub(crate) fn text(v: &Value) -> String {
     }
 }
 
-/// `field` read by `read`, or an error listing what it may be.
-fn choice<T>(field: &str, v: Option<String>, read: impl Fn(&str) -> Option<T>, default: T, allowed: &str) -> Result<T> {
+/// `field` of a `kind` (DXF or DWG) export read by `read`, or an error listing what it may be.
+fn choice<T>(kind: &str, field: &str, v: Option<String>, read: impl Fn(&str) -> Option<T>, default: T, allowed: &str) -> Result<T> {
     match v {
         None => Ok(default),
-        Some(s) => read(&s).ok_or_else(|| bad(C, format!("DXF {field} `{s}`: {allowed}"))),
+        Some(s) => read(&s).ok_or_else(|| bad(C, format!("{kind} {field} `{s}`: {allowed}"))),
     }
 }
 
-/// The DXF options in `p` (the region and crop are set per drawing) and the artboard choice.
-fn parse(p: &Value) -> Result<(DxfOptions, ArtboardPick)> {
-    let q: Params = if p.is_object() { Params::deserialize(p).map_err(|e| bad(C, format!("DXF options: {e}")))? } else { Params::default() };
+/// The DXF options in `p` (the region and crop are set per drawing) and the artboard choice; with
+/// `dwg`, a version a DWG file is written as.
+fn parse(p: &Value, dwg: bool) -> Result<(DxfOptions, ArtboardPick)> {
+    let kind = if dwg { "DWG" } else { "DXF" };
+    let q: Params = if p.is_object() { Params::deserialize(p).map_err(|e| bad(C, format!("{kind} options: {e}")))? } else { Params::default() };
     // The options a preset sets are the defaults of those `p` leaves out.
-    let d = choice("dxfPreset", q.dxf_preset, DxfPreset::from_id, DxfPreset::Custom, "custom or cnc")?.options();
+    let d = choice(kind, "dxfPreset", q.dxf_preset, DxfPreset::from_id, DxfPreset::Custom, "custom or cnc")?.options();
     let scale = q.scale.unwrap_or(d.scale);
     if !(scale.is_finite() && vectorcraft_cad::SCALE_RANGE.contains(&scale)) {
-        return Err(bad(C, format!("DXF scale must be a positive number up to {}, not {scale}", vectorcraft_cad::SCALE_RANGE.end())));
+        return Err(bad(C, format!("{kind} scale must be a positive number up to {}, not {scale}", vectorcraft_cad::SCALE_RANGE.end())));
     }
+    let version = q.version.as_ref().map(text);
+    let version = if dwg {
+        let read = |s: &str| DxfVersion::from_id(s).filter(|v| vectorcraft_cad::dwg::writes(*v));
+        choice(kind, "version", version, read, d.version, &vectorcraft_cad::dwg::written_versions())?
+    } else {
+        choice(kind, "version", version, DxfVersion::from_id, d.version, "R12, R13, R14, 2000, 2004, 2007, 2010, 2013 or 2018")?
+    };
     let opts = DxfOptions {
-        version: choice(
-            "version",
-            q.version.as_ref().map(text),
-            DxfVersion::from_id,
-            d.version,
-            "R12, R13, R14, 2000, 2004, 2007, 2010, 2013 or 2018",
-        )?,
-        unit: choice("unit", q.unit, Unit::named, d.unit, "a unit such as mm, cm, in or pt")?,
+        version,
+        unit: choice(kind, "unit", q.unit, Unit::named, d.unit, "a unit such as mm, cm, in or pt")?,
         scale,
         scale_lineweights: q.scale_lineweights.unwrap_or(d.scale_lineweights),
-        colors: choice("colors", q.colors.as_ref().map(text), ColorDepth::from_id, d.colors, "8, 16, 256 or true")?,
-        raster: choice("rasterFormat", q.raster_format, RasterFormat::from_id, d.raster, "png or jpeg")?,
-        preserve: choice("preserve", q.preserve, Preserve::from_id, d.preserve, "appearance or editability")?,
+        colors: choice(kind, "colors", q.colors.as_ref().map(text), ColorDepth::from_id, d.colors, "8, 16, 256 or true")?,
+        raster: choice(kind, "rasterFormat", q.raster_format, RasterFormat::from_id, d.raster, "png or jpeg")?,
+        include_images: q.include_images.unwrap_or(d.include_images),
+        include_hatches: q.include_hatches.unwrap_or(d.include_hatches),
+        preserve: choice(kind, "preserve", q.preserve, Preserve::from_id, d.preserve, "appearance or editability")?,
         alter_paths: q.alter_paths.unwrap_or(d.alter_paths),
         outline_text: q.outline_text.unwrap_or(d.outline_text),
+        group_blocks: q.group_blocks.unwrap_or(d.group_blocks),
         ..d
     };
     Ok((opts, q.boards))
 }
 
-/// Check the DXF options in `p` without exporting (dialogs keep themselves open on an error).
+/// Is `p` a DWG export (`format: dwg`, or `.dwg` and the other names of the DWG format)?
+fn is_dwg(p: &Value) -> bool {
+    p.get("format").and_then(Value::as_str).and_then(super::format).is_some_and(|f| f.id == "dwg")
+}
+
+/// Check the DXF options in `p` without exporting (dialogs keep themselves open on an error);
+/// with `format: dwg`, as DWG options.
 pub fn check(p: &Value) -> std::result::Result<(), String> {
-    parse(p).map(|_| ()).map_err(|e| e.to_string())
+    parse(p, is_dwg(p)).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// The DXF options in `p` (the region and crop left at their defaults).
 pub fn options(p: &Value) -> std::result::Result<DxfOptions, String> {
-    parse(p).map(|(o, _)| o).map_err(|e| e.to_string())
+    parse(p, false).map(|(o, _)| o).map_err(|e| e.to_string())
 }
 
-/// Encode `doc` as DXF: one drawing whose origin is the chosen artboard's bottom-left corner
-/// (default the first), or with `use_artboards` one drawing per chosen artboard (default all)
-/// holding the art over it.
-pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> Result<Encoded> {
-    let (opts, pick) = parse(p)?;
+/// Encode `doc` as DXF, or with `dwg` as DWG: one drawing whose origin is the chosen artboard's
+/// bottom-left corner (default the first), or with `use_artboards` one drawing per chosen artboard
+/// (default all) holding the art over it.
+pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg: bool) -> Result<Encoded> {
+    let (opts, pick) = parse(p, dwg)?;
     let n = doc.artboards.len();
     let rect = |b: usize| doc.artboards.get(b).map(|a| a.rect).ok_or_else(|| bad(C, format!("no artboard {}", b + 1)));
     let drawings: Vec<(Option<usize>, Rect, bool)> = match use_artboards {
@@ -211,20 +265,36 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> 
             let b = match pick.resolve(n).map_err(|e| bad(C, e))?.as_deref() {
                 None => 0,
                 Some([b]) => *b,
-                Some(_) => return Err(bad(C, "a DXF drawing has one origin: pass useArtboards: true for one drawing per artboard")),
+                Some(_) => return Err(bad(C, "a DXF or DWG drawing has one origin: pass useArtboards: true for one drawing per artboard")),
             };
             vec![(Some(b), rect(b)?, false)]
         }
     };
+    let regions: Vec<(Rect, bool)> = drawings.iter().map(|&(_, region, crop)| (region, crop)).collect();
+    let outs = vectorcraft_cad::export_drawings(doc, &opts, &regions).map_err(|e| bad(C, e))?;
     let mut enc = Encoded::default();
-    for (board, region, crop) in drawings {
-        let out = vectorcraft_cad::export(doc, &DxfOptions { region, crop, ..opts.clone() }).map_err(|e| bad(C, e))?;
-        enc.files.push((board, out.bytes));
-        for w in out.warnings {
+    let mut left_out = vectorcraft_cad::dwg::Unwritten::new();
+    for ((board, _, _), out) in drawings.into_iter().zip(outs) {
+        let mut warnings = out.warnings;
+        let bytes = if dwg {
+            vectorcraft_doc::cancel::check()?;
+            let (bytes, unwritten) = vectorcraft_cad::dwg::from_dxf(&out.bytes, opts.version).map_err(|e| bad(C, e))?;
+            for (kind, n) in unwritten {
+                *left_out.entry(kind).or_insert(0) += n;
+            }
+            // The DXF writer's version notes ("true colour needs DXF 2004 or later") hold for the DWG.
+            warnings = warnings.into_iter().map(|w| w.replacen("needs DXF ", "needs DWG ", 1)).collect();
+            bytes
+        } else {
+            out.bytes
+        };
+        enc.files.push((board, bytes));
+        for w in warnings {
             if !enc.warnings.contains(&w) {
                 enc.warnings.push(w);
             }
         }
+        enc.add_setting_notes(out.setting_notes);
         for img in out.images {
             if !enc.linked.iter().any(|l| l.name == img.name) {
                 enc.linked.push(vectorcraft_svg::LinkedImage { name: img.name, bytes: Arc::new(img.bytes) });
@@ -234,11 +304,12 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> 
     if enc.files.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
+    enc.warnings.extend(vectorcraft_cad::dwg::left_out_warning(&left_out, enc.files.len()));
     Ok(enc)
 }
 
 fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
     let mut q = if p.is_object() { p.clone() } else { json!({}) };
-    q["format"] = json!("dxf");
+    q["format"] = json!(if is_dwg(p) { "dwg" } else { "dxf" });
     super::export::export(s, &q)
 }

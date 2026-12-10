@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign,
     StrokeLayer, TextKind, TextObject,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
-use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, export, import, import_with_report};
+use vectorcraft_svg::{ExportOptions, ObjectIds, SizeUnit, Styling, export, import, import_with_report};
 
 fn doc_with(nodes: Vec<Node>) -> Document {
     let mut d = Document::new(200.0, 200.0);
@@ -331,9 +331,15 @@ fn hidden_and_guides_omitted() {
 
 #[test]
 fn image_roundtrip() {
-    let mut png = Vec::new();
-    let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 0, 0, 255]));
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let img = craft_image_codecs::Image::from_raw(
+        4,
+        2,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        [255u8, 0, 0, 255].repeat(8),
+    )
+    .unwrap();
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let mut d = Document::new(200.0, 200.0);
     let id = d.alloc_id();
     let n = Node::new(
@@ -427,7 +433,7 @@ fn scaled_text_roundtrips_at_the_size_it_draws() {
 #[test]
 fn text_on_path_roundtrip() {
     let mut d = Document::new(200.0, 200.0);
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     let mut t = TextObject::point(Point::new(0.0, 0.0), "On a curve", CharStyle { size: 14.0, ..CharStyle::default() });
@@ -448,12 +454,12 @@ fn text_on_path_roundtrip() {
 /// end of its span, wrapped on a closed path. It reads back drawn where it was.
 #[test]
 fn aligned_text_on_path_anchors_within_its_span() {
+    use craft_geom::Shape;
     use vectorcraft_doc::Justify;
-    use vectorcraft_geom::Shape;
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
-    let circle = vectorcraft_geom::kurbo::Circle::new((100.0, 100.0), 60.0).to_path(0.01);
+    let circle = craft_geom::kurbo::Circle::new((100.0, 100.0), 60.0).to_path(0.01);
     let drawn = |t: &TextObject| t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
     for (path, start, justify, offset) in [
         (&curve, 0.25, Justify::Center, "62.5%"),
@@ -478,11 +484,36 @@ fn aligned_text_on_path_anchors_within_its_span() {
     }
 }
 
+/// Type on an open path that starts before the path is written with a negative `startOffset` and
+/// reads back starting there, with the same characters drawn.
+#[test]
+fn text_on_an_open_path_starting_before_it_round_trips() {
+    let mut line = craft_geom::BezPath::new();
+    line.move_to((0.0, 100.0));
+    line.line_to((200.0, 100.0));
+    let mut d = Document::new(200.0, 200.0);
+    let mut t = TextObject::point(Point::ZERO, "Before", CharStyle { size: 14.0, ..CharStyle::default() });
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: -0.1, end: None };
+    let shown = |t: &TextObject| {
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| !g.outline.elements().is_empty()).collect::<Vec<_>>()
+    };
+    let before = shown(&t);
+    assert!(before.contains(&true) && before.contains(&false), "{before:?}");
+    let id = d.alloc_id();
+    let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+    assert!(svg.contains("startOffset=\"-10%\""), "{svg}");
+    let r = import(&svg).unwrap();
+    let NodeKind::Text(t) = &art(&r)[0].kind else { panic!() };
+    let TextKind::OnPath { start, .. } = &t.kind else { panic!("not type on a path: {:?}", t.kind) };
+    assert!((start + 0.1).abs() < 1e-6, "start {start}");
+    assert_eq!(shown(t), before);
+}
+
 /// An end bracket, Align to Path or Spacing, which `<textPath>` can't express, keep their look as
 /// outlines (#429).
 #[test]
 fn text_on_path_options_svg_cannot_express_are_outlined() {
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     for set in [0, 1, 2] {
@@ -507,7 +538,7 @@ fn text_on_path_options_svg_cannot_express_are_outlined() {
 #[test]
 fn text_on_path_effects_svg_cannot_express_are_outlined() {
     use vectorcraft_doc::PathEffect;
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     for effect in PathEffect::ALL {
@@ -534,7 +565,7 @@ fn text_on_path_effects_svg_cannot_express_are_outlined() {
 #[test]
 fn text_outlined_for_svg_keeps_an_accessible_name() {
     use vectorcraft_doc::PathEffect;
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     let style = || CharStyle { size: 14.0, ..CharStyle::default() };
@@ -592,7 +623,7 @@ fn text_outlined_for_svg_keeps_an_accessible_name() {
 /// hang, it stays a `<textPath>`.
 #[test]
 fn text_on_path_with_hanging_punctuation_is_outlined() {
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     for (text, optical, roman, live) in [
@@ -665,6 +696,48 @@ fn options_decimals_minify_responsive_artboard() {
     assert!(s.contains("viewBox=\"0 0 40.877 31\""), "{s}");
     let s = export(&d, &ExportOptions { object_ids: ObjectIds::Minimal, ..Default::default() });
     assert!(!s.contains("id=\"Layer_1\""));
+}
+
+/// An SVG written with a physical width and height (#4462) reopens at the artboard it was written from.
+#[test]
+fn svg_in_physical_units_reopens_at_the_same_size() {
+    let mut d = Document::new(200.0, 100.0);
+    d.units = vectorcraft_doc::Unit::Millimeters;
+    let n = rect_node(&mut d, Rect::new(10.0, 10.0, 60.0, 50.0), Appearance::default_art());
+    let l = d.layers[0].id;
+    d.insert(Some(l), usize::MAX, n).unwrap();
+    for units in [SizeUnit::Mm, SizeUnit::Cm, SizeUnit::In, SizeUnit::Pt] {
+        let s = export(&d, &ExportOptions { units: Some(units), ..Default::default() });
+        let back = import(&s).unwrap_or_else(|e| panic!("{units:?}: {e}\n{s}"));
+        let r = back.artboards[0].rect;
+        assert!((r.width() - 200.0).abs() < 0.1 && (r.height() - 100.0).abs() < 0.1, "{units:?}: {r:?}\n{s}");
+    }
+}
+
+/// A viewer's default `meet` scaling must preserve the artwork's physical extent, not just
+/// reopen an artboard with roughly the right width and height.
+#[test]
+fn physical_units_preserve_rendered_extent_at_low_coordinate_precision() {
+    for (width, height, decimals) in [(200.0, 10.0, 1), (10.0, 200.0, 1), (0.2, 0.1, 1), (0.002, 0.001, 3)] {
+        let mut d = Document::new(width, height);
+        let n = rect_node(&mut d, Rect::new(0.0, 0.0, width, height), Appearance::basic(solid("#000000"), Paint::None, 0.0));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        for units in [SizeUnit::Mm, SizeUnit::Cm, SizeUnit::In, SizeUnit::Pt] {
+            let svg = export(&d, &ExportOptions { units: Some(units), decimals, ..Default::default() });
+            let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+            let extent = tree.root().abs_bounding_box();
+            // CSS consumers render physical lengths at 96 px/in, document geometry is 72 pt/in.
+            for (actual, expected) in [
+                (tree.size().width(), width * 96.0 / 72.0),
+                (tree.size().height(), height * 96.0 / 72.0),
+                (extent.width(), width * 96.0 / 72.0),
+                (extent.height(), height * 96.0 / 72.0),
+            ] {
+                assert!((f64::from(actual) / expected - 1.0).abs() < 2e-5, "{units:?}: {actual} != {expected}\n{svg}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -907,6 +980,22 @@ fn import_tspan_far_below_is_bounded() {
     assert!(text.ends_with("far"), "{text:?}");
     let breaks = text.matches('\n').count();
     assert!(breaks <= 10_002, "{breaks} line breaks");
+}
+
+#[test]
+fn import_many_tspans_far_apart_are_bounded_together() {
+    // Each tspan 9,999 lines (auto leading 14.4 pt) below the last: each within the limit of one gap,
+    // two hundred of them were two million line breaks.
+    let spans: String = (1..=200).map(|i| format!(r#"<tspan x="5" y="{}">{i}</tspan>"#, 20.0 + 14.4 * 9_999.0 * i as f64)).collect();
+    let d = import_art(&format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><text x="5" y="20" font-size="12">a{spans}</text></svg>"#
+    ));
+    let a = art(&d);
+    let NodeKind::Text(t) = &a[0].kind else { panic!() };
+    let text = t.plain_text();
+    assert!(text.ends_with("200"), "{}", &text[text.len().saturating_sub(20)..]);
+    let breaks = text.matches('\n').count();
+    assert!(breaks <= 10_200, "{breaks} line breaks");
 }
 
 #[test]

@@ -19,9 +19,9 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
+use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document};
-use vectorcraft_geom::{FillRule, PathData, Rect};
 
 use crate::deferred::{Allowance, Reason, Stage};
 use crate::objects::{decode, output_geometry, paint_lists};
@@ -503,16 +503,17 @@ fn run(
     tests::RUNS_STARTED.with(|n| n.set(n.get() + 1));
     let output = plugin.run_limited(&input, &params, &limits)?;
     if plugin.manifest().paint_output {
-        return Ok(Out::Pieces(Arc::new(painted::decode(&output, scope, rule)?)));
+        let looks = plugin.manifest().appearance_output.then(painted::effect_check);
+        return Ok(Out::Pieces(Arc::new(painted::decode_with(&output, scope, rule, looks)?)));
     }
     Ok(Out::Path(output_geometry(decode(&output)?)))
 }
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Point, SubPath};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{FillLayer, StrokeLayer};
-    use vectorcraft_geom::{Point, SubPath};
 
     use super::*;
 
@@ -552,7 +553,7 @@ mod tests {
         // Traps on a long input.
         let first = "(if (i32.gt_u (local.get $il) (i32.const 4096)) (then unreachable))";
         let src = crate::wat::with_imports(&manifest, "", first, r#"{"objects":[]}"#);
-        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap());
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
         let doc = Document::new(100.0, 100.0);
         let line = |n: usize| PathData::single(SubPath::polyline(&(0..n).map(|i| Point::new(i as f64, 0.0)).collect::<Vec<_>>(), false));
         let draw =
@@ -583,7 +584,7 @@ mod tests {
         // Traps on a long input.
         let first = "(if (i32.gt_u (local.get $il) (i32.const 4096)) (then unreachable))";
         let src = crate::wat::with_imports(&manifest, "", first, &output);
-        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap());
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
         let doc = Document::new(100.0, 100.0);
         let line = |n: usize| PathData::single(SubPath::polyline(&(0..n).map(|i| Point::new(i as f64, 0.0)).collect::<Vec<_>>(), false));
         let draw =
@@ -620,6 +621,44 @@ mod tests {
         registry::remove(ID);
     }
 
+    /// A cached result whose gradient stop prints `plates` beside a spot swatch is refused once that
+    /// swatch is no longer a spot swatch, and used again when it is one again.
+    #[test]
+    fn cached_painted_plates_refuse_after_spot_becomes_process() {
+        let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::safe_mode::set_active(None);
+        const ID: &str = "test.effect.spotplates";
+        let manifest = format!(r#"{{"id":"{ID}","name":"Test","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
+        let gray = json!({"model": "gray", "k": 0});
+        let stops = json!([{"offset": 0, "color": gray}, {"offset": 1, "color": gray, "swatch": "Ink", "plates": [0.1, 0.2, 0.3, 0.4]}]);
+        let fill = json!({"type": "gradient", "gradient": {"kind": "Linear", "stops": stops}});
+        let square = PathData::single(SubPath::polyline(&[(0.0, 0.0), (9.0, 0.0), (9.0, 9.0)].map(|(x, y)| Point::new(x, y)), true));
+        let output = json!({"objects": [{"path": square, "fills": [fill]}]}).to_string();
+        let src = crate::wat::with_imports(&manifest, "", "", &output);
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
+        let with_ink = |spot: bool| {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.swatches.push(vectorcraft_color::Swatch {
+                name: "Ink".into(),
+                paint: Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)),
+                global: true,
+                spot,
+            });
+            doc
+        };
+        let (spot, process) = (with_ink(true), with_ink(false));
+        let path = line(2);
+        let draw =
+            |doc: &Document| apply_painted(ID, &json!({}), &path, Rect::new(0.0, 0.0, 1.0, 1.0), FillRule::NonZero, Paints::default(), Some(doc));
+        assert!(draw(&spot).is_some());
+        assert_eq!(last_error(ID), None);
+        assert!(draw(&process).is_none(), "from the cache, refused");
+        let e = last_error(ID).unwrap();
+        assert!(e.contains("objects[0].fills[0].gradient.stops[1].plates: `plates` requires a stop linked to a spot swatch"), "{e}");
+        assert!(draw(&spot).is_some(), "from the cache, used again");
+        registry::remove(ID);
+    }
+
     /// A clock that reads `step` milliseconds later each time it is read.
     fn stepping(step: u64) -> crate::deferred::Clock {
         let t = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -647,7 +686,7 @@ mod tests {
         crate::safe_mode::set_active(None);
         const ID: &str = "test.effect.budget";
         let src = crate::wat::returning(&crate::wat::manifest(ID, "effect", "{}"), r#"{"objects":[]}"#);
-        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap());
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
         // Each run takes 900 ms by this clock (it is read before and after each run).
         let view = crate::deferred::Deferrals::with_clock(stepping(450));
         let ran = view.view(|| (0..4).map(|i| drawn(ID, &line(i + 2), i)).collect::<Vec<_>>());
@@ -675,12 +714,16 @@ mod tests {
         let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::safe_mode::set_active(None);
         const ID: &str = "test.effect.deferfailed";
-        // Runs to its instruction budget.
+        // Runs to its instruction budget: 100,000 instructions, not the default 50 million and 4,000
+        // per byte of input. The view's budget is measured in real time, and a run that the view's
+        // budget cuts short is deferred for time, not as failed.
         let src = crate::wat::spinning(&crate::wat::manifest(ID, "effect", "{}"), 1_000_000_000, r#"{"objects":[]}"#);
-        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap());
+        let limits = Limits { fuel_base: 100_000, fuel_per_byte: 0, ..Limits::default() };
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), limits).unwrap()).unwrap();
         let view = crate::deferred::Deferrals::with_clock(stepping(1));
         assert!(!view.view(|| drawn(ID, &line(2), 0)));
-        assert!(last_error(ID).is_some());
+        let e = last_error(ID).unwrap_or_default();
+        assert!(e.contains("instruction budget"), "{e}");
         assert!(!view.view(|| drawn("test.effect.notinstalled", &line(2), 1)));
         let reasons = |v: &crate::deferred::Deferrals| v.list().iter().map(|d| d.reason).collect::<Vec<_>>();
         assert_eq!(reasons(&view), [Reason::Failed, Reason::Missing]);
@@ -712,9 +755,9 @@ mod tests {
         const FAST: &str = "test.effect.cutshort.fast";
         let src = crate::wat::spinning(&crate::wat::manifest(ID, "effect", "{}"), 10_000_000, r#"{"objects":[]}"#);
         let limits = Limits { fuel_base: 1_000_000_000, ..Limits::default() };
-        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), limits).unwrap());
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), limits).unwrap()).unwrap();
         let fast = crate::wat::returning(&crate::wat::manifest(FAST, "effect", "{}"), r#"{"objects":[]}"#);
-        registry::install(crate::Plugin::load(&wat::parse_str(&fast).unwrap(), Limits::default()).unwrap());
+        registry::install(crate::Plugin::load(&wat::parse_str(&fast).unwrap(), Limits::default()).unwrap()).unwrap();
         // The first run starts the budget at 0 ms and ends at 1,999: the next has 1 ms left, and
         // ten million steps take longer.
         let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -737,7 +780,7 @@ mod tests {
         let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::safe_mode::set_active(None);
         let src = crate::wat::spinning(&crate::wat::manifest("test.effect.cancelled", "effect", "{}"), 1_000_000_000, r#"{"objects":[]}"#);
-        let plugin = registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap());
+        let plugin = registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
         let ran_first =
             || RUNS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|r| matches!(r.get(&plugin.serial()), Some(Runs::Done)));
         let draw = || {
@@ -769,7 +812,7 @@ mod tests {
         crate::safe_mode::set_active(None);
         let dir = std::env::temp_dir().join(format!("vc-effect-overlap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(crate::safe_mode::begin_launch(&dir), None);
+        assert_eq!(crate::safe_mode::begin_launch(&dir), []);
         let marker = || {
             let files = std::fs::read_dir(&dir).unwrap().filter_map(|e| Some(e.ok()?.path()));
             let json = files.filter(|p| p.extension().is_some_and(|x| x == "json")).collect::<Vec<_>>();
@@ -777,9 +820,9 @@ mod tests {
             crate::safe_mode::parse_marker(&std::fs::read(&json[0]).unwrap())
         };
         let src = crate::wat::returning(&crate::wat::manifest("test.effect.overlap", "effect", "{}"), r#"{"objects":[]}"#);
-        let plugin = registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap());
-        let named = Some(crate::safe_mode::Item::of(&plugin));
-        assert_eq!(marker(), None);
+        let plugin = registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
+        let named = vec![crate::safe_mode::Item::of(&plugin)];
+        assert_eq!(marker(), []);
 
         assert!(begin_run(&plugin), "the first run is guarded");
         assert!(begin_run(&plugin), "a run that starts while the first is running is guarded");
@@ -791,9 +834,9 @@ mod tests {
         end_run(plugin.serial(), true);
         assert_eq!(marker(), named, "the third run is still running");
         end_run(plugin.serial(), false);
-        assert_eq!(marker(), None, "no run is running");
+        assert_eq!(marker(), [], "no run is running");
         assert!(!begin_run(&plugin), "later runs aren't guarded");
-        assert_eq!(marker(), None);
+        assert_eq!(marker(), []);
 
         crate::safe_mode::end_launch();
         crate::safe_mode::forget_previous();

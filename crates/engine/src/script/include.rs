@@ -16,8 +16,13 @@
 //!   the `JSINCLUDE` environment variable. A later `#includepath` replaces the list.
 //! - Files are read through the script's [`ScriptScope`]: a refused path ends the run, except a
 //!   `JSINCLUDE` folder outside the scope, which is passed over.
-//! - `#target` takes any value and changes nothing. `#targetengine` and `#engine` are refused as
-//!   unsupported, and any other `#name` as unknown; `//@name` with another name stays a comment.
+//! - `#target` takes any value and changes nothing. `#engine` is refused as unsupported, and any
+//!   other `#name` as unknown; `//@name` with another name stays a comment.
+//! - `#targetengine name` names the engine the script runs in ([`Expanded::engine`]). Only the
+//!   script itself may have one, at most once, and only before its first code or `#include` line:
+//!   blanks, comments and the other preprocessor lines may come before it. The name is an unquoted
+//!   name of ASCII letters, digits and `_` that does not start with a digit, or a quoted one of 1 to
+//!   [`MAX_ENGINE_NAME_BYTES`] bytes without control characters, compared as written.
 //! - The last `#strict on` or `#strict off` of the script and the files it includes sets the checks
 //!   for the whole run; without one they are off. A write to a property that has only a getter is
 //!   checked as a read-only one, the objects that take no new properties are those that are not
@@ -32,11 +37,21 @@
 //!
 //! The expanded source keeps a [`SourceMap`], so an error is reported at the line and column of
 //! the file it is in.
+//!
+//! A `.mjs` script is a module ([`module_script`]): it has no preprocessor lines, and the modules
+//! it imports are read by [`Files::module`]. A specifier is a path relative to the importing
+//! module's file, starting with `./` or `../` and naming a `.mjs` or `.js` file; a bare name, a URL
+//! and any other form are a `SyntaxError`. Its `..` names are taken off by name, and one that would
+//! lead above the script's folder is refused. Modules are read through the same [`ScriptScope`],
+//! so a link that leads out of the script's folder is refused as well. Module files count against
+//! the same limits as included files, and the paths of one file (two spellings, a link, or names
+//! that differ only in letter case on Windows) give one module.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use vectorcraft_js::{DirectiveName, Options};
+use vectorcraft_js::{DirectiveName, LoadError, Options};
 
 use crate::file_access::{ScriptRead, ScriptScope};
 
@@ -50,6 +65,8 @@ pub const MAX_TOTAL_BYTES: usize = 32 << 20;
 pub const MAX_PROBES: usize = 1024;
 /// The longest value a preprocessor line may have, in bytes.
 const MAX_VALUE_BYTES: usize = 4096;
+/// The longest name `#targetengine` may give, in bytes of UTF-8.
+pub const MAX_ENGINE_NAME_BYTES: usize = 64;
 
 /// Where the lines of an expanded source came from: file 0 is the file expanded, the others the
 /// files it included.
@@ -81,6 +98,13 @@ impl SourceMap {
         let name = self.files.get(seg.file).cloned().unwrap_or_else(|| Arc::from(""));
         (seg.file, name, seg.line.saturating_add(line - seg.out_line), column)
     }
+
+    /// The memory the map holds, in bytes: its lists and its file names, each name counted in full
+    /// even when another map shares it.
+    pub(crate) fn bytes(&self) -> usize {
+        let names: usize = self.files.iter().map(|f| f.len() + 2 * size_of::<usize>()).sum();
+        self.files.capacity() * size_of::<Arc<str>>() + self.segments.capacity() * size_of::<Segment>() + names
+    }
 }
 
 /// How a preprocessor failure ends the run.
@@ -107,12 +131,78 @@ pub(crate) struct Failure {
 }
 
 /// A source with its preprocessor lines read: the text to run, where its lines came from, the
-/// name its `#script` line gave, and what its last `#strict` line set (`None` without one).
+/// name its `#script` line gave, what its last `#strict` line set (`None` without one), and the
+/// engine its `#targetengine` line named, with that line's line and column.
 pub(crate) struct Expanded {
     pub source: String,
     pub map: SourceMap,
     pub name: Option<String>,
     pub strict: Option<bool>,
+    pub engine: Option<(String, u32, u32)>,
+}
+
+/// What the preprocessor lines of a file have named so far: its `#script` name and its engine, and
+/// whether code or an `#include` line has come before.
+#[derive(Default)]
+struct Named {
+    name: Option<String>,
+    engine: Option<(String, u32, u32)>,
+    code_seen: bool,
+}
+
+/// Are `units` only blanks and comments?
+fn only_blanks_and_comments(units: &[u16]) -> bool {
+    let mut i = 0;
+    while let Some(&u) = units.get(i) {
+        match u {
+            0x2F if units.get(i + 1) == Some(&0x2F) => {
+                while units.get(i).is_some_and(|&c| !matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029)) {
+                    i += 1;
+                }
+            }
+            0x2F if units.get(i + 1) == Some(&0x2A) => {
+                let Some(end) = units.get(i + 2..).and_then(|rest| rest.windows(2).position(|w| w == [0x2A, 0x2F])) else { return false };
+                i += end + 4;
+            }
+            0xFEFF => i += 1,
+            u if char::from_u32(u32::from(u)).is_some_and(char::is_whitespace) => i += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The engine name of a `#targetengine` line's value `value` (as written, quotes included), or what
+/// is wrong with it.
+fn engine_name(value: &str) -> Result<String, &'static str> {
+    let name = match value.chars().next() {
+        None => return Err("needs a name"),
+        Some(q @ ('"' | '\'')) => {
+            let inner = value.get(1..).and_then(|v| v.strip_suffix(q)).ok_or("needs a closing quote after the name")?;
+            if inner.contains(q) {
+                return Err("takes one name");
+            }
+            if inner.chars().any(char::is_control) {
+                return Err("needs a name without control characters");
+            }
+            inner
+        }
+        _ => {
+            let mut chars = value.chars();
+            let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+            if !first_ok || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err("needs a name of letters, digits and _, or a quoted name");
+            }
+            value
+        }
+    };
+    if name.is_empty() {
+        return Err("needs a name");
+    }
+    if name.len() > MAX_ENGINE_NAME_BYTES {
+        return Err("needs a name of at most 64 bytes");
+    }
+    Ok(name.to_string())
 }
 
 /// A file being run: its name for people and the folder its relative paths start from (none for a
@@ -137,6 +227,68 @@ pub(crate) struct Files {
     levels: usize,
     /// The files `$.evalFile` is running, the script first.
     frames: Vec<Frame>,
+    /// The run reads ECMAScript 2015 ([`es2015_script`]): its files are parsed that way.
+    es2015: bool,
+    /// The modules a module run has read, by key ([`module_key`]): the names of the folders each
+    /// is in, below the script's folder.
+    module_dirs: HashMap<String, Vec<String>>,
+    /// The key of each module path read, below the script's folder.
+    module_paths: HashMap<String, String>,
+    /// The key [`Files::module_entry`] gave the script, in a module run.
+    entry_key: Option<String>,
+}
+
+/// A script at `path` runs with [`vectorcraft_js::Options::es2015`] and
+/// [`vectorcraft_js::Options::es2017`] when its file name ends in `.js` or `.mjs` (in any letter
+/// case); a `.jsx` script, any other file and a script given as text run as ECMAScript 5.1 with
+/// the ExtendScript extensions.
+pub(crate) fn es2015_script(path: Option<&str>) -> bool {
+    path.and_then(|p| Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("mjs"))
+}
+
+/// A script at `path` runs as a module when its file name ends in `.mjs` (in any letter case).
+pub(crate) fn module_script(path: Option<&str>) -> bool {
+    path.and_then(|p| Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("mjs"))
+}
+
+/// What names the file at the real path `real` among a run's modules: on Unix its device and file
+/// number, so two paths to one file give one module; elsewhere its real path, which on Windows
+/// spells each name in the letter case the folder stores it in, so two spellings of one file in a
+/// folder that ignores case give one module and two files in a folder that does not stay two.
+fn module_key(real: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::metadata(real) {
+            return format!("{}:{}", m.dev(), m.ino());
+        }
+    }
+    display(real).to_string()
+}
+
+/// The names of the folders from `root` down to `dir`, both real paths, or `None` when `dir` is
+/// not `root` or below it, or has a name that is not Unicode.
+fn names_below(root: &Path, dir: &Path) -> Option<Vec<String>> {
+    dir.strip_prefix(root).ok()?.components().map(|c| c.as_os_str().to_str().map(str::to_string)).collect()
+}
+
+/// The names of a module specifier's path: one that starts with `./` or `../`, uses `/` between
+/// names and names a `.mjs` or `.js` file. A specifier in any other form is a syntax error.
+fn specifier_names(specifier: &str) -> Result<Vec<&str>, LoadError> {
+    let wrong = |why: &str| Err(LoadError::Syntax(format!("module specifier '{specifier}' {why}")));
+    if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+        return wrong("must start with './' or '../'");
+    }
+    if specifier.chars().any(|c| matches!(c, '\\' | ':' | '\0') || c.is_control()) {
+        return wrong("must not contain \\, : or control characters");
+    }
+    let names: Vec<&str> = specifier.split('/').collect();
+    let file = names.last().copied().unwrap_or_default();
+    let ext = Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if !(ext.eq_ignore_ascii_case("mjs") || ext.eq_ignore_ascii_case("js")) {
+        return wrong("must name a .mjs or .js file");
+    }
+    Ok(names)
 }
 
 /// The output being built: its UTF-16 text, the line it is on, the units since that line began,
@@ -208,6 +360,32 @@ fn has_parent(p: &str) -> bool {
     p.split(['/', '\\']).any(|name| name == "..")
 }
 
+/// The paths `value` can name in a `File`'s URI notation, as `File.parent` and `File.fullName` give
+/// them, other than `value` as written: on a platform that reads drive letters (`windows`), `/c/…`
+/// is the drive path `C:/…`, and on every platform `%20` and the other escapes are decoded. Only a
+/// path that starts with one `/` has them; `$.evalFile` tries them after `value` as written
+/// misses. A `//host/share` path, and a form with a `..` name, is left out.
+pub fn uri_forms(value: &str, windows: bool) -> Vec<String> {
+    if !value.starts_with('/') || value.starts_with("//") {
+        return Vec::new();
+    }
+    let drive = value.strip_prefix('/').filter(|_| windows && !value.starts_with("//")).and_then(|rest| {
+        let (first, after) = rest.split_once('/').unwrap_or((rest, ""));
+        let letter = first.as_bytes();
+        (letter.len() == 1 && letter[0].is_ascii_alphabetic()).then(|| format!("{}:/{after}", letter[0].to_ascii_uppercase() as char))
+    });
+    let mut forms = Vec::new();
+    for form in drive.iter().map(String::as_str).chain(drive.is_none().then_some(value)) {
+        let decoded = crate::script::files::decode(form);
+        for f in [decoded.as_str(), form] {
+            if f != value && !has_parent(f) && !(windows && f.replace('\\', "/").starts_with("//")) && !forms.iter().any(|g| g == f) {
+                forms.push(f.to_string());
+            }
+        }
+    }
+    forms
+}
+
 /// A real path as people read it.
 fn display(path: &Path) -> Arc<str> {
     Arc::from(crate::cmd::findfiles::plain(path.to_path_buf()).to_string_lossy().as_ref())
@@ -215,12 +393,14 @@ fn display(path: &Path) -> Arc<str> {
 
 impl Files {
     /// The files of a run of the script at `path` (`None` for a script given as text), with the
-    /// `JSINCLUDE` folders `jsinclude`.
-    pub(crate) fn new(path: Option<&str>, jsinclude: Vec<PathBuf>) -> Self {
-        let real = path.and_then(|p| std::fs::canonicalize(p).ok());
+    /// `JSINCLUDE` folders `jsinclude`. `checked` is the script's real path when the read of its text
+    /// found it, which the run's folder then comes from; without it, `path` is looked up.
+    pub(crate) fn new(path: Option<&str>, checked: Option<PathBuf>, jsinclude: Vec<PathBuf>) -> Self {
+        let scope_of_checked = checked.as_deref().and_then(Path::parent).map(|d| ScriptScope::of_real_folder(d.to_path_buf()));
+        let real = checked.or_else(|| path.and_then(|p| std::fs::canonicalize(p).ok()));
         let dir = real.as_deref().and_then(folder_of);
         Self {
-            scope: dir.as_deref().map(ScriptScope::of_folder).unwrap_or_default(),
+            scope: scope_of_checked.or_else(|| dir.as_deref().map(ScriptScope::of_folder)).unwrap_or_default(),
             jsinclude,
             include_path: Vec::new(),
             files: 0,
@@ -229,7 +409,95 @@ impl Files {
             chain: real.into_iter().collect(),
             levels: 0,
             frames: vec![Frame { shown: Arc::from(path.unwrap_or_default()), dir }],
+            es2015: es2015_script(path),
+            module_dirs: HashMap::new(),
+            module_paths: HashMap::new(),
+            entry_key: None,
         }
+    }
+
+    /// Makes the run's files read ECMAScript 2015, as a module run given as text does.
+    pub(crate) fn read_es2015(&mut self) {
+        self.es2015 = true;
+    }
+
+    /// The module `text`, the script's own, as a source of one file. → its key and the source.
+    pub(crate) fn module_entry(&mut self, text: &str) -> Result<(String, Expanded), Failure> {
+        self.bytes = self.bytes.saturating_add(text.len());
+        let shown = self.frames.first().map(|f| f.shown.clone()).unwrap_or_else(|| Arc::from(""));
+        let key = self.chain.first().map(|real| module_key(real)).unwrap_or_default();
+        self.module_dirs.insert(key.clone(), Vec::new());
+        self.entry_key = Some(key.clone());
+        let map = SourceMap { files: vec![shown], segments: vec![Segment { out_line: 1, file: 0, line: 1, shift: 0 }] };
+        Ok((key, Expanded { source: text.to_string(), map, name: None, strict: None, engine: None }))
+    }
+
+    /// The module `specifier` names for the module `referrer` (a key [`Files::module_entry`] or
+    /// this function gave). → the module's key, with its text and source map the first time the
+    /// run reads it.
+    pub(crate) fn module(&mut self, referrer: &str, specifier: &str) -> Result<(String, Option<(String, SourceMap)>), LoadError> {
+        let names = specifier_names(specifier)?;
+        let mut path = self.module_dirs.get(referrer).cloned().ok_or_else(|| LoadError::Other(format!("module not found: '{referrer}'")))?;
+        for name in names {
+            match name {
+                "" | "." => {}
+                ".." => {
+                    if path.pop().is_none() {
+                        return Err(LoadError::Other(format!("module path leads out of the script's folder: '{specifier}'")));
+                    }
+                }
+                name => path.push(name.to_string()),
+            }
+        }
+        let relative = path.join("/");
+        if let Some(key) = self.module_paths.get(&relative) {
+            return Ok((key.clone(), None));
+        }
+        let root =
+            self.frames.first().and_then(|f| f.dir.clone()).ok_or_else(|| LoadError::Other(format!("script file read refused: {specifier}")))?;
+        self.probes += 1;
+        if self.probes > MAX_PROBES {
+            return Err(LoadError::Range(format!("module search limit ({MAX_PROBES} paths) reached")));
+        }
+        let candidate = path.iter().fold(root.clone(), |p, name| p.join(name));
+        // Another path to a module already read gives that module: the file is not read again, and
+        // its text is not counted again.
+        let loaded = &self.module_dirs;
+        let read = self.scope.read_unless(&candidate, crate::script::MAX_SOURCE_BYTES, |real| loaded.contains_key(&module_key(real)));
+        let (real, bytes) = match read {
+            Ok(found) => found,
+            Err(ScriptRead::Missing) => return Err(LoadError::Other(format!("module file not found: {specifier}"))),
+            Err(ScriptRead::Refused) => return Err(LoadError::Other(format!("script file read refused: {specifier}"))),
+            Err(ScriptRead::TooLarge) => return Err(LoadError::Range(format!("script file is too large: {specifier}"))),
+            Err(ScriptRead::Failed(e)) => return Err(LoadError::Other(format!("cannot read script file {specifier}: {e}"))),
+        };
+        let key = module_key(&real);
+        let Some(bytes) = bytes else {
+            self.module_paths.insert(relative, key.clone());
+            return Ok((key, None));
+        };
+        if self.bytes.saturating_add(bytes.len()) > MAX_TOTAL_BYTES {
+            return Err(LoadError::Range("script source limit reached (32 MiB)".to_string()));
+        }
+        if self.files >= MAX_FILES {
+            return Err(LoadError::Range(format!("module file limit ({MAX_FILES}) reached")));
+        }
+        let text = decode(&bytes, specifier).map_err(LoadError::Other)?;
+        self.bytes += bytes.len();
+        self.files += 1;
+        self.module_paths.insert(relative, key.clone());
+        // The module's relative imports start from the folder the file is in, whichever path to it
+        // was read first; the path as written stands in when that folder is not below the script's.
+        path.pop();
+        let dir = folder_of(&real).and_then(|d| names_below(&root, &d)).unwrap_or(path);
+        self.module_dirs.insert(key.clone(), dir);
+        let map = SourceMap { files: vec![display(&real)], segments: vec![Segment { out_line: 1, file: 0, line: 1, shift: 0 }] };
+        Ok((key, Some((text, map))))
+    }
+
+    /// The options a file of this run is parsed with, preprocessor lines aside.
+    pub(crate) fn options(&self) -> Options {
+        Options { max_source_units: MAX_TOTAL_BYTES, es2015: self.es2015, es2017: self.es2015, e4x: true, ..Options::default() }
     }
 
     /// The `JSINCLUDE` folders of this process: absolute folders separated by `;`.
@@ -241,7 +509,8 @@ impl Files {
         std::env::var("JSINCLUDE").map(|v| v.split(';').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()).unwrap_or_default()
     }
 
-    /// The file being run now, as `$.fileName` gives it (empty for a script given as text).
+    /// The file being run now: the script, or the file `$.evalFile` is running (empty for a script
+    /// given as text). `$.fileName` gives it to code that `eval` or `Function` compiled.
     pub(crate) fn file_name(&self) -> String {
         self.frames.last().map(|f| f.shown.to_string()).unwrap_or_default()
     }
@@ -249,6 +518,11 @@ impl Files {
     /// The `#includepath` list, as `$.includePath` gives it.
     pub(crate) fn include_path(&self) -> String {
         self.include_path.join(";")
+    }
+
+    /// The folders the run's own files are read from.
+    pub(crate) fn scope(&self) -> &ScriptScope {
+        &self.scope
     }
 
     /// The script's own text, `text`, with its preprocessor lines read.
@@ -259,12 +533,26 @@ impl Files {
         self.expand(shown, dir, text, true)
     }
 
-    /// The file `path` names for `$.evalFile`, relative to the file being run now, read and with its
-    /// preprocessor lines read. It becomes the file being run until [`Files::end_eval`].
-    pub(crate) fn eval_file(&mut self, path: &str) -> Result<Expanded, Failure> {
+    /// The folder of the module `key` ([`Files::module`] gave it), from the script's folder.
+    pub(crate) fn module_dir(&self, key: &str) -> Option<PathBuf> {
+        let names = self.module_dirs.get(key)?;
+        let root = self.frames.first().and_then(|f| f.dir.clone())?;
+        Some(names.iter().fold(root, |p, name| p.join(name)))
+    }
+
+    /// The script's folder when the run is a module run ([`Files::module_entry`] read the script),
+    /// or `None` for a script run.
+    pub(crate) fn entry_module_dir(&self) -> Option<PathBuf> {
+        self.module_dir(self.entry_key.as_deref()?)
+    }
+
+    /// The file `path` names for `$.evalFile`, relative to the file being run now, or to the folder
+    /// `module_dir` when a module's code calls it, read and with its preprocessor lines read. It
+    /// becomes the file being run until [`Files::end_eval`].
+    pub(crate) fn eval_file(&mut self, path: &str, module_dir: Option<PathBuf>) -> Result<Expanded, Failure> {
         let current = self.frames.last().map(|f| f.shown.clone()).unwrap_or_else(|| Arc::from(""));
         let fail = |kind, message: String| Failure { kind, message, index: 0, file: current.clone(), line: 0, column: 0 };
-        let dir = self.frames.last().and_then(|f| f.dir.clone());
+        let dir = module_dir.or_else(|| self.frames.last().and_then(|f| f.dir.clone()));
         let (real, bytes) = self.open(path, dir.as_deref(), false).map_err(|(kind, message)| fail(kind, message))?;
         let text = self.admit(&real, bytes, path).map_err(|(kind, message)| fail(kind, message))?;
         let shown = display(&real);
@@ -314,13 +602,18 @@ impl Files {
         let refused = || (FailKind::Error, format!("script file read refused: {value}"));
         // A script given as text has no folder, and so no file it may read.
         let Some(dir) = dir.filter(|_| !has_parent(value)) else { return Err(refused()) };
-        // Each candidate, and whether the scope's refusal passes it over.
-        let mut candidates: Vec<(Option<PathBuf>, bool)> = vec![(Some(dir.join(path)), false)];
+        // Each candidate, and whether the scope's refusal passes it over. The path as written comes
+        // first; for `$.evalFile` only, when it misses, fails or is refused, the forms of a path in
+        // URI notation are tried, and when none of them is read either, the error of the path as written stands.
+        let forms = if search { Vec::new() } else { uri_forms(value, cfg!(windows)) };
+        let mut literal_error = None;
+        let mut candidates: Vec<(Option<PathBuf>, bool)> = vec![(Some(dir.join(path)), !forms.is_empty())];
+        candidates.extend(forms.into_iter().map(|f| (Some(dir.join(f)), true)));
         if search && !path.is_absolute() {
             candidates.extend(self.include_path.iter().map(|p| ((!has_parent(p)).then(|| dir.join(p).join(path)), false)));
             candidates.extend(self.jsinclude.iter().filter(|p| p.is_absolute()).map(|p| (Some(p.join(path)), true)));
         }
-        for (candidate, passed_over_when_refused) in candidates {
+        for (i, (candidate, passed_over_when_refused)) in candidates.into_iter().enumerate() {
             let Some(candidate) = candidate else { return Err(refused()) };
             self.probes += 1;
             if self.probes > MAX_PROBES {
@@ -329,11 +622,21 @@ impl Files {
             match self.scope.read(&candidate, crate::script::MAX_SOURCE_BYTES) {
                 Ok(found) => return Ok(found),
                 Err(ScriptRead::Missing) => {}
-                Err(ScriptRead::Refused) if passed_over_when_refused => {}
+                Err(ScriptRead::Refused) if passed_over_when_refused => {
+                    if i == 0 {
+                        literal_error = Some(refused());
+                    }
+                }
                 Err(ScriptRead::Refused) => return Err(refused()),
                 Err(ScriptRead::TooLarge) => return Err((FailKind::Limit, format!("script file is too large: {value}"))),
+                Err(ScriptRead::Failed(e)) if i == 0 && passed_over_when_refused => {
+                    literal_error = Some((FailKind::Error, format!("cannot read script file {value}: {e}")));
+                }
                 Err(ScriptRead::Failed(e)) => return Err((FailKind::Error, format!("cannot read script file {value}: {e}"))),
             }
+        }
+        if let Some(error) = literal_error {
+            return Err(error);
         }
         Err((FailKind::Error, format!("include file not found: {value}")))
     }
@@ -342,8 +645,8 @@ impl Files {
     /// its `#script` line names the run.
     fn expand(&mut self, shown: Arc<str>, dir: Option<PathBuf>, text: &str, script: bool) -> Result<Expanded, Failure> {
         let mut out = Out { units: Vec::with_capacity(text.len()), line: 1, column: 0, after_cr: false, map: SourceMap::default(), strict: None };
-        let mut name = None;
-        self.file(&mut out, shown, dir.as_deref(), text, script, &mut name)?;
+        let mut named = Named::default();
+        self.file(&mut out, shown, dir.as_deref(), text, script, &mut named)?;
         let source = String::from_utf16(&out.units).map_err(|_| Failure {
             kind: FailKind::Syntax,
             message: "the script is not valid text".into(),
@@ -352,20 +655,12 @@ impl Files {
             line: 0,
             column: 0,
         })?;
-        Ok(Expanded { source, map: out.map, name, strict: out.strict })
+        Ok(Expanded { source, map: out.map, name: named.name, strict: out.strict, engine: named.engine })
     }
 
     /// Adds file `shown` (in folder `dir`, with text `text`) to `out`, its included files in place
     /// of their lines.
-    fn file(
-        &mut self,
-        out: &mut Out,
-        shown: Arc<str>,
-        dir: Option<&Path>,
-        text: &str,
-        script: bool,
-        name: &mut Option<String>,
-    ) -> Result<(), Failure> {
+    fn file(&mut self, out: &mut Out, shown: Arc<str>, dir: Option<&Path>, text: &str, script: bool, named: &mut Named) -> Result<(), Failure> {
         let index = out.map.files.len();
         out.map.files.push(shown.clone());
         let units: Vec<u16> = text.encode_utf16().collect();
@@ -376,7 +671,7 @@ impl Files {
             return Ok(());
         }
         let fail = |kind, message: String, line, column| Failure { kind, message, index, file: shown.clone(), line, column };
-        let options = Options { preprocessor_lines: true, max_source_units: MAX_TOTAL_BYTES, ..Options::default() };
+        let options = Options { preprocessor_lines: true, ..self.options() };
         let program = vectorcraft_js::parse_utf16(&units, &options).map_err(|e| fail(FailKind::Syntax, e.message, e.line, e.column))?;
         let mut cursor = 0usize;
         for d in &program.directives {
@@ -385,7 +680,11 @@ impl Files {
                 units.get(..start).and_then(|u| u.iter().rposition(|&c| matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029))).map_or(0, |i| i + 1);
             let column = u32::try_from(start - line_start + 1).unwrap_or(u32::MAX);
             let at = |kind, message: String| fail(kind, message, d.line, column);
-            out.emit(units.get(cursor..start).unwrap_or_default());
+            let before = units.get(cursor..start).unwrap_or_default();
+            if !named.code_seen && !only_blanks_and_comments(before) {
+                named.code_seen = true;
+            }
+            out.emit(before);
             cursor = end;
             let label = format!("{}{}", d.form, d.name);
             if d.value.len() > MAX_VALUE_BYTES {
@@ -397,11 +696,12 @@ impl Files {
                     if value.is_empty() {
                         return Err(at(FailKind::Syntax, format!("{label} needs a file name")));
                     }
+                    named.code_seen = true;
                     let (real, bytes) = self.open(value, dir, true).map_err(|(kind, message)| at(kind, message))?;
                     let included = self.admit(&real, bytes, value).map_err(|(kind, message)| at(kind, message))?;
                     self.chain.push(real.clone());
                     self.levels += 1;
-                    let r = self.file(out, display(&real), folder_of(&real).as_deref(), &included, false, name);
+                    let r = self.file(out, display(&real), folder_of(&real).as_deref(), &included, false, named);
                     self.chain.pop();
                     self.levels -= 1;
                     r?;
@@ -416,7 +716,7 @@ impl Files {
                         return Err(at(FailKind::Syntax, format!("{label} needs a name")));
                     }
                     if script && index == 0 {
-                        *name = Some(value.to_string());
+                        named.name = Some(value.to_string());
                     }
                 }
                 Some(DirectiveName::Target) => {
@@ -429,7 +729,19 @@ impl Files {
                     "on" => out.strict = Some(true),
                     _ => return Err(at(FailKind::Syntax, format!("{label} takes on or off"))),
                 },
-                Some(DirectiveName::TargetEngine) => return Err(at(FailKind::Syntax, format!("unsupported script directive: {label}"))),
+                Some(DirectiveName::TargetEngine) => {
+                    if !script || index > 0 {
+                        return Err(at(FailKind::Syntax, format!("{label} may only be in the script itself, not in a file it runs")));
+                    }
+                    if named.engine.is_some() {
+                        return Err(at(FailKind::Syntax, format!("the script has more than one {label} line")));
+                    }
+                    if named.code_seen {
+                        return Err(at(FailKind::Syntax, format!("{label} must come before the script's code and #include lines")));
+                    }
+                    let engine = engine_name(&d.value).map_err(|why| at(FailKind::Syntax, format!("{label} {why}")))?;
+                    named.engine = Some((engine, d.line, column));
+                }
                 None if d.name.eq_ignore_ascii_case("engine") => {
                     return Err(at(FailKind::Syntax, format!("unsupported script directive: {label}")));
                 }

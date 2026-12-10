@@ -1,4 +1,4 @@
-use super::{Affine, AppearanceItem, Arc, BezPath, Document, Node, NodeKind, StrokeLayer, brush_fx, effects};
+use super::{Affine, AppearanceItem, Arc, Document, Node, NodeKind, Rect, StrokeLayer, brush_fx, effects};
 
 /// Most pixels from the origin that a shape handed to the rasterizer may reach, or a stroke be
 /// wide. A document's art stays within 4 million points, 2.6 billion pixels at the closest zoom.
@@ -6,10 +6,11 @@ use super::{Affine, AppearanceItem, Arc, BezPath, Document, Node, NodeKind, Stro
 /// for more memory than there is, either of which ends the app: it is left undrawn.
 const MAX_DEVICE: f64 = 1e10;
 
-/// Can shape `bp` of `n` be drawn through `view`: its control points (finite) within
-/// [`MAX_DEVICE`] pixels, and its visible strokes no wider?
-pub(crate) fn drawable(bp: &BezPath, view: Affine, n: &Node) -> bool {
-    let b = view.transform_rect_bbox(bp.control_box());
+/// Can a shape of `n` whose control points have the box `control` (`BezPath::control_box`) be
+/// drawn through `view`: its control points (finite) within [`MAX_DEVICE`] pixels, and its visible
+/// strokes no wider?
+pub(crate) fn drawable(control: Rect, view: Affine, n: &Node) -> bool {
+    let b = view.transform_rect_bbox(control);
     let scale = view.determinant().abs().sqrt();
     let widest = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st.width) } else { None }).fold(0.0, f64::max);
     [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_DEVICE) && (widest * scale).is_finite() && widest * scale <= MAX_DEVICE
@@ -99,6 +100,15 @@ pub(crate) fn holds_type(n: &Node) -> bool {
     holds
 }
 
+/// Does `n` hold a placed document, in it or in the opacity masks of the objects in it?
+pub(crate) fn holds_placed_document(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| {
+        holds |= matches!(c.kind, NodeKind::PlacedDocument(_)) || c.extras().mask.as_ref().is_some_and(|m| holds_placed_document(&m.art))
+    });
+    holds
+}
+
 /// Is `n` a symbol instance, or does it hold one? Its cull bounds measure the instance by its
 /// symbol's art.
 pub(crate) fn holds_instance(n: &Node) -> bool {
@@ -108,10 +118,10 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
 }
 
 /// Is `a` left out of a frame `doc` draws with `opts`, before any culling: hidden, a template or
-/// guide the view hides, drawn hidden, or the instance its symbol is being edited from?
+/// guide the view hides, a ruler guide (the canvas draws those), drawn hidden, or the instance its
+/// symbol is being edited from?
 pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Document, a: &Node) -> bool {
-    let view_item = (opts.skip_templates || opts.hide_templates) && matches!(a.kind, NodeKind::Layer { template: true, .. })
-        || (opts.skip_templates || opts.hide_guides) && matches!(a.kind, NodeKind::Path { guide: true, .. });
+    let view_item = a.is_ruler_guide() || a.hidden_by_view(opts.skip_templates || opts.hide_templates, opts.skip_templates || opts.hide_guides);
     !a.visible || view_item || opts.hidden.contains(&a.id) || edited_instance(opts, doc, a.id)
 }
 
@@ -144,12 +154,34 @@ pub(crate) fn holds_plugin_effect(n: &Node) -> bool {
 
 /// Does `doc` draw a plug-in effect, so that installing or removing a plug-in
 /// ([`effects::plugin_revision`]) can change how it draws? It does when an object in its layers, in
-/// the art of its symbols or patterns, or in the art of its brushes holds one ([`holds_plugin_effect`]).
+/// the art of its symbols or patterns, or in the art of its brushes holds one ([`holds_plugin_effect`])
+/// or holds a placed document ([`holds_placed_document`]), whose file's art can have one.
 pub fn draws_plugin_effects(doc: &Document) -> bool {
+    any_art(doc, |a| holds_plugin_effect(a) || holds_placed_document(a))
+}
+
+/// Does `doc` draw type, so that a change of the fonts or the hyphenation exceptions
+/// ([`vectorcraft_text::layout_inputs`]) can change how it draws? It does when an object in its
+/// layers, in the art of its symbols or patterns, or in the art of its brushes holds type
+/// ([`holds_type`]) or holds a placed document, whose file's art can hold type.
+pub(crate) fn draws_type(doc: &Document) -> bool {
+    any_art(doc, |a| holds_type(a) || holds_placed_document(a))
+}
+
+/// Does `doc` show a placed document ([`holds_placed_document`]), in its layers, in the art of its
+/// symbols or patterns, or in the art of its brushes? Such a document draws its file's art, which
+/// can have plug-in effects and type.
+pub fn draws_placed_documents(doc: &Document) -> bool {
+    any_art(doc, holds_placed_document)
+}
+
+/// Is `holds` true of an object in `doc`'s layers, in the art of its symbols or patterns, or in the
+/// art of its brushes?
+fn any_art(doc: &Document, holds: impl Fn(&Node) -> bool) -> bool {
     let symbols = doc.symbols.iter().map(|s| &s.art);
     let patterns = doc.patterns.iter().flat_map(|p| &p.art);
-    doc.layers.iter().chain(symbols).chain(patterns).any(|a| holds_plugin_effect(a))
-        || vectorcraft_brush::library(doc).iter().any(|b| b.art().into_iter().any(holds_plugin_effect))
+    doc.layers.iter().chain(symbols).chain(patterns).any(|a| holds(a))
+        || vectorcraft_brush::library(doc).iter().any(|b| b.art().into_iter().any(&holds))
 }
 
 /// A symbol instance's stain ([`vectorcraft_brush::stain`]) as bits for a cache key: its color

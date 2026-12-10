@@ -4,9 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::{PathData, Point, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{AnchorRef, Document, NodeId, NodeKind};
-use vectorcraft_geom::{PathData, Point, Vec2};
 use vectorcraft_pathops::addons::pathtools as pt;
 use vectorcraft_tools::addons::shared_edge::{DIAMETER, DIAMETER_RANGE, ID};
 

@@ -1,4 +1,10 @@
-use super::{Affine, Arc, BezPath, Node, Rect, Shape, TextObject, lru};
+use super::{Affine, Arc, BezPath, Node, Rect, Shape, TextObject, kurbo, lru};
+use craft_geom::{FillRule, PathData};
+use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::OnceLock;
+
+type GlyphOutline = (Range<usize>, BezPath);
 
 /// The whole text's glyph outlines as one path, and which of them each run draws.
 pub(crate) struct TextGeom {
@@ -6,6 +12,9 @@ pub(crate) struct TextGeom {
     /// Spans of `all`'s elements drawn by a run, in order: (run, start, end). Outlines of runs
     /// the text doesn't have are in `all` only.
     spans: Vec<(usize, usize, usize)>,
+    /// Glyphs with several contours, indexed in `all`. A stroke may need their outside boundary.
+    stroke_candidates: Vec<Range<usize>>,
+    stroke_outlines: OnceLock<Vec<GlyphOutline>>,
     pub(crate) bounds: Rect,
     /// The boxes of characters whose font is missing (drawn in a substitute), and of glyphs the
     /// font lacks (drawn from a fallback font): Highlight Substituted Fonts and Highlight
@@ -43,6 +52,55 @@ impl TextGeom {
             p.extend(els.get(start..end).unwrap_or_default().iter().copied());
         }
         std::borrow::Cow::Owned(p)
+    }
+
+    /// Prepare the normalized outlines before charging a stroked entry to the text cache.
+    pub(crate) fn stroke_outlines(&self) -> &[GlyphOutline] {
+        self.stroke_outlines.get_or_init(|| {
+            let elements = self.all.elements();
+            self.stroke_candidates
+                .iter()
+                .filter_map(|range| {
+                    let glyph = BezPath::from_vec(elements[range.clone()].to_vec());
+                    stroke_boundary(&glyph).map(|boundary| (range.clone(), boundary))
+                })
+                .collect()
+        })
+    }
+
+    /// Keep the actual glyph boundaries for stroke, without joining separate glyphs.
+    pub(crate) fn stroke(&self, run: Option<usize>) -> Cow<'_, BezPath> {
+        let elements = self.all.elements();
+        let outlines = self.stroke_outlines();
+        if outlines.is_empty() {
+            return run.map_or_else(|| Cow::Borrowed(&self.all), |i| self.run(i));
+        }
+        if let Some(i) = run
+            && !self.spans.iter().any(|&(r, start, end)| {
+                r == i && outlines.get(outlines.partition_point(|(glyph, _)| glyph.end <= start)).is_some_and(|(glyph, _)| glyph.end <= end)
+            })
+        {
+            return self.run(i);
+        }
+        let mut path = BezPath::new();
+        let mut append = |range: Range<usize>| {
+            let mut start = range.start;
+            let first = outlines.partition_point(|(glyph, _)| glyph.end <= start);
+            for (glyph, boundary) in outlines[first..].iter().take_while(|(glyph, _)| glyph.end <= range.end) {
+                path.extend(elements[start..glyph.start].iter().copied());
+                path.extend(boundary.iter());
+                start = glyph.end;
+            }
+            path.extend(elements[start..range.end].iter().copied());
+        };
+        if let Some(i) = run {
+            for &(_, start, end) in self.spans.iter().filter(|span| span.0 == i) {
+                append(start..end);
+            }
+        } else {
+            append(0..elements.len());
+        }
+        Cow::Owned(path)
     }
 
     /// The boxes of the glyphs of `t` (the text this geometry is of) that optional OpenType features
@@ -84,10 +142,43 @@ impl TextGeom {
             + self.alternate_candidates.iter().map(|c| size_of::<AlternateCandidate>() + lru::path_bytes(&c.cell)).sum::<usize>()
             + self.alternate_glyphs.get().map_or(0, lru::path_bytes)
             + self.spans.len() * size_of::<(usize, usize, usize)>()
+            + self.stroke_candidates.len() * size_of::<Range<usize>>()
+            + self
+                .stroke_outlines
+                .get()
+                .map_or(0, |glyphs| glyphs.iter().map(|(_, path)| size_of::<GlyphOutline>() + lru::path_bytes(path)).sum::<usize>())
             + self.inlines.len() * size_of::<vectorcraft_text::InlineGlyph>()
             + self.images.len() * size_of::<(usize, Arc<vectorcraft_text::GlyphImage>, Affine)>()
             + self.colours.iter().map(|(_, art)| lru::node_bytes(art)).sum::<usize>()
     }
+}
+
+/// Same-direction contours can overlap inside the ink. Ignore ordinary counters and separated
+/// components before running the Boolean sweep. Keep the exact original if the sweep fails or
+/// yields no boundary. Equal signed areas can still enclose different outlines.
+fn stroke_boundary(glyph: &BezPath) -> Option<BezPath> {
+    let path = PathData::from_bezpath(glyph);
+    if path.subpaths.iter().any(|part| !part.closed) {
+        return None;
+    }
+    let mut contours: Vec<_> = path
+        .subpaths
+        .iter()
+        .map(|part| {
+            let mut curve = BezPath::new();
+            part.to_bezpath_into(&mut curve);
+            (curve.area(), curve.bounding_box())
+        })
+        .collect();
+    contours.sort_unstable_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
+    let overlaps = contours.iter().enumerate().any(|(i, (a, box_a))| {
+        contours[i + 1..].iter().take_while(|(_, box_b)| box_b.x0 < box_a.x1).any(|(b, box_b)| a * b > 0.0 && box_a.intersect(*box_b).area() > 0.0)
+    });
+    if !overlaps {
+        return None;
+    }
+    let boundary = vectorcraft_pathops::try_normalize(&path, FillRule::NonZero).ok()?.to_bezpath();
+    (!boundary.elements().is_empty()).then_some(boundary)
 }
 
 /// OpenType-substituted form: a ligature (several source characters → one glyph) or a glyph whose
@@ -153,11 +244,15 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
     }
     let mut all = BezPath::new();
     let mut spans: Vec<(usize, usize, usize)> = vec![];
+    let mut stroke_candidates = Vec::new();
     // Append `outline` to `all`, drawn by `run` when the text has that run.
     let mut push = |all: &mut BezPath, run: usize, outline: &BezPath| {
         let start = all.elements().len();
         all.extend(outline.iter());
         let end = all.elements().len();
+        if outline.iter().filter(|element| matches!(element, kurbo::PathEl::MoveTo(_))).nth(1).is_some() {
+            stroke_candidates.push(start..end);
+        }
         if run >= t.runs.len() || start == end {
             return;
         }
@@ -166,24 +261,29 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
             _ => spans.push((run, start, end)),
         }
     };
-    // Per run: is its family missing, and the face its glyphs should come from.
+    // Per run: is its family missing, and the face its glyphs should come from. A run drawn in a
+    // font its file carried isn't substituted: its glyphs come from that font.
+    let file = db.file_faces(t);
     let faces: Vec<(bool, Option<u32>)> = t
         .runs
         .iter()
-        .map(|r| match db.resolve(&r.style.font_family, &r.style.font_style) {
+        .enumerate()
+        .map(|(i, r)| match (file.get(i).and_then(Option::as_ref), db.resolve(&r.style.font_family, &r.style.font_style)) {
+            (Some(f), _) => (false, Some(f.id())),
             // The version the type names, when it's installed (see `FontDb::face_version`), at its
             // Variable Font settings (see `FontDb::style_face`).
-            Some((f, m)) => {
+            (None, Some((f, m))) => {
                 let face = db.style_face(&r.style).unwrap_or(f);
                 (m == vectorcraft_text::FontMatch::Missing, Some(face.id()))
             }
-            None => (true, None),
+            (None, None) => (true, None),
         })
         .collect();
     let (mut substituted_fonts, mut substituted_glyphs, mut alternate_candidates) = (BezPath::new(), BezPath::new(), vec![]);
     let plain = t.plain_text();
     let (mut images, mut colours) = (vec![], vec![]);
-    for g in &layout.glyphs {
+    // Glyphs before the start of an open path draw nothing and have no highlight cells.
+    for g in layout.glyphs.iter().filter(|g| !g.off_path) {
         push(&mut all, g.run, &g.outline);
         if let Some((image, xf)) = g.placed_image() {
             images.push((g.run, image.clone(), xf));
@@ -230,6 +330,8 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
     TextGeom {
         all,
         spans,
+        stroke_candidates,
+        stroke_outlines: OnceLock::new(),
         bounds: layout.bounds,
         substituted_fonts,
         substituted_glyphs,
@@ -238,5 +340,46 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         inlines: layout.inlines,
         images,
         colours,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn glyph(rects: [(Rect, bool); 3]) -> BezPath {
+        let mut path = PathData::default();
+        for (rect, reverse) in rects {
+            let mut part = PathData::from_bezpath(&rect.to_path(0.1));
+            if reverse {
+                part.reverse();
+            }
+            path.subpaths.extend(part.subpaths);
+        }
+        path.to_bezpath()
+    }
+
+    #[test]
+    fn equal_signed_area_does_not_keep_interior_edges() {
+        let original =
+            glyph([(Rect::new(0.0, 0.0, 20.0, 20.0), false), (Rect::new(10.0, 0.0, 30.0, 20.0), false), (Rect::new(10.0, 0.0, 20.0, 20.0), true)]);
+        let boundary = stroke_boundary(&original).expect("overlapping contours have a visible exterior");
+        assert!((boundary.area().abs() - original.area().abs()).abs() < 1e-6);
+        assert_eq!(PathData::from_bezpath(&boundary).subpaths.len(), 1);
+        assert_eq!(boundary.bounding_box(), original.bounding_box());
+    }
+
+    #[test]
+    fn stroke_boundary_keeps_counters_and_skips_separated_components() {
+        let outer = (Rect::new(0.0, 0.0, 20.0, 20.0), false);
+        let counter = (Rect::new(2.0, 4.0, 6.0, 12.0), true);
+        let disjoint = glyph([outer, (Rect::new(25.0, 0.0, 30.0, 20.0), false), counter]);
+        assert!(stroke_boundary(&disjoint).is_none());
+
+        let overlapping = glyph([outer, (Rect::new(10.0, 0.0, 30.0, 20.0), false), counter]);
+        let boundary = stroke_boundary(&overlapping).expect("the two exterior contours overlap");
+        assert_eq!(PathData::from_bezpath(&boundary).subpaths.len(), 2);
+        assert_eq!(boundary.winding(kurbo::Point::new(4.0, 8.0)), 0, "the counter stays open");
+        assert_ne!(boundary.winding(kurbo::Point::new(15.0, 8.0)), 0, "the overlap stays filled");
     }
 }

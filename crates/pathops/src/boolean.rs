@@ -9,9 +9,9 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
+use craft_geom::{Anchor, FillRule, PathData, SubPath};
 use kurbo::{BezPath, CubicBez, PathSeg, Point, Shape as _};
 use linesweeper::topology::{ContourIdx, Contours, Topology, WindingNumber};
-use vectorcraft_geom::{Anchor, FillRule, PathData, SubPath};
 
 use crate::PathOpsError;
 use crate::fit::{end_tangent, fit_single, is_straight, sample, start_tangent};
@@ -21,7 +21,9 @@ thread_local! {
     /// The contour passes made over an arrangement on this thread, each of which walks all of it.
     pub(crate) static CONTOUR_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The sweeps [`normalize_bez`] made on this thread.
-    static NORMALIZE_SWEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static NORMALIZE_SWEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The input curves [`exact_merge`] tested on this thread.
+    static EXACT_MERGE_CURVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Default curve-refit tolerance (document points) used to merge split curve pieces back together.
@@ -663,16 +665,17 @@ fn try_merge(run: &[Seg], tidy: &Tidy) -> Option<Seg> {
 }
 
 /// If every piece of `run` lies on one input cubic, return the exact sub-curve spanning the run.
+/// Only the input curves whose bounds hold both ends of the run are tested
+/// ([`Tidy::curves_around`]).
 fn exact_merge(run: &[Seg], tidy: &Tidy) -> Option<CubicBez> {
     use kurbo::{ParamCurve, ParamCurveNearest};
     let a = run[0].c.p0;
     let b = run[run.len() - 1].c.p3;
     let scale = 1.0 + a.x.abs().max(a.y.abs()).max(b.x.abs()).max(b.y.abs());
     let tol = 1e-6 * scale;
-    for (r, c) in &tidy.curves {
-        if !r.contains(a) || !r.contains(b) {
-            continue;
-        }
+    for c in tidy.curves_around(a, b) {
+        #[cfg(test)]
+        EXACT_MERGE_CURVES.with(|n| n.set(n.get() + 1));
         let na = c.nearest(a, 1e-12);
         let nb = c.nearest(b, 1e-12);
         if na.distance_sq.sqrt() > tol || nb.distance_sq.sqrt() > tol {
@@ -1367,6 +1370,29 @@ mod tests {
     }
 
     #[test]
+    fn rejoining_a_split_curve_tests_only_the_curves_around_it() {
+        // A row of 1,000 short curves; one of them is cut in three, as the sweep cuts a curve.
+        let mut row = BezPath::new();
+        row.move_to((0.0, 0.0));
+        for k in 0..1000 {
+            let x = f64::from(k);
+            row.curve_to((x + 0.3, 1.0), (x + 0.7, 1.0), (x + 1.0, 0.0));
+        }
+        let tidy = Tidy::keeping(DEFAULT_PRECISION, [&row]);
+        let c = CubicBez::new((500.0, 0.0), (500.3, 1.0), (500.7, 1.0), (501.0, 0.0));
+        let pieces: Vec<Seg> = [0.0..0.3, 0.3..0.6, 0.6..1.0].into_iter().map(|t| Seg { c: c.subsegment(t), line: false }).collect();
+        EXACT_MERGE_CURVES.with(|n| n.set(0));
+        let merged = tidy_segments(pieces, false, &tidy);
+        let tested = EXACT_MERGE_CURVES.with(std::cell::Cell::get);
+        assert_eq!(merged.len(), 1);
+        for (got, want) in [(merged[0].c.p1, c.p1), (merged[0].c.p2, c.p2)] {
+            assert!(got.distance(want) < 1e-9, "{got:?} {want:?}");
+        }
+        // Each merge attempt tests the curves whose bounds hold both ends of the run, not all 1,000.
+        assert!(tested <= 4, "{tested} curves tested");
+    }
+
+    #[test]
     fn arrangement_new_budgeted_fails_on_complexity_and_open_paths() {
         let mut bp = BezPath::new();
         for i in 0..100 {
@@ -1384,11 +1410,8 @@ mod tests {
     }
 
     fn square(x: f64, y: f64, size: f64) -> PathData {
-        PathData::single(vectorcraft_geom::SubPath::new(
-            [(x, y), (x + size, y), (x + size, y + size), (x, y + size)]
-                .iter()
-                .map(|&(x, y)| vectorcraft_geom::Anchor::corner(Point::new(x, y)))
-                .collect(),
+        PathData::single(craft_geom::SubPath::new(
+            [(x, y), (x + size, y), (x + size, y + size), (x, y + size)].iter().map(|&(x, y)| craft_geom::Anchor::corner(Point::new(x, y))).collect(),
             true,
         ))
     }
@@ -1446,8 +1469,10 @@ mod tests {
         assert_eq!(try_area(&square(1e14, 1e14, 100.0), FillRule::NonZero), Err(PathOpsError::Degenerate));
     }
 
-    /// #5478: the sweep of a triangle against an operand that crosses itself gives faces windings
-    /// that don't add up to the operands' areas; resolving the operands first gives ones that do.
+    /// #5478: the sweep of a triangle against an operand that crosses itself gave faces windings
+    /// that didn't add up to the operands' areas. The sweep now gives that input windings that add
+    /// up, and a winding off by one face's worth is still caught. Resolving the operands first
+    /// gives windings that add up as well.
     #[test]
     fn wrong_windings_are_caught_and_resolving_the_operands_fixes_them() {
         let poly = |pts: &[(f64, f64)]| {
@@ -1461,7 +1486,9 @@ mod tests {
         let a = poly(&[(3.0, 1.0), (3.0, 3.0), (0.0, 1.0)]);
         let b = poly(&[(3.0, 0.0), (0.0, 2.0), (3.0, 2.0), (0.0, 0.0), (0.0, 1.0)]);
         let arr = Arrangement::new(vec![(a.clone(), FillRule::NonZero), (b.clone(), FillRule::NonZero)]).unwrap();
-        assert!(!arrangement_adds_up(&arr, [&a, &b]), "the sweep's windings are off");
+        assert!(arrangement_adds_up(&arr, [&a, &b]));
+        // Every face of the triangle counted twice is off by the triangle's area.
+        assert_eq!(windings_add_up(&arr.top, |w: &Multi| 2 * w.get(0), &a), Some(false));
         let (ra, rb) = (resolved(&a, FillRule::NonZero).unwrap(), resolved(&b, FillRule::NonZero).unwrap());
         let arr = Arrangement::new(vec![(ra.clone(), FillRule::NonZero), (rb.clone(), FillRule::NonZero)]).unwrap();
         assert!(arrangement_adds_up(&arr, [&ra, &rb]));
@@ -1509,13 +1536,13 @@ mod tests {
         let mut pts: Vec<Point> = (0..=n).map(|i| Point::new(i as f64 * 4.0, if i % 2 == 0 { 0.0 } else { -10.0 - (i * 37 % 11) as f64 })).collect();
         pts.push(Point::new(n as f64 * 4.0, 20.0));
         pts.push(Point::new(0.0, 20.0));
-        PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true))
+        PathData::single(craft_geom::SubPath::polyline(&pts, true))
     }
 
     /// A sweep can leave segments within its tolerance apart where a second sweep joins them.
     #[test]
     fn a_lone_input_with_segments_within_the_tolerance_is_swept_again() {
-        use vectorcraft_geom::SubPath;
+        use craft_geom::SubPath;
         let triangles = |gap: f64, lift: f64| {
             PathData::new(vec![
                 SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true),
@@ -1550,7 +1577,7 @@ mod tests {
 
     #[test]
     fn a_lone_part_beside_a_refused_input_keeps_its_union() {
-        use vectorcraft_geom::SubPath;
+        use craft_geom::SubPath;
         let polygon = |pts: &[(f64, f64)]| PathData::single(SubPath::polyline(&pts.iter().map(|p| Point::new(p.0, p.1)).collect::<Vec<_>>(), true));
         let square = polygon(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
         let refused = polygon(&[(f64::NAN, 0.0), (1.0, 1.0), (0.0, 1.0)]);

@@ -1,15 +1,32 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::dialogs;
+use craft::ui::runtime::windows::WindowHost;
+
 use super::{VectorcraftApp, browsable_url};
 
 impl VectorcraftApp {
     /// Open a link in the browser (Help → Discord, website, GitHub…).
     pub fn open_url(&mut self, url: &str) {
-        match self.services.open_url.as_mut() {
-            Some(open) => open(url),
-            None => self.pending_url = Some(url.to_string()),
-        }
+        self.pending_url = Some(url.to_string());
         self.ui.status = format!("Opened {url}");
+        // The next frame's tick opens it: one asked for in a frame needs another.
+        if let Some(ctx) = &self.ui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Open the URL [`Self::open_url`] asked for: a `file:` URL with the host's
+    /// [`Services::open_file_url`](crate::Services::open_file_url) when it has one, any other URL
+    /// (and a `file:` URL without that service) as egui's `OpenUrl` in a new tab.
+    pub(crate) fn open_pending_url(&mut self, ctx: &egui::Context, url: String) {
+        let file = url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
+        if file && let Some(open) = self.services.open_file_url.as_mut() {
+            if let Err(error) = open(&url) {
+                log::warn!("could not open {url:?}: {error}");
+            }
+            return;
+        }
+        ctx.open_url(egui::OpenUrl::new_tab(url));
     }
 
     /// Open `url`, which came from a document (an object's URL attribute), in the browser:
@@ -30,10 +47,17 @@ impl VectorcraftApp {
         Ok(())
     }
 
-    /// Did automation send what is being handled now: a control or MCP request, or a frame of
-    /// synthetic input?
+    /// Did automation send what is being handled now: a control or MCP request, or a pass that
+    /// carries injected input?
     pub(crate) fn automation_is_acting(&self) -> bool {
-        self.ui.answering_control || self.synthetic_frame
+        self.ui.answering_control || self.ui_ctx.as_ref().is_some_and(|ctx| WindowHost::of(ctx).injected_pass())
+    }
+
+    /// Did automation ask for what is being handled now: [`Self::automation_is_acting`], or the
+    /// answer of a file dialog that automation opened ([`crate::file_asks::as_automated`]), even when a
+    /// person picked the file in it?
+    pub(crate) fn automation_asked(&self) -> bool {
+        self.automation_is_acting() || self.file_asks.automated()
     }
 
     /// Run a Help link command and open the URL it returns.
@@ -79,13 +103,15 @@ impl VectorcraftApp {
         let focused = ctx.input(|i| i.focused);
         let was_focused: bool = ctx.data(|d| d.get_temp(focus_key)).unwrap_or(focused);
         ctx.data_mut(|d| d.insert_temp(focus_key, focused));
-        if self.ui.dialog.is_some() || self.session.active().is_none() {
+        if self.any_dialog_open() || self.session.active().is_none() {
             return;
         }
         let last: f64 = ctx.data(|d| d.get_temp(last_key)).unwrap_or(f64::NEG_INFINITY);
         // The active document as the last look saw it: its uid and revision.
         let (seen_key, doc) = (egui::Id::unique("linkWatch.seen"), self.session.active().map(|d| (d.uid, d.revision)));
-        if now - last >= 2.0 || (focused && !was_focused) {
+        // View › Show Missing Links just turned on: its first scan runs on the worker now, and
+        // the canvas repaints from the result (the toggle itself never reads files).
+        if now - last >= 2.0 || (focused && !was_focused) || self.session.missing_link_scan_due() {
             // Walking the document's links costs a pass over it: only when a look is due.
             // `start_link_scan` starts none for a document without links, which then doesn't
             // wake the app for looks of its own (any frame still looks once one is due).
@@ -108,5 +134,67 @@ impl VectorcraftApp {
             // never acted on.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((last + 2.0 - now).clamp(0.0, 2.0)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VectorcraftApp;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// An app whose host opens `file:` URLs by recording them in the returned list.
+    fn app_opening_files() -> (VectorcraftApp, Rc<RefCell<Vec<String>>>) {
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&opened);
+        let services = crate::Services {
+            open_file_url: Some(Box::new(move |url: &str| {
+                seen.borrow_mut().push(url.to_owned());
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        (VectorcraftApp::new(vectorcraft_engine::Session::new(), services), opened)
+    }
+
+    /// The URLs the next frame of `app` asked egui to open.
+    fn opened_in_frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.tick(ui.ctx()));
+        out.textures_delta.clear();
+        out.platform_output
+            .commands
+            .into_iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A file the app wrote opens through the host once, outside egui's links, which the UI
+    /// runtime's link opener would drop; a web link still goes to egui.
+    #[test]
+    fn a_written_file_opens_through_the_host_and_a_web_link_through_egui() {
+        let (mut app, files) = app_opening_files();
+        let ctx = crate::testing::ui_context();
+
+        app.open_url("FILE:///tmp/out.pdf");
+        assert!(opened_in_frame(&mut app, &ctx).is_empty(), "the file URL is not handed to egui");
+        assert_eq!(*files.borrow(), ["FILE:///tmp/out.pdf"], "the host opens the file URL");
+        assert!(opened_in_frame(&mut app, &ctx).is_empty());
+        assert_eq!(files.borrow().len(), 1, "a frame without a request opens nothing again");
+
+        app.open_link("help.discord");
+        assert_eq!(opened_in_frame(&mut app, &ctx), ["https://discord.gg/artcraft"]);
+        assert_eq!(files.borrow().len(), 1, "a web link does not reach the file opener");
+    }
+
+    /// Without the host's file opener (the web build), a `file:` URL goes to egui as before.
+    #[test]
+    fn without_a_file_opener_a_file_url_goes_to_egui() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.open_url("file:///tmp/out.svg");
+        assert_eq!(opened_in_frame(&mut app, &ctx), ["file:///tmp/out.svg"]);
     }
 }

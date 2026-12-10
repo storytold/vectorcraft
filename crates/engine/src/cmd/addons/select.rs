@@ -1,21 +1,24 @@
 //! Selection Tools (`addon.select.*`), a built-in add-on: Select by Artboards selects the objects
 //! overlapping, fully inside or fully outside one or more chosen artboards (#5525), and Select by
 //! Link Status selects the images and placed documents whose file is linked, embedded, missing or
-//! modified (#5526), saying which ones it had to leave out and why. Its submenu (Object › Plug-ins
-//! › Selection Tools), the Links panel's menu items and the dialogs are the UI's.
+//! modified (#5526), saying which ones it had to leave out and why. Edit Points Only narrows the
+//! selection to the anchor points selected in it, dropping selected segments and objects without
+//! anchor points. Its submenu (Object › Plug-ins › Selection Tools), the Links panel's menu items
+//! and the dialogs are the UI's.
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::{LockedArtboards, Node, NodeId, NodeKind};
-use vectorcraft_geom::Point;
+use vectorcraft_doc::{AnchorRef, LockedArtboards, Node, NodeId, NodeKind};
 
 use super::super::links::{Status, statuses};
+use super::super::panelcmds::listed_artboards;
 use super::super::select::{is_selectable, on_artboard, selectable};
-use super::super::{CommandSpec, bad, checked_ids_param, cmd, has_doc, point_indices, switch_or, text_param};
+use super::super::{CommandSpec, bad, checked_ids_param, cmd, has_doc, switch_or, text_param};
 use crate::{DocState, Result, Session};
 
 /// How Select by Artboards relates an object to the chosen artboards (`relation`).
@@ -33,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select by Artboards",
             ["Object", "Plug-ins", "Selection Tools"],
             None,
-            "{artboards: [index…] (0-based, at least one), relation?: \"overlap\" (default: on at least one of them, as select.allOnArtboard takes it: the bounds overlap the artboard or the centre is on it) | \"inside\" (the bounds lie wholly within one of them, edges included) | \"outside\" (on none of them)} select those objects among the ones Select All takes (in isolation mode, the isolated container's); hidden and locked objects, objects on hidden, locked or template layers and art held by a locked artboard are left out. Bounds are geometric, a symbol instance's measured by its art → {count}",
+            "{artboards: [index…] (0-based whole numbers, at least one), relation?: \"overlap\" (default: on at least one of them, as select.allOnArtboard takes it: the bounds overlap the artboard or the centre is on it) | \"inside\" (the bounds lie wholly within one of them, edges included) | \"outside\" (on none of them)} select those objects among the ones Select All takes (in isolation mode, the isolated container's); hidden and locked objects, objects on hidden, locked or template layers and art held by a locked artboard are left out. Bounds are geometric, a symbol instance's measured by its art → {count}",
             has_doc,
             by_artboards
         ),
@@ -45,6 +48,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{status: \"linked\" (its file found unchanged) | \"embedded\" | \"missing\" | \"modified\" (its file changed since it was read) | [several of them] (at least one), ids?: [object ids] (pick only among these; default: every image and placed document in the layers), add?: false (add to the selection instead of replacing it), zoom?: false (then zoom to the selection: the desktop app runs addon.arrange.zoomSelection when something was selected; elsewhere the result's zoom flag asks the caller to)} select the image objects and placed documents whose link has that status, as links.list reports it. Those that are hidden or locked, inside a hidden or locked object or layer, on a template layer, on a locked artboard while nothing is isolated, or outside the isolated group or layer are left out and listed with the reason. Only the selection changes, not the document → {count (how many it selected), selected: [ids] (in stacking order, bottom first), skipped: [{id, reason: hidden|locked|template|isolation}], zoom?: true}",
             has_doc,
             by_link_status
+        ),
+        cmd!(
+            "addon.select.editPointsOnly",
+            "Edit Points Only",
+            ["Object", "Plug-ins", "Selection Tools"],
+            None,
+            "{segmentEnds?: false (true: the points at the ends of each selected segment stay selected, as anchor points; any non-boolean value, including null, is an error)} narrow the selection to paths and their selected anchor points: a path with selected anchor points keeps them; a path with selected segments drops the segments and keeps its other selected anchor points, and the points at the segments' ends leave the selection unless segmentEnds is true; a path selected whole stays selected whole and still receives object transforms, including stroke and effect scaling when enabled; a group or compound path selected whole gives way to the paths inside it, each selected whole unless it has an explicit anchor pick, leaving out hidden and locked ones, a Shaper Group's original shapes and, while guides are locked, paths made into guides; explicit anchor picks take precedence regardless of selection order; type, images, symbols, meshes and other objects without anchor points, and ruler guides, leave the selection. With nothing selected, or no anchor point left to keep, it is an error that leaves the selection as it was. The command does not add an undo step. In the desktop dialog, a successful preview or OK clears only that dialog's preview error if it is still the current status message → {changed (false when the selection already held only anchor points), count (the paths left selected), points (the anchor points selected on them)}",
+            has_doc,
+            edit_points_only
         ),
     ]
 }
@@ -58,13 +70,12 @@ fn by_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`relation` must be overlap, inside or outside"));
     }
     let listed = p.get("artboards").ok_or_else(|| bad(C, "missing `artboards`"))?;
-    let indices = point_indices(listed).ok_or_else(|| bad(C, "`artboards` must be a list of artboard indices"))?;
-    if indices.is_empty() {
+    if listed.as_array().is_some_and(Vec::is_empty) {
         return Err(bad(C, "choose at least one artboard"));
     }
     let st = s.doc()?;
-    let rects =
-        indices.iter().map(|i| st.doc.artboards.get(*i).map(|a| a.rect)).collect::<Option<Vec<_>>>().ok_or_else(|| bad(C, "no such artboard"))?;
+    let rects: Vec<_> =
+        listed_artboards(&st.doc, listed, "artboards", C)?.into_iter().filter_map(|i| st.doc.artboards.get(i)).map(|a| a.rect).collect();
     let symbols = st.doc.symbol_boxes();
     let ids: Vec<NodeId> = selectable(&st.doc, st.isolation)
         .into_iter()
@@ -192,4 +203,115 @@ fn by_link_status(s: &mut Session, p: &Value) -> Result<Value> {
         out["zoom"] = json!(true);
     }
     Ok(out)
+}
+
+/// The anchor points of `path` that `refs` names, leaving out references to points it does not have.
+fn on_path(path: &PathData, refs: &BTreeSet<AnchorRef>) -> BTreeSet<AnchorRef> {
+    refs.iter().copied().filter(|&(si, ai)| path.subpaths.get(si).is_some_and(|sp| ai < sp.anchors.len())).collect()
+}
+
+/// The points at the ends of the segments `segments` of `path`.
+fn segment_ends(path: &PathData, segments: &BTreeSet<AnchorRef>) -> BTreeSet<AnchorRef> {
+    let mut ends = BTreeSet::new();
+    for &(si, seg) in segments {
+        if let Some(sp) = path.subpaths.get(si) {
+            ends.extend([(si, seg), (si, (seg + 1) % sp.anchors.len().max(1))]);
+        }
+    }
+    ends
+}
+
+/// The paths inside container `n` with at least one anchor point, depth first, through the groups
+/// and compound paths in it: hidden and locked objects (and what they hold), a Shaper Group's
+/// original shapes, and paths made into guides while `guides_locked`, are left out.
+fn paths_inside<'a>(n: &'a Node, guides_locked: bool, out: &mut Vec<&'a Node>) {
+    let originals = usize::from(n.extras().shaper.is_some());
+    for c in n.children().into_iter().flatten().skip(originals) {
+        if !c.visible || c.locked {
+            continue;
+        }
+        match &c.kind {
+            NodeKind::Path { guide: true, .. } if guides_locked => {}
+            NodeKind::Path { path, .. } if path.anchors().next().is_some() => out.push(c),
+            NodeKind::Group { .. } | NodeKind::Compound { .. } => paths_inside(c, guides_locked, out),
+            _ => {}
+        }
+    }
+}
+
+/// `addon.select.editPointsOnly`: narrow the selection to the anchor points selected in it.
+fn edit_points_only(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.select.editPointsOnly";
+    let keep_ends = match p.get("segmentEnds") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad(C, "`segmentEnds` must be true or false"))?,
+    };
+    let guides_locked = s.menu.guides_locked;
+    let st = s.doc()?;
+    let (doc, sel) = (&st.doc, &st.selection);
+    if sel.objects.is_empty() {
+        return Err(bad(C, "select anchor points or segments first"));
+    }
+    // Each path once, in selection order, with its points kept: `None` for all of them.
+    let mut seen = HashSet::new();
+    let explicit: HashSet<NodeId> = sel.objects.iter().copied().filter(|id| sel.anchors.contains_key(id)).collect();
+    let mut kept: Vec<(NodeId, usize, Option<BTreeSet<AnchorRef>>)> = vec![];
+    for id in &sel.objects {
+        let Some(n) = doc.node(*id) else { continue };
+        if !doc.ancestry(*id).is_some_and(|ancestors| ancestors.iter().all(|id| doc.node(*id).is_some_and(|n| n.visible && !n.locked))) {
+            continue;
+        }
+        match &n.kind {
+            NodeKind::Path { path, .. } => {
+                let Some(refs) = sel.anchors.get(id) else {
+                    let count = path.anchors().count();
+                    if count > 0 && seen.insert(*id) {
+                        kept.push((*id, count, None));
+                    }
+                    continue;
+                };
+                let mut picked = on_path(path, refs);
+                if let Some(segments) = sel.segments.get(id)
+                    && !keep_ends
+                {
+                    let ends = segment_ends(path, segments);
+                    picked.retain(|r| !ends.contains(r));
+                }
+                if !picked.is_empty() && seen.insert(*id) {
+                    kept.push((*id, picked.len(), Some(picked)));
+                }
+            }
+            NodeKind::Group { .. } | NodeKind::Compound { .. } => {
+                let mut inside = vec![];
+                paths_inside(n, guides_locked, &mut inside);
+                for c in inside {
+                    if explicit.contains(&c.id) {
+                        continue;
+                    }
+                    if seen.insert(c.id) {
+                        kept.push((c.id, c.path_data().map_or(0, |path| path.anchors().count()), None));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let points: usize = kept.iter().map(|(_, n, _)| n).sum();
+    let objects: Vec<NodeId> = kept.iter().map(|(id, ..)| *id).collect();
+    let anchors: BTreeMap<NodeId, BTreeSet<AnchorRef>> = kept.into_iter().filter_map(|(id, _, set)| Some((id, set?))).collect();
+    if objects.is_empty() {
+        return Err(bad(C, "no anchor points are selected"));
+    }
+    let changed = objects != sel.objects || anchors != sel.anchors || !sel.segments.is_empty() || !sel.guides.is_empty();
+    let count = objects.len();
+    if changed {
+        s.select(|_, sel| {
+            let (key, key_anchor) = (sel.key.filter(|k| objects.contains(k)), sel.key_anchor);
+            sel.set(objects);
+            sel.anchors = anchors;
+            sel.key = key;
+            sel.key_anchor = key_anchor;
+        })?;
+    }
+    Ok(json!({ "changed": changed, "count": count, "points": points }))
 }

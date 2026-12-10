@@ -32,11 +32,18 @@ pub(crate) const FOLDER: &str = "Folder";
 pub(crate) const FILE_READS: &[&str] = &["read", "readch", "readln"];
 pub(crate) const FOLDER_READS: &[&str] = &["getFiles"];
 pub(crate) const FILE_WRITES: &[&str] = &["write", "writeln", "remove", "rename", "copy", "createAlias", "create"];
+/// The properties of a File object whose setting changes the file: its length, and its hidden and
+/// read-only flags.
+pub(crate) const FILE_SETTERS: &[&str] = &["length", "hidden", "readonly"];
 pub(crate) const FILE_DIALOGS: &[&str] = &["openDialog", "saveDialog"];
 pub(crate) const FOLDER_DIALOGS: &[&str] = &["selectDialog"];
 pub(crate) const INSTANCE_DIALOGS: &[&str] = &["openDlg", "saveDlg", "selectDlg"];
+/// The functions of a File object that a Folder object does not have.
+pub(crate) const FILE_ONLY: &[&str] = &["open", "read", "readch", "readln", "write", "writeln", "copy", "createAlias", "openDlg", "saveDlg"];
 pub(crate) const FOLDER_PLACES: &[&str] =
     &["appData", "appPackage", "commonFiles", "current", "desktop", "myDocuments", "startup", "system", "temp", "trash", "userData"];
+/// The `Folder` place a script can assign.
+pub(crate) const FOLDER_CURRENT: &str = "current";
 pub(crate) const EXECUTE: &str = "execute";
 pub(crate) const OPEN: &str = "open";
 /// The open modes that write: write, append and edit.
@@ -69,6 +76,74 @@ pub(crate) const REFLECT: &str = "reflect";
 // The roots of the document model: https://ai-scripting.docsforadobe.dev/jsobjref/Application/
 pub(crate) const DOM_ROOTS: [&str; 4] = ["app", "activeDocument", "documents", "selection"];
 
+// Document methods that write the file they are given, or files in the folder they are given:
+// https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
+// https://www.indesignjs.de/indesignapi/illustrator/Document.html (exportForScreens)
+pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "imageCapture", "saveAs", "exportForScreens"];
+// Application methods that read the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Application/
+pub(crate) const DOM_FILE_READS: &[&str] = &["open"];
+
+// The document method that writes the file its options' `jobOptions.file` names, on the same page.
+// It counts only when a member chain that ends with one of `DOM_DOCUMENTS` calls it.
+pub(crate) const DOM_PRINT: &str = "print";
+
+// The member chains that give a document, whole and as the chains are written (`[]` for an index,
+// `()` for a call): https://ai-scripting.docsforadobe.dev/jsobjref/Application/ (`activeDocument`,
+// `documents`, `open`) and https://ai-scripting.docsforadobe.dev/jsobjref/Documents/ (`add`, `addDocument`,
+// `addDocumentNoUI`, `getByName`). `index` is not on that page; it comes from VectorCraft's own binding of
+// the collection (`crates/engine/src/script/dom.rs`), which returns the document at a position or with a name.
+pub(crate) const DOM_DOCUMENTS: &[&str] = &[
+    "activeDocument",
+    "app.activeDocument",
+    "documents[]",
+    "app.documents[]",
+    "documents.add()",
+    "app.documents.add()",
+    "documents.addDocument()",
+    "app.documents.addDocument()",
+    "documents.addDocumentNoUI()",
+    "app.documents.addDocumentNoUI()",
+    "documents.getByName()",
+    "app.documents.getByName()",
+    "documents.index()",
+    "app.documents.index()",
+    "app.open()",
+];
+
+// Every collection inherits these Object.prototype members (ECMA-262 3rd edition, section 15.2.4).
+pub(crate) const OBJECT_PROTOTYPE_MEMBERS: &[&str] =
+    &["constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"];
+
+// Each collection lists the members a string key names instead of looking up an item.
+// https://ai-scripting.docsforadobe.dev/jsobjref/Documents/ and the corresponding collection
+// pages list these properties and methods.
+pub(crate) const DOM_COLLECTIONS: &[(&str, &[&str])] = &[
+    ("artboards", &["add", "getActiveArtboardIndex", "getByName", "insert", "length", "parent", "remove", "setActiveArtboardIndex", "typename"]),
+    ("characterStyles", &["add", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("documents", &["add", "addDocument", "addDocumentNoUI", "getByName", "index", "length", "parent", "typename"]),
+    ("groupItems", &["add", "createFromFile", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("layers", &["add", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("pageItems", &["getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("paragraphStyles", &["add", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    (
+        "pathItems",
+        &["add", "ellipse", "getByName", "index", "length", "parent", "polygon", "rectangle", "removeAll", "roundedRectangle", "star", "typename"],
+    ),
+    ("pathPoints", &["add", "index", "length", "parent", "removeAll", "typename"]),
+    ("stories", &["index", "length", "parent", "typename"]),
+    ("swatches", &["add", "getByName", "getSelected", "index", "length", "parent", "removeAll", "typename"]),
+    ("symbols", &["add", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("tags", &["add", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("textFrames", &["add", "areaText", "getByName", "index", "length", "parent", "pathText", "pointText", "removeAll", "typename"]),
+    ("views", &["index", "length", "parent", "typename"]),
+];
+
+// The save option of `Document.close` that saves the document to its own file:
+// https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
+// https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/ (SaveOptions).
+pub(crate) const SAVE_CHANGES: &str = "SAVECHANGES";
+pub(crate) const SAVE_OPTIONS: &str = "SaveOptions";
+
 // Application methods that page doesn't list, named in public forum posts:
 // https://community.adobe.com/t5/illustrator-discussions/changes-in-cs6/td-p/4173362 (executeMenuCommand,
 // doScript, loadAction, unloadAction) and
@@ -82,8 +157,9 @@ pub(crate) const APP_METHODS: &[&str] = &["executeMenuCommand", "doScript", "loa
 /// Text an action set written out at run time holds.
 pub(crate) const ACTION_TEXT: &str = "/actionCount";
 
-/// Constructors of the language (ECMA-262 3rd edition, section 15) and of E4X (ECMA-357 2nd edition,
-/// section 13), and the platform's own: `new` of these is no document-model type.
+/// Constructors of the language (ECMA-262 3rd edition, section 15, and the collections and binary
+/// data of the 6th edition, sections 22.2 to 24.2) and of E4X (ECMA-357 2nd edition, section 13), and
+/// the platform's own: `new` of these is no document-model type.
 pub(crate) const CONSTRUCTORS: &[&str] = &[
     "Object",
     "Function",
@@ -100,6 +176,21 @@ pub(crate) const CONSTRUCTORS: &[&str] = &[
     "SyntaxError",
     "TypeError",
     "URIError",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "ArrayBuffer",
+    "DataView",
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
     "Namespace",
     "QName",
     "XML",
@@ -152,12 +243,12 @@ features! {
     DirectiveInclude "directive.include" Language,
     DirectiveOther "directive.other" Language,
     DirectiveTarget "directive.target" Language,
-    DirectiveTargetengine "directive.targetengine" HostOnly,
+    DirectiveTargetengine "directive.targetengine" Language,
     Dollar "dollar" Language,
     DollarEnv "dollar.env" Files,
     DollarEvalFile "dollar.evalFile" Files,
     DynamicCode "dynamicCode" Language,
-    E4x "e4x" HostOnly,
+    E4x "e4x" Language,
     ExternalObject "externalObject" HostOnly,
     FileDialog "file.dialog" Files,
     FileExecute "file.execute" Files,
@@ -171,14 +262,14 @@ features! {
     Notify "notify" Language,
     OperatorOverloading "operatorOverloading" HostOnly,
     Preferences "preferences" Language,
-    Reflection "reflection" HostOnly,
+    Reflection "reflection" Language,
     ScriptuiDialog "scriptui.dialog" Dialogs,
     ScriptuiDrawing "scriptui.drawing" Dialogs,
-    ScriptuiPalette "scriptui.palette" HostOnly,
+    ScriptuiPalette "scriptui.palette" Dialogs,
     ScriptuiWindow "scriptui.window" Dialogs,
-    SelectTool "selectTool" HostOnly,
+    SelectTool "selectTool" Dom,
     Socket "socket" HostOnly,
     UnitValue "unitValue" Language,
-    Xml "xml" HostOnly,
+    Xml "xml" Language,
     Xmp "xmp" HostOnly,
 }

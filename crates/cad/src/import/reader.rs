@@ -1,155 +1,14 @@
-//! Reading an ASCII DXF file: its text, the group-code pairs, and what the import uses of its
-//! sections (header variables; the layer, linetype, text style and block record tables; the
-//! blocks; the entities; the layouts).
+//! What the import uses of a drawing, from `craft_dxf::model`: header variables; the layer,
+//! linetype and text style tables; the blocks; the entities; the layouts; the image files.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use vectorcraft_geom::Point;
-
-/// The most group-code pairs a drawing may hold (about 300 MB of DXF).
-const MAX_PAIRS: usize = 20_000_000;
+use craft_dxf::model::{self, EntityRecord};
+use craft_geom::Point;
 
 /// The first bytes of a binary DXF file (its format's signature).
 pub const BINARY_SENTINEL: &[u8] = b"AutoCAD Binary DXF\r\n\x1a\x00";
-
-/// One group: its code and its value as written.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Pair<'a> {
-    pub code: i32,
-    pub value: &'a str,
-}
-
-/// Values of a run of pairs by group code.
-pub(crate) trait Groups<'a> {
-    /// The value of the first `code`, as written.
-    fn raw(&self, code: i32) -> Option<&'a str>;
-    /// The first `code` as a name (trimmed, never empty).
-    fn name(&self, code: i32) -> Option<&'a str> {
-        self.raw(code).map(str::trim).filter(|s| !s.is_empty())
-    }
-    /// The first `code` as a finite number.
-    fn num(&self, code: i32) -> Option<f64> {
-        self.raw(code).and_then(number)
-    }
-    fn num_or(&self, code: i32, default: f64) -> f64 {
-        self.num(code).unwrap_or(default)
-    }
-    /// The first `code` as a whole number.
-    fn int(&self, code: i32) -> Option<i64> {
-        self.raw(code).and_then(integer)
-    }
-    fn int_or(&self, code: i32, default: i64) -> i64 {
-        self.int(code).unwrap_or(default)
-    }
-    /// The point at `code` (x) and `code + 10` (y); 0 for what is missing.
-    fn point(&self, code: i32) -> Point {
-        Point::new(self.num_or(code, 0.0), self.num_or(code + 10, 0.0))
-    }
-    /// [`Groups::point`] when its x is given.
-    fn point_opt(&self, code: i32) -> Option<Point> {
-        self.num(code).map(|x| Point::new(x, self.num_or(code + 10, 0.0)))
-    }
-}
-
-impl<'a> Groups<'a> for [Pair<'a>] {
-    fn raw(&self, code: i32) -> Option<&'a str> {
-        self.iter().find(|p| p.code == code).map(|p| p.value)
-    }
-}
-
-/// A finite number (`1e999`, `NaN` and junk are none).
-pub(crate) fn number(s: &str) -> Option<f64> {
-    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
-}
-
-/// A whole number; some writers put integers as `1.0`.
-pub(crate) fn integer(s: &str) -> Option<i64> {
-    let s = s.trim();
-    s.parse::<i64>().ok().or_else(|| number(s).filter(|v| v.abs() < 9.0e15 && v.fract() == 0.0).map(|v| v as i64))
-}
-
-/// One object: its type (the value of its `0` group) and the groups up to the next object.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Record<'a> {
-    pub kind: &'a str,
-    pub g: &'a [Pair<'a>],
-}
-
-/// The text of a DXF file: UTF-8 (DXF 2007 and later), else the Windows code page older versions
-/// write (a byte order mark is dropped).
-pub(crate) fn decode(bytes: &[u8]) -> Cow<'_, str> {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    match std::str::from_utf8(bytes) {
-        Ok(s) => Cow::Borrowed(s),
-        Err(_) => Cow::Owned(bytes.iter().map(|b| windows_1252(*b)).collect()),
-    }
-}
-
-/// A byte of the Windows Western code page.
-fn windows_1252(b: u8) -> char {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—',
-        '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ',
-    ];
-    match b {
-        0x80..=0x9F => HIGH.get(usize::from(b - 0x80)).copied().unwrap_or('?'),
-        _ => char::from(b),
-    }
-}
-
-/// The group-code pairs of `text`, up to `0 EOF`. A line that isn't a group code ends the
-/// reading: what came before is kept and the second value says where the file is damaged.
-pub(crate) fn pairs(text: &str) -> Result<(Vec<Pair<'_>>, Option<String>), String> {
-    let mut out = Vec::new();
-    let mut lines = text.lines().enumerate();
-    let mut damaged = None;
-    while let Some((n, code)) = lines.next() {
-        let c = code.trim();
-        if c.is_empty() && out.is_empty() {
-            continue;
-        }
-        let Ok(code) = c.parse::<i32>() else {
-            damaged = Some(format!("the file is damaged at line {}: what follows is left out", n + 1));
-            break;
-        };
-        let value = lines.next().map_or("", |(_, v)| v);
-        if code == 0 && value.trim() == "EOF" {
-            break;
-        }
-        if out.len() >= MAX_PAIRS {
-            return Err("the drawing is too large to open".into());
-        }
-        out.push(Pair { code, value });
-    }
-    if out.is_empty() {
-        return Err("not a DXF drawing".into());
-    }
-    Ok((out, damaged))
-}
-
-/// The objects in `pairs`: each from a `0` group up to the next.
-fn records<'a>(pairs: &'a [Pair<'a>]) -> Vec<Record<'a>> {
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    for (i, p) in pairs.iter().enumerate() {
-        if p.code == 0 {
-            if let Some(s) = start {
-                out.extend(record(pairs, s, i));
-            }
-            start = Some(i);
-        }
-    }
-    if let Some(s) = start {
-        out.extend(record(pairs, s, pairs.len()));
-    }
-    out
-}
-
-fn record<'a>(pairs: &'a [Pair<'a>], start: usize, end: usize) -> Option<Record<'a>> {
-    let kind = pairs.get(start)?.value.trim();
-    Some(Record { kind, g: pairs.get(start + 1..end)? })
-}
 
 /// The header variables the import reads.
 #[derive(Clone, Debug, Default)]
@@ -164,6 +23,8 @@ pub(crate) struct Header {
     pub ltscale: f64,
     /// `$LWDEFAULT`: the default lineweight (hundredths of a millimetre).
     pub lwdefault: i32,
+    /// `$INSBASE`: where the drawing sits when another drawing references it.
+    pub insbase: Option<Point>,
 }
 
 /// A layer of the LAYER table.
@@ -186,9 +47,56 @@ pub(crate) struct LayerDef {
 pub(crate) struct BlockDef<'a> {
     pub name: String,
     pub base: Point,
-    pub records: Vec<Record<'a>>,
-    /// A reference to another drawing (its art isn't in this file).
+    pub records: Vec<EntityRecord<'a>>,
+    /// Binary region data from the drawing that owns these records, by local handle.
+    pub regions: Rc<HashMap<u64, Vec<u8>>>,
+    /// A reference to another drawing whose art isn't in this file (not found, or not read).
     pub xref: bool,
+    /// An external reference whose drawing was read: its art is that drawing's model space.
+    pub attached: bool,
+    /// An overlay: a reference that is not followed when the drawing holding it is itself referenced.
+    pub overlay: bool,
+    /// A saved block owned by an external reference.
+    pub dependent: bool,
+    /// The path of the drawing an external reference names, as stored.
+    pub xref_path: Option<String>,
+    /// For art read from a referenced drawing: the name its layers, linetypes, text styles and
+    /// blocks take before `|` in this drawing.
+    pub prefix: Option<String>,
+    /// Drawing units of this drawing per unit of the block's art (a referenced drawing in another
+    /// unit); 1 otherwise.
+    pub scale: f64,
+    /// For art read from a referenced drawing: that drawing's `$LWDEFAULT`, the lineweight its
+    /// default-lineweight art draws at.
+    pub lwdefault: Option<i32>,
+    /// For art read from a referenced drawing: that drawing's image files. `None`: the imported
+    /// drawing's own.
+    pub images: Option<Rc<RefImages>>,
+}
+
+/// The image files of a referenced drawing, as it stores them, and the file it was read from,
+/// which the paths of the images its art uses are resolved with ([`from_folder_of`]).
+#[derive(Debug, Default)]
+pub(crate) struct RefImages {
+    pub drawing: Option<String>,
+    /// By the handle of their IMAGEDEF.
+    pub files: HashMap<u64, ImageFile>,
+}
+
+impl BlockDef<'_> {
+    /// From the block's coordinates to its parent's, less its base point.
+    pub fn frame(&self) -> craft_geom::Affine {
+        craft_geom::Affine::scale(self.scale) * craft_geom::Affine::translate(-self.base.to_vec2())
+    }
+}
+
+/// A raster image file that IMAGE entities show (an IMAGEDEF object).
+#[derive(Clone, Debug)]
+pub(crate) struct ImageFile {
+    /// The file's path as the drawing stores it (absolute, or relative to the drawing).
+    pub path: String,
+    /// Its size in pixels (0 when not given).
+    pub size: [f64; 2],
 }
 
 /// A layout: model space, or a paper layout with the block holding its art.
@@ -211,6 +119,9 @@ pub(crate) struct Drawing<'a> {
     pub layers: Vec<LayerDef>,
     /// Index into `layers` by upper-case name.
     layer_index: HashMap<String, usize>,
+    /// For each layer of a referenced drawing (upper-case name): the `$LWDEFAULT` of the drawing
+    /// that owns it, nested references' layers included.
+    layer_lwdefault: HashMap<String, i32>,
     /// Linetype patterns by upper-case name: dash (positive), gap (negative), dot (0) lengths.
     pub linetypes: HashMap<String, Vec<f64>>,
     /// The font family of each text style (upper-case name; empty: a CAD font).
@@ -218,97 +129,77 @@ pub(crate) struct Drawing<'a> {
     /// Blocks by upper-case name.
     pub blocks: HashMap<String, BlockDef<'a>>,
     /// The ENTITIES section.
-    pub entities: Vec<Record<'a>>,
+    pub entities: Vec<EntityRecord<'a>>,
     /// Model space first, then the paper layouts in tab order.
     pub layouts: Vec<LayoutDef>,
+    /// The image files by the handle of their IMAGEDEF.
+    pub images: HashMap<u64, ImageFile>,
     /// How many sections the file has (none: not a drawing).
     pub sections: usize,
+    /// The binary solid-modeler data of the regions, by handle (DXF 2013 and later keep it in
+    /// the ACDSDATA section).
+    pub regions: Rc<HashMap<u64, Vec<u8>>>,
+}
+
+/// The colour of index `i` on paper: index 7 (white on a CAD screen) is black.
+pub(crate) fn aci_paper(i: u8) -> [u8; 3] {
+    if i == 7 { [0; 3] } else { model::aci::rgb(i) }
 }
 
 impl<'a> Drawing<'a> {
-    /// Read the sections of `pairs`.
-    pub fn read(pairs: &'a [Pair<'a>]) -> Self {
-        let mut d = Drawing { header: Header { ltscale: 1.0, lwdefault: 25, ..Header::default() }, ..Drawing::default() };
-        let all = records(pairs);
-        let mut section: Option<&str> = None;
-        let (mut tables, mut blocks, mut objects) = (vec![], vec![], vec![]);
-        for r in all {
-            match (r.kind, section) {
-                ("SECTION", _) => {
-                    d.sections += 1;
-                    section = r.g.name(2);
-                    if section == Some("HEADER") {
-                        d.header = header(r.g);
-                    }
-                }
-                ("ENDSEC", _) => section = None,
-                (_, Some("TABLES")) => tables.push(r),
-                (_, Some("BLOCKS")) => blocks.push(r),
-                (_, Some("ENTITIES")) => d.entities.push(r),
-                (_, Some("OBJECTS")) => objects.push(r),
-                _ => {}
+    /// What the import uses of `doc`.
+    pub fn read(doc: model::Document<'a>) -> Self {
+        let h = &doc.header;
+        let header = Header {
+            acadver: h.acadver().unwrap_or_default(),
+            insunits: h.insunits(),
+            measurement: h.measurement(),
+            ltscale: h.ltscale(),
+            lwdefault: i32::from(h.lwdefault()),
+            insbase: h.point("INSBASE").map(point),
+        };
+        let mut d = Drawing { header, sections: doc.sections, ..Drawing::default() };
+        for l in doc.layers() {
+            d.layer_index.entry(l.name.to_uppercase()).or_insert(d.layers.len());
+            d.layers.push(layer(l));
+        }
+        for lt in doc.linetypes() {
+            d.linetypes.insert(lt.name.to_uppercase(), lt.pattern.iter().map(|e| e.length).collect());
+        }
+        for st in doc.text_styles().into_iter().filter(|s| !s.name.is_empty()) {
+            d.styles.insert(st.name.to_uppercase(), st.family().unwrap_or_default());
+        }
+        let block_names = doc.block_names();
+        d.layouts = layouts(&doc, &block_names);
+        for def in doc.objects_of("IMAGEDEF").map(model::objects::ImageDef::read) {
+            if let Some(h) = def.handle {
+                d.images.entry(h).or_insert(ImageFile { path: def.file, size: def.size });
             }
         }
-        let mut block_records = HashMap::new();
-        let mut table = "";
-        for r in &tables {
-            match r.kind {
-                "TABLE" => table = r.g.name(2).unwrap_or(""),
-                "LAYER" if table == "LAYER" => {
-                    if let Some(l) = layer(r.g) {
-                        d.layer_index.entry(l.name.to_uppercase()).or_insert(d.layers.len());
-                        d.layers.push(l);
-                    }
-                }
-                "LTYPE" if table == "LTYPE" => {
-                    if let Some(name) = r.g.name(2) {
-                        let pattern: Vec<f64> = r.g.iter().filter(|p| p.code == 49).filter_map(|p| number(p.value)).collect();
-                        d.linetypes.insert(name.to_uppercase(), pattern);
-                    }
-                }
-                "STYLE" if table == "STYLE" => {
-                    if let Some(name) = r.g.name(2) {
-                        d.styles.insert(name.to_uppercase(), font_family(r.g));
-                    }
-                }
-                "BLOCK_RECORD" if table == "BLOCK_RECORD" => {
-                    if let (Some(h), Some(name)) = (r.g.name(5), r.g.name(2)) {
-                        block_records.insert(h.to_uppercase(), name.to_uppercase());
-                    }
-                }
-                _ => {}
+        d.regions = Rc::new(craft_dxf::acis::binary_data(&doc));
+        for b in doc.blocks {
+            if b.name.is_empty() {
+                continue;
             }
+            let def = BlockDef {
+                name: b.name.to_string(),
+                base: point(b.base()),
+                xref: b.is_xref(),
+                attached: false,
+                overlay: b.flags() & 8 != 0,
+                dependent: b.flags() & 16 != 0,
+                xref_path: b.xref_path().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
+                prefix: None,
+                scale: 1.0,
+                lwdefault: None,
+                images: None,
+                records: b.entities,
+                regions: d.regions.clone(),
+            };
+            d.blocks.insert(b.name.to_uppercase(), def);
         }
-        d.read_blocks(&blocks, &mut block_records);
-        d.layouts = layouts(&objects, &block_records, &d.entities);
+        d.entities = doc.entities;
         d
-    }
-
-    fn read_blocks(&mut self, records: &[Record<'a>], block_records: &mut HashMap<String, String>) {
-        let mut current: Option<BlockDef<'a>> = None;
-        for r in records {
-            match r.kind {
-                "BLOCK" => {
-                    let name = r.g.name(2).or_else(|| r.g.name(3)).unwrap_or("").to_string();
-                    // R13+ blocks name their block record: layouts find their block through it.
-                    if let Some(owner) = r.g.name(330) {
-                        block_records.entry(owner.to_uppercase()).or_insert_with(|| name.to_uppercase());
-                    }
-                    let xref = r.g.int_or(70, 0) & 4 != 0;
-                    current = Some(BlockDef { name, base: r.g.point(10), records: vec![], xref });
-                }
-                "ENDBLK" => {
-                    if let Some(b) = current.take().filter(|b| !b.name.is_empty()) {
-                        self.blocks.insert(b.name.to_uppercase(), b);
-                    }
-                }
-                _ => {
-                    if let Some(b) = &mut current {
-                        b.records.push(*r);
-                    }
-                }
-            }
-        }
     }
 
     /// The layout named `name` (any case; `model` is model space).
@@ -317,7 +208,7 @@ impl<'a> Drawing<'a> {
     }
 
     /// The entity records of `layout`.
-    pub fn layout_records(&self, layout: &LayoutDef) -> Vec<Record<'a>> {
+    pub fn layout_records(&self, layout: &LayoutDef) -> Vec<EntityRecord<'a>> {
         let block = |name: &str| self.blocks.get(name).map(|b| b.records.clone()).unwrap_or_default();
         // The active paper layout keeps its art in the ENTITIES section, flagged paper space.
         let (block_name, paper) = match &layout.block {
@@ -325,7 +216,7 @@ impl<'a> Drawing<'a> {
             Some(b) if b == PAPER_BLOCK => (PAPER_BLOCK, true),
             Some(b) => return block(b),
         };
-        let mut out: Vec<Record<'a>> = groups(&self.entities).filter(|g| in_paper_space(g) == paper).flatten().copied().collect();
+        let mut out: Vec<EntityRecord<'a>> = self.entities.iter().filter(|e| e.paper_space() == paper).cloned().collect();
         out.extend(block(block_name));
         out
     }
@@ -334,113 +225,170 @@ impl<'a> Drawing<'a> {
     pub fn layer(&self, name: &str) -> Option<&LayerDef> {
         self.layer_index.get(&name.to_uppercase()).and_then(|i| self.layers.get(*i))
     }
-}
 
-/// Is an entity (its first record) in paper space?
-fn in_paper_space(group: &[Record<'_>]) -> bool {
-    group.first().is_some_and(|r| r.g.int(67) == Some(1))
-}
-
-/// The entities of `records`, each with the records that belong to it (a polyline's vertices,
-/// an insert's attributes, and the SEQEND closing them).
-pub(crate) fn groups<'r, 'a>(records: &'r [Record<'a>]) -> impl Iterator<Item = &'r [Record<'a>]> {
-    let mut i = 0;
-    std::iter::from_fn(move || {
-        let start = i;
-        let head = records.get(start)?;
-        i += 1;
-        if matches!(head.kind, "POLYLINE" | "INSERT") {
-            while let Some(r) = records.get(i) {
-                match r.kind {
-                    "VERTEX" | "ATTRIB" => i += 1,
-                    "SEQEND" => {
-                        i += 1;
-                        break;
+    /// Make external reference `key` (a block's upper-case name) show `child`, the drawing it
+    /// names, `scale` units of this drawing per unit of `child`. The block's art becomes `child`'s
+    /// model space, and `child`'s layers, linetypes, text styles and blocks come in named
+    /// `<block>|<name>`, as CAD apps name them (its layer 0 is this drawing's). Its linetypes are
+    /// scaled by its `$LTSCALE` over this drawing's. `path` is the file `child` was read from: its
+    /// images' relative paths are found from that file's folder.
+    pub fn attach(&mut self, key: &str, mut child: Drawing<'a>, scale: f64, path: Option<&str>) {
+        let Some(name) = self.blocks.get(key).map(|b| b.name.clone()) else { return };
+        let upper = name.to_uppercase();
+        let lt = |t: &str| if is_keyword_linetype(t) { t.to_string() } else { format!("{upper}|{t}") };
+        // `child`'s default lineweight stays its own art's.
+        let lwdefault = child.header.lwdefault;
+        for l in &child.layers {
+            if l.name == "0" {
+                continue;
+            }
+            let renamed = format!("{name}|{}", l.name);
+            // A layer of a drawing `child` references keeps that drawing's default.
+            let owner = child.layer_lwdefault.get(&l.name.to_uppercase()).copied().unwrap_or(lwdefault);
+            let lineweight = if l.lineweight < 0 { owner } else { l.lineweight };
+            self.layer_lwdefault.insert(renamed.to_uppercase(), owner);
+            match self.layer_index.get(&renamed.to_uppercase()).copied() {
+                // A copy this drawing saved keeps its settings, but its art's default is the
+                // default of the drawing that owns the layer.
+                Some(i) => {
+                    if let Some(saved) = self.layers.get_mut(i).filter(|s| s.lineweight < 0) {
+                        saved.lineweight = owner;
                     }
-                    _ => break,
+                }
+                None => {
+                    self.layer_index.insert(renamed.to_uppercase(), self.layers.len());
+                    self.layers.push(LayerDef { name: renamed, linetype: lt(&l.linetype), lineweight, ..l.clone() });
                 }
             }
         }
-        records.get(start..i)
-    })
-}
-
-fn header(g: &[Pair<'_>]) -> Header {
-    let mut h = Header { ltscale: 1.0, lwdefault: 25, ..Header::default() };
-    let mut var = "";
-    for p in g {
-        if p.code == 9 {
-            var = p.value.trim();
-            continue;
+        // Dashes are drawn at this drawing's `$LTSCALE`: `child`'s keep the length its own gives them.
+        let (own, host) = (child.header.ltscale, self.header.ltscale);
+        let ltscale = if own.is_finite() && host.is_finite() && own > 0.0 && host > 0.0 { own / host } else { 1.0 };
+        for (k, pattern) in &child.linetypes {
+            self.linetypes.insert(lt(k), pattern.iter().map(|v| v * ltscale).collect());
         }
-        match (var, p.code) {
-            ("$ACADVER", 1) => h.acadver = p.value.trim().to_string(),
-            ("$INSUNITS", 70) => h.insunits = integer(p.value).unwrap_or(0),
-            ("$MEASUREMENT", 70) => h.measurement = integer(p.value),
-            ("$LTSCALE", 40) => h.ltscale = number(p.value).filter(|v| *v > 0.0).unwrap_or(1.0),
-            ("$LWDEFAULT", 370) => h.lwdefault = integer(p.value).and_then(|v| i32::try_from(v).ok()).filter(|v| *v >= 0).unwrap_or(25),
-            _ => {}
+        for (k, family) in &child.styles {
+            self.styles.insert(format!("{upper}|{k}"), family.clone());
+        }
+        let records = child.layout(MODEL).map(|m| child.layout_records(m)).unwrap_or_default();
+        let base = child.header.insbase;
+        // Resolved only for the images its art uses, when its blocks are read.
+        let images = Rc::new(RefImages { drawing: path.map(str::to_string), files: std::mem::take(&mut child.images) });
+        for (k, mut b) in child.blocks {
+            let own = block_name(&k);
+            if own.starts_with(MODEL_BLOCK) || own.starts_with(PAPER_BLOCK) {
+                continue;
+            }
+            b.prefix = Some(b.prefix.map_or_else(|| name.clone(), |p| format!("{name}|{p}")));
+            b.name = format!("{name}|{}", b.name);
+            b.lwdefault = b.lwdefault.or(Some(lwdefault));
+            // A block of a drawing `child` references keeps that drawing's images.
+            b.images = b.images.or_else(|| Some(images.clone()));
+            // The drawing read wins over a copy of its block the host saved, which can be older.
+            self.blocks.insert(format!("{upper}|{k}"), b);
+        }
+        if let Some(b) = self.blocks.get_mut(key) {
+            b.records = records;
+            b.regions = child.regions;
+            b.xref = false;
+            b.attached = true;
+            b.prefix = Some(name);
+            b.scale = scale;
+            b.lwdefault = Some(lwdefault);
+            b.images = Some(images);
+            // The base point is in `child`'s units: this drawing's base point, measured in them.
+            b.base = base.unwrap_or(Point::new(b.base.x / scale, b.base.y / scale));
         }
     }
-    h
 }
 
-fn layer(g: &[Pair<'_>]) -> Option<LayerDef> {
-    let name = g.name(2)?.to_string();
-    let aci = g.int_or(62, 7);
-    let flags = g.int_or(70, 0);
-    let rgb = super::entity::true_color(g).unwrap_or_else(|| super::entity::aci_paper(aci.unsigned_abs()));
-    Some(LayerDef {
+/// `stored`, a path or `file:` URL a referenced drawing stores, resolved with the file that drawing
+/// was read from, `drawing`, as its document ([`craft_docpath::resolve`]): a relative path from its
+/// folder, a root- or drive-relative one on its drive. A path that rule refuses resolves to no
+/// path (the image names no file), not to one the imported drawing's folder would find. An empty
+/// path and any path of a drawing without a file keep `stored`.
+pub(super) fn from_folder_of(drawing: Option<&str>, stored: &str) -> String {
+    let Some(drawing) = drawing.filter(|_| !stored.is_empty()) else { return stored.to_string() };
+    craft_docpath::resolve(stored, Some(std::path::Path::new(drawing))).map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned())
+}
+
+/// The block's own name after any reference prefixes.
+pub(crate) fn block_name(name: &str) -> &str {
+    name.rsplit('|').next().unwrap_or(name)
+}
+
+/// `BYLAYER`, `BYBLOCK` and `CONTINUOUS`, which name no linetype of the table.
+pub(crate) fn is_keyword_linetype(name: &str) -> bool {
+    ["BYLAYER", "BYBLOCK", "CONTINUOUS"].iter().any(|k| k.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn point(p: model::Point) -> Point {
+    Point::new(p[0], p[1])
+}
+
+fn layer(l: model::Layer) -> LayerDef {
+    let rgb = match l.color {
+        model::Color::Rgb(rgb) => rgb,
+        model::Color::Index(i) => aci_paper(i),
+        model::Color::ByLayer | model::Color::ByBlock => aci_paper(7),
+    };
+    LayerDef {
         // CAD apps never plot this layer of dimension points.
-        plot: g.int_or(290, 1) != 0 && !name.eq_ignore_ascii_case("Defpoints"),
-        name,
+        plot: l.plot && !l.name.eq_ignore_ascii_case("Defpoints"),
         rgb,
-        hidden: aci < 0 || flags & 1 != 0,
-        locked: flags & 4 != 0,
-        linetype: g.name(6).unwrap_or("CONTINUOUS").to_uppercase(),
-        lineweight: g.int(370).and_then(|v| i32::try_from(v).ok()).unwrap_or(-3),
-    })
-}
-
-/// A text style's font family: the one 2000-and-later files name, else the font file's name
-/// (TrueType); CAD fonts (`.shx`) have none.
-fn font_family(g: &[Pair<'_>]) -> String {
-    if let Some(i) = g.iter().position(|p| p.code == 1001 && p.value.trim() == "ACAD")
-        && let Some(f) = g.get(i + 1..).and_then(|rest| rest.name(1000))
-    {
-        return f.to_string();
-    }
-    let file = g.name(3).unwrap_or("");
-    let path = std::path::Path::new(file);
-    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    match ext.as_str() {
-        "ttf" | "otf" | "ttc" => path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-        _ => String::new(),
+        hidden: !l.on || l.frozen,
+        locked: l.locked,
+        linetype: l.linetype.to_uppercase(),
+        lineweight: i32::try_from(l.lineweight.to_dxf()).unwrap_or(-3),
+        name: l.name,
     }
 }
 
-/// Model space, then each paper layout (its LAYOUT object, in tab order); a file without layout
-/// objects but with paper-space art has one paper layout.
 /// The most bytes of layout and block names the layouts keep together. Each layout keeps its own
 /// copy of its block's name, so many layouts naming one long block name multiplied it; real
 /// drawings have a few dozen layouts with short names.
 const MAX_LAYOUT_NAME_BYTES: usize = 4 << 20;
 
-fn layouts(objects: &[Record<'_>], block_records: &HashMap<String, String>, entities: &[Record<'_>]) -> Vec<LayoutDef> {
+#[cfg(test)]
+thread_local! {
+    /// How many times [`layouts`] compared two layout names on this thread (tests).
+    pub(crate) static LAYOUT_NAME_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A paper layout's name as [`layouts`] de-duplicates it (lower case: names differing only in
+/// ASCII case are one layout).
+struct LayoutKey(String);
+
+impl PartialEq for LayoutKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        LAYOUT_NAME_COMPARISONS.with(|n| n.set(n.get().saturating_add(1)));
+        self.0 == other.0
+    }
+}
+
+impl Eq for LayoutKey {}
+
+impl std::hash::Hash for LayoutKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+/// Model space, then each paper layout (its LAYOUT object, in tab order); a file without layout
+/// objects but with paper-space art has one paper layout.
+fn layouts(doc: &model::Document<'_>, block_names: &HashMap<u64, &str>) -> Vec<LayoutDef> {
     let mut paper: Vec<(i64, LayoutDef)> = vec![];
     let mut seen = std::collections::HashSet::new();
     let mut name_bytes = 0usize;
-    for r in objects.iter().filter(|r| r.kind == "LAYOUT") {
-        // The layout's own groups follow its subclass marker.
-        let own = r.g.iter().position(|p| p.code == 100 && p.value.trim() == "AcDbLayout").and_then(|i| r.g.get(i + 1..)).unwrap_or(&[]);
-        let Some(name) = own.name(1) else { continue };
-        let block = own.name(330).and_then(|h| block_records.get(&h.to_uppercase()));
-        if name.eq_ignore_ascii_case(MODEL) || block.map(String::as_str) == Some(MODEL_BLOCK) {
+    for l in doc.layouts() {
+        let block = l.block_record.and_then(|h| block_names.get(&h)).map(|n| n.to_uppercase());
+        if l.name.eq_ignore_ascii_case(MODEL) || block.as_deref() == Some(MODEL_BLOCK) {
             continue;
         }
         let Some(block) = block else { continue };
-        let key = name.to_ascii_lowercase();
-        let cost = name.len() + block.len();
+        let key = LayoutKey(l.name.to_ascii_lowercase());
+        let cost = l.name.len() + block.len();
         // A layout past the allowance is skipped alone: a later short one is still offered, and a
         // skipped one reserves neither its name nor its bytes.
         if seen.contains(&key) || name_bytes.saturating_add(cost) > MAX_LAYOUT_NAME_BYTES {
@@ -448,22 +396,11 @@ fn layouts(objects: &[Record<'_>], block_records: &HashMap<String, String>, enti
         }
         seen.insert(key);
         name_bytes += cost;
-        paper.push((own.int_or(71, i64::MAX), LayoutDef { name: name.to_string(), block: Some(block.clone()) }));
+        paper.push((l.tab_order, LayoutDef { name: l.name, block: Some(block) }));
     }
     paper.sort_by_key(|(order, _)| *order);
-    if paper.is_empty() && groups(entities).any(in_paper_space) {
+    if paper.is_empty() && doc.entities.iter().any(EntityRecord::paper_space) {
         paper.push((1, LayoutDef { name: "Layout1".into(), block: Some(PAPER_BLOCK.into()) }));
     }
     std::iter::once(LayoutDef { name: MODEL.into(), block: None }).chain(paper.into_iter().map(|(_, l)| l)).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::integer;
-
-    #[test]
-    fn integer_rejects_fractional_float_values() {
-        assert_eq!(integer("1.0"), Some(1));
-        assert_eq!(integer("1.9"), None);
-    }
 }

@@ -78,7 +78,7 @@ fn native_versions_and_compression_keep_the_origin_and_old_files_default_to_zero
         assert_eq!(back.ruler_origin_for(0), doc.ruler_origin_for(0), "v{version}, compression {compress}");
         assert_eq!((back.rulers, &back.artboard_ruler_origins), (doc.rulers, &doc.artboard_ruler_origins), "v{version}, compression {compress}");
         assert_eq!(back.layers, doc.layers);
-        assert_eq!(back.guides, doc.guides);
+        assert_eq!(back.ruler_guides(), doc.ruler_guides());
     }
 }
 
@@ -202,12 +202,12 @@ fn stored_origins_out_of_range_fall_back_to_the_artboard_corner() {
     let mut s = two_boards();
     let mut doc = s.doc().unwrap().doc.clone();
     let id = doc.artboards[1].id;
-    for bad in [vectorcraft_geom::Vec2::new(f64::NAN, 0.0), vectorcraft_geom::Vec2::new(0.0, 9.0e6)] {
+    for bad in [craft_geom::Vec2::new(f64::NAN, 0.0), craft_geom::Vec2::new(0.0, 9.0e6)] {
         std::sync::Arc::make_mut(&mut doc).artboard_ruler_origins.insert(id, bad);
-        assert_eq!(doc.ruler_origin_for(1), vectorcraft_geom::Point::new(700.0, -250.0));
+        assert_eq!(doc.ruler_origin_for(1), craft_geom::Point::new(700.0, -250.0));
     }
     // An index past the artboards uses the first one; no artboard at all, the global zero point.
-    assert_eq!(doc.ruler_origin_for(9), vectorcraft_geom::Point::ZERO);
+    assert_eq!(doc.ruler_origin_for(9), craft_geom::Point::ZERO);
     std::sync::Arc::make_mut(&mut doc).artboards.clear();
     assert_eq!(doc.ruler_origin_for(0), doc.ruler_origin_or_zero());
     let _ = origin_of(&mut s, 0);

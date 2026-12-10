@@ -1,6 +1,7 @@
 use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, Node, PathData, Point, XNode, roxmltree};
-use vectorcraft_geom::path::{Anchor, AnchorKind, SubPath};
-use vectorcraft_geom::shapes::KAPPA;
+use craft_geom::path::{Anchor, AnchorKind, SubPath};
+use craft_geom::shapes::KAPPA;
+use craft_svg::tree::usvg;
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
 pub(super) fn without_ids(n: &Node) -> Node {
@@ -105,7 +106,7 @@ pub(super) fn only_clips(g: &usvg::Group) -> bool {
 }
 
 pub(super) fn blend(b: usvg::BlendMode) -> BlendMode {
-    use usvg::BlendMode as B;
+    use craft_svg::tree::usvg::BlendMode as B;
     match b {
         B::Normal => BlendMode::Normal,
         B::Multiply => BlendMode::Multiply,
@@ -127,7 +128,7 @@ pub(super) fn blend(b: usvg::BlendMode) -> BlendMode {
 }
 
 pub(super) fn bezpath(p: &usvg::tiny_skia_path::Path, m: Affine) -> BezPath {
-    use usvg::tiny_skia_path::PathSegment as S;
+    use craft_svg::tree::usvg::tiny_skia_path::PathSegment as S;
     let pt = |p: usvg::tiny_skia_path::Point| m * Point::new(p.x as f64, p.y as f64);
     let mut bp = BezPath::new();
     for s in p.segments() {
@@ -147,7 +148,7 @@ pub(super) fn bezpath(p: &usvg::tiny_skia_path::Path, m: Affine) -> BezPath {
 /// smooth anchors on the axes in the same order, each quarter a cubic with handles [`KAPPA`] of the
 /// radii long, the ellipse export writes as `<ellipse>`. `None` when `p` is not such an outline.
 pub(super) fn drawn_ellipse(p: &usvg::tiny_skia_path::Path) -> Option<PathData> {
-    use usvg::tiny_skia_path::PathSegment as S;
+    use craft_svg::tree::usvg::tiny_skia_path::PathSegment as S;
     let mut ends = vec![];
     let mut closed = false;
     for s in p.segments() {
@@ -294,5 +295,42 @@ pub(super) fn rule(r: usvg::FillRule) -> FillRule {
     match r {
         usvg::FillRule::NonZero => FillRule::NonZero,
         usvg::FillRule::EvenOdd => FillRule::EvenOdd,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clip paths are shared, so children that each name the next one multiply at every level: ten
+    /// children on seven levels would take 10^7 reads unbounded. The paths read stay within ten (the
+    /// children of one clip path) per clip path read, and the clip still has shapes.
+    #[test]
+    fn clip_paths_whose_children_fan_out_are_read_a_bounded_number_of_times() {
+        let mut defs = String::from(r#"<clipPath id="c0"><rect width="10" height="10"/></clipPath>"#);
+        for n in 1..8 {
+            let kids = format!(r#"<rect width="10" height="10" clip-path="url(#c{})"/>"#, n - 1).repeat(10);
+            defs += &format!(r#"<clipPath id="c{n}">{kids}</clipPath>"#);
+        }
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs>{defs}</defs><rect width="20" height="20" clip-path="url(#c7)"/></svg>"#
+        );
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let cp = tree
+            .root()
+            .children()
+            .iter()
+            .find_map(|c| match c {
+                usvg::Node::Group(g) => g.clip_path(),
+                _ => None,
+            })
+            .unwrap();
+        let visits = std::cell::Cell::new(0usize);
+        let shapes = clip_shapes(cp, Affine::IDENTITY, &|_, _| {
+            visits.set(visits.get() + 1);
+            None
+        });
+        assert!(!shapes.is_empty());
+        assert!(visits.get() <= 10 * MAX_CLIP_READS, "{} paths read", visits.get());
     }
 }

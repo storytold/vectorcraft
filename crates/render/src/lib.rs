@@ -5,6 +5,7 @@
 //! (multiple fills/strokes, opacity, blend modes, stroke alignment, dashes), clip groups,
 //! gradients, images and text (via `vectorcraft-text` glyph outlines).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
 mod brush_fx;
@@ -29,9 +30,9 @@ mod stroke;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, Rect, Shape};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject, TraceView};
-use vectorcraft_geom::{Affine, BezPath, FillRule, Rect, Shape};
 use vello_cpu::kurbo;
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext, Resources};
@@ -43,9 +44,10 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, changed, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
+pub use fx::pinned_appearance_for_geometry_edit;
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
-pub use pattern::render_pattern_swatch;
+pub use pattern::{render_pattern_swatch, render_pattern_swatch_words};
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
 
@@ -57,6 +59,26 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>);
 /// raster effects resolution (its bits) with a brush library (its key).
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
+/// A node whose Rasterize image the Transform effects after it place ([`fx::rasterize_stage`]):
+/// the node, the node it draws its image from, the maps that place the image, and the frame it
+/// was last drawn in.
+type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64);
+
+/// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
+/// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
+/// (`fractional`) and whether they made its lower-resolution whole-object raster again (`rebuilt`).
+struct InkPanReuse {
+    fractional: [bool; 2],
+    rebuilt: [bool; 2],
+}
+
+impl InkPanReuse {
+    /// Whether one plane drew the kept raster resampled while the other made it again.
+    fn splits_planes(&self) -> bool {
+        (self.fractional[0] && self.rebuilt[1]) || (self.fractional[1] && self.rebuilt[0])
+    }
+}
+
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
 /// images are shared by all renderers, see [`set_image_cache_budget`]).
 pub struct Renderer {
@@ -65,8 +87,8 @@ pub struct Renderer {
     /// The latest cached glyph geometry for each text object id. A move changes the node's Arc
     /// but not its glyphs in text space, so the old geometry can still be used after comparison.
     text_ids: PtrMap<NodeId, usize>,
-    /// The [`vectorcraft_text::FontDb::generation`] `texts` was laid out with: type lays out
-    /// again when fonts are added or rescanned.
+    /// The [`vectorcraft_text::layout_inputs`] `texts` was laid out with: type lays out again
+    /// when fonts are added or rescanned and when the hyphenation exceptions change.
     text_fonts: u64,
     /// Clip regions per clipping path (see [`Self::clip_of`]).
     clips: FrameCache<usize, ClipEntry>,
@@ -101,12 +123,12 @@ pub struct Renderer {
     /// The key in `strokes` of the latest outline of each stroke of an object, under its
     /// [`frame::MovedKey`]: a moved copy of the object draws that outline moved ([`Self::moved_outline`]).
     moved_strokes: PtrMap<frame::MovedKey, StrokeKey>,
-    /// Expanded character stroke outlines, with the glyph geometry kept in `texts` they belong to,
+    /// Expanded character stroke outlines, with a weak reference to the charged glyph geometry,
     /// keyed by ([`Self::stroke_owner`] of that geometry, run, width bits, tolerance level): type
     /// that doesn't change draws them again instead of expanding its strokes in every frame. Within
     /// a byte budget, and swept by frame, so the outlines of type that changes in every frame go
     /// within a few frames.
-    char_strokes: FrameCache<StrokeKey, (Arc<TextGeom>, Arc<BezPath>)>,
+    char_strokes: FrameCache<StrokeKey, (std::sync::Weak<TextGeom>, Arc<BezPath>)>,
     /// The node being drawn on the plain-path fast path, or the path of brush art being drawn
     /// ([`Self::draw_brush_pieces`]): the owner of cached stroke outlines.
     cur: Option<Arc<Node>>,
@@ -125,6 +147,12 @@ pub struct Renderer {
     live_root: Option<Arc<Node>>,
     /// Live-effect geometry per node ([`fx::FxGeom`]), keyed by `Arc` identity like `geom`.
     fx_geom: PtrMap<usize, fx::FxGeom>,
+    /// Per node whose Rasterize image moves with the Transform effects after it, keyed by `Arc`
+    /// identity like `fx_geom` ([`FxStage`]).
+    fx_stages: PtrMap<usize, FxStage>,
+    /// While one of several placements of a path's Rasterize image is drawn: the first cache slot
+    /// of that placement's rasters and where the image is kept for all of them ([`fx::Kept`]).
+    fx_placement: Option<(usize, std::rc::Rc<fx::Kept>)>,
     stamp: u64,
     /// Opacity folded into paint alpha for the leaf being drawn (avoids a compositing layer).
     alpha: f32,
@@ -144,6 +172,14 @@ pub struct Renderer {
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
     pixel_fx: PtrMap<(usize, usize, Ink), fx::PixelEntry>,
+    /// During paired CMY and K passes of a frame that allows fractional reuse (`image_mips` on,
+    /// `precise`, `skip_templates` and `exact_pans` off), sampling decisions keyed by node address
+    /// and content slot. Otherwise `None`. If one plane reuses a raster at a fractional offset and
+    /// the other rebuilds it, both passes draw again at the current sampling phase (`Self::ink_retry`).
+    ink_pan_reuse: Option<PtrMap<(usize, usize), InkPanReuse>>,
+    /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
+    /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
+    ink_retry: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
     type_edges: FrameCache<(usize, Ink), TypeEdgeEntry>,
@@ -161,6 +197,9 @@ pub struct Renderer {
     shape_of: usize,
     /// The art drawn for objects with effects that apply through it (see `fx::has_object_fx`).
     fx_arts: FrameCache<usize, FxArtEntry>,
+    /// Whether the art in `fx_arts` and `measured` was made with [`RenderOptions::three_d_draft`]:
+    /// the 3D effects' art there is let go when the option changes ([`Renderer::draft_three_d`]).
+    three_d_draft: bool,
     /// The art of objects with object effects made to measure them ([`Renderer::bounds_of`]) and
     /// not drawn yet, by the object's address, with the object and the key of what it read from
     /// outside the object when it was made (`None`: nothing): drawing one keeps it in `fx_arts`
@@ -170,6 +209,9 @@ pub struct Renderer {
     /// ([`lru::MEASURED_BUDGET`]).
     measured_bytes: usize,
     measured_budget: usize,
+    /// [`Renderer::changed`] measured through this renderer since its last frame began or since
+    /// [`Renderer::finish_measurement_only`] last aged its caches.
+    measuring: bool,
     /// The export bounds of the objects measured without their hidden members
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
     /// let go when a frame ends.
@@ -233,6 +275,14 @@ pub struct Renderer {
     /// Layer Options → Dim Images to, of the layer being drawn (screen views only): images show
     /// faded to this opacity over white.
     dim_images: Option<f32>,
+    /// Document Setup → Show Images in Outline Mode of the document whose placed documents are
+    /// being drawn ([`Self::shows_outline_images`]): the art inside them follows it, not the
+    /// placed files' own setup.
+    host_outline_images: Option<bool>,
+    /// Drawing the image a piece of a mesh-warped image clips in Outline mode
+    /// ([`vectorcraft_doc::Node::warp_piece_image`]): a copy of the whole image, which is not crossed
+    /// ([`Self::cross_linked_image`]).
+    in_warp_piece: bool,
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
     inline_depth: u32,
@@ -244,6 +294,14 @@ pub struct Renderer {
     isolation: Option<(u64, usize, NodeId, Vec<NodeId>)>,
     /// Drawing inside the isolated container or a dimmed object: nothing further dims.
     isolation_settled: bool,
+    /// In Outline view, the ids of the live type in the objects whose effects' art or evaluated
+    /// art is being drawn ([`Self::draw_object_fx`], [`Self::draw_live_body`]): the glyph outlines
+    /// made of that type carry the type's id.
+    outline_type_ids: Vec<NodeId>,
+    /// Drawing, in Outline view, the glyphs of live type as paths (glyph outlines that effects or
+    /// live objects made of it, color glyph layers): their paths draw filled, as live type does
+    /// ([`Self::outline_shape`]), except clipping paths.
+    outline_type: bool,
     /// The art the last frame drew with Overprint Preview or Separations Preview: the next frame
     /// draws it again for the objects that have not changed ([`proof::prepare`]).
     proof_art: Option<proof::Prepared>,
@@ -274,7 +332,9 @@ mod renderer;
 mod text_geom;
 mod threads;
 
-pub use bounds::{drawn_bounds, drawn_outline, drawn_outlines, effect_bounds, painted_bounds};
+pub use bounds::{
+    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, painted_bounds, painted_bounds_with, rasterize_stage,
+};
 pub use frame::FrameStats;
 use frame::{
     ClipEntry, ClipPaintEntry, Frame, FxArtEntry, GeomEntry, PlacedEntry, PlacedKey, PtrHasher, PtrMap, SliceEntry, StrokeEntry, StrokeKey,
@@ -283,10 +343,11 @@ use frame::{
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};
 pub use geometry::region_pixels;
+pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;
-use node_checks::holds_plugin_effect;
 #[cfg(test)]
 use node_checks::painted_items;
+use node_checks::{holds_placed_document, holds_plugin_effect};
 pub use options::{AntiAlias, ISOLATION_DIM, MAX_RASTER_PIXELS, MAX_RASTER_SIDE, RenderOptions, Rendered, raster_size, supersample_factor};
 pub(crate) use paint::blend_mode;
 use paint::fill_rule;
