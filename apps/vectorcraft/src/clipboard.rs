@@ -450,7 +450,12 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
         };
         // A paste sent by automation reads only what its roots allow.
         match path.to_str() {
-            Some(p) => vectorcraft_engine::file_access::check_read(p).ok()?,
+            Some(p) => {
+                if vectorcraft_engine::file_access::check_read(p).is_err() {
+                    log::debug!("clipboard: reading a copied file failed: refused by the file access rules");
+                    return None;
+                }
+            }
             // A lossy name would check another file than the one opened.
             None if vectorcraft_engine::file_access::current().is_none() => {}
             None => return None,
@@ -472,12 +477,21 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
             }
         };
         // The file opened may not be the one looked at: its size is checked before any read.
-        let meta = file.metadata().ok()?;
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+                return None;
+            }
+        };
         if !meta.is_file() || meta.len() > limit as u64 {
             return None;
         }
         let mut head = Vec::with_capacity(FILE_HEAD);
-        (&mut file).take(FILE_HEAD as u64).read_to_end(&mut head).ok()?;
+        if let Err(e) = (&mut file).take(FILE_HEAD as u64).read_to_end(&mut head) {
+            log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+            return None;
+        }
         let mime = file_flavour(&path.to_string_lossy(), &head, mimes)?;
         let data = read_rest(file, head, limit)?;
         (!data.is_empty()).then_some(Flavour { mime, data })
@@ -489,7 +503,10 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
 /// past `limit` is read.
 fn read_rest(file: impl Read, mut data: Vec<u8>, limit: usize) -> Option<Vec<u8>> {
     let more = (limit + 1).saturating_sub(data.len());
-    file.take(more as u64).read_to_end(&mut data).ok()?;
+    if let Err(e) = file.take(more as u64).read_to_end(&mut data) {
+        log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+        return None;
+    }
     (data.len() <= limit).then_some(data)
 }
 
@@ -3706,11 +3723,12 @@ mod wayland {
             let (count, idle) = (self.running.clone(), self.idle);
             let work = move || {
                 if let Err(e) = send(to, &data, idle) {
-                    log::debug!("clipboard: a paste target went away before its data was sent: {e}");
+                    log::debug!("clipboard: sending data to a paste target failed: {:?}", e.kind());
                 }
                 count.fetch_sub(1, Ordering::SeqCst);
             };
-            if std::thread::Builder::new().name("wayland-clipboard-send".into()).spawn(work).is_err() {
+            if let Err(e) = std::thread::Builder::new().name("wayland-clipboard-send".into()).spawn(work) {
+                log::warn!("clipboard: couldn't start the wayland-clipboard-send worker: {e}");
                 self.running.fetch_sub(1, Ordering::SeqCst);
                 return false;
             }
