@@ -1014,6 +1014,7 @@ fn control_plugin_confirmation_reports_failure_and_keeps_fields() {
         set_field(&mut h, "by", json!(3)).unwrap();
         let r = control(&mut h, &tx, "ui.dialog.confirm", json!({"dialog": "top"}));
         assert_eq!(r["ok"], true, "{r}");
+        answer(&mut h, true);
         assert!(top(h.state()).is_none());
         assert!(!h.state().session.in_interaction());
         assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 1);
