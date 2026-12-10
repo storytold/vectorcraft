@@ -830,6 +830,12 @@ geom v0.1.0 (/w/geom)|
         assert!(shard_members("test-shards: 6\n").is_empty());
     }
 
+    // Do not merge: a deliberate failure on Windows only, to show the Windows leg fails CI.
+    #[test]
+    fn deliberate_failure_on_windows_only() {
+        assert_ne!(std::env::consts::OS, "windows", "this test fails on Windows on purpose");
+    }
+
     #[test]
     fn every_shard_members_block_of_the_workflow_must_match_the_groups() {
         let workflow = include_str!("../../.github/workflows/ci.yml");
