@@ -1364,6 +1364,38 @@ fn type_with_its_own_rows_gives_those_rows_as_a_source() {
     assert_eq!(fill_hex(&n, None), "#ff0000", "the rows the first pick gave the type");
 }
 
+/// Type with only an object fill row gives that row with its characters' stroke above it.
+#[test]
+fn type_with_a_fill_row_gives_its_characters_stroke_as_a_source() {
+    let mut s = session();
+    let typed = id_of(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "Source"})).unwrap());
+    s.execute("paint.setStroke", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let at = node(&s, typed).appearance.items.iter().position(|it| it.is_fill()).unwrap();
+    s.execute("appearance.setItem", &json!({"index": at, "color": "#0000ff"})).unwrap();
+    let dst = rect(&mut s, 10.0);
+    s.execute("appearance.copyFrom", &json!({"source": typed.0})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!(fill_hex(&n, None), "#0000ff");
+    assert_eq!(n.appearance.stroke().unwrap().paint.color().unwrap().to_hex(), "#00ff00");
+}
+
+/// A pick onto `ids` writes the topmost rows, whichever row is active, and an `item` param does not change that.
+#[test]
+fn a_pick_onto_ids_writes_the_top_fill_whichever_row_is_active() {
+    let mut s = session();
+    let src = rect(&mut s, 300.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let dst = rect(&mut s, 10.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("appearance.addFill", &json!({})).unwrap(); // [Fill, Stroke, Fill]
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0], "item": 1})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!((fill_hex(&n, Some(0)), fill_hex(&n, Some(2))), ("#00ff00".into(), "#ff0000".into()));
+}
+
 /// On a path with two fills, a pick of some attributes writes the active lower fill and keeps the top one; a whole
 /// pick replaces the stack whichever row is active.
 #[test]
@@ -1376,7 +1408,8 @@ fn a_pick_onto_a_path_writes_its_active_fill_row() {
     s.execute("appearance.addFill", &json!({})).unwrap(); // [Fill, Stroke, Fill]
     s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
     s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
-    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    // The command has no `item` param: a stroke row named there changes nothing.
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "item": 1})).unwrap();
     let n = node(&s, dst);
     assert_eq!((fill_hex(&n, Some(0)), fill_hex(&n, Some(2))), ("#ff0000".into(), "#00ff00".into()));
     s.execute("eyedropper.setOptions", &json!({"pickUp": true})).unwrap();
