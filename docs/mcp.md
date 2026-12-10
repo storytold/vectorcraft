@@ -1612,7 +1612,7 @@ can't be read becomes a placeholder in its box, named in `warnings` and `missing
 Native files: `run_command document.save {compress: true}` writes a gzip-compressed `.vectorcraft` (the
 `useCompression` preference makes that the default for saves; compressed files open like any other, told apart by
 their content). `version: 2` or `1` writes a file older VectorCraft versions open (format name `drawcraft`, never
-compressed), and `preview: true` embeds a PNG of the first artboard, at most 256 px on its longer side.
+compressed), and `preview: true` embeds a PNG of the first artboard, at most 1024 px on its longer side.
 With `useRememberedOptions: false`, saves use format defaults for omitted options. The native defaults are
 `pdfCompatible: true` and `compress: false`. Explicit options still apply.
 For VectorCraft documents and templates, `rememberCompression: false` applies `compress` to the current write.

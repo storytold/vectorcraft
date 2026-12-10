@@ -8465,6 +8465,7 @@ dependencies = [
  "vectorcraft-engine",
  "vectorcraft-format",
  "vectorcraft-mcp",
+ "vectorcraft-quicklook",
  "vectorcraft-render",
  "vectorcraft-svg",
  "vectorcraft-testkit",
@@ -8612,6 +8613,7 @@ dependencies = [
  "vectorcraft-pathops",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
+ "vectorcraft-quicklook",
  "vectorcraft-render",
  "vectorcraft-scriptcheck",
  "vectorcraft-svg",
@@ -8806,6 +8808,18 @@ dependencies = [
  "wasmparser 0.228.0",
  "wat",
  "web-time",
+]
+
+[[package]]
+name = "vectorcraft-quicklook"
+version = "0.25.3"
+dependencies = [
+ "craft-geom",
+ "image",
+ "rustix 1.1.6",
+ "thiserror 2.0.21",
+ "vectorcraft-doc",
+ "vectorcraft-format",
 ]
 
 [[package]]
