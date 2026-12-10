@@ -420,6 +420,8 @@ impl VectorcraftApp {
 
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
     /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
+    /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
+    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411).
     pub(crate) fn dialog_has_keys(&self) -> bool {
         self.dialog_open(OpenFilter::Modal, false)
     }
