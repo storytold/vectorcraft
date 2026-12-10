@@ -18436,6 +18436,7 @@ sets the options of every selected blend, or of the blend `id` alone. Each blend
 keeps its own value for the others, so a call with `colorShift` alone leaves each blend's spacing, orientation, type
 and ramp as they were. `starts` needs `id`: per key object of that blend, in order, it gives the anchor the blend
 starts from on that key, counted as `object.blend.make`'s `starts` counts them, and `null` keeps the key's own start.
+The `starts` value must be an array; a top-level `null` is an error.
 More entries than the blend has keys, and an index past a key's last anchor, are errors. With the Blend tool, a click
 on an anchor of one of a blend's key objects and then on an anchor of another of its keys runs it with those two
 anchors; a click on a key's anchor and then on another object adds that object to the blend. `spacing` without

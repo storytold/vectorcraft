@@ -539,7 +539,7 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
 /// starts from on it (counted as `object.blend.make`'s `starts` counts), or null to keep its own.
 fn key_starts_param(s: &Session, p: &Value, id: Option<NodeId>) -> Result<Vec<Option<u32>>> {
     const C: &str = "object.blend.options";
-    let Some(v) = p.get("starts").filter(|v| !v.is_null()) else { return Ok(vec![]) };
+    let Some(v) = p.get("starts") else { return Ok(vec![]) };
     let Some(id) = id else { return Err(bad(C, "`starts` needs the blend's `id`")) };
     let list = v.as_array().ok_or_else(|| bad(C, "`starts` must be an array of anchor indices (or nulls)"))?;
     let Some(NodeKind::Blend { children, .. }) = s.doc()?.doc.node(id).map(|n| &n.kind) else { return Err(bad(C, "not a blend")) };

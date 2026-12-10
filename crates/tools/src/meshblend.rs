@@ -88,17 +88,23 @@ fn anchor_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<Start> {
     let n = cx.doc.node(id)?;
     let tol = cx.tol(5.0);
     // The anchor of `n` nearest `p` and its distance, counted as `start_paths` counts them.
-    let nearest = |n: &vectorcraft_doc::Node| {
+    let nearest = |n: &vectorcraft_doc::Node, transform: craft_geom::Affine| {
         let anchors = vectorcraft_doc::blend::start_paths(n)
             .into_iter()
             .flat_map(|(path, shown)| path.subpaths.iter().flat_map(|s| &s.anchors).map(move |a| (a.p, shown)));
-        anchors.enumerate().filter(|(_, (_, shown))| *shown).map(|(i, (a, _))| (i, a.distance(p))).min_by(|x, y| x.1.total_cmp(&y.1))
+        anchors.enumerate().filter(|(_, (_, shown))| *shown).map(|(i, (a, _))| (i, (transform * a).distance(p))).min_by(|x, y| x.1.total_cmp(&y.1))
     };
     let (start, d) = match &n.kind {
-        NodeKind::Blend { children, .. } => {
-            children.iter().enumerate().filter_map(|(k, key)| nearest(key).map(|(i, d)| (Start::Key(k, i), d))).min_by(|x, y| x.1.total_cmp(&y.1))?
+        NodeKind::Blend { children, spec } => {
+            let transforms = vectorcraft_doc::blend::blend_key_transforms(children, spec);
+            children
+                .iter()
+                .zip(transforms)
+                .enumerate()
+                .filter_map(|(k, (key, transform))| nearest(key, transform).map(|(i, d)| (Start::Key(k, i), d)))
+                .min_by(|x, y| x.1.total_cmp(&y.1))?
         }
-        _ => nearest(n).map(|(i, d)| (Start::Object(i), d))?,
+        _ => nearest(n, craft_geom::Affine::IDENTITY).map(|(i, d)| (Start::Object(i), d))?,
     };
     (d <= tol).then_some(start)
 }
@@ -113,7 +119,10 @@ fn pick(cx: &ToolContext, p: Point) -> Option<Pick> {
 fn start_point(n: &vectorcraft_doc::Node, start: Start) -> Option<Point> {
     match (start, &n.kind) {
         (Start::Object(i), _) => vectorcraft_doc::blend::start_point(n, i),
-        (Start::Key(k, i), NodeKind::Blend { children, .. }) => vectorcraft_doc::blend::start_point(children.get(k)?, i),
+        (Start::Key(k, i), NodeKind::Blend { children, spec }) => {
+            let point = vectorcraft_doc::blend::start_point(children.get(k)?, i)?;
+            vectorcraft_doc::blend::blend_key_transforms(children, spec).get(k).map(|transform| *transform * point)
+        }
         (Start::Key(..), _) => None,
     }
 }
@@ -656,6 +665,39 @@ mod tests {
         let mut t = BlendTool::default();
         t.pointer(&c, &down(25.0, 325.0));
         assert_eq!(t.first, Some((g, None)));
+    }
+
+    #[test]
+    fn blend_tool_picks_and_marks_path_oriented_keys_at_their_displayed_anchors() {
+        use craft_geom::{Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut d, _) = doc_with_rect();
+        let l = d.layers[0].id;
+        let (g, a, b) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let key = |id, x| Arc::new(Node::path(id, rectangle(Rect::new(x, x, x + 40.0, x + 40.0)), Appearance::default_art()));
+        let keys = vec![key(a, 0.0), key(b, 200.0)];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), orientation: BlendOrientation::AlignToPath, ..Default::default() };
+        let drawn = vectorcraft_doc::blend::blend_expand(&keys, &spec);
+        let first = vectorcraft_doc::blend::start_point(&drawn[0], 0).unwrap();
+        let last = vectorcraft_doc::blend::start_point(drawn.last().unwrap(), 2).unwrap();
+        assert!(first.distance(vectorcraft_doc::blend::start_point(&keys[0], 0).unwrap()) > 5.0);
+        d.insert(Some(l), 1, Node::new(g, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut t = BlendTool::default();
+        assert_eq!(t.cursor(&c, first, Mods::default()), Cursor::BlendAnchor);
+        assert_eq!(
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, first.x, first.y)),
+            vec![Action::Exec("select.set".into(), json!({"ids": [g.0]}))]
+        );
+        assert!(t.overlays(&c).iter().any(|overlay| matches!(overlay, Overlay::Anchor { p, .. } if p.distance(first) < 1e-6)));
+        assert_eq!(
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, last.x, last.y)),
+            vec![Action::Exec("object.blend.options".into(), json!({"id": g.0, "starts": [0, 2]}))]
+        );
     }
 
     #[test]
