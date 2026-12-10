@@ -66,6 +66,8 @@ struct Press {
     dragged: bool,
     begun: bool,
     what: Target,
+    /// The document and ordered type baseline at Alt-down, until the first drag starts.
+    type_path_at_down: Option<(u64, craft_geom::PathData)>,
 }
 
 /// An anchor being placed at `at`, its handles `h_in` and `h_out`, on `path` (none: the first
@@ -157,7 +159,7 @@ fn selected_alone(cx: &ToolContext, id: NodeId) -> bool {
     sel == [id] || cx.doc.parent_of(id).is_some_and(|p| sel == [p] && cx.doc.node(p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })))
 }
 
-fn type_path_anchor(cx: &ToolContext, p: Point) -> Option<Target> {
+fn type_path_anchor(cx: &ToolContext, p: Point) -> Option<(Target, craft_geom::PathData)> {
     let owners = editable_anchor_owners(cx).filter(|&id| cx.doc.node(id).is_some_and(crate::select::is_path_type));
     let (id, si, ai) = anchor_in(cx, owners, p, cx.point_tol())?;
     let path = cx.doc.node(id)?.anchor_path()?;
@@ -165,7 +167,7 @@ fn type_path_anchor(cx: &ToolContext, p: Point) -> Option<Target> {
     let at = subpath.anchors.get(ai)?.p;
     let out = subpath.has_segment(ai, true);
     // An open path's last anchor has only an incoming handle that can curve the baseline.
-    (out || subpath.has_segment(ai, false)).then_some(Target::TypePathAnchor { id, si, ai, at, out, pending: None })
+    (out || subpath.has_segment(ai, false)).then(|| (Target::TypePathAnchor { id, si, ai, at, out, pending: None }, path.into_owned()))
 }
 
 impl SmartPenTool {
@@ -174,8 +176,15 @@ impl SmartPenTool {
     fn marquee_event(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
         match (ev.kind, self.marquee) {
             (PointerKind::Down, None) if ev.mods.alt && self.active(cx).is_none() && self.hit(cx, ev.pos) == Hit::Nothing => {
-                if let Some(what) = type_path_anchor(cx, ev.pos) {
-                    self.press = Some(Press { at: ev.pos, mods: ev.mods, dragged: false, begun: false, what });
+                if let Some((what, baseline)) = type_path_anchor(cx, ev.pos) {
+                    self.press = Some(Press {
+                        at: ev.pos,
+                        mods: ev.mods,
+                        dragged: false,
+                        begun: false,
+                        what,
+                        type_path_at_down: Some((cx.revision.0, baseline)),
+                    });
                 } else {
                     self.marquee = Some((ev.pos, ev.pos, ev.mods.shift));
                 }
@@ -310,7 +319,7 @@ impl SmartPenTool {
     }
 
     fn press_down(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point) -> Vec<Action> {
-        let press = |what| Press { at: ev.pos, mods: ev.mods, dragged: false, begun: false, what };
+        let press = |what| Press { at: ev.pos, mods: ev.mods, dragged: false, begun: false, what, type_path_at_down: None };
         match self.hit(cx, ev.pos) {
             Hit::Close(id, si, first) => {
                 let anchor = first_anchor(cx, id, si).map(|a| (a, a.h_out));
@@ -403,6 +412,21 @@ impl SmartPenTool {
                 ("Move Direction Handle", Action::Preview("path.setHandle".into(), params))
             }
             Target::TypePathAnchor { id, si, ai, at, out, .. } => {
+                // No engine interaction exists until Begin. Reject a stale index before it can be previewed.
+                if first
+                    && pr.type_path_at_down.take().is_none_or(|(uid, baseline)| {
+                        uid != cx.revision.0
+                            || cx
+                                .doc
+                                .node(id)
+                                .filter(|n| crate::select::is_path_type(n))
+                                .and_then(|n| n.anchor_path())
+                                .is_none_or(|current| current.subpaths != baseline.subpaths)
+                    })
+                {
+                    self.snap.clear();
+                    return vec![];
+                }
                 let h = Self::handle_to(cx, at, ev.pos, at, shift, false);
                 pr.what = Target::TypePathAnchor { id, si, ai, at, out, pending: Some(h) };
                 let which = if out { "out" } else { "in" };

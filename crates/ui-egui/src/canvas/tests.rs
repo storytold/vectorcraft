@@ -506,7 +506,23 @@ fn smart_pen_alt_drag_pulls_type_path_handles_without_taking_over_other_gestures
 fn smart_pen_type_path_drag_keeps_deferred_feedback_and_drops_renumbered_handles() {
     use vectorcraft_doc::NodeId;
 
-    for (real_time, insertion) in [(false, None), (true, Some(false)), (true, Some(true)), (false, Some(true))] {
+    #[derive(Clone, Copy)]
+    enum Between {
+        Unchanged,
+        NoOp,
+        InsertBefore(bool),
+        InsertAfter(bool),
+    }
+
+    let edits = [
+        Between::Unchanged,
+        Between::NoOp,
+        Between::InsertBefore(false),
+        Between::InsertBefore(true),
+        Between::InsertAfter(false),
+        Between::InsertAfter(true),
+    ];
+    for (real_time, edit) in [false, true].into_iter().flat_map(|real_time| edits.into_iter().map(move |edit| (real_time, edit))) {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let path = app.run("path.create", json!({"d": "M110 155 L280 155"})).unwrap()["id"].as_u64().unwrap();
@@ -534,38 +550,57 @@ fn smart_pen_type_path_drag_keeps_deferred_feedback_and_drops_renumbered_handles
                 view,
             );
         };
-        event(&mut app, PointerKind::Down, from);
-        event(&mut app, PointerKind::Drag, to);
+        let insert = |app: &mut VectorcraftApp, same_owner| {
+            app.run("path.insertAnchor", json!({"id": if same_owner { id } else { other }, "subpath": 0, "segment": 0, "t": 0.5})).unwrap();
+        };
         let shows_handle = |app: &mut VectorcraftApp| {
             app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Handle { p, .. } if p.distance(constrained) < 0.1))
         };
-        assert!(shows_handle(&mut app), "the overlay follows the constrained point, with Real-time Drawing {real_time}");
-        if !real_time {
-            assert_eq!(state(&app), initial, "the document edit waits for release");
+        event(&mut app, PointerKind::Down, from);
+        assert!(app.session.active().unwrap().interaction.is_none(), "Down has not started the edit");
+        match edit {
+            Between::InsertBefore(same_owner) => insert(&mut app, same_owner),
+            Between::NoOp => {
+                let handle = initial.0.subpaths[0].anchors[1].h_in;
+                app.run("path.setHandle", json!({"id": id, "subpath": 0, "anchor": 1, "which": "in", "x": handle.x, "y": handle.y})).unwrap();
+                assert_eq!(state(&app), initial, "setting the existing handle is a no-op");
+            }
+            _ => {}
         }
+        let before_drag = state(&app);
+        event(&mut app, PointerKind::Drag, to);
 
-        if let Some(same_owner) = insertion {
-            app.run("path.insertAnchor", json!({"id": if same_owner { id } else { other }, "subpath": 0, "segment": 0, "t": 0.5})).unwrap();
-            assert_eq!(shows_handle(&mut app), !same_owner);
-            if same_owner {
-                let inserted = state(&app);
-                let mut expected = initial.0.clone();
-                expected.subpaths[0].insert_anchor(0, 0.5);
-                assert_eq!(inserted.0, expected, "the pending handle was not replayed on the new anchor");
-                assert_eq!(inserted.1, initial.1 + 1);
-                event(&mut app, PointerKind::Drag, to + craft_geom::Vec2::new(-12.0, -8.0));
-                event(&mut app, PointerKind::Up, to);
-                assert_eq!(state(&app), inserted, "later pointer events cannot edit through the cancelled press");
-                app.run("edit.undo", json!({})).unwrap();
-                assert_eq!(state(&app), initial, "one Undo removes only the insertion");
-                continue;
+        if !matches!(edit, Between::InsertBefore(true)) {
+            assert!(shows_handle(&mut app), "the constrained overlay is visible with Real-time Drawing {real_time}");
+            if !real_time {
+                assert_eq!(state(&app), before_drag, "the document edit waits for release");
             }
         }
-
+        if let Between::InsertAfter(same_owner) = edit {
+            insert(&mut app, same_owner);
+        }
+        if matches!(edit, Between::InsertBefore(true) | Between::InsertAfter(true)) {
+            let inserted = state(&app);
+            let mut expected = initial.0.clone();
+            expected.subpaths[0].insert_anchor(0, 0.5);
+            assert_eq!(inserted.0, expected, "the indexed preview did not edit the new anchor");
+            assert_eq!(inserted.1, initial.1 + 1);
+            assert!(!shows_handle(&mut app));
+            assert!(app.session.active().unwrap().interaction.is_none());
+            event(&mut app, PointerKind::Drag, to + craft_geom::Vec2::new(-12.0, -8.0));
+            event(&mut app, PointerKind::Up, to);
+            assert_eq!(state(&app), inserted, "later pointer events cannot edit through the cancelled press");
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(state(&app), initial, "one Undo removes only the insertion");
+            continue;
+        }
+        assert!(shows_handle(&mut app), "unrelated edits leave the handle visible");
         event(&mut app, PointerKind::Up, to);
         let (edited, undo) = state(&app);
         assert!(edited.subpaths[0].anchors[1].h_in.distance(constrained) < 0.1);
-        let insertions = usize::from(insertion.is_some());
+        assert_eq!(edited.subpaths[0].anchors[1].h_out, initial.0.subpaths[0].anchors[1].h_out);
+        assert!(app.session.active().unwrap().interaction.is_none());
+        let insertions = usize::from(matches!(edit, Between::InsertBefore(false) | Between::InsertAfter(false)));
         assert_eq!(undo, initial.1 + insertions + 1, "the handle commits once");
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(state(&app), (initial.0, initial.1 + insertions));
