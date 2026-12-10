@@ -317,7 +317,6 @@ pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: imp
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
     let mut path = n.anchor_path().map(std::borrow::Cow::into_owned).ok_or_else(|| EngineError::Other(format!("object {id} is not a path")))?;
     let r = f(&mut path)?;
-    let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
     let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::NoNode(id)) };
     let is_area = matches!(t.kind, vectorcraft_doc::TextKind::Area { .. });
     if is_area {
@@ -328,6 +327,7 @@ pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: imp
             sp.closed = true;
         }
     }
+    let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
     if !within {
         let message = if is_area {
             "An area text frame must stay within the canvas."
