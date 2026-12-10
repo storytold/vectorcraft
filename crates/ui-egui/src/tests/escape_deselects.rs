@@ -191,4 +191,12 @@ fn escape_from_a_floating_panel_keeps_the_selection_while_the_pen_draws() {
     panel_keys(&mut app, true);
     panel_keys(&mut app, false);
     assert_eq!(selected(&app), before, "the Escape keeps the selection");
+    assert!(app.session.tool_ends_on_escape(app.view_info()), "and the path is still being drawn");
+
+    // With no path being drawn, the same Escape from the panel's window deselects.
+    app.select_tool("selection");
+    assert!(!app.session.tool_ends_on_escape(app.view_info()) && selected(&app) > 0);
+    panel_keys(&mut app, true);
+    panel_keys(&mut app, false);
+    assert_eq!(selected(&app), 0, "an Escape from the panel's window deselects with nothing else to end");
 }
