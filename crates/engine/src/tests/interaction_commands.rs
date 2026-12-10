@@ -3442,6 +3442,79 @@ fn a_save_inside_a_discarded_preview_keeps_its_file_and_saved_state_on_replay() 
     }
 }
 
+/// The Variables panel's order, Reselect, the recalled selection, the Layers panel row to show and
+/// Global Edit, set inside a canceled or replaced preview, stay live and on replay.
+#[test]
+fn commands_inside_a_discarded_preview_keep_their_document_state_on_replay() {
+    for replace in [false, true] {
+        let (mut s, target, other) = two_squares(true);
+        let (mut replayed, _, _) = two_squares(true);
+        for session in [&mut s, &mut replayed] {
+            session.execute("select.save", &json!({"name": "Square"})).unwrap();
+        }
+        let before = s.doc().unwrap().clone();
+        let start = s.journal.len();
+        s.begin_interaction("Rotate").unwrap();
+        s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+        s.execute("variable.sort", &json!({"by": "name", "descending": true})).unwrap();
+        s.execute("select.same.fillColor", &json!({})).unwrap();
+        s.execute("select.recall", &json!({"name": "Square"})).unwrap();
+        s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        s.execute("layer.locate", &json!({"id": other.0})).unwrap();
+        s.execute("select.globalEdit", &json!({})).unwrap();
+        if replace {
+            s.preview("object.rotate", &json!({"angle": 45})).unwrap();
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        replay_from(&s, start, &mut replayed);
+        let (live, again) = (s.doc().unwrap(), replayed.doc().unwrap());
+        assert_ne!(live.variables_sort, before.variables_sort);
+        assert_eq!(again.variables_sort, live.variables_sort);
+        assert_ne!(live.last_selection_cmd, before.last_selection_cmd);
+        assert_eq!(again.last_selection_cmd, live.last_selection_cmd);
+        let recalled = live.recalled_selection.index_in(&live.doc.saved_selections);
+        assert_ne!(recalled, before.recalled_selection.index_in(&before.doc.saved_selections));
+        assert_eq!(again.recalled_selection.index_in(&again.doc.saved_selections), recalled);
+        assert_ne!(live.layers_reveal, before.layers_reveal);
+        assert_eq!(again.layers_reveal, live.layers_reveal);
+        let members = |st: &crate::DocState| st.global_edit.as_ref().map(|edit| edit.members.clone());
+        assert_ne!(members(live), members(&before));
+        assert_eq!(members(again), members(live));
+        assert_eq!(again.selection, live.selection);
+        assert!(again.doc.layers == live.doc.layers);
+    }
+}
+
+/// A discarded revert keeps the starting artwork and leaves Global Edit off.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_discarded_revert_does_not_keep_global_edit_for_the_reverted_content() {
+    let dir = vectorcraft_testkit::TempDir::new("preview-revert-state");
+    let (mut s, _) = session(true);
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap();
+    let target = s.doc().unwrap().selection.objects[0];
+    s.execute("document.save", &json!({"path": dir.join("squares.vectorcraft"), "modified": null})).unwrap();
+    s.execute("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+    let layers = s.doc().unwrap().doc.layers.clone();
+    let result = s
+        .execute(
+            "command.batch",
+            &json!({"inside": 0, "discard": true, "commands": [
+                {"command": "file.revert", "params": {}},
+                {"command": "select.set", "params": {"ids": [target.0]}},
+                {"command": "select.globalEdit", "params": {}}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(result["results"].as_array().unwrap().len(), 3);
+    assert_eq!(result["results"][2]["active"], true);
+    assert_eq!(result["results"][2]["count"], 2);
+    assert!(s.doc().unwrap().global_edit.is_none());
+    assert!(s.doc().unwrap().doc.layers == layers);
+}
+
 /// Script objects for styles restored by a discard batch keep referring to those styles.
 #[test]
 fn a_discarding_batch_restores_the_scripts_style_trail() {

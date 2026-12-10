@@ -139,7 +139,10 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let results = match r {
         Ok(results) if discard => {
             s.swatch_renames = swatch_renames;
-            // A preview reset restores only its own document, if it is still open, and keeps its save metadata.
+            // A preview reset restores only its own document, if it is still open.
+            // Its save metadata stays as the steps left it. If the content was not replaced,
+            // the Variables panel's order, Reselect, the recalled selection, the Layers panel
+            // row to show and Global Edit also stay as the steps left them.
             // An inside step's grid view change stays in the interaction's snapshot, as when an
             // outside command changes the view during a live preview that is canceled.
             if let Some(mut before) = start.into_iter().find(|st| Some(st.uid) == preview_uid)
@@ -155,6 +158,14 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                 before.converted = after.converted;
                 before.recovered = after.recovered;
                 before.saved_doc.clone_from(&after.saved_doc);
+                if before.reverts == after.reverts {
+                    before.variables_sort = after.variables_sort;
+                    before.last_selection_cmd.clone_from(&after.last_selection_cmd);
+                    before.recalled_selection.clone_from(&after.recalled_selection);
+                    before.layers_reveal = after.layers_reveal;
+                    before.global_edit.clone_from(&after.global_edit);
+                    super::super::globaledit::follow_history(&mut before);
+                }
                 before.revision = after.revision.saturating_add(1);
                 crate::deselect_hidden(&s.menu, &before.doc, &mut before.selection);
                 *after = before;
