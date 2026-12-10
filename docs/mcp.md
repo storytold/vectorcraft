@@ -9281,9 +9281,11 @@ colours and leaves the rest alone.
 
 `paint.editGradient {"stop": {"index": 1, "color": "#336699"}, "keepModel": true}` edits one stop
 of each targeted gradient. Each object and text run keeps its other stops, placement, gradient kind and
-appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity` (0 to 1 or 0 to 100),
+appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity`,
 `offset` (0 to 1), or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's
 own color and removes its color-swatch link. A color or swatch replaces that stop's color and link.
+The `opacity` field takes a fraction from `0` through `1` or a percentage above `1` through `100`.
+A value of `0.01` sets opacity to 1%, and `1` sets it to 100%.
 Replacing the color or swatch clears the stop's explicit process plates. Mode conversion also clears
 them if it changes the color or removes the swatch link. Other stop fields stay unchanged.
 Solid paints and gradients without that stop are skipped.

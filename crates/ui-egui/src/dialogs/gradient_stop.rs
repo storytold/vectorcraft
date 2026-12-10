@@ -1910,6 +1910,122 @@ mod tests {
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
     }
 
+    fn preview_popover_color(app: &mut VectorcraftApp) {
+        let ctx = ctx(app);
+        let dialogs = app.dialogs().unwrap();
+        let picked = PickedColor::rgb(Srgba::from_hex("#ff0000").unwrap());
+        ctx.run_ui(Default::default(), |ui| {
+            let mut state = ColorPanelState::default();
+            let mut output = ColorPanel::new(Bind::bound(&mut state), [picked.color; 2]).show(ui);
+            output.edits.push((PanelTarget::Foreground, EditEvent::update(GestureId::new(1), picked)));
+            dialogs.with(|host| {
+                host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.panels.push(output);
+            });
+        })
+        .textures_delta
+        .clear();
+        host::pump(app, &ctx);
+        assert!(is_open(app));
+        assert!(app.session.in_interaction());
+        assert_eq!(selected(app).unwrap().color().to_hex(), "#ff0000");
+    }
+
+    #[test]
+    fn color_preview_survives_location_confirm() {
+        let mut app = distinct_gradients();
+        let before = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        open_popover(&mut app);
+        preview_popover_color(&mut app);
+        let mut expected = fills(&app);
+        for paint in &mut expected {
+            let Paint::Gradient(paint) = paint else { panic!("expected a gradient") };
+            paint.gradient.stops[1].offset = 0.25;
+        }
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "location", "value": 25}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(fills(&app), expected);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), before);
+    }
+
+    fn assert_mode_converts_preview(app: &mut VectorcraftApp) {
+        let before = fills(app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        assert_ne!(selected(app).unwrap().color().to_hex(), "#ff0000");
+        preview_popover_color(app);
+        let command = mode_command(ColorPanelMode::GrayscaleSlider);
+        let reply = crate::testing::control_reply(app, "ui.menu.invoke", json!({"command": command.id, "params": command.params}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(selected(app).unwrap().color(), Color::gray(0.7));
+        assert_eq!(app.ui.color_panel.mode, ColorPanelMode::GrayscaleSlider);
+        assert!(is_open(app));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(app), before);
+    }
+
+    #[test]
+    fn color_preview_is_used_for_stop_mode_command() {
+        let mut app = app();
+        open_popover(&mut app);
+        assert_mode_converts_preview(&mut app);
+    }
+
+    #[test]
+    fn color_preview_is_used_for_point_mode_command() {
+        let mut app = app();
+        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+        app.run("paint.freeform.addPoint", json!({"at": [150, 150], "color": "#0000ff"})).unwrap();
+        let Some(Target::Point(_, point, index)) = selected(&app) else { panic!("expected a freeform point") };
+        open_at(&mut app, index, Anchor::Chip(point.at));
+        assert_mode_converts_preview(&mut app);
+    }
+
+    #[test]
+    fn color_preview_survives_point_properties_and_subsequent_edit() {
+        let mut app = distinct_gradients();
+        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        let before = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        open_at(&mut app, 0, opener());
+        preview_popover_color(&mut app);
+        let mut expected = fills(&app);
+        for paint in &mut expected {
+            let Paint::Gradient(paint) = paint else { panic!("expected a gradient") };
+            let mut freeform = shown_points(paint).into_owned();
+            freeform.points[0].opacity = 0.25;
+            freeform.points[0].spread = 0.6;
+            paint.set_freeform(freeform);
+        }
+        for (field, value) in [("opacity", 25), ("spread", 60)] {
+            let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(fills(&app), expected);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        open_at(&mut app, 0, opener());
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "opacity", "value": 75}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let Some(Target::Point(_, point, _)) = selected(&app) else { panic!("expected a freeform point") };
+        assert!(point.opacity > 0.25);
+        assert_eq!(point.color.to_hex(), "#ff0000");
+        assert_eq!(point.spread, 0.6);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 2);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), expected);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), before);
+    }
+
     #[test]
     fn the_popover_keeps_editing_the_stop_after_moving_it() {
         let mut app = app();

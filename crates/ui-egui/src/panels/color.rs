@@ -377,7 +377,7 @@ fn try_apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behi
         }
         Target::Point { index, .. } if !behind => {
             let p = json!({"index": index, "color": color_json(&c), "stroke": !app.session.fill_active, "keepModel": true});
-            try_live_run(app, "Color", "paint.freeform.setPoint", p, phase)
+            super::gradient::try_edit_point(app, "Color", p, phase)
         }
         _ => {
             let cmd = super::proxy_cmd(app, behind);
@@ -456,7 +456,7 @@ fn convert_target_to_mode(app: &mut VectorcraftApp, tgt: &Target, mode: ColorPan
             }
             Target::Point { index, .. } => {
                 let p = json!({"index": index, "colorMode": model, "stroke": !app.session.fill_active});
-                return try_live_run(app, "Color", "paint.freeform.setPoint", p, Live::Released);
+                return super::gradient::try_edit_point(app, "Color", p, Live::Released);
             }
             _ => {}
         }
