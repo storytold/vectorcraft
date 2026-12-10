@@ -436,6 +436,9 @@ fn save_pdf_and_summary_wait_for_the_drawing_that_opened_them() {
     app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.5"})).unwrap();
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    pump(&mut app);
+    assert!(summary(&app).contains("original drawing"));
     let error = app.run(SAVE_SUMMARY, json!({"path": "/tmp/summary.txt"})).unwrap_err();
     assert!(error.contains("original drawing"), "{error}");
     confirm(&mut app);
@@ -444,6 +447,8 @@ fn save_pdf_and_summary_wait_for_the_drawing_that_opened_them() {
     assert_eq!(fget(&app, "compatibility"), "1.5");
 
     app.run("document.activate", json!({"index": 0})).unwrap();
+    pump(&mut app);
+    assert!(!summary(&app).contains("original drawing"));
     confirm(&mut app);
     assert!(!is_open(&app));
     let w = written.borrow();
@@ -580,9 +585,7 @@ fn changing_compression_dpi_does_not_encode_pdf_pages_on_the_ui_thread() {
         let (mut app, written) = app();
         if with_image {
             const PIXELS: u32 = 2048;
-            let rgb = RgbImage::from_fn(PIXELS, PIXELS, |x, y| {
-                Rgb([(x % 256) as u8, (y % 256) as u8, ((x * y) % 251) as u8])
-            });
+            let rgb = RgbImage::from_fn(PIXELS, PIXELS, |x, y| Rgb([(x % 256) as u8, (y % 256) as u8, ((x * y) % 251) as u8]));
             let mut png = Cursor::new(Vec::new());
             DynamicImage::ImageRgb8(rgb).write_to(&mut png, ImageFormat::Png).unwrap();
             app.session
@@ -1129,24 +1132,33 @@ fn save_pdf_flattens_transparent_document_without_modal_prompt() {
 
 #[test]
 fn summary_warnings_include_flattener_resolutions_when_flattening_transparency() {
-    let (mut app, _) = app();
+    let (mut app, written) = app();
     app.run("transparency.set", json!({"opacity": 50})).unwrap();
 
     app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+    set_field(&app, "section", json!("summary"));
     pump(&mut app);
     let text = summary(&app);
     assert!(text.contains("1200") && text.contains("300"), "{text}");
 
     // With a custom flattener override, the resolution in the warning reflects the options
+    set_field(&app, "section", json!("advanced"));
     dialog_set(&mut app, "flattener.lineArtPpi", json!(600));
     dialog_set(&mut app, "flattener.gradientPpi", json!(200));
     pump(&mut app);
-    let text = summary(&app);
-    assert!(text.contains("600") && text.contains("200"), "{text}");
+    assert!(!summary(&app).contains("1200"), "the hidden Summary must drop its old document report");
+
+    let saved = save_summary_to(&mut app, &written, "/tmp/flattener-summary.txt");
+    assert!(saved.contains("600") && saved.contains("200") && !saved.contains("1200"), "{saved}");
+    pump(&mut app);
+    set_field(&app, "section", json!("summary"));
+    pump(&mut app);
+    assert_eq!(summary(&app), saved);
 
     // An opaque document is not flattened, so there is nothing to warn about.
     let (mut plain, _) = app_without_transparency();
     plain.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+    set_field(&plain, "section", json!("summary"));
     pump(&mut plain);
     assert!(!summary(&plain).contains("1200"));
 }
