@@ -2702,7 +2702,8 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let select_anchor = switch_or(p, "selectAnchor", false, "path.insertAnchor")?;
     let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
         if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
-            let kept = if let Some(NodeKind::Text(text)) = d.node_mut(id).map(|n| &mut n.kind) {
+            let outside_perspective = d.node(id).is_some_and(|n| n.extras().perspective.is_none());
+            let kept = if let Some(NodeKind::Text(text)) = d.node_mut(id).filter(|_| outside_perspective).map(|n| &mut n.kind) {
                 if let vectorcraft_doc::TextKind::Area { frame } = &text.kind {
                     let (mut frame, mut corners) = (frame.clone(), text.frame_corners.clone());
                     let idx = vectorcraft_doc::insert_corner_anchor(&mut frame, &mut corners, si, seg, t);
