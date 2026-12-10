@@ -3831,6 +3831,63 @@ fn macro_args(b: &[u8], name: usize) -> Option<(usize, usize)> {
 /// Checks whether `start` runs whenever assertions pass, or may run at all when `may_run` is true.
 /// `active` holds positions being checked so recursive closure calls terminate.
 fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, active: &[usize], may_run: bool) -> bool {
+    if !may_run {
+        return runs_with_assertion_uncached(b, from, to, start, active, false);
+    }
+    if active.contains(&start) {
+        EXECUTION_REACHABILITY.with(|state| state.borrow_mut().cycles += 1);
+        return false;
+    }
+    let key = (b.as_ptr() as usize, b.len(), from, to, start);
+    if let Some(result) = EXECUTION_REACHABILITY.with(|state| state.borrow().results.get(&key).copied()) {
+        return result;
+    }
+    let cycles = EXECUTION_REACHABILITY.with(|state| {
+        let mut state = state.borrow_mut();
+        state.depth += 1;
+        state.cycles
+    });
+    let _scope = ExecutionScope;
+    let result = runs_with_assertion_uncached(b, from, to, start, active, true);
+    EXECUTION_REACHABILITY.with(|state| {
+        let mut state = state.borrow_mut();
+        if result || state.cycles == cycles {
+            state.results.insert(key, result);
+        }
+    });
+    result
+}
+
+struct ExecutionReachability {
+    depth: usize,
+    cycles: usize,
+    results: BTreeMap<(usize, usize, usize, usize, usize), bool>,
+}
+
+std::thread_local! {
+    static EXECUTION_REACHABILITY: RefCell<ExecutionReachability> = const {
+        RefCell::new(ExecutionReachability { depth: 0, cycles: 0, results: BTreeMap::new() })
+    };
+}
+
+struct ExecutionScope;
+
+impl Drop for ExecutionScope {
+    fn drop(&mut self) {
+        EXECUTION_REACHABILITY.with(|state| {
+            let mut state = state.borrow_mut();
+            state.depth -= 1;
+            if state.depth == 0 {
+                state.results.clear();
+                state.cycles = 0;
+            }
+        });
+    }
+}
+
+fn runs_with_assertion_uncached(b: &[u8], from: usize, to: usize, start: usize, active: &[usize], may_run: bool) -> bool {
+    #[cfg(test)]
+    EXECUTION_CHECK_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
     if active.contains(&start) || may_run && in_sibling_arm(b, from, start, to) {
         return false;
     }
@@ -4048,7 +4105,7 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
     let binding_head = unwrapped.unwrap_or(bare);
     let Some(binding) = binding_head.trim_start().strip_suffix('=').and_then(|h| h.strip_prefix("let")).filter(|h| opens_let_pattern(h)) else {
         // Other callees may invoke or retain a callback, but an unused constructor only stores it.
-        let discarded = bare.ends_with('(') && (stmt + bare.len()).checked_sub(1).is_some_and(|open| discarding_call_at(b, open));
+        let discarded = closure_body_end(b, end, to).is_some_and(|close| discarded_expression(b, from, stmt + bare.len(), close + 1));
         let may_call = may_run
             && !discarded
             && closure_body_end(b, end, to).is_some_and(|close| !stored_closure(b, from, stmt + bare.len(), close, to, &active, asynchronous));
@@ -4356,12 +4413,17 @@ fn closure_calls(b: &[u8], name: &str, bound: usize, after: usize, to: usize, as
 }
 
 fn callback_call(b: &[u8], at: usize, name: &str) -> Option<(usize, usize)> {
-    let (mut call, mut end) = (at, at + name.len());
+    expression_call(b, at, at + name.len())
+}
+
+fn expression_call(b: &[u8], at: usize, end: usize) -> Option<(usize, usize)> {
+    let value = &b[at..end];
+    let (mut call, mut end) = (at, end);
     while let Some(group) = enclosing_open(b, call).filter(|&open| b[open] == b'(') {
         let before = b[..group].trim_ascii_end();
         let close = skip_ws(b, end);
         if matching(b, group) != Some(close)
-            || !callback_alias(&b[group + 1..close], name.as_bytes(), 0)
+            || !callback_alias(&b[group + 1..close], value, 0)
             || before.last().copied().is_some_and(|c| is_ident(c) || matches!(c, b')' | b']' | b'>'))
         {
             break;
@@ -4385,23 +4447,55 @@ fn closure_mentions(b: &[u8], name: &str, bound: usize, after: usize, to: usize)
                 (at < eq || statement_end(&b[..to], eq) < at) && pattern_names(&String::from_utf8_lossy(&b[l + 3..eq])).any(|n| n == name)
             })
     };
-    words(b, name.as_bytes(), after, to)
+    let visible = |at: usize| {
+        // A method (`other.run()`) or a path (`other::run()`) names something else.
+        let before = b[..at].trim_ascii_end();
+        if before.last() == Some(&b'.') || before.ends_with(b"::") || b.get(skip_ws(b, at + name.len())) == Some(&b':') {
+            return false;
+        }
+        let pattern = for_binding(b, name, at).max(closure_binding(b, name, at)).max(arm_binding(b, name, at));
+        !(pattern.is_some_and(|p| p > bound) || words(b, b"let", bound + 3, at).into_iter().any(|l| rebinds(l, at)))
+    };
+    let mentions: Vec<_> = words(b, name.as_bytes(), after, to).into_iter().filter(|&at| visible(at)).collect();
+    let replacements: Vec<_> = mentions
+        .iter()
+        .filter_map(|&at| {
+            let eq = skip_ws(b, at + name.len());
+            let target = callback_assignment(b, eq, to)?;
+            if target.0 != at || words(b, name.as_bytes(), eq + 1, target.2).into_iter().any(&visible) {
+                return None;
+            }
+            Some((at, target.2))
+        })
+        .collect();
+    mentions
         .into_iter()
         .filter(|&at| {
-            // A method (`other.run()`) or a path (`other::run()`) names something else.
-            let before = b[..at].trim_ascii_end();
-            if before.last() == Some(&b'.') || before.ends_with(b"::") || b.get(skip_ws(b, at + name.len())) == Some(&b':') {
-                return false;
-            }
-            let pattern = for_binding(b, name, at).max(closure_binding(b, name, at)).max(arm_binding(b, name, at));
-            !(pattern.is_some_and(|p| p > bound) || words(b, b"let", bound + 3, at).into_iter().any(|l| rebinds(l, at)))
+            callback_assignment(b, skip_ws(b, at + name.len()), to).is_none_or(|(target, _, _)| target != at)
+                && !replacements.iter().any(|&(write, end)| end < at && assignment_reaches(b, write, at))
         })
         .collect()
+}
+
+fn callback_assignment(b: &[u8], eq: usize, to: usize) -> Option<(usize, String, usize)> {
+    if b.get(eq) != Some(&b'=') || !is_assignment(b, eq) {
+        return None;
+    }
+    let head = b[..eq].trim_ascii_end();
+    let len = head.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let at = head.len() - len;
+    let arm = b[..at].trim_ascii_end().ends_with(b"=>");
+    if len == 0 || head[at].is_ascii_digit() || !(arm || at_statement_start(b, at)) {
+        return None;
+    }
+    let end = if arm { arm_end(b, eq) } else { statement_end(b, eq) }.min(block_close(b, at)).min(to);
+    Some((at, String::from_utf8_lossy(&head[at..]).into_owned(), end))
 }
 
 #[cfg(test)]
 std::thread_local! {
     static CALLBACK_USE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXECUTION_CHECK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -4435,10 +4529,7 @@ impl CallbackUses<'_> {
         let mut uses: Vec<_> =
             closure_calls(b, name, bound, after, to, self.asynchronous).into_iter().map(|at| CallbackUse { at, gates: vec![at] }).collect();
         for at in closure_mentions(b, name, bound, after, to) {
-            let discarded = (bound..at).filter(|&open| b[open] == b'(').any(|open| {
-                matching(b, open)
-                    .is_some_and(|close| at < close && discarding_call_at(b, open) && callback_alias(&b[open + 1..close], name.as_bytes(), 0))
-            });
+            let discarded = discarded_expression(b, bound, at, at + name.len());
             if discarded {
                 continue;
             }
@@ -4470,6 +4561,21 @@ impl CallbackUses<'_> {
                         uses.extend(inherited);
                     }
                 }
+            } else if let Some((write, target, end)) = (bound..at).rev().find_map(|eq| {
+                let (write, target, end) = callback_assignment(b, eq, to)?;
+                (eq < at && at < end && callback_alias(&b[eq + 1..end], name.as_bytes(), 0)).then_some((write, target, end))
+            }) {
+                let declaration = shadow_binding(b, &target, write).unwrap_or(write);
+                if target == name && declaration == bound {
+                    continue;
+                }
+                if depth < 32 && self.expanded.insert((write, target.clone())) {
+                    let mut inherited = self.collect(&target, declaration, end + 1, depth + 1);
+                    for site in &mut inherited {
+                        site.gates.extend([write, at]);
+                    }
+                    uses.extend(inherited);
+                }
             } else {
                 let mut gates = consumer_gates(b, at);
                 gates.push(at);
@@ -4489,10 +4595,7 @@ fn future_uses(b: &[u8], from: usize, to: usize, start: usize, end: usize, depth
         return direct;
     }
     let future = &b[start..end];
-    if (from..start)
-        .filter(|&at| b[at] == b'(')
-        .any(|at| matching(b, at).is_some_and(|close| end <= close && discarding_call_at(b, at) && callback_alias(&b[at + 1..close], future, 0)))
-    {
+    if discarded_expression(b, from, start, end) {
         return vec![];
     }
     if let Some((decl, eq, until)) = words(b, b"let", from, start).into_iter().rev().find_map(|decl| {
@@ -4834,6 +4937,12 @@ fn never_runs_guard(prefix: &[u8]) -> bool {
     fn keyword<'a>(text: &'a [u8], kw: &[u8]) -> Option<&'a [u8]> {
         text.strip_prefix(kw).filter(|rest| !rest.first().copied().is_some_and(is_ident))
     }
+    let guard = words(prefix, b"if", 0, prefix.len())
+        .into_iter()
+        .chain(words(prefix, b"while", 0, prefix.len()))
+        .filter(|&at| at.checked_sub(1).is_none_or(|before| prefix[before] != b'#'))
+        .max();
+    let prefix = guard.map_or(prefix, |at| &prefix[at..]);
     let prefix = keyword(prefix, b"else").map_or(prefix, <[u8]>::trim_ascii_start);
     keyword(prefix, b"if").or_else(|| keyword(prefix, b"while")).is_some_and(|cond| ungrouped(cond) == b"false")
 }
@@ -4845,6 +4954,13 @@ fn ungrouped(mut text: &[u8]) -> &[u8] {
         text = text[1..text.len() - 1].trim_ascii();
     }
     text
+}
+
+fn discarded_expression(b: &[u8], from: usize, start: usize, end: usize) -> bool {
+    let start = skip_ws(b, start);
+    (from..start).filter(|&open| b[open] == b'(').any(|open| {
+        matching(b, open).is_some_and(|close| end <= close && discarding_call_at(b, open) && callback_alias(&b[open + 1..close], &b[start..end], 0))
+    })
 }
 
 fn discarding_call_at(b: &[u8], open: usize) -> bool {
@@ -4864,20 +4980,19 @@ fn discarding_call_at(b: &[u8], open: usize) -> bool {
     }
     let modules = ModuleIndex::new(b);
     let module = modules.at(at);
-    if words(b, b"use", 0, b.len()).into_iter().any(|kw| {
-        let visible =
-            modules.at(kw) == module && enclosing_block(b, kw).is_none_or(|(open, _)| open < at && matching(b, open).is_some_and(|close| at < close));
-        if !visible {
-            return false;
+    let resolver = DropImports { b, modules: &modules, viewer: module };
+    let mut bindings = vec![];
+    for kw in words(b, b"use", 0, b.len()).into_iter().filter(|&kw| modules.at(kw) == module) {
+        let scope = enclosing_block(b, kw).map(|(open, _)| open);
+        if !scope.is_none_or(|open| open < at && matching(b, open).is_some_and(|close| at < close)) {
+            continue;
         }
         let tree = norm_words(&b[kw + 3..statement_end(b, kw)]);
-        let tree = tree.strip_prefix("::").unwrap_or(&tree);
-        use_binds_name(tree, "drop")
-            && !["std", "core"]
-                .into_iter()
-                .any(|root| imported_names(tree, &[root, "mem", "drop"]).into_iter().any(|name| matches!(name, "drop" | "*")))
-    }) {
-        return false;
+        for (explicit, target) in resolver.sources(module, &tree, "drop") {
+            if let Some(other) = resolver.binding(target) {
+                bindings.push((scope.unwrap_or(0), explicit, other));
+            }
+        }
     }
     let members: Vec<_> = [(b"impl".as_slice(), 4), (b"trait".as_slice(), 5)]
         .into_iter()
@@ -4891,33 +5006,172 @@ fn discarding_call_at(b: &[u8], open: usize) -> bool {
             })
         })
         .collect();
-    !words(b, b"fn", 0, b.len()).into_iter().any(|kw| {
-        let Some((name, _, body, close)) = item_at(b, kw) else { return false };
+    for kw in words(b, b"fn", 0, b.len()) {
+        let Some((name, _, body, close)) = item_at(b, kw) else { continue };
         if body < at && at < close && binds_parameter(&b[kw..=body], b"drop") {
-            return true;
+            return false;
         }
         let scope = enclosing_block(b, kw).map(|(open, _)| open);
-        name == b"drop"
+        if name == b"drop"
             && modules.at(kw) == module
             && scope.is_none_or(|open| !members.contains(&open) && open < at && matching(b, open).is_some_and(|close| at < close))
-    })
-}
-
-fn use_binds_name(tree: &str, name: &str) -> bool {
-    let mut pending = vec![tree];
-    while let Some(tree) = pending.pop() {
-        if let Some(open) = tree.find('{') {
-            let Some(group) = tree[open + 1..].strip_suffix('}') else { return true };
-            pending.extend(split_args(group.as_bytes(), 0, group.len()).into_iter().map(|(from, to)| &group[from..to]));
-        } else {
-            let leaf = tree.rsplit("::").next().unwrap_or(tree);
-            let imported = leaf.rsplit_once(" as ").map_or(leaf, |(_, alias)| alias);
-            if imported == name || imported == "*" {
-                return true;
-            }
+        {
+            bindings.push((scope.unwrap_or(0), true, true));
         }
     }
-    false
+    let best = bindings.iter().map(|&(scope, explicit, _)| (scope, explicit)).max();
+    !bindings.into_iter().any(|(scope, explicit, other)| Some((scope, explicit)) == best && other)
+}
+
+enum ImportedDrop {
+    Standard,
+    Opaque,
+    Local(Option<usize>, String),
+}
+
+struct DropImports<'a> {
+    b: &'a [u8],
+    modules: &'a ModuleIndex,
+    viewer: Option<usize>,
+}
+
+impl DropImports<'_> {
+    fn module(&self, from: Option<usize>, path: &[&str]) -> Option<Option<usize>> {
+        let mut module = from;
+        for &part in path {
+            match part {
+                "" | "crate" => module = None,
+                "self" => {}
+                "super" => module = self.modules.parents.get(&module?)?.0,
+                name => {
+                    let child = |parent| {
+                        self.modules.parents.iter().find_map(|(&open, &(owner, _))| {
+                            (owner == parent && inline_module_name(&self.b[..open]) == Some(name.trim_start_matches("r#").as_bytes())).then_some(open)
+                        })
+                    };
+                    module = Some(child(module)?);
+                }
+            }
+        }
+        Some(module)
+    }
+
+    fn descendant(&self, ancestor: Option<usize>, mut child: Option<usize>) -> bool {
+        loop {
+            if ancestor == child {
+                return true;
+            }
+            let Some(open) = child else { return false };
+            child = self.modules.parents.get(&open).and_then(|&(parent, _)| parent);
+        }
+    }
+
+    fn visible(&self, at: usize, module: Option<usize>) -> bool {
+        if self.descendant(module, self.viewer) {
+            return true;
+        }
+        let from = self.b[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |end| end + 1);
+        let Some(public) = words(self.b, b"pub", from, at).into_iter().find(|&kw| enclosing_open(self.b, kw) == module) else { return false };
+        let scope = skip_ws(self.b, public + 3);
+        if self.b.get(scope) != Some(&b'(') {
+            return true;
+        }
+        let Some(close) = matching(self.b, scope) else { return false };
+        let scope = norm_words(&self.b[scope + 1..close]);
+        match scope.as_str() {
+            "crate" => true,
+            "super" => self.descendant(module.and_then(|open| self.modules.parents.get(&open).and_then(|&(parent, _)| parent)), self.viewer),
+            "self" => false,
+            path => path
+                .strip_prefix("in ")
+                .and_then(|path| self.module(module, &path.split("::").collect::<Vec<_>>()))
+                .is_some_and(|owner| self.descendant(owner, self.viewer)),
+        }
+    }
+
+    fn sources(&self, module: Option<usize>, tree: &str, name: &str) -> Vec<(bool, ImportedDrop)> {
+        use_leaves(tree)
+            .into_iter()
+            .filter_map(|leaf| {
+                let (source, alias) = leaf.rsplit_once(" as ").map_or((leaf.as_str(), None), |(source, alias)| (source, Some(alias)));
+                let mut parts: Vec<_> = source.split("::").collect();
+                let original = parts.pop()?;
+                let glob = original == "*";
+                let output = alias.unwrap_or(original).trim_start_matches("r#");
+                if !glob && output != name {
+                    return None;
+                }
+                let symbol = if glob { name } else { original.trim_start_matches("r#") };
+                let namespace = parts.join("::");
+                let target = if matches!(namespace.trim_start_matches("::"), "std::mem" | "core::mem") && symbol == "drop" {
+                    ImportedDrop::Standard
+                } else if let Some(owner) = self.module(module, &parts) {
+                    ImportedDrop::Local(owner, symbol.to_owned())
+                } else {
+                    ImportedDrop::Opaque
+                };
+                Some((!glob, target))
+            })
+            .collect()
+    }
+
+    fn binding(&self, target: ImportedDrop) -> Option<bool> {
+        let mut pending = vec![target];
+        let mut visited = HashSet::new();
+        let mut standard = false;
+        while let Some(target) = pending.pop() {
+            let (module, name) = match target {
+                ImportedDrop::Standard => {
+                    standard = true;
+                    continue;
+                }
+                ImportedDrop::Opaque => return Some(true),
+                ImportedDrop::Local(module, name) => (module, name),
+            };
+            if !visited.insert((module, name.clone())) {
+                continue;
+            }
+            let module_item = |kw| self.modules.at(kw) == module && enclosing_block(self.b, kw).map(|(open, _)| open) == module;
+            for keyword in [b"fn".as_slice(), b"const", b"static", b"struct"] {
+                for kw in words(self.b, keyword, 0, self.b.len()).into_iter().filter(|&kw| module_item(kw)) {
+                    let mut start = skip_ws(self.b, kw + keyword.len());
+                    if keyword == b"static" && self.b[start..].starts_with(b"mut") && self.b.get(start + 3).is_some_and(u8::is_ascii_whitespace) {
+                        start = skip_ws(self.b, start + 3);
+                    }
+                    let len = self.b[start..].iter().take_while(|&&c| is_ident(c) || c >= 0x80 || c == b'#').count();
+                    let actual = String::from_utf8_lossy(&self.b[start..start + len]);
+                    if actual.trim_start_matches("r#") == name && self.visible(kw, module) {
+                        return Some(true);
+                    }
+                }
+            }
+            let mut imports = vec![];
+            for kw in words(self.b, b"use", 0, self.b.len()).into_iter().filter(|&kw| module_item(kw) && self.visible(kw, module)) {
+                let tree = norm_words(&self.b[kw + 3..statement_end(self.b, kw)]);
+                imports.extend(self.sources(module, &tree, &name));
+            }
+            let explicit = imports.iter().any(|(explicit, _)| *explicit);
+            pending.extend(imports.into_iter().filter(|(named, _)| !explicit || *named).map(|(_, target)| target));
+        }
+        standard.then_some(false)
+    }
+}
+
+fn use_leaves(tree: &str) -> Vec<String> {
+    let mut pending = vec![(String::new(), tree)];
+    let mut leaves = vec![];
+    while let Some((prefix, tree)) = pending.pop() {
+        if let Some(open) = tree.find('{') {
+            if let Some(group) = tree[open + 1..].strip_suffix('}') {
+                for (from, to) in split_args(group.as_bytes(), 0, group.len()) {
+                    pending.push((format!("{prefix}{}", &tree[..open]), &group[from..to]));
+                }
+            }
+        } else {
+            leaves.push(format!("{prefix}{tree}"));
+        }
+    }
+    leaves
 }
 
 /// The position of `async` before the block at `open`, and whether it captures by move.
@@ -5012,16 +5266,32 @@ fn closure_execution_sites(b: &[u8], from: usize, to: usize, start: usize, activ
                 }
                 let binding = head.strip_suffix('=').and_then(after_let);
                 // `let _ = || { … };` drops the closure at once, so nothing can call it.
-                let stored = binding.is_some_and(|binding| binding.trim() == "_")
-                    || binding.is_none() && stored_closure(b, from, literal_start, close, to, active, asynchronous);
-                let Some(name) = binding.and_then(|binding| pattern_names(binding).last()).or_else(|| stored.then(String::new)) else { continue };
+                let carried =
+                    binding.is_none().then(|| stored_closure_sites(b, from, (literal_start, close), to, active, asynchronous, may_run)).flatten();
+                let stored = binding.is_some_and(|binding| binding.trim() == "_") || carried.as_ref().is_some_and(Vec::is_empty);
+                let name = binding.and_then(|binding| pattern_names(binding).last()).or_else(|| stored.then(String::new));
                 let bound = words(b, b"let", from, from + pipe).last().copied().unwrap_or(from);
                 let uses = if stored {
                     vec![]
-                } else if may_run {
-                    callback_use_sites(b, &name, bound, close + 1, to, asynchronous, 0)
-                } else {
+                } else if let Some(uses) = carried {
+                    uses
+                } else if let Some(name) = name.as_ref().filter(|_| may_run) {
+                    callback_use_sites(b, name, bound, close + 1, to, asynchronous, 0)
+                } else if let Some(name) = name {
                     closure_calls(b, &name, bound, close, to, asynchronous).into_iter().map(|at| CallbackUse { at, gates: vec![at] }).collect()
+                } else if let Some((call, end)) = expression_call(b, skip_ws(b, literal_start), close + 1) {
+                    let open = (call..end).rev().find(|&open| b[open] == b'(' && matching(b, open) == Some(end - 1)).unwrap_or(call);
+                    if asynchronous {
+                        let mut uses = if may_run { future_uses(b, from, to, call, end, 0) } else { polled_expression(b, from, call, end) };
+                        for site in &mut uses {
+                            site.gates.push(open);
+                        }
+                        uses
+                    } else {
+                        vec![CallbackUse { at: open, gates: vec![open] }]
+                    }
+                } else {
+                    continue;
                 };
                 let uses: Vec<_> = uses.into_iter().filter(|site| runs_with_assertion_within(b, from, to, site.at, active, may_run)).collect();
                 if stored || uses.is_empty() {
@@ -5039,22 +5309,46 @@ fn closure_execution_sites(b: &[u8], from: usize, to: usize, start: usize, activ
 /// It follows aliases in `b[..to]` and rejects uses that cannot run. Known carriers include
 /// `Some`, `Ok`, `Err`, `Box::new`, `Rc::new`, and `Arc::new` (`let _saved = Some(|| { … });`).
 fn stored_closure(b: &[u8], from: usize, start: usize, close: usize, to: usize, active: &[usize], asynchronous: bool) -> bool {
+    stored_closure_sites(b, from, (start, close), to, active, asynchronous, true).is_some_and(|uses| uses.is_empty())
+}
+
+fn stored_closure_sites(
+    b: &[u8],
+    from: usize,
+    span: (usize, usize),
+    to: usize,
+    active: &[usize],
+    asynchronous: bool,
+    may_run: bool,
+) -> Option<Vec<CallbackUse>> {
+    let (start, close) = span;
     let start = skip_ws(b, start);
-    let Some((decl, eq, end)) = words(b, b"let", from, start).into_iter().rev().find_map(|decl| {
+    let declaration = words(b, b"let", from, start).into_iter().rev().find_map(|decl| {
         let eq = let_pattern_end(b, decl + 3);
         let end = statement_end(b, decl).min(to);
         (eq < start && close < end).then_some((decl, eq, end))
-    }) else {
-        return false;
-    };
+    });
+    let assignment = (from..start).rev().find_map(|eq| {
+        let (write, name, end) = callback_assignment(b, eq, to)?;
+        (eq < start && close < end).then_some((write, name, eq, end))
+    });
+    let (decl, eq, end, bindings) =
+        if let Some((write, name, eq, end)) = assignment.filter(|(_, _, eq, _)| declaration.is_none_or(|(_, earlier, _)| *eq > earlier)) {
+            let decl = shadow_binding(b, &name, write).unwrap_or(write);
+            (decl, eq, end, vec![(name, (eq + 1, end))])
+        } else if let Some((decl, eq, end)) = declaration {
+            (decl, eq, end, callback_bindings(b, &b[decl + 3..annotation_start(b, decl + 3, eq)], eq + 1, end, 0))
+        } else {
+            return None;
+        };
     let marker = [0_u8];
     let mut initializer = b[eq + 1..start].to_vec();
     initializer.extend_from_slice(&marker);
     initializer.extend_from_slice(&b[close + 1..end]);
     if !callback_alias(&initializer, &marker, 0) {
-        return false;
+        return None;
     }
-    let names: Vec<_> = callback_bindings(b, &b[decl + 3..annotation_start(b, decl + 3, eq)], eq + 1, end, 0)
+    let names: Vec<_> = bindings
         .into_iter()
         .filter_map(|(name, (first, last))| {
             if first > start || close >= last {
@@ -5066,11 +5360,18 @@ fn stored_closure(b: &[u8], from: usize, start: usize, close: usize, to: usize, 
             callback_alias(&expression, &marker, 0).then_some(name)
         })
         .collect();
-    names.into_iter().all(|name| {
-        callback_use_sites(b, &name, decl, end + 1, to, asynchronous, 0)
-            .into_iter()
-            .all(|site| !runs_with_assertion_within(b, from, to, site.at, active, true))
-    })
+    let uses = names
+        .into_iter()
+        .flat_map(|name| {
+            if may_run {
+                callback_use_sites(b, &name, decl, end + 1, to, asynchronous, 0)
+            } else {
+                closure_calls(b, &name, decl, end + 1, to, asynchronous).into_iter().map(|at| CallbackUse { at, gates: vec![at] }).collect()
+            }
+        })
+        .filter(|site| runs_with_assertion_within(b, from, to, site.at, active, may_run))
+        .collect();
+    Some(uses)
 }
 
 /// For a (whitespace-free) assertion condition: whether it holds on presence checks alone, and
@@ -8182,9 +8483,49 @@ fn in_sibling_arm(m: &[u8], from: usize, at: usize, to: usize) -> bool {
         let first = skip_ws(m, arrow + 2);
         let Some(owner) = enclosing_open(m, arrow).filter(|&open| m[open] == b'{') else { return false };
         let close = matching(m, owner).unwrap_or(m.len());
-        let last = if m.get(first) == Some(&b'{') { matching(m, first).map_or(close, |end| end + 1) } else { arm_end(m, first).min(close) };
+        let last = block_arm_end(m, first).unwrap_or_else(|| arm_end(m, first).min(close));
         first <= at && at < last && owner < to && to < close && !(first <= to && to < last)
     })
+}
+
+fn block_arm_end(b: &[u8], mut first: usize) -> Option<usize> {
+    let finish = |close: usize| {
+        let next = skip_ws(b, close + 1);
+        (!b.get(next).is_some_and(|c| b".?([+-*/%&|^=<>!".contains(c))).then_some(close + 1)
+    };
+    if b.get(first) == Some(&b'{') {
+        return matching(b, first).and_then(finish);
+    }
+    if b.get(first) == Some(&b'\'') {
+        let colon = b[first..].iter().position(|&c| c == b':').map(|at| first + at)?;
+        first = skip_ws(b, colon + 1);
+    }
+    loop {
+        let end = first + b[first..].iter().take_while(|&&c| is_ident(c)).count();
+        let keyword = &b[first..end];
+        let after = skip_ws(b, end);
+        let (_, close) = match keyword {
+            b"if" | b"while" if b[after..].starts_with(b"let") && !b.get(after + 3).copied().is_some_and(is_ident) => {
+                let (_, open, close) = let_body(b, after + 3)?;
+                (open, close)
+            }
+            b"if" | b"while" | b"match" | b"loop" | b"unsafe" | b"async" | b"const" => block_after(b, after)?,
+            b"for" => {
+                let inside = words(b, b"in", after, b.len()).first().copied()?;
+                loop_body(b, inside + 2)?
+            }
+            _ => return None,
+        };
+        let next = skip_ws(b, close + 1);
+        if keyword == b"if" && b[next..].starts_with(b"else") && !b.get(next + 4).copied().is_some_and(is_ident) {
+            first = skip_ws(b, next + 4);
+            if b.get(first) == Some(&b'{') {
+                return matching(b, first).and_then(finish);
+            }
+            continue;
+        }
+        return finish(close);
+    }
 }
 
 fn in_unused_async_block(b: &[u8], from: usize, to: usize, start: usize) -> bool {
@@ -9925,9 +10266,12 @@ fn arm_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
     for arrow in (0..body.len().saturating_sub(1)).filter(|&i| &body[i..i + 2] == b"=>") {
         // The pattern runs back to the `{` or `,` that opens the arm, or to the `}` that ends the
         // block body of the arm before it, which needs no comma.
+        let owner = enclosing_open(body, arrow);
+        let previous = (0..arrow.saturating_sub(1)).rev().find(|&at| &body[at..at + 2] == b"=>" && enclosing_open(body, at) == owner);
+        let floor = previous.and_then(|at| block_arm_end(body, skip_ws(body, at + 2))).unwrap_or(0);
         let mut depth = 0usize;
         let mut start = arrow;
-        while start > 0 {
+        while start > floor {
             match body[start - 1] {
                 b'}' if depth == 0
                     && enclosing_open(body, start - 1)
@@ -13099,6 +13443,288 @@ mod tests {
             differences.push(format!("passed callback consumer: {hits:?}"));
         }
         assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn clock_execution_filters_cover_expression_and_callback_updates() {
+        let mut differences = vec![];
+        for (name, body, reports) in [
+            (
+                "comma-free if arm",
+                "let set = || { took = start.elapsed(); }; match flag { true => if ready { set(); } false => { std::mem::drop(set); assert_eq!(took, Duration::ZERO); } }",
+                false,
+            ),
+            (
+                "if arm followed by assertion",
+                "let set = || { took = start.elapsed(); }; match flag { true => if ready { set(); } false => { std::mem::drop(set); } } assert!(took < LIMIT);",
+                true,
+            ),
+            ("discard literal carrier", "std::mem::drop(Some(|| { took = start.elapsed(); })); assert!(took < LIMIT);", false),
+            ("invoke literal carrier", "invoke(Some(|| { took = start.elapsed(); })); assert!(took < LIMIT);", true),
+            (
+                "replace callback",
+                "let mut set: Box<dyn FnMut()> = Box::new(|| { took = start.elapsed(); }); set = Box::new(|| {}); set(); drop(set); assert!(took < LIMIT);",
+                false,
+            ),
+            (
+                "call before replacement",
+                "let mut set: Box<dyn FnMut()> = Box::new(|| { took = start.elapsed(); }); set(); set = Box::new(|| {}); set(); drop(set); assert!(took < LIMIT);",
+                true,
+            ),
+            (
+                "conditional replacement",
+                "let mut set: Box<dyn FnMut()> = Box::new(|| { took = start.elapsed(); }); if ready { set = Box::new(|| {}); } set(); drop(set); assert!(took < LIMIT);",
+                true,
+            ),
+            (
+                "plain block replacement",
+                "let mut set: Box<dyn FnMut()> = Box::new(|| { took = start.elapsed(); }); { set = Box::new(|| {}); } set(); drop(set); assert!(took < LIMIT);",
+                false,
+            ),
+            (
+                "replacement RHS local shadow",
+                "let mut set: Box<dyn FnMut()> = Box::new(|| { took = start.elapsed(); }); set = Box::new(|| { let set = 0; consume(set); }); set(); drop(set); assert!(took < LIMIT);",
+                false,
+            ),
+            (
+                "retained callback discarded",
+                "let mut set: Box<dyn FnMut()> = Box::new(|| { took = start.elapsed(); }); set = Box::new(set); drop(set); assert!(took < LIMIT);",
+                false,
+            ),
+            (
+                "retained callback called",
+                "let mut set: Box<dyn FnMut()> = Box::new(|| { took = start.elapsed(); }); set = Box::new(set); set(); drop(set); assert!(took < LIMIT);",
+                true,
+            ),
+            (
+                "assigned alias discarded",
+                "let set: Box<dyn FnMut()> = Box::new(|| { took = start.elapsed(); }); let mut saved: Box<dyn FnMut()> = Box::new(|| {}); saved = set; drop(saved); assert!(took < LIMIT);",
+                false,
+            ),
+            (
+                "assigned alias called",
+                "let set: Box<dyn FnMut()> = Box::new(|| { took = start.elapsed(); }); let mut saved: Box<dyn FnMut()> = Box::new(|| {}); saved = set; saved(); drop(saved); assert!(took < LIMIT);",
+                true,
+            ),
+            (
+                "assigned literal discarded",
+                "let mut set: Box<dyn FnMut()> = Box::new(|| {}); set = Box::new(|| { took = start.elapsed(); }); drop(set); assert!(took < LIMIT);",
+                false,
+            ),
+            (
+                "assigned literal called",
+                "let mut set: Box<dyn FnMut()> = Box::new(|| {}); set = Box::new(|| { took = start.elapsed(); }); set(); drop(set); assert!(took < LIMIT);",
+                true,
+            ),
+            ("false if initializer", "let _ = if false { took = start.elapsed(); }; assert!(took < LIMIT);", false),
+            ("unknown if initializer", "let _ = if ready { took = start.elapsed(); }; assert!(took < LIMIT);", true),
+            ("raw if function", "fn r#if(_: bool) -> bool { true } if r#if(false) { took = start.elapsed(); } assert!(took < LIMIT);", true),
+            (
+                "raw while function",
+                "fn r#while(_: bool) -> bool { true } while r#while(false) { took = start.elapsed(); break; } assert!(took < LIMIT);",
+                true,
+            ),
+        ] {
+            let src = format!("#[test]\nfn t() {{\nlet mut took = Duration::ZERO; {body}\n}}\n");
+            let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+            if actual != reports {
+                differences.push(format!("{name}: expected {reports}, actual {actual}"));
+            }
+        }
+        for (name, declarations, imports, reports) in [
+            ("unrelated parent glob", "use std::time::{Instant, Duration};", "use super::*;", false),
+            ("consuming parent glob", "pub fn drop<F: FnMut()>(mut callback: F) { callback(); }", "use super::*;", true),
+            ("unrelated module glob", "mod clocks { pub use std::time::{Instant, Duration}; }", "use crate::clocks::*;", false),
+            ("grouped module glob", "mod clocks { pub use std::time::{Instant, Duration}; }", "use crate::{clocks::*};", false),
+            ("standard drop reexport", "mod defaults { pub use std::mem::drop; }", "use crate::defaults::*;", false),
+            (
+                "named standard reexport chain",
+                "mod defaults { pub use std::mem::drop as discard; } mod forwarded { pub use crate::defaults::discard as drop; }",
+                "use crate::forwarded::*;",
+                false,
+            ),
+            ("consuming module glob", "mod handlers { pub fn drop<F: FnMut()>(mut callback: F) { callback(); } }", "use crate::handlers::*;", true),
+            (
+                "explicit standard drop wins",
+                "mod handlers { pub fn drop<F: FnMut()>(mut callback: F) { callback(); } }",
+                "use crate::handlers::*; use std::mem::drop;",
+                false,
+            ),
+            ("private sibling drop", "mod handlers { fn drop<F: FnMut()>(mut callback: F) { callback(); } }", "use crate::handlers::*;", false),
+            (
+                "unresolved nested module",
+                "mod handlers { pub use std::mem::drop; } mod owner { pub mod handlers; }",
+                "use crate::owner::handlers::*;",
+                true,
+            ),
+            (
+                "consuming alias export",
+                "mod handlers { pub fn invoke<F: FnMut()>(mut callback: F) { callback(); } pub use self::invoke as drop; }",
+                "use crate::handlers::*;",
+                true,
+            ),
+            (
+                "unrelated glob cycle",
+                "mod a { pub use crate::b::*; } mod b { pub use crate::a::*; pub use std::time::Duration; }",
+                "use crate::a::*;",
+                false,
+            ),
+        ] {
+            let src = format!(
+                "{declarations}\nmod tests {{ {imports} #[test] fn t() {{ let mut took = Duration::ZERO; let set = || {{ took = start.elapsed(); }}; drop(set); assert!(took < LIMIT); }} }}"
+            );
+            let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+            if actual != reports {
+                differences.push(format!("{name}: expected {reports}, actual {actual}"));
+            }
+        }
+        differences.extend(clock_match_arm_differences());
+        for value in ["|| { took = start.elapsed(); }", "async || { took = start.elapsed(); }", "async { took = start.elapsed(); }"] {
+            for carrier in [format!("Some({value})"), format!("Box::new(Some({value}))"), format!("(Some)({value})")] {
+                for (callee, reports) in [("std::mem::drop", false), ("invoke", true)] {
+                    let src = format!("#[tokio::test] async fn t() {{ let mut took = Duration::ZERO; {callee}({carrier}); assert!(took < LIMIT); }}");
+                    let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+                    if actual != reports {
+                        differences.push(format!("carrier {callee}({carrier}): expected {reports}, actual {actual}"));
+                    }
+                }
+            }
+        }
+        for (head, tail) in [("let _ = ", ""), ("let _ = (", ")"), ("consume(", ")"), ("let _ = [", "]")] {
+            for guard in ["false", "ready"] {
+                let src = format!(
+                    "#[test] fn t() {{ let mut took = Duration::ZERO; {head}if {guard} {{ took = start.elapsed(); }}{tail}; assert!(took < LIMIT); }}"
+                );
+                let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+                if actual != (guard == "ready") {
+                    differences.push(format!("guard {head}if {guard}: {actual}"));
+                }
+            }
+        }
+        for declaration in [
+            "let mut set = Box::new(|| { took = start.elapsed(); });",
+            "let mut set: Box<dyn FnMut()> = Box::new(|| {}); set = Box::new(|| { took = start.elapsed(); });",
+        ] {
+            let src = format!(
+                "#[test]\nfn t() {{\nlet mut took = Duration::ZERO;\n{declaration}\nset();\nstd::mem::drop(set);\nassert!(took < LIMIT);\n}}\n"
+            );
+            let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &src, &ctx()).into_iter().filter(|hit| hit.rule == Rule::WallClock).collect();
+            if !hits.iter().any(|hit| (hit.first..=hit.last).contains(&5) || hit.gates.contains(&5)) {
+                differences.push(format!("stored literal invocation line {declaration}: {hits:?}"));
+            }
+        }
+        let src = "#[test]\nfn t() {\nlet mut took = Duration::ZERO;\nlet _ = (|| { took = start.elapsed(); })\n();\nassert!(took < LIMIT);\n}\n";
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|hit| hit.rule == Rule::WallClock).collect();
+        if !hits.iter().any(|hit| (hit.first..=hit.last).contains(&5) || hit.gates.contains(&5)) {
+            differences.push(format!("immediate invocation line: {hits:?}"));
+        }
+        let unused = "#[test]\nfn t() {\nlet mut took = Duration::ZERO;\nlet _ = (|| { took = start.elapsed(); })\n;\nassert!(took < LIMIT);\n}\n";
+        if !wall_clock_lines("crates/x/src/tests.rs", unused).is_empty() {
+            differences.push("An unused grouped closure must remain excluded.".to_owned());
+        }
+        for asynchronous in [false, true] {
+            for grouped in [false, true] {
+                let keyword = if asynchronous { "async " } else { "" };
+                let (open, close) = if grouped { ("((", "))") } else { ("(", ")") };
+                let call = if asynchronous { "().await;" } else { "();" };
+                let src = format!(
+                    "#[tokio::test]\nasync fn t() {{\nlet mut took = Duration::ZERO;\nlet _ = {open}{keyword}|| {{ took = start.elapsed(); }}{close}\n{call}\nassert!(took < LIMIT);\n}}\n"
+                );
+                let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &src, &ctx()).into_iter().filter(|hit| hit.rule == Rule::WallClock).collect();
+                if !hits.iter().any(|hit| (hit.first..=hit.last).contains(&5) || hit.gates.contains(&5)) {
+                    differences.push(format!("immediate call, async {asynchronous}, grouped {grouped}: {hits:?}"));
+                }
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    fn clock_match_arm_differences() -> Vec<String> {
+        let mut differences = vec![];
+        for expression in [
+            "if ready { set(); }",
+            "if ready { set(); } else {}",
+            "match ready { true => set(), false => {} }",
+            "while ready { set(); break; }",
+            "loop { set(); break; }",
+            "for _ in items { set(); }",
+            "unsafe { set(); }",
+        ] {
+            for comma in ["", ","] {
+                for outside in [false, true] {
+                    let inside_assertion = if outside { "" } else { "assert!(took < LIMIT);" };
+                    let outside_assertion = if outside { "assert!(took < LIMIT);" } else { "" };
+                    let src = format!(
+                        "#[test] fn t() {{ let mut took = Duration::ZERO; let set = || {{ took = start.elapsed(); }}; match flag {{ true => {expression}{comma} false => {{ std::mem::drop(set); {inside_assertion} }} }} {outside_assertion} }}"
+                    );
+                    let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+                    if actual != outside {
+                        differences.push(format!("arm {expression}, comma {comma:?}, outside {outside}: {actual}"));
+                    }
+                }
+            }
+        }
+        for expression in ["if ready { Some(()) } else { Some(()) }.map(|_| set())", "{ Some(()) }.map(|_| set())"] {
+            for outside in [false, true] {
+                let inside_assertion = if outside { "" } else { "assert!(took < LIMIT);" };
+                let outside_assertion = if outside { "assert!(took < LIMIT);" } else { "" };
+                let src = format!(
+                    "#[test] fn t() {{ let mut took = Duration::ZERO; let mut set = || {{ took = start.elapsed(); }}; match flag {{ true => {expression}, false => {{ std::mem::drop(set); {inside_assertion} None }} }}; {outside_assertion} }}"
+                );
+                let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+                if actual != outside {
+                    differences.push(format!("block method arm {expression}, outside {outside}: {actual}"));
+                }
+            }
+        }
+        differences
+    }
+
+    #[test]
+    fn callback_execution_checks_reuse_reachable_paths() {
+        for depth in [8, 20] {
+            let mut src = "#[test]\nfn t() {\nlet mut took = Duration::ZERO;\nlet mut set0 = || { took = start.elapsed(); };\n".to_owned();
+            for level in 1..=depth {
+                let previous = level - 1;
+                src.push_str(&format!("let mut set{level} = || {{ set{previous}(); set{previous}(); }};\n"));
+            }
+            src.push_str(&format!("set{depth}();\nassert!(took < LIMIT);\n}}\n"));
+            let b = mask(&src);
+            let from = src.find("fn t()").and_then(|at| src[at..].find('{').map(|open| at + open)).unwrap();
+            let start = src.find("took = start").unwrap();
+            let to = src.find("assert!").unwrap();
+            EXECUTION_CHECK_VISITS.with(|visits| visits.set(0));
+            assert!(runs_with_assertion_within(&b, from, to, start, &[], true));
+            let visits = EXECUTION_CHECK_VISITS.with(std::cell::Cell::get);
+            assert!(visits < b.len(), "{visits} execution checks for {} source bytes", b.len());
+            let gates = clock_execution_gates(&b, from, to, start);
+            let previous = depth - 1;
+            let first = format!("set{previous}(); ");
+            let pair = format!("{first}set{previous}();");
+            let call = src.find(&pair).unwrap();
+            assert!(gates.contains(&call) && gates.contains(&(call + first.len())), "Both call sites must remain evidence.");
+        }
+        for (body, reports) in [
+            ("let run = || { took = start.elapsed(); }; run();", true),
+            ("let run = || { took = start.elapsed(); }; if false { run(); }", false),
+            ("let run = || { took = start.elapsed(); }; { let run = || {}; run(); } std::mem::drop(run);", false),
+            ("let run = || { took = start.elapsed(); }; let _saved = || { run(); run(); };", false),
+            ("let run = || { took = start.elapsed(); }; let next = || { run(); run(); }; next();", true),
+        ] {
+            let src = format!("#[test] fn t() {{ let mut took = Duration::ZERO; {body} assert!(took < LIMIT); }}");
+            assert_eq!(!wall_clock_lines("crates/x/src/tests.rs", &src).is_empty(), reports, "{body}");
+        }
+        let src =
+            "#[test] fn t() { let mut took = Duration::ZERO; let run = || { took = start.elapsed(); }; if true  { run(); } assert!(took < LIMIT); }";
+        let mut b = mask(src);
+        let from = src.find('{').unwrap();
+        let start = src.find("took = start").unwrap();
+        let to = src.find("assert!").unwrap();
+        let guard = src.find("true ").unwrap();
+        for (value, runs) in [(b"false", false), (b"true ", true), (b"false", false)] {
+            b[guard..guard + value.len()].copy_from_slice(value);
+            assert_eq!(runs_with_assertion_within(&b, from, to, start, &[], true), runs, "A new analysis must read the current source.");
+        }
     }
 
     #[test]
