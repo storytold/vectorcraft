@@ -413,7 +413,7 @@ impl DirectSelectionTool {
 
     fn frame_picks_valid(&self, selection: &Selection, revision: (u64, u64)) -> bool {
         let dragging = matches!(self.state, State::TypeArea { began: true, .. })
-            || matches!(self.state, State::Handle { id, .. } if self.frame.contains_key(&id) && revision == self.frame_revision)
+            || matches!(self.state, State::Handle { id, drag: Some(_), .. } if self.frame.contains_key(&id))
             || matches!(self.state, State::Corner(ref c) if c.adjusting());
         !self.group
             && !self.frame.is_empty()
@@ -2323,8 +2323,8 @@ impl DirectSelectionTool {
             self.frame = before.into_iter().filter(|(id, _)| !self.pending_frame_sources.contains_key(id)).collect();
         } else {
             let mut frames = before;
-            for (id, refs) in corner.frame_anchors(cx.doc) {
-                frames.entry(id).or_default().extend(refs);
+            for (id, refs) in corner.participating_frame_anchors(cx.doc) {
+                frames.insert(id, refs.into_iter().collect());
             }
             self.frame = frames;
         }

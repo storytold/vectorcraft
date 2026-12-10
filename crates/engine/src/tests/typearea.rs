@@ -596,6 +596,14 @@ fn pen_edits_area_frame_curve_with_direct_selection_handles() {
     }
     let anchor = |s: &Session| text(s, id).area_frame().unwrap().anchors().find(|(_, _, a)| near(a.p, p)).map(|(_, _, a)| *a).unwrap();
     assert!(near(anchor(&s).h_out, h));
+    let frame_anchor = text(&s, id).area_frame().unwrap().anchors().position(|(_, _, a)| near(a.p, p)).unwrap();
+    let requested = Point::new(60.0, 113.0);
+    s.execute("path.setHandle", &json!({"id": id.0, "anchor": frame_anchor, "which": "in", "x": requested.x, "y": requested.y, "independent": true}))
+        .unwrap();
+    assert!(near(anchor(&s).h_in, requested));
+    assert!(text(&s, id).frame_corners.is_some());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(anchor(&s).h_out, h));
     let next = Point::new(75.0, 115.0);
     let n = undo_len(&s);
     drag(&mut s, "directSelection", h, next);
@@ -669,10 +677,16 @@ fn removing_rounded_area_anchor_keeps_other_corners_live() {
     let mut s = session();
     let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
     s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 12})).unwrap();
+    let before = text(&s, id).frame_corners.as_deref().unwrap().clone();
+    let uncut_count = match &before {
+        vectorcraft_doc::LiveShape::Path { base, .. } => base.anchor_count(),
+        _ => panic!("rounded area frame is stored as a path"),
+    };
     s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 0})).unwrap();
     let st = s.doc().unwrap();
     let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
-    assert_eq!(text(&s, id).area_frame().unwrap().anchor_count(), 3);
+    assert_eq!(live.base.anchor_count(), uncut_count - 1);
+    assert_eq!(text(&s, id).area_frame().unwrap().anchor_count(), 6);
     assert!((0..3).all(|i| live.radius(i) > 0.0));
     assert!(text(&s, id).frame_corners.is_some());
 }
@@ -689,6 +703,26 @@ fn changing_rounded_area_handle_keeps_other_corners_live() {
     let st = s.doc().unwrap();
     let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
     assert!((0..4).all(|i| live.radius(i) > 0.0));
+}
+
+#[test]
+fn setting_rounded_area_handle_keeps_requested_anchor_kind_and_other_corners() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 12})).unwrap();
+    s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 0, "to": "corner"})).unwrap();
+    let path = text(&s, id).area_frame().unwrap();
+    let ai = path.subpaths[0].anchors.iter().position(|a| a.p.x > 50.0 && a.p.y < 50.0).unwrap();
+    let a = path.subpaths[0].anchors[ai];
+    let target = a.p + craft_geom::Vec2::new(2.0, 3.0);
+    s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": ai, "to": "smooth", "x": target.x, "y": target.y})).unwrap();
+    let drawn = text(&s, id).area_frame().unwrap();
+    assert!(drawn.subpaths[0].anchors[ai].has_in() && drawn.subpaths[0].anchors[ai].has_out());
+    assert_eq!(drawn.subpaths[0].anchors[ai].kind, craft_geom::AnchorKind::Smooth);
+    let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert_eq!(live.base.anchor_count(), 4);
+    assert!((1..4).all(|i| live.radius(i) > 0.0));
 }
 
 #[test]

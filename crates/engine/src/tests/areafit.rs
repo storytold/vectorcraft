@@ -109,7 +109,6 @@ fn inspect_reports_overflow_and_fit_scale() {
 fn auto_height_follows_edits_in_the_same_undo_step() {
     let mut s = session();
     let id = area(&mut s, 200.0, 300.0, "One line", json!({"fit": "autoHeight"}));
-    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 8})).unwrap();
     let one = frame(&s, id);
     assert!(one.height() < 30.0, "the frame fits one line: {one:?}");
     assert_eq!((one.x0, one.y0, one.width()), (0.0, 0.0, 200.0), "top and width stay");
@@ -139,6 +138,20 @@ fn auto_height_follows_edits_in_the_same_undo_step() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(frame(&s, id), one, "one undo restores the text and the frame");
     assert_eq!(text(&s, id).plain_text(), "One line");
+}
+
+#[test]
+fn auto_height_keeps_rounded_frame_live_and_fixed_top() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 200.0, 300.0, "One line", json!({"fit": "autoHeight"}));
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 8})).unwrap();
+    let one = frame(&s, id);
+    assert!(one.height() < 30.0, "{one:?}");
+    assert_eq!((one.y0, one.width()), (0.0, 200.0));
+    let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert_eq!(live.base.anchor_count(), 4);
+    assert!((0..4).all(|i| live.radius(i) > 0.0));
 }
 
 #[test]

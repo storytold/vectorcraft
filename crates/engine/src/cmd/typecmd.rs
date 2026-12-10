@@ -400,9 +400,17 @@ fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
         return None;
     }
     let b = frame.bounds()?;
-    let area = frame.to_bezpath().area().abs();
     let finite = [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite());
-    (finite && b.height() > 1e-6 && b.width() > 1e-6 && (area - b.area()).abs() <= b.area() * 1e-6).then_some(b)
+    if !finite || b.height() <= 1e-6 || b.width() <= 1e-6 {
+        return None;
+    }
+    if t.frame_corners.is_none() {
+        let area = frame.to_bezpath().area().abs();
+        if (area - b.area()).abs() > b.area() * 1e-6 {
+            return None;
+        }
+    }
+    Some(b)
 }
 
 #[cfg(test)]
@@ -431,6 +439,7 @@ fn auto_height(t: &mut TextObject) -> bool {
         if let vectorcraft_doc::TextKind::Area { frame } = &mut probe.kind {
             *frame = PathData::from_bezpath(&craft_geom::Rect::new(b.x0, b.y0, b.x0 + w, b.y0 + h).to_path(0.1));
         }
+        probe.frame_corners = None;
     };
     // Columns: all the text in one column as wide as each of them is surely tall enough.
     let cols = t.area.columns.max(1);
@@ -478,7 +487,8 @@ fn auto_height(t: &mut TextObject) -> bool {
     }
     // Scale the frame about its top edge, keeping its anchors (and their order) as they are.
     let a = Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, h / b.height()) * Affine::translate((0.0, -b.y0));
-    if !t.transform_area(a) {
+    let xf = t.xf;
+    if !t.transform_area(xf * a * xf.inverse()) {
         return false;
     }
     auto_height_frame(t).is_some_and(|next| [next.x0, next.y0, next.x1, next.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))

@@ -375,11 +375,13 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 vectorcraft_tools::draw2::curvature_smooth(sp, ai);
                 return Ok(());
             }
+            let original = sp.anchors.get(ai).copied().ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             match target {
                 Some(t) if smooth && t.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, t),
                 _ => a.retract(),
             }
+            let _ = original;
             Ok(())
         })
     })?;

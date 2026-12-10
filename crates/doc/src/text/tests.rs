@@ -728,6 +728,31 @@ fn area_resizes_its_frame_and_keeps_its_type() {
 }
 
 #[test]
+fn area_resize_transform_is_conjugated_through_the_text_transform() {
+    use crate::LiveShape;
+    let mut t = area_type();
+    let live = LiveShape::Path {
+        base: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 20.0)),
+        radii: vec![8.0; 4],
+        kinds: vec![Default::default(); 4],
+        radii_relative: false,
+    };
+    t.frame_corners = Some(Box::new(live.clone()));
+    if let TextKind::Area { frame } = &mut t.kind {
+        *frame = live.to_path();
+    }
+    let local = Affine::translate((0.0, 20.0)) * Affine::scale_non_uniform(1.0, 0.5) * Affine::translate((0.0, -20.0));
+    let doc = t.xf * local * t.xf.inverse();
+    assert!(t.transform_area(doc));
+    let TextKind::Area { frame } = &t.kind else { unreachable!() };
+    let b = frame.bounds().unwrap();
+    assert!((b.y0 - 0.0).abs() < 1e-8 && (b.y1 - 10.0).abs() < 1e-8, "{b:?}");
+    let crate::LiveShape::Path { base, .. } = t.frame_corners.as_deref().unwrap() else { unreachable!() };
+    assert_eq!(base.bounds().unwrap().y0, 0.0);
+    assert_eq!(base.bounds().unwrap().y1, 10.0);
+}
+
+#[test]
 fn area_anchors_move_in_document_space() {
     let mut t = area_type();
     // The bottom-right corner (anchor 2) 20 pt right: 10 pt in text space at 2×.

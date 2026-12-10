@@ -719,6 +719,15 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     s.edit("Reshape", |d, _| {
+        if let Some(Node { kind: NodeKind::Text(t), .. }) = d.node_mut(id)
+            && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
+        {
+            if !t.set_area_handle((si, ai), out, pos, independent, symmetric) {
+                return Err(EngineError::Other("no such frame handle, or the frame would not be finite".into()));
+            }
+            super::typecmd::refresh_bounds(t);
+            return Ok(());
+        }
         super::draw2::with_anchor_path(d, id, |path| {
             let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             let old_point = a.p;

@@ -702,6 +702,15 @@ impl CornerDrag {
             .collect()
     }
 
+    /// Frame picks for every selected area frame, including frames without visible widgets.
+    pub(crate) fn participating_frame_anchors(&self, doc: &Document) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        let mut anchors = self.frame_initial.clone();
+        for (id, refs) in self.frame_anchors(doc) {
+            anchors.insert(id, refs.into_iter().collect());
+        }
+        anchors.into_iter().map(|(id, refs)| (id, refs.into_iter().collect())).collect()
+    }
+
     /// Original contour points represented by the picked frame anchors, for remapping after Commit.
     pub(crate) fn frame_sources(&self) -> BTreeMap<NodeId, BTreeSet<usize>> {
         self.frame_sources.clone()

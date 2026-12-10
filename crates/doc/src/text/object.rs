@@ -466,6 +466,18 @@ impl TextObject {
                 return true;
             }
         }
+        if let TextKind::Area { frame } = &self.kind
+            && xf.determinant().is_finite()
+            && xf.determinant().abs() >= 1e-12
+        {
+            let mut next = frame.clone();
+            next.transform(xf.inverse() * a * xf);
+            if next.anchors().all(|(_, _, p)| p.p.is_finite() && p.h_in.is_finite() && p.h_out.is_finite()) {
+                self.kind = TextKind::Area { frame: next };
+                return true;
+            }
+            return false;
+        }
         self.reshape_area(|frame, to_text| {
             frame.transform(to_text * a * xf);
             true
@@ -505,6 +517,39 @@ impl TextObject {
             }
         }
         self.reshape_area(|frame, to_text| move_anchors(frame, to_text, refs, d))
+    }
+    /// Set a drawn handle of an area frame in document space, retaining the other live corners.
+    pub fn set_area_handle(&mut self, (si, ai): (usize, usize), out: bool, pos: Point, independent: bool, symmetric: bool) -> bool {
+        let xf = self.xf;
+        if let TextKind::Area { frame } = &self.kind
+            && let Some(live) = &self.frame_corners
+            && xf.determinant().is_finite()
+            && xf.determinant().abs() >= 1e-12
+            && let Some(old) = frame.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).copied()
+        {
+            let mut next = frame.clone();
+            let mut corners = Some(live.clone());
+            let selected = BTreeSet::from([(si, ai)]);
+            if crate::edit_corner_anchors(&mut next, &mut corners, &selected, |base, selected| {
+                let Some((si, ai)) = selected.first().copied() else { return };
+                let Some(anchor) = base.anchor_mut(si, ai) else { return };
+                let mut drawn = old.transform(xf);
+                drawn.set_handle(out, pos, independent);
+                if symmetric && !independent && frame.subpaths.get(si).is_some_and(|sp| sp.has_segment(ai, !out)) {
+                    let opposite = drawn.p - (pos - drawn.p);
+                    if out { drawn.h_in = opposite } else { drawn.h_out = opposite }
+                }
+                *anchor = drawn.transform(xf.inverse());
+            })
+            .is_some()
+                && next.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite())
+            {
+                self.kind = TextKind::Area { frame: next };
+                self.frame_corners = corners;
+                return true;
+            }
+        }
+        false
     }
     /// Move anchors `refs` (subpath, anchor) of type on a path's path by `d` in document space,
     /// with their handles (a Direct Selection drag of an anchor); the brackets keep their
@@ -565,6 +610,7 @@ impl TextObject {
                 let mut base = before.clone();
                 let mut corners = Some(live.clone());
                 let mut changed = BTreeSet::new();
+                let mut replacements = BTreeMap::new();
                 let mut targets = BTreeMap::new();
                 let Some(lc) = crate::LiveCorners::new(&before, Some(live.as_ref())) else { return false };
                 for (si, (old_sp, new_sp)) in before.subpaths.iter().zip(&after.subpaths).enumerate() {
@@ -580,6 +626,7 @@ impl TextObject {
                             });
                             if let Some(source_ref) = source_ref {
                                 targets.insert(source_ref, (*old, *new));
+                                replacements.insert(source_ref, *new);
                             }
                         }
                     }
@@ -588,15 +635,22 @@ impl TextObject {
                     && crate::edit_corner_anchors(&mut base, &mut corners, &changed, |outline, selected| {
                         for &(si, ai) in selected {
                             if let (Some((old, new)), Some(anchor)) = (targets.get(&(si, ai)), outline.anchor_mut(si, ai)) {
-                                anchor.p += new.p - old.p;
-                                anchor.h_in += new.h_in - old.h_in;
-                                anchor.h_out += new.h_out - old.h_out;
+                                if let Some(replacement) = replacements.get(&(si, ai)) {
+                                    let source = anchor.p;
+                                    let mut moved = *replacement;
+                                    moved.translate(source - old.p);
+                                    *anchor = moved;
+                                } else {
+                                    anchor.p += new.p - old.p;
+                                    anchor.h_in += new.h_in - old.h_in;
+                                    anchor.h_out += new.h_out - old.h_out;
+                                }
                             }
                         }
                     })
                     .is_some()
+                    && let TextKind::Area { frame } = &mut self.kind
                 {
-                    let TextKind::Area { frame } = &mut self.kind else { unreachable!() };
                     *frame = base;
                     self.frame_corners = corners;
                     return true;
