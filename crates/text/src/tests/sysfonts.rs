@@ -662,6 +662,53 @@ fn font_lists_leave_out_the_system_fonts_a_complete_lister_leaves_out() {
 }
 
 #[test]
+fn truncated_platform_lists_keep_folder_fonts_available_until_a_complete_rescan() {
+    use craft::font_catalog::{FontEnv, Os};
+    const LISTED: &str = "Listed Sans 3";
+    const RECOVERED: &str = "Again Sans 33";
+    const HIDDEN: &str = "Other Sans 33";
+    const EXTERNAL: &str = "Outer Sans 33";
+    let root = std::env::temp_dir().join(format!("vc-sysfonts-{}-truncated-lister", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let fonts = root.join("System/Library/Fonts");
+    std::fs::create_dir_all(&fonts).unwrap();
+    for (name, family) in [("Listed.ttf", LISTED), ("Again.ttf", RECOVERED), ("Other.ttf", HIDDEN)] {
+        std::fs::write(fonts.join(name), renamed_to("SourceSans3-Regular.ttf", family)).unwrap();
+    }
+    let listed = fonts.join("Listed.ttf");
+    let external = root.join("000-external.ttf");
+    std::fs::write(&external, renamed_to("SourceSans3-Regular.ttf", EXTERNAL)).unwrap();
+    let mut duplicates = vec![listed.clone(); 65_536];
+    duplicates.push(fonts.join("Again.ttf"));
+    let named = Arc::new(std::sync::Mutex::new(duplicates));
+    let current = named.clone();
+    let env = FontEnv { os: Os::MacOs, root: root.clone(), home: Some(root.join("home")), ..Default::default() };
+    let db = FontDb::for_platform_lister_test(env, Arc::new(move || current.lock().unwrap().clone()), true);
+    let menu = db.menu_family_list();
+    assert!(has(&menu, LISTED) && has(&menu, RECOVERED), "a later path after duplicates stays available: {menu:?}");
+    assert!(!has(&menu, HIDDEN), "the deduplicated list is complete: {menu:?}");
+    let incomplete: Vec<_> = std::iter::once(listed.clone())
+        .chain(std::iter::once(external))
+        .chain((0..65_536).map(|n| root.join(format!("absent-{n}.ttf"))))
+        .chain(std::iter::once(fonts.join("Again.ttf")))
+        .collect();
+    for _ in 0..2 {
+        *named.lock().unwrap() = incomplete.clone();
+        db.load_system_fonts();
+        let menu = db.menu_family_list();
+        assert!(has(&menu, LISTED) && has(&menu, RECOVERED) && has(&menu, HIDDEN), "an incomplete scan hides no folder font: {menu:?}");
+        assert!(has(&menu, EXTERNAL), "an incomplete scan still reads bounded files outside font folders: {menu:?}");
+        assert_eq!(db.face(RECOVERED, "Regular").unwrap().family, RECOVERED);
+        assert!(has(&db.menu_family_list(), RECOVERED));
+        *named.lock().unwrap() = vec![listed.clone()];
+        db.load_system_fonts();
+        let menu = db.menu_family_list();
+        assert!(has(&menu, LISTED) && !has(&menu, RECOVERED) && !has(&menu, HIDDEN), "a complete rescan filters again: {menu:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn installed_styles_of_a_loaded_family_load_when_asked_for() {
     let dir = font_dir("styles");
     let db = FontDb::with_font_dirs(vec![dir]);

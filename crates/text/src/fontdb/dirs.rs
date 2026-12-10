@@ -65,21 +65,25 @@ pub fn set_platform_font_files_complete(list: PlatformFontFiles) {
 #[cfg(not(target_arch = "wasm32"))]
 static LISTER_IS_COMPLETE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The most files [`platform_font_files`] takes from the lister.
-#[cfg(not(target_arch = "wasm32"))]
+/// Platform font scans use at most this many unique absolute paths.
 const MAX_PLATFORM_FILES: usize = 1 << 16;
 
-/// The files [`set_platform_font_files`]'s lister gives now: full paths only, each once, at most
-/// [`MAX_PLATFORM_FILES`]. None before it is set, and none on wasm.
+/// This returns the paths from [`set_platform_font_files`]'s lister. The list is empty before
+/// the lister is set and on wasm.
 fn platform_font_files() -> Vec<PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(list) = PLATFORM_FONT_FILES.get() {
-        let mut files: Vec<PathBuf> = list().into_iter().take(MAX_PLATFORM_FILES).map(PathBuf::from).filter(|p| p.is_absolute()).collect();
-        files.sort();
-        files.dedup();
-        return files;
+        return list().into_iter().map(PathBuf::from).collect();
     }
     Vec::new()
+}
+
+fn bounded_platform_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = files.into_iter().filter(|p| p.is_absolute()).collect();
+    files.sort();
+    files.dedup();
+    files.truncate(MAX_PLATFORM_FILES);
+    files
 }
 
 /// Whether [`system_catalog`] asks the platform's font service: not when the lister was set with
@@ -109,10 +113,24 @@ pub(super) fn system_catalog() -> Catalog {
 /// `catalog` reading the files `lister` names. With `complete`, the lister names every font the
 /// platform lists as available: the system fonts in the font folders that it leaves out are left
 /// out of font lists ([`Catalog::listed_families`]), while documents that name them still find
-/// them ([`Catalog::with_complete_lister`]). A scan in which the lister names no file hides no
-/// font.
+/// them ([`Catalog::with_complete_lister`]). A scan hides no font when the lister names no file
+/// or exceeds [`MAX_PLATFORM_FILES`] unique absolute paths.
 pub(super) fn with_platform_lister(catalog: Catalog, lister: Lister, complete: bool) -> Catalog {
-    if complete { catalog.with_complete_lister(lister) } else { catalog.with_lister(lister) }
+    if !complete {
+        return catalog.with_lister(Arc::new(move || bounded_platform_files(lister())));
+    }
+    let complete_files = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listed = complete_files.clone();
+    let supplemental: Lister = Arc::new(move || {
+        let mut files: Vec<_> = lister().into_iter().filter(|p| p.is_absolute()).collect();
+        files.sort();
+        files.dedup();
+        let complete = files.len() <= MAX_PLATFORM_FILES;
+        files.truncate(MAX_PLATFORM_FILES);
+        *listed.lock().unwrap_or_else(|e| e.into_inner()) = if complete { files.clone() } else { Vec::new() };
+        files
+    });
+    catalog.with_lister(supplemental).with_complete_lister(Arc::new(move || complete_files.lock().unwrap_or_else(|e| e.into_inner()).clone()))
 }
 
 /// Whether [`system_catalog`] hides the system fonts the lister leaves out: on macOS, when the
@@ -224,7 +242,7 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
     }
     let mut dirs = font_dirs(&FontEnv::from_process());
     dirs.extend(app_font_dir().map(Path::to_path_buf));
-    dirs.extend(platform_font_files());
+    dirs.extend(bounded_platform_files(platform_font_files()));
     dirs.extend(user_font_dirs());
     dirs
 }
