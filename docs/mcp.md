@@ -941,7 +941,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `press_key` | `{key, mods?}` | Remote: a real key event. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). |
 | `type_text` | `{text}` | Remote only. |
 | `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
-| `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
+| `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window; `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
 | `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
@@ -1966,7 +1966,11 @@ Preserve Editing (`preserveEditing`, on in the `VectorCraft Default` preset) emb
 an embedded file (`vectorcraft-editing.vectorcraft`; files named `drawcraft-editing.drawcraft` are read too) with a
 hash of the pages it was written with. `open_file` / `document.open` of such a PDF, `.ai` or `.ait` (no `pages` picked) restores the
 document exactly (`restored: true`); when another app changed the pages, or the data can't be read, the artwork is
-imported instead and the first warning says why. Choosing a standard turns it off (PDF/A refuses it). Under automation
+imported instead and the first warning says why. The native document, in an embedded file stream compressed with Flate, LZW or
+run-length and no decode parameters (as the PDF export writes it), may decode to more than the 256 MB that streams other than images are held to: up to the size the embedded file declares (or 256 MB, if more), at most 2 GB (1 GB on the web), and up
+to that most when it declares none (stored without compression, it is read whole); past that the artwork is
+imported with that warning, and a save of a larger document writes the PDF without it, with a setting note. Choosing a
+standard turns it off (PDF/A refuses it). Under automation
 read roots, a PDF that carries the native document is refused while the document links a JavaScript file outside them
 (see [Confining file access](#confining-file-access)). Save to a `.ai`
 path (`document.save {path: "art.ai"}` or `{format: "ai"}`) writes a PDF-compatible file that always carries the
@@ -9538,6 +9542,18 @@ paths and compound paths, and `path.reverse {reversed?}` makes subpaths run coun
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
 
+With Show Center on, a selected object's center point is drawn at the center that a live rectangle, ellipse, polygon
+or star was drawn about (for a triangle that was not scaled unevenly or sheared, the point its three vertices are
+equally far from), and for any other object
+at the center of its bounding box turned with it. A press there grabs the object. A single selected live shape turns
+about that point with the Selection tool's rotate zone, the Rotate tool's default reference point and `object.rotate`
+without `origin`, so the point stays in place through a rotation. With anchors selected with Direct Selection or with
+ruler guides selected, the rotation turns about the center it used before. `object.rotate {pivot: "box"}` turns a live
+shape about its bounding box's center instead. A rotation without `origin` records `pivot: "shape"` whatever is
+selected, and a saved `object.rotate` step without `pivot` turns about the bounding box's center, as it did when it
+was recorded. A malformed `origin` (not `[x, y]` with two numbers) is an error for `object.rotate`, `object.scale`,
+`object.reflect` and `object.shear`.
+
 `recentUrls` keeps the 30 newest distinct URLs given in the session, newest first. The panel's URL menu lists the
 first 10 of them by default; the panel menu's Panel Options… opens the `attributesPanelOptions` dialog (field `count`),
 and `ui.attributesPanelOptions {count}` sets the number without it, a whole number from 1 to 30 → `{count}`. A lower
@@ -11519,7 +11535,10 @@ preference `holdToolKeys` also needs the desktop app. It is on by default: a sin
 or more, or held while its tool is used, chooses the tool until the key is let go and then returns to the tool active
 before, after any drag in progress; a quicker press chooses the tool for good. With it off, every press and every key
 repeat chooses the tool. While `holdShortcuts` is on, a tool key that also has a hold shortcut runs the hold shortcut
-when held, and a quick press chooses its tool for good. The canvas preference `boundingBoxWhileMovingAndDrawing` (off
+when held, and a quick press chooses its tool for good. `escapeDeselects` (off by default) acts on Escape
+pressed in the app's window, on the desktop and on the web: on, a plain Escape that no tool, drag, mode, rotated view
+or full screen mode takes, pressed while no mouse button is held, runs `select.none`, and with nothing selected it runs
+nothing. The canvas preference `boundingBoxWhileMovingAndDrawing` (off
 by default) also needs the desktop app: on, with View › Show Bounding Box, the bounding box and its handles stay visible while a drag moves the
 selection, and the Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools draw the box around the shape being
 drawn; off, the box hides during both, except that a Selection tool move with `realTimeDrawing` off still moves the
@@ -15873,7 +15892,13 @@ Canceling or replacing that dialog does not cancel an interaction in another doc
 an unsigned integer; omitting it preserves the command dialog's existing behavior. `ui.paramDialog` with a missing,
 empty, non-string or unknown `command`, a `label` that is neither a string nor null, or `params` that are neither an
 object nor null is an error, and no dialog opens. A null `label` or `params` is treated as omitted. A plug-in
-command that is not installed yet waits for the plug-ins still loading before it is checked.
+command that is not installed yet waits for the plug-ins still loading before it is checked. With an active document,
+a plug-in command with parameters opens its own dialog (key `plugin`) when given no `params` or only `ids`. The dialog
+shows the manifest's fields at their defaults and the command's label. Preview is available only for light commands
+that do not run in workers. `invoke_menu` (`ui.menu.invoke`) opens the same dialog. For that plug-in command with no
+active document, `ui.paramDialog` opens the generic parameter dialog and `invoke_menu` runs the command directly.
+A control confirmation waits for the plug-in command to finish. If it fails, the confirmation returns the error and
+leaves the entered fields in the dialog.
 
 
 ## Justification options
@@ -17711,7 +17736,8 @@ copies fonts into that folder. The installed fonts are cataloged once per sessio
 by family name), so opening, placing, pasting and importing files find them whatever ran before. `text.fontList`
 lists every family available, the installed ones included, each by its English (canonical) name — the same string
 `text.setStyle {font}` and documents use — without the system's hidden families, whose names start with "."
-(macOS's ".SF NS", ".LastResort"), which still resolve when a document names them. Preferences › Type › Show Font
+(macOS's ".SF NS", ".LastResort"), and on macOS without the installed families the system does not list as available
+(fonts it keeps for documents only, and fonts turned off in Font Book). Those still resolve when a document names them. Preferences › Type › Show Font
 Names in English (`fontNamesInEnglish`) only changes the UI menu labels, not this list. With `family` it gives that
 family's styles (upright by weight, then italics) and fails when the family isn't available; `axes` lists a variable
 font's variation axes (`tag`, `name`, `min`, `default`, `max`, `hidden`, and `value`, the setting of `style`, else of the

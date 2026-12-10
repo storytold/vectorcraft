@@ -40,7 +40,7 @@ pub(super) fn path_of(n: &Node) -> PathData {
 }
 
 fn area(n: &Node) -> f64 {
-    vectorcraft_pathops::area(&path_of(n), FillRule::NonZero)
+    craft_pathops::area(&path_of(n), FillRule::NonZero)
 }
 
 fn near(a: f64, b: f64, tol: f64) -> bool {

@@ -493,7 +493,10 @@ fn cmd_ci_archive() -> Result<(), String> {
     cache_units::record_xtask()?;
     let checked = shards::run()?;
     let archived = archived_runs(&checked)?;
-    let all = archived_crates(&archived);
+    let all = selected(archived_crates(&archived), &selection_skip(), "ci archive");
+    if all.len() < archived_crates(&archived).len() {
+        let _ = WITHOUT_LIBRARY.set(members_without_library(&metadata()?));
+    }
     let lock = rustc_lock::lock_file();
     let built = archive_build(&all, &lock).and_then(|(c, what)| cache_units::run_split(c, &what));
     let _ = std::fs::remove_file(&lock);
@@ -510,11 +513,83 @@ fn cmd_ci_archive() -> Result<(), String> {
             eprintln!("ci archive: shard {} runs part {} of shard {}'s archive", i + 1, p.index, i + 2 - p.index);
             continue;
         }
-        let (c, what) = archive_command(&all, r, &file);
+        // A shard whose crates the selection leaves out still gets an archive, which holds no test:
+        // the build job checks that every shard's archive exists, and the gate skips its leg.
+        let kept = shards::Run { crates: r.crates.iter().filter(|m| all.contains(m)).cloned().collect(), ..r.clone() };
+        let filter = if kept.crates.is_empty() { "none()".to_owned() } else { shards::filterset(&kept) };
+        let (c, what) = archive_command(&all, &filter, &file);
         run(c, &what)?;
     }
     cache_units::drop_units(&integration);
     Ok(())
+}
+
+/// The workspace members whose tests a pull request's test selection leaves out: the gate's
+/// `GATE_TEST_SKIP` (craft-common-actions gate.yml, `select-tests`), read only when `GATE_TESTS` is
+/// `some`. Otherwise it is empty and the build stays whole: pushes to main, the nightly run and the
+/// `full-ci` label leave the variables unset, a selection of every test sets `all`, and a value
+/// this does not know is no selection to narrow by.
+fn selection_skip() -> Vec<String> {
+    skip_from(std::env::var("GATE_TESTS").ok().as_deref(), std::env::var("GATE_TEST_SKIP").ok().as_deref())
+}
+
+/// [`selection_skip`] from the values of `GATE_TESTS` and `GATE_TEST_SKIP`.
+fn skip_from(tests: Option<&str>, skip: Option<&str>) -> Vec<String> {
+    match tests.map(str::trim) {
+        Some("some") => skip.unwrap_or_default().split_whitespace().map(String::from).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `crates` without the members in `skip`. It keeps every crate, and says why, when `skip` names a
+/// crate that is not one of them (the selection and the shards then disagree about the workspace)
+/// or when it would leave none (the gate runs no build for a selection of no test).
+fn selected(crates: Vec<shards::Member>, skip: &[String], what: &str) -> Vec<shards::Member> {
+    if skip.is_empty() {
+        return crates;
+    }
+    if let Some(unknown) = skip.iter().find(|s| !crates.iter().any(|m| &m.name == *s)) {
+        eprintln!("{what}: GATE_TEST_SKIP names {unknown}, which no shard tests; keeping every crate");
+        return crates;
+    }
+    let kept: Vec<shards::Member> = crates.iter().filter(|m| !skip.contains(&m.name)).cloned().collect();
+    if kept.is_empty() {
+        eprintln!("{what}: GATE_TEST_SKIP leaves out every crate; keeping every crate");
+        return crates;
+    }
+    eprintln!("{what}: the pull request's test selection leaves out {} of {} crates: {}", crates.len() - kept.len(), crates.len(), skip.join(", "));
+    kept
+}
+
+/// The ids of the workspace members with no library target, set by `ci archive` when the selection
+/// narrows the build: `cargo test --lib` fails when no selected package has a library, as when a
+/// pull request reaches only xtask. Unset, every crate counts as having one.
+static WITHOUT_LIBRARY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// The ids of the members in `cargo metadata` output `meta` that have no library target.
+fn members_without_library(meta: &serde_json::Value) -> Vec<String> {
+    let library =
+        |t: &serde_json::Value| t["kind"].as_array().into_iter().flatten().any(|k| matches!(k.as_str(), Some("lib" | "rlib" | "proc-macro")));
+    meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| !p["targets"].as_array().into_iter().flatten().any(library))
+        .filter_map(|p| p["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// [`shards::Targets::All`]'s arguments for building `crates`, without `--lib` when none of them has
+/// a library ([`WITHOUT_LIBRARY`]).
+fn all_targets(crates: &[shards::Member]) -> Vec<&'static str> {
+    targets_for(crates, WITHOUT_LIBRARY.get().map(Vec::as_slice))
+}
+
+/// [`all_targets`] with the ids of the members without a library given: `None` when the build was
+/// not narrowed ([`WITHOUT_LIBRARY`] unset), so every target stays.
+fn targets_for(crates: &[shards::Member], without_library: Option<&[String]>) -> Vec<&'static str> {
+    let none = without_library.is_some_and(|ids| crates.iter().all(|m| ids.contains(&m.id)));
+    shards::Targets::All.args().iter().copied().filter(|a| !(none && *a == "--lib")).collect()
 }
 
 /// The run of each shard, whose tests `ci archive` writes to the shard's archive with one cargo
@@ -549,22 +624,21 @@ fn archived_crates(runs: &[&shards::Run]) -> Vec<shards::Member> {
 /// `crates` (every shard's), with its compiles going through [`rustc_lock`] and the lock file
 /// `lock`, and its description.
 fn archive_build(crates: &[shards::Member], lock: &Path) -> Result<(Command, String), String> {
-    let all = shards::Targets::All;
+    let targets = all_targets(crates);
     let mut c = cargo();
-    c.arg("test").args(shards::select(crates)).args(all.args()).arg("--no-run");
+    c.arg("test").args(shards::select(crates)).args(&targets).arg("--no-run");
     rustc_lock::locked(&mut c, lock)?;
-    Ok((c, format!("cargo test {} --no-run ({} crates)", all.shown(), crates.len())))
+    Ok((c, format!("cargo test {} --no-run ({} crates)", targets.join(" "), crates.len())))
 }
 
-/// The `cargo nextest archive` command that writes the tests of run `r` to `file`: the package and
-/// target selection of [`archive_build`] over `crates`, with a filterset that keeps `r`'s
-/// targets of `r`'s crates; and its description.
-fn archive_command(crates: &[shards::Member], r: &shards::Run, file: &Path) -> (Command, String) {
-    let filter = shards::filterset(r);
+/// The `cargo nextest archive` command that writes the tests `filter` keeps (a run's
+/// [`shards::filterset`]) to `file`, with the package and target selection of [`archive_build`]
+/// over `crates`; and its description.
+fn archive_command(crates: &[shards::Member], filter: &str, file: &Path) -> (Command, String) {
     let mut c = cargo();
-    c.args(["nextest", "archive"]).args(shards::select(crates)).args(shards::Targets::All.args()).arg("-E").arg(&filter);
+    c.args(["nextest", "archive"]).args(shards::select(crates)).args(all_targets(crates)).arg("-E").arg(filter);
     c.arg("--archive-file").arg(file);
-    (c, format!("cargo nextest archive {} ({} crates) -E '{filter}' --archive-file {}", shards::Targets::All.shown(), crates.len(), file.display()))
+    (c, format!("cargo nextest archive {} ({} crates) -E '{filter}' --archive-file {}", all_targets(crates).join(" "), crates.len(), file.display()))
 }
 
 /// `cargo xtask ci doctests`: the doctests of the crates whose library tests the shards run, with
@@ -572,7 +646,17 @@ fn archive_command(crates: &[shards::Member], r: &shards::Run, file: &Path) -> (
 fn cmd_ci_doctests() -> Result<(), String> {
     let shards = shards::assigned()?;
     let runs: Vec<shards::Run> = shards.iter().filter(|s| s.part.is_none_or(|p| p.is_first())).flat_map(|s| s.runs.iter().cloned()).collect();
-    doctest_packages(&archived_crates(&runs.iter().filter(|r| r.targets != shards::Targets::Integration).collect::<Vec<_>>()))
+    let crates = archived_crates(&runs.iter().filter(|r| r.targets != shards::Targets::Integration).collect::<Vec<_>>());
+    // The members the pull request's selection leaves out were not built (`ci archive`). `cargo test
+    // --doc` fails when no selected package has a library, so a narrowed selection drops those
+    // without one, which have no doctests.
+    let count = crates.len();
+    let mut kept = selected(crates, &selection_skip(), "ci doctests");
+    if kept.len() < count {
+        let without = members_without_library(&metadata()?);
+        kept.retain(|m| !without.contains(&m.id));
+    }
+    doctest_packages(&kept)
 }
 
 /// The `ci` steps that `ci after-archive` runs in the gate's `build` job, whose cache entry keeps
@@ -588,8 +672,111 @@ fn cmd_ci_after_archive() -> Result<(), String> {
 /// The steps of [`cmd_ci_after_archive`].
 fn after_archive_steps() -> Vec<Step> {
     let mut steps: Vec<Step> = vec![("doctests", Box::new(cmd_ci_doctests))];
-    steps.extend(ci_steps().into_iter().filter(|(name, _)| BUILD_JOB_STEPS.contains(name)));
+    steps.extend(ci_steps().into_iter().filter(|(name, _)| BUILD_JOB_STEPS.contains(name)).map(|(name, f)| -> Step {
+        if name != "no-bundled-fonts-tests" {
+            return (name, f);
+        }
+        (
+            name,
+            Box::new(move || match fonts_tests_skip_reason() {
+                Some(why) => {
+                    eprintln!("ci: no-bundled-fonts-tests skipped: {why}");
+                    Ok(())
+                }
+                None => f(),
+            }),
+        )
+    }));
     steps
+}
+
+/// Why a pull request's build job may leave out `no-bundled-fonts-tests`, or `None` to run it.
+///
+/// The step builds vectorcraft-text a second time without its default features and runs the one
+/// test that only fonts code can fail (`without_bundled_fonts`); the lint leg's `no-bundled-fonts`
+/// step already compiles and lints that crate and vectorcraft-ui-egui without the fonts on every
+/// run. So a pull request whose test selection is `some` (GATE_TESTS) and whose changes touch no
+/// fonts code skips it. Every doubt runs it: pushes to main, the nightly run and `full-ci` (no
+/// selection), a selection of every test, a change list git cannot give, or any change that
+/// [`touches_fonts`].
+fn fonts_tests_skip_reason() -> Option<String> {
+    fonts_tests_skip(std::env::var("GATE_TESTS").ok().as_deref(), pull_request_changes)
+}
+
+/// [`fonts_tests_skip_reason`] for a given GATE_TESTS value and a way to read the pull request's
+/// changes (a file list and changed lines), which is only called for a selection of `some`.
+fn fonts_tests_skip(selection: Option<&str>, changes: impl FnOnce() -> Result<(Vec<String>, Vec<String>), String>) -> Option<String> {
+    if selection.map(str::trim) != Some("some") {
+        return None;
+    }
+    match changes() {
+        Ok((files, lines)) if !touches_fonts(&files, &lines) => {
+            Some(format!("none of the pull request's {} changed files touches fonts code", files.len()))
+        }
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("ci: running no-bundled-fonts-tests, the pull request's changes are unknown: {e}");
+            None
+        }
+    }
+}
+
+/// The files a pull request changes and its changed lines in `.rs` files: the checkout is the
+/// merge of the pull request into its base (`actions/checkout` on `pull_request`), so this fetches
+/// that commit's parents and compares the merge with the base. An error when HEAD is no merge.
+fn pull_request_changes() -> Result<(Vec<String>, Vec<String>), String> {
+    let git_bytes = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let out = Command::new("git").args(args).current_dir(root()).output().map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+        if !out.status.success() {
+            return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(out.stdout)
+    };
+    let git = |args: &[&str]| -> Result<String, String> { Ok(String::from_utf8_lossy(&git_bytes(args)?).into_owned()) };
+    let head = git(&["rev-parse", "HEAD"])?.trim().to_owned();
+    git(&["fetch", "--no-tags", "--quiet", "--depth=2", "origin", &head])?;
+    let parents = git(&["rev-list", "--parents", "-n", "1", "HEAD"])?;
+    if parents.split_whitespace().count() != 3 {
+        return Err(format!("HEAD {head} is not the merge of a pull request into its base"));
+    }
+    // -z gives NUL-delimited, never quoted paths, so a path with non-ASCII characters or a double
+    // quote still matches the crates/text/ prefix check.
+    let files: Vec<String> = git_bytes(&["diff", "--name-only", "-z", "--no-renames", "HEAD^1", "HEAD"])?
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    // --text shows the changed lines of a Rust file that .gitattributes marks as binary.
+    let patch = git(&["diff", "-U0", "--text", "--no-renames", "HEAD^1", "HEAD", "--", "*.rs"])?;
+    let lines: Vec<String> = patch
+        .lines()
+        .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++") && !l.starts_with("---"))
+        .map(String::from)
+        .collect();
+    Ok((files, lines))
+}
+
+/// Whether changes may change what `no-bundled-fonts-tests` checks: vectorcraft-text and
+/// vectorcraft-doc (its only workspace dependency), a manifest, the lockfile, the toolchain, cargo's configuration, the workflows, xtask, any path that names
+/// fonts, or a changed Rust line that mentions fonts, bundling or a feature gate.
+fn touches_fonts(files: &[String], lines: &[String]) -> bool {
+    let file = |f: &str| {
+        f.starts_with("crates/text/")
+            || f.starts_with("crates/doc/")
+            || f.starts_with(".github/")
+            || f.starts_with("xtask/")
+            || f.starts_with(".cargo/")
+            || f.ends_with("Cargo.toml")
+            || f.ends_with("Cargo.lock")
+            || f.starts_with("rust-toolchain")
+            || f.to_ascii_lowercase().contains("font")
+    };
+    let line = |l: &str| {
+        let l = l.to_ascii_lowercase();
+        // A feature gate may put cfg and feature on separate lines, so either word alone counts.
+        l.contains("font") || l.contains("bundled") || l.contains("cfg") || l.contains("feature")
+    };
+    files.iter().any(|f| file(f)) || lines.iter().any(|l| line(l))
 }
 
 /// `cargo xtask ci checks`: every `ci` step other than [`TEST_STEPS`] and [`BUILD_JOB_STEPS`], for
@@ -662,16 +849,16 @@ fn ci_steps() -> Vec<Step> {
         (
             "no-bundled-fonts-tests",
             Box::new(|| {
-                // vectorcraft-text as such an embedder builds it, and the panels without their
-                // interface faces still bind every family they draw in. In a leg that saves the
-                // cache the builds record their units (xtask/src/cache_units.rs), so the entry
-                // keeps the workspace crates built without the fonts.
+                // vectorcraft-text as an embedder that brings its own fonts builds it. Only this
+                // crate is tested here: vectorcraft-ui-egui's dev-dependency vectorcraft-testkit
+                // turns the fonts back on, so its tests (install_fonts too) build the default
+                // configuration, which the shards already run. The `no-bundled-fonts` step lints
+                // the panels without their fonts. In a leg that saves the cache the build records
+                // its units (xtask/src/cache_units.rs), so the entry keeps the workspace crates
+                // built without the fonts.
                 let mut c = cargo();
                 c.args(["test", "-p", "vectorcraft-text", "--no-default-features", "--test", "without_bundled_fonts"]);
-                cache_units::run(c, "cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts")?;
-                let mut c = cargo();
-                c.args(["test", "-p", "vectorcraft-ui-egui", "--no-default-features", "--test", "install_fonts"]);
-                cache_units::run(c, "cargo test -p vectorcraft-ui-egui --no-default-features --test install_fonts")
+                cache_units::run(c, "cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts")
             }),
         ),
         ("pdf-deps", Box::new(|| pdf_deps::run(&root()))),
@@ -800,7 +987,7 @@ mod tests {
         let filters: Vec<String> = archived
             .iter()
             .map(|r| {
-                let c = args(&archive_command(&all, r, file).0);
+                let c = args(&archive_command(&all, &shards::filterset(r), file).0);
                 assert_eq!(c[..2], ["nextest", "archive"]);
                 // The archive's own cargo build selects what the build built, so it finds it fresh.
                 assert_eq!(&c[2..2 + selection.len()], selection, "{c:?}");
@@ -817,6 +1004,96 @@ mod tests {
         assert_eq!(archived.len(), shards::GROUPS.len());
         assert!(archived.iter().zip(&real).all(|(r, s)| s.runs == [(*r).clone()]));
         assert_eq!(archived_crates(&archived).len(), shards::members(&metadata().unwrap()).unwrap().len());
+    }
+
+    #[test]
+    fn only_changes_that_touch_fonts_code_run_the_tests_without_bundled_fonts() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let ui = v(&["crates/ui-egui/src/panels/layers.rs"]);
+        assert!(!touches_fonts(&ui, &v(&["+    let row = ui.horizontal(|ui| ui.label(name));"])));
+        for line in ["+    ui.style_mut().override_font_id = Some(FontId::monospace(11.0));", r#"-#[cfg(not(feature = "web"))]"#, "+ bundled faces"] {
+            assert!(touches_fonts(&ui, &v(&[line])), "{line}");
+        }
+        for file in [
+            "crates/text/src/shape.rs",
+            "crates/doc/src/lib.rs",
+            "Cargo.lock",
+            "crates/ui-egui/Cargo.toml",
+            ".github/workflows/ci.yml",
+            "xtask/src/main.rs",
+            "assets/fonts/OFL.txt",
+            "crates/ui-egui/src/theme/Fonts.rs",
+        ] {
+            assert!(touches_fonts(&v(&[file]), &[]), "{file}");
+        }
+    }
+
+    #[test]
+    fn only_a_pull_requests_selection_of_some_tests_narrows_the_build() {
+        let m =
+            |name: &str| shards::Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true };
+        let crates = vec![m("a"), m("b"), m("c")];
+        let names = |kept: Vec<shards::Member>| kept.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        // Pushes, the nightly run and full-ci set nothing; a selection of every test or of none, or
+        // a value from a newer gate, keeps the whole build.
+        for tests in [None, Some("all"), Some("none"), Some(""), Some("most")] {
+            assert!(skip_from(tests, Some("a b")).is_empty(), "{tests:?}");
+        }
+        let skip = skip_from(
+            Some("some"),
+            Some(
+                " a  c
+",
+            ),
+        );
+        assert_eq!(names(selected(crates.clone(), &skip, "test")), ["b"]);
+        // A skip the shards do not know, or one that leaves nothing, fails open to every crate.
+        assert_eq!(names(selected(crates.clone(), &skip_from(Some("some"), Some("a renamed")), "test")).len(), 3);
+        assert_eq!(names(selected(crates.clone(), &skip_from(Some("some"), Some("a b c")), "test")).len(), 3);
+        assert_eq!(names(selected(crates, &skip_from(Some("some"), None), "test")).len(), 3);
+    }
+
+    #[test]
+    fn a_build_of_crates_without_a_library_does_not_ask_for_one() {
+        let without = members_without_library(&metadata().unwrap());
+        assert!(without.iter().any(|id| id.contains("/xtask")), "{without:?}");
+        assert!(!without.iter().any(|id| id.contains("/crates/engine")), "{without:?}");
+        // The emitted target selection: an xtask-only selection drops --lib and keeps --bins and
+        // --tests; a mixed selection, and a build that was not narrowed, keep --lib.
+        let members = shards::members(&metadata().unwrap()).unwrap();
+        let pick = |name: &str| members.iter().find(|m| m.name == name).unwrap().clone();
+        let (xtask, engine) = (pick("xtask"), pick("vectorcraft-engine"));
+        assert_eq!(targets_for(std::slice::from_ref(&xtask), Some(&without)), ["--bins", "--tests"]);
+        assert_eq!(targets_for(&[xtask, engine.clone()], Some(&without)), ["--lib", "--bins", "--tests"]);
+        assert_eq!(targets_for(&[engine], None), ["--lib", "--bins", "--tests"]);
+    }
+
+    #[test]
+    fn the_decision_to_skip_the_tests_without_bundled_fonts() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let clean = || Ok((v(&["crates/ui-egui/src/panels/layers.rs"]), v(&["+    let row = ui.horizontal(|ui| ui.label(name));"])));
+        let fonts = || Ok((v(&["crates/text/src/shape.rs"]), Vec::new()));
+        // Only a selection of some tests, with changes that touch no fonts code, skips the step.
+        let why = fonts_tests_skip(Some("some"), clean).expect("a clean change list skips");
+        assert!(why.contains("1 changed files"), "{why}");
+        assert!(fonts_tests_skip(Some(" some "), clean).is_some());
+        // Every doubt runs it: a fonts-touching change list, an error, and any other selection,
+        // for which the changes are not even read.
+        assert_eq!(fonts_tests_skip(Some("some"), fonts), None);
+        assert_eq!(fonts_tests_skip(Some("some"), || Err("not a merge".to_owned())), None);
+        let unread = || -> Result<(Vec<String>, Vec<String>), String> { panic!("the changes are read only for a selection of some tests") };
+        for selection in [None, Some("all"), Some("none"), Some(""), Some("something")] {
+            assert_eq!(fonts_tests_skip(selection, unread), None, "{selection:?}");
+        }
+    }
+
+    #[test]
+    fn a_split_feature_gate_or_a_non_ascii_text_path_runs_the_tests_without_bundled_fonts() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let ui = v(&["crates/ui-egui/src/panels/layers.rs"]);
+        // A feature gate whose cfg and feature sit on separate lines.
+        assert!(touches_fonts(&ui, &v(&["+#[cfg(", r#"+    feature = "default""#, "+)]"])));
+        assert!(touches_fonts(&v(&["crates/text/\u{fc}n\u{ef}.rs"]), &[]));
     }
 
     #[test]

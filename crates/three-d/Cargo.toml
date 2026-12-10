@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 craft-geom = { workspace = true }
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
 craft-pbr = { workspace = true }
 
 [dev-dependencies]
