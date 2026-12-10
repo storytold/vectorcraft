@@ -150,6 +150,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let sc = Scaling { patterns: object::transform_patterns(s, p, &[id])?, ..base };
         // A key anchor keeps its index when the shape's vertices keep their roles and layout.
         let (was, now) = (old.path(), shape.path());
+        let xf = carry(&old, &shape).unwrap_or(Affine::IDENTITY);
         let stays = |(si, ai): (usize, usize)| {
             let (Some(was), Some(now)) = (&was, &now) else { return false };
             // A slice of a single contour starts at its center, regardless of its boundary count.
@@ -158,7 +159,15 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             }
             old.kind == shape.kind
                 && (!old.kind.counted() || old.count == shape.count)
-                && ((!old.sliced() && !shape.sliced()) || (old.slice_start == shape.slice_start && old.slice_end == shape.slice_end))
+                // Slice boundary indices stay when the slice angles match and every anchor follows the object's transform.
+                && ((!old.sliced() && !shape.sliced())
+                    || (old.slice_start.rem_euclid(360.0) == shape.slice_start.rem_euclid(360.0)
+                        && old.slice_end.rem_euclid(360.0) == shape.slice_end.rem_euclid(360.0)
+                        && was.anchors().zip(now.anchors()).all(|((_, _, a), (_, _, b))| {
+                            let p = xf * a.p;
+                            let scale = p.x.abs().max(p.y.abs()).max(b.p.x.abs()).max(b.p.y.abs());
+                            p.distance(b.p) <= 1e-3_f64.max(scale * 1e-9)
+                        })))
                 && (!old.kind.rounds() || (old.radius == 0.0) == (shape.radius == 0.0))
                 && was.subpaths.len() == now.subpaths.len()
                 && was.subpaths.iter().zip(&now.subpaths).all(|(a, b)| a.anchors.len() == b.anchors.len() && a.closed == b.closed)
@@ -196,8 +205,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.pathtools.shape.convert";
     let roots = checked_ids_or_selection(s, p, C)?;
     let d = &s.doc()?.doc;
+    let mut seen = std::collections::HashSet::new();
     let mut found = vec![];
-    for id in roots {
+    for id in roots.into_iter().filter(|id| seen.insert(*id)) {
         let Some(n) = d.node(id).filter(|n| d.is_editable(id) && read(n).is_none()) else { continue };
         if let NodeKind::Path { path, guide: false, clipping: false, .. } = &n.kind
             && let Some((shape, order)) = recognise_with_order(path)

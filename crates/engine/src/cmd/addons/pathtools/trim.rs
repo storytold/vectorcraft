@@ -86,14 +86,13 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     // In isolation mode only the isolated object's paths are trimmed; paths outside it still cross them.
     let root = crate::cmd::ordinary_isolation(st);
-    let trimmed = plan::plan_joined(&st.doc, root, &pick, Limits::COMMAND, &mut Stretches::default(), join).map_err(|e| bad(C, e.message()))?;
-    let removed: usize = trimmed.iter().map(|t| t.count).sum();
-    let plan: Vec<(NodeId, Vec<_>)> = trimmed.into_iter().map(|t| (t.id, t.pieces)).collect();
+    let plan = plan::plan_joined(&st.doc, root, &pick, Limits::COMMAND, &mut Stretches::default(), join).map_err(|e| bad(C, e.message()))?;
+    let removed: usize = plan.iter().map(|t| t.count).sum();
     if plan.is_empty() {
         return Ok(json!({ "ids": [], "removed": 0 }));
     }
     let ids = s.edit(LABEL, |d, sel| {
-        let trimmed: Vec<NodeId> = plan.iter().map(|(id, _)| *id).collect();
+        let trimmed: Vec<NodeId> = plan.iter().map(|t| t.id).collect();
         // The compound paths that may lose their last member.
         let mut compounds: Vec<NodeId> = trimmed
             .iter()
@@ -108,9 +107,11 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         let mut selected_ids: HashSet<NodeId> = sel.objects.iter().copied().collect();
         let mut joining: Vec<NodeId> = vec![];
         let mut gone: Vec<NodeId> = vec![];
-        for (id, pieces) in plan {
+        for plan::Trimmed { id, pieces, kept, .. } in plan {
             let selected = selected_ids.contains(&id);
-            sel.select_path_whole(id);
+            sel.anchors.remove(&id);
+            sel.segments.remove(&id);
+            sel.renumber_key_anchor(id, |(si, ai)| kept.get(si).copied().flatten().map(|si| (si, ai)));
             let made = replace_with_pieces(d, &mut beside, id, pieces)?;
             // The pieces of a selected path are selected; what was not selected stays so.
             if made.is_empty() {

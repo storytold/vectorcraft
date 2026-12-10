@@ -195,13 +195,14 @@ pub fn specs() -> Vec<CommandSpec> {
     v
 }
 
-/// The editable paths (not guides) under `roots`, compound path members included.
+/// The distinct editable paths (not guides) under `roots`, in traversal order, compound path members included.
 fn paths_under(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     let editable = d.editable();
+    let mut seen = std::collections::HashSet::new();
     let mut out = vec![];
     for n in roots.iter().filter_map(|id| d.node(*id)) {
         n.walk(&mut |c| {
-            if matches!(c.kind, NodeKind::Path { guide: false, .. }) && editable(c.id) {
+            if matches!(c.kind, NodeKind::Path { guide: false, .. }) && editable(c.id) && seen.insert(c.id) {
                 out.push(c.id);
             }
         });
@@ -781,21 +782,29 @@ fn crossings(s: &mut Session, p: &Value) -> Result<Value> {
     let places = pt::crossings(&paths, self_crossings)
         .ok_or_else(|| bad(C, "the paths are too many or too tangled to find where they cross (at most 10000 segments)"))?;
     let mut count = 0;
-    // Each path that is crossed: its new subpaths, and the anchors at the crossings on each.
-    let mut changed: Vec<(NodeId, Vec<SubPath>, Vec<BTreeSet<usize>>)> = vec![];
+    // Each crossed path keeps its new subpaths, crossing anchors, and old anchor indices mapped per subpath.
+    struct ChangedPath {
+        id: NodeId,
+        subs: Vec<SubPath>,
+        marks: Vec<BTreeSet<usize>>,
+        moved: Vec<Vec<usize>>,
+    }
+    let mut changed = vec![];
     for ((id, path), on) in ids.iter().zip(&paths).zip(places) {
         if on.is_empty() {
             continue;
         }
         let mut subs = vec![];
         let mut marks = vec![];
+        let mut moved = vec![];
         for (sp, here) in path.subpaths.iter().zip(places_by_subpath(&on, path.subpaths.len())) {
-            let (out, m) = pt::insert_at(sp, &here);
+            let (out, m, map) = pt::insert_at_mapped(sp, &here);
             count += m.len();
             subs.push(out);
             marks.push(m);
+            moved.push(map);
         }
-        changed.push((*id, subs, marks));
+        changed.push(ChangedPath { id: *id, subs, marks, moved });
     }
     if changed.is_empty() {
         return Ok(json!({ "ids": [], "crossings": 0 }));
@@ -803,14 +812,17 @@ fn crossings(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if cut { "Split at Crossings" } else { "Add Points at Crossings" };
     let out = s.edit(label, |d, sel| {
         let mut all = vec![];
-        let mut beside = Beside::replacing(d, &changed.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
-        for (id, subs, marks) in changed {
-            sel.select_path_whole(id);
+        let mut beside = Beside::replacing(d, &changed.iter().map(|p| p.id).collect::<Vec<_>>());
+        for ChangedPath { id, subs, marks, moved } in changed {
             if !cut {
+                sel.renumber_key_anchor(id, |(si, ai)| moved.get(si)?.get(ai).copied().map(|ai| (si, ai)));
+                sel.anchors.remove(&id);
+                sel.segments.remove(&id);
                 set_path(d, id, PathData::new(subs));
                 all.push(id);
                 continue;
             }
+            sel.select_path_whole(id);
             let pieces: Vec<SubPath> = subs.iter().zip(&marks).flat_map(|(sp, m)| sp.cut_at(m)).collect();
             // A path of one subpath becomes a path per piece; a compound shape's pieces stay its subpaths.
             if subs.len() == 1 {
