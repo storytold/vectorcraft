@@ -809,6 +809,9 @@ fn insert_keeps_the_stroke_caps_of_each_path() {
 /// a CMYK document, the variation's RGB in an RGB one.
 #[test]
 fn insert_paints_in_the_documents_color_mode() {
+    if !crate::tests::in_own_process("concept_vector::tests::insert_paints_in_the_documents_color_mode") {
+        return;
+    }
     use vectorcraft_color::{Color, Paint};
     fn red_on_blue(r: &Request, _: Steps) -> Result<Vec<Variation>, ProviderError> {
         let sq = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(20.0, 20.0)], true));

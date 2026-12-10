@@ -138,10 +138,12 @@ pub fn missing_font_rows(d: &Document) -> Vec<Value> {
 /// `text.missingFonts`'s `fontsNextToDocument` for the open document `st`, where searches go by
 /// `rules` (this computer's when `None`).
 pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -> Option<String> {
-    // File › Package puts the fonts in a `Fonts` folder next to the packaged document. The folder
-    // is made absolute against the working folder when the document's path is relative. It is
+    // File › Package puts the fonts in a `Fonts` folder next to the packaged document. A document
+    // with no file of its own looks beside the file it was read from. The folder is made
+    // absolute against the working folder when the path is relative. It is
     // offered when a search may start there, as far as the rules tell without listing a folder.
-    let dir = st.path.as_deref().and_then(|p| Path::new(p).parent()).map(|d| d.join("Fonts")).filter(|d| d.is_dir())?;
+    let beside = st.path.as_deref().or(st.links_from.as_deref());
+    let dir = beside.and_then(|p| Path::new(p).parent()).map(|d| d.join("Fonts")).filter(|d| d.is_dir())?;
     let dir = super::fileio::absolute_path(&dir.to_string_lossy());
     let system;
     let rules = match rules {
@@ -151,7 +153,8 @@ pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -
             &system
         }
     };
-    std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()).then_some(dir)
+    // A confined caller is offered only a folder it may read.
+    (std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()) && crate::file_access::check_read(&dir).is_ok()).then_some(dir)
 }
 
 fn missing(s: &mut Session, _: &Value) -> Result<Value> {
