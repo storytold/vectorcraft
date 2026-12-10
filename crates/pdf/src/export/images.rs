@@ -334,7 +334,7 @@ impl Exporter<'_> {
                     self.doc
                         .swatch(&plate.name)
                         .and_then(|w| w.paint.color())
-                        .map_or(plate.cmyk, |c| self.out.cmyk(c, self.intent).map(|v| v.clamp(0.0, 1.0)))
+                        .map_or(plate.cmyk, |c| self.out.cmyk(&c, self.intent).map(|v| v.clamp(0.0, 1.0)))
                 } else {
                     plate.cmyk
                 };
