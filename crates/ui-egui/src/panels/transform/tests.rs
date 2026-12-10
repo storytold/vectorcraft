@@ -747,7 +747,7 @@ fn the_menu_choice_also_applies_to_rotation_and_shear() {
 
 /// Use Registration Point for Symbol: with one symbol instance selected, the panel and the Control
 /// bar show and set X and Y at its symbol's registration point (here the top-left one) instead of
-/// the reference point (the center).
+/// the reference point (the center), and the locator takes no pick of its own.
 #[test]
 fn use_registration_point_for_symbol_measures_an_instance_from_its_registration_point() {
     for draw in [show as fn(&mut VectorcraftApp, &mut Ui), bar] {
@@ -763,6 +763,10 @@ fn use_registration_point_for_symbol_measures_an_instance_from_its_registration_
         assert_eq!(checked(&p.app(), "ui.transform.registrationPoint"), Some(true));
         p.frame();
         assert_eq!((p.value("X position"), p.value("Y position")), (Some(pt(100.0)), Some(pt(50.0))), "the top-left");
+        // The locator takes no pick while the registration point decides the reference.
+        let chosen = p.app().ui.transform_panel.reference_point;
+        p.click("Bottom right");
+        assert_eq!(p.app().ui.transform_panel.reference_point, chosen, "the locator kept its choice");
         p.type_into("X position", "30");
         assert_eq!(p.app().selection_box().unwrap().rect, Rect::new(30.0, 50.0, 110.0, 90.0));
         // Any other selection: the reference point.
