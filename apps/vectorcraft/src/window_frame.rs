@@ -17,6 +17,59 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use craft::host::target::{Os, Runtime, WindowKind};
+use craft::window::policy::{Backend, CaptionFamily, Decision, Desktop, DesktopKind, Frame, TitleBarPref, decide};
+use craft::window::{Layout, Prefix};
+use serde_json::Value;
+
+/// Resolve the saved main-window preferences. On Linux and the BSDs, the app-drawn frame on
+/// desktops that supply their own is an opt-in. The shared policy supplies captions and overrides.
+pub(crate) fn startup_titlebar(
+    backend: Backend,
+    desktop_titlebar_preference: bool,
+    engine_pref: impl Fn(&str) -> Option<Value>,
+    read_env: impl Fn(&str) -> Option<String>,
+    shared_policy: impl FnOnce(TitleBarPref) -> Decision,
+) -> (Decision, bool) {
+    let enabled = |key| engine_pref(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    let pref = if enabled("systemTitleBar") { TitleBarPref::System } else { TitleBarPref::Integrated };
+    let mut decision = shared_policy(pref);
+    if !desktop_titlebar_preference {
+        return (decision, false);
+    }
+
+    let desktop_keeps_frame = backend != Backend::Wayland || decision.desktop.ssd != Some(false) || decision.desktop.kind == DesktopKind::Tiling;
+    if decision.overridden.is_none() && pref == TitleBarPref::Integrated {
+        let app_titlebar = enabled("appTitleBar");
+        if !app_titlebar && desktop_keeps_frame {
+            decision.frame = Frame::Native;
+        } else if app_titlebar && decision.desktop.kind == DesktopKind::Tiling {
+            decision.frame = opted_into_tiling_frame(backend, &decision.desktop, read_env);
+        }
+    }
+    (decision, desktop_keeps_frame)
+}
+
+/// The shared policy only integrates the frame on a tiling desktop when forced. Reuse that
+/// decision for the saved opt-in while preserving the caption settings the normal launch reads.
+fn opted_into_tiling_frame(backend: Backend, desktop: &Desktop, read_env: impl Fn(&str) -> Option<String>) -> Frame {
+    let mut frame = decide(Os::Linux, Runtime::Native, backend, desktop, WindowKind::Main, TitleBarPref::Integrated, Some("app")).frame;
+    if let Frame::Integrated(captions) = &mut frame {
+        let app = Prefix::new("VECTORCRAFT");
+        let shared = Prefix::default();
+        let env = |app: String, shared: String| read_env(&app).or_else(|| read_env(&shared));
+        if let Some(family) = env(app.caption_style_var(), shared.caption_style_var()).as_deref().and_then(CaptionFamily::parse) {
+            captions.family = family;
+        }
+        if let Some(layout) =
+            env(app.caption_layout_var(), shared.caption_layout_var()).as_deref().map(Layout::parse).filter(|l| !l.left.is_empty() || !l.right.is_empty())
+        {
+            captions.layout = layout;
+        }
+    }
+    frame
+}
+
 /// Run once per frame with whether the window is in full screen; a no-op once the window is
 /// borderless.
 pub type WindowFrameFn = Box<dyn FnMut(bool)>;
