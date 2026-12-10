@@ -487,7 +487,7 @@ fn shown_stop(app: &VectorcraftApp, stops: &[GradientStop]) -> Option<usize> {
 
 /// Select stop `i` (the session's selected stop, shared with the Gradient tool's annotator, the
 /// Color panel and agents), or none.
-fn select_stop(app: &mut VectorcraftApp, i: Option<usize>) {
+pub(crate) fn select_stop(app: &mut VectorcraftApp, i: Option<usize>) {
     app.run("gradient.selectStop", json!({ "index": i })).ok();
 }
 
@@ -665,9 +665,77 @@ pub(crate) fn set_stops_keeping_models(app: &mut VectorcraftApp, stops: &[Gradie
     write_stops(app, json!({ "stops": stops_json(stops), "keepModel": true }), select, phase);
 }
 
+/// Edit one stop on each targeted paint, selecting `select` when the gesture ends.
+pub(crate) fn edit_stop(
+    app: &mut VectorcraftApp,
+    index: usize,
+    mut patch: Value,
+    keep_model: bool,
+    select: Option<usize>,
+    phase: Live,
+) -> Result<(), String> {
+    patch["index"] = json!(index);
+    patch["skipFreeform"] = json!(true);
+    let params = json!({"stop": patch, "keepModel": keep_model, "stroke": !app.session.fill_active});
+    let previous = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.clone());
+    let previous = previous.filter(|(command, previous)| {
+        app.session.previews_stop() || matching_preview(command, previous, "paint.editGradient", index, !app.session.fill_active)
+    });
+    if let Some((command, previous)) = previous {
+        let mut batch = if command == "command.batch" { previous.clone() } else { json!({}) };
+        let mut commands = if command == "command.batch" {
+            previous["commands"].as_array().cloned().unwrap_or_default()
+        } else {
+            vec![json!({"command": command, "params": previous})]
+        };
+        let fields = |params: &Value| {
+            let mut fields = params.clone();
+            if let Some(stop) = fields.get_mut("stop").and_then(Value::as_object_mut) {
+                for (key, value) in stop {
+                    if key != "index" {
+                        *value = Value::Null;
+                    }
+                }
+            }
+            fields
+        };
+        if commands.last().is_some_and(|last| {
+            last["command"] == "paint.editGradient" && last["params"].get("stop").is_some() && fields(&last["params"]) == fields(&params)
+        }) {
+            commands.pop();
+        }
+        commands.push(json!({"command": "paint.editGradient", "params": params}));
+        batch["commands"] = json!(commands);
+        super::try_live_run(app, "Gradient", "command.batch", batch, phase)?;
+    } else {
+        super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)?;
+    }
+    select_written_stop(app, select, phase);
+    Ok(())
+}
+
+fn matching_preview(command: &str, params: &Value, expected: &str, index: usize, stroke: bool) -> bool {
+    if command == "command.batch" {
+        return params["commands"].as_array().filter(|commands| !commands.is_empty()).is_some_and(|commands| {
+            commands
+                .iter()
+                .all(|entry| entry["command"].as_str().is_some_and(|command| matching_preview(command, &entry["params"], expected, index, stroke)))
+        });
+    }
+    let selected = if expected == "paint.editGradient" { &params["stop"]["index"] } else { &params["index"] };
+    command == expected
+        && selected.as_u64() == Some(index as u64)
+        && params["stroke"].as_bool().unwrap_or(false) == stroke
+        && ["id", "ids", "item", "target", "defaultsOnly"].iter().all(|key| params.get(*key).is_none())
+}
+
 /// Edit the stops with `params` (live while dragging) and, once released, select stop `select`.
 fn write_stops(app: &mut VectorcraftApp, params: Value, select: Option<usize>, phase: Live) {
     edit(app, params, phase);
+    select_written_stop(app, select, phase);
+}
+
+fn select_written_stop(app: &mut VectorcraftApp, select: Option<usize>, phase: Live) {
     if phase == Live::Released
         && let Some(i) = select
         && app.session.selected_stop() != Some(i)
@@ -1004,7 +1072,36 @@ pub(crate) fn shown_points(g: &GradientPaint) -> std::borrow::Cow<'_, Freeform> 
 /// Run a `paint.freeform.*` command on the paint behind the active proxy.
 pub(crate) fn edit_point(app: &mut VectorcraftApp, cmd: &str, mut params: Value) {
     params["stroke"] = json!(!app.session.fill_active);
+    if cmd == "paint.freeform.setPoint" {
+        let _ = try_edit_point(app, "Gradient", params, Live::Released);
+        return;
+    }
     live_run(app, "Gradient", cmd, params, Live::Released);
+}
+
+pub(crate) fn try_edit_point(app: &mut VectorcraftApp, label: &str, params: Value, phase: Live) -> Result<(), String> {
+    let previous = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.clone());
+    let previous = previous.filter(|(command, previous)| {
+        params["index"]
+            .as_u64()
+            .is_some_and(|index| matching_preview(command, previous, "paint.freeform.setPoint", index as usize, !app.session.fill_active))
+    });
+    if let Some((command, previous)) = previous {
+        let mut commands = if command == "command.batch" {
+            previous["commands"].as_array().cloned().unwrap_or_default()
+        } else {
+            vec![json!({"command": command, "params": previous})]
+        };
+        if commands.last().is_some_and(|last| {
+            last["params"].as_object().zip(params.as_object()).is_some_and(|(previous, current)| previous.keys().eq(current.keys()))
+        }) {
+            commands.pop();
+        }
+        commands.push(json!({"command": "paint.freeform.setPoint", "params": params}));
+        super::try_live_run(app, label, "command.batch", json!({"commands": commands}), phase)
+    } else {
+        super::try_live_run(app, label, "paint.freeform.setPoint", params, phase)
+    }
 }
 
 /// The proxy beside the Draw toggle of a freeform gradient, whose mode is `mode`.
