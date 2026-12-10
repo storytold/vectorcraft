@@ -1,7 +1,6 @@
 //! The app's locate rules: where a tool is found, what the app shows for it, which rail wears the
 //! mark, and when the locate ends. The mark's drawing and the reveal are the rails' own.
 
-use craft::ui::runtime::keys::{self, Intent};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
@@ -10,11 +9,7 @@ use crate::VectorcraftApp;
 use crate::toolbar::{self, Owner};
 
 fn app() -> VectorcraftApp {
-    VectorcraftApp::new(Session::new(), Default::default())
-}
-
-fn ctx() -> egui::Context {
-    crate::testing::ui_context()
+    crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()))
 }
 
 fn locate(app: &mut VectorcraftApp, tool: &str) -> serde_json::Value {
@@ -22,8 +17,9 @@ fn locate(app: &mut VectorcraftApp, tool: &str) -> serde_json::Value {
 }
 
 /// One pass at `time`, then `tidy`.
-fn pass(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) {
-    ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| tidy(app, ui.ctx())).textures_delta.clear();
+fn pass(app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>) {
+    let ctx = app.ui_ctx.clone().expect("a window");
+    crate::testing::part_frame(app, &ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |app, ui| tidy(app, ui.ctx()));
 }
 
 #[test]
@@ -57,7 +53,6 @@ fn a_learn_link_respects_floating_tools_hidden_by_home() {
 fn a_learn_link_finds_reveals_and_marks_the_tool() {
     // (1) A tool on a Tools button.
     let mut a = app();
-    let c = ctx();
     assert_eq!(locate(&mut a, "pen"), json!({"tool": "pen", "location": "toolbar", "toolbar": null}));
     let home = Home::Rail(&Owner::Tools);
     assert_eq!(wanted(&a.ui, &home).as_deref(), Some("pen"));
@@ -66,10 +61,10 @@ fn a_learn_link_finds_reveals_and_marks_the_tool() {
     assert_eq!(wanted(&a.ui, &home).as_deref(), Some("pen"), "the mark stays");
     assert_eq!(wanted(&a.ui, &Home::Drawer), None);
     assert_eq!(a.session.tool_id(), "selection", "no tool chosen");
-    pass(&mut a, &c, 1.0, vec![]);
-    pass(&mut a, &c, 1.0 + LIFETIME - 0.1, vec![]);
+    pass(&mut a, 1.0, vec![]);
+    pass(&mut a, 1.0 + LIFETIME - 0.1, vec![]);
     assert!(a.ui.learn_locate.is_some(), "still marked");
-    pass(&mut a, &c, 1.0 + LIFETIME + 0.01, vec![]);
+    pass(&mut a, 1.0 + LIFETIME + 0.01, vec![]);
     assert!(a.ui.learn_locate.is_none(), "the mark has gone");
 
     // (2) A tool of a collapsed group leaves the shown tool as it was.
@@ -98,10 +93,10 @@ fn a_learn_link_finds_reveals_and_marks_the_tool() {
     assert!(a.ui.tools_drawer);
     assert_eq!(wanted(&a.ui, &Home::Drawer).as_deref(), Some("rectangle"));
     assert_eq!(toolbar::slots(&a), before, "no tool added to the toolbar");
-    pass(&mut a, &c, 1.0, vec![]);
+    pass(&mut a, 1.0, vec![]);
     assert!(a.ui.learn_locate.is_some());
     a.ui.tools_drawer = false;
-    pass(&mut a, &c, 1.1, vec![]);
+    pass(&mut a, 1.1, vec![]);
     assert!(a.ui.learn_locate.is_none(), "the locate ends once the drawer is closed");
 
     // (5) A toolbar made with New Toolbar.
@@ -134,15 +129,13 @@ fn a_learn_link_finds_reveals_and_marks_the_tool() {
 #[test]
 fn a_second_learn_link_replaces_the_mark_and_escape_removes_it() {
     let mut a = app();
-    let c = ctx();
     locate(&mut a, "pen");
     locate(&mut a, "curvature");
     let home = Home::Rail(&Owner::Tools);
     assert_eq!(wanted(&a.ui, &home).as_deref(), Some("curvature"), "only the second tool is wanted");
-    pass(&mut a, &c, 0.5, vec![]);
+    pass(&mut a, 0.5, vec![]);
     assert!(a.ui.learn_locate.is_some());
     let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-    pass(&mut a, &c, 1.0, vec![escape]);
+    pass(&mut a, 1.0, vec![escape]);
     assert!(a.ui.learn_locate.is_none(), "an Escape no component took ends the locate");
-    let _ = (keys::with_window_intents, Intent::Cancel);
 }

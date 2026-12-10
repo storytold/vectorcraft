@@ -395,7 +395,9 @@ pub(crate) fn tools_reveal_unavailable(app: &VectorcraftApp) -> Option<&'static 
 
 /// A reveal keeps the saved placement, which Home can prevent from being shown.
 fn check_panel_reveal(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
-    if panel == "tools" && let Some(reason) = tools_reveal_unavailable(app) {
+    if panel == "tools"
+        && let Some(reason) = tools_reveal_unavailable(app)
+    {
         return Err(reason.into());
     }
     Ok(())
