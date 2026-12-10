@@ -588,8 +588,94 @@ fn cmd_ci_after_archive() -> Result<(), String> {
 /// The steps of [`cmd_ci_after_archive`].
 fn after_archive_steps() -> Vec<Step> {
     let mut steps: Vec<Step> = vec![("doctests", Box::new(cmd_ci_doctests))];
-    steps.extend(ci_steps().into_iter().filter(|(name, _)| BUILD_JOB_STEPS.contains(name)));
+    steps.extend(ci_steps().into_iter().filter(|(name, _)| BUILD_JOB_STEPS.contains(name)).map(|(name, f)| -> Step {
+        if name != "no-bundled-fonts-tests" {
+            return (name, f);
+        }
+        (
+            name,
+            Box::new(move || match fonts_tests_skip_reason() {
+                Some(why) => {
+                    eprintln!("ci: no-bundled-fonts-tests skipped: {why}");
+                    Ok(())
+                }
+                None => f(),
+            }),
+        )
+    }));
     steps
+}
+
+/// Why a pull request's build job may leave out `no-bundled-fonts-tests`, or `None` to run it.
+///
+/// The step builds vectorcraft-text and vectorcraft-ui-egui a second time without their default
+/// features (about 7 minutes) and runs two tests that only fonts code can fail; the lint leg's
+/// `no-bundled-fonts` step already compiles and lints those crates without the fonts on every run.
+/// So a pull request whose test selection is `some` (GATE_TESTS) and whose changes touch no fonts
+/// code skips it. Every doubt runs it: pushes to main, the nightly run and `full-ci` (no
+/// selection), a selection of every test, a change list git cannot give, or any change that
+/// [`touches_fonts`].
+fn fonts_tests_skip_reason() -> Option<String> {
+    if std::env::var("GATE_TESTS").ok().as_deref().map(str::trim) != Some("some") {
+        return None;
+    }
+    match pull_request_changes() {
+        Ok((files, lines)) if !touches_fonts(&files, &lines) => {
+            Some(format!("none of the pull request's {} changed files touches fonts code", files.len()))
+        }
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("ci: running no-bundled-fonts-tests, the pull request's changes are unknown: {e}");
+            None
+        }
+    }
+}
+
+/// The files a pull request changes and its changed lines in `.rs` files: the checkout is the
+/// merge of the pull request into its base (`actions/checkout` on `pull_request`), so this fetches
+/// that commit's parents and compares the merge with the base. An error when HEAD is no merge.
+fn pull_request_changes() -> Result<(Vec<String>, Vec<String>), String> {
+    let git = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new("git").args(args).current_dir(root()).output().map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+        if !out.status.success() {
+            return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let head = git(&["rev-parse", "HEAD"])?.trim().to_owned();
+    git(&["fetch", "--no-tags", "--quiet", "--depth=2", "origin", &head])?;
+    let parents = git(&["rev-list", "--parents", "-n", "1", "HEAD"])?;
+    if parents.split_whitespace().count() != 3 {
+        return Err(format!("HEAD {head} is not the merge of a pull request into its base"));
+    }
+    let files = git(&["diff", "--name-only", "--no-renames", "HEAD^1", "HEAD"])?.lines().map(String::from).collect();
+    let lines = git(&["diff", "-U0", "--no-renames", "HEAD^1", "HEAD", "--", "*.rs"])?
+        .lines()
+        .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++") && !l.starts_with("---"))
+        .map(String::from)
+        .collect();
+    Ok((files, lines))
+}
+
+/// Whether changes may change what `no-bundled-fonts-tests` checks: vectorcraft-text, a manifest,
+/// the lockfile, the toolchain, cargo's configuration, the workflows, xtask, any path that names
+/// fonts, or a changed Rust line that mentions fonts, bundling or a feature gate.
+fn touches_fonts(files: &[String], lines: &[String]) -> bool {
+    let file = |f: &str| {
+        f.starts_with("crates/text/")
+            || f.starts_with(".github/")
+            || f.starts_with("xtask/")
+            || f.starts_with(".cargo/")
+            || f.ends_with("Cargo.toml")
+            || f.ends_with("Cargo.lock")
+            || f.starts_with("rust-toolchain")
+            || f.to_ascii_lowercase().contains("font")
+    };
+    let line = |l: &str| {
+        let l = l.to_ascii_lowercase();
+        l.contains("font") || l.contains("bundled") || (l.contains("cfg") && l.contains("feature"))
+    };
+    files.iter().any(|f| file(f)) || lines.iter().any(|l| line(l))
 }
 
 /// `cargo xtask ci checks`: every `ci` step other than [`TEST_STEPS`] and [`BUILD_JOB_STEPS`], for
@@ -817,6 +903,27 @@ mod tests {
         assert_eq!(archived.len(), shards::GROUPS.len());
         assert!(archived.iter().zip(&real).all(|(r, s)| s.runs == [(*r).clone()]));
         assert_eq!(archived_crates(&archived).len(), shards::members(&metadata().unwrap()).unwrap().len());
+    }
+
+    #[test]
+    fn only_changes_that_touch_fonts_code_run_the_tests_without_bundled_fonts() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let ui = v(&["crates/ui-egui/src/panels/layers.rs"]);
+        assert!(!touches_fonts(&ui, &v(&["+    let row = ui.horizontal(|ui| ui.label(name));"])));
+        for line in ["+    ui.style_mut().override_font_id = Some(FontId::monospace(11.0));", r#"-#[cfg(not(feature = "web"))]"#, "+ bundled faces"] {
+            assert!(touches_fonts(&ui, &v(&[line])), "{line}");
+        }
+        for file in [
+            "crates/text/src/shape.rs",
+            "Cargo.lock",
+            "crates/ui-egui/Cargo.toml",
+            ".github/workflows/ci.yml",
+            "xtask/src/main.rs",
+            "assets/fonts/OFL.txt",
+            "crates/ui-egui/src/theme/Fonts.rs",
+        ] {
+            assert!(touches_fonts(&v(&[file]), &[]), "{file}");
+        }
     }
 
     #[test]
