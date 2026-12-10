@@ -544,7 +544,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A floating window or a flyout measures its body in a pass that draws no rows. With no swatch or link to hang
     // from there, the popovers would close, so they run only in the pass that draws the rows.
     if !ui.is_sizing_pass() {
-        show_swatch_popup(app, ui, &pass.swatches);
+        show_swatch_popup(app, ui, &pass.swatches, node.as_deref(), &new_art);
         show_row_popup(app, ui, &pass.links, body);
     }
 }
@@ -943,7 +943,7 @@ fn paint_swatch(label: impl Into<Label>, paint: &Paint) -> Swatch {
         let [r, g, b] = c.to_rgb();
         Srgba::rgb(r, g, b)
     });
-    Swatch::new(label, color).face(paint_preview::rect_face(paint)).size(ControlSize::Sm)
+    Swatch::new(label, color).face(paint_preview::rect_face(paint, false)).size(ControlSize::Sm)
 }
 
 /// The weight field of a stroke row, or the room it takes in a fill row: the Stroke panel's field as a small control,
@@ -1525,7 +1525,9 @@ fn show_row_popup(app: &mut VectorcraftApp, ui: &mut Ui, links: &[(RowKey, egui:
 
 /// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint); a pick
 /// or a press outside puts them away, as does the row leaving the view.
-fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, egui::Response)]) {
+fn show_swatch_popup(
+    app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, egui::Response)], node: Option<&Node>, new_art: &Appearance,
+) {
     let panel = &mut app.ui.appearance_panel;
     let Some(row) = panel.swatches_for else { return };
     let Some((_, target, opener)) = swatches.iter().find(|(key, target, _)| {
@@ -1534,8 +1536,15 @@ fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey,
         app.ui.appearance_panel.swatches_for = None;
         return;
     };
+    // Use the paint shown by this opener, even when a different row or the opposite paint proxy is active.
+    let paint = match row {
+        RowKey::Item(i) => node.and_then(|n| n.appearance.items.get(i)).map(AppearanceItem::paint),
+        RowKey::NewArtItem(i) => new_art.items.get(i).map(AppearanceItem::paint),
+        RowKey::Contents => node.and_then(|n| n.proxy_paint_only(false, None)),
+        _ => None,
+    };
     let mut open = true;
-    let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| swatch_picker(app, ui, *target)).inner;
+    let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| swatch_picker(app, ui, *target, paint)).inner;
     if !open || picked == Some(true) {
         app.ui.appearance_panel.swatches_for = None;
     }
@@ -1578,27 +1587,44 @@ struct DocSwatches<'a> {
     revision: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's swatches are fixed")]
     doc: &'a Document,
+    // The opener can change while the document and palette stay at the same revision.
+    matched: Option<&'a str>,
 }
 
 /// The document's swatches (its own, then its groups') with their paints.
 fn doc_swatches(doc: &Document) -> impl Iterator<Item = (&String, &Paint)> {
-    doc.swatches.iter().chain(doc.swatch_groups.iter().flat_map(|g| &g.swatches)).map(|s| (&s.name, &s.paint))
+    doc.swatches_iter().map(|s| (&s.name, &s.paint))
+}
+
+/// Linked paints use their swatch identity; a process paint must have the same stored model and values.
+fn matching_swatch<'a>(doc: &'a Document, paint: &Paint) -> Option<&'a str> {
+    let swatch = doc.swatches_iter().find(|w| match paint {
+        Paint::Solid { swatch: Some(base), tint, .. } => {
+            let link = w.tint_of().or_else(|| (w.global && matches!(w.paint, Paint::Solid { .. })).then_some((w.name.as_str(), 1.0)));
+            link == Some((base.as_str(), *tint))
+        }
+        Paint::Gradient(g) if g.swatch.is_some() => g.swatch.as_ref() == Some(&w.name) && matches!(w.paint, Paint::Gradient(_)),
+        _ => !w.global && &w.paint == paint,
+    })?;
+    Some(swatch.name.as_str())
 }
 
 /// The document's swatches (its own, then its groups') as chips; a pick paints `target`. Whether a
 /// swatch was picked.
-fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted) -> bool {
+fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, paint: Option<&Paint>) -> bool {
     // The source borrows the document until it drops, before the pick runs its command.
     let (name, none) = {
         let Some(st) = app.session.active() else { return false };
         let fns = PresetFns::<DocSwatches<'_>, String>::new(|s, _| {
             doc_swatches(s.doc)
                 .map(|(name, paint)| {
-                    PresetRow::item(name.clone(), name.clone(), 0).preview_face(ThumbAspect::SQUARE, paint_preview::rect_face(paint))
+                    let matched = s.matched == Some(name.as_str());
+                    PresetRow::item(name.clone(), name.clone(), 0).preview_face(ThumbAspect::SQUARE, paint_preview::rect_face(paint, matched))
                 })
                 .collect()
         });
-        let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc }, fns);
+        let matched = paint.and_then(|paint| matching_swatch(&st.doc, paint));
+        let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc, matched }, fns);
         let out = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
             .tiles(PresetTiles::Chips)
             .view_lock(PresetView::Grid)

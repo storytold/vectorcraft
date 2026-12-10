@@ -9,7 +9,7 @@ use craft::color_ui::ui::{self as color_ui, GradientPreview, ImagePreview};
 use craft::theme::Srgba;
 use craft::ui::primitives::{CachedTexture, ContentPainterCx, FacePaint};
 use egui::emath::GuiRounding;
-use egui::{Color32, Mesh, Rect, Shape, Stroke, pos2};
+use egui::{Color32, Mesh, Rect, Shape, Stroke, StrokeKind, pos2};
 use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 
 /// A face drawing `gradient` as it would look on an object of the well's shape: linear along its
@@ -67,12 +67,21 @@ pub fn well_paint(paint: &Paint, tile: &dyn Fn(&str) -> Option<CachedTexture>) -
     }
 }
 
-/// A face painting `paint` with [`paint_rect`], keyed by every field of the paint.
-pub fn rect_face(paint: &Paint) -> FacePaint {
+/// A face painting `paint` with [`paint_rect`] and an optional neutral inset outline.
+pub fn rect_face(paint: &Paint, matched: bool) -> FacePaint {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     serde_json::to_string(paint).unwrap_or_default().hash(&mut hasher);
+    matched.hash(&mut hasher);
     let paint = paint.clone();
-    FacePaint::new(hasher.finish(), move |cx, rect| paint_rect(cx, rect, &paint))
+    FacePaint::new(hasher.finish(), move |cx, rect| {
+        paint_rect(cx, rect, &paint);
+        if matched && rect.width().min(rect.height()) > 6.0 {
+            cx.data_shapes([
+                Shape::rect_stroke(rect.shrink(1.0), 0.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside),
+                Shape::rect_stroke(rect.shrink(2.0), 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside),
+            ]);
+        }
+    })
 }
 
 /// Paints `paint` into `rect` of a content painter (a `Picture::painter` body). Nothing is drawn

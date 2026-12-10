@@ -456,6 +456,73 @@ fn groups_show_a_contents_row_and_type_a_characters_row_in_their_slot() {
 }
 
 #[test]
+fn the_appearance_popup_marks_the_exact_stored_swatch_and_keeps_picking_it() {
+    use egui::{Color32, Key, Modifiers, Shape};
+    use vectorcraft_color::Color;
+
+    let mut app = app_with_a_selected_rectangle();
+    let id = node(&app).id.0;
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.swatches.clear();
+    doc.swatch_groups.clear();
+    app.run("swatch.new", json!({"name": "RGB black", "color": "#000000", "keepModel": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Pick orange", "color": "#ec8010", "keepModel": true})).unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "color": "#000000", "keepModel": true})).unwrap();
+    app.run("paint.setStroke", json!({"ids": [id], "color": {"gray": 1.0}, "keepModel": true})).unwrap();
+
+    let original = node(&app);
+    let fill_index = original.appearance.items.iter().position(AppearanceItem::is_fill).unwrap();
+    let rgb = original.appearance.items[fill_index].paint().color().unwrap();
+    let gray = original.appearance.stroke().unwrap().paint.color().unwrap();
+    assert_eq!(rgb, Color::rgb(0.0, 0.0, 0.0));
+    assert_eq!(gray, Color::gray(1.0));
+    assert_eq!(rgb.to_rgba8(1.0), gray.to_rgba8(1.0));
+
+    let neutral_outline = |panel: &mut Panel, name: &str| {
+        let chip = panel.rect(name);
+        panel
+            .paint_at(1.0)
+            .0
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::Rect(r) if chip.contains_rect(r.rect) && r.fill == Color32::TRANSPARENT && r.stroke.width == 1.0 => Some(r.stroke.color),
+                _ => None,
+            })
+            .filter(|color| matches!(*color, Color32::BLACK | Color32::WHITE))
+            .collect::<HashSet<_>>()
+    };
+    let mut panel = Panel::new(app, show);
+    panel.click("Fill swatch");
+    assert_eq!(neutral_outline(&mut panel, "RGB black"), HashSet::from([Color32::BLACK, Color32::WHITE]));
+    assert_eq!(neutral_outline(&mut panel, "Pick orange").len(), 0);
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert!(!panel.shows("RGB black"));
+
+    // Same preview and same document revision, but the stroke holds Gray, not the RGB swatch.
+    panel.click("Stroke swatch");
+    assert_eq!(neutral_outline(&mut panel, "RGB black").len(), 0);
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(node(&panel.app()), original);
+    panel.app().run("appearance.setItem", json!({"id": id, "index": fill_index, "color": "#7041a3", "keepModel": true})).unwrap();
+    let before = node(&panel.app());
+    assert_eq!(before.appearance.items[fill_index].paint(), &Paint::solid(Color::rgb8(112, 65, 163)));
+    let steps = undo_steps(&panel.app());
+    panel.click("Fill swatch");
+    assert_eq!(neutral_outline(&mut panel, "RGB black").len(), 0);
+    assert_eq!(neutral_outline(&mut panel, "Pick orange").len(), 0);
+    panel.click("Pick orange");
+    assert!(!panel.shows("Pick orange"));
+
+    let mut app = panel.app();
+    let after = node(&app);
+    assert_eq!(after.appearance.items[fill_index].paint(), &Paint::solid(Color::rgb8(236, 128, 16)));
+    assert_eq!(after.appearance.stroke().unwrap().paint, before.appearance.stroke().unwrap().paint);
+    assert_eq!(undo_steps(&app), steps + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(node(&app), before);
+}
+
+#[test]
 fn the_characters_fill_chip_applies_a_swatch_to_the_text_or_active_range_and_undo_restores_it() {
     use craft::ui::contract::Role;
 
