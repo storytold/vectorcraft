@@ -137,6 +137,7 @@ impl VectorcraftApp {
                 view_sized_bounds: None,
                 web_patch_renderer: None,
                 reused: None,
+                isolation_frame: None,
                 waits_for_still: cfg!(target_arch = "wasm32"),
                 still: None,
                 fill: None,
@@ -151,6 +152,7 @@ impl VectorcraftApp {
                 hidden_chars: Default::default(),
                 spelling: Default::default(),
                 text_nodes: Default::default(),
+                plugin_overlays: None,
                 momentary: None,
                 hand: None,
                 zoom_tool: None,
@@ -173,6 +175,7 @@ impl VectorcraftApp {
                 carry_target: None,
                 last_drag: None,
                 escaped_press: false,
+                press_selection: None,
                 pressed_at: None,
                 keys_at: None,
                 host_caps_lock: None,
@@ -267,6 +270,7 @@ impl VectorcraftApp {
             menus: Default::default(),
             shortcuts_dialog: None,
             shortcut_overrides: Default::default(),
+            shortcuts_pinned: None,
             told: Default::default(),
             missing_font_edit_token: None,
             held: Default::default(),
@@ -337,8 +341,8 @@ impl VectorcraftApp {
         self
     }
 
-    /// Lets agents into this window while the ArtCraft Launcher's switch names VectorCraft
-    /// ([`crate::agents`]): their requests, the input they inject and the saves they start read and
+    /// Lets agents into this window while the person lets them use it (“Let AI agents use this
+    /// window”, or with the `AI-MCP` flag the ArtCraft Launcher's switch; [`crate::agents`]): their requests, the input they inject and the saves they start read and
     /// write only inside the agent folders, as with [`Self::with_automation_roots`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
@@ -715,6 +719,10 @@ impl VectorcraftApp {
         if self.session.poll_language_packs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        // Type measured before the fonts changed is laid out again once nothing is under way in
+        // its document. What it waits for ends with input or a command, each of which brings a
+        // frame, so a wait asks for none.
+        self.session.poll_fonts();
         crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
@@ -929,6 +937,7 @@ impl VectorcraftApp {
         // after the input. Publish it now: an idle web host may have no further frame to run it in.
         self.flush_clipboard_out();
         crate::cursors::request_busy(self, &ctx);
+        crate::cursors::trim_window_images(&ctx);
         // A pass egui will discard and rerun is not a presented frame: it must not become the
         // frame-time sample, and it must not issue a capture of what it drew.
         if !ctx.will_discard() {
