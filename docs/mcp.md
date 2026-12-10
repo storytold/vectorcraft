@@ -18467,9 +18467,14 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 {"name":"run_command","arguments":{"command":"object.blend.setEasing","params":{"id":40,"ramp":35}}}
 ```
 
-Closed shapes start where they twist least unless `starts` picks the anchors. When both keys consist entirely
-of open contours, their overall endpoint directions guide the pairing. A picked endpoint sets its key's direction.
-If both ends are picked, the blend honors both. Every contour of a turned key reverses together.
+How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors. When both
+keys consist entirely of open contours, each key runs one way as a whole: a picked end sets its key's direction,
+the other key turns to match unless its end was picked too, and with no picked end a key turns when its contours'
+chords (start to end) run against the other key's, summed over the paired contours, which pairs the ends with the
+smaller sum of squared distances. A turned key's contours all reverse. A step takes its arrowheads from the first key until
+halfway through the color transition and from the second after it, and lists its contours so that each head stays
+on the contour of that key it was drawn on: a turned key's in reverse
+order, and contours added to match the other key's extra ones before its last contour when it has an end head.
 Strokes interpolate weight, dashes (a solid stroke counts as the dashed one with its gaps closed), miter limit, arrowhead scale,
 width profiles and the pen pressure, tilt, bearing, rotation and wheel recorded with the Paintbrush (a stroke without
 a recording counts as half pressure, half tilt, 0° and the wheel half way, as brushes read it; angles turn the shorter way round; a key's
