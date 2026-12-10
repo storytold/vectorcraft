@@ -150,6 +150,7 @@ impl VectorcraftApp {
                 hidden_chars: Default::default(),
                 spelling: Default::default(),
                 text_nodes: Default::default(),
+                plugin_overlays: None,
                 momentary: None,
                 hand: None,
                 zoom_tool: None,
@@ -172,6 +173,7 @@ impl VectorcraftApp {
                 carry_target: None,
                 last_drag: None,
                 escaped_press: false,
+                press_selection: None,
                 pressed_at: None,
                 keys_at: None,
                 host_caps_lock: None,
@@ -713,6 +715,10 @@ impl VectorcraftApp {
         if self.session.poll_language_packs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        // Type measured before the fonts changed is laid out again once nothing is under way in
+        // its document. What it waits for ends with input or a command, each of which brings a
+        // frame, so a wait asks for none.
+        self.session.poll_fonts();
         crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {

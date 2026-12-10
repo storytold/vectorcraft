@@ -159,6 +159,8 @@ impl Live<'_> {
     /// Whether the row `key` acts now: a setting that works only while another allows it is dimmed otherwise.
     fn enabled(&self, key: &str) -> bool {
         match key {
+            // These settings are saved for compatibility while their features are unavailable.
+            "scratchPrimary" | "scratchSecondary" | "copyAicb" | "aicbMode" => false,
             // Only tells points from picas: dimmed unless a unit is Picas.
             "numbersWithoutUnitsArePoints" => self.picas_in_use(),
             // Replaces the tool tips: dimmed while Show Tool Tips is off.
@@ -185,6 +187,8 @@ impl Live<'_> {
             "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
             "appTitleBar" => APP_TITLE_BAR_SHOWN,
             "linuxDisplayServer" => cfg!(target_os = "linux"),
+            // The macOS menu bar is the system's, and Alt (Option) does not reach it.
+            "altSelectsMenuBar" => !cfg!(target_os = "macos"),
             "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
             // Only where the session keeps script grants: not without a settings folder, and not on the web.
             script_access::KEY => self.w.script_access.is_some(),
