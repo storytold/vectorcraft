@@ -803,8 +803,9 @@ objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" pr
 
 In the app's Color panel and Color Picker, RGB, HSB, hex and Web Safe RGB values describe the active working RGB
 space. RGB edits preserve the other native channels; HSB uses those same working RGB components. Colors outside
-display sRGB retain their native numeric values. `ui.colorPanel` selects the panel mode and `ui.colorPicker`
-opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
+display sRGB retain their native numeric values. `ui.colorPanel` selects the panel mode. A rejected conversion leaves
+the previous mode selected. `ui.colorPicker` opens the picker through `run_command` with the remote backend.
+Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does.
 While the picker is open, it adds no dimming of its own over the canvas of the current window, so the live preview shows the picked color. Another open dialog, such as New Swatch, can still dim the canvas with its own scrim.
 The wheel scrolls and zooms the view, and a middle-button drag or a drag with Space held pans it; other presses on the
@@ -1915,7 +1916,11 @@ and Separation and DeviceN inks become spot swatches the art links to at its tin
 (DeviceCMYK, or ICC-based with four components) keep their ink amounts: a CMYK JPEG as it is, any other as a CMYK TIFF
 (masked CMYK images keep their inks, the mask coming in as an opacity mask; ones with 1, 2 or 4 bits per sample open in RGB with a warning). In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
-`/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
+`/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too. Outside Alpha soft-mask groups,
+decoded DeviceGray images open as grayscale images of their gray levels, with an alpha channel when masked, at any bit depth.
+Transfer functions that tint decoded grays leave the image in RGB. A DeviceGray image with only a DCTDecode filter and no
+Mask, SMask or Decode entry keeps its JPEG data without applying transfer functions. Inside Alpha soft-mask groups,
+import stores white RGBA pixels instead. PDF export writes stored grayscale images in DeviceGray.
 `colorMode: "rgb" | "cmyk"` opens any file in that mode instead, its colours converted as `file.documentColorMode` does
 (`grays` too):
 
@@ -9283,6 +9288,47 @@ colours and leaves the rest alone.
 ```
 
 ## Linked gradient stops
+
+`paint.editGradient {"stop": {"index": 1, "color": "#336699"}, "keepModel": true}` edits one stop
+of each targeted gradient. Each object and text run keeps its other stops, placement, gradient kind and
+appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity`,
+`offset` (0 to 1), or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's
+own color and removes its color-swatch link. A color or swatch replaces that stop's color and link.
+Changing `offset` can reorder stops and change their indices. The command returns object IDs.
+Callers should read the stops again before another indexed edit.
+The `opacity` field takes a fraction from `0` through `1` or a percentage above `1` through `100`.
+A value of `0.01` sets opacity to 1%, and `1` sets it to 100%.
+Replacing the color or swatch clears the stop's explicit process plates. Mode conversion also clears
+them if it changes the color or removes the swatch link. Other stop fields stay unchanged.
+The command clears the gradient's swatch link when a stop changes. This link is separate from
+the stop's color-swatch link.
+Solid paints and gradients without that stop are skipped.
+`stop` cannot accompany other gradient edits, and `colorMode` cannot accompany `color`, `swatch` or `tint`.
+The usual `stroke`, `item`, `aligned`, `id`, `ids`, `target` and `defaultsOnly` targeting applies.
+A stop edit that changes multiple objects creates one undo step. If a stop edit targets art and changes
+no paint, it leaves the drawing defaults and remembered paint unchanged. Use `defaultsOnly: true` or
+clear the selection to edit the drawing defaults.
+Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop` returns an error on
+freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
+freeform art. A freeform default recolors its points along the edited stops.
+`paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
+point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
+
+The mode-row commands `colorPanel.grayscaleSlider`, `colorPanel.rgbSliders`, `colorPanel.hsbSliders`,
+`colorPanel.cmykSliders` and `colorPanel.webColorSliders` accept `{"target": "gradientStop"}` to convert
+the open popover's selected stop or point, including a mixed selection. `ui.colorPanel` does not accept
+`target`. For example, this request converts the selected stop or point to CMYK:
+
+```json
+{"name":"run_command","arguments":{"command":"colorPanel.cmykSliders","params":{"target":"gradientStop"}}}
+```
+
+If a targeted freeform gradient lacks the selected point,
+the command returns an error and leaves the gradients and panel mode unchanged.
+The popover closes and clears the selected stop if a Location edit moves stops to different indices or
+if the new index matches a stop in a ramp gradient that lacked the original stop. Pick a stop again to
+continue editing.
+The same commands without that parameter retain the Color panel's active-proxy behavior.
 
 Applying a gradient swatch (`paint.setFill {swatch}`) records it as the gradient's `swatch` (the Swatches panel
 highlights it; new stops drop the link). A gradient stop can link to a global or spot swatch like a solid colour:
@@ -17743,11 +17789,15 @@ Names in English (`fontNamesInEnglish`) only changes the UI menu labels, not thi
 family's styles (upright by weight, then italics) and fails when the family isn't available; `axes` lists a variable
 font's variation axes (`tag`, `name`, `min`, `default`, `max`, `hidden`, and `value`, the setting of `style`, else of the
 first style), empty for a static font. `text.rescanFonts`
-(Character panel menu › Refresh Font List) scans the font folders again, for fonts installed or removed since the app
-started: type set in a font that became available redraws in it, and type set in a family that was removed redraws in
+(Character panel menu › Refresh Font List) scans the font folders again, for fonts installed, removed or saved again
+under the same file name since the app started: type set in a font that became available redraws in it, type set in a
+font whose file was saved again (another size or modification time, as when a font editor exports a new version into the
+Additional Fonts Folder) redraws in the new version (unless another loaded file holds another version of the same family
+and style, whose file did not change: type that names no version then draws in that one), and type set in a family that was removed redraws in
 the fallback font and is listed as missing, without editing the document. The type in opacity masks and in the art of
-symbols and pattern swatches is laid out again too, and inline graphics take the new size of their symbols' art. The app does so by
-itself when its window comes to the front and a font folder changed meanwhile.
+symbols and pattern swatches is laid out again too, and inline graphics take the new size of their symbols' art. The
+desktop app looks at the font folders and the metadata of up to 8,192 of the font files it scanned about every 2 seconds,
+and does so by itself when one changed.
 
 `text.similarFonts {family, limit?}` gives the families `text.fontList` lists in the order a font menu's Show Similar
 Fonts lists them (the ≈ button on a family's row; the ≈ chip under the filters clears it): `{family, families}`, with
@@ -18289,6 +18339,14 @@ a number or null with "angles must be a list as long as pins (degrees or null)",
 that is not two numbers, such as `["450", 380]`, with "`at` must be [x, y]", and `stroke.widthProfile.set` refuses a
 point that is not three numbers, such as `[0.5, "1", 2, 2]`, with "points must be [t, left, right] with non-negative
 widths".
+
+`perspective.attach` (Object › Perspective › Attach to Active Plane) projects each object onto the plane with one scale
+for both plane axes, so a wide, short object such as a line of outlined type keeps its proportions. The top-left corner
+of its bounds stays where it is, and its top stays up and its left stays left on the page. An object that is already on
+that plane stays where it is, at its own depth. When every object is already on that plane and the document holds the
+grid already, the command records no undo step. Objects that a perspective move or transform attaches first are placed
+the same way. A shape dragged out in perspective keeps the two corners it was dragged between. With Snap to Grid on, a
+corner within a quarter cell of a gridline moves onto it.
 
 ## Perspective Selection
 
