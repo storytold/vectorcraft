@@ -1921,6 +1921,7 @@ The importer stores their decoded masks as opacity masks and skips the JPEG when
 Repeated placements reuse the stored image data and position each opacity mask separately.
 Gray and RGB JPEGs with an in-scope `/DefaultRGB` or `/DefaultGray` replacement are decoded.
 These JPEGs are also decoded on pages that draw images under transfer functions, and in pattern cells, soft masks, and Type 3 glyph artwork.
+Pages that set transfer functions also decode these JPEGs after 4096 nested graphics-state saves or after saving dash or clipping settings.
 The importer applies those functions before storing the pixels.
 `colorMode: "rgb" | "cmyk"` opens any file in that mode instead, its colours converted as `file.documentColorMode` does
 (`grays` too):

@@ -175,6 +175,37 @@ fn jpeg_color_state_identity_and_restored_functions_keep_jpeg_data() {
     assert!(std::ptr::eq(got[0].0, got[1].0));
 }
 
+fn assert_skipped_save_transfer(saves: usize, settings: &str) {
+    let profile = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let content = format!("50 0 0 50 10 10 cm /Im0 Do {settings} {} /Invert gs Q /Im0 Do {}", "q ".repeat(saves), "Q ".repeat(saves - 1));
+    let source = pdf_with_content(
+        &[("/Width 2 /Height 2 /ColorSpace [/ICCBased 6 0 R]".to_string(), jpeg(2, 2, 3))],
+        &[profile_stream(3, &profile)],
+        &content,
+        "/ExtGState << /Invert << /TR2 << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >> >>",
+        "",
+    );
+    let d = import(&source).unwrap();
+    let got = images(&d);
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|(blob, _)| blob.mime == "image/png"));
+    let normal = craft_image_codecs::decode(&got[0].0.bytes).unwrap().to_rgba8();
+    let inverted = craft_image_codecs::decode(&got[1].0.bytes).unwrap().to_rgba8();
+    let expected: Vec<_> = normal.as_chunks::<4>().0.iter().flat_map(|p| [255 - p[0], 255 - p[1], 255 - p[2], p[3]]).collect();
+    assert!(!expected.is_empty());
+    assert_eq!(inverted, expected);
+}
+
+#[test]
+fn jpeg_color_state_skipped_saves_at_count_limit_keep_the_transfer() {
+    assert_skipped_save_transfer(4096, "");
+}
+
+#[test]
+fn jpeg_color_state_skipped_saves_at_byte_limit_keep_the_transfer() {
+    assert_skipped_save_transfer(2048, &"-100 -100 200 200 re W n ".repeat(65_536));
+}
+
 fn assert_default_scope(space: &str, channels: usize, profile: &[u8], default: &str) {
     let extra = [
         profile_stream(channels as u8, profile),

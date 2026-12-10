@@ -282,7 +282,7 @@ pub(crate) struct Scan {
     /// whether it is drawn where a `/DefaultCMYK` is in scope, which replaces DeviceCMYK there
     /// (ISO 32000-2 §8.6.5.6). An image drawn both ways is `true`.
     pub cmyk_defaults: HashMap<Option<ObjectIdentifier>, bool>,
-    /// An image is drawn under a transfer function on this page.
+    /// Images require transfer-aware decoding on this page.
     pub has_transfer_images: bool,
     /// The colorant names of the Separation and DeviceN spaces the page sets (`cs`, `CS`), and of
     /// those of the shading patterns it sets (`scn`, `SCN`) and of the shadings it draws (`sh`),
@@ -414,6 +414,7 @@ struct State {
     /// The inks of fills and of strokes.
     inks: [Inks; 2],
     transfer: bool,
+    variable_storage: bool,
 }
 
 /// A marked-content tag as [`Scan::tags`] keeps it: its FNV-1a hash (the tags are only compared,
@@ -494,6 +495,8 @@ pub(crate) struct Walker<'w, 'p> {
     states: Vec<State>,
     /// The `q`s past [`MAX_STATES`] whose `Q` has not come.
     unkept: usize,
+    transfer_seen: bool,
+    transfer_restore_uncertain: bool,
     /// The text shown since the last painted path.
     text: TextOverprint,
     /// The inks of the text shown since the last painted path: of its fills, of its strokes.
@@ -543,6 +546,7 @@ impl Walker<'_, '_> {
     }
 
     fn save(&mut self) {
+        self.transfer_restore_uncertain |= self.states.len() >= 4096 || self.state().variable_storage;
         // Past this many nested states the new ones are not kept (a stream of `q` is cheap to write
         // and holds a state each); their `Q`s are counted off first.
         if self.states.len() >= MAX_STATES {
@@ -783,6 +787,16 @@ impl Walker<'_, '_> {
                 TypedInstruction::EndMarkedContent(_) => {
                     self.visible.pop();
                 }
+                TypedInstruction::DashPattern(_) | TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
+                    if let Some(state) = self.states.last_mut() {
+                        state.variable_storage = true;
+                    }
+                }
+                TypedInstruction::TextRenderingMode(mode) if mode.0.as_f32() >= 4.0 => {
+                    if let Some(state) = self.states.last_mut() {
+                        state.variable_storage = true;
+                    }
+                }
                 TypedInstruction::SaveState(_) => self.save(),
                 TypedInstruction::RestoreState(_) => self.restore(),
                 TypedInstruction::SetGraphicsState(gs) => {
@@ -794,8 +808,10 @@ impl Walker<'_, '_> {
                         // Without `/op`, `/OP` sets both.
                         s.fill = d.get::<bool>(b"op").or(stroke).unwrap_or(s.fill);
                         s.nonzero = d.get::<u8>(b"OPM").map_or(s.nonzero, |m| m != 0);
+                        s.variable_storage |= d.get::<Object<'_>>(b"D").is_some();
                         if let Some(transfer) = d.get::<Object<'_>>(b"TR2").or_else(|| d.get::<Object<'_>>(b"TR")) {
                             s.transfer = !matches!(transfer, Object::Name(_));
+                            self.transfer_seen |= s.transfer;
                         }
                     }
                 }
@@ -1211,12 +1227,15 @@ pub(crate) fn walk_page<'w, 'p>(
         hidden_form: false,
         states: vec![State::default()],
         unkept: 0,
+        transfer_seen: false,
+        transfer_restore_uncertain: false,
         text: TextOverprint::None,
         text_inks: [RunInk::None; 2],
         ink_index: HashMap::new(),
         inks_cut: false,
     };
     w.page(page);
+    w.out.has_transfer_images |= w.transfer_seen && w.transfer_restore_uncertain;
     w.inks_cut |= !w.out.text_inks.set(w.out.paints.len(), w.text_inks.map(RunInk::ink));
     if w.inks_cut {
         w.out.inks.clear();
