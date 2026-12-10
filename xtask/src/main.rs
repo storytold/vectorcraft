@@ -747,34 +747,50 @@ fn pull_request_changes() -> Result<(Vec<String>, Vec<String>), String> {
         .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++") && !l.starts_with("---"))
         .map(String::from)
         .collect();
-    lines.extend(lines_inside_split_cfg(&patch, &|path| git(&["show", &format!("HEAD:{path}")]).ok()));
+    lines.extend(lines_inside_split_cfg(&patch, &|path| git(&["show", &format!("HEAD:{path}")]).ok(), &|path| {
+        git(&["show", &format!("HEAD^1:{path}")]).ok()
+    }));
     Ok((files, lines))
 }
 
 /// The lines of #[cfg(...)] attributes that span several lines and contain feature, for each
 /// changed line of the zero-context patch that lies inside such an attribute. An edit to another
 /// line of the attribute (a target_os value, say) then counts as a feature-gate change, because
-/// the unchanged cfg and feature lines are not in the diff. show reads a file at HEAD.
-fn lines_inside_split_cfg(patch: &str, show: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
-    let mut changed: Vec<(String, usize)> = Vec::new();
+/// the unchanged cfg and feature lines are not in the diff. Added lines are checked against the
+/// file at HEAD (show_head), deleted lines against the file at the base (show_base).
+fn lines_inside_split_cfg(patch: &str, show_head: &dyn Fn(&str) -> Option<String>, show_base: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    // (path, line, true if the line is from the base version)
+    let mut changed: Vec<(String, usize, bool)> = Vec::new();
     let mut file = String::new();
-    let mut next = 0usize;
+    let mut next_new = 0usize;
+    let mut next_old = 0usize;
     for l in patch.lines() {
         if let Some(path) = l.strip_prefix("+++ b/") {
             file = path.to_owned();
+        } else if l.starts_with("--- ") {
+            continue;
         } else if let Some(h) = l.strip_prefix("@@ ") {
-            if let Some(plus) = h.split_whitespace().find(|p| p.starts_with('+')) {
-                next = plus[1..].split(',').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let parts: Vec<&str> = h.split_whitespace().collect();
+            let num = |p: &str| p[1..].split(',').next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+            if let Some(m) = parts.iter().find(|p| p.starts_with('-')) {
+                next_old = num(m);
             }
-        } else if l.starts_with('+') && !l.starts_with("+++") {
-            changed.push((file.clone(), next));
-            next += 1;
+            if let Some(p) = parts.iter().find(|p| p.starts_with('+')) {
+                next_new = num(p);
+            }
+        } else if l.starts_with('+') {
+            changed.push((file.clone(), next_new, false));
+            next_new += 1;
+        } else if l.starts_with('-') {
+            changed.push((file.clone(), next_old, true));
+            next_old += 1;
         }
     }
     let mut out = Vec::new();
-    let mut cache: std::collections::HashMap<String, Vec<(usize, usize, String)>> = std::collections::HashMap::new();
-    for (path, line) in changed {
-        let attrs = cache.entry(path.clone()).or_insert_with(|| show(&path).map(|t| split_cfg_attributes(&t)).unwrap_or_default());
+    let mut cache: std::collections::HashMap<(String, bool), Vec<(usize, usize, String)>> = std::collections::HashMap::new();
+    for (path, line, base) in changed {
+        let show = if base { show_base } else { show_head };
+        let attrs = cache.entry((path.clone(), base)).or_insert_with(|| show(&path).map(|t| split_cfg_attributes(&t)).unwrap_or_default());
         for (start, end, text) in attrs.iter() {
             if *start <= line && line <= *end {
                 out.push(text.clone());
@@ -1142,13 +1158,16 @@ mod tests {
         let source = "fn a() {}\n#[cfg(all(\n    feature = \"web\",\n    target_os = \"linux\"\n))]\nfn b() {}\n";
         assert_eq!(split_cfg_attributes(source).iter().map(|(s, e, _)| (*s, *e)).collect::<Vec<_>>(), [(2, 5)]);
         let patch = "diff --git a/src/x.rs b/src/x.rs\n--- a/src/x.rs\n+++ b/src/x.rs\n@@ -4 +4 @@\n-    target_os = \"linux\"\n+    target_os = \"windows\"\n";
-        let inside = lines_inside_split_cfg(patch, &|_| Some(source.to_owned()));
-        assert_eq!(inside.len(), 1);
+        let inside = lines_inside_split_cfg(patch, &|_| Some(source.to_owned()), &|_| Some(source.to_owned()));
+        assert!(!inside.is_empty());
         let ui = vec!["src/x.rs".to_owned()];
         assert!(touches_fonts(&ui, &inside));
         // A changed line outside the attribute adds nothing.
         let outside = "+++ b/src/x.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn a() { }\n";
-        assert!(lines_inside_split_cfg(outside, &|_| Some(source.to_owned())).is_empty());
+        assert!(lines_inside_split_cfg(outside, &|_| Some(source.to_owned()), &|_| Some(source.to_owned())).is_empty());
+        // A deletion-only edit inside the attribute is checked against the base version.
+        let deleted = "+++ b/src/x.rs\n@@ -4 +3,0 @@\n-    target_os = \"linux\"\n";
+        assert_eq!(lines_inside_split_cfg(deleted, &|_| None, &|_| Some(source.to_owned())).len(), 1);
     }
 
     #[test]
