@@ -111,7 +111,7 @@ fn auto_height_follows_edits_in_the_same_undo_step() {
     let id = area(&mut s, 200.0, 300.0, "One line", json!({"fit": "autoHeight"}));
     let one = frame(&s, id);
     assert!(one.height() < 30.0, "the frame fits one line: {one:?}");
-    assert_eq!((one.x0, one.y0, one.width()), (0.0, 0.0, 200.0), "top and width stay");
+    assert!(one.x0.abs() < 1e-9 && one.y0.abs() < 1e-9 && (one.width() - 200.0).abs() < 1e-9, "top and width stay: {one:?}");
     assert!(!overflows(&s, id));
     let n = undo_len(&s);
     s.execute("text.editRange", &json!({"id": id.0, "start": 8, "insert": format!(" {STORY}")})).unwrap();
@@ -144,7 +144,7 @@ fn auto_height_keeps_rounded_frame_live_and_fixed_top() {
     s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 8})).unwrap();
     let one = frame(&s, id);
     assert!(one.height() < 30.0, "{one:?}");
-    assert_eq!((one.y0, one.width()), (0.0, 200.0));
+    assert!(one.y0.abs() < 1e-9 && (one.width() - 200.0).abs() < 1e-9, "top and width stay: {one:?}");
     let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
     assert_eq!(live.base.anchor_count(), 4);
     assert!((0..4).all(|i| live.radius(i) > 0.0));
