@@ -171,11 +171,12 @@ pub(crate) fn picked_color(p: &PickedColor) -> Color {
 /// It reads the active colour management when called, so a settings or profile change follows.
 pub(crate) fn gamut(_app: &VectorcraftApp) -> Gamut<'static> {
     Gamut::new(|c: Srgba| {
-        let color = Color::rgb(c.r, c.g, c.b);
-        if !color.out_of_gamut() {
+        let cms = cms::active();
+        // The panel tests display sRGB: the same color in the working RGB space.
+        let color = crate::screen_color::sampled(&cms, [c.r, c.g, c.b]);
+        if !cms.out_of_gamut(&color) {
             return c;
         }
-        let cms = cms::active();
         let [r, g, b] = cms.convert(&color, cms::Model::Cmyk, cms.settings().intent).to_rgb();
         Srgba::new(r, g, b, c.a)
     })
