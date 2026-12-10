@@ -299,6 +299,8 @@ impl MemoProps for Live {
 /// One reading of what a drag can change, kept in the context's memory with the pass it was read in, a generation
 /// that moves each time a pass finds it changed, and whether the pass it was read in moved it. The memory holds the
 /// pass's reading behind an `Arc`, so each panel after the first in a pass copies only the pass and the generation.
+/// Each viewport keeps its own reading: viewports count their passes separately, so a pass in a floating window can
+/// have the number of a pass in the main window.
 struct Kept<T> {
     pass: u64,
     generation: u64,
@@ -319,10 +321,11 @@ impl<T> Default for Kept<T> {
 }
 
 impl<T: Send + Sync + 'static> Kept<T> {
-    /// The generation of the reading kept under `salt` in this pass, and whether this pass moved it: `read` runs once
-    /// per pass, and a reading that `differs` from the last pass's, or a missing one, moves the generation.
+    /// The generation of the reading kept under `salt` for this pass's viewport, and whether this pass moved it: `read`
+    /// runs once per pass of each viewport, and a reading that `differs` from that viewport's last one, or a missing one,
+    /// moves the generation.
     fn generation(ctx: &egui::Context, salt: &'static str, read: impl FnOnce() -> Option<T>, differs: impl FnOnce(&T, &T) -> bool) -> (u64, bool) {
-        let id = egui::Id::unique(("dock-gesture", salt));
+        let id = egui::Id::unique(("dock-gesture", salt, ctx.viewport_id()));
         let pass = ctx.cumulative_pass_nr();
         let mut kept = ctx.data_mut(|d| d.get_temp::<Kept<T>>(id)).unwrap_or_default();
         if kept.seen.is_some() && kept.pass == pass {
@@ -374,8 +377,8 @@ struct ObjectStyle {
 }
 
 impl GestureStyle {
-    /// The generation of the active document's [`GestureStyle`] in this pass, read once per pass, and whether this pass
-    /// moved it.
+    /// The generation of the active document's [`GestureStyle`] in this pass, read once per pass of each viewport
+    /// ([`Kept`]), and whether this pass moved it.
     fn generation(app: &VectorcraftApp, ctx: &egui::Context) -> (u64, bool) {
         Kept::generation(ctx, "style", || Self::read(app), |last: &StyleSeen, now| last != now)
     }
@@ -434,8 +437,8 @@ struct RowsState {
 }
 
 impl GestureRows {
-    /// The generation of the active document's [`GestureRows`] in this pass, read once per pass, and whether this pass
-    /// moved it.
+    /// The generation of the active document's [`GestureRows`] in this pass, read once per pass of each viewport
+    /// ([`Kept`]), and whether this pass moved it.
     fn generation(app: &VectorcraftApp, ctx: &egui::Context) -> (u64, bool) {
         Kept::generation(
             ctx,
@@ -486,8 +489,8 @@ fn symbols_differ(a: &[vectorcraft_doc::Symbol], b: &[vectorcraft_doc::Symbol]) 
 }
 
 impl GestureGeometry {
-    /// The generation of the active document's [`GestureGeometry`] in this pass, read once per pass, and whether this
-    /// pass moved it.
+    /// The generation of the active document's [`GestureGeometry`] in this pass, read once per pass of each viewport
+    /// ([`Kept`]), and whether this pass moved it.
     fn generation(app: &VectorcraftApp, ctx: &egui::Context) -> (u64, bool) {
         Kept::generation(
             ctx,
@@ -542,16 +545,35 @@ impl ObjectStyle {
 
     /// A copy of `t` without what a move changes: the offset of its transform, the wrap shapes resolved from the
     /// objects around it, and its cached bounds, baselines and ink. A scale or rotation keeps its transform's other
-    /// coefficients, so it still compares different.
+    /// coefficients, so it still compares different. Only the fields kept are copied.
     fn unplaced(t: &vectorcraft_doc::TextObject) -> vectorcraft_doc::TextObject {
         let [a, b, c, d, ..] = t.xf.as_coeffs();
         vectorcraft_doc::TextObject {
+            vertical: t.vertical,
+            kind: t.kind.clone(),
             xf: craft_geom::Affine::new([a, b, c, d, 0.0, 0.0]),
+            runs: t.runs.clone(),
+            ruby: t.ruby.clone(),
+            para: t.para.clone(),
+            paras: t.paras.clone(),
+            first_para_continues: t.first_para_continues,
+            first_para_lead: t.first_para_lead,
+            area: t.area.clone(),
+            path_effect: t.path_effect,
+            path_align: t.path_align,
+            path_spacing: t.path_spacing,
+            dynamic_text: t.dynamic_text,
             wrap: Vec::new(),
+            optical_margin: t.optical_margin,
+            anti_alias: t.anti_alias,
+            system_layout: t.system_layout,
+            fractional_widths: t.fractional_widths,
+            list_count: t.list_count,
+            file_fonts: t.file_fonts.clone(),
+            list_level_counts: t.list_level_counts.clone(),
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
-            ..t.clone()
         }
     }
 }
@@ -961,24 +983,45 @@ mod tests {
     }
 
     /// The Selection tool dragging the selected rectangle moves it on every pointer move: the Transform and Properties
-    /// panels run in each frame and show where it is, and the Align panel, whose buttons do not change, replays. Once a
+    /// panels run in the frame after each move and show its X there, and the Align panel, whose buttons do not change,
+    /// replays. Once a
     /// frame without a move has shown where the moves stopped, the next frames replay all three.
     #[test]
     fn a_canvas_drag_of_the_selection_runs_the_panels_that_show_its_position() {
         for id in ["transform", "properties", "align"] {
             let mut panel = panel(id);
             start_drag(&mut panel, "selection", 30.0, 30.0);
-            let before = panel.values();
-            let runs = runs_in_moves(&mut panel, 30.0, 30.0);
             if id == "align" {
-                assert_eq!(runs, 0, "frames that only move the rectangle replay the Align panel");
+                assert_eq!(runs_in_moves(&mut panel, 30.0, 30.0), 0, "frames that only move the rectangle replay the Align panel");
             } else {
-                assert!(runs >= 10, "each move runs the {id} panel: {runs}");
-                assert_ne!(panel.values(), before, "the {id} panel shows where the rectangle moved");
+                let mut shown = panel.values();
+                for k in 0..10 {
+                    let d = 14.0 + 2.0 * k as f64;
+                    pointer(&mut panel, vectorcraft_tools::PointerKind::Drag, 30.0 + d, 30.0 + d * 0.5);
+                    assert!(runs_in(&mut panel, 1) > 0, "move {k} runs the {id} panel");
+                    let now = panel.values();
+                    assert_ne!(now, shown, "after move {k} the {id} panel shows where the rectangle moved");
+                    shown = now;
+                    let x = {
+                        let mut app = panel.app();
+                        app.selection_bounds().unwrap().center().x - app.ruler_origin().x
+                    };
+                    assert!(
+                        panel.shows_value_with(|v| leading_number(v).is_some_and(|shown| (shown - x).abs() < 0.01)),
+                        "after move {k} the {id} panel shows the rectangle's X of {x}: {:?}",
+                        panel.values()
+                    );
+                }
             }
             runs_in(&mut panel, 1);
             assert_eq!(runs_in(&mut panel, 5), 0, "frames of the drag without a move replay the {id} panel");
         }
+    }
+
+    /// The number a field's value text starts with, before its unit: 42.5 for "42.5 pt".
+    fn leading_number(value: &str) -> Option<f64> {
+        let end = value.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(value.len());
+        value[..end].parse().ok()
     }
 
     /// The Pencil tool selects the path it draws when its drag starts. Once the Align panel shows that selection, the
@@ -1287,5 +1330,77 @@ mod tests {
             assert!(!direct.is_empty(), "{id} paints text");
             assert_eq!(texts(id, false), direct, "the memoized {id} body lands where the direct one does");
         }
+    }
+
+    /// A floating window's passes are counted apart from the main window's, so the two can reach the same pass
+    /// number. A reading that changes after the main window's pass moves the generation in the floating window's
+    /// pass of the same number; a floating window's pass without a change keeps its generation.
+    #[test]
+    fn each_viewport_keeps_its_own_gesture_reading() {
+        egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let viewports = std::iter::once((id, egui::ViewportInfo::default())).collect();
+            let input = egui::RawInput { viewport_id: id, viewports, ..Default::default() };
+            ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        let ctx = crate::testing::ui_context();
+        ctx.set_embed_viewports(false);
+        let child = egui::ViewportId::from_hash_of("floating panel");
+        let reading = Cell::new(1u32);
+        let generation = |ctx: &egui::Context| super::Kept::generation(ctx, "viewports", || Some(reading.get()), |a: &u32, b| a != b);
+        let mut floating = Vec::new();
+        for change in [false, true, false] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let main_pass = ui.ctx().cumulative_pass_nr();
+                generation(ui.ctx());
+                if change {
+                    reading.set(2);
+                }
+                ui.ctx().show_viewport_immediate(child, egui::ViewportBuilder::default(), |ui, _| {
+                    assert_eq!(ui.ctx().cumulative_pass_nr(), main_pass, "the two windows are at the same pass number");
+                    floating.push(generation(ui.ctx()));
+                });
+            })
+            .textures_delta
+            .clear();
+        }
+        assert_eq!(floating.len(), 3, "the floating window ran once in each frame");
+        assert!(floating[1].1, "the change after the main window's pass moves the floating window's reading");
+        assert_ne!(floating[1].0, floating[0].0, "and its generation");
+        assert!(!floating[2].1, "a pass without a change does not move it");
+        assert_eq!(floating[2].0, floating[1].0, "and keeps its generation");
+    }
+
+    /// The style key of type leaves out what a move changes (the offset of its transform and its cached layout) and
+    /// keeps its scale and its type settings.
+    #[test]
+    fn the_style_key_of_type_keeps_what_a_move_does_not_change() {
+        let panel = panel("character");
+        let t = {
+            let mut app = panel.app();
+            app.run("text.create", json!({"x": 100, "y": 140, "text": "HHHH", "size": 36})).unwrap();
+            let st = app.session.active().unwrap();
+            let id = st.selection.objects.first().copied().unwrap();
+            match &st.doc.node(id).unwrap().kind {
+                vectorcraft_doc::NodeKind::Text(t) => vectorcraft_doc::TextObject::clone(t),
+                _ => panic!("text.create makes type"),
+            }
+        };
+        let key = |t: &vectorcraft_doc::TextObject| super::ObjectStyle::unplaced(t);
+        let [a, b, c, d, e, f] = t.xf.as_coeffs();
+        let mut moved = t.clone();
+        moved.xf = craft_geom::Affine::new([a, b, c, d, e + 40.0, f + 25.0]);
+        moved.cached_baselines = vec![(craft_geom::Point::new(0.0, 0.0), craft_geom::Point::new(90.0, 0.0))];
+        assert_eq!(key(&moved), key(&t), "a move leaves the key as it was");
+        assert!(key(&moved).cached_baselines.is_empty(), "the key holds no cached baselines");
+        let mut scaled = t.clone();
+        scaled.xf = craft_geom::Affine::new([a * 2.0, b, c, d * 2.0, e, f]);
+        assert_ne!(key(&scaled), key(&t), "a scale changes the key");
+        let mut vertical = t.clone();
+        vertical.vertical = !t.vertical;
+        assert_ne!(key(&vertical), key(&t), "vertical type changes the key");
+        let mut counted = t.clone();
+        counted.list_count += 1;
+        assert_ne!(key(&counted), key(&t), "a list count changes the key");
     }
 }
