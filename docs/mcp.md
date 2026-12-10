@@ -9537,7 +9537,8 @@ paths and compound paths, and `path.reverse {reversed?}` makes subpaths run coun
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
 
 With Show Center on, a selected object's center point is drawn at the center that a live rectangle, ellipse, polygon
-or star was drawn about (for a triangle, the point its three vertices are equally far from), and for any other object
+or star was drawn about (for a triangle that was not scaled unevenly or sheared, the point its three vertices are
+equally far from), and for any other object
 at the center of its bounding box turned with it. A press there grabs the object. A single selected live shape turns
 about that point with the Selection tool's rotate zone, the Rotate tool's default reference point and `object.rotate`
 without `origin`, so the point stays in place through a rotation; `object.rotate {pivot: "box"}` turns it about its

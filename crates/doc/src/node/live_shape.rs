@@ -221,9 +221,10 @@ impl LiveShape {
         }
     }
     /// The center a rectangle, ellipse, polygon or star was drawn about, in the document: the
-    /// middle of a rectangle or ellipse (a pie's whole ellipse), and the point that a polygon's
-    /// vertices or a star's tips are all as far from. Turning the shape about it leaves it in
-    /// place. None for lines and paths.
+    /// middle of a rectangle or ellipse (a pie's whole ellipse), and the point a polygon or star
+    /// was drawn about, which its vertices or tips are all as far from unless it was scaled
+    /// unevenly or sheared. Turning the shape about it leaves it in place. None for lines and
+    /// paths.
     pub fn center(&self) -> Option<Point> {
         match self {
             LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. } => Some(*xf * Point::new(*w / 2.0, *h / 2.0)),
