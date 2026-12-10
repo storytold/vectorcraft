@@ -2,11 +2,9 @@
 # Build, sign and (optionally) notarize the macOS release artifacts:
 #
 #   $DIST/vectorcraft-<version>-macos-<arch>.dmg          VectorCraft.app on a drag-to-Applications DMG
-#                                                         (with its Quick Look extensions, quicklook/)
 #   $DIST/vectorcraft-cli-<version>-macos-<arch>.zip      the headless CLI
 #
 # Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build]
-# --skip-build reuses the app and CLI binaries and builds any missing Quick Look binaries.
 #
 # Signing (env):
 #   MACOS_SIGN_IDENTITY   codesign identity (name or SHA-1). Default "-" = ad-hoc (local testing;
@@ -25,7 +23,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    -h | --help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -60,24 +58,12 @@ echo "==> VectorCraft $VERSION for macOS ($ARCH), identity: $IDENTITY, notarize:
 if [[ "$SKIP_BUILD" = 0 ]]; then
   args=()
   for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
-  (cd "$ROOT" && cargo build --release --locked -p vectorcraft -p vectorcraft-cli -p vectorcraft-ql "${args[@]}")
-else
-  # The shared split build downloads only the app and CLI for each architecture.
-  args=(-p vectorcraft-ql)
-  for t in "${TARGETS[@]}"; do
-    dir="$CARGO_TARGET_DIR/$t/release"
-    if [[ ! -f "$dir/vectorcraft-ql-thumbnail" || ! -f "$dir/vectorcraft-ql-preview" ]]; then
-      args+=(--target "$t")
-    fi
-  done
-  if [[ ${#args[@]} -gt 2 ]]; then
-    (cd "$ROOT" && cargo build --release --locked "${args[@]}")
-  fi
+  (cd "$ROOT" && cargo build --release --locked -p vectorcraft -p vectorcraft-cli "${args[@]}")
 fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
-for bin in vectorcraft vectorcraft-cli vectorcraft-ql-thumbnail vectorcraft-ql-preview; do
+for bin in vectorcraft vectorcraft-cli; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
   lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
@@ -143,29 +129,7 @@ printf 'APPL????' >"$APP/Contents/PkgInfo"
 # The licences of the craft-fonts fonts embedded in the binary (release builds).
 copy_docs "$APP/Contents/Resources"
 
-# Quick Look: Finder's thumbnails and the Space-bar preview of VectorCraft documents (#663), two
-# app extensions built from apps/vectorcraft-ql (quicklook/README.md).
-APPEXES=()
-add_appex() {
-  local name="$1" bin="$2" appex="$APP/Contents/PlugIns/$1.appex"
-  mkdir -p "$appex/Contents/MacOS"
-  cp "$WORK/bin/$bin" "$appex/Contents/MacOS/$name"
-  sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
-    "$HERE/quicklook/${name#VectorCraft}-Info.plist.in" >"$appex/Contents/Info.plist"
-  plutil -lint "$appex/Contents/Info.plist"
-  APPEXES+=("$appex")
-}
-add_appex VectorCraftThumbnail vectorcraft-ql-thumbnail
-add_appex VectorCraftPreview vectorcraft-ql-preview
-
-# Sign inside-out: nested code first, then the bundle itself.
-# The extensions are sandboxed (quicklook/entitlements.plist), as app extensions must be; each is
-# signed whole (executable, then bundle) before the app seals them in.
-for appex in "${APPEXES[@]}"; do
-  sign --options runtime --entitlements "$HERE/quicklook/entitlements.plist" "$appex/Contents/MacOS/$(basename "$appex" .appex)"
-  sign --options runtime --entitlements "$HERE/quicklook/entitlements.plist" "$appex"
-  codesign --verify --strict --verbose=2 "$appex"
-done
+# Sign inside-out: nested code first, then the bundle itself (no --deep on the final signature).
 # The bundled CLI is nested executable code; sign it before sealing the app bundle.
 sign --options runtime --identifier ai.storyteller.vectorcraft-cli "$APP/Contents/MacOS/vectorcraft-cli"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/VectorCraft"

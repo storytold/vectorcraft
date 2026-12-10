@@ -96,13 +96,10 @@ fn files_without_anything_to_show_are_errors() {
     let newer = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":99", 1);
     let e = thumbnail(newer.as_bytes(), 128.0, 128.0).unwrap_err();
     assert!(matches!(e, QuickLookError::Format(FormatError::TooNew(99))), "{e}");
-    assert_eq!(e.code(), 3);
-    assert!(matches!(preview(newer.as_bytes()), Err(QuickLookError::Format(FormatError::TooNew(99)))));
     for junk in [&b""[..], b"{}", b"not a document", b"\x1f\x8b\x08\x00junk", b"{\"format\":\"vectorcraft\",\"version\":4,\"preview\":7}"] {
         assert!(thumbnail(junk, 128.0, 128.0).is_err(), "{junk:?}");
-        assert!(preview(junk).is_err(), "{junk:?}");
     }
-    // Bytes that aren't a PNG, and a PNG larger than the extensions decode.
+    // Bytes that aren't a PNG, and a PNG larger than the reader decodes.
     assert!(matches!(thumbnail(&saved(Some(b"\x89PNG not really".to_vec()), false), 99.0, 99.0), Err(QuickLookError::BadPreview(_))));
     assert!(matches!(thumbnail(&saved(Some(png(MAX_EMBEDDED_SIDE + 1, 1)), false), 99.0, 99.0), Err(QuickLookError::BadPreview(_))));
     assert!(matches!(thumbnail(&saved(Some(png(8, 8)), false), f64::NAN, 99.0), Err(QuickLookError::Empty)));
@@ -135,33 +132,9 @@ fn reading_rejects_a_fifo_without_waiting_for_a_writer() {
 }
 
 #[test]
-fn space_bar_returns_the_saved_png() {
-    let embedded = png(256, 128);
-    for compress in [false, true] {
-        let reply = preview(&saved(Some(embedded.clone()), compress)).unwrap();
-        assert_eq!(reply.png, embedded);
-        assert_eq!((reply.width, reply.height), (256, 128));
-    }
-    assert!(matches!(preview(&saved(None, true)), Err(QuickLookError::NoPreview)));
-    assert!(matches!(preview(&saved(Some(b"bad PNG".to_vec()), false)), Err(QuickLookError::BadPreview(_))));
-}
-
-#[test]
-fn space_bar_shows_retina_previews_at_two_pixels_a_point() {
-    let side = vectorcraft_format::PREVIEW_SIDE;
-    let retina = preview(&saved(Some(png(side, side / 2)), true)).unwrap();
-    assert_eq!(retina.points(), (f64::from(side / 2), f64::from(side / 4)));
-    let older = preview(&saved(Some(png(256, 128)), false)).unwrap();
-    assert_eq!(older.points(), (256.0, 128.0), "a preview from before keeps one pixel a point");
-    let just_over = Preview { png: Vec::new(), width: 100, height: vectorcraft_format::PREVIEW_MAX + 1 };
-    assert_eq!(just_over.points(), (50.0, f64::from(vectorcraft_format::PREVIEW_MAX + 1) / 2.0));
-}
-
-#[test]
-fn retina_thumbnails_scale_the_large_preview_down() {
+fn thumbnails_scale_the_large_preview_down() {
     let side = vectorcraft_format::PREVIEW_SIDE;
     let bytes = saved(Some(png(side, side / 2)), true);
-    // Finder's 256-point icon on a Retina screen asks for 512 pixels, on another screen for 256.
     for request in [512.0, 256.0, 32.0] {
         let t = thumbnail(&bytes, request, request).unwrap();
         assert_eq!((f64::from(t.width), f64::from(t.height)), (request, request / 2.0), "{request} px");
@@ -170,3 +143,4 @@ fn retina_thumbnails_scale_the_large_preview_down() {
     let whole = thumbnail(&bytes, f64::from(side), f64::from(side)).unwrap();
     assert_eq!((whole.width, whole.height), (side, side / 2), "the largest preview VectorCraft saves decodes whole");
 }
+

@@ -47,7 +47,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("pdf", Class::Layer(3)),
     ("format", Class::Layer(3)),
     ("tools", Class::Layer(4)),
-    ("quicklook", Class::Layer(4)),
     ("engine", Class::Layer(5)),
     ("ui-egui", Class::Layer(6)),
     ("mcp", Class::Layer(6)),
@@ -56,8 +55,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("vectorcraft", Class::Exempt),
     ("cli", Class::Exempt),
     ("web", Class::Exempt),
-    // The macOS Quick Look extensions' executables (their read path is `quicklook`, L4).
-    ("ql", Class::Exempt),
     ("xtask", Class::Exempt),
     // Crates added later (append-only).
     ("cad", Class::Layer(3)),
@@ -71,6 +68,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("plugin-worker", Class::Exempt),
     ("thumbnail-handler", Class::Exempt),
     ("cut", Class::Layer(3)),
+    ("quicklook", Class::Layer(4)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).

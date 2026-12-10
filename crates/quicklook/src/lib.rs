@@ -1,5 +1,5 @@
-//! Bounded, read-only extraction of embedded previews for Finder's Quick Look extensions.
-//! Both providers use the save's PNG without loading the document.
+//! Bounded, read-only extraction of the preview a native file embeds: thumbnails scaled from the
+//! save's PNG without loading the document.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -9,27 +9,26 @@ use std::io::Read as _;
 use std::path::Path;
 use vectorcraft_format::{FormatError, ReadCaps};
 
-/// Largest file the extensions read (bytes on disk); a larger one keeps the document icon.
+/// Largest file this crate reads (bytes on disk).
 pub const MAX_FILE: u64 = 512 << 20;
-/// Largest side of a thumbnail in pixels, whatever Finder asks for.
+/// Largest side of a thumbnail in pixels, whatever the caller asks for.
 pub const MAX_THUMBNAIL_SIDE: u32 = 2048;
-/// Largest side of an embedded preview the extensions decode (VectorCraft writes at most
+/// Largest side of an embedded preview this crate decodes (VectorCraft writes at most
 /// [`vectorcraft_format::PREVIEW_SIDE`]; other writers may differ).
 pub const MAX_EMBEDDED_SIDE: u32 = 4096;
 /// Allocation limit for PNG decoding and for converting decoded pixels to RGBA8.
 const MAX_DECODE_ALLOC: u64 = 64 << 20;
-/// Quick Look's limits on the JSON and on the data after it when the preview is stored there.
-/// Finder asks for thumbnails of every file it shows, so each part is capped at 256 MiB.
+/// Limits on the JSON and on the data after it when the preview is stored there: 256 MiB each.
 pub const PREVIEW_CAPS: ReadCaps = ReadCaps { json: 256 << 20, blobs: 256 << 20 };
 
-/// Why the extensions have nothing to show for a file (Quick Look then shows its icon).
+/// Why a file's embedded preview can't be shown.
 #[derive(Debug, thiserror::Error)]
 pub enum QuickLookError {
     #[error("can't read the file: {0}")]
     Read(String),
-    #[error("the file is {} MB; Quick Look reads at most {} MB", .0 >> 20, MAX_FILE >> 20)]
+    #[error("the file is {} MB; the preview reader reads at most {} MB", .0 >> 20, MAX_FILE >> 20)]
     TooLarge(u64),
-    #[error("the file exceeds Quick Look's preview limits ({} MiB of JSON or {} MiB of data after it when the preview is stored there)", PREVIEW_CAPS.json >> 20, PREVIEW_CAPS.blobs >> 20)]
+    #[error("the file exceeds the preview reader's limits ({} MiB of JSON or {} MiB of data after it when the preview is stored there)", PREVIEW_CAPS.json >> 20, PREVIEW_CAPS.blobs >> 20)]
     ReadLimit,
     #[error(transparent)]
     Format(#[from] FormatError),
@@ -39,27 +38,8 @@ pub enum QuickLookError {
     BadPreview(String),
     #[error("the document shows nothing")]
     Empty,
-    #[error("internal Quick Look error")]
-    Internal,
 }
 pub type Result<T> = std::result::Result<T, QuickLookError>;
-
-/// Error codes the extensions report to Quick Look (`NSError` codes in their own domain).
-impl QuickLookError {
-    pub fn code(&self) -> isize {
-        match self {
-            Self::Read(_) => 1,
-            Self::TooLarge(_) => 2,
-            Self::Format(FormatError::TooNew(_)) => 3,
-            Self::ReadLimit | Self::Format(FormatError::TooBig) => 4,
-            Self::Format(_) => 5,
-            Self::NoPreview => 6,
-            Self::BadPreview(_) => 7,
-            Self::Empty => 8,
-            Self::Internal => 10,
-        }
-    }
-}
 
 /// The file at `path`, refused past `max` bytes (checked on the open file and while reading, so a
 /// file that grows meanwhile is still capped).
@@ -115,10 +95,10 @@ pub fn fit(width: u32, height: u32, max_w: f64, max_h: f64) -> Option<(u32, u32)
     Some((side(width, mw), side(height, mh)))
 }
 
-/// Finder's thumbnail of a native file: its embedded preview scaled to fit `max_w` × `max_h`
-/// pixels. The document isn't read.
+/// The thumbnail of a native file: its embedded preview scaled to fit `max_w` × `max_h` pixels.
+/// The document isn't read.
 pub fn thumbnail(bytes: &[u8], max_w: f64, max_h: f64) -> Result<Picture> {
-    let (_, img) = embedded_preview(bytes)?;
+    let img = embedded_preview(bytes)?;
     let (w, h) = fit(img.width(), img.height(), max_w, max_h).ok_or(QuickLookError::Empty)?;
     let mut img = rgba_within_budget(img, MAX_DECODE_ALLOC)?;
     if (w, h) != img.dimensions() {
@@ -167,31 +147,7 @@ fn decode_png(png: &[u8]) -> Result<image::DynamicImage> {
     Ok(img)
 }
 
-/// The saved PNG and its dimensions in pixels, after bounded validation.
-pub struct Preview {
-    pub png: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl Preview {
-    /// The size Quick Look shows the preview at, in points: a preview larger than
-    /// [`vectorcraft_format::PREVIEW_MAX`] pixels on its longer side (saved for Retina screens, up
-    /// to [`vectorcraft_format::PREVIEW_SIDE`]) at two pixels a point, a smaller one at one pixel a
-    /// point.
-    pub fn points(&self) -> (f64, f64) {
-        let per_point = if self.width.max(self.height) > vectorcraft_format::PREVIEW_MAX { 2.0 } else { 1.0 };
-        (f64::from(self.width) / per_point, f64::from(self.height) / per_point)
-    }
-}
-
-/// The Space-bar preview of a native file.
-pub fn preview(bytes: &[u8]) -> Result<Preview> {
-    let (png, image) = embedded_preview(bytes)?;
-    Ok(Preview { png, width: image.width(), height: image.height() })
-}
-
-fn embedded_preview(bytes: &[u8]) -> Result<(Vec<u8>, image::DynamicImage)> {
+fn embedded_preview(bytes: &[u8]) -> Result<image::DynamicImage> {
     if bytes.len() as u64 > MAX_FILE {
         return Err(QuickLookError::TooLarge(bytes.len() as u64));
     }
@@ -201,8 +157,7 @@ fn embedded_preview(bytes: &[u8]) -> Result<(Vec<u8>, image::DynamicImage)> {
             e => e.into(),
         })?
         .ok_or(QuickLookError::NoPreview)?;
-    let image = decode_png(&png)?;
-    Ok((png, image))
+    decode_png(&png)
 }
 
 #[cfg(test)]

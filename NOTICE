@@ -292,6 +292,3 @@ DEALINGS IN THE SOFTWARE.
  * Based on the x86 SIMD extension for IJG JPEG library
  * Copyright (C) 1999-2006, MIYASAKA Masaru.
  */
-
-The macOS Quick Look extensions use objc2-quick-look-thumbnailing, objc2-quick-look-ui, and
-objc2-uniform-type-identifiers (Zlib OR Apache-2.0 OR MIT), from https://github.com/madsmtm/objc2.

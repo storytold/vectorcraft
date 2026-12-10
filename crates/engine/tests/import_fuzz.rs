@@ -1,7 +1,7 @@
 //! Untrusted files never crash the app: garbage, truncated, mutated and hostile SVG, PDF, DXF and HP-GL input,
 //! mutated raster images (Photoshop documents and JPEG XL images among them) placed with File → Place, Photoshop documents' slices (damaged or cut short) opened and placed, and swatch (`.vcswatches`, `.gpl`, `.ase`), graphic style (`.vcstyles`), flattener preset
 //! (`.vcflattener`) and export preset (`.vcexportpresets`) libraries, shortcut sets and action sets other apps save as text (`.kys`, `.aia`), and native files (compressed, damaged, saved for older versions,
-//! also as the macOS Quick Look extensions read them),
+//! also as their embedded preview is read for thumbnails),
 //! must load as an error or as a document that then renders and exports, without a panic; nor may
 //! bitmaps, PDF and text pasted from other apps, nor EMF and WMF pictures (damaged files, records
 //! of every kind with random contents) opened, placed or pasted, nor PICT pictures (damaged files,
@@ -3158,14 +3158,14 @@ proptest! {
         }
         let _ = vectorcraft_format::sniff(&bytes);
         let _ = vectorcraft_format::preview(&bytes);
-        quick_look(&bytes)?;
+        preview_thumbnail(&bytes)?;
         survive("mutated native file", || vectorcraft_engine::cmd::fileio::load("x.vectorcraft", &bytes).ok().map(|l| l.doc))?;
     }
 
-    /// Damaged native files carrying a preview, as Finder's Quick Look extensions read them: flipped
-    /// bytes and cuts anywhere, the embedded PNG's included (inline, and after the JSON in v4).
+    /// Damaged native files carrying a preview, as their thumbnail is read from it: flipped bytes
+    /// and cuts anywhere, the embedded PNG's included (inline, and after the JSON in v4).
     #[test]
-    fn quick_look_reads_mutated_files_without_panicking(which in 0usize..5, cut in 0usize..40_000, edits in prop::collection::vec((0usize..40_000, any::<u8>()), 0..10), tail in any::<bool>()) {
+    fn preview_thumbnails_read_mutated_files_without_panicking(which in 0usize..5, cut in 0usize..40_000, edits in prop::collection::vec((0usize..40_000, any::<u8>()), 0..10), tail in any::<bool>()) {
         let mut bytes = previewed_samples()[which].clone();
         let n = bytes.len();
         for &(at, b) in &edits {
@@ -3177,7 +3177,7 @@ proptest! {
         if !tail {
             bytes.truncate(cut.max(2));
         }
-        quick_look(&bytes)?;
+        preview_thumbnail(&bytes)?;
     }
 }
 
@@ -3225,13 +3225,12 @@ fn previewed_samples() -> &'static [Vec<u8>; 5] {
     })
 }
 
-/// Both Quick Look providers' read paths share the bounded extractor.
-fn quick_look(bytes: &[u8]) -> Result<(), TestCaseError> {
+/// A thumbnail read from the embedded preview with the bounded extractor.
+fn preview_thumbnail(bytes: &[u8]) -> Result<(), TestCaseError> {
     catch_quiet(|| {
         let _ = vectorcraft_quicklook::thumbnail(bytes, 128.0, 96.0);
-        let _ = vectorcraft_quicklook::preview(bytes);
     })
-    .map_err(|msg| TestCaseError::fail(format!("Quick Look: panicked: {msg}")))
+    .map_err(|msg| TestCaseError::fail(format!("preview thumbnail: panicked: {msg}")))
 }
 
 // ---------- generated art objects' saved fields ----------

@@ -75,8 +75,8 @@ use stream::Out;
 pub const PLACED_SINCE: u32 = 4;
 
 /// The most pixels on the longer side of the preview VectorCraft embeds ([`SaveOptions::preview`]):
-/// enough for Finder's largest icons and Quick Look on Retina screens. Files saved before kept at
-/// most [`PREVIEW_MAX`] pixels, and readers take a preview of any size.
+/// the largest thumbnail size of the freedesktop.org thumbnail specification (xx-large). Files saved
+/// before kept at most [`PREVIEW_MAX`] pixels, and readers take a preview of any size.
 pub const PREVIEW_SIDE: u32 = 1024;
 
 /// Most bytes the JSON of a compressed file may unpack to (a guard against decompression bombs,
@@ -96,8 +96,8 @@ pub const MAX_BLOBS: u64 = if cfg!(target_arch = "wasm32") { 1 << 30 } else { 4 
 /// (hand-made or damaged files) may unpack to: it is unpacked whole.
 const MAX_UNPACKED: u64 = 512 << 20;
 
-/// How much reading a native file may unpack: a reader that needs less than [`load`] (Finder's
-/// Quick Look extensions) gives smaller caps, so a file past them is refused
+/// How much reading a native file may unpack: a reader that needs less than [`load`] (a thumbnail
+/// read from the embedded preview) gives smaller caps, so a file past them is refused
 /// ([`FormatError::TooBig`]) before that much is unpacked or read. A cap larger than its default
 /// ([`MAX_JSON`], [`MAX_BLOBS`]) counts as the default. The default caps apply to compressed files
 /// only (an uncompressed file is in memory already); tighter ones apply to both.

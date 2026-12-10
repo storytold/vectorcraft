@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The read path of VectorCraft's macOS Quick Look extensions (apps/vectorcraft-ql): Finder thumbnails and Space-bar previews of .vectorcraft files"
+description = "Bounded reading of the preview a .vectorcraft file embeds, scaled to a thumbnail without loading the document"
 
 [lints]
 workspace = true
