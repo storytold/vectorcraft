@@ -787,7 +787,9 @@ fn lines_inside_split_cfg(patch: &str, show_head: &dyn Fn(&str) -> Option<String
         }
     }
     let mut out = Vec::new();
-    let mut cache: std::collections::HashMap<(String, bool), Vec<(usize, usize, String)>> = std::collections::HashMap::new();
+    // (first line, last line, text) of each split feature gate, per (path, is base version).
+    type Gates = Vec<(usize, usize, String)>;
+    let mut cache: std::collections::HashMap<(String, bool), Gates> = std::collections::HashMap::new();
     for (path, line, base) in changed {
         let show = if base { show_base } else { show_head };
         let attrs = cache.entry((path.clone(), base)).or_insert_with(|| show(&path).map(|t| split_cfg_attributes(&t)).unwrap_or_default());
