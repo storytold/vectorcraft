@@ -1592,8 +1592,8 @@ struct DocSwatches<'a> {
     revision: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's swatches are fixed")]
     doc: &'a Document,
-    // The opener can change while the document and palette stay at the same revision.
-    matched: Option<&'a str>,
+    // The opener and localized accessible name can change while the palette revision stays the same.
+    matched: Option<(&'a str, String)>,
 }
 
 /// The document's swatches (its own, then its groups') with their paints.
@@ -1623,12 +1623,15 @@ fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, paint: 
         let fns = PresetFns::<DocSwatches<'_>, String>::new(|s, _| {
             doc_swatches(s.doc)
                 .map(|(name, paint)| {
-                    let matched = s.matched == Some(name.as_str());
-                    PresetRow::item(name.clone(), name.clone(), 0).preview_face(ThumbAspect::SQUARE, paint_preview::rect_face(paint, matched))
+                    let matched = s.matched.as_ref().filter(|(key, _)| *key == name.as_str());
+                    let row = PresetRow::item(name.clone(), name.clone(), 0)
+                        .preview_face(ThumbAspect::SQUARE, paint_preview::rect_face(paint, matched.is_some()));
+                    if let Some((_, label)) = matched { row.accessible_name(label.clone()) } else { row }
                 })
                 .collect()
         });
-        let matched = paint.and_then(|paint| matching_swatch(&st.doc, paint));
+        let current_color = crate::i18n::tr(app.ui_language(), "Current Color");
+        let matched = paint.and_then(|paint| matching_swatch(&st.doc, paint)).map(|name| (name, format!("{name}, {current_color}")));
         let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc, matched }, fns);
         let out = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
             .tiles(PresetTiles::Chips)

@@ -461,6 +461,7 @@ fn the_appearance_popup_marks_the_exact_stored_swatch_and_keeps_picking_it() {
     use vectorcraft_color::Color;
 
     let mut app = app_with_a_selected_rectangle();
+    app.session.prefs.interface_language = "en".into();
     let id = node(&app).id.0;
     let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
     doc.swatches.clear();
@@ -493,14 +494,31 @@ fn the_appearance_popup_marks_the_exact_stored_swatch_and_keeps_picking_it() {
     };
     let mut panel = Panel::new(app, show);
     panel.click("Fill swatch");
-    assert_eq!(neutral_outline(&mut panel, "RGB black"), HashSet::from([Color32::BLACK, Color32::WHITE]));
+    let current = "RGB black, Current Color";
+    let localized = "RGB black, Aktuelle Farbe";
+    assert_eq!(neutral_outline(&mut panel, current), HashSet::from([Color32::BLACK, Color32::WHITE]));
     assert_eq!(neutral_outline(&mut panel, "Pick orange").len(), 0);
-    panel.key(Key::Escape, Modifiers::NONE);
     assert!(!panel.shows("RGB black"));
+    assert!(!panel.selected(current));
+    let revision = panel.app().session.active().unwrap().revision;
+    panel.app().session.prefs.interface_language = "de".into();
+    panel.frame();
+    assert!(panel.shows(localized));
+    assert!(!panel.shows(current));
+    assert!(panel.shows("Pick orange"));
+    assert!(!panel.selected(localized));
+    assert_eq!(panel.app().session.active().unwrap().revision, revision);
+    panel.app().session.prefs.interface_language = "en".into();
+    panel.frame();
+    assert!(panel.shows(current));
+    assert!(!panel.shows(localized));
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert!(!panel.shows(current));
 
     // Same preview and same document revision, but the stroke holds Gray, not the RGB swatch.
     panel.click("Stroke swatch");
     assert_eq!(neutral_outline(&mut panel, "RGB black").len(), 0);
+    assert!(!panel.shows(current));
     panel.key(Key::Escape, Modifiers::NONE);
     assert_eq!(node(&panel.app()), original);
     panel.app().run("appearance.setItem", json!({"id": id, "index": fill_index, "color": "#7041a3", "keepModel": true})).unwrap();
@@ -510,6 +528,8 @@ fn the_appearance_popup_marks_the_exact_stored_swatch_and_keeps_picking_it() {
     panel.click("Fill swatch");
     assert_eq!(neutral_outline(&mut panel, "RGB black").len(), 0);
     assert_eq!(neutral_outline(&mut panel, "Pick orange").len(), 0);
+    assert!(!panel.shows(current));
+    assert!(!panel.shows("Pick orange, Current Color"));
     panel.click("Pick orange");
     assert!(!panel.shows("Pick orange"));
 
