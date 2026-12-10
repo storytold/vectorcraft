@@ -11,6 +11,32 @@ use super::{Brightness, Face, SaveMode, Value, VectorcraftApp, io, json, next_zo
 use crate::UiState;
 use crate::i18n::LangExt as _;
 
+/// Zoom In (`up`) and Zoom Out: the next zoom stop, the selection in the middle (Selection & Anchor Display › Zoom to
+/// Selection), eased from the view before. The keyboard's own path: it does not wait for a tool edit to finish.
+pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool, ease: bool) -> Result<Value, String> {
+    let print = app.print_ppi();
+    let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
+    let before = app.view().copied();
+    let result = match app.view_mut() {
+        Some(v) => {
+            v.zoom = next_zoom(v.zoom, up, print);
+            v.fit_zoom = None;
+            if let Some(c) = focus {
+                v.center = c;
+            }
+            Ok(json!({"zoom": crate::state::zoom_display_percent(v.zoom, print)}))
+        }
+        None => Err("no document".into()),
+    };
+    if ease
+        && let Some(before) = before
+        && app.view().is_some_and(|v| v.zoom != before.zoom || v.center != before.center)
+    {
+        app.ease_view(before);
+    }
+    result
+}
+
 /// Canonical panel id for `window.panel`: a dock tab's or an icon panel's id or display label,
 /// matched case-insensitively (`"Layers"`, `"swatches"`, `"Color Guide"`), or a library or plug-in
 /// panel's id as it is (`library:swatches:pastels`, `plugin:org.example.shapes`).
@@ -474,23 +500,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
     };
     let r = match id {
         "view.snapToPoint" => flag(&mut app.ui.view.snap_to_point),
-        "view.zoomIn" | "view.zoomOut" => {
-            let up = id == "view.zoomIn";
-            let print = app.print_ppi();
-            // Selection & Anchor Display › Zoom to Selection: the selection comes to the middle.
-            let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
-            match app.view_mut() {
-                Some(v) => {
-                    v.zoom = next_zoom(v.zoom, up, print);
-                    v.fit_zoom = None;
-                    if let Some(c) = focus {
-                        v.center = c;
-                    }
-                    Ok(json!({"zoom": crate::state::zoom_display_percent(v.zoom, print)}))
-                }
-                None => Err("no document".into()),
-            }
-        }
+        "view.zoomIn" | "view.zoomOut" => zoom_view(app, id == "view.zoomIn", false),
         "view.setZoom" => {
             let print = app.print_ppi();
             let (zoom, center) = match opt_number(p, "zoom").and_then(|z| Ok((z, opt_point(p, "center")?))) {
@@ -801,6 +811,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 app.ui.brightness = b;
                 app.session.prefs.ui_brightness = b.id().into();
                 app.canvas.key = None;
+                app.canvas.isolation_frame = None;
                 Ok(json!(b.id()))
             }
             None => Err("brightness must be dark|mediumDark|mediumLight|light".into()),
@@ -884,6 +895,13 @@ fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     if !known(&cmd) {
         return Err(format!("unknown command `{cmd}`"));
+    }
+    // A plug-in command with parameters, given none or only `ids`, opens its own dialog: the manifest's rows at their
+    // defaults, with Preview, as its menu item does.
+    if vectorcraft_engine::cmd::plugin::is_command_id(&cmd)
+        && let Some(opened) = crate::dialogs::plugin::try_open_command(app, &cmd, &Value::Object(fields.clone()))
+    {
+        return opened.map(|()| Value::Null);
     }
     // Create Object Mosaic… has a dialog of its own, opened on the selected image.
     if cmd == crate::dialogs::object_mosaic::COMMAND {

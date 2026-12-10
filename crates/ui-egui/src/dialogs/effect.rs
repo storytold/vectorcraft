@@ -435,9 +435,10 @@ fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
     let mut params = params_of_rows(&open.cx.id, &rows, fields);
     params.retain(|k, v| open.opened.get(k) != Some(v));
     let style = take_warp_style(&open.cx.id, fields, &mut params);
-    params.remove("styleChosen");
     // Load Texture's path is the dialog's: the image it loaded is in `textureImage`.
-    params.remove("texturePath");
+    if super::effect_params::loads_texture(&open.cx.id) {
+        params.remove("texturePath");
+    }
     command_for(&open.cx.id, open.item.as_ref(), open.index, &open.edit_target, open.aligned, params, style)
 }
 

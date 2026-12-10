@@ -204,13 +204,20 @@ impl TransformTool {
 
     /// The effective reference point: the custom one if it belongs to the current selection,
     /// otherwise the centre of its bounding box (rotated with rotated objects). With ruler guides
-    /// selected, it is the center of the objects' box and the guides' lines together.
+    /// selected, it is the center of the objects' box and the guides' lines together. The Rotate
+    /// tool turns a single selected live shape about the center it was drawn about
+    /// ([`crate::select::single_shape_center`]).
     pub fn reference_point(&self, cx: &ToolContext) -> Option<Point> {
         if let Some((p, ids)) = &self.origin
             && *ids == selected_ids(cx)
             && !ids.is_empty()
         {
             return Some(*p);
+        }
+        if self.kind == TransformKind::Rotate
+            && let Some(c) = crate::select::single_shape_center(cx.doc, cx.selection)
+        {
+            return Some(c);
         }
         // Anchors selected with Direct Selection transform alone, about their own centre.
         vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure())
@@ -812,6 +819,27 @@ mod tests {
         assert_eq!(scale.reference_point(&cx), None);
         assert!(scale.pointer(&cx, &ev(PointerKind::Down, 200.0, 250.0)).is_empty());
         assert!(scale.pointer(&cx, &ev(PointerKind::Drag, 100.0, 350.0)).is_empty());
+    }
+
+    /// #11385: the Rotate tool turns a single live triangle about the point it was drawn about,
+    /// where its centre point is, not about the middle of its bounding box (15 pt higher). The
+    /// Scale tool keeps the box's middle.
+    #[test]
+    fn the_rotate_tool_turns_a_live_triangle_about_its_centre_point() {
+        let (d, id) = doc_with_live_triangle();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let drawn_about = Point::new(200.0, 200.0);
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        assert!(t.reference_point(&cx).is_some_and(|r| r.distance(drawn_about) < 1e-9), "{:?}", t.reference_point(&cx));
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 300.0, 200.0)).is_empty());
+        let a = t.pointer(&cx, &ev(PointerKind::Drag, 200.0, 300.0));
+        let m = matrix(&a[1]);
+        assert!((m * drawn_about).distance(drawn_about) < 1e-9, "{m:?}");
+        let scale = TransformTool::new(TransformKind::Scale);
+        assert!(scale.reference_point(&cx).is_some_and(|r| r.distance(Point::new(200.0, 185.0)) < 1e-9));
     }
 
     #[test]

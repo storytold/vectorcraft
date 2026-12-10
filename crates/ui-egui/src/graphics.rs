@@ -124,6 +124,7 @@ impl VectorcraftApp {
             self.ime_context.end_viewport(ctx.viewport_id());
             self.canvas.texture = None;
             self.canvas.key = None;
+            self.canvas.isolation_frame = None;
         }
         self.context = tag;
     }

@@ -359,6 +359,10 @@ impl Rendered {
     /// Encode as PNG without metadata (thumbnails, screenshots, embedded rasters; exports use
     /// [`encode`]).
     pub fn to_png(&self) -> Result<Vec<u8>, String> {
+        self.to_png_with(craft_image_codecs::PngCompression::Default)
+    }
+    /// [`Self::to_png`] with the zlib effort `compression`.
+    pub fn to_png_with(&self, compression: craft_image_codecs::PngCompression) -> Result<Vec<u8>, String> {
         let img = craft_image_codecs::Image::from_raw(
             self.width,
             self.height,
@@ -367,8 +371,8 @@ impl Rendered {
             self.to_straight(),
         )
         .map_err(|e| format!("PNG encoding failed: {e}"))?;
-        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-            .map_err(|e| format!("PNG encoding failed: {e}"))
+        let options = craft_image_codecs::EncodeOptions { png_compression: compression, ..Default::default() };
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).map_err(|e| format!("PNG encoding failed: {e}"))
     }
     /// Each pixel's grey level and alpha: the Rec. 709 luma of its straight colour, with `bilevel`
     /// black below 128 and white from there up. A clear pixel is white: no ink where a fill

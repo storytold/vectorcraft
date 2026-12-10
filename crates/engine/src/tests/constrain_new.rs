@@ -147,8 +147,10 @@ fn constrain_angle_turns_the_base_orientation_of_polygons_and_stars() {
     assert_eq!(path(&s, flat_star).subpaths[0].anchors[0].p, Point::new(100.0, 50.0));
     let id = draw(&mut s, "star", 90.0);
     assert_eq!(path(&s, id).subpaths[0].anchors[0].p, Point::new(50.0, 100.0));
-    // Without Shift the drag turns them, whatever the preference.
+    // Without Shift the drag turns them, whatever the preference. Nothing selected: the star drawn
+    // last shows its center point at (100, 100), where the press would grab it (#5477).
     set_angle(&mut s, 30.0);
+    s.execute("select.none", &json!({})).unwrap();
     s.select_tool("polygon", ViewInfo::default()).unwrap();
     gesture(&mut s, Mods::default(), &[(Down, 100.0, 100.0), (Drag, 150.0, 100.0), (Up, 150.0, 100.0)]);
     assert!(close(polygon_turn(&s, last_id(&s)), -90.0), "the drag points the polygon right");
