@@ -231,6 +231,110 @@ fn a_move_grabbed_by_an_anchor_lands_it_on_another_anchor() {
     assert!((200.0 + x - 350.3).abs() < 1e-9 && (200.0 + y - 250.0).abs() < 1e-9, "the corner lands at ({}, {})", 200.0 + x, 200.0 + y);
 }
 
+/// #11235: a group or a compound path grabbed by the anchor of a path inside it, and dropped near
+/// another object's anchor, lands that anchor exactly on it, as a single path does (#955). The
+/// anchor grabbed, (200, 200), is not a corner of the container's bounds.
+#[test]
+fn a_group_or_compound_grabbed_by_a_members_anchor_lands_it_on_another_anchor() {
+    use vectorcraft_doc::{Appearance, Node};
+    for compound in [false, true] {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let (whole, a, b, tri) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let square = |id, r| std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art()));
+        let members = vec![square(a, Rect::new(100.0, 100.0, 200.0, 200.0)), square(b, Rect::new(150.0, 50.0, 260.0, 120.0))];
+        let mut container =
+            if compound { Node::new(whole, NodeKind::Compound { children: members, rule: Default::default() }) } else { Node::group(whole, members) };
+        container.appearance = Appearance::default_art().into();
+        d.insert(Some(l), 0, container).unwrap();
+        let pts = [Point::new(350.3, 250.0), Point::new(300.0, 320.0), Point::new(420.0, 330.0)];
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
+        d.insert(Some(l), 1, Node::path(tri, path, Appearance::default_art())).unwrap();
+        let (none, mut picked, p) = (Selection::default(), Selection::default(), paint());
+        picked.add(whole);
+        let before = cx(&d, &none, &p);
+        assert_eq!(SelectionTool::hover_point(&before, Point::new(199.0, 199.0)), Some((Point::new(200.0, 200.0), "anchor")), "compound {compound}");
+        let mut t = SelectionTool::default();
+        t.pointer(&before, &ev(PointerKind::Move, 199.0, 199.0));
+        t.pointer(&before, &ev(PointerKind::Down, 199.0, 199.0));
+        let acts = t.pointer(&cx(&d, &picked, &p), &ev(PointerKind::Drag, 350.0, 249.8));
+        let Some(Action::Preview(_, v)) = acts.iter().find(|a| matches!(a, Action::Preview(..))) else { panic!("compound {compound}: {acts:?}") };
+        let (x, y) = (v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap());
+        let corner = Point::new(200.0 + x, 200.0 + y);
+        assert!(corner.distance(Point::new(350.3, 250.0)) < 1e-9, "compound {compound}: the anchor lands at {corner:?}");
+    }
+}
+
+/// #11235: the anchor nearest the pointer is found in a path nested in groups, but not in a hidden
+/// path or a guide, and the search looks at no more anchors than its budget allows.
+#[test]
+fn the_anchor_near_a_press_comes_from_nested_visible_paths_within_a_budget() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let square = |d: &mut Document, r| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+    let mut hidden = square(&mut d, Rect::new(299.0, 299.0, 310.0, 310.0));
+    hidden.visible = false;
+    let mut guide = square(&mut d, Rect::new(299.5, 299.5, 310.0, 310.0));
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let far = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let near = square(&mut d, Rect::new(298.0, 298.0, 400.0, 400.0));
+    let inner = Node::group(d.alloc_id(), vec![Arc::new(near)]);
+    let g = Node::group(d.alloc_id(), vec![Arc::new(far), Arc::new(hidden), Arc::new(guide), Arc::new(inner)]);
+    let p = Point::new(300.0, 300.0);
+    let mut budget = 100;
+    assert_eq!(anchor_near(&g, p, 5.0, &mut budget, None), Some(Point::new(298.0, 298.0)));
+    // The two visible rectangles' 8 anchors; the hidden one and the guide are not looked at.
+    assert_eq!(budget, 92);
+    // With room for the first rectangle's anchors only, the nested one is not reached.
+    let mut budget = 4;
+    assert_eq!(anchor_near(&g, p, 5.0, &mut budget, None), None);
+    assert_eq!(budget, 0);
+}
+
+/// #11235: a press on a group's path that has more anchors than half the search budget, all far
+/// from the press, still finds the anchor of a later path in the group: the path hit is searched
+/// once, not again with the rest of the group.
+#[test]
+fn the_anchor_search_does_not_search_the_hit_path_twice() {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(600.0, 600.0);
+    let l = d.layers[0].id;
+    let c = Point::new(300.0, 300.0);
+    let n = ANCHOR_BUDGET * 3 / 4;
+    let ring: Vec<Point> = (0..n)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / n as f64;
+            Point::new(c.x + 100.0 * a.cos(), c.y + 100.0 * a.sin())
+        })
+        .collect();
+    let many = Node::path(d.alloc_id(), craft_geom::PathData::single(craft_geom::SubPath::polyline(&ring, true)), Appearance::default_art());
+    let near = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(304.0, 304.0, 380.0, 380.0)), Appearance::default_art());
+    let g = Node::group(d.alloc_id(), vec![std::sync::Arc::new(many), std::sync::Arc::new(near)]);
+    d.insert(Some(l), 0, g).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    assert_eq!(SelectionTool::hover_point(&cx(&d, &s, &p), c), Some((Point::new(304.0, 304.0), "anchor")));
+}
+
+/// #11235: while a mask is edited, a press on a selected Shaper original shape over the art the
+/// group shows grabs that shape by its own anchor, not by an anchor of the art shown.
+#[test]
+fn a_selected_shaper_source_is_grabbed_by_its_own_anchor() {
+    let (mut d, _, sources, _) = doc_with_shaper_group();
+    let rect = d.layers[0].children().unwrap()[0].id;
+    let layer = d.layers[0].id;
+    d.mask_edit = Some(vectorcraft_doc::MaskEdit { object: rect, layer });
+    let ids: Vec<NodeId> = d.node(sources).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([ids[1]]);
+    let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
+    // (100, 300) is a corner of the art shown; the selected shape's corners are at x 50 and 150.
+    assert_eq!(SelectionTool::hover_point(&c, Point::new(99.0, 301.0)), None);
+    assert_eq!(SelectionTool::hover_point(&c, Point::new(149.0, 301.0)), Some((Point::new(150.0, 300.0), "anchor")));
+}
+
 /// A document with the rectangle of [`doc_with_rect`] (100..200 square) and a straight path from
 /// `a` to `b` for each pair, and the rectangle's id.
 fn doc_with_rect_and_lines(lines: &[(Point, Point)]) -> (vectorcraft_doc::Document, NodeId) {
@@ -1147,6 +1251,62 @@ fn a_move_snaps_the_grabbed_point_to_a_ruler_guide_with_smart_guides_on() {
     assert!((dx(&c, 172.0) - 23.4).abs() < 1e-9, "onto the guide");
     assert_eq!(dx(&c, 165.0), 15.0, "out of reach");
     assert_eq!(dx(&ToolContext { snap_to_point: false, ..cx(&d, &s, &p) }, 172.0), 22.0);
+}
+
+/// A drag of the Selection tool to (172, 150) with `m` held: how far the move goes across, and
+/// whether it shows any snapping guide.
+fn moved_across(t: &mut SelectionTool, c: &ToolContext, m: Mods) -> (f64, bool) {
+    let a = t.pointer(c, &ev(PointerKind::Drag, 172.0, 150.0).with_mods(m));
+    let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+    (v["matrix"][4].as_f64().unwrap(), !t.guides.is_empty())
+}
+
+/// #1745: Cmd/Ctrl pressed during a move suspends snapping while it is down. The grabbed point
+/// passes the ruler guide by, lands on it again once Cmd/Ctrl is let go, and passes it by again
+/// when Cmd/Ctrl is pressed once more.
+#[test]
+fn cmd_pressed_during_a_move_suspends_snapping() {
+    let (mut d, id) = doc_with_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 173.4));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+    assert_eq!(moved_across(&mut t, &c, cmd), (22.0, false));
+    let (x, guided) = moved_across(&mut t, &c, Mods::default());
+    assert!((x - 23.4).abs() < 1e-9 && guided, "onto the guide: {x}");
+    assert_eq!(moved_across(&mut t, &c, cmd), (22.0, false));
+}
+
+/// #1745: a Cmd/Ctrl already down at the press does not suspend snapping: neither one held for
+/// the press itself nor one that lent the tool for the gesture (`lentByCmd`), whose press comes
+/// without it. Once that Cmd/Ctrl is let go, pressing it again suspends snapping.
+#[test]
+fn cmd_held_since_the_press_keeps_a_move_snapping() {
+    let (mut d, id) = doc_with_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 173.4));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    for lent in [false, true] {
+        let mut t = SelectionTool::default();
+        let press = if lent {
+            t.set_option("lentByCmd", &json!(true));
+            Mods::default()
+        } else {
+            cmd
+        };
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0).with_mods(press));
+        let (x, guided) = moved_across(&mut t, &c, cmd);
+        assert!((x - 23.4).abs() < 1e-9 && guided, "lent: {lent}: onto the guide: {x}");
+        moved_across(&mut t, &c, Mods::default());
+        assert_eq!(moved_across(&mut t, &c, cmd), (22.0, false), "lent: {lent}");
+    }
 }
 
 /// #4312: a Shift move keeps to its line while its edges and centre land on a ruler guide, as a
@@ -2243,8 +2403,9 @@ fn handle_drag_lands_what_it_moves_on_the_grid() {
     // The bottom-right corner, dragged to (213, 204), lands on (216, 207).
     let r = drag((200.0, 200.0), (213.0, 204.0), none);
     assert!(near(r, Rect::new(100.0, 100.0, 216.0, 207.0)), "{r:?}");
-    // Shift: the corner, at (213, 213) in proportion, lands on (216, 216), still square.
-    let r = drag((200.0, 200.0), (213.0, 204.0), Mods { shift: true, ..none });
+    // Shift: the corner, at (212, 212) on its diagonal nearest the pointer, lands on (216, 216),
+    // still square.
+    let r = drag((200.0, 200.0), (213.0, 211.0), Mods { shift: true, ..none });
     assert!(near(r, Rect::new(100.0, 100.0, 216.0, 216.0)), "{r:?}");
     // Alt: the right side lands on 216 and the left side mirrors it about the center.
     let r = drag((200.0, 150.0), (213.0, 150.0), Mods { alt: true, ..none });
@@ -2344,6 +2505,28 @@ fn handle_drag_snaps_to_anchors_and_ruler_guides_with_snap_to_point() {
     // Smart Guides on: the ruler guide, 2.5 px away, pulls the side too.
     let r = drag(&cx(&d, &s, &p), (200.0, 150.0), (233.0, 150.0));
     assert!(near(r, Rect::new(100.0, 100.0, 230.5, 200.0)), "{r:?}");
+}
+
+/// #1745: Cmd/Ctrl pressed during a handle drag suspends its snapping while it is down, as for a
+/// move; one that lent the tool for the gesture does not.
+#[test]
+fn cmd_pressed_during_a_handle_drag_suspends_snapping() {
+    let (mut d, id) = doc_with_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 230.5));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let right = |t: &mut SelectionTool, m: Mods| scaled(&t.pointer(&c, &ev(PointerKind::Drag, 232.0, 150.0).with_mods(m))).x1;
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, 200.0, 150.0));
+    assert!((right(&mut t, cmd) - 232.0).abs() < 1e-9, "follows the pointer");
+    assert!((right(&mut t, Mods::default()) - 230.5).abs() < 1e-9, "onto the guide");
+    let mut t = SelectionTool::default();
+    t.set_option("lentByCmd", &json!(true));
+    t.pointer(&c, &ev(PointerKind::Down, 200.0, 150.0));
+    assert!((right(&mut t, cmd) - 230.5).abs() < 1e-9, "a lent tool's Cmd/Ctrl keeps snapping");
 }
 
 /// Smart Guides › Measurement Labels, Transform Tools and Snapping Tolerance (#394): the
