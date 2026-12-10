@@ -61,8 +61,10 @@ fn opted_into_tiling_frame(backend: Backend, desktop: &Desktop, read_env: impl F
         if let Some(family) = env(app.caption_style_var(), shared.caption_style_var()).as_deref().and_then(CaptionFamily::parse) {
             captions.family = family;
         }
-        if let Some(layout) =
-            env(app.caption_layout_var(), shared.caption_layout_var()).as_deref().map(Layout::parse).filter(|l| !l.left.is_empty() || !l.right.is_empty())
+        if let Some(layout) = env(app.caption_layout_var(), shared.caption_layout_var())
+            .as_deref()
+            .map(Layout::parse)
+            .filter(|l| !l.left.is_empty() || !l.right.is_empty())
         {
             captions.layout = layout;
         }
