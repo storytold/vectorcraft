@@ -322,6 +322,42 @@ impl TypeState {
         }
     }
 
+    /// Set the font, encoding and size from `/name size Tf` or `/name size ascent descent Tf`.
+    fn set_font(&mut self, vals: &[V]) {
+        let Some(at) = vals.iter().position(|v| matches!(v, V::Name(_))) else { return };
+        if let Some(V::Name(name)) = vals.get(at) {
+            self.font = Some(name.clone());
+            let full =
+                self.fonts.iter().find(|(new, _)| new == name).map_or_else(|| name.trim_start_matches('_').to_string(), |(_, old)| old.clone());
+            // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
+            // can't be; a `TZ` without pairs only names the font.
+            let reencoded = self.paired_fonts.contains(name);
+            // Legacy saves also declare unpaired fonts. Only a TZ that turns off the
+            // default encoding identifies the plain Chinese font's own bytes.
+            let own_encoding = !reencoded && self.font_encodings.iter().any(|(font, _, uses_default)| font == name && !uses_default);
+            let (name, cmap, multibyte) = match composite_font(&full).filter(|_| !reencoded) {
+                Some((base, cmap)) => (base, self.cmap_codes(cmap), None),
+                None if own_encoding => (full.as_str(), None, chinese_font_encoding(&full)),
+                None => (full.as_str(), None, None),
+            };
+            self.cmap = cmap;
+            self.multibyte = multibyte;
+            // The installed face of that PostScript name, as type from a text document
+            // takes it; else the name split into a family and style.
+            let text = super::super::super::text::named_font(name, None, None);
+            let (family, style, version) = text.unwrap_or_else(|| {
+                let (family, style) = super::super::super::text::family_style(name);
+                (family, style, None)
+            });
+            self.style.font_family = family;
+            self.style.font_style = style;
+            self.style.font_version = version;
+        }
+        if let Some(size) = vals.get(at + 1).and_then(V::num).filter(|s| s.is_finite() && *s > 0.0) {
+            self.style.size = size.min(MAX_SIZE);
+        }
+    }
+
     /// A string's bytes, in the current font.
     fn decode(&self, bytes: &[u8]) -> String {
         if let Some(cmap) = &self.cmap {
@@ -579,41 +615,7 @@ impl Reader<'_> {
                     st.render = v as i64;
                 }
             }
-            "Tf" => {
-                // `/name size Tf`, or `/name size ascent descent Tf`.
-                let Some(at) = vals.iter().position(|v| matches!(v, V::Name(_))) else { return };
-                if let Some(V::Name(name)) = vals.get(at) {
-                    st.font = Some(name.clone());
-                    let full =
-                        st.fonts.iter().find(|(new, _)| new == name).map_or_else(|| name.trim_start_matches('_').to_string(), |(_, old)| old.clone());
-                    // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
-                    // can't be; a `TZ` without pairs only names the font.
-                    let reencoded = st.paired_fonts.contains(name);
-                    // Legacy saves also declare unpaired fonts. Only a TZ that turns off the
-                    // default encoding identifies the plain Chinese font's own bytes.
-                    let own_encoding = !reencoded && st.font_encodings.iter().any(|(font, _, uses_default)| font == name && !uses_default);
-                    let (name, cmap, multibyte) = match composite_font(&full).filter(|_| !reencoded) {
-                        Some((base, cmap)) => (base, st.cmap_codes(cmap), None),
-                        None if own_encoding => (full.as_str(), None, chinese_font_encoding(&full)),
-                        None => (full.as_str(), None, None),
-                    };
-                    st.cmap = cmap;
-                    st.multibyte = multibyte;
-                    // The installed face of that PostScript name, as type from a text document
-                    // takes it; else the name split into a family and style.
-                    let text = super::super::super::text::named_font(name, None, None);
-                    let (family, style, version) = text.unwrap_or_else(|| {
-                        let (family, style) = super::super::super::text::family_style(name);
-                        (family, style, None)
-                    });
-                    st.style.font_family = family;
-                    st.style.font_style = style;
-                    st.style.font_version = version;
-                }
-                if let Some(size) = vals.get(at + 1).and_then(V::num).filter(|s| s.is_finite() && *s > 0.0) {
-                    st.style.size = size.min(MAX_SIZE);
-                }
-            }
+            "Tf" => st.set_font(vals),
             "Ts" => {
                 if let Some(v) = n0 {
                     st.style.baseline_shift = v.clamp(-MAX_SIZE, MAX_SIZE);
