@@ -59,3 +59,4 @@ pub fn plugin_menu() -> Vec<Node> {
         Sep,
     ]
 }
+// CI timing probe for #11508 (not for merge).
