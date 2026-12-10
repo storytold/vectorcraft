@@ -11867,7 +11867,9 @@ selected the key clears the selected objects as usual (`edit.clear`). The Puppet
 same way. With the Width tool, `press_key` Escape deselects the selected width points (`handledBy: "tool"`) and
 leaves the document and its undo history as they were.
 A compound path's stroke is the compound's: width point commands given one of its members edit the compound's
-profile, which runs along every subpath (the Width tool shows each subpath's points).
+profile, which runs along every subpath (the Width tool shows each subpath's points). An Alt+Shift-click
+(`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
+stroke's current width in one undo step without opening Width Point Edit.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn
@@ -12079,7 +12081,9 @@ require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
 kept in the preferences by `file.newPresets.save` and removed by `file.newPresets.delete`). A listed preset can be
 passed straight back to `file.new`. Print presets and sizes without `units` start in `unitsGeneral`; screen presets
-(mobile, web, video, social) in Pixels. `file.new` and `artboard.new` take the same artboard sizes: each side more than 0
+(mobile, web, video, social) in Pixels. Print lists `B4 (ISO)` (250 × 353 mm), `B5 (ISO)` (176 × 250 mm), `B4 (JIS)`
+(257 × 364 mm) and `B5 (JIS)` (182 × 257 mm); `preset: "B4"` and `"B5"` still name the ISO sizes, unless a saved preset
+has that name. `file.new` and `artboard.new` take the same artboard sizes: each side more than 0
 and at most 3,999,856 pt (the 4,000,000 pt the canvas reaches from the origin, less a 72 pt bleed on both sides). A side outside that range is
 refused with `width and height must be more than 0 and at most 3999856 pt`, followed by the limit in the document's
 units in parentheses when they are not points, such as `(1411.0603 m)`, and no document or artboard is made.
@@ -13139,7 +13143,7 @@ Windows app it also offers an enhanced metafile (EMF), the format Windows office
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it
 embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`
-(`copyAsSvg`), `application/pdf` (`copyAsPdf`), `image/emf` (where the system clipboard carries enhanced
+(`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default), `image/emf` (where the system clipboard carries enhanced
 metafiles: the Windows app) and `image/png` (always; PDF, EMF and PNG need objects with an area). For a caller with
 read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
 `clipboard.exportSvg` would refuse the SVG. The SVG's `width` and `height` are written in the units of the document
@@ -17990,6 +17994,15 @@ outline.
 ```json
 {"name":"run_command","arguments":{"command":"shapeBuilder.copyRegion","params":{"point":[50,70],"gap":3}}}
 ```
+
+The Select by Path tool (`selectByPath`, in the Lasso tool's group) selects objects crossed by a freehand trail: a drag
+selects every object it touches (`select.set`), a click selects the front-most object under the pointer, `mods.shift`
+toggles (`select.toggle`), `mods.alt` removes (`select.remove`), `mods.alt` with `mods.shift` adds (`select.add`), and
+Escape cancels the drag. Select by Path Tool Options (`tool.options {tool: "selectByPath"}`, double-clicking the tool,
+or pressing Enter while it is active; dialog `selectByPathOptions`), `tool.setOption {tool: "selectByPath", values}` and
+the Control bar's Ignore Fill Areas checkbox set `ignoreFillAreas` (off by default, saved with the preferences): when on,
+drags and clicks hit outlines and painted strokes and ignore filled interiors (non-boolean values return an error and
+change nothing).
 
 ## Perspective grid
 

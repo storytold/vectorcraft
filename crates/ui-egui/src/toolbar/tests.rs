@@ -200,6 +200,63 @@ fn tools_open_their_options() {
     }
 }
 
+#[test]
+fn select_by_path_opens_options_dialog_on_options_and_enter_and_has_help_bar_hint() {
+    let mut app = app_with(600, 400);
+    let ctx = crate::testing::ui_context();
+    settled(&mut app, &ctx, 0.1, 400.0);
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+    assert_eq!(
+        app.session.tool_options_of(vectorcraft_tools::select_by_path::ID)[vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS],
+        json!(false)
+    );
+
+    let opened = open_options(&mut app, vectorcraft_tools::select_by_path::ID).unwrap();
+    assert_eq!(opened["dialog"], json!(crate::dialogs::select_by_path_options::KIND));
+    assert_eq!(
+        app.dialogs().unwrap().with(|h| h.open_dialogs().last().and_then(|d| d.key.clone())),
+        Some(crate::dialogs::select_by_path_options::KIND.to_string())
+    );
+
+    // Closing the dialog and pressing Enter while Select by Path Tool is active opens it again.
+    let id = app.dialogs().unwrap().with(|h| h.open_dialogs().last().map(|d| d.id)).unwrap();
+    app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, id));
+    settled(&mut app, &ctx, 0.3, 400.0);
+    assert!(app.dialogs().unwrap().with(|h| h.open_dialogs().is_empty()), "closing the dialog clears it");
+    let view = app.view_info();
+    assert!(crate::canvas::tool_enter(&mut app, Mods::default(), view));
+    assert_eq!(
+        app.dialogs().unwrap().with(|h| h.open_dialogs().last().and_then(|d| d.key.clone())),
+        Some(crate::dialogs::select_by_path_options::KIND.to_string()),
+        "Enter while Select by Path Tool is active opens its options dialog"
+    );
+
+    // Toggling the option via tool.setOption updates the tool's option and persists across tool switches.
+    app.run(
+        "tool.setOption",
+        json!({ "tool": vectorcraft_tools::select_by_path::ID, "key": vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS, "value": true }),
+    )
+    .unwrap();
+    app.select_tool("selection");
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+    assert_eq!(
+        app.session.tool_options_of(vectorcraft_tools::select_by_path::ID)[vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS],
+        json!(true),
+        "ignoreFillAreas persists across tool switches"
+    );
+
+    let hint: String = crate::chrome::tool_hint(vectorcraft_tools::select_by_path::ID, false).unwrap().into_iter().map(|(s, _)| s).collect();
+    assert!(
+        hint.starts_with("Drag across objects to select")
+            && hint.contains("Click to select one")
+            && hint.contains("Shift+Drag to toggle")
+            && hint.contains("Alt+Drag to remove")
+            && hint.contains("Alt+Shift+Drag to add")
+            && hint.ends_with("Escape cancels"),
+        "{hint}"
+    );
+}
+
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.
 #[test]
 fn type_on_a_path_tools_open_options_for_the_selected_type_on_a_path() {
@@ -972,6 +1029,153 @@ fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
             assert!(glyph + 2.0 * gap <= side + 0.01, "scale {scale}: a {glyph}-point glyph and {gap}-point gaps fit the {what} {r:?}");
         }
     }
+}
+
+/// The shapes a frame painted inside `button`, leaving out its own fill and edge, which span it.
+fn painted_in(shapes: &[egui::Shape], button: egui::Rect) -> Vec<&egui::Shape> {
+    shapes
+        .iter()
+        .filter(|shape| {
+            let b = shape.visual_bounding_rect();
+            b.is_positive() && button.expand(0.01).contains_rect(b) && !(b.width() > button.width() * 0.9 && b.height() > button.height() * 0.9)
+        })
+        .collect()
+}
+
+/// The square a button's glyph is painted in: the largest shape painted inside it.
+fn glyph_square(shapes: &[egui::Shape], button: egui::Rect) -> egui::Rect {
+    painted_in(shapes, button)
+        .into_iter()
+        .map(egui::Shape::visual_bounding_rect)
+        .max_by(|a, b| a.area().total_cmp(&b.area()))
+        .unwrap_or_else(|| panic!("a glyph is painted in {button:?}"))
+}
+
+/// Whether `glyph` is `side` points square.
+fn square_of(glyph: egui::Rect, side: f32) -> bool {
+    (glyph.width() - side).abs() < 0.01 && (glyph.height() - side).abs() < 0.01
+}
+
+/// One column of tools in a window tall enough for all of them at UI scale `scale`: the screen-reader nodes and the
+/// painted shapes of a settled frame.
+fn one_column_frame(scale: f32) -> (Vec<Node>, Vec<egui::Shape>) {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.session.prefs.ui_scaling = f64::from(scale);
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let height = 2000.0;
+    let nodes = settled(&mut app, &ctx, 0.0, height);
+    assert_eq!(ctx.zoom_factor(), scale, "the frames run at UI scale {scale}");
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, height)));
+    let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(0.3), screen_rect, ..Default::default() });
+    (nodes, crate::tests_labels::flat_painted_shapes(&out.shapes))
+}
+
+/// The tool buttons draw their glyphs 18 points square (18 pixels at UI scale 1, 36 at 2), centered in the 28-point
+/// button, while the icon column's glyphs stay 20 points square and Fill and Stroke keeps its 28 by 41 points.
+#[test]
+fn tool_glyphs_draw_18_points_square_in_their_buttons() {
+    for scale in [1.0_f32, 2.0] {
+        let (nodes, shapes) = one_column_frame(scale);
+        for tool in ["selection", "rectangle", "pen", "type"] {
+            let button = tool_rect(&nodes, tool);
+            assert!(square_of(button, 28.0), "scale {scale}: {tool}'s button {button:?}");
+            let glyph = glyph_square(&shapes, button);
+            assert!(square_of(glyph, 18.0), "scale {scale}: {tool}'s glyph {glyph:?}");
+            let pixels = glyph.width() * scale;
+            assert!((pixels - 18.0 * scale).abs() < 0.01, "scale {scale}: {tool}'s glyph covers {pixels} pixels");
+            let (left, right) = (glyph.left() - button.left(), button.right() - glyph.right());
+            let (top, bottom) = (glyph.top() - button.top(), button.bottom() - glyph.bottom());
+            assert!((left - right).abs() < 0.01 && (top - bottom).abs() < 0.01, "scale {scale}: {tool}'s glyph {glyph:?} centered in {button:?}");
+        }
+        let swatches = tl!("Swatches").to_string();
+        let cell = nodes
+            .iter()
+            .find(|n| n.role() == Role::Button && n.label() == Some(swatches.as_str()))
+            .and_then(bounds)
+            .expect("the icon column draws Swatches");
+        let glyph = glyph_square(&shapes, cell);
+        assert!(square_of(glyph, 20.0), "scale {scale}: the icon column's glyph {glyph:?}");
+        let proxy = named_rect(&nodes, "Fill and Stroke");
+        assert!((proxy.width() - 28.0).abs() < 0.01 && (proxy.height() - 41.0).abs() < 0.01, "scale {scale}: Fill and Stroke {proxy:?}");
+    }
+}
+
+/// The points that outline a painted shape: a path's points, or a mesh's visible vertices (its feathered edge's
+/// transparent ones left out).
+fn outline(shape: &egui::Shape) -> Vec<Pos2> {
+    match shape {
+        egui::Shape::Path(path) => path.points.clone(),
+        egui::Shape::Mesh(mesh) => mesh.vertices.iter().filter(|v| v.color.a() > 0).map(|v| v.pos).collect(),
+        other => panic!("an outline of {other:?}"),
+    }
+}
+
+/// The corner triangle of a tool group's button stays clear of the glyph: its long edge lies beyond the glyph square's
+/// bottom end corner, at UI scales 1 and 2.
+#[test]
+fn tool_group_triangles_clear_the_glyphs() {
+    for scale in [1.0_f32, 2.0] {
+        let (nodes, shapes) = one_column_frame(scale);
+        for tool in ["rectangle", "pen", "type"] {
+            let button = tool_rect(&nodes, tool);
+            let glyph = glyph_square(&shapes, button);
+            let triangle = painted_in(&shapes, button)
+                .into_iter()
+                .find(|shape| shape.visual_bounding_rect().min.x > button.center().x && shape.visual_bounding_rect().min.y > button.center().y)
+                .unwrap_or_else(|| panic!("scale {scale}: {tool}'s button paints its group's triangle"));
+            let edge = outline(triangle).iter().map(|p| p.x + p.y).fold(f32::INFINITY, f32::min);
+            let corner = glyph.right() + glyph.bottom();
+            assert!(edge > corner, "scale {scale}: {tool}'s triangle edge at x + y = {edge} clears its glyph {glyph:?} (corner at {corner})");
+        }
+    }
+}
+
+/// An icon button inside the rail's scope draws the rail's glyph through the ribbon place, and one in the controls under
+/// the tools keeps the standard place and the full `size.icon.lg` glyph. Fails if the ribbon look stops reaching the
+/// rail's buttons.
+#[test]
+fn rail_scope_sets_the_ribbon_glyph_and_the_footer_puts_back_the_standard_place() {
+    use craft::theme::Size;
+    use craft::ui::runtime::env::RootEnv;
+    use craft::ui::testing::Fixture;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    type Seen = (ControlPlace, u8, egui::Rect, ControlPlace, RibbonLook, egui::Rect, f32);
+    let seen: Rc<Cell<Option<Seen>>> = Rc::new(Cell::new(None));
+    let seen_in = Rc::clone(&seen);
+    let mut fixture = Fixture::new(move |ui| {
+        let lg = Env::of(ui).tokens.tokens().size.icon.lg;
+        let found = with_rail_glyph(ui, |ui| {
+            let place = Env::of(ui).get::<ControlPlace>();
+            let small = Env::of(ui).get::<RibbonLook>().small;
+            let rail = IconButton::new(IconId::new("more")).label("Rail").show(ui).response.rect;
+            let (footer_place, footer_look, footer) = with_standard_place(ui, |ui| {
+                let (place, look) = (Env::of(ui).get::<ControlPlace>(), Env::of(ui).get::<RibbonLook>());
+                (place, look, IconButton::new(IconId::new("more")).label("Footer").show(ui).response.rect)
+            });
+            (place, small, rail, footer_place, footer_look, footer)
+        });
+        let (place, small, rail, footer_place, footer_look, footer) = found;
+        seen_in.set(Some((place, small, rail, footer_place, footer_look, footer, lg)));
+    });
+    let mut root = RootEnv::new().density(Size::Compact);
+    root.sizes = crate::theme::app_sizes();
+    fixture.root(root).record_paint();
+    fixture.frame(vec![]);
+    let (place, small, rail, footer_place, footer_look, footer, lg) = seen.get().expect("the fixture drew a frame");
+    assert_eq!(place, ControlPlace::Ribbon, "the rail's scope is a ribbon place");
+    assert_eq!(f32::from(small), lg - 2.0, "the rail's glyph is two points under size.icon.lg ({lg})");
+    assert_eq!(footer_place, ControlPlace::Standard, "the controls under the tools are in the standard place");
+    assert_eq!(footer_look, RibbonLook::default(), "the controls under the tools have no ribbon look");
+    let mut paint = fixture.take_paint().expect("the fixture recorded its paint");
+    // The test reads the shapes; no renderer applies the textures.
+    paint.textures_delta.clear();
+    let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes);
+    let rail_glyph = glyph_square(&shapes, rail);
+    assert!(square_of(rail_glyph, lg - 2.0), "the rail's icon button draws a {} glyph: {rail_glyph:?}", lg - 2.0);
+    let footer_glyph = glyph_square(&shapes, footer);
+    assert!(!square_of(footer_glyph, lg - 2.0), "the footer's icon button keeps its own glyph: {footer_glyph:?}");
 }
 
 /// The textures the frames of one test uploaded, kept as their pixels are now: a full upload replaces a texture, a

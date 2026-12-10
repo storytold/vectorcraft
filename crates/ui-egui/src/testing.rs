@@ -228,3 +228,46 @@ pub(crate) fn fixture_input(app: &mut crate::VectorcraftApp, fixture: &mut craft
         fixture.host(host);
     }
 }
+
+/// A 100 × 100 pt document with two stacks of colorized images on one pixel grid each, covering
+/// the page over a gray band: red and blue images 400 pixels square, and over them yellow and cyan
+/// ones 200 pixels square, each black on alternate pixels of a checkerboard, so each stack's two
+/// images share every pixel. Drawn shrunk with both stacks made, the page is half yellow, half cyan.
+pub(crate) fn two_stacks() -> vectorcraft_doc::Document {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Node, NodeKind};
+    let mut d = Document::new(100.0, 100.0);
+    let layer = Some(d.layers[0].id);
+    let band = Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.5, 0.5, 0.5)), Paint::None, 0.0),
+    );
+    d.insert(layer, 0, band).unwrap();
+    let images = [
+        (400, Color::rgb(0.9, 0.1, 0.2), 0),
+        (400, Color::rgb(0.1, 0.2, 0.9), 1),
+        (200, Color::rgb(1.0, 1.0, 0.0), 0),
+        (200, Color::rgb(0.0, 1.0, 1.0), 1),
+    ];
+    for (i, (size, color, parity)) in images.into_iter().enumerate() {
+        let gray = image::GrayImage::from_fn(size, size, |x, y| image::Luma([if (x + y) % 2 == parity { 0 } else { 255 }]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        gray.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let key = format!("stacked{i}");
+        d.images.insert(key.clone(), ImageBlob::new("image/png", png.into_inner()));
+        let im = ImageObject {
+            key,
+            width: size,
+            height: size,
+            xf: craft_geom::Affine::scale(100.0 / f64::from(size)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(color)));
+        d.insert(layer, i + 1, n).unwrap();
+    }
+    d
+}
