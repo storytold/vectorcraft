@@ -34,6 +34,7 @@ impl<'a> Exporter<'a> {
             symbols: doc.symbol_boxes().quick().with_brush_art(),
             warnings: vec![],
             images: HashMap::new(),
+            separated_images: Default::default(),
             image_left_out: None,
             piece_image: None,
             warp_size: None,

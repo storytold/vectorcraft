@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use craft_geom::Vec2;
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
+use super::images::{PieceImage, RasterDraw, shown_raster};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
@@ -403,14 +404,37 @@ impl Exporter<'_> {
         let container = n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
         // Whether this container's children knock each other out (a knockout group is written as a group).
         let knockout = n.knocks_out(self.knockout);
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
+        let doc = self.doc;
+        let shown = match &n.kind {
+            NodeKind::Image(im) => Some(shown_raster(doc, n, im)),
+            _ => None,
+        };
+        let expanded = n.is_distorted_image().then(|| vectorcraft_effects::expand_live_deep(Some(doc), n));
+        let source = shown.as_ref().and_then(|im| doc.image_blob(im));
+        let colorize = n.extras().colorize.as_deref()
+            .filter(|p| matches!(p, Paint::Solid { .. }) && source.is_none_or(vectorcraft_doc::ImageBlob::takes_colorize));
+        let piece = self
+            .piece_image
+            .as_ref()
+            .filter(|p| self.image_left_out.is_none() && p.node == n.id && source.is_some_and(|b| std::sync::Arc::ptr_eq(&p.source, &b.bytes)))
+            .map(|p| p.draw.clone());
+        let separated = match (&piece, &shown, &expanded, colorize) {
+            (Some(RasterDraw::Separated(im)), _, _, None) => Some(im.clone()),
+            (None, Some(im), Some(g), None) => self.prepare_distorted_separated(n, im, g),
+            (None, Some(im), None, None) => self.prepare_separated(im, n.blend, n.extras().pixelated),
+            _ => None,
+        };
+        if shown.is_some() && vectorcraft_doc::cancel::is_cancelled() {
+            return;
+        }
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         let (mut pushes, isolated_children) = transparency(s, n, page, container, knockout);
-        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
-        // A distorted image's art, when its masked image needs the size its pieces share.
-        let mut expanded = None;
         let alpha = match (&n.kind, mask) {
             // The mask's image shares the pixel grid only when it has the same corners (or none).
-            (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => self.node_masked_image(n, im, m, &mut expanded),
+            (NodeKind::Image(im), Some(m)) if separated.is_none() && n.image_quad() == m.art.image_quad() => {
+                self.node_masked_image(n, im, m, expanded.as_ref())
+            }
             _ => None,
         };
         if let Some(m) = mask
@@ -463,9 +487,8 @@ impl Exporter<'_> {
                 self.shape(s, n, &bp, *rule, page);
             }
             NodeKind::Text(t) => self.text(s, n, t, page),
-            NodeKind::Image(im) if !n.is_distorted_image() => match (n.extras().colorize.as_deref(), self.doc.shown_image(n, im)) {
-                (Some(p @ Paint::Solid { .. }), im) if self.doc.image_blob(&im).is_none_or(vectorcraft_doc::ImageBlob::takes_colorize) => {
-                    let im = &*im;
+            NodeKind::Image(_) if expanded.is_none() => match (colorize, shown.as_deref()) {
+                (Some(p), Some(im)) => {
                     if writable(s, im.xf, Rect::new(0.0, 0.0, im.width.max(1).into(), im.height.max(1).into())) {
                         self.colorized(s, n, im, p);
                     } else if self.image_left_out.is_some() {
@@ -473,11 +496,15 @@ impl Exporter<'_> {
                         self.warn(super::exporter::UNWRITABLE_IMAGE);
                     }
                 }
-                (_, im) => {
-                    // A piece of a distorted image draws the image its mask was written into.
-                    let alpha = alpha.or_else(|| self.piece_image.as_ref().filter(|(key, _)| *key == im.key).map(|(_, i)| i.clone()));
-                    self.image(s, &im, alpha, n.extras().pixelated)
+                (None, Some(im)) => {
+                    let draw = separated
+                        .map(RasterDraw::Separated)
+                        .or_else(|| alpha.map(|img| RasterDraw::Composite(Some(img))))
+                        .or(piece)
+                        .unwrap_or(RasterDraw::Composite(None));
+                    self.draw_raster(s, im, draw, n.extras().pixelated);
                 }
+                _ => {}
             },
             NodeKind::SymbolInstance { symbol, xf } => {
                 // Within the objects a frame may draw of symbol instances, as on screen: nested
@@ -533,12 +560,16 @@ impl Exporter<'_> {
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
                 let g = expanded.unwrap_or_else(|| vectorcraft_effects::expand_live_deep(Some(self.doc), n));
-                // The pieces draw the image as it is shown, under its color mask's key.
-                let piece = match (&n.kind, &alpha) {
-                    (NodeKind::Image(im), Some(img)) => Some((self.doc.shown_image(n, im).key.clone(), img.clone())),
-                    _ => None,
-                };
-                let outer = piece.map(|p| self.piece_image.replace(p));
+                // Scope the original raster decision to this image's pieces. In particular a
+                // non-Normal warp's Normal pieces must still draw the composite.
+                let outer = matches!(n.kind, NodeKind::Image(_)).then(|| {
+                    let piece = source.map(|blob| PieceImage {
+                        node: n.id,
+                        source: blob.bytes.clone(),
+                        draw: separated.map_or(RasterDraw::Composite(alpha), RasterDraw::Separated),
+                    });
+                    std::mem::replace(&mut self.piece_image, piece)
+                });
                 for c in g.children().into_iter().flatten() {
                     self.node(s, c, page, false);
                 }

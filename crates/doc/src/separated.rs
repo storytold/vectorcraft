@@ -347,7 +347,8 @@ impl ImageBlob {
 
     /// The plates of a separated image; `None` for other images, and ones whose plates can't be
     /// read. The plates of the last image read are kept for the next call (print separates one
-    /// image plate after plate).
+    /// image plate after plate). A replacement releases the cache's old reference before reading
+    /// its plates, leaving the cache empty if the read fails. Other holders keep their plates.
     pub fn separated(&self) -> Option<Arc<Separated>> {
         thread_local! {
             static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
@@ -359,6 +360,7 @@ impl ImageBlob {
         LAST.with_borrow_mut(|last| match last {
             Some((k, s)) if *k == key => Some(s.clone()),
             _ => {
+                *last = None;
                 let s = Arc::new(read_plates(&self.bytes)?);
                 *last = Some((key, s.clone()));
                 Some(s)
@@ -372,9 +374,8 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
-    let mut plates = vec![];
-    // Every plate is read: a file with more than [`MAX_PLATES`] is refused ([`Separated::fits`]),
-    // not cut short, and so is one with more than [`MAX_DIRECTORIES`] directories.
+    let mut plates: Vec<InkPlate> = vec![];
+    // Refuse files beyond the plate or directory limits rather than returning a partial image.
     let mut directories = 1usize;
     while d.more_images() {
         directories += 1;
@@ -385,6 +386,10 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
         let Some((name, cmyk)) = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().as_deref().and_then(parse_description) else {
             continue;
         };
+        // Refuse duplicates before decoding so at most four process planes are ever read.
+        if plates.iter().any(|plate| plate.name == name) {
+            return None;
+        }
         // Checked before the plate is decoded.
         if d.dimensions().ok()? != (w, h) || !matches!(d.colortype().ok()?, tiff::ColorType::Gray(8)) || !Separated::fits(w, h, plates.len() + 1) {
             return None;
@@ -449,6 +454,30 @@ mod tests {
         assert_eq!(b.spot_plates(), [("Spot Orange".to_string(), [0.0, 0.6, 1.0, 0.0])]);
         assert!(ImageBlob::cmyk_tiff(&s.composite()).unwrap().spot_plates().is_empty());
         assert!(!ImageBlob::cmyk_tiff(&s.composite()).unwrap().is_separated());
+    }
+
+    #[test]
+    fn a_failed_replacement_releases_the_previous_decoded_plates() {
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        let warm = ImageBlob::separated_tiff(&two(), None, &[]).unwrap();
+        let decoded = warm.separated().unwrap();
+        assert!(Arc::ptr_eq(&decoded, &warm.separated().unwrap()));
+        let old = Arc::downgrade(&decoded);
+        drop(decoded);
+
+        let mut out = Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut out).unwrap();
+        enc.write_image::<colortype::CMYK8>(1, 1, &[0, 0, 0, 0]).unwrap();
+        let mut img = enc.new_image::<colortype::RGB8>(1, 1).unwrap();
+        img.encoder().write_tag(tiff::tags::Tag::ImageDescription, description(&plate("Spot", [0.0; 4], &[0])).as_str()).unwrap();
+        img.write_data(&[255, 255, 255]).unwrap();
+        let replacement = ImageBlob::new("image/tiff", out.into_inner());
+        assert_eq!(replacement.spot_plates().len(), 1);
+        assert!(replacement.is_separated());
+        assert!(old.upgrade().is_some(), "LAST owns the warmed planes before replacement");
+        assert!(replacement.separated().is_none(), "a named plate must be Gray8");
+        assert!(old.upgrade().is_none(), "the failed replacement released LAST's old reference");
     }
 
     #[test]
