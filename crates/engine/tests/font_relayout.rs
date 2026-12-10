@@ -148,6 +148,54 @@ fn an_interaction_that_changed_nothing_records_no_step_after_the_fonts_change() 
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "an interaction that changed nothing records no step");
 }
 
+/// A font rescan kept by an interaction adds no undo step in either the session or its journal replay.
+/// A preview that edits the document still adds its step.
+#[test]
+fn replaying_an_interaction_with_a_font_change_keeps_the_same_undo_history() {
+    let _serial = serial();
+    for (preview, family) in [(None, "Relayout Replay Sans"), (Some(0), "Relayout Replay Still Sans"), (Some(5), "Relayout Replay Move Sans")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let id = point_type(&mut s, 40.0, family);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let fallback = text(&s, id).cached_bounds;
+        let steps = s.doc().unwrap().history.undo.len();
+        let start = s.journal.len();
+        let mut replayed = Session::new();
+        for (command, params) in s.journal.iter() {
+            replayed.replay(command, params).unwrap();
+        }
+        s.begin_interaction("Move").unwrap();
+        if let Some(dx) = preview {
+            s.preview("object.move", &json!({"dx": dx, "dy": 0})).unwrap();
+        }
+        install(&mut s, family);
+        s.commit_interaction().unwrap();
+        let live_steps = s.doc().unwrap().history.undo.len();
+        assert_eq!(live_steps, steps + usize::from(preview == Some(5)), "preview: {preview:?}");
+        let (command, params) = s.journal.get(start).expect("the commit journals the rescan");
+        assert_eq!(command, "command.batch");
+        assert_eq!(params["inside"], if preview.is_some() { json!(true) } else { json!(0) });
+        assert_eq!(params["commands"].as_array().unwrap().last().unwrap()["command"], "text.rescanFonts");
+
+        // Keep stale bounds after polling so the replayed rescan replaces the document inside the batch.
+        replayed.poll_fonts();
+        let st = replayed.doc_mut().unwrap();
+        let Some(NodeKind::Text(t)) = Arc::make_mut(&mut st.doc).node_mut(NodeId(id)).map(|n| &mut n.kind) else {
+            panic!("no type object {id}");
+        };
+        t.cached_bounds = fallback;
+        let before = replayed.doc().unwrap().doc.clone();
+        assert!(!measured_now(&text(&replayed, id)));
+        for (command, params) in s.journal.since(start) {
+            replayed.replay(command, params).unwrap();
+        }
+        assert!(!Arc::ptr_eq(&before, &replayed.doc().unwrap().doc), "the replay replaces the document");
+        assert!(measured_now(&text(&replayed, id)));
+        assert_eq!(replayed.doc().unwrap().history.undo.len(), live_steps, "preview: {preview:?}");
+    }
+}
+
 /// New Document from State of a state from before the fonts changed: its type is measured in the
 /// fonts now.
 #[test]

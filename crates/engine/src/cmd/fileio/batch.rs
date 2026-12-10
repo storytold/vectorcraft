@@ -220,7 +220,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         for st in &mut s.docs {
             if let Some(mut it) = st.interaction.take() {
                 let plane_placed = it.plane_placed;
-                let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                let changed = !st.same_content(&it.doc);
                 if inside.is_some() {
                     let preview = (preview_uid == Some(st.uid) && p.get("inside") == Some(&Value::Bool(true)))
                         .then(|| cmds.first())

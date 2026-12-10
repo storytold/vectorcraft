@@ -967,10 +967,10 @@ impl Session {
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let inside = crate::interaction::InsideStep::in_order(it.inside_steps.take().as_ref());
         let Some(preview) = it.preview.take() else {
-            // The commands that ran inside are one undo step, as a batch of them is.
+            // Edits made by the commands that ran inside are one undo step, as in a batch.
             if !inside.is_empty() {
                 let label = it.label.clone();
-                let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                let changed = !st.same_content(&it.doc);
                 let plane_placed = it.plane_placed;
                 st.record_preview_repeat(None, changed, it.perspective_again.take());
                 if let Some((_, after)) = &mut it.color_mode_paints {
@@ -999,7 +999,7 @@ impl Session {
             _ => {}
         }
         let label = it.label.clone();
-        let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+        let changed = !st.same_content(&it.doc);
         st.keep_interaction(it);
         release_placed_plane(st, plane_placed, changed);
         st.record_preview_repeat(Some((&preview.0, &preview.1)), changed, perspective_again);

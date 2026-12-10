@@ -803,6 +803,10 @@ impl DocState {
     /// Keep what interaction `it` changed as one undo step, carrying preview grid view changes into
     /// the snapshot and leaving history and revision alone when no edit remains.
     pub(crate) fn keep_interaction(&mut self, mut it: Interaction) {
+        // Changes that are not edits keep the document's content and add no undo step.
+        if self.same_content(&it.doc) {
+            return;
+        }
         if !it.grid_view.is_empty() {
             crate::cmd::distortcmds::carry_grid_view(&self.doc, &mut it.doc, it.grid_view);
             if Arc::ptr_eq(&it.doc, &self.doc) || *it.doc == *self.doc {
