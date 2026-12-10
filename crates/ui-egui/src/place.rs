@@ -1166,7 +1166,10 @@ pub fn selected_image_info(app: &mut VectorcraftApp) -> Option<&Value> {
     selected_info(app, |k| matches!(k, NodeKind::Image(_)), "image.info", false)
 }
 
-/// This function caches stored display fields for the selected placed document.
+/// This function caches the `links.info {metadataOnly: true}` reply for the one selected placed document.
+/// Placed documents include PDF and `.ai` pages, EPS files and linked VectorCraft documents.
+/// The Control bar and Properties reuse the reply until the document, its revision or the selected
+/// object changes.
 pub fn selected_placed_info(app: &mut VectorcraftApp) -> Option<&Value> {
     selected_info(app, |k| matches!(k, NodeKind::PlacedDocument(_)), "links.info", true)
 }
