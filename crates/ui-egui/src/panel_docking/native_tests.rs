@@ -361,6 +361,49 @@ fn home_hides_floating_tools_and_restores_their_placement() {
 }
 
 #[test]
+fn home_tools_visibility_and_reveal_keep_the_saved_floating_place() {
+    let mut h = Harness::new();
+    let tools = h.float("tools");
+    let params = json!({"panel": "tools", "toggle": true});
+    let placement = floating_window(layout_of(&h.app.ui), "tools").unwrap().rect;
+    assert_eq!(crate::menus::checked(&h.app, "window.panel", &params), Some(true));
+
+    h.app.run("app.home", json!({})).unwrap();
+    assert!(!h.main_frame(vec![]).viewport_output.contains_key(&tools));
+    assert!(!visible(&h.app, "tools"));
+    assert_eq!(crate::menus::checked(&h.app, "window.panel", &params), Some(false));
+
+    let reason = tools_reveal_unavailable(&h.app).unwrap();
+    for (command, args) in [
+        ("window.panel", params.clone()),
+        ("window.panel.activate", json!({"panel": "Tools"})),
+        ("ui.dock", json!({"operation": "open", "panel": "tools"})),
+        ("window.panel.layout", json!({"action": Action::activate(String::from("tools"))})),
+    ] {
+        assert_eq!(h.app.run(command, args).unwrap_err(), reason, "{command}");
+        assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement, "{command} retains the open placement");
+    }
+
+    h.app.run("window.panel.close", json!({"panel": "tools"})).unwrap();
+    assert!(floating_window(layout_of(&h.app.ui), "tools").is_none());
+    assert_eq!(h.app.run("window.panel", params.clone()).unwrap_err(), reason);
+    assert_eq!(h.app.run("window.panel.activate", json!({"panel": "tools"})).unwrap_err(), reason);
+    assert!(floating_window(layout_of(&h.app.ui), "tools").is_none());
+
+    h.app.run("file.new", json!({})).unwrap();
+    h.app.run("window.panel.activate", json!({"panel": "tools"})).unwrap();
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+
+    h.app.run("window.panel.dock", json!({"panel": "tools"})).unwrap();
+    h.app.run("app.home", json!({})).unwrap();
+    h.main_frame(vec![]);
+    assert!(window_viewport(&h.app, "tools").is_none());
+    assert!(visible(&h.app, "tools"));
+    h.app.run("window.panel", params.clone()).unwrap();
+    assert_eq!(crate::menus::checked(&h.app, "window.panel", &params), Some(true));
+}
+
+#[test]
 fn closing_one_document_on_home_shows_floating_tools_on_the_next_frame() {
     let mut h = Harness::new();
     let remaining = h.app.session.active().unwrap().uid;
