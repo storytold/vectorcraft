@@ -3464,3 +3464,26 @@ fn a_press_near_an_anchor_of_a_selected_group_member_grabs_it_by_that_anchor() {
         assert!((moved.0 - 200.0).abs() < 1e-9 && moved.1.abs() < 1e-9, "smart guides {smart_guides}, snap to point {snap_to_point}: {moved:?}");
     }
 }
+
+#[test]
+fn a_painted_edge_move_keeps_the_orthogonal_ruler_even_at_zero_stroke_travel() {
+    let (mut doc, target) = doc_with_rect();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
+    let id = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    let bounds = Rect::new(260.0, 130.0, 280.0, 150.0);
+    let path = craft_geom::shapes::rectangle(bounds);
+    doc.insert(Some(layer), 1, vectorcraft_doc::Node::path(id, path, Default::default())).unwrap();
+    doc.add_ruler_guide(&vectorcraft_doc::Guide::new(false, 151.0));
+
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let cx = ToolContext { snap_to_stroke_edges: true, ..cx(&doc, &selection, &paint) };
+    for dx in [-54.6, -55.0] {
+        let (shift, guides) = MoveSnap::new(&cx).snap(&cx, bounds.center(), Vec2::new(dx, 0.0), false);
+        assert!((shift - Vec2::new(-55.0, 1.0)).hypot() < 1e-6, "{shift:?}");
+        assert!(guides.iter().any(|g| matches!(g, Overlay::Label { text, .. } if text == "stroke edge")));
+        assert!(guides.iter().any(|g| matches!(g, Overlay::Line { a, b, .. } if a.y == 151.0 && b.y == 151.0)));
+    }
+}
