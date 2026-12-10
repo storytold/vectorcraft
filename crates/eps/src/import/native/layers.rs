@@ -211,6 +211,7 @@ pub fn layered_ai_from(
     // declared artboard, use it for checking the editing copy against the page's artwork.
     // Keep the cropped PDF document for the normal fallback.
     let comparison = bounding_source.and_then(|source| {
+        let source = *source;
         let structure = structure.as_ref().ok()?;
         let [board] = structure.doc.artboards.as_slice() else { return None };
         let [page] = visible.artboards.as_slice() else { return None };
@@ -406,7 +407,7 @@ pub fn ai_layers_alone_decoded(
 /// A `.ai`'s editing copy decoded, and its layers read when they were, for [`layered_ai_from`]:
 /// what [`ai_layers_alone`] read isn't decoded or read again.
 pub struct AiLayers {
-    bounding_source: Option<Rect>,
+    bounding_source: Option<Box<Rect>>,
     /// The editing copy decoded, or why it can't be.
     data: Result<Vec<u8>, String>,
     /// Its layers read with [`ai::read`] as [`layered_ai`] reads them, or why they can't be; `None`
@@ -435,7 +436,7 @@ impl AiLayers {
 
     /// Keep the original PDF frame available when the output is cropped to painted bounds.
     pub fn with_bounding_source(mut self, source: Option<Rect>) -> Self {
-        self.bounding_source = source;
+        self.bounding_source = source.map(Box::new);
         self
     }
 
