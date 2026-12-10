@@ -69,11 +69,12 @@ fn a_learn_link_finds_reveals_and_marks_the_tool() {
 
     // (2) A tool of a collapsed group leaves the shown tool as it was.
     let mut a = app();
-    a.ui.slot_tool.insert("pencil".into(), "pathEraser".into());
+    let pencil_slot = toolbar::slot_id("pencil");
+    a.ui.tools_last_used.set(pencil_slot, "pathEraser".into());
     for tool in ["smooth", "pencil"] {
         assert_eq!(locate(&mut a, tool)["location"], "flyout", "{tool}");
     }
-    assert_eq!(a.ui.slot_tool.get("pencil").map(String::as_str), Some("pathEraser"));
+    assert_eq!(a.ui.tools_last_used.get(pencil_slot).map(String::as_str), Some("pathEraser"));
 
     // (3) A group torn off into a strip.
     let mut a = app();
