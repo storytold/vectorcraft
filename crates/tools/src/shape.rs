@@ -492,7 +492,7 @@ impl ShapeTool {
             },
             PointerKind::Up => match self.widget.take() {
                 Some(WidgetDrag::Corner(c)) => c.finish(),
-                Some(WidgetDrag::Pie(d)) => d.finish(),
+                Some(WidgetDrag::Pie(d)) => d.finish(cx, ev.pos),
                 Some(WidgetDrag::Sides(mut d)) => {
                     let mut out = d.drag(cx, ev.pos);
                     out.extend(d.finish());
