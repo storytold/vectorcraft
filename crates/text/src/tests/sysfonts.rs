@@ -553,8 +553,9 @@ fn rescanning_reloads_fonts_written_again_under_the_same_name() {
     assert_eq!(last.advance(glyph), width + 200.0);
 }
 
-/// A variable font's faces instanced at other axis settings ([`FontDb::instance`]) leave with the
-/// face they were made from when its file is written again.
+/// A variable font's faces instanced at other axis settings ([`FontDb::instance`]), and the faces
+/// instanced from those in turn, leave with the face they were made from when its file is written
+/// again. A rescan that finds the file unchanged keeps them all.
 #[test]
 fn rescanning_drops_instances_of_fonts_written_again() {
     let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-written-again-variable", std::process::id()));
@@ -569,11 +570,21 @@ fn rescanning_drops_instances_of_fonts_written_again() {
     let instance = db.instance(&face, &axes);
     assert_ne!(instance.id(), face.id(), "an instance of its own");
     assert!(db.face_by_id(instance.id()).is_some());
+    let heavier = std::collections::BTreeMap::from([("wght".to_string(), 700.0)]);
+    let nested = db.instance(&instance, &heavier);
+    assert_ne!(nested.id(), instance.id(), "an instance of the instance");
+    assert!(db.face_by_id(nested.id()).is_some());
+
+    // Scanned with the file unchanged: every instance stays.
+    db.load_system_fonts();
+    assert_eq!(db.face_by_id(instance.id()).map(|f| f.id()), Some(instance.id()));
+    assert_eq!(db.face_by_id(nested.id()).map(|f| f.id()), Some(nested.id()));
 
     write_again(&file, &respaced(first, 100));
     db.load_system_fonts();
     assert!(db.face_by_id(face.id()).is_none());
     assert!(db.face_by_id(instance.id()).is_none(), "the instance of the old version is dropped");
+    assert!(db.face_by_id(nested.id()).is_none(), "the instance of that instance is dropped too");
     let again = db.face(crate::test_fonts::VARIABLE_FAMILY, "Regular").unwrap();
     assert_ne!(db.instance(&again, &axes).id(), instance.id());
     std::fs::remove_dir_all(dir).unwrap();

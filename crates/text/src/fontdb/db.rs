@@ -401,13 +401,13 @@ impl FontDb {
         // without a file (bundled, or added as bytes) stays. Faces whose file now has another size
         // or modification time than when it was read (a font exported again under the same name),
         // or whose file's metadata can no longer be read, are dropped too: the next lookup of the
-        // family loads the file as it is now.
+        // family loads the file as it is now. So are faces read when the file's metadata could not
+        // be read, once it can: loaded again, they carry the file's stamp.
         let mut stamps: HashMap<PathBuf, Option<FileStamp>> = HashMap::new();
         let mut dropped = std::collections::HashSet::new();
         self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| {
-            let keep = f.path.as_ref().is_none_or(|p| {
-                installed.contains(p) && f.file_stamp.is_none_or(|was| *stamps.entry(p.clone()).or_insert_with(|| file_stamp(p)) == Some(was))
-            });
+            let keep =
+                f.path.as_ref().is_none_or(|p| installed.contains(p) && *stamps.entry(p.clone()).or_insert_with(|| file_stamp(p)) == f.file_stamp);
             if !keep {
                 dropped.insert(f.id);
             }
@@ -415,14 +415,20 @@ impl FontDb {
         });
         if !dropped.is_empty() {
             log::debug!("dropped {} font faces whose files are no longer installed or were written again", dropped.len());
-            // The faces instanced from them at other axis settings go with them.
+            // The faces instanced from them at other axis settings go with them, and so do the faces
+            // instanced from those in turn. Instances of faces that stay are kept.
             {
                 let mut inst = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-                let instanced: Vec<u32> = inst.recipes.iter().filter(|(_, (base, _))| dropped.contains(base)).map(|(id, _)| *id).collect();
-                for id in instanced {
-                    inst.recipes.remove(&id);
-                    inst.live.remove(&id);
-                    dropped.insert(id);
+                loop {
+                    let instanced: Vec<u32> = inst.recipes.iter().filter(|(_, (base, _))| dropped.contains(base)).map(|(id, _)| *id).collect();
+                    if instanced.is_empty() {
+                        break;
+                    }
+                    for id in instanced {
+                        inst.recipes.remove(&id);
+                        inst.live.remove(&id);
+                        dropped.insert(id);
+                    }
                 }
                 inst.ids.retain(|(base, _), _| !dropped.contains(base));
             }

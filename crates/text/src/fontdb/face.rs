@@ -134,7 +134,7 @@ pub struct VariationAxis {
 /// ([`FontDb::instance`]). Each setting of a face keeps its id while the face is loaded, so a
 /// laid-out glyph's face can be found again ([`FontDb::face_by_id`]) after the built face was
 /// dropped to bound the memory the cache holds. A rescan that drops the face drops its settings
-/// too ([`FontDb::load_system_fonts`]).
+/// too, and the settings of the faces instanced from them ([`FontDb::load_system_fonts`]).
 #[derive(Default)]
 pub(super) struct Instances {
     /// The id of each face and setting.
@@ -197,8 +197,8 @@ pub struct FontFace {
     pub(super) path: Option<std::path::PathBuf>,
     /// The [`FileStamp`] [`Self::path`] had just before the face's bytes were read from it; `None`
     /// without a path, or when the file's metadata could not be read then. A rescan drops a face
-    /// whose file now has another stamp, or whose metadata can no longer be read; a face without a
-    /// stamp is dropped only when its file is no longer cataloged ([`FontDb::load_system_fonts`]).
+    /// whose file now has another stamp, or whose metadata can no longer be read, and a face
+    /// without a stamp whose file's metadata can now be read ([`FontDb::load_system_fonts`]).
     pub(super) file_stamp: Option<FileStamp>,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).

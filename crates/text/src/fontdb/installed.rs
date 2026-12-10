@@ -201,4 +201,27 @@ mod tests {
         assert!(db.face("Inter", "Regular").is_some_and(|f| f.family == "Inter"));
         assert!(!db.unloaded_installed_faces().iter().any(|f| f.family == "Inter" && f.style == "Regular"));
     }
+
+    /// A face read from a file whose size and modification time could not be read then is loaded
+    /// again at the next rescan that can read them, this time with the file's stamp, so a later
+    /// rewrite of the file is seen. A face loaded with the stamp stays while the file is unchanged.
+    #[test]
+    fn a_face_loaded_without_a_file_stamp_is_loaded_again_with_one() {
+        let db = inter_unloaded();
+        let path = db.face("Inter", "Regular").and_then(|f| f.path.clone()).expect("Inter Regular loads from its file");
+        // Loaded again from the same file as if its metadata could not be read before the read.
+        db.faces.write().unwrap().retain(|f| f.path.as_ref() != Some(&path));
+        assert!(db.add_font_from(std::fs::read(&path).unwrap(), Some(&path), None) > 0);
+        let unstamped = db.face("Inter", "Regular").unwrap();
+        assert_eq!((unstamped.path.as_ref(), unstamped.file_stamp), (Some(&path), None));
+
+        db.load_system_fonts();
+        assert!(db.face_by_id(unstamped.id()).is_none(), "the face without a stamp is dropped");
+        let stamped = db.face("Inter", "Regular").unwrap();
+        assert_ne!(stamped.id(), unstamped.id());
+        assert!(stamped.file_stamp.is_some(), "loaded again with the file's stamp");
+
+        db.load_system_fonts();
+        assert_eq!(db.face("Inter", "Regular").map(|f| f.id()), Some(stamped.id()), "an unchanged file keeps its face");
+    }
 }
