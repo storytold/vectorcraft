@@ -1386,8 +1386,9 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
     let tab_shift = start_x - if paragraph.regions.is_some() { ax0 } else { position.ind_l };
     // RTL's logical trailing spaces precede the visible content. Keep them outside
     // the aligned content extent, just as LTR trailing spaces extend to its right. A tab among
-    // them keeps its own width.
-    let leading = order.iter().take_while(|&&offset| index + offset >= trimmed).count();
+    // them keeps its own width. A left-to-right or vertical line draws its trailing spaces last,
+    // so none of its glyphs lead, even on a line that holds only spaces and tabs.
+    let leading = if paragraph.rtl && !cx.vertical { order.iter().take_while(|&&offset| index + offset >= trimmed).count() } else { 0 };
     let leading_space_width: f64 = order.iter().take(leading).filter_map(|&offset| sg.get(index + offset)).map(|glyph| glyph.adv).sum();
     let mut x = start_x - leading_space_width;
     let mut x_end = start_x;
