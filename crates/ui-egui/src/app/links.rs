@@ -73,8 +73,9 @@ impl VectorcraftApp {
     /// Linked files another app changed while their document is open: every two seconds, and as
     /// soon as the window comes back to the front, stamp the active document's linked files on a
     /// worker thread and act on the changed ones as Preferences › File Handling › Update Links
-    /// says ([`vectorcraft_engine::link_watch`]). No look starts while a dialog is open, so an
-    /// Ask When Modified question never goes unseen.
+    /// says ([`vectorcraft_engine::link_watch`]). No look starts while a dialog or popup is open, so
+    /// an Ask When Modified question never goes unseen. A panel in an icon column's flyout does not
+    /// count ([`Self::dialog_has_keys`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn tick_link_updates(&mut self, ctx: &egui::Context, now: f64) {
         if let Some(r) = self.session.poll_link_scan() {
@@ -103,7 +104,7 @@ impl VectorcraftApp {
         let focused = ctx.input(|i| i.focused);
         let was_focused: bool = ctx.data(|d| d.get_temp(focus_key)).unwrap_or(focused);
         ctx.data_mut(|d| d.insert_temp(focus_key, focused));
-        if self.any_dialog_open() || self.session.active().is_none() {
+        if self.dialog_has_keys() || self.session.active().is_none() {
             return;
         }
         let last: f64 = ctx.data(|d| d.get_temp(last_key)).unwrap_or(f64::NEG_INFINITY);
