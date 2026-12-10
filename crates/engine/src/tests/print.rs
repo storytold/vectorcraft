@@ -13,7 +13,7 @@ fn session() -> (Session, u64) {
     (s, id)
 }
 
-/// `file.print {p}` → (PDF bytes, its answer).
+/// `file.print {p}` returns the output bytes and its answer.
 fn print(s: &mut Session, p: Value) -> (Vec<u8>, Value) {
     let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
     (vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap(), v)
@@ -22,7 +22,7 @@ fn print(s: &mut Session, p: Value) -> (Vec<u8>, Value) {
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn canceled_native_print_keeps_output_and_journal_and_allows_replay() {
-    for with_path in [true, false] {
+    for (format, with_path) in [("pdf", true), ("pdf", false), ("postscript", true), ("postscript", false)] {
         std::thread::spawn(move || {
             let (mut s, _) = session();
             let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -51,28 +51,47 @@ fn canceled_native_print_keeps_output_and_journal_and_allows_replay() {
             let before_doc = s.doc().unwrap().doc.clone();
             let before_journal = s.journal.clone();
             let before_undo = s.doc().unwrap().history.undo.len();
-            let path = std::env::temp_dir().join(format!("vc-canceled-native-print-{}-{with_path}.pdf", std::process::id()));
+            let path = std::env::temp_dir().join(format!("vc-canceled-native-print-{}-{with_path}.{format}", std::process::id()));
             let sentinel = b"keep original print";
             std::fs::write(&path, sentinel).unwrap();
-            let params = if with_path { json!({"path": path.to_string_lossy()}) } else { json!({}) };
+            let mut params = json!({"format": format});
+            if format == "postscript" {
+                params["settings"] = json!({"output": {"mode": "separations"}});
+            }
+            if with_path {
+                params["path"] = json!(path.to_string_lossy());
+            }
             let token = vectorcraft_doc::cancel::CancelToken::new();
             let cancel = token.clone();
             let sink: vectorcraft_doc::cancel::ProgressSink = std::rc::Rc::new(move |_, _, _| cancel.cancel());
             let result = vectorcraft_doc::cancel::scope(&token, Some(sink), || s.execute("file.print", &params));
             assert!(token.is_cancelled());
-            assert!(result.is_err(), "canceled print returned output with path={with_path}");
+            assert!(result.is_err(), "canceled {format} print returned output with path={with_path}");
             assert_eq!(std::fs::read(&path).unwrap().as_slice(), sentinel);
             assert_eq!(s.journal, before_journal);
             assert_eq!(s.doc().unwrap().doc, before_doc);
             assert_eq!(s.doc().unwrap().history.undo.len(), before_undo);
-            let (bytes, report) = print(&mut s, json!({}));
-            let artboards = vectorcraft_pdf::import(&bytes).unwrap().artboards;
-            assert_eq!(report["pages"].as_u64(), Some(artboards.len() as u64));
+            params.as_object_mut().unwrap().remove("path");
+            let (bytes, report) = print(&mut s, params);
+            assert_eq!(report["format"], format);
             let recorded = s.journal.last().unwrap().clone();
             assert_eq!(recorded.0, "file.print");
             let replayed = s.replay(&recorded.0, &recorded.1).unwrap();
             let replayed_bytes = vectorcraft_format::base64_decode(replayed["dataBase64"].as_str().unwrap()).unwrap();
-            assert_eq!(vectorcraft_pdf::import(&replayed_bytes).unwrap().artboards, artboards);
+            if format == "pdf" {
+                let artboards = vectorcraft_pdf::import(&bytes).unwrap().artboards;
+                assert_eq!(report["pages"].as_u64(), Some(artboards.len() as u64));
+                assert_eq!(vectorcraft_pdf::import(&replayed_bytes).unwrap().artboards, artboards);
+            } else {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let replayed_text = std::str::from_utf8(&replayed_bytes).unwrap();
+                assert!(text.starts_with("%!PS-Adobe-3.0\n"));
+                assert_eq!(report["pages"], 4);
+                assert!(text.lines().any(|line| line == "%%Pages: 4"));
+                assert_eq!(text.lines().filter(|line| line.starts_with("%%Page: ")).count(), 4);
+                let stable = |text: &str| text.lines().filter(|line| !line.starts_with("%%CreationDate:")).map(str::to_owned).collect::<Vec<_>>();
+                assert_eq!(stable(replayed_text), stable(text));
+            }
             std::fs::remove_file(&path).unwrap();
         })
         .join()
