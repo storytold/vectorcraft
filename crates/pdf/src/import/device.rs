@@ -1,7 +1,7 @@
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
 use super::state::{
-    Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, resize_alpha, rgb_png, rgba_png, same_outline,
-    stroke_layer, stroke_outline,
+    Builder, Decoded, Frame, FrameKind, GlyphRun, Samples, blend, fill_rule, gray_png, line_width, mean_scale, resize_alpha, rgb_png, rgba_png,
+    same_outline, stroke_layer, stroke_outline,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
@@ -317,17 +317,18 @@ impl<'a> Device<'a> for Builder<'_> {
                     self.add_image(key, || None, xf);
                     return;
                 }
-                // RGB samples, or RGBA when the image has an alpha channel or is drawn white.
-                let mut decoded: Option<(Decoded, bool)> = None;
+                // RGB or gray samples, or RGBA when the image has an alpha channel or is drawn white.
+                let mut decoded: Option<(Decoded, Samples)> = None;
                 r.with_rgba(
                     |img, alpha| {
                         let (w, h, sf) = (img.width(), img.height(), img.scale_factors());
                         let px = match (img, alpha) {
                             // An opaque image's RGB samples are encoded as they are, with no copy.
-                            (ImageData::Rgb(d), None) if !white => (d.data, false),
-                            // Gray samples are stored as RGB: as a gray PNG, the image would become a
-                            // grayscale image that a fill color colorizes.
-                            (ImageData::Luma(d), None) if !white => (d.data.iter().flat_map(|g| [*g; 3]).collect(), false),
+                            (ImageData::Rgb(d), None) if !white => (d.data, Samples::Rgb),
+                            // Gray samples stay gray, so the image is written in DeviceGray again and
+                            // prints in black ink only (#11397). Like a grayscale image placed from a
+                            // file, it takes a fill color only once one is given to it.
+                            (ImageData::Luma(d), None) if !white => (d.data, Samples::Gray),
                             (img, alpha) => {
                                 let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; (w * h) as usize]);
                                 let rgba: Vec<u8> = match img {
@@ -335,20 +336,24 @@ impl<'a> Device<'a> for Builder<'_> {
                                     ImageData::Rgb(d) => d.data.as_chunks::<3>().0.iter().zip(a).flat_map(|(c, a)| [c[0], c[1], c[2], a]).collect(),
                                     ImageData::Luma(d) => d.data.iter().zip(a).flat_map(|(g, a)| [*g, *g, *g, a]).collect(),
                                 };
-                                (rgba, true)
+                                (rgba, Samples::Rgba)
                             }
                         };
                         decoded = Some(((px.0, w, h, sf), px.1));
                     },
                     None,
                 );
-                let Some(((px, w, h, sf), alpha)) = decoded else {
+                let Some(((px, w, h, sf), samples)) = decoded else {
                     self.warn("an image could not be decoded and was skipped");
                     return;
                 };
                 self.raster_scales.insert(key, sf);
                 let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
-                let png = move || if alpha { rgba_png(px, w, h) } else { rgb_png(px, w, h) };
+                let png = move || match samples {
+                    Samples::Rgb => rgb_png(px, w, h),
+                    Samples::Gray => gray_png(px, w, h),
+                    Samples::Rgba => rgba_png(px, w, h),
+                };
                 self.add_image(key, || png().map(|png| (ImageBlob::new("image/png", png), w, h)), xf);
             }
             Image::Stencil(s) => {

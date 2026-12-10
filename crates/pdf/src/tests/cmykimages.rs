@@ -241,6 +241,26 @@ fn other_cmyk_images_keep_their_ink_amounts() {
     }
 }
 
+/// A DeviceGray image opens gray and is written in DeviceGray again, with the same levels, so it
+/// prints in black ink only rather than in four process inks (#11397).
+#[test]
+fn a_device_gray_image_stays_device_gray_through_open_and_export() {
+    let levels = [191u8, 128, 64, 0];
+    let z = |data: &[u8]| crate::output::deflate(data).unwrap();
+    let dict = "/Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode".to_string();
+    let source = pdf_with_images(&[(dict, z(&levels))], &[]);
+    let d = import(&source).unwrap();
+    for settings in [json!({}), json!({"standard": "pdfX1a"})] {
+        let out = export_with_report(&d, &opts(settings.clone())).unwrap();
+        let w = written(&out.bytes);
+        assert!(!w.is_empty() && w.iter().all(|w| w.space == "DeviceGray"), "{settings}: {w:?}");
+        let back = import(&out.bytes).unwrap();
+        let gray = image::load_from_memory(&blobs(&back)[0].bytes).unwrap();
+        assert_eq!(gray.color(), image::ColorType::L8, "{settings}");
+        assert!(close(gray.as_bytes(), &levels, 1), "{settings}: {:?}", gray.as_bytes());
+    }
+}
+
 #[test]
 fn cmyk_images_with_odd_samples_open_in_rgb_with_a_warning() {
     let four_bits = cmyk_dict(2, 2, "").replace("/BitsPerComponent 8", "/BitsPerComponent 4");
