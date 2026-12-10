@@ -95,10 +95,35 @@ pub fn fit(width: u32, height: u32, max_w: f64, max_h: f64) -> Option<(u32, u32)
     Some((side(width, mw), side(height, mh)))
 }
 
+impl Picture {
+    /// Encoded as an 8-bit RGBA PNG without metadata.
+    pub fn to_png(&self) -> Result<Vec<u8>> {
+        use image::ImageEncoder as _;
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(&self.rgba, self.width, self.height, image::ExtendedColorType::Rgba8)
+            .map_err(|e| QuickLookError::BadPreview(e.to_string()))?;
+        Ok(out)
+    }
+}
+
 /// The thumbnail of a native file: its embedded preview scaled to fit `max_w` × `max_h` pixels.
 /// The document isn't read.
 pub fn thumbnail(bytes: &[u8], max_w: f64, max_h: f64) -> Result<Picture> {
+    scaled(embedded_preview(bytes)?, max_w, max_h)
+}
+
+/// [`thumbnail`] `side` pixels on its longer side, scaled down from an embedded preview at least
+/// that large; `Ok(None)` when the preview is smaller.
+pub fn thumbnail_down_to(bytes: &[u8], side: u32) -> Result<Option<Picture>> {
     let img = embedded_preview(bytes)?;
+    if img.width().max(img.height()) < side {
+        return Ok(None);
+    }
+    scaled(img, f64::from(side), f64::from(side)).map(Some)
+}
+
+fn scaled(img: image::DynamicImage, max_w: f64, max_h: f64) -> Result<Picture> {
     let (w, h) = fit(img.width(), img.height(), max_w, max_h).ok_or(QuickLookError::Empty)?;
     let mut img = rgba_within_budget(img, MAX_DECODE_ALLOC)?;
     if (w, h) != img.dimensions() {

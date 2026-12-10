@@ -8395,6 +8395,7 @@ dependencies = [
  "vectorcraft-engine",
  "vectorcraft-format",
  "vectorcraft-mcp",
+ "vectorcraft-quicklook",
  "vectorcraft-render",
  "vectorcraft-svg",
  "vectorcraft-testkit",

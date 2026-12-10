@@ -144,3 +144,16 @@ fn thumbnails_scale_the_large_preview_down() {
     assert_eq!((whole.width, whole.height), (side, side / 2), "the largest preview VectorCraft saves decodes whole");
 }
 
+#[test]
+fn thumbnails_down_to_a_size_never_enlarge_the_preview() {
+    let bytes = saved(Some(png(256, 128)), false);
+    let t = thumbnail_down_to(&bytes, 128).unwrap().unwrap();
+    assert_eq!((t.width, t.height), (128, 64));
+    assert_eq!(thumbnail_down_to(&bytes, 256).unwrap().map(|t| (t.width, t.height)), Some((256, 128)), "the preview's own size");
+    assert!(thumbnail_down_to(&bytes, 257).unwrap().is_none(), "a smaller preview is not scaled up");
+    assert!(matches!(thumbnail_down_to(&saved(None, false), 64), Err(QuickLookError::NoPreview)));
+    let png = t.to_png().unwrap();
+    let back = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+    assert_eq!(back.color(), image::ColorType::Rgba8);
+    assert_eq!(back.into_rgba8().into_raw(), t.rgba, "the PNG holds the scaled pixels");
+}
