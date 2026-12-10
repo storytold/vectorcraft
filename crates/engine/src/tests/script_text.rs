@@ -513,15 +513,37 @@ fn a_font_that_missing_glyph_protection_keeps_off_some_characters_throws() {
     if !faces.is_some_and(|(source, dest)| source.covers(c) && !dest.covers(c)) {
         return; // Installed fonts of these names cover other characters.
     }
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": from})).unwrap();
     let pick = format!("var r = app.activeDocument.textFrames[0].textRange, f = app.textFonts.getByName('{to} Regular');");
-    let e = failure(&mut s, &format!("{pick} r.textFont = f;"));
-    assert!(e.contains("textFont: the font has no glyph for 1 character, which keeps its font"), "{e}");
-    // Characters the font can draw take it without an error.
-    let out = log(&mut s, &format!("{pick} r.characters[0].textFont = f; vc.log(r.characters[0].textFont.family);"));
-    assert_eq!(out, vec![json!(to)]);
+    for (kept, message) in [
+        ("\u{180}", "textFont: the font has no glyph for 1 character, which keeps its font because Missing Glyph Protection is enabled"),
+        ("\u{180}\u{180}", "textFont: the font has no glyph for 2 characters, which keep their font because Missing Glyph Protection is enabled"),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let text = format!("a{kept}c");
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": text, "font": from})).unwrap()["id"].as_u64().unwrap());
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 1, "end": 1 + kept.chars().count(), "features": ["-liga"]})).unwrap();
+
+        let e = failure(&mut s, &format!("{pick} r.textFont = f;"));
+        assert!(e.contains(message), "{e}");
+        let out = log(&mut s, &format!("{pick} try {{ r.textFont = f; }} catch (e) {{ vc.log(e.message); }}"));
+        assert_eq!(out, vec![json!(message)]);
+
+        let NodeKind::Text(t) = &s.active().unwrap().doc.node(id).unwrap().kind else { panic!("missing text") };
+        let runs: Vec<_> = t.runs.iter().map(|run| (run.text.as_str(), run.style.font_family.as_str())).collect();
+        assert_eq!(runs, [("a", to), (kept, from), ("c", to)]);
+        assert_eq!(t.runs[1].style.features, ["-liga"]);
+
+        // Characters the font can draw take it without an error.
+        let out = log(
+            &mut s,
+            &format!(
+                "{pick} var first = r.characters[0]; first.textFont = app.textFonts.getByName('{from} Regular');\
+                 first.textFont = f; vc.log(first.textFont.family);"
+            ),
+        );
+        assert_eq!(out, vec![json!(to)]);
+    }
 }
 
 #[test]
