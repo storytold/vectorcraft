@@ -2358,6 +2358,68 @@ fn a_drag_at_a_lower_resolution(fits_frame: bool) {
     assert!(fresh.as_ref() == Some(&preview), "a dialog's preview draws the effect at full resolution: {}", differing(&preview, fresh.as_deref()));
 }
 
+/// A drag frame the render worker draws with effects at the drag's lower resolution keeps the next
+/// canvas render whole, as such a frame drawn on this thread does: a part drawn over it at full
+/// resolution would differ from it. The worker is a controlled one ([`WorkerSide`]).
+#[test]
+fn a_whole_drag_preview_from_the_worker_keeps_the_next_canvas_render_whole() {
+    keeping_color_settings(a_drag_preview_on_the_worker);
+}
+
+fn a_drag_preview_on_the_worker() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true; // no worker until the test gives the canvas one
+    let id = app.run("shape.rectangle", json!({"x": 100, "y": 80, "width": 200, "height": 150})).unwrap()["id"].clone();
+    app.run("effect.apply", json!({"effect": "texture.texturizer", "ids": [id]})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    // One headless frame on a 1920 × 1200 window with `events`, then the worker's frames rendered
+    // and shown until none is pending.
+    let run = |app: &mut VectorcraftApp, side: &mut WorkerSide, events: Vec<egui::Event>| {
+        let frame = |app: &mut VectorcraftApp, events| {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1200.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| show(app, ui));
+            out.textures_delta.clear();
+        };
+        frame(app, events);
+        for _ in 0..8 {
+            if !side.render() {
+                break;
+            }
+            frame(app, vec![]);
+        }
+        assert!(app.canvas.worker.as_ref().is_none_or(|w| w.pending.is_none()), "the worker's frame is shown");
+    };
+    let (worker, mut side) = WorkerSide::start();
+    app.canvas.worker = Some(worker);
+    app.canvas.last_ms = 50.0;
+    // The first frame fits the page to the window; the zoom after it is the test's.
+    run(&mut app, &mut side, vec![]);
+    if let Some(vm) = app.view_mut() {
+        (vm.zoom, vm.center) = (6.4, Point::new(200.0, 155.0));
+    }
+    run(&mut app, &mut side, vec![]);
+    assert!(app.canvas.from_worker, "the worker drew the still frame");
+    assert!(!app.canvas.whole_frames, "the still frame draws nothing at a drag's resolution");
+    let at = app.canvas_view().unwrap().rect.center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    run(&mut app, &mut side, vec![egui::Event::PointerMoved(at)]);
+    run(&mut app, &mut side, vec![button(at, true)]);
+    // The worker's first move draws a whole frame without a previous effect raster.
+    (side.renderer, side.kept) = (vectorcraft_render::Renderer::new(), None);
+    run(&mut app, &mut side, vec![egui::Event::PointerMoved(at + vec2(13.0, 7.0))]);
+    assert!(app.canvas.key.as_ref().is_some_and(|k| k.interacting && k.dragging));
+    assert!(app.canvas.from_worker, "the worker drew the drag's frame");
+    assert!(side.renderer.stats.previewed > 0, "the worker drew the filtered content at the drag's resolution");
+    assert_eq!(side.renderer.stats.view_sized, 0, "only the drag budget reduced the raster");
+    assert!(app.canvas.whole_frames, "a whole drag preview from the worker cannot accept a full-resolution patch");
+    run(&mut app, &mut side, vec![button(at + vec2(13.0, 7.0), false)]);
+    assert!(app.canvas.key.as_ref().is_some_and(|k| !k.interacting && !k.dragging));
+    assert!(!app.canvas.whole_frames, "the frame after the drag draws at full resolution");
+    app.canvas.worker = None;
+}
+
 /// Where frame `b` differs from `a`: how many pixels, the first, and the largest channel difference.
 fn differing(a: &[Color32], b: Option<&[Color32]>) -> String {
     let Some(b) = b else { return "not rendered".into() };
@@ -2747,6 +2809,7 @@ fn cached_frames_keep_their_scale() {
                 moved: 0,
                 reused: false,
                 view_sized: false,
+                previewed: false,
                 deferred: false,
             })
             .unwrap();
@@ -2890,7 +2953,18 @@ fn a_pan_fills_the_area() {
     let img = app.canvas.renderer.render_words(&fill_job.doc, fill_job.w, fill_job.h, fill_job.view, &fill_job.opts);
     let (doc, opts) = (fill_job.doc, fill_job.opts);
     fill_completed
-        .send(crate::render_worker::Done { key: fill_job.key, doc, opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false, deferred: false })
+        .send(crate::render_worker::Done {
+            key: fill_job.key,
+            doc,
+            opts,
+            img,
+            ms: 5.0,
+            moved: 0,
+            reused: false,
+            view_sized: false,
+            previewed: false,
+            deferred: false,
+        })
         .unwrap();
     let (meshes, pixels) = frame(&mut app);
     assert!(fill_jobs.try_recv().is_err(), "the fill covers the canvas");
@@ -2946,6 +3020,7 @@ fn a_pan_fills_the_area() {
             moved: 0,
             reused: false,
             view_sized: false,
+            previewed: false,
             deferred: false,
         })
         .unwrap();
@@ -2962,6 +3037,7 @@ fn a_pan_fills_the_area() {
             moved: 0,
             reused: false,
             view_sized: false,
+            previewed: false,
             deferred: false,
         })
         .unwrap();
@@ -6520,6 +6596,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            previewed: false,
             deferred: false,
         })
         .unwrap();
@@ -6545,6 +6622,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            previewed: false,
             deferred: false,
         })
         .unwrap();
@@ -6569,6 +6647,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            previewed: false,
             deferred: false,
         })
         .unwrap();
@@ -6593,6 +6672,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            previewed: false,
             deferred: false,
         })
         .unwrap();
@@ -6663,6 +6743,7 @@ fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
         moved: 0,
         reused: false,
         view_sized: false,
+        previewed: false,
         deferred: false,
     }
 }
@@ -6798,6 +6879,7 @@ fn wheel_steps_of_part_of_a_pixel(rulers: bool, scaling: f64) {
                 moved: 0,
                 reused,
                 view_sized: false,
+                previewed: false,
                 deferred,
             })
             .unwrap();
@@ -7518,6 +7600,42 @@ fn a_pan_over_art() {
     }
 }
 
+/// A pan during a drag whose exposed part draws an effect at the drag's lower resolution renders
+/// whole, and the worker's frame says it drew such an effect: copied pixels around that part would
+/// be at full resolution, and the canvas draws no full-resolution part over the frame.
+#[test]
+fn a_pan_exposing_a_drag_preview_renders_whole() {
+    keeping_color_settings(a_pan_exposing_a_drag_preview);
+}
+
+fn a_pan_exposing_a_drag_preview() {
+    let (_, key) = pan_doc();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 5000, "height": 1300})).unwrap();
+    // 1,400 × 1,000 pixels at 100%: within the still budget, past the drag's.
+    let id = app.run("shape.rectangle", json!({"x": 3300, "y": 100, "width": 1400, "height": 1000})).unwrap()["id"].clone();
+    app.run("effect.apply", json!({"effect": "texture.texturizer", "ids": [id]})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let (w, h) = (3200, 1200);
+    let job = |dx: f64| {
+        let mut job = pan_job(&doc, &key, (dx, 0.0));
+        (job.key.w, job.key.h, job.w, job.h) = (w, h, w, h);
+        (job.key.interacting, job.key.dragging) = (true, true);
+        job.opts = vectorcraft_render::RenderOptions { interacting: true, dragging: true, ..Default::default() };
+        job
+    };
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    let first = render_job(&mut r, &mut kept, &job(0.0));
+    assert!(!first.previewed && first.moved == 0, "the effect is outside the first frame");
+    assert!(kept.as_ref().is_some_and(|k| k.pixels.is_some()), "the first frame is kept for a pan to copy from");
+    // The pan exposes the right half, where the rectangle now is.
+    let frame = render_job(&mut r, &mut kept, &job(-1600.0));
+    assert!(r.stats.previewed > 0, "the effect is drawn at the drag's resolution");
+    assert!(!frame.reused, "the pan renders whole");
+    assert!(frame.previewed, "the frame says it drew an effect at the drag's resolution");
+}
+
 /// The canvas asks the worker for a frame that may copy pixels when the view moves, keeps the whole
 /// frame's time, and renders the frame whole once the view has been still for STILL_SECS, not
 /// before and only once.
@@ -7604,6 +7722,7 @@ fn a_pan_after_the_settling_frame() {
             moved: f.moved,
             reused: f.reused,
             view_sized: f.view_sized,
+            previewed: f.previewed,
             deferred: f.deferred,
         };
         done_tx.send(done).unwrap();
@@ -8333,6 +8452,7 @@ fn a_frame_that_left_stacks_renders_again() {
         moved: f.moved,
         reused: f.reused,
         view_sized: f.view_sized,
+        previewed: f.previewed,
         deferred: f.deferred,
     };
     done_tx.send(done).unwrap();

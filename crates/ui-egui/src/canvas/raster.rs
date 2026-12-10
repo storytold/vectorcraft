@@ -153,6 +153,9 @@ pub(crate) struct WorkerFrame {
     /// The frame drew art in a way that depends on its size
     /// ([`vectorcraft_render::FrameStats::view_sized`]).
     pub(crate) view_sized: bool,
+    /// The frame drew effects at a drag's lower resolution
+    /// ([`vectorcraft_render::FrameStats::previewed`]).
+    pub(crate) previewed: bool,
     /// The frame drew stacked images each on its own, past the frame's budget for making their
     /// pixels ([`vectorcraft_render::FrameStats::stacks_deferred`]): it is rendered again.
     pub(crate) deferred: bool,
@@ -317,7 +320,8 @@ fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u32>
 
 /// The frame of `job` from `pixels`, the last frame's moved by the pan, and the exposed `parts`
 /// rendered on their own, with its [`vectorcraft_render::FrameStats::moved`]. None when a part draws
-/// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`])
+/// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`]),
+/// draws effects at a drag's lower resolution ([`vectorcraft_render::FrameStats::previewed`]),
 /// or leaves stacked images for a later frame ([`vectorcraft_render::FrameStats::stacks_deferred`]).
 fn composed_frame(
     r: &mut vectorcraft_render::Renderer,
@@ -332,7 +336,7 @@ fn composed_frame(
         let view = Affine::translate((-f64::from(x0), -f64::from(y0))) * job.view;
         let part = r.render(&job.doc, x1 - x0, y1 - y0, view, &job.opts);
         // A part that left stacks for a later frame would keep their wrong pixels in the next pans.
-        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 {
+        if r.stats.view_sized > 0 || r.stats.previewed > 0 || r.stats.stacks_deferred > 0 {
             return None;
         }
         moved += r.stats.moved;
@@ -348,7 +352,8 @@ fn composed_frame(
 /// Render the frame of `job`. A pan by whole device pixels copies the pixels that stay on screen
 /// from `kept`, the frame before it, and renders only the parts it exposes. Any other frame renders
 /// whole, and so does a pan when a part it exposes draws art in a way that depends on the frame's
-/// size ([`vectorcraft_render::FrameStats::view_sized`]). A copied frame can differ from the same
+/// size ([`vectorcraft_render::FrameStats::view_sized`]) or draws effects at a drag's lower
+/// resolution ([`vectorcraft_render::FrameStats::previewed`]). A copied frame can differ from the same
 /// frame rendered whole (by at most one level in the tests), so the canvas renders a frame whole
 /// once it has been shown for [`super::STILL_SECS`] with the view unmoved
 /// ([`crate::CanvasCache::reused`]). `kept` becomes this frame when `job` allows keeping it, it is
@@ -373,6 +378,8 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     });
     // A copied frame's parts draw nothing that depends on the frame's size ([`composed_frame`]).
     let view_sized = !reused && r.stats.view_sized > 0;
+    // A copied frame's parts draw no effect at a drag's lower resolution ([`composed_frame`]).
+    let previewed = !reused && r.stats.previewed > 0;
     // A copied frame's parts leave no stacks for later ([`composed_frame`]).
     let deferred = !reused && r.stats.stacks_deferred > 0;
     let keeps = job.may_keep
@@ -391,7 +398,7 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     let width = img.width;
     crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, job.view, job.key.over());
     r.set_stack_budget(u64::MAX);
-    WorkerFrame { img, moved, reused, view_sized, deferred }
+    WorkerFrame { img, moved, reused, view_sized, previewed, deferred }
 }
 
 /// [`vectorcraft_render::Renderer::set_stack_budget`] for a frame of the canvas, which draws again:
@@ -805,7 +812,8 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     app.canvas.reused = (done.reused || done.deferred).then(|| frame::clock(ctx));
     app.canvas.moved = done.moved > 0;
     app.canvas.from_worker = true;
-    app.canvas.whole_frames = done.view_sized;
+    // A part drawn here at full resolution would differ from a frame drawn at a drag's lower one.
+    app.canvas.whole_frames = done.view_sized || done.previewed;
     app.canvas.view_sized_bounds = None;
     app.canvas.web_patch_renderer = None;
 }

@@ -55,6 +55,10 @@ pub struct Done {
     /// The frame drew art in a way that depends on its size
     /// ([`vectorcraft_render::FrameStats::view_sized`]): a part of it drawn on its own may differ.
     pub view_sized: bool,
+    /// The frame drew effects at a drag's lower resolution
+    /// ([`vectorcraft_render::FrameStats::previewed`]): a part of it drawn on its own at full
+    /// resolution would differ.
+    pub previewed: bool,
     /// The frame drew stacked images each on its own ([`vectorcraft_render::FrameStats::stacks_deferred`]):
     /// it is rendered again once the view is still.
     pub deferred: bool,
@@ -75,6 +79,7 @@ pub(crate) fn render(r: &mut Renderer, kept: &mut Option<crate::canvas::KeptFram
         moved: frame.moved,
         reused: frame.reused,
         view_sized: frame.view_sized,
+        previewed: frame.previewed,
         deferred: frame.deferred,
     }
 }
