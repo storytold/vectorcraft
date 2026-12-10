@@ -966,3 +966,247 @@ fn a_line_ending_on_a_curve_that_was_cut_still_divides_it_there() {
         }
     }
 }
+
+/// A + of two lines crossing at (100, 100): `h` across from x = 0 to 200, `v` down from y = 0 to 200.
+fn plus(s: &mut Session) -> (NodeId, NodeId) {
+    let h = line(s, &[(0.0, 100.0), (200.0, 100.0)], false);
+    let v = line(s, &[(100.0, 0.0), (100.0, 200.0)], false);
+    (h, v)
+}
+
+fn anchors(s: &Session, id: NodeId) -> Vec<Point> {
+    path(s, id).subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect()
+}
+
+/// Whether the path's only subpath is open and runs through the points, one way or the other.
+fn runs_through(s: &Session, id: NodeId, pts: &[(f64, f64)]) -> bool {
+    let p = path(s, id);
+    if p.subpaths.len() != 1 || p.subpaths[0].closed {
+        return false;
+    }
+    let got = anchors(s, id);
+    let fits = |order: &mut dyn Iterator<Item = &(f64, f64)>| got.len() == pts.len() && got.iter().zip(order).all(|(g, (x, y))| near(*g, *x, *y));
+    fits(&mut pts.iter()) || fits(&mut pts.iter().rev())
+}
+
+#[test]
+fn a_new_end_joins_an_end_already_there_and_that_path_keeps_its_place() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    // The right arm goes: h now ends at the crossing, where v runs on, so nothing joins.
+    let r = s.execute(TRIM, &json!({"at": [150, 100], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(0), "{r}");
+    // The top arm goes: v's new end lies on h's end, so they become one corner path, h's.
+    let n = steps(&s);
+    let r = s.execute(TRIM, &json!({"at": [100, 50], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    assert!(exists(&s, h) && !exists(&s, v), "the path that was there keeps its id");
+    assert!(runs_through(&s, h, &[(0.0, 100.0), (100.0, 100.0), (100.0, 200.0)]), "{:?}", anchors(&s, h));
+    assert_eq!(ids(&r), vec![h]);
+    assert_eq!(steps(&s), n + 1, "the trim and the join are one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(exists(&s, h) && exists(&s, v));
+}
+
+#[test]
+fn without_join_the_ends_stay_apart() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [100, 50]})).unwrap();
+    assert!(r.get("joined").is_none(), "{r}");
+    assert!(exists(&s, h) && exists(&s, v));
+}
+
+#[test]
+fn one_pick_that_takes_two_arms_joins_the_two_that_are_left() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    // A line across the right arm and the top arm, missing the crossing.
+    let r = s.execute(TRIM, &json!({"points": [[150, 120], [150, 80], [120, 50], [80, 50]], "joinEnds": true})).unwrap();
+    assert_eq!(r["removed"], json!(2), "{r}");
+    assert_eq!(r["joined"], json!(1), "{r}");
+    let left: Vec<NodeId> = [h, v].into_iter().filter(|i| exists(&s, *i)).collect();
+    assert_eq!(left.len(), 1, "two new ends joined into one path");
+    assert!(runs_through(&s, left[0], &[(0.0, 100.0), (100.0, 100.0), (100.0, 200.0)]), "{:?}", anchors(&s, left[0]));
+    assert_eq!(left[0], h, "of two new ends, the lower path keeps its look");
+}
+
+#[test]
+fn same_layer_and_same_style_keep_ends_apart() {
+    // On different layers: no join by default, a join with sameLayer off.
+    for same_layer in [true, false] {
+        let mut s = session();
+        let h = line(&mut s, &[(0.0, 100.0), (200.0, 100.0)], false);
+        s.execute("layer.new", &json!({})).unwrap();
+        let v = line(&mut s, &[(100.0, 0.0), (100.0, 200.0)], false);
+        {
+            let d = &s.doc().unwrap().doc;
+            assert_ne!(d.layer_of(h), d.layer_of(v), "the test needs two layers");
+        }
+        s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+        let r = s.execute(TRIM, &json!({"at": [100, 50], "joinEnds": {"sameLayer": same_layer}})).unwrap();
+        assert_eq!(r["joined"], json!(if same_layer { 0 } else { 1 }), "sameLayer {same_layer}: {r}");
+    }
+    // Looking different: a join unless sameStyle is on.
+    for same_style in [true, false] {
+        let mut s = session();
+        let (h, v) = plus(&mut s);
+        s.edit("look", |d, _| {
+            d.node_mut(v).unwrap().opacity = 0.5;
+            Ok(())
+        })
+        .unwrap();
+        s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+        let r = s.execute(TRIM, &json!({"at": [100, 50], "joinEnds": {"sameStyle": same_style}})).unwrap();
+        assert_eq!(r["joined"], json!(if same_style { 0 } else { 1 }), "sameStyle {same_style}: {r}");
+        assert!(exists(&s, h));
+    }
+}
+
+#[test]
+fn the_two_ends_of_one_path_close_it() {
+    let mut s = session();
+    // A bow-tie crossing itself at (100, 100): a left loop and a right loop.
+    let p = line(&mut s, &[(0.0, 0.0), (200.0, 200.0), (200.0, 0.0), (0.0, 200.0)], true);
+    let r = s.execute(TRIM, &json!({"at": [200, 100], "joinEnds": true})).unwrap();
+    assert_eq!(r["removed"], json!(1), "{r}");
+    assert_eq!(r["joined"], json!(1), "{r}");
+    // The left loop is left, its two ends at the crossing joined: closed again.
+    let pd = path(&s, p);
+    assert_eq!(pd.subpaths.len(), 1, "{pd:?}");
+    assert!(pd.subpaths[0].closed, "{pd:?}");
+    assert!(anchors(&s, p).iter().all(|q| q.x <= 100.0 + 1e-6), "only the left loop is left: {:?}", anchors(&s, p));
+}
+
+/// A pick that leaves only a middle stretch whose two new ends each lie on the end of another path:
+/// both join, though the first join carries the second new end onto the path it joined.
+#[test]
+fn both_new_ends_of_a_piece_join_the_paths_at_them() {
+    let mut s = session();
+    let h = line(&mut s, &[(0.0, 100.0), (300.0, 100.0)], false);
+    let left = line(&mut s, &[(100.0, 0.0), (100.0, 100.0)], false);
+    let right = line(&mut s, &[(200.0, 0.0), (200.0, 100.0)], false);
+    let r = s.execute(TRIM, &json!({"points": [[50, 80], [50, 120], [250, 120], [250, 80]], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(2), "{r}");
+    let kept: Vec<NodeId> = [h, left, right].into_iter().filter(|id| exists(&s, *id)).collect();
+    let [one] = kept.as_slice() else { panic!("one path left: {kept:?}") };
+    assert!(runs_through(&s, *one, &[(100.0, 0.0), (100.0, 100.0), (200.0, 100.0), (200.0, 0.0)]), "{:?}", anchors(&s, *one));
+}
+
+/// A selected path's piece joined into a path that wasn't selected: the joined path is selected.
+#[test]
+fn a_path_that_takes_in_a_selected_piece_is_selected() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+    s.execute("select.set", &json!({"ids": [v.0]})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [100, 50], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    assert!(exists(&s, h) && !exists(&s, v));
+    assert_eq!(s.doc().unwrap().selection.objects, [h]);
+}
+
+/// A selected path whose piece with a new id is joined into a path that wasn't selected: that path
+/// is selected, whichever piece the new id went to.
+#[test]
+fn a_path_that_takes_in_a_new_piece_of_a_selected_path_is_selected() {
+    for (stub, upright) in [(200.0, 100.0), (100.0, 200.0)] {
+        let mut s = session();
+        let h = line(&mut s, &[(0.0, 100.0), (300.0, 100.0)], false);
+        line(&mut s, &[(upright, 50.0), (upright, 150.0)], false);
+        // Ends on the line, so its end is where a new end of the line comes.
+        let end = line(&mut s, &[(stub, 0.0), (stub, 100.0)], false);
+        s.execute("select.set", &json!({"ids": [h.0]})).unwrap();
+        let r = s.execute(TRIM, &json!({"at": [150, 100], "joinEnds": true})).unwrap();
+        assert_eq!(r["joined"], json!(1), "{r}");
+        let sel = s.doc().unwrap().selection.objects.clone();
+        assert!(exists(&s, end) && sel.contains(&end), "stub at {stub}: {sel:?}");
+        assert_eq!(sel.len(), 2, "the line's other piece and the joined path: {sel:?}");
+    }
+}
+
+/// A trim that would make more joins than one trim may stops joining at the limit, says so, and
+/// leaves a consistent drawing: every join made is whole, the other new ends stay open where the
+/// trim left them, and one undo takes it all back.
+#[test]
+fn joining_stops_at_its_limit_and_leaves_the_rest_open() {
+    let mut s = session();
+    let n = super::join::MAX_JOINS + 100;
+    // Each unit: `h` across from x = 0 to 4 and `v` up from h's middle, ending on it.
+    let units: Vec<(NodeId, NodeId)> = (0..n)
+        .map(|k| {
+            let y = 10.0 + 10.0 * k as f64;
+            (line(&mut s, &[(0.0, y), (4.0, y)], false), line(&mut s, &[(2.0, y), (2.0, y - 4.0)], false))
+        })
+        .collect();
+    // A thin rectangle down every unit's right half: each h loses it and its new end lies on v's end.
+    let r = s.execute(TRIM, &json!({"rect": [3.0, 0.0, 0.5, 20.0 + 10.0 * n as f64], "joinEnds": true})).unwrap();
+    assert_eq!(r["removed"], json!(n), "the trim itself is whole");
+    assert_eq!(r["joined"], json!(super::join::MAX_JOINS), "{}", r["joined"]);
+    assert_eq!(r["joinLimit"], json!(true));
+    let (mut joined, mut open) = (0, 0);
+    for (k, (h, v)) in units.iter().enumerate() {
+        let y = 10.0 + 10.0 * k as f64;
+        if exists(&s, *h) && exists(&s, *v) {
+            // Not reached: both still there, h ending at the cut, apart from v.
+            open += 1;
+            assert!(near(ends(&s, *h).1, 2.0, y), "unit {k}: {:?}", ends(&s, *h));
+            assert_eq!(path(&s, *h).subpaths.len(), 1);
+        } else {
+            // Joined into one path of one open subpath through the corner.
+            joined += 1;
+            let left = if exists(&s, *h) { *h } else { *v };
+            assert_eq!(path(&s, left).subpaths.len(), 1, "unit {k}");
+            assert!(runs_through(&s, left, &[(0.0, y), (2.0, y), (2.0, y - 4.0)]), "unit {k}: {:?}", anchors(&s, left));
+        }
+    }
+    assert_eq!((joined, open), (super::join::MAX_JOINS, 100));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(units.iter().all(|(h, v)| exists(&s, *h) && exists(&s, *v) && path(&s, *h).subpaths[0].anchors.len() == 2));
+}
+
+/// Below the limits a trim says nothing of them.
+#[test]
+fn a_trim_within_the_limits_does_not_say_joinlimit() {
+    let mut s = session();
+    plus(&mut s);
+    s.execute(TRIM, &json!({"at": [150, 100], "joinEnds": true})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [100, 50], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(1));
+    assert!(r.get("joinLimit").is_none(), "{r}");
+}
+
+/// The places a trim joins ends at are counted once per spot, and at most MAX_PLACES of them.
+#[test]
+fn join_places_are_each_counted_once_and_bounded() {
+    use craft_geom::Point;
+    let (p, more) = super::join::places([Point::new(1.0, 1.0), Point::new(1.0, 1.0), Point::new(5.0, 1.0)]);
+    assert_eq!((p.len(), more), (2, false));
+    let many = (0..super::join::MAX_PLACES + 1).map(|i| Point::new(i as f64, 0.0));
+    let (p, more) = super::join::places(many);
+    assert_eq!((p.len(), more), (super::join::MAX_PLACES, true));
+}
+
+/// The tool's Join Cut Ends option, off by default, sends `joinEnds` with its trims.
+#[test]
+fn the_tools_join_ends_option_joins_what_its_click_leaves() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+    let view = crate::ViewInfo { smart_guides: false, ..crate::ViewInfo::default() };
+    s.select_tool("trimAtCrossings", view).unwrap();
+    assert_eq!(s.tool_options_of("trimAtCrossings")["joinEnds"], json!(false));
+    let click = |s: &mut Session| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 50.0), view).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 50.0), view).unwrap();
+    };
+    click(&mut s);
+    assert!(exists(&s, h) && exists(&s, v), "off: the ends stay apart");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.set_tool_option_cmd(&json!({"key": "joinEnds", "value": 1})).is_err());
+    s.set_tool_option_cmd(&json!({"key": "joinEnds", "value": true})).unwrap();
+    click(&mut s);
+    assert!(exists(&s, h) && !exists(&s, v), "on: v's new end joins h's end");
+}
