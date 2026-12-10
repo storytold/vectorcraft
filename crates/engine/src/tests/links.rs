@@ -2594,7 +2594,7 @@ fn confined_clipboard_svg_refuses_a_linked_image_file_outside_the_read_roots() {
 }
 
 /// `clipboard.flavours` and the session's flavors leave out the SVG, and its markup as text, that
-/// `clipboard.exportSvg` withholds from a confined caller; the PNG is still listed. The SVG is listed
+/// `clipboard.exportSvg` withholds from a confined caller; the PDF and the PNG are still listed. The SVG is listed
 /// while its image's pixels are held, and for a caller with no read roots.
 #[test]
 fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
@@ -2609,17 +2609,17 @@ fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     s.execute("edit.copy", &json!({})).unwrap();
     let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
-    let (text, svg, png) = ("text/plain", "image/svg+xml", "image/png");
+    let (text, svg, pdf, png) = ("text/plain", "image/svg+xml", "application/pdf", "image/png");
     let listed = |s: &mut Session| confine(roots.as_ref(), || s.execute("clipboard.flavours", &json!({}))).unwrap()["flavours"].clone();
-    assert_eq!(listed(&mut s), json!([text, svg, png]));
+    assert_eq!(listed(&mut s), json!([text, svg, pdf, png]));
 
     without_pixels(&mut s, a);
     s.execute("edit.copy", &json!({})).unwrap();
-    assert_eq!(listed(&mut s), json!([png]));
+    assert_eq!(listed(&mut s), json!([pdf, png]));
     let made = confine(roots.as_ref(), || s.clipboard_flavours());
     assert!(made.iter().all(|f| f.mime != svg && f.mime != text), "{:?}", made.iter().map(|f| f.mime).collect::<Vec<_>>());
-    assert_eq!(confine(roots.as_ref(), || s.clipboard_flavour_types()), [png]);
-    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([text, svg, png]));
+    assert_eq!(confine(roots.as_ref(), || s.clipboard_flavour_types()), [pdf, png]);
+    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([text, svg, pdf, png]));
 }
 
 /// A confined caller's SVG with Preserve Editing Capabilities is refused while the stored brush

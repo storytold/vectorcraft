@@ -330,6 +330,8 @@ pub struct Prefs {
     pub pdf_text_as: String,
     // Clipboard Handling
     pub copy_as_svg: bool,
+    /// On Copy: PDF: Copy and Cut also give other apps a PDF of the art (on by default). Saved
+    /// preferences keep the value they were saved with.
     pub copy_as_pdf: bool,
     pub copy_aicb: bool,
     pub aicb_mode: String,
@@ -724,7 +726,7 @@ impl Default for Prefs {
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
             copy_as_svg: true,
-            copy_as_pdf: false,
+            copy_as_pdf: true,
             copy_aicb: false,
             aicb_mode: s("preserveAppearance"),
             paste_text_formatting: s("keep"),

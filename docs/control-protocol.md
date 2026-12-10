@@ -227,9 +227,11 @@ The returned `dialog` field holds `rotate`, `scale`, `reflect` or `shear`, respe
 `groupSelection` it opens the Move dialog (`key` in `ui.inspect`: `object.move`), with the same failure, and returns
 `dialog: "move"`. Move opens on the offset of the last
 drag or Move (`dx`, `dy`) and with the `copy`, `objects` and `preview` it was last confirmed with (its `patterns` is
-the `transformPatternTiles` preference, which its OK sets). `ui.key` Enter with one of those seven
-tools opens its dialog too (nothing happens without a selection), with the transform tools' `origin` at their reference
-point. For `lineSegment`, `arc`, `rectangularGrid` and `polarGrid` it opens the tool's Tool Options: the dialog its
+the `transformPatternTiles` preference, which its OK sets). For `selectByPath` it opens Select by Path Tool Options
+(dialog `selectByPathOptions`, field `ignoreFillAreas`, off by default; OK runs
+`tool.setOption {tool: "selectByPath", values}`), even without a selection. `ui.key` Enter with one of those eight
+tools opens its dialog too (nothing happens without a selection for the first seven), with the transform tools' `origin`
+at their reference point. For `lineSegment`, `arc`, `rectangularGrid` and `polarGrid` it opens the tool's Tool Options: the dialog its
 click opens (kind = the tool id) without `x` and `y`, whose `ui.dialog.confirm` runs
 `tool.setOption {tool, values}` and draws nothing; the next drag with the tool and its click dialog use the values
 (the line's `fillLine`, the grids' Default Size `width`, `height` and `reference` too; the arc's and the grids'
