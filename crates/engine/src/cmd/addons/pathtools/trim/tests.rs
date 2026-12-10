@@ -1315,9 +1315,50 @@ fn the_ends_looked_at_count_against_a_limit() {
     let rule = super::join::join_rule(&json!({"joinEnds": true})).unwrap().unwrap();
     let at = [craft_geom::Point::new(100.0, 100.0)];
     let tight = super::join::Limits { scanned: 1, ..super::join::Limits::TRIM };
-    let old = std::collections::HashSet::new();
-    let w = super::join::weld(&mut d, None, &at, &fresh, &old, rule, tight).unwrap();
+    // Both ends of each piece the trim left, as new.
+    let new: std::collections::HashSet<super::join::End> = fresh.iter().flat_map(|id| [(*id, 0, true), (*id, 0, false)]).collect();
+    let w = super::join::weld(&mut d, None, &at, new.clone(), rule, tight).unwrap();
     assert!(w.limited && w.count == 0, "{w:?}");
-    let w = super::join::weld(&mut d, None, &at, &fresh, &old, rule, super::join::Limits::TRIM).unwrap();
+    assert!(w.scanned <= 1, "the lookup stops at the limit, not after it: {w:?}");
+    let w = super::join::weld(&mut d, None, &at, new, rule, super::join::Limits::TRIM).unwrap();
     assert!(!w.limited && w.count == 1, "{w:?}");
+}
+
+/// Review #11545: a cut end is new even where another subpath of the same path already ends:
+/// cuts are known by the subpath they were made in, not by position.
+#[test]
+fn a_cut_end_at_another_subpaths_end_still_joins() {
+    let mut s = session();
+    // A horizontal subpath through (20, 10), and a diagonal one starting there.
+    let p = svg(&mut s, "M0 10 L20 10 L40 10 M20 10 L50 40");
+    line(&mut s, &[(20.0, 0.0), (20.0, 20.0)], false);
+    // The stretch from the open end at (0, 10) to the crossing at x = 20 goes: the horizontal's new
+    // end at (20, 10) lies on the diagonal's start.
+    let r = s.execute(TRIM, &json!({"at": [10, 10], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    assert_eq!(path(&s, p).subpaths.len(), 1);
+    assert!(runs_through(&s, p, &[(40.0, 10.0), (20.0, 10.0), (50.0, 40.0)]), "{:?}", anchors(&s, p));
+}
+
+/// Review #11545: two ends both within reach of a cut place but not of each other don't join.
+#[test]
+fn ends_near_a_cut_place_join_only_when_near_each_other() {
+    let mut s = session();
+    let red = line(&mut s, &[(0.0, 100.0), (200.0, 100.0)], false);
+    let blue = line(&mut s, &[(0.0, 100.0008), (200.0, 100.0008)], false);
+    line(&mut s, &[(100.0, 0.0), (100.0, 200.0)], false);
+    // An existing blue end just below the red line, 0.0016 pt from the blue line's cut.
+    let end = line(&mut s, &[(100.0, 99.9992), (150.0, 50.0)], false);
+    s.edit("look", |d, _| {
+        for id in [blue, end] {
+            d.node_mut(id).unwrap().opacity = 0.5;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let _ = red;
+    let r = s.execute(TRIM, &json!({"rect": [150, 99, 10, 2], "joinEnds": {"sameStyle": true}})).unwrap();
+    assert_eq!(r["removed"], json!(2), "{r}");
+    assert_eq!(r["joined"], json!(0), "{r}");
+    assert!(exists(&s, end) && exists(&s, blue));
 }

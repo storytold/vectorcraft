@@ -80,6 +80,9 @@ fn pick(p: &Value) -> Result<Pick> {
     }
 }
 
+/// A path to trim: its id, the pieces that take its place, and which of their ends cuts made.
+type Planned = (NodeId, Vec<craft_geom::PathData>, Vec<(bool, bool)>);
+
 fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.pathtools.trim";
     let pick = pick(p)?;
@@ -90,14 +93,13 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let root = crate::cmd::ordinary_isolation(st);
     let trimmed = plan::plan_joined(&st.doc, root, &pick, Limits::COMMAND, &mut Stretches::default(), join).map_err(|e| bad(C, e.message()))?;
     let removed: usize = trimmed.iter().map(|t| t.count).sum();
-    // The ends the trimmed paths had, and where the removed stretches were cut: the places new
-    // ends may be joined (not where a stretch ran to an open end, which leaves no new end).
-    let old = join::old_ends(trimmed.iter().filter_map(|t| st.doc.node(t.id).and_then(|n| n.path_data())));
+    // Where the cuts were made: the places new ends may be joined (the planner leaves out where a
+    // stretch ran to an open end, which leaves no new end).
     let (cuts, too_many_cuts) = match join_ends {
-        Some(_) => join::places(join::cut_places(trimmed.iter().flat_map(|t| &t.removed), &old)),
+        Some(_) => join::places(trimmed.iter().flat_map(|t| t.cuts.iter().copied())),
         None => (vec![], false),
     };
-    let plan: Vec<(NodeId, Vec<_>)> = trimmed.into_iter().map(|t| (t.id, t.pieces)).collect();
+    let plan: Vec<Planned> = trimmed.into_iter().map(|t| (t.id, t.pieces, t.cut_ends)).collect();
     if plan.is_empty() {
         let mut r = json!({ "ids": [], "removed": 0 });
         if join_ends.is_some() {
@@ -107,7 +109,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut welded = join::Welded::default();
     let ids = s.edit(LABEL, |d, sel| {
-        let trimmed: Vec<NodeId> = plan.iter().map(|(id, _)| *id).collect();
+        let trimmed: Vec<NodeId> = plan.iter().map(|(id, ..)| *id).collect();
         // The compound paths that may lose their last member.
         let mut compounds: Vec<NodeId> = trimmed
             .iter()
@@ -122,11 +124,29 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         let mut selected_ids: HashSet<NodeId> = sel.objects.iter().copied().collect();
         let mut joining: Vec<NodeId> = vec![];
         let mut gone: Vec<NodeId> = vec![];
-        for (id, pieces) in plan {
+        // The ends cuts made, on the paths that take the pieces' places.
+        let mut new_ends: HashSet<join::End> = HashSet::new();
+        for (id, pieces, cut_ends) in plan {
             let selected = selected_ids.contains(&id);
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
+            let shapes: Vec<usize> = pieces.iter().map(|pd| pd.subpaths.len()).collect();
             let made = replace_with_pieces(d, &mut beside, id, pieces)?;
+            // Each piece became a path, in order, its subpaths in order.
+            if made.len() == shapes.len() {
+                let mut flags = cut_ends.iter();
+                for (n, count) in made.iter().zip(&shapes) {
+                    for si in 0..*count {
+                        let Some((first, last)) = flags.next() else { break };
+                        if *first {
+                            new_ends.insert((*n, si, true));
+                        }
+                        if *last {
+                            new_ends.insert((*n, si, false));
+                        }
+                    }
+                }
+            }
             // The pieces of a selected path are selected; what was not selected stays so.
             if made.is_empty() {
                 gone.push(id);
@@ -144,7 +164,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sel.remove_all(gone);
         if let Some(rule) = join_ends {
-            welded = join::weld(d, root, &cuts, &all, &old, rule, join::Limits::TRIM)?;
+            welded = join::weld(d, root, &cuts, std::mem::take(&mut new_ends), rule, join::Limits::TRIM)?;
             // A path a join changed has its anchors numbered anew: what was direct-selected on it goes.
             for id in &welded.changed {
                 sel.anchors.remove(id);
