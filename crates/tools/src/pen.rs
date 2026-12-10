@@ -35,7 +35,7 @@ use craft_geom::{Anchor, BezPath, Point, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 
-use crate::direct::hit_handle;
+use crate::direct::hit_handle_over;
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -230,7 +230,7 @@ fn pick_endpoint(first: Option<Point>, last: Point, p: Point, tol: f64, tie: End
 fn alt_converts(cx: &ToolContext, p: Point, m: Mods) -> bool {
     let point = cx.point_tol();
     m.alt
-        && (hit_handle(cx, p, point).is_some()
+        && (hit_handle_over(cx, p, point, || shown_anchor_owners(cx)).is_some()
             || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some()
             || crate::draw2::segment_in(cx, shown_anchor_owners(cx), p, cx.pick_tol()).is_some())
 }
@@ -239,7 +239,8 @@ fn alt_converts(cx: &ToolContext, p: Point, m: Mods) -> bool {
 /// end or an anchor, the Reshape Segment cursor over a segment.
 fn alt_cursor(cx: &ToolContext, p: Point) -> Cursor {
     let point = cx.point_tol();
-    if hit_handle(cx, p, point).is_some() || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some() {
+    if hit_handle_over(cx, p, point, || shown_anchor_owners(cx)).is_some() || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some()
+    {
         Cursor::AnchorPoint
     } else {
         Cursor::ReshapeSegment
