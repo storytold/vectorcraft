@@ -369,14 +369,27 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// A CMYK color shows its inks in the CMYK fields in an RGB document too, through the CMYK profile of `inks` when
 /// given, else the active one (the built-in coated CMYK when that profile has no converter).
 fn picker(app: &VectorcraftApp, key: &str, color: &Color, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
-    let converter = picker_cmyk(cmyk || matches!(color, Color::Cmyk { .. }), inks).and_then(|cms| working_cmyk(&cms));
-    let mut dialog = ColorPickerDialog::new(key, tl!("Color Picker"), opening_srgba(color, converter.as_ref(), inks))
+    let converter = fields_cmyk(color, cmyk, inks);
+    let dialog = ColorPickerDialog::new(key, tl!("Color Picker"), opening_srgba(color, converter.as_ref(), inks))
         .eyedropper(true)
         .add_to_swatches(false)
         .gamut(inks.map_or_else(|| gamut(app), |i| gamut_of(i.clone())))
         .working_rgb(WorkingRgb)
         .swatch_view(swatch_view(app));
-    if let Some(converter) = &converter {
+    in_own_model(dialog, color, converter.as_ref())
+}
+
+/// The converter a picker's CMYK fields show `color` through: the CMYK profile of `inks` whenever given, else the
+/// active one with `cmyk` (a CMYK document) or a CMYK `color`. `None`: the picker's built-in coated CMYK, also when the
+/// profile has no converter.
+fn fields_cmyk(color: &Color, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> Option<CmykConverter> {
+    picker_cmyk(cmyk || matches!(color, Color::Cmyk { .. }), inks).and_then(|cms| working_cmyk(&cms))
+}
+
+/// `dialog` with its CMYK fields converting through `converter`, and with a CMYK or Lab `color`'s own values in its
+/// fields, so they show the inks or Lab values as stored rather than what the sRGB color converts back to.
+fn in_own_model(mut dialog: ColorPickerDialog, color: &Color, converter: Option<&CmykConverter>) -> ColorPickerDialog {
+    if let Some(converter) = converter {
         dialog = dialog.cmyk(converter);
     }
     if matches!(color, Color::Cmyk { .. } | Color::Lab { .. }) {
@@ -496,9 +509,16 @@ pub(super) fn rows_changed() -> String {
 /// closed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
-    while let Some((parent, request)) = dialogs.with(|h| h.take_color_request()) {
-        let start = request.color.unwrap_or(Srgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
+    while let Some((parent, mut request)) = dialogs.with(|h| h.take_color_request()) {
         let key = request.key.clone();
+        // A Recolor Artwork row's color opens in its own model, as the picker opened on its own does: a CMYK row shows
+        // its inks in the CMYK fields, and a CMYK document's row converts through the document's CMYK profile.
+        let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
+        let own = super::recolor::row_color(&dialogs, parent, &key).map(|color| {
+            let converter = fields_cmyk(&color, cmyk, None);
+            request.color = Some(opening_srgba(&color, converter.as_ref(), None));
+            (color, converter)
+        });
         let library = super::recolor::limit_to(&dialogs, parent).and_then(|limit| library_index(app, &limit));
         let over_recolor = super::recolor::is_recolor(&dialogs, parent);
         let (swatches, listed) = swatch_view_of(app, over_recolor);
@@ -513,6 +533,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             .gamut(gamut(app))
             .working_rgb(WorkingRgb)
             .swatch_view(swatches);
+        if let Some((color, converter)) = &own {
+            child = in_own_model(child, color, converter.as_ref());
+        }
+        let start = child.opening().map_or(Srgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, |picked| picked.color);
         // As for the picker opened on its own, the canvas stays undimmed, so the parent's live preview shows the true
         // color; presses on it stay blocked.
         if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
@@ -619,6 +643,10 @@ fn finish(
             }
             // The pump applies the answer later; it drops it when the row changed in between.
             super::recolor::answer_row(dialogs, *parent, open.row.clone());
+            // CMYK inks or Lab values in the fields reach the row as they stand, not converted through sRGB.
+            if r.picked.model.as_ref().is_some_and(|v| matches!(v.model, "cmyk" | "lab")) {
+                super::recolor::answer_model(dialogs, *parent, key, color_of(&r.picked));
+            }
             if !super::save_for_web::take_palette_pick(app, *parent, key, open.start, r.picked.color) {
                 dialogs.with(|h| h.answer_color(*parent, key, r.picked.color));
             }
