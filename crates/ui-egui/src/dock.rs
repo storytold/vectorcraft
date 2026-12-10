@@ -34,8 +34,9 @@ const MEMOIZED: [&str; 17] = [
 /// are: while the active tool drags on the canvas they run again only when [`GestureStyle`] changes, not on every move.
 const STYLE_PANELS: [&str; 7] = ["appearance", "character", "color", "gradient", "paragraph", "stroke", "swatches"];
 
-/// The panels shown in a `MemoView` only while the active tool drags on the canvas: every other pass runs them, as it
-/// runs a panel outside [`MEMOIZED`].
+/// The panels shown in a `MemoView` that replays them only while the active tool drags on the canvas: outside such a
+/// drag their key changes in every pass ([`Live::EveryPass`]), so every pass runs them, as it runs a panel outside
+/// [`MEMOIZED`].
 const DRAG_MEMOIZED: [&str; 3] = ["align", "properties", "transform"];
 
 /// What a panel shows of a drag of the active tool on the canvas, which decides the moves that run its body again.
@@ -44,7 +45,7 @@ enum DragShows {
     /// What [`GestureStyle`] reads: the panels in [`STYLE_PANELS`], and the Align panel, whose buttons follow the
     /// selection and the artboards.
     Style,
-    /// What [`GestureStyle`] reads and the Layers panel's rows ([`GestureRows`]).
+    /// The Layers panel's rows and the selection they mark ([`GestureRows`]), and not the paint [`GestureStyle`] reads.
     Rows,
     /// What [`GestureStyle`] reads and where the selection is ([`GestureGeometry`]): the Transform and Properties
     /// panels, whose fields show the selection's position and size while a drag moves it.
@@ -63,17 +64,17 @@ impl DragShows {
         }
     }
 
-    /// When this panel runs again in this pass: on a new generation of [`GestureStyle`], and for the Layers panel of
-    /// [`GestureRows`]. The Transform and Properties panels run in every pass in which [`GestureGeometry`] changed, which
-    /// a drag that moves the selection does on each move, so their containers measure as in a body shown directly.
+    /// When this panel runs again in this pass: the Layers panel on a new generation of [`GestureRows`], every other
+    /// panel on a new generation of [`GestureStyle`]. The Transform and Properties panels also run in every pass in which
+    /// [`GestureGeometry`] changed, which a drag that moves the selection does on each move, so their containers measure
+    /// as in a body shown directly.
     fn live(self, app: &VectorcraftApp, ctx: &egui::Context) -> Live {
-        let (style, _) = GestureStyle::generation(app, ctx);
         match self {
-            DragShows::Style => Live::Drag(style, 0),
-            DragShows::Rows => Live::Drag(style, GestureRows::generation(app, ctx).0),
+            DragShows::Style => Live::Drag(GestureStyle::generation(app, ctx).0, 0),
+            DragShows::Rows => Live::Drag(0, GestureRows::generation(app, ctx).0),
             DragShows::Geometry => match GestureGeometry::generation(app, ctx) {
                 (_, true) => Live::EveryPass,
-                (geometry, false) => Live::Drag(style, geometry),
+                (geometry, false) => Live::Drag(GestureStyle::generation(app, ctx).0, geometry),
             },
         }
     }
@@ -278,8 +279,8 @@ impl BodyInputs {
 enum Live {
     /// Only when another input changes.
     Idle,
-    /// In every pass. The key holds no version, so the containers in the body measure as they do in a body shown
-    /// directly instead of measuring afresh in each pass.
+    /// In every pass. The key takes the pass number and is marked as changing in every pass, so the containers in the
+    /// body measure as they do in a body shown directly instead of measuring afresh in each pass.
     EveryPass,
     /// When one of the generations of what the panel shows of a drag of the active tool changes ([`DragShows::live`]).
     Drag(u64, u64),
@@ -345,7 +346,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
 
 /// What a drag of the active tool can change that the panels with [`DragShows::Style`] show: the active document, its
 /// selection and artboard count, the appearance, opacity, blend mode and type of each selected object and of the
-/// objects inside it, and the paint new art takes.
+/// objects inside it, the units lengths show in, and the paint new art takes.
 struct GestureStyle;
 
 /// One pass's [`GestureStyle`].
@@ -356,6 +357,8 @@ struct StyleSeen {
     artboards: usize,
     objects: Vec<Option<ObjectStyle>>,
     target: Option<ObjectStyle>,
+    /// The General, Stroke and Type units, and whether a number without a unit is read as points.
+    units: (vectorcraft_doc::Unit, vectorcraft_doc::Unit, vectorcraft_doc::Unit, bool),
     paint: vectorcraft_tools::PaintDefaults,
 }
 
@@ -394,14 +397,21 @@ impl GestureStyle {
             artboards: st.doc.artboards.len(),
             objects,
             target,
+            units: (
+                app.session.general_unit(),
+                app.session.stroke_unit(),
+                app.session.type_unit(),
+                app.session.prefs.numbers_without_units_are_points,
+            ),
             paint: app.session.paint.clone(),
         })
     }
 }
 
-/// What a drag of the active tool can change that the Layers panel's rows show besides [`GestureStyle`]: the rows of
-/// the document's tree ([`panels::layers::rows_differ`]), the rows open, highlighted and revealed, the current layer and
-/// isolation mode.
+/// What a drag of the active tool can change that the Layers panel's rows show: the rows of the document's tree
+/// ([`panels::layers::rows_differ`]), the selection they mark, the rows open, highlighted and revealed, the current layer
+/// and isolation mode. The paint of the selected objects is not read: as after a move, their thumbnails are drawn again
+/// when the drag ends.
 struct GestureRows;
 
 /// One pass's [`GestureRows`].
@@ -415,6 +425,7 @@ struct RowsSeen {
 /// The parts of a document's editing state that [`RowsSeen`] compares by value.
 #[derive(PartialEq)]
 struct RowsState {
+    selection: vectorcraft_doc::Selection,
     open: u64,
     highlighted: Vec<vectorcraft_doc::NodeId>,
     current: Option<vectorcraft_doc::NodeId>,
@@ -442,6 +453,7 @@ impl GestureRows {
     fn read(app: &VectorcraftApp) -> Option<RowsSeen> {
         let st = app.session.active()?;
         let state = RowsState {
+            selection: st.selection.clone(),
             open: st.layers_open.generation(),
             highlighted: st.layer_rows.clone(),
             current: st.active_layer,
@@ -453,7 +465,8 @@ impl GestureRows {
 }
 
 /// What a drag of the active tool can change that the Transform and Properties panels show besides [`GestureStyle`]:
-/// each selected object and ruler guide, which a move replaces, the artboards and what the rulers measure from.
+/// each selected object and ruler guide, which a move replaces, the artboards, what the rulers measure from (for the
+/// active artboard too), the reference point, the symbols an instance's bounds come from and the threads of area type.
 struct GestureGeometry;
 
 /// One pass's [`GestureGeometry`]. The document is kept so that the addresses of its objects stay theirs.
@@ -461,6 +474,15 @@ struct GeometrySeen {
     doc: std::sync::Arc<vectorcraft_doc::Document>,
     /// The address of each selected object and ruler guide, 0 for one the document does not hold.
     selected: Vec<usize>,
+    /// The zero point the position fields count from ([`VectorcraftApp::ruler_origin`]).
+    origin: craft_geom::Point,
+    /// The Transform panel's reference point, which the Properties panel shares.
+    reference: usize,
+}
+
+/// Whether `a` and `b` list other symbols: a symbol whose art is not held in the same `Arc` counts as changed.
+fn symbols_differ(a: &[vectorcraft_doc::Symbol], b: &[vectorcraft_doc::Symbol]) -> bool {
+    a.len() != b.len() || a.iter().zip(b).any(|(x, y)| !std::sync::Arc::ptr_eq(&x.art, &y.art) || x.name != y.name || x.dynamic != y.dynamic)
 }
 
 impl GestureGeometry {
@@ -474,11 +496,15 @@ impl GestureGeometry {
             |last: &GeometrySeen, now| {
                 let (a, b) = (&last.doc, &now.doc);
                 last.selected != now.selected
+                    || last.origin != now.origin
+                    || last.reference != now.reference
                     || a.artboards != b.artboards
                     || a.units != b.units
                     || a.ruler_origin != b.ruler_origin
                     || a.rulers != b.rulers
                     || a.artboard_ruler_origins != b.artboard_ruler_origins
+                    || a.text_threads != b.text_threads
+                    || symbols_differ(&a.symbols, &b.symbols)
             },
         )
     }
@@ -488,7 +514,7 @@ impl GestureGeometry {
         let st = app.session.active()?;
         let address = |id: &vectorcraft_doc::NodeId| st.doc.node(*id).map_or(0, |n| std::ptr::from_ref(n).addr());
         let selected = st.selection.objects.iter().chain(&st.selection.guides).map(address).collect();
-        Some(GeometrySeen { doc: st.doc.clone(), selected })
+        Some(GeometrySeen { doc: st.doc.clone(), selected, origin: app.ruler_origin(), reference: app.ui.transform_panel.reference_point })
     }
 }
 
@@ -967,6 +993,101 @@ mod tests {
         assert_eq!(runs_in_moves(&mut panel, 120.0, 120.0), 0, "frames of the Pencil drag replay the Align panel");
         pointer(&mut panel, PointerKind::Up, 160.0, 140.0);
         assert!(runs_in(&mut panel, 1) > 0, "the drag's end runs the Align panel");
+    }
+
+    /// Changes the active document during a drag as a preview's edit does, moving its revision.
+    fn edit_during_drag(panel: &mut Panel, edit: impl FnOnce(&mut vectorcraft_doc::Document, &vectorcraft_doc::Selection)) {
+        let mut app = panel.app();
+        let st = app.session.active_mut().unwrap();
+        let selection = st.selection.clone();
+        edit(std::sync::Arc::make_mut(&mut st.doc), &selection);
+        st.revision += 1;
+    }
+
+    /// Sets the opacity of the first selected object to `opacity`.
+    fn fade(opacity: f32) -> impl FnOnce(&mut vectorcraft_doc::Document, &vectorcraft_doc::Selection) {
+        move |doc, sel| {
+            let id = sel.objects.first().copied().unwrap();
+            doc.node_mut(id).unwrap().opacity = opacity;
+        }
+    }
+
+    /// A paint change of the dragged rectangle that its row does not show (a second opacity, once the row marks the
+    /// first) replays the Layers panel while it runs the Align panel; a change of the selection, a layer targeted, runs the
+    /// Layers panel, whose rows mark it.
+    #[test]
+    fn a_drag_runs_the_layers_panel_on_a_selection_change_and_not_on_a_paint_change() {
+        let mut layers = panel("layers");
+        layers.app().run("ui.layersExpand", json!({"open": true})).unwrap();
+        start_drag(&mut layers, "selection", 30.0, 30.0);
+        runs_in(&mut layers, 1);
+        edit_during_drag(&mut layers, fade(0.25));
+        assert!(runs_in(&mut layers, 1) > 0, "an opacity that the row marks as a styled target runs the Layers panel");
+        edit_during_drag(&mut layers, fade(0.5));
+        assert_eq!(runs_in(&mut layers, 3), 0, "another opacity during the drag replays the Layers panel");
+        {
+            let mut app = layers.app();
+            let st = app.session.active_mut().unwrap();
+            st.selection.target = Some(st.doc.layers[0].id);
+        }
+        assert!(runs_in(&mut layers, 1) > 0, "a layer targeted during the drag runs the Layers panel");
+
+        let mut align = panel("align");
+        start_drag(&mut align, "selection", 30.0, 30.0);
+        runs_in(&mut align, 1);
+        edit_during_drag(&mut align, fade(0.5));
+        assert!(runs_in(&mut align, 1) > 0, "an opacity change during the drag runs the Align panel");
+    }
+
+    /// A ruler guide turned from vertical to horizontal during a drag, which names its row and picks its glyph, runs the
+    /// Layers panel, and the row shows the new name.
+    #[test]
+    fn a_drag_runs_the_layers_panel_when_a_guide_turns() {
+        let mut panel = panel("layers");
+        let guide = {
+            let mut app = panel.app();
+            app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+            app.run("ui.layersExpand", json!({"open": true})).unwrap();
+            let doc = &app.session.active().unwrap().doc;
+            doc.ruler_guides().first().and_then(|g| g.id).unwrap()
+        };
+        start_drag(&mut panel, "selection", 30.0, 30.0);
+        runs_in(&mut panel, 1);
+        assert!(panel.texts().iter().any(|(text, _)| text == "<Vertical Guide>"), "{:?}", panel.texts());
+        edit_during_drag(&mut panel, |doc, _| {
+            if let vectorcraft_doc::NodeKind::RulerGuide { vertical, .. } = &mut doc.node_mut(guide).unwrap().kind {
+                *vertical = false;
+            }
+        });
+        assert!(runs_in(&mut panel, 1) > 0, "a guide that turns during the drag runs the Layers panel");
+        assert!(panel.texts().iter().any(|(text, _)| text == "<Horizontal Guide>"), "{:?}", panel.texts());
+    }
+
+    /// A change of the General unit during a drag runs the Align panel, whose spacing field shows lengths in it.
+    #[test]
+    fn a_drag_runs_the_align_panel_when_the_unit_changes() {
+        let mut panel = panel("align");
+        start_drag(&mut panel, "selection", 30.0, 30.0);
+        runs_in(&mut panel, 1);
+        assert_eq!(runs_in(&mut panel, 3), 0, "frames without a change replay the Align panel");
+        edit_during_drag(&mut panel, |doc, _| doc.units = vectorcraft_doc::Unit::Millimeters);
+        assert!(runs_in(&mut panel, 1) > 0, "a unit change during the drag runs the Align panel");
+        assert_eq!(runs_in(&mut panel, 3), 0, "and the frames after it replay it");
+    }
+
+    /// A reference point picked during a drag without a command runs the Transform and Properties panels, whose
+    /// position fields count from it; frames that keep it replay them.
+    #[test]
+    fn a_drag_runs_the_geometry_panels_when_the_reference_point_changes() {
+        for id in ["transform", "properties"] {
+            let mut panel = panel(id);
+            start_drag(&mut panel, "selection", 30.0, 30.0);
+            runs_in(&mut panel, 1);
+            assert_eq!(runs_in(&mut panel, 3), 0, "frames without a move replay the {id} panel");
+            panel.app().ui.transform_panel.reference_point = 0;
+            assert!(runs_in(&mut panel, 2) > 0, "a new reference point runs the {id} panel");
+            assert_eq!(runs_in(&mut panel, 3), 0, "and the frames after it replay the {id} panel");
+        }
     }
 
     #[test]

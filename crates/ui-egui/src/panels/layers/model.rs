@@ -171,6 +171,8 @@ struct RowLook {
     locked: bool,
     /// A layer's color, Template, Print, Preview and clipping mask.
     layer: Option<([u8; 3], bool, bool, bool, bool)>,
+    /// Whether a ruler guide is vertical, which names its row and picks its glyph.
+    vertical_guide: Option<bool>,
     clips: bool,
     masked: bool,
     effects: bool,
@@ -190,6 +192,10 @@ impl RowLook {
             visible: n.visible,
             locked: n.locked,
             layer,
+            vertical_guide: match n.kind {
+                NodeKind::RulerGuide { vertical, .. } => Some(vertical),
+                _ => None,
+            },
             clips: n.clips(),
             masked: n.extras().mask.is_some(),
             effects: has_effects(n),
