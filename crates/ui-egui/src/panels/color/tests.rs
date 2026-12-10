@@ -118,6 +118,31 @@ fn create_new_swatch_keeps_the_shown_colors_model_in_a_cmyk_document() {
 }
 
 #[test]
+fn a_color_panel_recent_chip_reapplies_its_cmyk_inks() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 25, "m": 75, "y": 50, "k": 12.5}})).unwrap();
+    let ink = target_now(&app).color().unwrap();
+    assert_eq!(ink, Color::cmyk(0.25, 0.75, 0.5, 0.125));
+    app.run("paint.setFill", json!({"color": "#235bb0", "keepModel": true})).unwrap();
+    let rgb = target_now(&app).color().unwrap();
+    let receiver = app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [receiver]})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_ne!(target_now(&app).color(), Some(ink));
+
+    let mut panel = Panel::new(app, show);
+    panel.click(&srgba(&ink).to_hex());
+    assert_eq!(target_now(&panel.app()).color(), Some(ink));
+    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::CmykSliders));
+    panel.click(&srgba(&rgb).to_hex());
+    assert_eq!(target_now(&panel.app()).color(), Some(rgb));
+}
+
+#[test]
 fn the_mode_follows_the_colours_model() {
     let mut app = app();
     app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
