@@ -8,6 +8,14 @@ use crate::import_fonts::FileFontGlyphs;
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
 pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
 
+/// The channels of a decoded raster image's samples, which give the PNG it is stored as.
+#[derive(Clone, Copy)]
+pub(super) enum Samples {
+    Gray,
+    Rgb,
+    Rgba,
+}
+
 pub(super) enum FrameKind {
     Root,
     /// A clip group whose clip path node is stored here.
