@@ -28,7 +28,7 @@ fn outline(s: &Session, id: NodeId) -> (PathData, FillRule) {
 
 fn area(s: &Session, id: NodeId) -> f64 {
     let (p, r) = outline(s, id);
-    vectorcraft_pathops::area(&p, r)
+    craft_pathops::area(&p, r)
 }
 
 fn line(s: &mut Session, a: (f64, f64), b: (f64, f64)) -> NodeId {
@@ -284,7 +284,7 @@ fn fill_area_does_not_fill_across_a_clipped_path_its_mask_cannot_cut() {
     {
         let mut s = session();
         rect(&mut s, 0.0, 0.0, 100.0, 100.0);
-        let n = vectorcraft_pathops::addons::pathtools::MAX_CROSSING_SEGMENTS + 1;
+        let n = craft_pathops::addons::pathtools::MAX_CROSSING_SEGMENTS + 1;
         let pts: Vec<Point> = (0..=n).map(|k| Point::new(-20.0 + 340.0 * k as f64 / n as f64, y)).collect();
         let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
         let huge = insert_path(&mut s, PathData::single(craft_geom::SubPath::polyline(&pts, false)), look);
@@ -533,7 +533,7 @@ fn fill_area_finds_a_nearby_area_beside_a_huge_distant_path() {
         line(&mut s, (lo - 20.0, hi), (hi + 20.0, hi));
         line(&mut s, (lo, lo - 20.0), (lo, hi + 20.0));
         line(&mut s, (hi, lo - 20.0), (hi, hi + 20.0));
-        let n = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+        let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
         let pts: Vec<Point> = (0..=n).map(|k| Point::new(huge_x + 400.0 * k as f64 / n as f64, 500.0 + (k % 2) as f64)).collect();
         let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
         s.edit("t", |d, _| {
@@ -559,7 +559,7 @@ fn fill_area_finds_a_long_area_beside_a_huge_path() {
     line(&mut s, (0.0, -30.0), (0.0, 30.0));
     line(&mut s, (800.0, -30.0), (800.0, 30.0));
     line(&mut s, (-10.0, 0.0), (810.0, 0.0));
-    let n = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+    let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
     let pts: Vec<Point> = (0..=n).map(|k| Point::new(300.0 + 200.0 * k as f64 / n as f64, 60.0 + (k % 2) as f64 * 0.5)).collect();
     let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     s.edit("t", |d, _| {
@@ -589,7 +589,7 @@ fn fill_area_does_not_fill_across_a_huge_path_it_left_out() {
             line(&mut s, (0.0, -20.0), (0.0, 420.0));
             line(&mut s, (400.0, -20.0), (400.0, 420.0));
         }
-        let n = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+        let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
         let pts: Vec<Point> = (0..=n).map(|k| Point::new(-20.0 + 440.0 * k as f64 / n as f64, 300.0)).collect();
         let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
         s.edit("t", |d, _| {
@@ -622,7 +622,7 @@ fn fill_area_fills_an_area_that_a_left_out_paths_box_holds_but_its_segments_miss
         line(&mut s, (-20.0, 400.0), (420.0, 400.0));
         line(&mut s, (0.0, -20.0), (0.0, 420.0));
         line(&mut s, (400.0, -20.0), (400.0, 420.0));
-        let n = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+        let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
         let pts: Vec<Point> = (0..=n).map(|k| Point::new(-2000.0 + 400.0 * k as f64 / n as f64, -1000.0 + (k % 2) as f64)).collect();
         let path = PathData::new(vec![craft_geom::SubPath::polyline(&pts, false), second.clone()]);
         let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
@@ -658,7 +658,7 @@ fn fill_area_fills_an_l_whose_empty_corner_holds_a_left_out_path() {
     let l = [(0.0, 0.0), (400.0, 0.0), (400.0, 100.0), (100.0, 100.0), (100.0, 400.0), (0.0, 400.0)].map(|(x, y)| Point::new(x, y));
     let solid = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
     insert_path(&mut s, PathData::single(craft_geom::SubPath::polyline(&l, true)), solid);
-    let n = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+    let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
     let pts: Vec<Point> = (0..=n).map(|k| Point::new(250.0 + 100.0 * k as f64 / n as f64, 250.0 + (k % 2) as f64)).collect();
     let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     insert_path(&mut s, PathData::single(craft_geom::SubPath::polyline(&pts, false)), look);
@@ -673,7 +673,7 @@ fn fill_area_fills_an_l_whose_empty_corner_holds_a_left_out_path() {
 fn square_beside_a_huge_line(y: f64, gap: f64, click: (f64, f64)) -> Option<f64> {
     let mut s = session();
     rect(&mut s, 0.0, 0.0, 100.0, 100.0);
-    let n = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+    let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
     let pts: Vec<Point> = (0..=n).map(|k| Point::new(-20.0 + 140.0 * k as f64 / n as f64, y - (k % 2) as f64 * 0.1)).collect();
     let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     insert_path(&mut s, PathData::single(craft_geom::SubPath::polyline(&pts, false)), look);
@@ -710,7 +710,7 @@ fn fill_area_stacks_above_a_left_out_path_that_covers_the_area() {
     let layer = s.doc().unwrap().doc.default_layer();
     rect(&mut s, 0.0, 0.0, 100.0, 100.0);
     let over = id_of(&s.execute("layer.new", &json!({"name": "Over"})).unwrap());
-    let n = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS + 1;
+    let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS + 1;
     let pts: Vec<Point> = (0..n)
         .map(|k| {
             let a = k as f64 * std::f64::consts::TAU / n as f64;
@@ -785,7 +785,7 @@ fn fill_area_keeps_paths_a_capped_window_had_not_picked() {
     line(&mut s, (40.0, 400.0), (360.0, 400.0));
     line(&mut s, (0.0, 100.0), (400.0, 100.0));
     line(&mut s, (40.0, 30.0), (360.0, 30.0));
-    let n = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+    let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
     let pts: Vec<Point> = (0..=n).map(|k| Point::new(380.0 + 20.0 * k as f64 / n as f64, 100.0 + (k % 2) as f64 * 0.5)).collect();
     let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     s.edit("t", |d, _| {
@@ -947,7 +947,7 @@ fn fill_area_tool_hovers_a_large_document_on_another_thread() {
 fn fill_area_tool_hovers_beside_a_clipped_path_its_mask_cannot_cut_on_another_thread() {
     let mut s = session();
     rect(&mut s, 0.0, 0.0, 100.0, 100.0);
-    let n = vectorcraft_pathops::addons::pathtools::MAX_CROSSING_SEGMENTS + 1;
+    let n = craft_pathops::addons::pathtools::MAX_CROSSING_SEGMENTS + 1;
     let pts: Vec<Point> = (0..=n).map(|k| Point::new(-20.0 + 140.0 * k as f64 / n as f64, 150.0)).collect();
     let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     let huge = insert_path(&mut s, PathData::single(craft_geom::SubPath::polyline(&pts, false)), look);

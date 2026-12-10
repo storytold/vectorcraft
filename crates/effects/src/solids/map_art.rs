@@ -332,12 +332,12 @@ impl<'a> MapArt<'a> {
                     front.move_to(first);
                     part.iter().skip(1).for_each(|p| front.line_to(*p));
                     front.close_path();
-                    let cut = vectorcraft_pathops::boolean(
+                    let cut = craft_pathops::boolean(
                         &placed,
                         piece.rule,
                         &PathData::from_bezpath(&front),
                         FillRule::NonZero,
-                        vectorcraft_pathops::BoolOp::Intersect,
+                        craft_pathops::BoolOp::Intersect,
                     );
                     rule = FillRule::NonZero;
                     map_path(&cut, map, affine, room)
@@ -695,13 +695,8 @@ fn cell_art(
         let (path, rule) = if whole {
             (path, piece.rule)
         } else {
-            let cut = vectorcraft_pathops::boolean(
-                &PathData::from_bezpath(&path),
-                piece.rule,
-                &f.path(),
-                FillRule::NonZero,
-                vectorcraft_pathops::BoolOp::Intersect,
-            );
+            let cut =
+                craft_pathops::boolean(&PathData::from_bezpath(&path), piece.rule, &f.path(), FillRule::NonZero, craft_pathops::BoolOp::Intersect);
             (cut.to_bezpath(), FillRule::NonZero)
         };
         if path.elements().is_empty() || !path.elements().iter().all(el_is_finite) {
