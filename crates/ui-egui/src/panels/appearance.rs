@@ -471,7 +471,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let can = has && (sel.editable() || dragged);
     let can_delete = can || (has && sel.deletable());
     let body = ui.max_rect();
-    let copy = craft::ui::runtime::pointer::frame(ui.ctx()).mods.alt;
+    let copy = craft::ui::runtime::pointer::mods(ui.ctx()).alt;
     let pass = RefCell::new(Pass::default());
     let footer = RefCell::new(None);
     let shown_target = stroke::target_key(&stroke::edit_target(app, ui.ctx()));
