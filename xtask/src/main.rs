@@ -719,27 +719,103 @@ fn fonts_tests_skip_reason() -> Option<String> {
 /// merge of the pull request into its base (`actions/checkout` on `pull_request`), so this fetches
 /// that commit's parents and compares the merge with the base. An error when HEAD is no merge.
 fn pull_request_changes() -> Result<(Vec<String>, Vec<String>), String> {
-    let git = |args: &[&str]| -> Result<String, String> {
+    let git_bytes = |args: &[&str]| -> Result<Vec<u8>, String> {
         let out = Command::new("git").args(args).current_dir(root()).output().map_err(|e| format!("git {}: {e}", args.join(" ")))?;
         if !out.status.success() {
             return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out.stdout)
     };
+    let git = |args: &[&str]| -> Result<String, String> { Ok(String::from_utf8_lossy(&git_bytes(args)?).into_owned()) };
     let head = git(&["rev-parse", "HEAD"])?.trim().to_owned();
     git(&["fetch", "--no-tags", "--quiet", "--depth=2", "origin", &head])?;
     let parents = git(&["rev-list", "--parents", "-n", "1", "HEAD"])?;
     if parents.split_whitespace().count() != 3 {
         return Err(format!("HEAD {head} is not the merge of a pull request into its base"));
     }
-    // core.quotepath=false keeps a non-ASCII path unquoted, so the crates/text/ prefix check still matches it.
-    let files = git(&["-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "HEAD^1", "HEAD"])?.lines().map(String::from).collect();
-    let lines = git(&["diff", "-U0", "--no-renames", "HEAD^1", "HEAD", "--", "*.rs"])?
+    // -z gives NUL-delimited, never quoted paths, so a path with non-ASCII characters or a double
+    // quote still matches the crates/text/ prefix check.
+    let files: Vec<String> = git_bytes(&["diff", "--name-only", "-z", "--no-renames", "HEAD^1", "HEAD"])?
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    // --text shows the changed lines of a Rust file that .gitattributes marks as binary.
+    let patch = git(&["diff", "-U0", "--text", "--no-renames", "HEAD^1", "HEAD", "--", "*.rs"])?;
+    let mut lines: Vec<String> = patch
         .lines()
         .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++") && !l.starts_with("---"))
         .map(String::from)
         .collect();
+    lines.extend(lines_inside_split_cfg(&patch, &|path| git(&["show", &format!("HEAD:{path}")]).ok()));
     Ok((files, lines))
+}
+
+/// The lines of #[cfg(...)] attributes that span several lines and contain feature, for each
+/// changed line of the zero-context patch that lies inside such an attribute. An edit to another
+/// line of the attribute (a target_os value, say) then counts as a feature-gate change, because
+/// the unchanged cfg and feature lines are not in the diff. show reads a file at HEAD.
+fn lines_inside_split_cfg(patch: &str, show: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut changed: Vec<(String, usize)> = Vec::new();
+    let mut file = String::new();
+    let mut next = 0usize;
+    for l in patch.lines() {
+        if let Some(path) = l.strip_prefix("+++ b/") {
+            file = path.to_owned();
+        } else if let Some(h) = l.strip_prefix("@@ ") {
+            if let Some(plus) = h.split_whitespace().find(|p| p.starts_with('+')) {
+                next = plus[1..].split(',').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            }
+        } else if l.starts_with('+') && !l.starts_with("+++") {
+            changed.push((file.clone(), next));
+            next += 1;
+        }
+    }
+    let mut out = Vec::new();
+    let mut cache: std::collections::HashMap<String, Vec<(usize, usize, String)>> = std::collections::HashMap::new();
+    for (path, line) in changed {
+        let attrs = cache.entry(path.clone()).or_insert_with(|| show(&path).map(|t| split_cfg_attributes(&t)).unwrap_or_default());
+        for (start, end, text) in attrs.iter() {
+            if *start <= line && line <= *end {
+                out.push(text.clone());
+            }
+        }
+    }
+    out
+}
+
+/// (first line, last line, text) of each #[cfg(...)] attribute that spans several lines and
+/// contains feature. Lines are 1-based.
+fn split_cfg_attributes(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text[from..].find("#[cfg(") {
+        let start = from + i;
+        let mut depth = 0usize;
+        let mut end = start + 2;
+        for (k, ch) in text[start + 2..].char_indices() {
+            if ch == '[' {
+                depth += 1;
+            } else if ch == ']' {
+                if depth == 0 {
+                    end = start + 2 + k;
+                    break;
+                }
+                depth -= 1;
+            }
+        }
+        let seg = &text[start..=end.min(text.len() - 1)];
+        let first = text[..start].matches('\n').count() + 1;
+        let last = first + seg.matches('\n').count();
+        if last > first && seg.contains("feature") {
+            out.push((first, last, seg.to_owned()));
+        }
+        from = end + 1;
+        if from >= text.len() {
+            break;
+        }
+    }
+    out
 }
 
 /// Whether changes may change what `no-bundled-fonts-tests` checks: vectorcraft-text, a manifest,
@@ -1059,6 +1135,20 @@ mod tests {
         // A feature gate whose cfg and feature sit on separate lines.
         assert!(touches_fonts(&ui, &v(&["+#[cfg(", r#"+    feature = "default""#, "+)]"])));
         assert!(touches_fonts(&v(&["crates/text/\u{fc}n\u{ef}.rs"]), &[]));
+    }
+
+    #[test]
+    fn an_edit_inside_a_split_feature_gate_runs_the_tests_without_bundled_fonts() {
+        let source = "fn a() {}\n#[cfg(all(\n    feature = \"web\",\n    target_os = \"linux\"\n))]\nfn b() {}\n";
+        assert_eq!(split_cfg_attributes(source).iter().map(|(s, e, _)| (*s, *e)).collect::<Vec<_>>(), [(2, 5)]);
+        let patch = "diff --git a/src/x.rs b/src/x.rs\n--- a/src/x.rs\n+++ b/src/x.rs\n@@ -4 +4 @@\n-    target_os = \"linux\"\n+    target_os = \"windows\"\n";
+        let inside = lines_inside_split_cfg(patch, &|_| Some(source.to_owned()));
+        assert_eq!(inside.len(), 1);
+        let ui = vec!["src/x.rs".to_owned()];
+        assert!(touches_fonts(&ui, &inside));
+        // A changed line outside the attribute adds nothing.
+        let outside = "+++ b/src/x.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn a() { }\n";
+        assert!(lines_inside_split_cfg(outside, &|_| Some(source.to_owned())).is_empty());
     }
 
     #[test]
