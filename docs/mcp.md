@@ -1523,9 +1523,10 @@ the folders at most every 5 seconds unless `rescan: true` requests an immediate 
 name refreshes the listing once it is 5 seconds old. If a setting cannot load a listed profile, the next reading
 tries the file again and leaves the profile out if it still cannot read it. A later use of the name starts another
 reading once the listing is 5 seconds old, even if the last reading left the profile out. These retries continue
-until the profile loads or the app restarts. When a scan recovers an assigned profile, the next color conversion
-for the active document uses it. `rescan: true` re-reads eligible files even
-when their size and modification time match the previous scan. A profile a setting has used stays as it was
+until the profile loads or the app restarts. The active document uses a recovered assigned profile on the next color
+conversion when the configured RGB and CMYK working profiles can both load in their expected color spaces.
+`rescan: true` re-reads eligible files even when their size and modification time match the previous scan.
+A profile a setting has used stays as it was
 first read until the next start, even when its file changes or is removed. Its entry remains listed while discovery
 is enabled. Saved Color Settings that name an installed profile whose file was removed leave the defaults, and the
 desktop app shows a message naming the profile, also when a profile of the other kind has that name. Document-carried
