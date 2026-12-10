@@ -632,12 +632,17 @@ pub struct PrintPlan<'a> {
 
 /// Lay out printing `doc` as `opts` say, for a writer to draw.
 pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>, PdfError> {
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let set = &opts.settings;
     let job = Job::new(doc, set, opts.postscript)?;
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
     let sep = Separator::new(&job.doc, set, opts.postscript);
-    let plates: Vec<Document> = (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).map(|i| sep.plate(&i.name)).collect();
+    let plates: Vec<Document> = (0..job.plates.len())
+        .filter_map(|p| job.ink(Some(p)))
+        .map(|i| sep.plate(&i.name))
+        .collect::<Result<_, _>>()
+        .map_err(|_| PdfError::Cancelled)?;
     let marks = crate::printer_marks(&set.marks);
     let sheets = job
         .sheets
@@ -671,6 +676,7 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
         })
         .collect();
     let order = job.order(set);
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     Ok(PrintPlan { plates, sheets, order, title, created, warnings: job.warnings, setting_notes: job.setting_notes, doc: job.doc })
 }
 

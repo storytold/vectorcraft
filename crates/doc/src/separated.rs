@@ -246,6 +246,14 @@ fn parse_files(s: &str) -> Vec<PlateFile> {
     words.chunks(3).take(MAX_PLATES).filter_map(file).collect()
 }
 
+thread_local! {
+    static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn cached_planes(key: &str) -> Option<Arc<Separated>> {
+    LAST.with_borrow(|last| last.as_ref().filter(|(k, _)| k.as_str() == key).map(|(_, s)| s.clone()))
+}
+
 impl ImageBlob {
     /// A TIFF of separated image `s`: its composite in CMYK, then its plates (Deflate-compressed),
     /// declaring the resolution `ppi` when it is given and both are finite and above 0, and noting
@@ -350,25 +358,43 @@ impl ImageBlob {
     /// image plate after plate). A replacement releases the cache's old reference before reading
     /// its plates, leaving the cache empty if the read fails. Other holders keep their plates.
     pub fn separated(&self) -> Option<Arc<Separated>> {
-        thread_local! {
-            static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
+        self.read_separated(false)
+    }
+
+    /// Plate decoding stops between planes when the current scope is canceled.
+    /// `Err(Cancelled)` indicates cancellation. `Ok(None)` indicates unreadable plates or another image format.
+    pub fn separated_cancellable(&self) -> Result<Option<Arc<Separated>>, crate::cancel::Cancelled> {
+        crate::cancel::check()?;
+        let plates = self.read_separated(true);
+        crate::cancel::check()?;
+        Ok(plates)
+    }
+
+    /// The current thread's cached plates for this image, without decoding or replacing the cache.
+    pub fn separated_cached(&self) -> Option<Arc<Separated>> {
+        if !self.is_separated() {
+            return None;
         }
-        if crate::cancel::check().is_err() || !self.is_separated() {
+        cached_planes(&self.content_key())
+    }
+
+    fn read_separated(&self, cancellable: bool) -> Option<Arc<Separated>> {
+        if !self.is_separated() {
             return None;
         }
         let key = self.content_key();
-        if let Some(cached) = LAST.with_borrow(|last| last.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone())) {
+        if let Some(cached) = cached_planes(&key) {
             return Some(cached);
         }
         LAST.with_borrow_mut(|last| *last = None);
-        let s = Arc::new(read_plates(&self.bytes)?);
+        let s = Arc::new(read_plates(&self.bytes, cancellable)?);
         LAST.with_borrow_mut(|last| *last = Some((key, s.clone())));
         Some(s)
     }
 }
 
 /// The plates of TIFF `bytes`, each the size of its first image.
-fn read_plates(bytes: &[u8]) -> Option<Separated> {
+fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
@@ -376,7 +402,9 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
     // Refuse files beyond the plate or directory limits rather than returning a partial image.
     let mut directories = 1usize;
     while d.more_images() {
-        crate::cancel::check().ok()?;
+        if cancellable {
+            crate::cancel::check().ok()?;
+        }
         directories += 1;
         if directories > MAX_DIRECTORIES {
             return None;
@@ -395,9 +423,13 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
         }
         let data = crate::cmyk::read_samples(&mut d, n, 1)?.into_iter().map(|v| 255 - v).collect();
         plates.push(InkPlate { name, cmyk, data });
-        crate::cancel::progress(plates.len() as u64, 0, "Reading image plates");
+        if cancellable {
+            crate::cancel::progress(plates.len() as u64, 0, "Reading image plates");
+        }
     }
-    crate::cancel::check().ok()?;
+    if cancellable {
+        crate::cancel::check().ok()?;
+    }
     Separated::new(w, h, plates)
 }
 
@@ -438,10 +470,19 @@ mod tests {
                 token.cancel();
             })
         };
-        let result = crate::cancel::scope(&token, Some(sink), || blob.separated());
-        assert!(result.is_none());
+        let result = crate::cancel::scope(&token, Some(sink), || blob.separated_cancellable());
+        assert!(matches!(result, Err(crate::cancel::Cancelled)));
         assert_eq!(*seen.borrow(), [1]);
         assert_eq!(*blob.separated().unwrap(), two());
+    }
+
+    #[test]
+    fn a_canceled_scope_keeps_default_plate_queries_available() {
+        let blob = ImageBlob::separated_tiff(&two(), None, &[]).unwrap();
+        let token = crate::cancel::CancelToken::new();
+        token.cancel();
+        let result = crate::cancel::scope(&token, None, || blob.separated());
+        assert_eq!(result.as_deref(), Some(&two()));
     }
 
     #[test]

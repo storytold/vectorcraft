@@ -12,7 +12,7 @@ use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_ink
 use vectorcraft_doc::overprint::{
     DiscardWhite, colorized_shown_key, darken_overprints, image_overprints_whole, image_row_draws, is_black_ink, is_colorized_image, refuses_colorize,
 };
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, ImageBlob, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, ColorMode, Document, ImageBlob, Node, NodeKind, cancel};
 
 use super::{DEFAULT_FREQUENCY, InkSettings, PrintInk, PrintSettings};
 
@@ -300,7 +300,8 @@ impl<'a> Separator<'a> {
     /// The document as plate `plate`: art, symbols, pattern tiles and images in the grey of the
     /// ink's coverage. Overprinting fills and strokes darken, so where they have none of this
     /// ink the plate below shows through instead of being knocked out.
-    pub fn plate(&self, plate: &str) -> Document {
+    pub fn plate(&self, plate: &str) -> Result<Document, cancel::Cancelled> {
+        cancel::check()?;
         let mut d = self.doc.clone();
         let discard_white = DiscardWhite::printing(&d, |n| !self.converts(n));
         let mut colorized = BTreeSet::new();
@@ -333,7 +334,7 @@ impl<'a> Separator<'a> {
             None => p.cmyk,
         };
         for blob in d.images.values_mut() {
-            if let Some(s) = blob.separated() {
+            if let Some(s) = blob.separated_cancellable()? {
                 if let Some(gray) = s.plate_png(plate, &own, &equivalent) {
                     *blob = gray;
                 }
@@ -351,7 +352,8 @@ impl<'a> Separator<'a> {
         d.images.extend(kept);
         // Every colour is a grey now: nothing to separate on the way out.
         d.color_mode = ColorMode::Rgb;
-        d
+        cancel::check()?;
+        Ok(d)
     }
 }
 

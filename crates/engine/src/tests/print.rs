@@ -20,6 +20,67 @@ fn print(s: &mut Session, p: Value) -> (Vec<u8>, Value) {
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn canceled_native_print_keeps_output_and_journal_and_allows_replay() {
+    for with_path in [true, false] {
+        std::thread::spawn(move || {
+            let (mut s, _) = session();
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+            let planes = vectorcraft_doc::separated::Separated::new(
+                2,
+                1,
+                vec![
+                    vectorcraft_doc::separated::InkPlate { name: "Cyan".into(), cmyk: [0.0; 4], data: vec![255, 0] },
+                    vectorcraft_doc::separated::InkPlate { name: "Black".into(), cmyk: [0.0; 4], data: vec![0, 255] },
+                ],
+            )
+            .unwrap();
+            doc.images.insert("cancel-plates".into(), vectorcraft_doc::ImageBlob::separated_tiff(&planes, None, &[]).unwrap());
+            let image = vectorcraft_doc::ImageObject {
+                key: "cancel-plates".into(),
+                width: 2,
+                height: 1,
+                xf: craft_geom::Affine::scale(50.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let node = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+            doc.insert(doc.default_layer(), 0, node).unwrap();
+            let before_doc = s.doc().unwrap().doc.clone();
+            let before_journal = s.journal.clone();
+            let before_undo = s.doc().unwrap().history.undo.len();
+            let path = std::env::temp_dir().join(format!("vc-canceled-native-print-{}-{with_path}.pdf", std::process::id()));
+            let sentinel = b"keep original print";
+            std::fs::write(&path, sentinel).unwrap();
+            let params = if with_path { json!({"path": path.to_string_lossy()}) } else { json!({}) };
+            let token = vectorcraft_doc::cancel::CancelToken::new();
+            let cancel = token.clone();
+            let sink: vectorcraft_doc::cancel::ProgressSink = std::rc::Rc::new(move |_, _, _| cancel.cancel());
+            let result = vectorcraft_doc::cancel::scope(&token, Some(sink), || s.execute("file.print", &params));
+            assert!(token.is_cancelled());
+            assert!(result.is_err(), "canceled print returned output with path={with_path}");
+            assert_eq!(std::fs::read(&path).unwrap().as_slice(), sentinel);
+            assert_eq!(s.journal, before_journal);
+            assert_eq!(s.doc().unwrap().doc, before_doc);
+            assert_eq!(s.doc().unwrap().history.undo.len(), before_undo);
+            let (bytes, report) = print(&mut s, json!({}));
+            let artboards = vectorcraft_pdf::import(&bytes).unwrap().artboards;
+            assert_eq!(report["pages"].as_u64(), Some(artboards.len() as u64));
+            let recorded = s.journal.last().unwrap().clone();
+            assert_eq!(recorded.0, "file.print");
+            let replayed = s.replay(&recorded.0, &recorded.1).unwrap();
+            let replayed_bytes = vectorcraft_format::base64_decode(replayed["dataBase64"].as_str().unwrap()).unwrap();
+            assert_eq!(vectorcraft_pdf::import(&replayed_bytes).unwrap().artboards, artboards);
+            std::fs::remove_file(&path).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[test]
 fn setup_is_saved_with_the_document_as_one_undo_step() {
     let (mut s, _) = session();
     assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["copies"], 1, "defaults before any setup");

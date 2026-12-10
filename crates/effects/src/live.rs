@@ -79,7 +79,7 @@ pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, |h| live::expand_deep_hooks(n, h))
 }
 
-/// Expand live objects while retaining distorted images with non-Normal blends.
+/// Live expansion retains distorted images with non-Normal blends.
 pub fn expand_live_deep_preserving_image_blends(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, |h| live::expand_deep_hooks(n, Hooks { preserve_image_blends: true, ..h }))
 }

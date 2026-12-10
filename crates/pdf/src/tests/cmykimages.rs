@@ -502,6 +502,41 @@ fn native_separated_jpeg_override_is_reported_without_changing_plate_samples() {
 }
 
 #[test]
+fn native_separated_reports_unsupported_compression_choices() {
+    let d = native_separated_doc();
+    let mut missing = Vec::new();
+    for (compression, warning) in [("none", "uncompressed images"), ("jpeg2000", "JPEG 2000 compression is not supported")] {
+        let report = export_with_report(&d, &opts(json!({"compression": {"color": {"compression": compression}}}))).unwrap();
+        let (draws, _) = drawn_rasters(&report.bytes);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[1].samples, [0, 0, 255, 255]);
+        if !report.warnings.iter().any(|text| text.contains(warning)) {
+            missing.push(compression);
+        }
+    }
+    assert!(missing.is_empty(), "missing warnings for {missing:?}");
+}
+
+#[test]
+fn native_separated_print_plans_stop_when_plate_decoding_is_canceled() {
+    let stopped = [false, true].map(|postscript| {
+        std::thread::spawn(move || {
+            let d = native_separated_doc();
+            let token = vectorcraft_doc::cancel::CancelToken::new();
+            let cancel = token.clone();
+            let sink: vectorcraft_doc::cancel::ProgressSink = std::rc::Rc::new(move |_, _, _| cancel.cancel());
+            let settings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+            let opts = PrintOptions { settings, postscript, ..Default::default() };
+            let result = vectorcraft_doc::cancel::scope(&token, Some(sink), || plan(&d, &opts));
+            token.is_cancelled() && matches!(result, Err(PdfError::Cancelled))
+        })
+        .join()
+        .unwrap()
+    });
+    assert_eq!(stopped, [true, true]);
+}
+
+#[test]
 fn native_separated_nested_intertwine_keeps_the_warp_blend_decision() {
     for blend in [BlendMode::Normal, BlendMode::Multiply] {
         let mut d = native_separated_doc();

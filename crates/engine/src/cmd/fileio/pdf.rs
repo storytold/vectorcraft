@@ -67,7 +67,7 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         name: "compression",
         ty: "object",
         default: "null",
-        description: "{color, gray, mono, compressText} (see document.exportPdf). Native named image plates use ZIP; explicit JPEG returns a warning.",
+        description: "{color, gray, mono, compressText} (see document.exportPdf). Retained native named image plates use ZIP. Selecting JPEG, JPEG 2000, or no compression returns a warning.",
     },
     FormatOption { name: "marks", ty: "object", default: "null", description: "printer's marks (see document.exportPdf)" },
     FormatOption {

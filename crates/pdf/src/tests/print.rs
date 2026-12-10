@@ -52,6 +52,12 @@ fn canceled_print_returns_no_pdf_and_the_next_print_succeeds() {
     token.cancel();
     let result = vectorcraft_doc::cancel::scope(&token, None, || print(&d, &PrintOptions::default()));
     assert!(matches!(result, Err(PdfError::Cancelled)));
+    let plans = [false, true].map(|postscript| {
+        let opts = PrintOptions { postscript, ..Default::default() };
+        let result = vectorcraft_doc::cancel::scope(&token, None, || plan(&d, &opts));
+        matches!(result, Err(PdfError::Cancelled))
+    });
+    assert_eq!(plans, [true, true]);
     let report = print(&d, &PrintOptions::default()).unwrap();
     assert!(!report.bytes.is_empty());
 }

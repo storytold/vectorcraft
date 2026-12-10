@@ -1780,6 +1780,12 @@ Images follow the `compression` settings of their kind (`color`, `gray`, or `mon
 `abovePpi` as placed they are resampled (`downsample`: `average`, `subsample` or `bicubic`) to `ppi`, and compressed
 with `zip`, `jpeg` (at `quality`; images with transparency stay lossless) or `auto` (JPEGs stay JPEG, the others
 lossless). `none`, `jpeg2000`, CCITT and `runLength` are written as ZIP, with a warning when an image needs them.
+
+PDF output that retains native named image plates uses ZIP compression and the `color` downsampling settings.
+Explicit `jpeg`, `jpeg2000`, and `none` compression choices return warnings for those images.
+Composite PDF print uses the image composite when overprints are discarded or simulated.
+`file.print` returns an error before output when native plate decoding is canceled.
+
 The pieces of an image bent by a Warp effect are resampled once, for the widest and the highest size any piece places
 the image at, and all paint that one image.
 A 16-bit PNG that is not resampled, recompressed or converted keeps its 16 bits a sample in PDF 1.5 and later files,
@@ -13174,10 +13180,6 @@ presets (names in use get a number unless `replace`). Saved presets work as `pre
 in `document.exportPdf`, `document.pdfSettings`, `document.export`/`serialize` with format `pdf` and `.ai` saves.
 They are kept across restarts, in the desktop app and in `vectorcraft-cli` alike (see
 [What a headless session remembers](#what-a-headless-session-remembers)).
-
-Native named image plates use ZIP compression in PDF output. An explicit JPEG compression setting returns a warning.
-Composite PDF print uses the image composite for Discard and Simulate and retains the named plates for Preserve.
-A canceled PDF print returns an error before returning bytes.
 
 ```json
 {"name":"run_command","arguments":{"command":"pdf.preset.save","params":{"name":"Web","preset":"Smallest File Size","compatibility":"1.5"}}}

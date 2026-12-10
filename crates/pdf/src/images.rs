@@ -733,6 +733,12 @@ pub(crate) fn separated_grid(c: &CompressionSettings, dims: (u32, u32), size: (f
     sized(&rule(c, Kind::Color), dims, size)
 }
 
+pub(crate) fn separated_compression_note(c: &CompressionSettings) -> Option<&'static str> {
+    rule(c, Kind::Color).instead.or_else(|| {
+        (c.color.compression == ImageCodec::Jpeg).then_some("named image plates use ZIP compression instead of the requested JPEG compression")
+    })
+}
+
 /// Retained samples and a conservative preparation peak, excluding backend compression.
 /// The unchanged spot images share the decoded source. Resampling one plane at a time needs
 /// at most one input copy and one RGBA32F filter intermediate (even for gray).

@@ -91,6 +91,7 @@ struct SeparatedKey {
 }
 
 type SeparatedEntry = (Weak<Vec<u8>>, Option<Arc<PreparedSeparated>>);
+type DecodedEntry = (Weak<Vec<u8>>, Weak<Separated>);
 
 /// One export's fixed document, color output, intent and compression policy. Bound successful
 /// and rejected variants together, retaining prepared handles for the entire export. Unseen
@@ -99,7 +100,7 @@ type SeparatedEntry = (Weak<Vec<u8>>, Option<Arc<PreparedSeparated>>);
 #[derive(Default)]
 pub(super) struct SeparatedCache {
     entries: HashMap<SeparatedKey, SeparatedEntry>,
-    decoded: HashMap<String, Weak<Separated>>,
+    decoded: HashMap<usize, DecodedEntry>,
     sample_bytes: u64,
 }
 
@@ -306,9 +307,16 @@ impl Exporter<'_> {
         // their samples, so it can read at most four process planes in addition to these spots.
         let room = MAX_RASTER_ALLOC.saturating_sub(self.separated_images.sample_bytes);
         let pixels = u64::from(dims.0) * u64::from(dims.1);
-        let key = blob.content_key();
-        let shared = self.separated_images.decoded.get(&key).and_then(Weak::upgrade);
-        let decoded_bytes = shared.as_ref().map_or(0, |planes| pixels * planes.plates.len() as u64);
+        let key = Arc::as_ptr(&blob.bytes) as usize;
+        let shared = self.separated_images.decoded.get(&key).and_then(|(_, planes)| planes.upgrade()).or_else(|| blob.separated_cached());
+        let decoded_bytes = shared.as_ref().map_or(0, |planes| {
+            let identity = Arc::downgrade(planes);
+            if self.separated_images.decoded.values().any(|(_, known)| Weak::ptr_eq(known, &identity)) {
+                pixels * planes.plates.len() as u64
+            } else {
+                0
+            }
+        });
         let most_spots = blob.spot_plates().len();
         let most_planes = match &shared {
             Some(planes) => planes.plates.len() as u64,
@@ -324,7 +332,13 @@ impl Exporter<'_> {
             return Err(SEPARATED_LIMIT);
         }
         cancel::check().map_err(|_| WRITE_FAILED)?;
-        let planes = shared.or_else(|| blob.separated()).ok_or("named image plates could not be read; their composite was exported instead")?;
+        let planes = match shared {
+            Some(planes) => planes,
+            None => blob
+                .separated_cancellable()
+                .map_err(|_| WRITE_FAILED)?
+                .ok_or("named image plates could not be read; their composite was exported instead")?,
+        };
         cancel::check().map_err(|_| WRITE_FAILED)?;
         let mut spots = Vec::new();
         let mut mixed = Vec::new();
@@ -377,11 +391,11 @@ impl Exporter<'_> {
         if converted_spot {
             self.warn("named image plates without a matching spot swatch were converted to their process equivalents");
         }
-        if self.compression.color.compression == crate::ImageCodec::Jpeg {
-            self.warn("named image plates use ZIP compression instead of the requested JPEG compression");
+        if let Some(note) = crate::images::separated_compression_note(self.compression) {
+            self.warn(note);
         }
         if dims == to && !named.is_empty() {
-            self.separated_images.decoded.insert(key, Arc::downgrade(&planes));
+            self.separated_images.decoded.insert(key, (Arc::downgrade(&blob.bytes), Arc::downgrade(&planes)));
         }
         self.separated_images.sample_bytes += bytes + icc_bytes;
         Ok(PreparedSeparated { base, spots: named })
@@ -908,6 +922,12 @@ mod tests {
         let second = exporter.build_separated(&blob, (2, 1), (2, 1), false, true).unwrap();
         assert_eq!(exporter.separated_images.sample_bytes - first_bytes, 8);
         assert_eq!((first.spots.len(), second.spots.len()), (1, 1));
+        let alias = ImageBlob::new(blob.mime.clone(), blob.bytes.as_ref().clone());
+        assert!(!Arc::ptr_eq(&blob.bytes, &alias.bytes));
+        let before_alias = exporter.separated_images.sample_bytes;
+        let aliased = exporter.build_separated(&alias, (2, 1), (2, 1), true, true).unwrap();
+        assert_eq!(exporter.separated_images.sample_bytes - before_alias, 8);
+        assert_eq!(aliased.spots.len(), 1);
         let room = 2 * crate::images::MAX_ICC as u64 + 8;
         exporter.separated_images.sample_bytes = super::MAX_RASTER_ALLOC - room;
         assert!(exporter.build_separated(&blob, (2, 1), (2, 1), true, true).is_ok());

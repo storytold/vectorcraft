@@ -16,7 +16,7 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
 #[derive(Clone, Copy, Default)]
 pub struct Hooks<'a> {
-    /// Keep distorted images with non-Normal blends available to the caller.
+    /// Distorted images with non-Normal blends remain images when this is `true`.
     pub preserve_image_blends: bool,
     /// Type as its glyph outlines, a symbol instance as its art (see [`Outliner`]).
     pub outline: Outliner<'a>,
