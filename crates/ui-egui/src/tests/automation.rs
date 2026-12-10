@@ -169,7 +169,8 @@ fn a_held_confirm_hides_the_paths_outside_the_read_root() {
     let outside = s(base.join("outside/b.svg"));
     let params = json!({"fields": [{"field": "file", "value": outside}], "action": "confirm"});
     let (mut req, reply) = ControlRequest::new("ui.dialog.set", params);
-    app.held_confirms.push(crate::control::HeldConfirm::hold(&mut req, None, crate::control::Hiding::default()));
+    let target = (egui::Id::unique("held-confirm"), 1);
+    app.held_confirms.push(crate::control::HeldConfirm::hold(&mut req, target, None, crate::control::Hiding::default()));
     // The control channel answers the held confirm with the app's refusal.
     req.reply.send(json!({"ok": false, "error": format!("cannot read {outside}")})).unwrap();
     app.poll_held();
