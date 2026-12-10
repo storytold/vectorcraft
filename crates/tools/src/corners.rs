@@ -108,7 +108,7 @@ impl PathWidgets {
             .map(|c| {
                 // On the bisector at the centre of the arc as drawn, at least the minimum inset
                 // in and at most half the shorter side.
-                let (radius, drawn) = (lc.radius(c.index), lc.drawn_radius(c.index));
+                let (radius, drawn) = (lc.radius(c.index), lc.drawn_radius(c.index) * radius_scale);
                 let k = (drawn / c.sin()).max(MIN_INSET_PX / (scale * (1.0 + c.cos()).sqrt())).min(c.lu.min(c.lv) / 2.0);
                 let at = lc.xf * c.on_bisector(k);
                 Widget { corner: *c, radius, drawn, kind: lc.kind(c.index), angle: angle_in(lc.xf, c), at, picked: picked.contains(&c.index) }
@@ -536,7 +536,9 @@ impl CornerDrag {
             .map(|w| {
                 let lc = cx.doc.node(w.id).and_then(LiveCorners::of)?;
                 let n = lc.base.anchor_count();
-                let (radii, kinds) = ((0..n).map(|k| lc.radius(k)).collect(), (0..n).map(|k| lc.kind(k)).collect());
+                let stored: Vec<_> = (0..n).map(|k| lc.radius(k)).collect();
+                let radii = vectorcraft_doc::resolve_stored_radii(&lc.base, &stored, lc.radii_relative());
+                let kinds = (0..n).map(|k| lc.kind(k)).collect();
                 Some(Outline { corners: lc.corners.clone(), base: lc.base.into_owned(), radii, kinds, xf: w.xf })
             })
             .collect::<Option<Vec<_>>>()?;

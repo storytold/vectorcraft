@@ -741,15 +741,35 @@ fn area_resize_transform_is_conjugated_through_the_text_transform() {
     if let TextKind::Area { frame } = &mut t.kind {
         *frame = live.to_path();
     }
-    let local = Affine::translate((0.0, 20.0)) * Affine::scale_non_uniform(1.0, 0.5) * Affine::translate((0.0, -20.0));
+    let local = Affine::scale_non_uniform(1.0, 0.5);
     let doc = t.xf * local * t.xf.inverse();
     assert!(t.transform_area(doc));
-    let TextKind::Area { frame } = &t.kind else { unreachable!() };
+    let TextKind::Area { frame } = &t.kind else { panic!("area fixture") };
     let b = frame.bounds().unwrap();
     assert!((b.y0 - 0.0).abs() < 1e-8 && (b.y1 - 10.0).abs() < 1e-8, "{b:?}");
-    let crate::LiveShape::Path { base, .. } = t.frame_corners.as_deref().unwrap() else { unreachable!() };
+    let crate::LiveShape::Path { base, .. } = t.frame_corners.as_deref().unwrap() else { panic!("path live shape") };
     assert_eq!(base.bounds().unwrap().y0, 0.0);
     assert_eq!(base.bounds().unwrap().y1, 10.0);
+}
+
+#[test]
+fn area_resize_updates_dormant_live_corner_base() {
+    use crate::LiveShape;
+    let mut t = area_type();
+    let live = LiveShape::Path {
+        base: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 20.0)),
+        radii: vec![0.0; 4],
+        kinds: vec![craft_geom::shapes::CornerKind::Chamfer; 4],
+        radii_relative: false,
+    };
+    t.frame_corners = Some(Box::new(live.clone()));
+    if let TextKind::Area { frame } = &mut t.kind {
+        *frame = live.to_path();
+    }
+    assert!(t.transform_area(Affine::scale_non_uniform(2.0, 1.0)));
+    let LiveShape::Path { base, .. } = t.frame_corners.as_deref().unwrap() else { panic!("path live shape") };
+    assert_eq!(base.bounds().unwrap().width(), 120.0);
+    assert_eq!(t.area_frame().unwrap().bounds().unwrap().width(), 120.0);
 }
 
 #[test]

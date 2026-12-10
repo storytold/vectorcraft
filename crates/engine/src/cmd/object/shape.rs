@@ -539,11 +539,18 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                         convert_radii_relative(live, on);
                         *frame = live.to_path();
                     }
+                    let initialize_relative = relative_radii.filter(|_| t.frame_corners.is_none());
                     if radius.is_none() && kind.is_none() {
                         crate::cmd::typecmd::refresh_bounds(t);
                         continue;
                     }
                     recut(frame, &mut t.frame_corners, sel.anchors.get_mut(id), &picked, radius.map(|r| r / radius_scale), kind);
+                    if let Some(on) = initialize_relative
+                        && let Some(live) = t.frame_corners.as_deref_mut()
+                    {
+                        convert_radii_relative(live, on);
+                        *frame = live.to_path();
+                    }
                     crate::cmd::typecmd::refresh_bounds(t);
                 }
                 continue;

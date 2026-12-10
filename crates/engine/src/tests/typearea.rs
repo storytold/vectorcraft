@@ -601,7 +601,6 @@ fn pen_edits_area_frame_curve_with_direct_selection_handles() {
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": frame_anchor, "which": "in", "x": requested.x, "y": requested.y, "independent": true}))
         .unwrap();
     assert!(near(anchor(&s).h_in, requested));
-    assert!(text(&s, id).frame_corners.is_some());
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(near(anchor(&s).h_out, h));
     let next = Point::new(75.0, 115.0);
@@ -702,7 +701,30 @@ fn changing_rounded_area_handle_keeps_other_corners_live() {
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": 0, "which": "out", "x": at.x, "y": at.y, "independent": true})).unwrap();
     let st = s.doc().unwrap();
     let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
-    assert!((0..4).all(|i| live.radius(i) > 0.0));
+    assert_eq!(live.radius(0), 0.0, "the edited cut corner becomes editable geometry");
+    assert!((1..4).all(|i| live.radius(i) > 0.0), "unaffected radii stay live");
+    let drawn = text(&s, id).area_frame().unwrap();
+    assert!(near(drawn.subpaths[0].anchors[0].h_out, at));
+}
+
+#[test]
+fn setting_area_handle_moves_anchor_and_keeps_other_live_radii() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [1], "radius": 12})).unwrap();
+    let at = Point::new(45.0, 45.0);
+    let handle = Point::new(52.0, 61.0);
+    s.execute(
+        "path.setHandle",
+        &json!({"id": id.0, "anchor": 0, "which": "out", "at": [at.x, at.y], "x": handle.x, "y": handle.y, "independent": true}),
+    )
+    .unwrap();
+    let frame = text(&s, id).area_frame().unwrap();
+    let anchor = frame.subpaths[0].anchors.iter().find(|a| near(a.p, at)).unwrap();
+    assert!(near(anchor.h_out, handle));
+    let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert!(live.radius(1) > 0.0);
 }
 
 #[test]
@@ -926,6 +948,18 @@ fn selected_area_anchor_limits_corner_command_and_relative_mode_is_saved() {
     s.execute("object.setLiveShape", &json!({"id": id.0, "relativeRadii": true, "radius": 15})).unwrap();
     let st = s.doc().unwrap();
     assert!(LiveCorners::of(st.doc.node(id).unwrap()).unwrap().radii_relative());
+}
+
+#[test]
+fn first_area_corner_radius_can_be_created_in_relative_mode() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "relativeRadii": true, "radius": 15})).unwrap();
+    let st = s.doc().unwrap();
+    let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    assert!(live.radii_relative());
+    assert!((0..4).all(|i| live.drawn_radius(i) > 0.0));
 }
 
 #[test]

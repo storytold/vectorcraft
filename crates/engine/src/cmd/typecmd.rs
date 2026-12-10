@@ -404,11 +404,14 @@ fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
     if !finite || b.height() <= 1e-6 || b.width() <= 1e-6 {
         return None;
     }
-    if t.frame_corners.is_none() {
-        let area = frame.to_bezpath().area().abs();
-        if (area - b.area()).abs() > b.area() * 1e-6 {
-            return None;
-        }
+    let fit_area = if let Some(live) = t.frame_corners.as_deref() {
+        let lc = vectorcraft_doc::LiveCorners::new(frame, Some(live))?;
+        lc.base.transformed(lc.xf).to_bezpath().area().abs()
+    } else {
+        frame.to_bezpath().area().abs()
+    };
+    if (fit_area - b.area()).abs() > b.area() * 1e-6 {
+        return None;
     }
     Some(b)
 }

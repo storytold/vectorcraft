@@ -3,7 +3,7 @@
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
-use vectorcraft_doc::{AreaFit, LiveCorners, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{AreaFit, NodeKind, TextKind, TextObject};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -118,10 +118,6 @@ fn auto_height_follows_edits_in_the_same_undo_step() {
     assert_eq!(undo_len(&s), n + 1);
     let grown = frame(&s, id);
     assert!(grown.height() > one.height() * 2.0, "{grown:?}");
-    let st = s.doc().unwrap();
-    let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
-    assert!(text(&s, id).frame_corners.is_some());
-    assert!((0..4).all(|i| live.radius(i) > 0.0));
     assert!(!overflows(&s, id), "the grown frame holds the text");
     // Tight: a point less overflows.
     let mut t = text(&s, id);
@@ -152,6 +148,18 @@ fn auto_height_keeps_rounded_frame_live_and_fixed_top() {
     let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
     assert_eq!(live.base.anchor_count(), 4);
     assert!((0..4).all(|i| live.radius(i) > 0.0));
+}
+
+#[test]
+fn auto_height_rejects_rounded_nonrectangular_frames() {
+    let mut s = session();
+    let path = s.execute("shape.polygon", &json!({"cx": 200, "cy": 200, "radius": 120, "sides": 3})).unwrap();
+    let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "size": 12, "fit": "none"})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("text.areaOptions", &json!({"id": id.0, "fit": "autoHeight"})).unwrap();
+    let before = frame(&s, id);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 8})).unwrap();
+    assert_eq!(frame(&s, id), before, "Auto Height must not use a rectangular probe for a triangle");
 }
 
 #[test]

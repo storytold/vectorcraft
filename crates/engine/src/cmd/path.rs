@@ -719,11 +719,18 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     s.edit("Reshape", |d, _| {
-        if let Some(Node { kind: NodeKind::Text(t), .. }) = d.node_mut(id)
+        if let Some(n) = d.node_mut(id)
+            && n.extras().perspective.is_none()
+            && let NodeKind::Text(t) = &mut n.kind
             && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
+            && t.set_area_handle((si, ai), out, pos, at, independent, symmetric)
         {
-            if !t.set_area_handle((si, ai), out, pos, independent, symmetric) {
-                return Err(EngineError::Other("no such frame handle, or the frame would not be finite".into()));
+            let within = t
+                .area_frame()
+                .and_then(|path| path.bounds())
+                .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD));
+            if !within {
+                return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
             }
             super::typecmd::refresh_bounds(t);
             return Ok(());

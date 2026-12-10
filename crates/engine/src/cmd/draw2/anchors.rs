@@ -122,6 +122,14 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut next = frame.clone();
                 let mut live = t.frame_corners.clone();
                 let anchors = [(si, ai)].into_iter().collect();
+                if let Some(shape) = live.as_deref()
+                    && let Some(lc) = vectorcraft_doc::LiveCorners::new(frame, Some(shape))
+                    && let Some(source) = lc.sources().get(si).and_then(|subpath| subpath.get(ai))
+                    && let Some((bsi, _)) = lc.base.anchors().enumerate().find_map(|(index, (bsi, _, _))| (*source == index).then_some((bsi, index)))
+                    && lc.base.subpaths[bsi].anchors.len() <= 2
+                {
+                    return Err(EngineError::Other("An area text frame must keep at least two anchors per contour.".into()));
+                }
                 let did_remove = vectorcraft_doc::remove_corner_anchors(&mut next, &mut live, &anchors, |sp, gone| {
                     if curvature {
                         for &index in gone.iter().rev() {

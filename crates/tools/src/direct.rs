@@ -224,6 +224,23 @@ enum State {
 /// anchors.
 type FrameAnchors = Vec<(NodeId, Vec<AnchorRef>)>;
 
+fn replace_participating_frame_picks(
+    mut frames: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
+    updated: impl IntoIterator<Item = (NodeId, Vec<AnchorRef>)>,
+) -> (BTreeMap<NodeId, BTreeSet<AnchorRef>>, Vec<NodeId>) {
+    let mut emptied = vec![];
+    for (id, refs) in updated {
+        let refs: BTreeSet<_> = refs.into_iter().collect();
+        if refs.is_empty() {
+            frames.remove(&id);
+            emptied.push(id);
+        } else {
+            frames.insert(id, refs);
+        }
+    }
+    (frames, emptied)
+}
+
 fn frame_source_ids(cx: &ToolContext, items: &FrameAnchors) -> BTreeMap<NodeId, BTreeSet<usize>> {
     items
         .iter()
@@ -413,7 +430,7 @@ impl DirectSelectionTool {
 
     fn frame_picks_valid(&self, selection: &Selection, revision: (u64, u64)) -> bool {
         let dragging = matches!(self.state, State::TypeArea { began: true, .. })
-            || matches!(self.state, State::Handle { id, drag: Some(_), .. } if self.frame.contains_key(&id))
+            || matches!(self.state, State::Handle { id, .. } if self.frame.contains_key(&id))
             || matches!(self.state, State::Corner(ref c) if c.adjusting());
         !self.group
             && !self.frame.is_empty()
@@ -1181,6 +1198,7 @@ impl Tool for DirectSelectionTool {
             return out;
         }
         if let Some((items, d)) = self.frame_nudge(cx, key, mods) {
+            self.pending_frame_sources = frame_source_ids(cx, &items);
             return vec![Action::Exec("text.reshapeArea".into(), reshape_params(&items, d)), Action::Notify(FRAME_PICKED.into())];
         }
         if self.claims_letter(key)
@@ -2318,17 +2336,20 @@ impl DirectSelectionTool {
     fn release_corner(&mut self, cx: &ToolContext, corner: CornerDrag) -> Vec<Action> {
         self.state = State::Idle;
         let before = self.corner_frame_before.take().unwrap_or_default();
+        let mut out = vec![];
         if corner.adjusting() {
             self.pending_frame_sources = corner.frame_sources();
             self.frame = before.into_iter().filter(|(id, _)| !self.pending_frame_sources.contains_key(id)).collect();
         } else {
-            let mut frames = before;
-            for (id, refs) in corner.participating_frame_anchors(cx.doc) {
-                frames.insert(id, refs.into_iter().collect());
+            let (frames, emptied) = replace_participating_frame_picks(before, corner.participating_frame_anchors(cx.doc));
+            for id in emptied {
+                if cx.selection.contains(id) {
+                    out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
+                }
             }
             self.frame = frames;
         }
-        let mut out = corner.finish();
+        out.extend(corner.finish());
         out.push(Action::Notify(FRAME_PICKED.into()));
         out
     }

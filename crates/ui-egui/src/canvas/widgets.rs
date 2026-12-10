@@ -110,7 +110,7 @@ fn corner_target(doc: &Document, id: NodeId, indices: &[usize]) -> Option<Corner
                 doc_point(lc.xf * c.at),
                 *anchors.get(c.before)?,
                 *anchors.get(c.after)?,
-                lc.drawn_radius(i),
+                lc.drawn_radius(i) * if matches!(&node.kind, NodeKind::Text(_)) { lc.xf.determinant().abs().sqrt() } else { 1.0 },
                 corner_kind(lc.kind(i)),
             ))
         })

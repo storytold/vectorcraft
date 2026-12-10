@@ -2,6 +2,16 @@ use super::*;
 use crate::testutil::*;
 use vectorcraft_doc::Selection;
 
+#[test]
+fn empty_corner_pick_replaces_stale_frame_picks_without_dropping_others() {
+    let a = NodeId(1);
+    let b = NodeId(2);
+    let before = BTreeMap::from([(a, BTreeSet::from([(0, 1)])), (b, BTreeSet::from([(0, 2)]))]);
+    let (frames, emptied) = replace_participating_frame_picks(before, [(a, vec![]), (b, vec![(0, 3)])]);
+    assert_eq!(emptied, [a]);
+    assert_eq!(frames, BTreeMap::from([(b, BTreeSet::from([(0, 3)]))]));
+}
+
 /// Direct Selection and Group Selection grab a selected clipped object (picked in the Layers
 /// panel) where its mask hides it, as on its visible part: a drag moves it. With nothing of it
 /// selected there, a press starts a marquee.

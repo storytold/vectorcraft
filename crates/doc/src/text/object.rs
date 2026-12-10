@@ -1,5 +1,3 @@
-use std::collections::{BTreeMap, BTreeSet};
-
 use super::area::{AreaOptions, PathAlign, PathEffect};
 use super::char_style::CharStyle;
 use super::file_fonts::{FileFont, MAX_FILE_FONTS, text_hash};
@@ -470,10 +468,32 @@ impl TextObject {
             && xf.determinant().is_finite()
             && xf.determinant().abs() >= 1e-12
         {
-            let mut next = frame.clone();
-            next.transform(xf.inverse() * a * xf);
+            let local = xf.inverse() * a * xf;
+            let (next, corners) = if let Some(live) = &self.frame_corners
+                && let Some(lc) = crate::LiveCorners::new(frame, Some(live.as_ref()))
+            {
+                let mut base = lc.base.transformed(lc.xf);
+                base.transform(local);
+                let count = base.anchor_count();
+                let live = crate::LiveShape::Path {
+                    base,
+                    radii: (0..count).map(|i| lc.radius(i)).collect(),
+                    kinds: (0..count).map(|i| lc.kind(i)).collect(),
+                    radii_relative: lc.radii_relative(),
+                };
+                (live.to_path(), Some(Box::new(live)))
+            } else {
+                let mut next = frame.clone();
+                next.transform(local);
+                (next, None)
+            };
             if next.anchors().all(|(_, _, p)| p.p.is_finite() && p.h_in.is_finite() && p.h_out.is_finite()) {
                 self.kind = TextKind::Area { frame: next };
+                if corners.is_some() {
+                    self.frame_corners = corners;
+                } else {
+                    self.frame_corners = None;
+                }
                 return true;
             }
             return false;
@@ -519,35 +539,34 @@ impl TextObject {
         self.reshape_area(|frame, to_text| move_anchors(frame, to_text, refs, d))
     }
     /// Set a drawn handle of an area frame in document space, retaining the other live corners.
-    pub fn set_area_handle(&mut self, (si, ai): (usize, usize), out: bool, pos: Point, independent: bool, symmetric: bool) -> bool {
+    pub fn set_area_handle(
+        &mut self,
+        (si, ai): (usize, usize),
+        out: bool,
+        pos: Point,
+        at: Option<Point>,
+        independent: bool,
+        symmetric: bool,
+    ) -> bool {
         let xf = self.xf;
         if let TextKind::Area { frame } = &self.kind
             && let Some(live) = &self.frame_corners
             && xf.determinant().is_finite()
             && xf.determinant().abs() >= 1e-12
-            && let Some(old) = frame.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).copied()
+            && crate::LiveCorners::new(frame, Some(live.as_ref())).is_some_and(|lc| lc.is_cut())
         {
-            let mut next = frame.clone();
-            let mut corners = Some(live.clone());
-            let selected = BTreeSet::from([(si, ai)]);
-            if crate::edit_corner_anchors(&mut next, &mut corners, &selected, |base, selected| {
-                let Some((si, ai)) = selected.first().copied() else { return };
-                let Some(anchor) = base.anchor_mut(si, ai) else { return };
-                let mut drawn = old.transform(xf);
-                drawn.set_handle(out, pos, independent);
-                if symmetric && !independent && frame.subpaths.get(si).is_some_and(|sp| sp.has_segment(ai, !out)) {
-                    let opposite = drawn.p - (pos - drawn.p);
-                    if out { drawn.h_in = opposite } else { drawn.h_out = opposite }
-                }
-                *anchor = drawn.transform(xf.inverse());
-            })
-            .is_some()
-                && next.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite())
-            {
-                self.kind = TextKind::Area { frame: next };
-                self.frame_corners = corners;
-                return true;
+            let mut next = frame.transformed(xf);
+            let has_opposite = next.subpaths.get(si).is_some_and(|sp| sp.has_segment(ai, !out));
+            let Some(anchor) = next.anchor_mut(si, ai) else { return false };
+            if let Some(at) = at {
+                anchor.translate(at - anchor.p);
             }
+            anchor.set_handle(out, pos, independent);
+            if symmetric && !independent && has_opposite {
+                let opposite = anchor.p - (pos - anchor.p);
+                if out { anchor.h_in = opposite } else { anchor.h_out = opposite }
+            }
+            return self.set_anchor_path(&next);
         }
         false
     }
@@ -606,54 +625,52 @@ impl TextObject {
             let after = path.transformed(self.xf.inverse());
             let same_shape = before.subpaths.len() == after.subpaths.len()
                 && before.subpaths.iter().zip(&after.subpaths).all(|(a, b)| a.anchors.len() == b.anchors.len());
-            if same_shape {
-                let mut base = before.clone();
-                let mut corners = Some(live.clone());
-                let mut changed = BTreeSet::new();
-                let mut replacements = BTreeMap::new();
-                let mut targets = BTreeMap::new();
-                let Some(lc) = crate::LiveCorners::new(&before, Some(live.as_ref())) else { return false };
+            if same_shape && let Some(lc) = crate::LiveCorners::new(&before, Some(live.as_ref())) {
+                let mut base = lc.base.transformed(lc.xf);
+                let mut radii: Vec<_> = (0..base.anchor_count()).map(|i| lc.radius(i)).collect();
+                let kinds: Vec<_> = (0..base.anchor_count()).map(|i| lc.kind(i)).collect();
+                let mut changed = false;
                 for (si, (old_sp, new_sp)) in before.subpaths.iter().zip(&after.subpaths).enumerate() {
                     for (ai, (old, new)) in old_sp.anchors.iter().zip(&new_sp.anchors).enumerate() {
-                        if old != new {
-                            changed.insert((si, ai));
-                            let Some(source) = lc.sources().get(si).and_then(|s| s.get(ai)).copied() else { continue };
-                            let mut first = 0;
-                            let source_ref = lc.base.subpaths.iter().enumerate().find_map(|(bsi, sp)| {
-                                let r = (first..first + sp.anchors.len()).contains(&source).then_some((bsi, source - first));
-                                first += sp.anchors.len();
-                                r
-                            });
-                            if let Some(source_ref) = source_ref {
-                                targets.insert(source_ref, (*old, *new));
-                                replacements.insert(source_ref, *new);
-                            }
+                        if old == new {
+                            continue;
                         }
+                        let Some(source) = lc.sources().get(si).and_then(|s| s.get(ai)).copied() else { continue };
+                        let mut offset = 0;
+                        let source_ref = base.subpaths.iter().enumerate().find_map(|(bsi, sp)| {
+                            let r = (offset..offset + sp.anchors.len()).contains(&source).then_some((bsi, source - offset));
+                            offset += sp.anchors.len();
+                            r
+                        });
+                        let Some((bsi, bai)) = source_ref else { continue };
+                        let Some(anchor) = base.anchor_mut(bsi, bai) else { continue };
+                        // A handle on a drawn corner cannot be represented by recutting that same
+                        // corner. Bake only the edited corner into the base; keep every other
+                        // corner's editable radius and kind.
+                        let delta = self.xf * new.p - self.xf * old.p;
+                        let mut moved = *anchor;
+                        moved.translate(delta);
+                        if new.h_in != old.h_in {
+                            moved.h_in = self.xf * new.h_in;
+                        }
+                        if new.h_out != old.h_out {
+                            moved.h_out = self.xf * new.h_out;
+                        }
+                        moved.kind = new.kind;
+                        *anchor = moved;
+                        if let Some(radius) = radii.get_mut(source) {
+                            *radius = 0.0;
+                        }
+                        changed = true;
                     }
                 }
-                if !changed.is_empty()
-                    && crate::edit_corner_anchors(&mut base, &mut corners, &changed, |outline, selected| {
-                        for &(si, ai) in selected {
-                            if let (Some((old, new)), Some(anchor)) = (targets.get(&(si, ai)), outline.anchor_mut(si, ai)) {
-                                if let Some(replacement) = replacements.get(&(si, ai)) {
-                                    let source = anchor.p;
-                                    let mut moved = *replacement;
-                                    moved.translate(source - old.p);
-                                    *anchor = moved;
-                                } else {
-                                    anchor.p += new.p - old.p;
-                                    anchor.h_in += new.h_in - old.h_in;
-                                    anchor.h_out += new.h_out - old.h_out;
-                                }
-                            }
-                        }
-                    })
-                    .is_some()
-                    && let TextKind::Area { frame } = &mut self.kind
-                {
-                    *frame = base;
-                    self.frame_corners = corners;
-                    return true;
+                if changed {
+                    let next = crate::LiveShape::Path { base, radii: std::mem::take(&mut radii), kinds, radii_relative: lc.radii_relative() };
+                    if let TextKind::Area { frame } = &mut self.kind {
+                        *frame = next.to_path();
+                        self.frame_corners = Some(Box::new(next));
+                        return true;
+                    }
                 }
             }
         }
