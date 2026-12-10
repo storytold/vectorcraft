@@ -234,7 +234,7 @@ impl Gen<'_> {
     /// in black.
     pub(super) fn data_line(&mut self, g: &GraphSpec, s: usize, pd: PathData, filled: bool) -> Arc<Node> {
         let band = if filled {
-            vectorcraft_pathops::outline_stroke(&pd, g.filled_line_width(), vectorcraft_pathops::Cap::Butt, vectorcraft_pathops::Join::Miter, 4.0)
+            craft_pathops::outline_stroke(&pd, g.filled_line_width(), craft_pathops::Cap::Butt, craft_pathops::Join::Miter, 4.0)
         } else {
             PathData::default()
         };

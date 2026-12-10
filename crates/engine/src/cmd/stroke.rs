@@ -306,7 +306,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
                 // The region the outline fills (non-zero rule), down to slivers a millionth of a
                 // head unit thin. Measured only once `fits` has bounded the anchors.
                 let fills = |p: &PathData| {
-                    let area = vectorcraft_pathops::unite_all_with(&[(p, craft_geom::FillRule::NonZero)], 1e-6);
+                    let area = craft_pathops::unite_all_with(&[(p, craft_geom::FillRule::NonZero)], 1e-6);
                     area.subpaths.iter().map(|sp| sp.area().abs()).sum::<f64>() > 1e-12
                 };
                 if !CustomArrowhead::fits(&path) || !fills(&path) {

@@ -33,10 +33,10 @@
 //! give none).
 
 use craft_geom::{FillRule, PathData, Rect};
+use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, NodeId};
-use vectorcraft_pathops as po;
 
 use crate::util::{flag, num};
 
