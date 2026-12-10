@@ -119,7 +119,7 @@ fn folder(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap())
 }
 
 /// A session whose scripts keep their data folders in `base/settings/Script Data`.

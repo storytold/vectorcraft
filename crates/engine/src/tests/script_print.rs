@@ -56,7 +56,7 @@ fn folder(name: &str) -> Workspace {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    Workspace(std::fs::canonicalize(&base).unwrap())
+    Workspace(crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap()))
 }
 
 #[test]

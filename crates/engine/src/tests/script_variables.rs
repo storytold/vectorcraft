@@ -319,7 +319,7 @@ fn folder(name: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("vc-script-vars-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap())
 }
 
 /// Runs `main/main.jsx` in `base` with `text`, on `s`.
