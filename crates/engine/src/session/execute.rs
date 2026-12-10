@@ -238,11 +238,12 @@ impl Session {
         }
         // Only top-level commands are journaled (commands that call other commands would otherwise
         // be recorded twice and replay differently).
+        let mut defaults_only = None;
         if self.depth == 0 {
             self.journal_note.clear();
             self.note_depth = 1;
             self.journal_query = false;
-            self.defaults_only_ran = None;
+            defaults_only = self.defaults_only_ran.take();
             self.batch_stash = None;
             self.batch_steps = None;
         }
@@ -299,7 +300,14 @@ impl Session {
             cmd::compositefonts::sync(self);
         }
         let r = r?;
-        if self.depth == 0 {
+        // Select All of edited text, or its replay with editing: true, selects no art: it keeps
+        // the new-art paints and adds no journal entry, even when no text is being edited.
+        let text_only =
+            self.depth == 0 && id == "select.all" && self.journal_note.get("editing").or_else(|| params.get("editing")) == Some(&Value::Bool(true));
+        if text_only {
+            self.defaults_only_ran = defaults_only;
+        }
+        if self.depth == 0 && !text_only {
             if id != "command.batch" || params.get("discard") != Some(&Value::Bool(true)) {
                 self.command_paints(id, selection_was);
             }
@@ -329,7 +337,7 @@ impl Session {
             }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
-        if journaled && self.depth == 0 {
+        if journaled && self.depth == 0 && !text_only {
             // A command from outside that ran inside the interaction is journaled when the
             // interaction ends keeping what it did ([`crate::Interaction::inside_steps`]). A
             // preview's own command leaves what it noted to the preview.
@@ -524,6 +532,7 @@ impl Session {
             // The params' own values win, except a null: it reads as a key left out, so the
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
+            // So does a noted `editing`, the frame Select All of text selected.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
@@ -536,7 +545,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && k != "defaultsOnly") || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }

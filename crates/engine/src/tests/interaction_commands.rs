@@ -3772,3 +3772,143 @@ fn leaving_perspective_type_editing_during_an_interaction_advances_its_baseline_
     assert!(it.revision > revision, "leaving Edit Text advances the baseline revision");
     assert_eq!(it.revision, st.revision, "the baseline revision is the document's new revision");
 }
+
+/// [`two_squares`] with point type that the Type tool edits, the caret at its end → the session,
+/// the type and the journal entry it was made at.
+fn type_being_edited() -> (Session, NodeId, usize) {
+    let (mut s, _, _) = two_squares(true);
+    let start = s.journal.len();
+    let id = s.execute("text.create", &json!({"x": 100, "y": 300, "text": "abc", "size": 20})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 3, "caret": 3}));
+    assert!(s.tool_wants_text(), "the Type tool edits the type");
+    (s, NodeId(id), start)
+}
+
+/// How the Type tool's editing ends before the next command.
+#[derive(Clone, Copy, Debug)]
+enum TypingEnd {
+    Commit,
+    Escape,
+    ToolChange,
+}
+
+/// Select All while the Type tool edits text selects that text and no art, with typing that is not
+/// an undo step yet and with none: the journal has no entry for it, so a replay, where no text is
+/// being edited, selects no art and the next command acts on the type alone.
+#[test]
+fn select_all_of_edited_text_replays_without_selecting_art() {
+    for typed in [true, false] {
+        for end in [TypingEnd::Commit, TypingEnd::Escape, TypingEnd::ToolChange] {
+            for (command, params) in [("object.move", json!({"dx": 50, "dy": 0})), ("edit.clear", json!({})), ("edit.cut", json!({}))] {
+                let at = format!("typed {typed}, {end:?}, {command}");
+                let (mut s, id, start) = type_being_edited();
+                let mut expected = vec!["text.create"];
+                if typed {
+                    s.tool_text("d", view()).unwrap();
+                    assert!(s.in_interaction(), "{at}: the typing is in progress");
+                    expected.push("text.editRange");
+                }
+                s.execute("select.all", &json!({})).unwrap();
+                assert_eq!(s.in_interaction(), typed, "{at}: the typing goes on");
+                assert_eq!(s.doc().unwrap().selection.objects, [id], "{at}: no art is selected");
+                match end {
+                    TypingEnd::Commit => {
+                        s.set_tool_option("commitTyping", &json!(true));
+                        s.commit_interaction().unwrap();
+                    }
+                    TypingEnd::Escape => {
+                        s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+                    }
+                    TypingEnd::ToolChange => s.select_tool("selection", view()).unwrap(),
+                }
+                assert!(!s.in_interaction(), "{at}");
+                s.execute(command, &params).unwrap();
+                expected.push(command);
+                assert_replays_the_same(&s, start, &at);
+                assert_eq!(journaled(&s, start), expected, "{at}");
+            }
+        }
+    }
+}
+
+/// Select All of the text being edited, as a step of a batch: the batch's next steps act on the
+/// type alone, live and on replay.
+#[test]
+fn a_batch_with_select_all_of_edited_text_replays_the_same() {
+    let (mut s, id, start) = type_being_edited();
+    s.execute("command.batch", &json!({"commands": [{"command": "select.all"}, {"command": "object.move", "params": {"dx": 50, "dy": 0}}]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [id], "no art is selected");
+    assert_replays_the_same(&s, start, "batch");
+    let entry = s.journal.last().expect("the batch's entry");
+    assert_eq!(entry.1["commands"][0], json!({"command": "select.all", "params": {"editing": true}}));
+}
+
+/// Select All in a frame of threaded text selects the first frame that holds text, live and on
+/// replay, and the other art is not selected. Actions keep editing: true instead of the frame id,
+/// both for a top-level entry and for a batch step.
+#[test]
+fn select_all_of_a_threaded_story_replays_its_frame_selection() {
+    let (mut s, _, _) = two_squares(true);
+    let start = s.journal.len();
+    let story = "The quick brown fox jumps over the lazy dog. ".repeat(6);
+    let a = s.execute("text.create", &json!({"x": 10, "y": 200, "text": story, "size": 12, "area": {"width": 150, "height": 40}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 150, "height": 150})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 0}));
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(a)], "the first frame is selected");
+    let entry = s.journal.last().expect("the frame selection's entry").clone();
+    assert_eq!(entry, ("select.all".into(), json!({"editing": a})));
+    assert_eq!(s.journal_for_action(s.journal.len() - 1), [("select.all".into(), json!({"editing": true}))]);
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 0}));
+    s.execute("command.batch", &json!({"commands": [{"command": "select.all"}]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(a)], "the batch selects the first frame");
+    assert_eq!(s.journal.last().unwrap().1["commands"][0]["params"]["editing"], a);
+    let action = s.journal_for_action(s.journal.len() - 1);
+    assert_eq!(action[0].1["commands"][0], json!({"command": "select.all", "params": {"editing": true}}));
+    // The frame is selected now: another Select All changes no art selection.
+    let entries = s.journal.len();
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(s.journal.len(), entries, "no entry");
+    s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+    s.execute("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+    assert_replays_the_same(&s, start, "threaded text");
+}
+
+/// Select All of the text being edited and its replay keep a fill set for new art alone.
+#[test]
+fn select_all_of_edited_text_keeps_the_new_art_paints() {
+    let (mut s, _, _) = type_being_edited();
+    s.prefs.new_art_basic = false;
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+    let paint = s.paint.clone();
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(s.paint, paint);
+    s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+    assert!(!s.tool_wants_text(), "no text is being edited on replay");
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+    let paint = s.paint.clone();
+    s.execute("select.all", &json!({"editing": true})).unwrap();
+    assert_eq!(s.paint, paint, "replaying Select All of text keeps the new-art paints");
+}
+
+/// The `editing` of `select.all` is true or a type object's id, and selects only what it names.
+#[test]
+fn select_all_refuses_a_bad_editing_parameter() {
+    let (mut s, target, other) = two_squares(true);
+    for editing in [json!(false), json!("text"), json!(-1), json!(99999), json!(other.0)] {
+        assert!(s.execute("select.all", &json!({"editing": editing})).is_err(), "{editing}");
+        assert_eq!(s.doc().unwrap().selection.objects, [target], "{editing}");
+    }
+    s.execute("select.all", &json!({"editing": true})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [target], "no text is being edited: the selection stays");
+    s.execute("select.all", &json!({"editing": null})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.len(), 2);
+}

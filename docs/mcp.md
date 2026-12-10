@@ -15275,7 +15275,9 @@ angle relative to the instance's box.
 While the Type tool edits text (a click into type, `pointer_gesture` with `"tool":"type"`), `select.all` (Cmd+A,
 `press_key {key: "A", mods: {cmd: true}}`) selects all of that text instead of the art, as in the reference app, and
 returns `{editing, start, end}` (the text's id and the selected byte range, which `text.getRange` and
-`text.setRangeStyle` take); the art selection stays as it is. Without text being edited it selects every object and
+`text.setRangeStyle` take); the art selection stays as it is, and the journal gets no entry. As a `command.batch` step, or
+when it selects another frame of threaded text, its journal entry has `editing`: a replay, where no text is being edited,
+leaves the selection as it is for `editing: true` and selects the frame for `editing: <id>`. Without text being edited it selects every object and
 returns `{count}`. In a frame of threaded text, `select.all` selects the whole story: the Type tool then edits the
 thread's first frame that holds text (which is selected when it was not) with the text of every frame selected, and the reply adds
 `story`, the frames in thread order. `text.getRange {id, story: true}` returns the story's text and runs, which Copy
