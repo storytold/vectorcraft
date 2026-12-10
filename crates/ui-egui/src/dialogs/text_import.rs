@@ -125,7 +125,8 @@ pub struct TextOpen {
 /// `p` asks how to read it first (true) when it is a text file that opens as text (not a PDF or
 /// Affinity file named `.txt`) and `p` gives no `text` options and names no importer: OK opens it as a new document with the options and remembers them for the
 /// next text file, and an error keeps the dialog open. The dialog starts from the options
-/// confirmed last. While any dialog is open, the file waits its turn ([`open_next`]).
+/// confirmed last. While a modal dialog or popup is open, the file waits its turn ([`open_next`]); a
+/// panel in an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
 pub fn offer_open(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> bool {
     if !is_text_name(name)
         || !vectorcraft_engine::cmd::place::opens_as_text(name, bytes)
@@ -136,16 +137,17 @@ pub fn offer_open(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opti
         return false;
     }
     let file = TextOpen { name: name.to_string(), bytes: bytes.to_vec(), path, params: p.clone() };
-    if app.any_dialog_open() || !app.ui.text_opens.is_empty() {
+    if app.dialog_has_keys() || !app.ui.text_opens.is_empty() {
         app.ui.text_opens.push(file);
         return true;
     }
     ask_open(app, file)
 }
 
-/// Asks about the next text file File › Open waits to open, once no dialog is open.
+/// Asks about the next text file File › Open waits to open, once no modal dialog or popup is open (a
+/// panel in an icon column's flyout does not count).
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
-    if app.ui.text_opens.is_empty() || app.any_dialog_open() {
+    if app.ui.text_opens.is_empty() || app.dialog_has_keys() {
         return;
     }
     let file = app.ui.text_opens.remove(0);
