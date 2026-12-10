@@ -2482,19 +2482,23 @@ mod tests {
         let english = "Set Opacity to 40%";
         let german = "40% Deckkraft einstellen";
         let shortcut = "Cmd+Alt+Shift+F10";
+        let displayed_shortcut = parse_chord(shortcut).unwrap().display(crate::keymap::platform());
         OPACITY_PATTERN.set(Some((crate::i18n::Lang::from_pref("de"), "{percent}% Deckkraft einstellen")));
         let (mut app, ctx) = app();
         app.run("shortcuts.set", json!({"id": key, "shortcut": shortcut, "force": true})).unwrap();
         open(&mut app);
         for (language, label) in [("en", english), ("de", german), ("en", english)] {
             app.session.prefs.interface_language = language.into();
+            // The dialog takes the refreshed window catalog on the next full frame.
             crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
-            dialog_pass(&mut app, &ctx);
+            crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+            assert_eq!(crate::i18n::current().code(), language);
             let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
             let preset = keymap.bindable(&command).expect("the same parameterized opacity command");
             assert_eq!(preset.label, label);
             assert_eq!(preset.paths[0].last().map(String::as_str), Some(label));
-            assert_eq!(shown_bindings(keymap, &key), spelled(shortcut));
+            assert_eq!(shown_bindings(keymap, &key), displayed_shortcut);
+            assert_eq!(row_bindings(keymap, &key), (Some(spelled(shortcut)), None));
             assert_eq!(entry(&key).unwrap().label, english);
         }
         OPACITY_PATTERN.set(None);
