@@ -167,9 +167,15 @@ fn picked_color(p: &PickedColor) -> Color {
 
 /// The color a framework pick gives while the panel shows `mode`: a pick without model values (the spectrum, the
 /// Black and White chips) takes the model of the shown CMYK, Grayscale or Lab rows, so the rows stay in that mode.
-fn picked_in(mode: Option<ColorPanelMode>, p: &PickedColor) -> Color {
+/// Such a pick in the CMYK rows converts through the front document's color settings and rendering intent, as the
+/// document converts an RGB color given to it, so a color inside the CMYK gamut reads back as the one picked.
+fn picked_in(app: &VectorcraftApp, mode: Option<ColorPanelMode>, p: &PickedColor) -> Color {
     let c = picked_color(p);
     match mode {
+        Some(m) if p.model.is_none() && mode_model(m) == cms::Model::Cmyk && !holds(m, &c) => {
+            let inks = app.session.active().map_or_else(cms::active, |st| vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc));
+            inks.convert(&c, cms::Model::Cmyk, inks.settings().intent)
+        }
         Some(m) if p.model.is_none() && m != ColorPanelMode::WebColorSliders => convert_to(m, &c),
         _ => c,
     }
@@ -475,12 +481,12 @@ fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) {
 /// gradient stop popover, which embeds the panel, hands its output here too.
 pub(crate) fn apply_output(app: &mut VectorcraftApp, out: &ColorPanelOutput) {
     let tgt = target_now(app);
-    apply_with(app, &tgt, PanelTarget::Foreground, out);
+    apply_with(app, &tgt, PanelTarget::Foreground, out, None);
 }
 
 /// The freeform popover has already verified the point it owns, even when the proxy paint is mixed.
 pub(crate) fn apply_point_output(app: &mut VectorcraftApp, index: usize, color: Color, out: &ColorPanelOutput) {
-    apply_with(app, &Target::Point { index, color }, PanelTarget::Foreground, out);
+    apply_with(app, &Target::Point { index, color }, PanelTarget::Foreground, out, None);
 }
 
 /// [`target`] with the "?" state of [`mixed_now`], for callers without the panel's pass.
@@ -488,15 +494,14 @@ pub(crate) fn target_now(app: &VectorcraftApp) -> Target {
     target_with(app, mixed_now(app))
 }
 
-fn apply_with(app: &mut VectorcraftApp, tgt: &Target, active: PanelTarget, out: &ColorPanelOutput) {
-    let mode = match shown(app, tgt) {
-        ColorPanelShown::Mode(m) => Some(m),
-        _ => None,
-    };
+/// `mode` is the mode the Color panel showed for this pass: a pick without model values goes in as that mode's model
+/// ([`picked_in`]). The popovers, whose panels keep their own mode, pass `None`.
+fn apply_with(app: &mut VectorcraftApp, tgt: &Target, active: PanelTarget, out: &ColorPanelOutput, mode: Option<ColorPanelMode>) {
     for (which, event) in &out.edits {
         let behind = *which != active;
         apply_event(app, event, &EditPath::Preview, &mut |app, picked: &PickedColor, phase| {
-            choose(app, tgt, picked_in(mode, picked), phase, behind);
+            let c = picked_in(app, mode, picked);
+            choose(app, tgt, c, phase, behind);
         });
     }
     if let (Some(event), Some(tint)) = (&out.tint, tgt.tint()) {
@@ -601,6 +606,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if app.session.fill_active { (Well::Primary, PanelTarget::Foreground) } else { (Well::Secondary, PanelTarget::Background) };
     let edited = tgt.color().map(|c| PickedColor::in_model(srgba(&c), model_values(&c)));
     let rows = shown(app, &tgt);
+    let shown_mode = match &rows {
+        ColorPanelShown::Mode(m) => Some(*m),
+        _ => None,
+    };
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
@@ -619,7 +628,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .gamut(printable)
         .working_rgb(&WorkingRgb)
         .show(ui);
-    apply_with(app, &tgt, active_target, &out);
+    apply_with(app, &tgt, active_target, &out, shown_mode);
     let now = app.ui.color_panel.mode;
     // Shift-click on the spectrum cycles the mode inside the panel; the colour follows it here.
     if now != before.mode && picked_mode(now).is_some() {

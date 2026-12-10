@@ -560,13 +560,73 @@ fn a_spectrum_pick_keeps_the_cmyk_sliders() {
     assert!(matches!(fill, Some(Color::Cmyk { .. })), "the selected object's fill stays CMYK: {fill:?}");
     assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::CmykSliders), "the sliders stay CMYK");
     panel.app().run("select.none", json!({})).unwrap();
+    let default = crate::panels::current_paints(&panel.app()).0.color();
     panel.click_at(spectrum.left_center() + egui::vec2(spectrum.width() / 4.0, 0.0));
     let fill = crate::panels::current_paints(&panel.app()).0.color();
+    assert_ne!(fill, default, "the click sets the default fill for new art");
     assert!(matches!(fill, Some(Color::Cmyk { .. })), "the default fill for new art is CMYK: {fill:?}");
 }
 
-/// With the CMYK sliders shown, a click on an RGB recent color still applies that RGB color: only the spectrum's
-/// model-less picks take the shown CMYK model.
+/// With the Grayscale sliders shown, a spectrum pick on the selected object becomes a gray; with the Web Safe RGB
+/// sliders shown, it stays RGB.
+#[test]
+fn a_spectrum_pick_takes_the_grayscale_sliders_model_and_web_safe_stays_rgb() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = app();
+    app.session.fill_active = true;
+    app.run("paint.setFill", json!({"color": {"gray": 0.3}})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::GrayscaleSlider;
+    let mut panel = Panel::new(app, show);
+    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::GrayscaleSlider));
+    let spectrum = panel.rect("Color Ramp");
+    let before = crate::panels::current_paints(&panel.app()).0.color();
+    panel.click_at(spectrum.center());
+    let fill = crate::panels::current_paints(&panel.app()).0.color();
+    assert_ne!(fill, before, "the click picks a new gray");
+    assert!(matches!(fill, Some(Color::Gray { .. })), "the fill stays gray: {fill:?}");
+    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::GrayscaleSlider));
+    panel.app().run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    panel.app().ui.color_panel.mode = ColorPanelMode::WebColorSliders;
+    let before = crate::panels::current_paints(&panel.app()).0.color();
+    panel.click_at(spectrum.center());
+    let fill = crate::panels::current_paints(&panel.app()).0.color();
+    assert_ne!(fill, before, "the click picks a new color");
+    assert!(matches!(fill, Some(Color::Rgb { .. })), "Web Safe RGB keeps RGB: {fill:?}");
+}
+
+/// A spectrum pick with the CMYK sliders shown converts through the document's color settings: read back through the
+/// same settings, the CMYK fill is the color the same click gives with the RGB sliders shown.
+#[test]
+fn a_cmyk_spectrum_pick_reads_back_as_the_color_picked() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.session.fill_active = true;
+    app.run("paint.setFill", json!({"color": "#808080", "keepModel": true})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+    let mut panel = Panel::new(app, show);
+    let spectrum = panel.rect("Color Ramp");
+    let at = spectrum.left_center() + egui::vec2(spectrum.width() / 3.0, 0.0);
+    panel.click_at(at);
+    let Some(rgb @ Color::Rgb { .. }) = crate::panels::current_paints(&panel.app()).0.color() else {
+        panic!("the RGB sliders pick an RGB color");
+    };
+    panel.app().run("paint.setFill", json!({"color": {"c": 10, "m": 20, "y": 30, "k": 0}})).unwrap();
+    panel.app().ui.color_panel.mode = ColorPanelMode::CmykSliders;
+    panel.click_at(at);
+    let Some(cmyk @ Color::Cmyk { .. }) = crate::panels::current_paints(&panel.app()).0.color() else {
+        panic!("the CMYK sliders pick a CMYK color");
+    };
+    let inks = vectorcraft_engine::cmd::colormgmt::doc_cms(&panel.app().session.active().unwrap().doc);
+    let back = inks.convert(&cmyk, cms::Model::Rgb, inks.settings().intent).to_rgb();
+    let want = rgb.to_rgb();
+    let far = back.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+    assert!(far < 0.02, "the CMYK pick {cmyk:?} reads back as {back:?}, not the picked {want:?}");
+}
+
+/// With the CMYK sliders shown, a click on an RGB recent color still applies that RGB color, and a click on a CMYK
+/// recent color applies its own inks: only picks without model values (the spectrum and the Black and White chips)
+/// take the shown CMYK model.
 #[test]
 fn a_recent_rgb_pick_with_the_cmyk_sliders_stays_rgb() {
     use crate::tests::panel_harness::Panel;
@@ -582,6 +642,13 @@ fn a_recent_rgb_pick_with_the_cmyk_sliders_stays_rgb() {
     assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::CmykSliders));
     panel.click(&srgba(&rgb).to_hex());
     assert_eq!(target_now(&panel.app()).color(), Some(rgb));
+    let inks = Color::cmyk(0.6, 0.1, 0.0, 0.05);
+    panel.app().run("paint.setFill", json!({"color": {"c": 60, "m": 10, "y": 0, "k": 5}})).unwrap();
+    assert_eq!(target_now(&panel.app()).color(), Some(inks));
+    panel.app().run("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 100, "k": 0}})).unwrap();
+    panel.frame();
+    panel.click(&srgba(&inks).to_hex());
+    assert_eq!(target_now(&panel.app()).color(), Some(inks), "the CMYK chip applies its own inks");
 }
 
 /// A Color drag of the stop a preview shows moved past its neighbor keeps recoloring that stop on every update,
