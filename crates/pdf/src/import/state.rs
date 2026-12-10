@@ -392,8 +392,9 @@ pub(super) fn rgba_png(rgba: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
     png(&img)
 }
 
-pub(super) fn rgb_png(rgb: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
-    let img = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, rgb).ok()?;
+/// 8-bit samples `px` of `w` × `h` pixels in channel layout `layout` as a PNG.
+pub(super) fn samples_png(px: Vec<u8>, w: u32, h: u32, layout: craft_image_codecs::ChannelLayout) -> Option<Vec<u8>> {
+    let img = craft_image_codecs::Image::from_raw(w, h, layout, craft_image_codecs::SampleType::U8, px).ok()?;
     png(&img)
 }
 
