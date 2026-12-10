@@ -231,7 +231,7 @@ fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
     } else if app.session.prefs.escape_deselects
         && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none())
         && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released())
-        && app.session.active().is_some_and(|d| d.selection.has_objects_or_guides())
+        && app.session.active().is_some_and(|d| d.selection.has_objects_or_guides() || !d.selection.slices.is_empty())
     {
         // Escape Deselects: a plain Escape with nothing else to end deselects. With nothing selected it runs nothing.
         let _ = app.run("select.none", json!({}));

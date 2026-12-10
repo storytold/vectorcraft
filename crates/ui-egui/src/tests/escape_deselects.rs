@@ -54,6 +54,17 @@ fn escape_deselects_only_with_the_preference_on() {
 }
 
 #[test]
+fn escape_deselects_a_selected_slice() {
+    let (mut app, ctx) = app_with_selection(true);
+    app.run("object.slice.create", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.select_tool("sliceSelection");
+    let slices = |app: &VectorcraftApp| app.session.doc().unwrap().selection.slices.len();
+    assert_eq!((selected(&app), slices(&app)), (0, 1), "only the slice is selected");
+    escape(&mut app, &ctx);
+    assert_eq!(slices(&app), 0, "Escape deselects the slice");
+}
+
+#[test]
 fn a_modified_or_repeated_escape_keeps_the_selection() {
     let (mut app, ctx) = app_with_selection(true);
     for modifiers in [Modifiers::SHIFT, Modifiers::ALT] {
