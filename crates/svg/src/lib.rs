@@ -611,7 +611,27 @@ pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Resul
 /// [`import_with`], also returning the object made of each element whose id `ids` lists (the
 /// first object named after it), by element id. Ids with no object are left out.
 pub fn import_finding(svg: &str, opts: &ImportOptions, ids: &std::collections::HashSet<String>) -> Result<(Document, Vec<String>, Found), SvgError> {
-    vectorcraft_doc::depth::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids))
+    import_finding_with_sizing(svg, opts, ids, ImportSizing::Legacy)
+}
+
+/// How SVG viewport pixels and absolute lengths map to document points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportSizing {
+    /// Preserve the historical conversion for roots without a physical width or height.
+    #[default]
+    Legacy,
+    /// Use 96 CSS pixels per inch and convert the viewport and artwork to points at 0.75 pt per pixel.
+    Standard,
+}
+
+/// [`import_finding`] with an explicit SVG sizing convention.
+pub fn import_finding_with_sizing(
+    svg: &str,
+    opts: &ImportOptions,
+    ids: &std::collections::HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<(Document, Vec<String>, Found), SvgError> {
+    vectorcraft_doc::depth::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
 }
 
 /// The object made of each element [`import_finding`] looked for, by element id.

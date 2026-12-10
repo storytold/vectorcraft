@@ -898,6 +898,9 @@ struct Meta {
     /// one a script opened.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     by_script: bool,
+    /// The tab used Standard SVG Open sizing; older copies keep Legacy sizing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_standard_sizing: bool,
 }
 
 /// One of a copy's images: its entry in the copy's area.
@@ -1226,6 +1229,7 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
             // Filled in as the copy is written.
             images: BTreeMap::new(),
             by_script: st.by_script.is_some(),
+            svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
         };
         out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone() });
     }
@@ -1562,6 +1566,9 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     st.imported_from = meta.imported_from.clone();
     st.import_losses = meta.import_losses.clone();
     st.format = SAVE_FORMATS.iter().copied().find(|f| *f == meta.format).unwrap_or("vectorcraft");
+    if meta.svg_open_standard_sizing {
+        st.svg_open_sizing = vectorcraft_svg::ImportSizing::Standard;
+    }
     if meta.by_script {
         st.by_script = Some(crate::doc_state::ByScript::Opened);
     }

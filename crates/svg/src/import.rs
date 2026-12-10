@@ -15,7 +15,7 @@ use vectorcraft_doc::{
 };
 
 use crate::export::Reuse;
-use crate::{ImportOptions, SvgError, fnv1a};
+use crate::{ImportOptions, ImportSizing, SvgError, fnv1a};
 use css::XNode;
 use text::TextSlots;
 
@@ -126,7 +126,7 @@ pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) 
 
 /// The document SVG text `svg` holds, read with `opts`, and the warnings about what it couldn't keep.
 pub(crate) fn import(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
-    import_finding(svg, opts, max_nodes, &HashSet::new()).map(|(doc, warnings, _)| (doc, warnings))
+    import_finding(svg, opts, max_nodes, &HashSet::new(), ImportSizing::Legacy).map(|(doc, warnings, _)| (doc, warnings))
 }
 
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
@@ -136,6 +136,7 @@ pub(crate) fn import_finding(
     opts: &ImportOptions,
     max_nodes: usize,
     wanted: &HashSet<String>,
+    sizing: ImportSizing,
 ) -> Result<(Document, Vec<String>, crate::Found), SvgError> {
     // Before anything reads the tree: the XML reader, usvg, and what is made of its tree, all by
     // recursion.
@@ -162,7 +163,7 @@ pub(crate) fn import_finding(
     // (`convolve_matrices_ok` below), and there is no panic guard to fall back on.
     convolve_matrices_ok(&xml)?;
     let svg = svg.as_ref();
-    let units = RootUnits::of(xml.root_element());
+    let units = RootUnits::of(xml.root_element(), sizing);
     let root_name = root_layer_name(xml.root_element());
     let mut warnings = found.warnings;
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;

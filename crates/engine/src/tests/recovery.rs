@@ -161,6 +161,34 @@ fn restored_recovery_copies_keep_the_original_pdf_preference() {
 }
 
 #[test]
+fn recovered_standard_svg_save_as_keeps_physical_size() {
+    let dir = crate::tests_links::Folder::new("recovered-standard-svg-sizing");
+    let source = dir.file("source.svg");
+    std::fs::write(&source, r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut s = relaunch(&store);
+    let opened = s.execute("document.open", &json!({"path": source, "svgSizing": "standard"})).unwrap();
+    assert_eq!(opened["restored"], false, "{opened}");
+    assert_eq!(s.doc().unwrap().doc.artboards[0].rect.width(), 72.0);
+    s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+    let copied = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(copied["saved"].as_array().unwrap().len(), 1, "{copied}");
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let path = dir.file("recovered.svg");
+    s.execute("file.saveAs", &json!({"path": path, "svg": {"decimals": 2}})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let root = text.split_once("<svg ").unwrap().1.split_once('>').unwrap().0;
+    assert!(root.contains("width=\"72pt\""), "{root}");
+    let mut reopened = Session::new();
+    let opened = reopened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+    assert_eq!(opened["restored"], false, "reopen reads the SVG output: {opened}");
+    assert_eq!(reopened.doc().unwrap().doc.artboards[0].rect.width(), 72.0);
+}
+
+#[test]
 fn recovered_unsaved_documents_keep_inheriting_the_current_pdf_preference() {
     let dir = crate::tests_links::Folder::new("recovered-inherited-pdf-choice");
     let (mut s, store) = session();

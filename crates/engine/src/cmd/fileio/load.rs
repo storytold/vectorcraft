@@ -433,7 +433,7 @@ pub(crate) fn page_or_editing_data(
     }
 }
 
-/// [`load`] with `document.open` options (the PDF pages, box and password; the DXF options).
+/// [`load`] with `document.open` options (the PDF pages, box and password; the DXF and SVG options).
 pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> {
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
@@ -482,7 +482,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            restore_or_import(editing, || open_svg(&text, folder.as_deref()))?
+            restore_or_import(editing, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?
         }
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
@@ -700,24 +700,22 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
 /// own): rasters stay linked, SVG files become art, missing ones placeholders (see
 /// [`vectorcraft_svg::ImportOptions`]).
 pub(crate) fn import_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
-    import_svg_finding(text, folder, &std::collections::HashSet::new()).map(|(doc, warnings, _)| (doc, warnings))
+    import_svg_finding(text, folder, &std::collections::HashSet::new(), vectorcraft_svg::ImportSizing::Legacy)
+        .map(|(doc, warnings, _)| (doc, warnings))
 }
 
 /// [`import_svg`] for a document opened from an SVG: with the variable data the file carries (SVG
 /// Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`] says. Variable
 /// data that can't be read is left out with a warning; the art opens either way.
-fn open_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
-    let lib = match crate::cmd::variablecmds::svg_library(text) {
-        None => return import_svg(text, folder),
-        Some(Err(e)) => {
-            let (doc, mut warnings) = import_svg(text, folder)?;
-            warnings.push(format!("the file's variable data wasn't read: {e}"));
-            return Ok((doc, warnings));
-        }
-        Some(Ok(lib)) => lib,
-    };
-    let (mut doc, mut warnings, found) = import_svg_finding(text, folder, &lib.elements())?;
-    warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut doc, lib, &found));
+fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<(Document, Vec<String>)> {
+    let library = crate::cmd::variablecmds::svg_library(text);
+    let ids = library.as_ref().and_then(|library| library.as_ref().ok()).map(|library| library.elements()).unwrap_or_default();
+    let (mut doc, mut warnings, found) = import_svg_finding(text, folder, &ids, sizing)?;
+    match library {
+        Some(Ok(library)) => warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut doc, library, &found)),
+        Some(Err(error)) => warnings.push(format!("the file's variable data wasn't read: {error}")),
+        None => {}
+    }
     Ok((doc, warnings))
 }
 
@@ -726,6 +724,7 @@ fn import_svg_finding(
     text: &str,
     folder: Option<&str>,
     ids: &std::collections::HashSet<String>,
+    sizing: vectorcraft_svg::ImportSizing,
 ) -> Result<(Document, Vec<String>, vectorcraft_svg::Found)> {
     // The importer reads on a thread of its own (for its stack): what may be read is what may be
     // read here.
@@ -742,7 +741,7 @@ fn import_svg_finding(
             Some((bytes, link))
         })
     };
-    vectorcraft_svg::import_finding(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids).map_err(err)
+    vectorcraft_svg::import_finding_with_sizing(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
 }
 
 /// Open a file's bytes as the new active document (what `document.open` does) →
@@ -757,7 +756,7 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
     let update_links = s.prefs.update_links == "automatically";
-    let p = s.prefs.with_pdf_font_choice(p);
+    let p = s.prefs.with_open_import_choices(p);
     open_read(s, read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)?)
 }
 
@@ -1084,12 +1083,22 @@ fn open_loaded(
     if let Some(pdf) = native_pdf_compatible {
         st.save_options.insert("pdfCompatible".into(), json!(pdf));
     }
+    if matches!(format.id, "svg" | "svgz") {
+        st.svg_open_sizing = opts.svg_sizing;
+    }
     if saves_back {
         st.format = format.id;
-        // An SVG that reopened as the full document saves as one again: Save keeps Preserve
-        // Editing, as it would after a save of this session (#3867).
-        if restored && matches!(format.id, "svg" | "svgz") {
-            st.save_options.insert("preserveEditing".into(), json!(true));
+        if matches!(format.id, "svg" | "svgz") {
+            if restored {
+                // An SVG reopened as the full document keeps Preserve Editing (#3867).
+                st.save_options.insert("preserveEditing".into(), json!(true));
+            } else if opts.svg_sizing == vectorcraft_svg::ImportSizing::Standard {
+                // Give the Save Options dialog a physical size even if the last export used Responsive.
+                st.save_options.insert("responsive".into(), json!(false));
+                if st.doc.units.svg_unit().is_none() {
+                    st.save_options.insert("units".into(), json!("pt"));
+                }
+            }
         }
     }
     st.converted = converted;

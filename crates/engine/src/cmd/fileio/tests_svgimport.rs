@@ -9,6 +9,142 @@ use vectorcraft_doc::{ImageObject, NodeKind};
 
 use super::*;
 
+#[test]
+fn svg_open_sizing_prefers_the_command_then_the_file_handling_setting() {
+    let source = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+    let data = vectorcraft_format::base64_encode(source);
+    let mut session = Session::new();
+    let options = |mode: Option<&str>| {
+        let mut params = json!({"name": "sizing.svg", "dataBase64": data});
+        if let Some(mode) = mode {
+            params["svgSizing"] = json!(mode);
+        }
+        params
+    };
+    let open = |session: &mut Session, mode| {
+        let result = session.execute("document.open", &options(mode)).unwrap();
+        assert_eq!(result["restored"], false, "{result}");
+        session.doc().unwrap().doc.artboards[0].rect.width()
+    };
+    assert_eq!(open(&mut session, None), 96.0);
+    assert_eq!(open(&mut session, Some("standard")), 72.0);
+    session.execute("prefs.set", &json!({"key": "svgImportStandardSizing", "value": true})).unwrap();
+    assert_eq!(open(&mut session, None), 72.0);
+    assert_eq!(open(&mut session, Some("legacy")), 96.0);
+}
+
+#[test]
+fn standard_svg_open_keeps_preserved_editing_document_size() {
+    let folder = Folder::new("native-sizing");
+    let path = folder.file("native.svg");
+    let mut source = Session::new();
+    source.execute("file.new", &json!({"width": 96, "height": 48})).unwrap();
+    source.execute("document.save", &json!({"path": path, "svg": {"preserveEditing": true}})).unwrap();
+    let mut opened = Session::new();
+    let result = opened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+    assert_eq!(result["restored"], true, "{result}");
+    assert_eq!(opened.doc().unwrap().doc.artboards[0].rect.width(), 96.0);
+    // Turning Preserve Editing off must use physical dimensions despite the old saved true.
+    let rect = opened.doc().unwrap().doc.artboards[0].rect;
+    opened.execute("document.save", &json!({"svg": {"preserveEditing": false}})).unwrap();
+    let mut reopened = Session::new();
+    let result = reopened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+    assert_eq!(result["restored"], false, "{result}");
+    assert_eq!(reopened.doc().unwrap().doc.artboards[0].rect, rect);
+}
+
+#[test]
+fn pathless_standard_svg_save_as_keeps_geometry_on_reopen() {
+    let folder = Folder::new("pathless-save-sizing");
+    let source = r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+    let mut session = Session::new();
+    session
+        .execute(
+            "document.open",
+            &json!({"name": "source.svg", "dataBase64": vectorcraft_format::base64_encode(source.as_bytes()), "svgSizing": "standard"}),
+        )
+        .unwrap();
+    let state = session.doc().unwrap();
+    let rect = state.doc.artboards[0].rect;
+    assert_eq!(rect.width(), 72.0);
+    assert!(state.path.is_none() && state.save_options.is_empty(), "Open leaves the untitled document's native Save options alone");
+    let native = session.execute("document.save", &json!({})).unwrap();
+    assert_eq!(native["format"], "vectorcraft", "{native}");
+    let path = folder.file("saved.svg");
+    session.execute("file.saveAs", &json!({"path": path, "svg": {"decimals": 2}})).unwrap();
+    let mut reopened = Session::new();
+    let result = reopened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+    assert_eq!(result["restored"], false, "{result}");
+    assert_eq!(reopened.doc().unwrap().doc.artboards[0].rect, rect);
+}
+
+/// Ordinary Save writes Standard's converted size in points; repeated opens and Reverts
+/// keep that physical size. Legacy continues to save and reopen bare numbers unchanged.
+#[test]
+fn svg_open_revert_and_ordinary_save_keep_the_chosen_sizing() {
+    let folder = Folder::new("save-sizing");
+    let source = r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+    for extension in ["svg", "svgz"] {
+        for (mode, width, saved_width) in [("standard", 72.0, "72pt"), ("legacy", 96.0, "96")] {
+            let path = folder.file(&format!("{mode}.{extension}"));
+            let bytes = if extension == "svgz" { vectorcraft_svg::compress(source) } else { source.as_bytes().to_vec() };
+            std::fs::write(&path, bytes).unwrap();
+            for params in [json!({"svg": {"decimals": 2}}), json!({}), json!({"svg": {"decimals": 3}})] {
+                let mut session = Session::new();
+                let result = session.execute("document.open", &json!({"path": path, "svgSizing": mode})).unwrap();
+                assert_eq!(result["restored"], false, "{result}");
+                assert_eq!(session.doc().unwrap().doc.artboards[0].rect.width(), width);
+                // Changing the global choice must not change this tab's Revert sizing.
+                session.execute("prefs.set", &json!({"key": "svgImportStandardSizing", "value": mode == "legacy"})).unwrap();
+                // Revert twice before Save also checks that replacement retains the tab's choice.
+                for _ in 0..2 {
+                    session.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+                    assert!(session.doc().unwrap().is_dirty());
+                    session.execute("file.revert", &json!({})).unwrap();
+                    assert!(!session.doc().unwrap().is_dirty());
+                    assert_eq!(session.doc().unwrap().doc.artboards[0].rect.width(), width);
+                }
+                session.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+                session.execute("document.save", &params).unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                assert_eq!(vectorcraft_svg::is_svgz(&bytes), extension == "svgz");
+                let text = vectorcraft_svg::text_of(&bytes).unwrap();
+                assert!(text.contains(&format!("width=\"{saved_width}\"")), "{text}");
+            }
+            // An explicit px request still writes bare numbers, including after Standard Open.
+            let mut session = Session::new();
+            session.execute("document.open", &json!({"path": path, "svgSizing": mode})).unwrap();
+            session.execute("document.save", &json!({"svg": {"decimals": 2, "units": "px"}})).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(vectorcraft_svg::is_svgz(&bytes), extension == "svgz");
+            let text = vectorcraft_svg::text_of(&bytes).unwrap();
+            assert!(text.contains(&format!("width=\"{width}\"")), "{text}");
+        }
+    }
+}
+
+#[test]
+fn standard_svg_save_copy_and_save_as_keep_geometry_on_reopen() {
+    let folder = Folder::new("save-variants-sizing");
+    let source = folder.file("source.svg");
+    std::fs::write(&source, r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#).unwrap();
+    let mut session = Session::new();
+    let result = session.execute("document.open", &json!({"path": source, "svgSizing": "standard"})).unwrap();
+    assert_eq!(result["restored"], false, "{result}");
+    let rect = session.doc().unwrap().doc.artboards[0].rect;
+    assert_eq!(rect.width(), 72.0);
+    for (command, name) in [("file.saveCopy", "copy.svgz"), ("file.saveAs", "renamed.svg")] {
+        let path = folder.file(name);
+        session.execute(command, &json!({"path": path, "svg": {"decimals": 2}, "useRememberedOptions": false})).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(vectorcraft_svg::is_svgz(&bytes), name.ends_with(".svgz"));
+        let mut reopened = Session::new();
+        let result = reopened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+        assert_eq!(result["restored"], false, "{result}");
+        assert_eq!(reopened.doc().unwrap().doc.artboards[0].rect, rect);
+    }
+}
+
 /// A fresh folder for one test (removed when dropped).
 struct Folder(PathBuf);
 
