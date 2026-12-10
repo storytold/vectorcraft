@@ -1255,11 +1255,7 @@ mod tests {
     #[test]
     fn overflowing_clips_with_geometry_effects_keep_the_depth_error() {
         let mut reader = Reader::new(&[]);
-        let plain = Node::path(
-            NodeId(1),
-            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0)),
-            Default::default(),
-        );
+        let plain = Node::path(NodeId(1), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0)), Default::default());
         let mut shifted = plain.clone();
         shifted.appearance.effects.push(vectorcraft_doc::Effect {
             id: "distort.transform".into(),
