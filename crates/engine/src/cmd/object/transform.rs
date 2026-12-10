@@ -36,15 +36,17 @@ fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
 /// [`origin_of`] for `object.rotate`: with no `origin` given and `pivot` "shape" (the default), a
 /// single live rectangle, ellipse, polygon or star turns about the center it was drawn about
 /// ([`vectorcraft_doc::LiveShape::center`], where its center point is drawn), unless direct-selected
-/// anchors or ruler guides turn with it; the journal then notes `pivot: "shape"`. `pivot` "box", and
-/// a saved step without `pivot` (recorded before it), turn about the bounding box's center.
+/// anchors or ruler guides turn with it. With no `origin` and that policy, the journal notes
+/// `pivot: "shape"` whatever is selected, so a recorded step played later on a single live shape
+/// turns it about its center. `pivot` "box", and a saved step without `pivot` (recorded before it),
+/// turn about the bounding box's center.
 fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     let pivot = choice(p, "object.rotate", "pivot", &["shape", "box"])?;
-    let shape = pivot == Some("shape") || (pivot.is_none() && !s.replaying());
-    if shape
-        && point_param(p, "origin").is_none()
-        && let [id] = ids
-    {
+    let shape = (pivot == Some("shape") || (pivot.is_none() && !s.replaying())) && point_param(p, "origin").is_none();
+    if shape {
+        s.note_journal("pivot", json!("shape"));
+    }
+    if shape && let [id] = ids {
         let st = s.doc()?;
         let anchors = !bool_or(p, "copy", false) && effects::preview::anchor_bounds_with(&st.selection, &st.doc, s.bounds_measure()).is_some();
         let guides = p.get("ids").is_none_or(Value::is_null) && transforms_objects(p) && !editable_guides(s)?.is_empty();
@@ -53,7 +55,6 @@ fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
             && !guides
             && let Some(c) = center.filter(|c| c.x.is_finite() && c.y.is_finite())
         {
-            s.note_journal("pivot", json!("shape"));
             return Ok(c);
         }
     }

@@ -1273,6 +1273,27 @@ fn rotating_a_live_triangle_keeps_its_centre_point_in_place() {
     assert!(s.execute("object.rotate", &json!({"angle": 10, "pivot": "middle"})).is_err(), "an unknown pivot");
 }
 
+/// #11385: a rotation recorded on a selection that has no shape center (two objects) still notes
+/// `pivot: "shape"`, so the step played later on a single live triangle turns it about its center
+/// point and not about its box. With an `origin` given, no pivot is noted.
+#[test]
+fn a_rotate_recorded_on_two_objects_plays_on_a_live_triangle_about_its_centre() {
+    let mut s = session();
+    let a = id_of(&s.execute("shape.polygon", &json!({"cx": 100, "cy": 100, "radius": 40, "sides": 3})).unwrap());
+    let b = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 100, "radius": 40, "sides": 3})).unwrap());
+    sel(&mut s, &[a, b]);
+    s.execute("object.rotate", &json!({"angle": 37})).unwrap();
+    let (cmd, recorded) = s.journal.last().unwrap().clone();
+    assert_eq!(recorded["pivot"], "shape", "{recorded}");
+    let t = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 400, "radius": 60, "sides": 3})).unwrap());
+    sel(&mut s, &[t]);
+    s.replay(&cmd, &recorded).unwrap();
+    let centre = s.doc().unwrap().doc.node(t).unwrap().live_shape().unwrap().center().unwrap();
+    assert!(centre.distance(Point::new(300.0, 400.0)) < 1e-9, "{centre:?}");
+    s.execute("object.rotate", &json!({"angle": 10, "origin": [0, 0]})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("pivot").is_none(), "{:?}", s.journal.last());
+}
+
 /// #11385: `pivot: "box"`, and a saved `object.rotate` step without `pivot` (recorded before it),
 /// turn a live triangle about its bounding box's center, as before.
 #[test]
