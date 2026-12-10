@@ -21,8 +21,8 @@ use craft_geom::{ParamCurve, Point};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 
-use super::{FEEDBACK, hit_anchor, hit_owner_anchor, hit_owner_segment, hit_segment, insert_anchor, remove_anchor};
-use crate::direct::hit_handle;
+use super::{FEEDBACK, anchor_owners, hit_anchor, hit_owner_anchor, hit_owner_segment, hit_segment, insert_anchor, remove_anchor};
+use crate::direct::hit_handle_over;
 use crate::guides::{DrawSnap, HandleSnap};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 use craft_geom::constrain_angle_from;
@@ -342,7 +342,7 @@ impl AnchorTool {
     /// Hover and pointer-down share the same decision.
     fn press_target(cx: &ToolContext, p: Point) -> State {
         let (point, tol) = (cx.point_tol(), cx.pick_tol());
-        let mut target = if let Some((id, si, ai, out)) = hit_handle(cx, p, point) {
+        let mut target = if let Some((id, si, ai, out)) = hit_handle_over(cx, p, point, || anchor_owners(cx)) {
             State::Handle { id, si, ai, out, start: p, began: false }
         } else if let Some((id, si, ai)) = hit_owner_anchor(cx, p, point) {
             State::Convert { id, si, ai, start: p, began: false }

@@ -85,13 +85,13 @@ impl Accent {
     }
 }
 
-/// User Interface › Color Scheme: Modern (the default: slate greys and the chosen accent) or
-/// Classic (the neutral greys and blue accent of earlier versions). Both keep the same layout,
-/// cards and corners; only the colours differ.
+/// User Interface › Color Scheme: Modern (slate greys and the chosen accent) or Classic (the
+/// default: neutral greys and a blue accent). Both keep the same layout, cards and corners; only
+/// the colours differ.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Scheme {
-    #[default]
     Modern,
+    #[default]
     Classic,
 }
 
