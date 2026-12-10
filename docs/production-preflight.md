@@ -34,7 +34,8 @@ Print settings include hidden layers.
 For PDF, a CMYK document that holds RGB images or RGB colors gets the warning that Save PDF shows
 for it with the default settings. Output › Color conversion › No conversion writes RGB images in
 RGB; to write them in CMYK, choose Convert to destination with a CMYK destination, or a PDF/X-1a
-preset. The warning uses the same linked image contents as PDF export.
+preset. The warning uses the same linked image contents as PDF export. Preflight rechecks linked
+images shown as saved previews.
 
 ## Coverage limits
 

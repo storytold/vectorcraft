@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Production Preflight",
         [],
         None,
-        "{output?: pdf|print|screen (pdf), minPpi?: 1..9600 (300, or 96 for screen), artboards?: [index, …] (0-based whole numbers; default all)} check the selected output without writing files or editing the document; print reuses the saved print settings with these artboards, pdf and screen check visible artwork on these artboards. Reuses output-aware font and overflow checks, Links file status and image.info effective resolution. Resource findings locate their first visible canvas owner; resolution inside resource art is reported as not checked because its placed scale can differ. → {output, minPpi, artboards, checks: [{kind: fonts|text|links|resolution, status: passed|failed|notChecked, count, notChecked}], findings: [{kind, code, ids (canvas objects), name, detail?, sourceId?, effectivePpi?, threshold?}], outputWarnings (print: the print preview's warnings; pdf: in a CMYK document, the PDF export's warning about its RGB colors and images with the default settings, Output › Color conversion › No conversion, which writes RGB images in RGB; the check uses the same linked image contents as PDF export), limitations}; a pass covers only these checks, not certification of a produced file",
+        "{output?: pdf|print|screen (pdf), minPpi?: 1..9600 (300, or 96 for screen), artboards?: [index, …] (0-based whole numbers; default all)} check the selected output without writing files or editing the document; print reuses the saved print settings with these artboards, pdf and screen check visible artwork on these artboards. Reuses output-aware font and overflow checks, Links file status and image.info effective resolution. Resource findings locate their first visible canvas owner; resolution inside resource art is reported as not checked because its placed scale can differ. → {output, minPpi, artboards, checks: [{kind: fonts|text|links|resolution, status: passed|failed|notChecked, count, notChecked}], findings: [{kind, code, ids (canvas objects), name, detail?, sourceId?, effectivePpi?, threshold?}], outputWarnings (print: the print preview's warnings; pdf: in a CMYK document, the PDF export's warning about its RGB colors and images with the default settings, Output › Color conversion › No conversion, which writes RGB images in RGB; the check uses the same linked image contents as PDF export and rechecks images shown as saved previews), limitations}; a pass covers only these checks, not certification of a produced file",
         has_doc,
         check
     )]
@@ -151,14 +151,14 @@ thread_local! {
 /// pages of `artboards` with the default PDF settings (Output › Color conversion › No conversion,
 /// which writes RGB images in RGB); `None` for an RGB document, or when it has none of either. The
 /// export runs in memory and caches its warning by document revision, artboards and link statuses.
-/// Modified links shown as previews are checked on every call. A failed export produces a warning
+/// Links shown as previews are checked on every call. A failed export produces a warning
 /// with the error, and the next check tries the export again.
 fn cmyk_document_warning(st: &crate::DocState, artboards: &[usize], statuses: &LinkStatuses) -> Option<String> {
     if st.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk || artboards.is_empty() {
         return None;
     }
-    let has_modified_preview = statuses.values().any(|(status, _, preview)| *preview && *status == super::links::Status::Modified);
-    let key = (!has_modified_preview).then(|| (st.uid, st.revision, artboards.to_vec(), statuses.clone()));
+    let has_preview = statuses.values().any(|(_, _, preview)| *preview);
+    let key = (!has_preview).then(|| (st.uid, st.revision, artboards.to_vec(), statuses.clone()));
     if let Some(key) = &key
         && let Some(warning) = CMYK_CHECKED.with_borrow(|c| c.as_ref().filter(|(k, _)| k == key).map(|(_, w)| w.clone()))
     {

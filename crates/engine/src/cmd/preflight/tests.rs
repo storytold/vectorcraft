@@ -1,3 +1,4 @@
+use craft_image_codecs::{ChannelLayout, Format, Image, SampleType};
 use serde_json::json;
 
 use super::CMYK_EXPORTS;
@@ -66,22 +67,16 @@ fn the_cmyk_check_runs_again_when_a_linked_file_changes() {
 
 #[test]
 fn modified_preview_links_refresh_warnings_for_later_file_contents() {
-    use craft_image_codecs::{ChannelLayout, Format, Image, SampleType};
-
     let exports = || CMYK_EXPORTS.with(std::cell::Cell::get);
     let dir = vectorcraft_testkit::TempDir::new("preflight-modified-preview");
     let path = dir.join("photo.png");
     let document = dir.join("poster.vectorcraft");
-    let bytes = |layout, color: &[u8]| {
-        let image = Image::from_raw(512, 512, layout, SampleType::U8, color.repeat(512 * 512)).unwrap();
-        craft_image_codecs::encode(&image, Format::Png, &Default::default()).unwrap()
-    };
-    std::fs::write(&path, bytes(ChannelLayout::Rgb, &[200, 50, 10])).unwrap();
+    std::fs::write(&path, preview_png(ChannelLayout::Rgb, &[200, 50, 10])).unwrap();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 600, "colorMode": "cmyk"})).unwrap();
     s.execute("file.place", &json!({"path": path.to_string_lossy(), "link": true})).unwrap();
     s.execute("document.save", &json!({"path": document.to_string_lossy()})).unwrap();
-    std::fs::write(&path, bytes(ChannelLayout::Gray, &[128])).unwrap();
+    std::fs::write(&path, preview_png(ChannelLayout::Gray, &[128])).unwrap();
     let mut s = Session::new();
     s.execute("prefs.set", &json!({"key": "updateLinks", "value": "askWhenModified"})).unwrap();
     s.execute("document.open", &json!({"path": document.to_string_lossy()})).unwrap();
@@ -92,14 +87,79 @@ fn modified_preview_links_refresh_warnings_for_later_file_contents() {
     let gray = s.execute("document.preflight", &json!({})).unwrap();
     assert_eq!(gray["outputWarnings"], json!([]));
 
-    std::fs::write(&path, bytes(ChannelLayout::Rgb, &[10, 200, 50])).unwrap();
+    std::fs::write(&path, preview_png(ChannelLayout::Rgb, &[10, 200, 50])).unwrap();
     assert_eq!(super::super::links::statuses(s.doc().unwrap()), statuses);
     let rgb = s.execute("document.preflight", &json!({})).unwrap();
     let warnings = rgb["outputWarnings"].as_array().unwrap();
     assert!(warnings.iter().any(|warning| warning.as_str().is_some_and(|text| text.starts_with(vectorcraft_pdf::CMYK_DOCUMENT))), "{rgb}");
 
-    std::fs::write(&path, bytes(ChannelLayout::Gray, &[64])).unwrap();
+    std::fs::write(&path, preview_png(ChannelLayout::Gray, &[64])).unwrap();
     assert_eq!(s.execute("document.preflight", &json!({})).unwrap()["outputWarnings"], json!([]));
     assert_eq!(exports(), before + 3);
     assert_eq!((s.doc().unwrap().revision, s.doc().unwrap().history.undo.len(), s.journal.len()), untouched);
+}
+
+fn preview_png(layout: ChannelLayout, color: &[u8]) -> Vec<u8> {
+    let image = Image::from_raw(512, 512, layout, SampleType::U8, color.repeat(512 * 512)).unwrap();
+    craft_image_codecs::encode(&image, Format::Png, &Default::default()).unwrap()
+}
+
+/// Add a valid PNG text chunk before IEND without changing any pixel samples.
+fn pad_png(mut png: Vec<u8>, padding: usize) -> Vec<u8> {
+    let end = png.split_off(png.len() - 12);
+    let text_len = b"Padding\0".len() + padding;
+    png.extend_from_slice(&u32::try_from(text_len).unwrap().to_be_bytes());
+    let chunk = png.len();
+    png.extend_from_slice(b"tEXtPadding\0");
+    png.resize(chunk + 4 + text_len, b' ');
+    png.extend_from_slice(&crc32fast::hash(&png[chunk..]).to_be_bytes());
+    png.extend(end);
+    png
+}
+
+#[test]
+fn preview_links_refresh_warnings_when_file_metadata_matches() {
+    let dir = vectorcraft_testkit::TempDir::new("preflight-preview-file-metadata");
+    let path = dir.join("photo.png");
+    let document = dir.join("poster.vectorcraft");
+    let gray = preview_png(ChannelLayout::Gray, &[128]);
+    let rgb = preview_png(ChannelLayout::Rgb, &[200, 50, 10]);
+    let padded = gray.len().max(rgb.len());
+    let gray_padding = padded - gray.len();
+    let rgb_padding = padded - rgb.len();
+    let gray = pad_png(gray, gray_padding);
+    let rgb = pad_png(rgb, rgb_padding);
+    assert_eq!(gray.len(), rgb.len());
+    std::fs::write(&path, &gray).unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600, "colorMode": "cmyk"})).unwrap();
+    s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+    s.execute("document.save", &json!({"path": document})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "updateLinks", "value": "askWhenModified"})).unwrap();
+    s.execute("document.open", &json!({"path": document})).unwrap();
+    let write = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    };
+    write(&gray);
+    let statuses = super::super::links::statuses(s.doc().unwrap());
+    assert_eq!(statuses.values().map(|(status, _, preview)| (status.as_str(), *preview)).collect::<Vec<_>>(), [("ok", true)]);
+    let first = s.execute("document.preflight", &json!({})).unwrap();
+    assert_eq!(first["outputWarnings"], json!([]));
+
+    write(&rgb);
+    assert_eq!(super::super::links::statuses(s.doc().unwrap()), statuses);
+    let second = s.execute("document.preflight", &json!({})).unwrap();
+    assert!(
+        second["outputWarnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().is_some_and(|text| text.starts_with(vectorcraft_pdf::CMYK_DOCUMENT))),
+        "{second}"
+    );
 }
