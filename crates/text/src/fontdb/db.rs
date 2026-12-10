@@ -5,6 +5,8 @@ use super::cache::{CanonicalNames, GlyphCache};
 #[cfg(not(target_arch = "wasm32"))]
 use super::dirs::confined_font_dirs;
 use super::dirs::system_catalog;
+#[cfg(test)]
+use super::dirs::with_platform_lister;
 use super::face::{BUNDLED, FontBytes, FontFace, Instances};
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::SysFallback;
@@ -46,6 +48,13 @@ impl FontDb {
     #[cfg(test)]
     pub(crate) fn for_system_scan_test() -> Self {
         Self::new(system_catalog())
+    }
+
+    /// A database whose catalog scans the platform folders of `env` and reads the files `lister`
+    /// names, as [`FontDb::global`]'s does, with the lister complete or not; for tests.
+    #[cfg(test)]
+    pub(crate) fn for_platform_lister_test(env: FontEnv, lister: craft::font_catalog::Lister, complete: bool) -> Self {
+        Self::new(with_platform_lister(Catalog::new(env).with_font_service(false), lister, complete))
     }
 
     fn new(catalog: Catalog) -> Self {
@@ -192,10 +201,13 @@ impl FontDb {
     }
 
     /// The families font menus and lists show: [`FontDb::family_list`] without the system's hidden
-    /// families, whose names start with "." (macOS keeps ".SF NS", ".LastResort" and others for its
-    /// own interface, and Mac apps don't list them). Those still resolve by name, for documents and
-    /// fallbacks that name them. The composite fonts ([`FontDb::composite_font_names`]) come first.
-    /// Cheap to call every frame.
+    /// families. Those are the families whose names start with "." (macOS keeps ".SF NS",
+    /// ".LastResort" and others for its own interface, and Mac apps don't list them), and the
+    /// installed families the catalog leaves out of [`Catalog::listed_families`] (on macOS, fonts
+    /// the system keeps for documents only and fonts the user turned off). A loaded family the
+    /// catalog does not hold, such as a font added from bytes, is listed. Hidden families still
+    /// resolve by name, for documents and fallbacks that name them. The composite fonts
+    /// ([`FontDb::composite_font_names`]) come first. Cheap to call every frame.
     pub fn menu_family_list(&self) -> Arc<[String]> {
         let all = self.family_list();
         let mut cache = self.menu_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -204,8 +216,14 @@ impl FontDb {
         {
             return list.clone();
         }
+        // A rescan that changes which families the catalog lists also gives `all` a new list, so the
+        // cache is rebuilt then.
+        let key = |f: &str| f.to_ascii_lowercase();
+        let cataloged: std::collections::HashSet<String> = self.catalog().families().iter().map(|f| key(f)).collect();
+        let listed: std::collections::HashSet<String> = self.catalog().listed_families().iter().map(|f| key(f)).collect();
+        let shown = |f: &&String| !f.starts_with('.') && (listed.contains(&key(f)) || !cataloged.contains(&key(f)));
         let composites = self.composite_font_names();
-        let list: Arc<[String]> = composites.into_iter().chain(all.iter().filter(|f| !f.starts_with('.')).cloned()).collect();
+        let list: Arc<[String]> = composites.into_iter().chain(all.iter().filter(shown).cloned()).collect();
         *cache = Some((all, list.clone()));
         list
     }
@@ -223,7 +241,8 @@ impl FontDb {
 
     /// [`FontDb::menu_family_list`] without waiting for the installed fonts' scan: until it ends,
     /// the families already loaded (the bundled fonts and any loaded meanwhile), sorted, without
-    /// the hidden ones. For what is built every frame, such as the menu bar's Type › Font, so the
+    /// the families whose names start with "." (which other families the system hides is known
+    /// once the scan ends). For what is built every frame, such as the menu bar's Type › Font, so the
     /// window's first frame doesn't wait for the scan of a large font library (#5483).
     /// [`FontDb::generation`] changes when the scan ends.
     pub fn menu_family_list_now(&self) -> Arc<[String]> {
