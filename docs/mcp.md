@@ -801,8 +801,9 @@ paint command (and the eyedropper) feeds: up to 30, newest first and each once, 
 `paint.proxies` returns what the proxies show: the fill and stroke, which one is active, and whether the selected
 objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy).
 
-In the app's Color panel and Color Picker, RGB, HSB, hex and Web Safe RGB values describe the active working RGB
-space. RGB edits preserve the other native channels; HSB uses those same working RGB components. Colors outside
+In the app's Color panel and Color Picker, RGB, HSB and Web Safe RGB values describe the active working RGB
+space. Their hex fields show and take display sRGB. RGB edits preserve the other native channels; HSB uses those same
+working RGB components. Colors outside
 display sRGB retain their native numeric values. Swatch Options and New Swatch also show and edit RGB and Web Safe RGB
 values as working RGB components (0 to 255). HSB uses degrees for hue and percentages for saturation and brightness
 derived from those working RGB components. Their Out of Web Color warning checks those components, and Web Safe
