@@ -99,6 +99,7 @@ type SeparatedEntry = (Weak<Vec<u8>>, Option<Arc<PreparedSeparated>>);
 #[derive(Default)]
 pub(super) struct SeparatedCache {
     entries: HashMap<SeparatedKey, SeparatedEntry>,
+    decoded: HashMap<String, Weak<Separated>>,
     sample_bytes: u64,
 }
 
@@ -226,7 +227,7 @@ impl Exporter<'_> {
     /// path. Reuse the same resources (or rejection) for every placement on this output grid.
     pub(super) fn prepare_separated(&mut self, im: &ImageObject, blend: BlendMode, pixelated: bool) -> Option<Arc<PreparedSeparated>> {
         // A luminosity mask needs the composite brightness, not the named plates.
-        if self.image_left_out.is_some() || self.left_out.contains(&im.key) {
+        if !self.overprint || self.image_left_out.is_some() || self.left_out.contains(&im.key) {
             return None;
         }
         let doc = self.doc;
@@ -305,19 +306,25 @@ impl Exporter<'_> {
         // their samples, so it can read at most four process planes in addition to these spots.
         let room = MAX_RASTER_ALLOC.saturating_sub(self.separated_images.sample_bytes);
         let pixels = u64::from(dims.0) * u64::from(dims.1);
+        let key = blob.content_key();
+        let shared = self.separated_images.decoded.get(&key).and_then(Weak::upgrade);
+        let decoded_bytes = shared.as_ref().map_or(0, |planes| pixels * planes.plates.len() as u64);
         let most_spots = blob.spot_plates().len();
-        let most_planes = ((most_spots + 4).min(MAX_PLATES) as u64).min(MAX_SAMPLES.checked_div(pixels).ok_or(SEPARATED_LIMIT)?);
+        let most_planes = match &shared {
+            Some(planes) => planes.plates.len() as u64,
+            None => ((most_spots + 4).min(MAX_PLATES) as u64).min(MAX_SAMPLES.checked_div(pixels).ok_or(SEPARATED_LIMIT)?),
+        };
         let (_, peak) =
             crate::images::separated_alloc(dims, to, most_planes, (most_spots as u64).min(most_planes), self.compression).ok_or(SEPARATED_LIMIT)?;
         // The four-byte process base in this bound is larger than the native decoder's one-plane
         // Gray8 sample transient. The decoder releases LAST's prior cache reference before reading.
         // A source profile can need two copies while reading or embedding it.
         let icc_scratch = if self.out.source_profiles() == SourceProfiles::Keep { 2 * crate::images::MAX_ICC as u64 } else { 0 };
-        if peak.checked_add(icc_scratch).is_none_or(|b| b > room) {
+        if peak.checked_sub(decoded_bytes).and_then(|b| b.checked_add(icc_scratch)).is_none_or(|b| b > room) {
             return Err(SEPARATED_LIMIT);
         }
         cancel::check().map_err(|_| WRITE_FAILED)?;
-        let planes = blob.separated().ok_or("named image plates could not be read; their composite was exported instead")?;
+        let planes = shared.or_else(|| blob.separated()).ok_or("named image plates could not be read; their composite was exported instead")?;
         cancel::check().map_err(|_| WRITE_FAILED)?;
         let mut spots = Vec::new();
         let mut mixed = Vec::new();
@@ -344,6 +351,8 @@ impl Exporter<'_> {
         let icc = self.out.cmyk_image_icc(blob);
         let (bytes, peak) =
             crate::images::separated_alloc(dims, to, planes.plates.len() as u64, spots.len() as u64, self.compression).ok_or(SEPARATED_LIMIT)?;
+        let peak = peak.checked_sub(decoded_bytes).ok_or(SEPARATED_LIMIT)?;
+        let bytes = if dims == to && !spots.is_empty() { bytes.checked_sub(decoded_bytes).ok_or(SEPARATED_LIMIT)? } else { bytes };
         let icc_bytes = icc.as_ref().map_or(0, |data| data.len() as u64);
         if self.separated_images.sample_bytes.checked_add(peak).and_then(|b| b.checked_add(icc_bytes * 2)).is_none_or(|b| b > MAX_RASTER_ALLOC) {
             return Err(SEPARATED_LIMIT);
@@ -367,6 +376,12 @@ impl Exporter<'_> {
         cancel::check().map_err(|_| WRITE_FAILED)?;
         if converted_spot {
             self.warn("named image plates without a matching spot swatch were converted to their process equivalents");
+        }
+        if self.compression.color.compression == crate::ImageCodec::Jpeg {
+            self.warn("named image plates use ZIP compression instead of the requested JPEG compression");
+        }
+        if dims == to && !named.is_empty() {
+            self.separated_images.decoded.insert(key, Arc::downgrade(&planes));
         }
         self.separated_images.sample_bytes += bytes + icc_bytes;
         Ok(PreparedSeparated { base, spots: named })
@@ -834,6 +849,7 @@ mod tests {
         let mut exporter = Exporter::new(&doc, &settings);
         let mut im =
             ImageObject { key: "img".into(), width: 2, height: 1, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
+        exporter.overprint = true;
         let first = exporter.prepare_separated(&im, BlendMode::Normal, false).unwrap();
         assert_eq!(first.spots.len(), 1);
         im.xf = Affine::scale(20.0);
@@ -876,6 +892,33 @@ mod tests {
         exporter.separated_images.sample_bytes = 0;
         assert!(exporter.build_separated(&replacement, dims, dims, true, true).is_ok());
         assert!(warm.upgrade().is_none(), "the admitted replacement reached the decoder");
+    }
+
+    #[test]
+    fn separated_variants_charge_shared_decoded_samples_once() {
+        let plates = vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![0, 255] }];
+        let blob = ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap();
+        let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: true });
+        let mut settings = crate::PdfSettings::default();
+        settings.output.profiles = Some(crate::ProfileInclusion::None);
+        let mut exporter = Exporter::new(&doc, &settings);
+        let first = exporter.build_separated(&blob, (2, 1), (2, 1), true, true).unwrap();
+        let first_bytes = exporter.separated_images.sample_bytes;
+        let second = exporter.build_separated(&blob, (2, 1), (2, 1), false, true).unwrap();
+        assert_eq!(exporter.separated_images.sample_bytes - first_bytes, 8);
+        assert_eq!((first.spots.len(), second.spots.len()), (1, 1));
+        let room = 2 * crate::images::MAX_ICC as u64 + 8;
+        exporter.separated_images.sample_bytes = super::MAX_RASTER_ALLOC - room;
+        assert!(exporter.build_separated(&blob, (2, 1), (2, 1), true, true).is_ok());
+        let other = ImageBlob::separated_tiff(
+            &Separated::new(2, 1, vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![255, 0] }]).unwrap(),
+            None,
+            &[],
+        )
+        .unwrap();
+        exporter.separated_images.sample_bytes = super::MAX_RASTER_ALLOC - room;
+        assert!(exporter.build_separated(&other, (2, 1), (2, 1), true, true).is_err());
     }
 
     #[test]

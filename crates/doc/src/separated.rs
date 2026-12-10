@@ -353,19 +353,17 @@ impl ImageBlob {
         thread_local! {
             static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
         }
-        if !self.is_separated() {
+        if crate::cancel::check().is_err() || !self.is_separated() {
             return None;
         }
         let key = self.content_key();
-        LAST.with_borrow_mut(|last| match last {
-            Some((k, s)) if *k == key => Some(s.clone()),
-            _ => {
-                *last = None;
-                let s = Arc::new(read_plates(&self.bytes)?);
-                *last = Some((key, s.clone()));
-                Some(s)
-            }
-        })
+        if let Some(cached) = LAST.with_borrow(|last| last.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone())) {
+            return Some(cached);
+        }
+        LAST.with_borrow_mut(|last| *last = None);
+        let s = Arc::new(read_plates(&self.bytes)?);
+        LAST.with_borrow_mut(|last| *last = Some((key, s.clone())));
+        Some(s)
     }
 }
 
@@ -378,6 +376,7 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
     // Refuse files beyond the plate or directory limits rather than returning a partial image.
     let mut directories = 1usize;
     while d.more_images() {
+        crate::cancel::check().ok()?;
         directories += 1;
         if directories > MAX_DIRECTORIES {
             return None;
@@ -396,7 +395,9 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
         }
         let data = crate::cmyk::read_samples(&mut d, n, 1)?.into_iter().map(|v| 255 - v).collect();
         plates.push(InkPlate { name, cmyk, data });
+        crate::cancel::progress(plates.len() as u64, 0, "Reading image plates");
     }
+    crate::cancel::check().ok()?;
     Separated::new(w, h, plates)
 }
 
@@ -422,6 +423,25 @@ mod tests {
         // Magenta: 0.6 × 128/255; yellow: 128/255.
         assert_eq!(&c.data[..4], &[255, 77, 128, 0]);
         assert_eq!(&c.data[4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_canceled_plate_read_stops_before_the_next_plane_and_can_be_retried() {
+        let blob = ImageBlob::separated_tiff(&two(), None, &[]).unwrap();
+        let token = crate::cancel::CancelToken::new();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink: crate::cancel::ProgressSink = {
+            let token = token.clone();
+            let seen = seen.clone();
+            std::rc::Rc::new(move |done, _, _| {
+                seen.borrow_mut().push(done);
+                token.cancel();
+            })
+        };
+        let result = crate::cancel::scope(&token, Some(sink), || blob.separated());
+        assert!(result.is_none());
+        assert_eq!(*seen.borrow(), [1]);
+        assert_eq!(*blob.separated().unwrap(), two());
     }
 
     #[test]

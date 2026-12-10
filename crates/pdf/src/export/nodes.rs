@@ -415,7 +415,7 @@ impl Exporter<'_> {
             NodeKind::Image(im) => Some(shown_raster(doc, n, im)),
             _ => None,
         };
-        let expanded = n.is_distorted_image().then(|| vectorcraft_effects::expand_live_deep(Some(doc), n));
+        let expanded = n.is_distorted_image().then(|| vectorcraft_effects::expand_live_deep_preserving_image_blends(Some(doc), n));
         let source = shown.as_ref().and_then(|im| doc.image_blob(im));
         let colorize = image_colorize_paint(n, source);
         let piece = self
@@ -556,7 +556,7 @@ impl Exporter<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
-                let g = expanded.unwrap_or_else(|| vectorcraft_effects::expand_live_deep(Some(self.doc), n));
+                let g = expanded.unwrap_or_else(|| vectorcraft_effects::expand_live_deep_preserving_image_blends(Some(self.doc), n));
                 // Scope the original raster decision to this image's pieces. In particular a
                 // non-Normal warp's Normal pieces must still draw the composite.
                 let outer = matches!(n.kind, NodeKind::Image(_)).then(|| {
@@ -1201,7 +1201,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             | NodeKind::Intertwine { .. } => {
                 // Each live object is reached once in the art searched (shared art is searched
                 // once); its evaluated art is counted before it is searched.
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                let g = vectorcraft_effects::expand_live_deep_preserving_image_blends(Some(self.doc), n);
                 !self.spend_tree(&g) || g.children().into_iter().flatten().filter(|c| c.visible).any(|c| self.node(c, true, depth))
             }
             _ => n.children().into_iter().flatten().filter(|c| c.visible).any(|c| self.node(c, true, depth)),

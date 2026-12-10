@@ -719,10 +719,12 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.left_out = left_out.clone();
     }
     for &i in &plan.order {
+        vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
         let Some(s) = plan.sheets.get(i) else { continue };
         let Some(ex) = exporters.get_mut(s.plate.unwrap_or(0)) else { continue };
         w.page(ex, &s.sheet())?;
     }
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let overprinted = exporters.iter().any(|ex| ex.overprinted);
     let invisible = exporters.iter().any(|ex| ex.invisible);
     for ex in exporters {
@@ -730,6 +732,7 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
     }
     let (bytes, more, settings) = w.finish(left_out, false)?;
     let bytes = crate::forms::finish(bytes, doc, &pdf, false, overprinted, invisible)?;
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let mut warnings = plan.warnings;
     for m in more {
         if !warnings.contains(&m) {

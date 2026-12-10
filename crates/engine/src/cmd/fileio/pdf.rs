@@ -63,7 +63,12 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         default: "false",
         description: "in the desktop app's document.exportPdf, the written file opens in the system viewer",
     },
-    FormatOption { name: "compression", ty: "object", default: "null", description: "{color, gray, mono, compressText} (see document.exportPdf)" },
+    FormatOption {
+        name: "compression",
+        ty: "object",
+        default: "null",
+        description: "{color, gray, mono, compressText} (see document.exportPdf). Native named image plates use ZIP; explicit JPEG returns a warning.",
+    },
     FormatOption { name: "marks", ty: "object", default: "null", description: "printer's marks (see document.exportPdf)" },
     FormatOption {
         name: "bleed",

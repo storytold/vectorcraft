@@ -477,6 +477,50 @@ fn native_separated_doc() -> Document {
 
 const GRID_ALPHA: [u8; 4] = [255, 128, 0, 64];
 
+#[test]
+fn native_separated_print_obeys_each_composite_overprint_policy() {
+    for policy in ["discard", "simulate", "preserve"] {
+        let d = native_separated_doc();
+        let settings = serde_json::from_value(json!({"advanced": {"overprints": policy}})).unwrap();
+        let report = print(&d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        let (draws, _) = drawn_rasters(&report.bytes);
+        assert!(!draws.is_empty());
+        assert_eq!(draws.iter().any(|draw| draw.overprint), policy == "preserve", "{policy}: {draws:?}");
+    }
+}
+
+#[test]
+fn native_separated_jpeg_override_is_reported_without_changing_plate_samples() {
+    let d = native_separated_doc();
+    for compression in ["jpeg", "zip", "auto"] {
+        let report = export_with_report(&d, &opts(json!({"compression": {"color": {"compression": compression}}}))).unwrap();
+        let (draws, _) = drawn_rasters(&report.bytes);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[1].samples, [0, 0, 255, 255]);
+        assert_eq!(report.warnings.iter().any(|warning| warning.contains("JPEG")), compression == "jpeg", "{compression}: {:?}", report.warnings);
+    }
+}
+
+#[test]
+fn native_separated_nested_intertwine_keeps_the_warp_blend_decision() {
+    for blend in [BlendMode::Normal, BlendMode::Multiply] {
+        let mut d = native_separated_doc();
+        let id = d.layers[0].children().unwrap()[0].id;
+        let image = d.node_mut(id).unwrap();
+        image.blend = blend;
+        image.set_image_corners([(0.0, 0.0), (40.0, 0.0), (34.0, 10.0), (4.0, 10.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+        let image = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().remove(0);
+        let inner = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![image] });
+        let outer = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(inner)] });
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(outer));
+        let report = export_with_report(&d, &opts(json!({}))).unwrap();
+        let (draws, _) = drawn_rasters(&report.bytes);
+        assert!(!draws.is_empty());
+        assert_eq!(draws.iter().any(|draw| draw.spot.is_some()), blend == BlendMode::Normal, "{blend:?}: {draws:?}");
+        assert_eq!(report.warnings.iter().any(|warning| warning.contains("blend mode is not Normal")), blend == BlendMode::Multiply);
+    }
+}
+
 fn mask_native_separated(d: &mut Document, id: vectorcraft_doc::NodeId) {
     d.images.insert("mask".into(), ImageBlob::png(png(image::GrayImage::from_raw(4, 1, GRID_ALPHA.to_vec()).unwrap())));
     let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("image") };
