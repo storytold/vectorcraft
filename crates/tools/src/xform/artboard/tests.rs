@@ -154,6 +154,31 @@ fn moving_never_snaps_to_itself_or_the_art_it_carries() {
     assert_eq!(drag_board2(&c, &mut t, 52.0, 0.0)["dx"], 50.0);
 }
 
+#[test]
+fn multi_artboard_move_snaps_only_to_art_that_stays_in_place() {
+    let mut d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    // The dragged board's left edge approaches the rectangle's right edge at x = 200.
+    // No artboard edge or center is near any of the dragged board's three x positions.
+    let aligned_x = 700.0 + (200.0 - d.artboards[1].rect.x0);
+    let pointer_x = aligned_x + 2.0;
+    for (locked, copy, expected_x, moving) in
+        [(false, false, pointer_x, json!([0, 1])), (false, true, aligned_x, json!([0, 1])), (true, false, aligned_x, json!([1]))]
+    {
+        d.artboards[0].locked = locked;
+        let c = ToolContext { move_locked_with_artboard: true, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 700.0, 100.0).with_mods(shift));
+        t.pointer(&c, &ev(PointerKind::Up, 700.0, 100.0).with_mods(shift));
+        let mods = Mods { alt: copy, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 700.0, 100.0).with_mods(mods));
+        let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, pointer_x, 100.0).with_mods(mods)));
+        assert_eq!(v["indices"], moving);
+        assert_eq!(v["dx"].as_f64(), Some(expected_x - 700.0), "locked={locked}, copy={copy}");
+    }
+}
+
 /// Art that is also on a locked artboard stays behind when its artboard moves, so the move
 /// snaps to it, as to any art that stays.
 #[test]

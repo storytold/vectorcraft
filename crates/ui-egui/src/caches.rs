@@ -137,6 +137,9 @@ pub struct CanvasCache {
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,
+    /// The open document uid and selection when a selection tool's press landed: its release makes the artboard of a
+    /// new selection in that same document the active one (`tool_adapter::released_with`, #10842).
+    pub press_selection: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,
     /// The input time of the last pass whose pointer button events all landed on a canvas, with no other layer over it:
     /// the menus' state key leaves such a press out (`menus::model::last_press`).
     pub pressed_at: Option<f64>,
