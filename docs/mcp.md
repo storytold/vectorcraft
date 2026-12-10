@@ -17742,11 +17742,15 @@ Names in English (`fontNamesInEnglish`) only changes the UI menu labels, not thi
 family's styles (upright by weight, then italics) and fails when the family isn't available; `axes` lists a variable
 font's variation axes (`tag`, `name`, `min`, `default`, `max`, `hidden`, and `value`, the setting of `style`, else of the
 first style), empty for a static font. `text.rescanFonts`
-(Character panel menu › Refresh Font List) scans the font folders again, for fonts installed or removed since the app
-started: type set in a font that became available redraws in it, and type set in a family that was removed redraws in
+(Character panel menu › Refresh Font List) scans the font folders again, for fonts installed, removed or saved again
+under the same file name since the app started: type set in a font that became available redraws in it, type set in a
+font whose file was saved again (another size or modification time, as when a font editor exports a new version into the
+Additional Fonts Folder) redraws in the new version (unless another loaded file holds another version of the same family
+and style, whose file did not change: type that names no version then draws in that one), and type set in a family that was removed redraws in
 the fallback font and is listed as missing, without editing the document. The type in opacity masks and in the art of
-symbols and pattern swatches is laid out again too, and inline graphics take the new size of their symbols' art. The app does so by
-itself when its window comes to the front and a font folder changed meanwhile.
+symbols and pattern swatches is laid out again too, and inline graphics take the new size of their symbols' art. The
+desktop app looks at the font folders and the metadata of up to 8,192 of the font files it scanned about every 2 seconds,
+and does so by itself when one changed.
 
 `text.similarFonts {family, limit?}` gives the families `text.fontList` lists in the order a font menu's Show Similar
 Fonts lists them (the ≈ button on a family's row; the ≈ chip under the filters clears it): `{family, families}`, with
