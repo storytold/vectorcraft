@@ -3644,6 +3644,29 @@ fn a_dialog_rebase_journals_inside_commands_before_the_outside_edit() {
     }
 }
 
+/// A text-only Select All leaves a dialog's shown selection and cancellation baseline intact.
+#[test]
+fn a_text_only_select_all_keeps_a_dialogs_selection_baseline() {
+    for commit in [false, true] {
+        let (mut s, target, other) = two_squares(true);
+        let start = s.journal.len();
+        s.begin_interaction("Select").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+        s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+        s.execute("select.all", &json!({"editing": true})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, [other]);
+        assert_eq!(s.doc().unwrap().interaction.as_ref().unwrap().selection.objects, [target]);
+        assert_eq!(s.journal.len(), start, "text-only Select All adds no selection entries");
+        if commit {
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        assert_eq!(s.doc().unwrap().selection.objects, [if commit { other } else { target }]);
+        assert_replays_the_same(&s, start, &format!("commit {commit}"));
+    }
+}
+
 /// Canceling or replacing a preview keeps a background tab closed and later tab indices target the surviving documents.
 #[test]
 fn a_discarded_preview_keeps_background_tab_changes_on_replay() {
@@ -3897,6 +3920,32 @@ fn select_all_of_edited_text_keeps_the_new_art_paints() {
     let paint = s.paint.clone();
     s.execute("select.all", &json!({"editing": true})).unwrap();
     assert_eq!(s.paint, paint, "replaying Select All of text keeps the new-art paints");
+}
+
+/// Per-step paint handling keeps the new-art paints when Select All selects only edited text.
+#[test]
+fn select_all_of_edited_text_in_an_inside_batch_keeps_the_new_art_paints() {
+    for editing in [false, true] {
+        let (mut s, _, _) = type_being_edited();
+        s.prefs.new_art_basic = false;
+        if editing {
+            s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+            assert!(!s.tool_wants_text());
+        }
+        s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+        let paint = s.paint.clone();
+        s.execute(
+            "command.batch",
+            &json!({"inside": 0, "commands": [
+                {"command": "paint.setFill", "params": {"color": "#ff0000", "defaultsOnly": true}},
+                {"command": "select.all", "params": if editing { json!({"editing": true}) } else { json!({}) }}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(s.paint, paint, "editing parameter {editing}");
+        assert!(s.defaults_only_ran.is_some(), "editing parameter {editing}: Select All keeps the defaults-only marker");
+        assert_eq!(s.journal.last().unwrap().1["commands"][1]["params"]["editing"], true);
+    }
 }
 
 /// The `editing` of `select.all` is true or a type object's id, and selects only what it names.

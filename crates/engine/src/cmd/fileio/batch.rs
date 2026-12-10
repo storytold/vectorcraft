@@ -357,9 +357,7 @@ fn run_steps(
         let start = s.active().map(|d| d.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
         let selection = (id.starts_with("select.") || id == "layer.target").then(|| s.active().map(|d| d.selection.clone())).flatten();
-        if per_step {
-            s.defaults_only_ran = None;
-        }
+        let defaults_only = if per_step { s.defaults_only_ran.take() } else { None };
         let roots = no_files.filter(|(_, end)| (index as u64) < *end).map(|(roots, _)| roots);
         // The preview steps precede the integer inside index; with `inside: true`, step 0 is the preview.
         let batch_previewing = s.batch_previewing;
@@ -376,7 +374,10 @@ fn run_steps(
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }
-        if per_step {
+        let text_only = id == "select.all" && noted.get("editing").or_else(|| params.get("editing")) == Some(&Value::Bool(true));
+        if per_step && text_only {
+            s.defaults_only_ran = defaults_only;
+        } else if per_step {
             s.command_paints(&id, selection);
         } else if inside == Some(index as u64 + 1) {
             // A flattened plain batch preview inherits paints once after all its steps.

@@ -148,7 +148,10 @@ impl Session {
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
         // journaled (`Session::journal_query`), so it is one too.
-        let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
+        let outside = (spec.journal || find_selects)
+            && !self.previewing
+            && !self.in_tool_actions
+            && !(id == "select.all" && params.get("editing") == Some(&Value::Bool(true)) && !self.tool_wants_text());
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
         let r = if self.depth == 0 {
