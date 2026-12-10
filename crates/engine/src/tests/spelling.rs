@@ -14,6 +14,81 @@ fn dictionary_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[test]
+fn importing_a_dictionary_merges_words_only_after_a_validated_preview() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let words = ["zqvimportold", "zqvimportnew", "zqvimporté"];
+    for word in words {
+        craft_proof::remove_word(word);
+    }
+    run(&mut s, "text.spelling.addWord", json!({ "word": words[0] }));
+    let source = format!("\u{feff}{}\r\n\n{}\n{}\n", words[1].to_uppercase(), words[2], words[1]);
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "data": source, "preview": true }));
+    assert!(!craft_proof::user_dictionary().contains(&words[1].to_string()), "a preview must not change spelling in other windows");
+    let imported = run(&mut s, "text.spelling.importDictionary", json!({ "data": source }));
+    assert_eq!(imported["words"], preview["words"]);
+    let saved = craft_proof::user_dictionary();
+    assert!(saved.contains(&words[0].to_string()), "import keeps the existing word");
+    assert!(saved.contains(&words[1].to_string()) && saved.contains(&words[2].to_string()), "import adds both normalized new words");
+    let again = run(&mut s, "text.spelling.importDictionary", json!({ "data": source }));
+    assert_eq!(again["added"], json!([]), "importing the same words twice does not duplicate them");
+    for word in words {
+        craft_proof::remove_word(word);
+    }
+}
+
+#[test]
+fn a_malformed_late_dictionary_word_keeps_earlier_words_out() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let word = "zqvimportatomic";
+    craft_proof::remove_word(word);
+    let before = craft_proof::user_dictionary();
+    let error = s.execute("text.spelling.importDictionary", &json!({ "data": format!("{word}\nnot one word\n") })).unwrap_err();
+    assert!(error.to_string().contains("valid custom word"));
+    assert_eq!(craft_proof::user_dictionary(), before, "the import must validate every line before adding any");
+}
+
+#[test]
+fn exporting_a_dictionary_draft_round_trips_without_saving_it() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let before = craft_proof::user_dictionary();
+    let words = ["zqvexportbeta", "zqvexportalpha"];
+    let exported = run(&mut s, "text.spelling.exportDictionary", json!({ "words": [words[0], words[1], words[0]] }));
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "data": exported["data"], "preview": true }));
+    let expected = words.into_iter().rev().collect::<Vec<_>>();
+    assert_eq!(preview["words"], json!(expected), "the exported draft is a sorted, deduplicated word list");
+    assert_eq!(craft_proof::user_dictionary(), before, "exporting an unsaved draft must not accept its edits");
+}
+
+#[test]
+fn dictionary_export_refuses_words_that_expand_past_the_readable_length() {
+    let mut s = Session::new();
+    // Lowercasing U+0130 yields i + combining dot. A valid-length input can
+    // therefore normalize to a word a subsequent import must reject.
+    let word = "İ".repeat(craft_proof::MAX_CUSTOM_WORD_CHARS);
+    let error = s.execute("text.spelling.exportDictionary", &json!({ "words": [word] })).unwrap_err();
+    assert!(error.to_string().contains("cannot be read back"), "{error}");
+    assert!(
+        s.execute("text.spelling.importDictionary", &json!({ "data": word, "preview": true })).is_err(),
+        "preview must not offer an unreadable normalized word"
+    );
+}
+
+#[test]
+fn dictionary_export_preserves_a_word_that_begins_with_a_byte_order_mark() {
+    let mut s = Session::new();
+    let word = "\u{feff}example";
+    let exported = run(&mut s, "text.spelling.exportDictionary", json!({ "words": [word] }));
+    let imported = run(&mut s, "text.spelling.importDictionary", json!({ "data": exported["data"], "preview": true }));
+    assert_eq!(imported["words"], json!([word]), "a literal leading mark must not be mistaken for the file's encoding marker");
+    let with_marker = format!("\u{feff}{word}\n");
+    let imported = run(&mut s, "text.spelling.importDictionary", json!({ "data": with_marker, "preview": true }));
+    assert_eq!(imported["words"], json!([word]), "only the encoding marker is removed");
+}
+
 /// A session with a new 400 × 400 document.
 fn session() -> Session {
     let mut s = Session::new();
