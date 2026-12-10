@@ -1428,6 +1428,113 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
     }
 }
 
+/// A click on a tab of an icon column's open flyout (Appearance's Graphic Styles) shows that panel: the flyout draws
+/// the panel its open binding names, so the binding follows the pick.
+#[test]
+fn a_tab_picked_in_an_open_flyout_is_the_panel_it_draws() {
+    for auto_collapse in [false, true] {
+        let mut h = Harness::new();
+        h.app.session.prefs.auto_collapse_icon_panels = auto_collapse;
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let tab = h.tab("graphicStyles").expect("the Graphic Styles tab is drawn");
+        h.click(tab.center());
+        h.frames(2);
+        assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("graphicStyles"), "auto-collapse {auto_collapse}: in front");
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "auto-collapse {auto_collapse}: drawn");
+    }
+}
+
+/// "Opacity:" and "Characters" in the Appearance panel's flyout open their panel's popover and it stays open: the
+/// flyout also draws its body in a pass that shows no rows, which must not put the popover away.
+#[test]
+fn the_appearance_flyout_links_keep_their_popover_open() {
+    for (link, panel) in [("Opacity:", "transparency"), ("Characters", "character")] {
+        let mut h = Harness::new();
+        let text = h.app.run("text.create", json!({"x": 10, "y": 50, "text": "Hi"})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [text]})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Link && node.label() == Some(link))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{link} is drawn"));
+        h.click(at);
+        h.frames(5);
+        assert_eq!(h.app.ui.transient_panel.as_deref(), Some(panel), "{link}: the popover stays open");
+    }
+}
+
+/// Hiding the panels puts the Appearance flyout's popovers away: reopening it, as its shortcut does, with no press
+/// that would dismiss one, must not draw them again.
+#[test]
+fn a_popover_does_not_come_back_when_the_hidden_appearance_flyout_shows_again() {
+    use egui::accesskit::Role;
+    for (role, label) in [(Role::Link, "Opacity:"), (Role::ColorWell, "Fill swatch")] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role && node.label() == Some(label))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        h.click(at);
+        h.frames(3);
+        let open = |h: &Harness| h.app.ui.appearance_panel.popup_row.is_some() || h.app.ui.appearance_panel.swatches_for.is_some();
+        assert!(open(&h), "{label}: the popover is open");
+        h.app.run("window.panels", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.ui.open_panel, None, "{label}: hiding the panels closes the flyout");
+        h.app.run("window.panels", json!({})).unwrap();
+        h.frames(2);
+        h.app.run("window.panel", json!({"panel": "appearance"})).unwrap();
+        h.frames(1);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("appearance"), "{label}: the flyout opens again");
+        assert!(!open(&h), "{label}: without its popover");
+    }
+}
+
+/// The Appearance body replays, without running, while the pointer is elsewhere: that is not the panel hidden, and
+/// its popover is still open when the pointer comes back.
+#[test]
+fn a_popover_survives_the_pointer_leaving_the_appearance_flyout_and_returning() {
+    use egui::accesskit::Role;
+    for (role, label) in [(Role::Link, "Opacity:"), (Role::ColorWell, "Fill swatch")] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role && node.label() == Some(label))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        h.click(at);
+        h.frames(3);
+        let open = |h: &Harness| h.app.ui.appearance_panel.popup_row.is_some() || h.app.ui.appearance_panel.swatches_for.is_some();
+        assert!(open(&h), "{label}: the popover is open");
+        let away = h.canvas().center();
+        h.frame(vec![Event::PointerMoved(away)]);
+        h.frames(10);
+        h.frame(vec![Event::PointerMoved(at)]);
+        h.frames(3);
+        assert!(open(&h), "{label}: still open");
+    }
+}
+
 /// Right-click `panel`'s tab and return the label of each menu row drawn with the x of its first
 /// glyph, on the screen and within the row's bounds.
 fn tab_menu_texts(h: &mut Harness, panel: &str) -> Vec<(String, f32, f32)> {

@@ -559,6 +559,15 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
     Ok(value)
 }
 
+/// Do `a` and `b` share a tab group of a column collapsed to icons?
+fn same_flyout_group(layout: &Layout<String>, a: &str, b: &str) -> bool {
+    dock_columns(layout)
+        .into_iter()
+        .filter(|column| column.iconic)
+        .flat_map(|column| &column.groups)
+        .any(|group| group.panels.iter().any(|p| p == a) && group.panels.iter().any(|p| p == b))
+}
+
 /// The tab in front of the group that holds `panel` in a dock column collapsed to icons.
 fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
     dock_columns(layout)
@@ -1454,6 +1463,14 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, keeps_tools: boo
     // pass's edits were to the one it replaced.
     if app.ui.dock_workspace.revision() == revision {
         app.ui.dock_workspace = workspace;
+    }
+    // A tab picked in the open flyout is the panel the flyout draws: the area draws the group with the bound open panel
+    // in front, so the binding follows the pick.
+    if let (Some(open), Some(picked)) = (&flyout, &output.picked)
+        && open != picked
+        && same_flyout_group(layout_of(&app.ui), open, picked)
+    {
+        flyout = Some(picked.clone());
     }
     // A command of this pass that opened or closed a flyout wins over the area's own change.
     if app.ui.open_panel == flyout_before {
