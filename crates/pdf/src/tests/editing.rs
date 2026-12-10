@@ -333,3 +333,81 @@ fn an_editing_file_deep_in_the_name_tree_is_found() {
     let opened = open_pdf(&pdf_with(Some(b"native"), false).bytes, None).unwrap();
     assert!(opened.editing().is_some() && !opened.editing_search_cut());
 }
+
+/// A one-page PDF whose only attachment is named `name`, its data the stream with the dictionary
+/// entries `entries` and the data `data`. The page draws a square.
+fn attachment_pdf(name: &str, entries: &str, data: &[u8]) -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [6 0 R] /Count 1 >>".to_string(),
+        "<< /Names [(a) 4 0 R] >>".to_string(),
+        format!("<< /Type /Filespec /UF ({name}) /EF << /F 5 0 R >> >>"),
+        String::new(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 7 0 R >>".to_string(),
+        "<< /Length 20 >>\nstream\n10 10 50 50 re f\n   \nendstream".to_string(),
+    ];
+    let mut stream = format!("<< /Length {} {entries} >>\nstream\n", data.len()).into_bytes();
+    stream.extend_from_slice(data);
+    stream.extend_from_slice(b"\nendstream");
+    raw_pdf_bytes(objects.into_iter().enumerate().map(|(i, o)| if i == 4 { stream.clone() } else { o.into_bytes() }))
+}
+
+#[test]
+fn editing_data_past_256_mb_reopens() {
+    use std::io::Write;
+    // One byte past the most any other stream may decode to.
+    let size = crate::streams::MAX_DECODED + 1;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let chunk = vec![b'v'; 1 << 20];
+    for _ in 0..size >> 20 {
+        z.write_all(&chunk).unwrap();
+    }
+    z.write_all(b"v").unwrap();
+    let packed = z.finish().unwrap();
+    let flate = |params: &str| format!("/Type /EmbeddedFile /Filter /FlateDecode {params}");
+    // The size declared, or none: the data comes back whole, and the page still imports.
+    for params in [format!("/Params << /Size {size} >>"), String::new()] {
+        let bytes = attachment_pdf(EDITING_FILE, &flate(&params), &packed);
+        let e = open_pdf(&bytes, None).unwrap_or_else(|e| panic!("{params:?}: {e}")).editing().unwrap();
+        assert!(e.intact && e.data.len() == size && e.data.iter().all(|&b| b == b'v'), "{params:?}: {} bytes", e.data.len());
+        let imported = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(imported.native.map(|e| e.data.len()), Some(size), "{params:?}");
+        assert_eq!(imported.document.artboards.len(), 1, "{params:?}");
+    }
+    // A declared size it decodes past (and past 256 MB): the file opens, without the editing data.
+    let opened = open_pdf(&attachment_pdf(EDITING_FILE, &flate("/Params << /Size 10 >>"), &packed), None).unwrap();
+    assert!(opened.has_editing_file());
+    assert_eq!(opened.editing().map(|e| e.data.len()), Some(0));
+    // Another attachment as large is still refused.
+    let other = open_pdf(&attachment_pdf("other.bin", &flate(""), &packed), None).map(|_| ()).unwrap_err().to_string();
+    assert!(other.contains("a stream in it (object 5) would decode to more than 256 MB"), "{other}");
+    // Editing data in a stream that may be content (no `/Type /EmbeddedFile`) is looked at as
+    // content is, within the ordinary limit.
+    let content = open_pdf(&attachment_pdf(EDITING_FILE, "/Filter /FlateDecode", &packed), None).map(|_| ()).unwrap_err().to_string();
+    assert!(content.contains("its editing data (object 5) would decode to more than 256 MB"), "{content}");
+}
+
+#[test]
+fn editing_data_with_decode_parameters_is_read_through_them() {
+    use std::io::Write;
+    // Two PNG rows of one byte, each after its filter type (None).
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&[0, b'h', 0, b'i']).unwrap();
+    let entries = "/Type /EmbeddedFile /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1 >>";
+    let e = open_pdf(&attachment_pdf(EDITING_FILE, entries, &z.finish().unwrap()), None).unwrap().editing().unwrap();
+    assert_eq!(e.data, b"hi");
+}
+
+#[test]
+fn editing_data_the_reader_cannot_decode_is_named() {
+    let bytes = attachment_pdf(EDITING_FILE, "/Type /EmbeddedFile /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 0 >>", b"x");
+    let e = open_pdf(&bytes, None).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("its editing data (object 5) has decode parameters that can't be applied"), "{e}");
+}
+
+#[test]
+fn the_writer_embeds_editing_data_past_256_mb_up_to_what_the_reader_reads_back() {
+    let most = crate::streams::MAX_EDITING_DECODED;
+    assert!(crate::editing::fits(crate::streams::MAX_DECODED + 1));
+    assert!(crate::editing::fits(most) && !crate::editing::fits(most + 1));
+}
