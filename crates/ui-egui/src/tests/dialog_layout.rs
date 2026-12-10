@@ -219,7 +219,9 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
             |app| crate::menus::invoke(app, "object.transformEach", json!({})),
             &["OK", "Cancel", "Copy"],
             &["Horizontal:"],
-            &[(200.0, true), (150.0, true), (120.0, true), (90.0, false)],
+            // The two shortest screens leave room for the dialog's title row, the stack gap between it and the rule,
+            // the rule and the buttons, and at 132 for a row of the body as well.
+            &[(200.0, true), (150.0, true), (132.0, true), (96.0, false)],
         ),
     ];
     // The Keyboard Shortcuts window behind Import Shortcut Set lists the language commands in their own

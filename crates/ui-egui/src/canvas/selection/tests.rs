@@ -1666,6 +1666,8 @@ fn kept_at_one_pixel_per_point() -> KeptMesh {
         line: Color32::BLACK,
         fill: Color32::WHITE,
         edge: Color32::BLACK,
+        halo: Color32::WHITE,
+        halo_width: 1.0,
         anchor: 5.0,
         large: 7.0,
         thin: 1.0,
@@ -1713,6 +1715,14 @@ fn a_whole_pixel_move_keeps_the_mesh_only_when_every_square_edge_rounds_by_those
     let mut six = kept_at_one_pixel_per_point();
     six.key.look.anchor = 6.0;
     assert!(six.translate(by, [Point::new(center, 10.0)], &options), "a square whose width changes by its rounding");
+    // Their halo squares are 9 pt across: the 6 pt square, its 1 pt edge and the 1 pt ring on each side. An anchor at
+    // x = 3.0000002 (the `f32` just over 3) moves to 4 in `f32`; the 6 pt squares' edges round one pixel on, but the halo
+    // square's left edge goes from -1.4999998 to -0.5, which round to -1 and -1.
+    let over = f64::from(3.0_f32 + 2.0_f32.powi(-22));
+    let mut six = kept_at_one_pixel_per_point();
+    six.key.look.anchor = 6.0;
+    assert!(!six.translate(by, [Point::new(over, 10.0)], &options), "a halo square whose edge does not round one pixel on");
+    assert_eq!(six.moved, [0.0; 2], "the refused move leaves the mesh where it was");
     // A 7 pt square at x = 253.6493 is 6.9999847 wide in `f32`, and 7 wide two pixels to the left. An edge 3.249995 pt
     // wide covers a square up to 2 × 3.249995 + 0.5 × 1 = 6.99999 pt across, so the moved square is drawn another way.
     let at = Point::new(f64::from(253.649_3_f32), 10.0);
