@@ -108,6 +108,11 @@ pub struct Prefs {
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
+    /// General › Alt Key Selects the Menu Bar (on by default; Windows and Linux): a lone Alt press
+    /// gives the window's menu bar the keyboard and Alt with a letter opens its menu. Off, F10 and
+    /// clicks still reach the menus, and a shortcut bound to Alt with a letter still runs. A
+    /// preferences file without the key reads as on.
+    pub alt_selects_menu_bar: bool,
     /// A horizontal drag on a numeric field or its label steps its value (#400).
     pub scrub_numeric_fields: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
@@ -239,7 +244,7 @@ pub struct Prefs {
     /// User Interface › Accent Color: the colour of what is on, chosen or focused.
     pub ui_accent: String,
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
-    /// greys and a blue accent).
+    /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
     /// User Interface › Contrast: standard or high contrast for interface chrome.
     pub ui_contrast: String,
@@ -615,6 +620,7 @@ impl Default for Prefs {
             scale_strokes: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
+            alt_selects_menu_bar: true,
             scrub_numeric_fields: true,
             trackpad_rotate_view: true,
             hold_tool_keys: true,
@@ -696,7 +702,7 @@ impl Default for Prefs {
             scratch_secondary: s("None"),
             ui_brightness: s("mediumDark"),
             ui_accent: s("coral"),
-            ui_color_scheme: s("modern"),
+            ui_color_scheme: s("classic"),
             ui_contrast: s("standard"),
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
