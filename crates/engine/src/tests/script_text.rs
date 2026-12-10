@@ -507,9 +507,9 @@ fn a_font_that_missing_glyph_protection_keeps_off_some_characters_throws() {
     // Bundled builds must exercise the warning with these exact regular faces. A build without
     // bundled fonts can skip the test if its installed faces do not have the same coverage.
     let regular = |family: &str| db.face(family, "Regular").filter(|f| f.family == family && f.style == "Regular");
-    let expected_coverage = regular(from).zip(regular(to)).is_some_and(|(source, dest)| {
-        source.covers(c) && !dest.covers(c) && ['a', 'c'].into_iter().all(|ch| source.covers(ch) && dest.covers(ch))
-    });
+    let expected_coverage = regular(from)
+        .zip(regular(to))
+        .is_some_and(|(source, dest)| source.covers(c) && !dest.covers(c) && ['a', 'c'].into_iter().all(|ch| source.covers(ch) && dest.covers(ch)));
     assert!(expected_coverage || !cfg!(feature = "bundled-fonts"), "{from} and {to} Regular must provide the expected glyph coverage");
     if !expected_coverage {
         return;
