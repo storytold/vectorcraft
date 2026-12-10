@@ -568,6 +568,10 @@ fn answer_open(app: &mut VectorcraftApp, ok: bool) {
     let id = open_id(app).unwrap();
     app.dialogs().unwrap().with(|host| if ok { host.confirm_by_id(&ctx, id) } else { host.cancel_by_id(&ctx, id) });
     pump(app);
+    if ok && app.dialogs().unwrap().with(|host| host.held_state(id)) == Some(craft::ui::dialog::HeldOk::Accepted) {
+        assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id)));
+        pump(app);
+    }
 }
 
 /// On the web a filter without a progress report runs in a worker too: nothing runs on the page,
