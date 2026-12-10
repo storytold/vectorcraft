@@ -137,6 +137,49 @@ fn the_mode_follows_the_colours_model() {
     assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders), "new art shows the mode picked last");
 }
 
+#[test]
+fn web_safe_sliders_keep_the_color_picked_on_the_spectrum() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for selected in [true, false] {
+        for fill in [true, false] {
+            let mut picked = Vec::new();
+            for mode in ["rgb", "websafe"] {
+                let mut app = app();
+                if !selected {
+                    app.run("select.none", json!({})).unwrap();
+                }
+                app.run("paint.setFill", json!({"color": "#224466", "keepModel": true})).unwrap();
+                app.run("paint.setStroke", json!({"color": "#aa5522", "keepModel": true})).unwrap();
+                app.run("paint.toggleActive", json!({"fill": fill})).unwrap();
+                app.run("ui.colorPanel", json!({"mode": mode})).unwrap();
+                let before = paints_hex(&app);
+                let mut panel = Panel::new(app, show);
+                let bar = panel.part_rect_role("Color Ramp", Role::GROUP, craft::behavior::PartKey::new("bar")).unwrap();
+                let from = bar.lerp_inside(egui::vec2(0.31, 0.57));
+                let to = bar.lerp_inside(egui::vec2(0.37, 0.64));
+                panel.drag_between(from, to, egui::Modifiers::NONE);
+                let after = paints_hex(&panel.app());
+                assert_ne!(after, before, "the spectrum drag changes the active paint");
+                if fill {
+                    assert_eq!(after.1, before.1);
+                    picked.push(after.0);
+                } else {
+                    assert_eq!(after.0, before.0);
+                    picked.push(after.1);
+                }
+                if mode == "websafe" {
+                    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::WebColorSliders));
+                }
+            }
+            let snapped = convert_to(ColorPanelMode::WebColorSliders, &Color::from_hex(&picked[0]).unwrap()).to_hex();
+            assert_ne!(picked[0], snapped, "the spectrum pick is outside the web-safe grid");
+            assert_eq!(picked[0], picked[1], "both slider modes preserve the same spectrum pick");
+        }
+    }
+}
+
 /// #11407: a spectrum pick (sRGB, no model values) on a selected object keeps the CMYK sliders the panel shows: the
 /// colour goes in as CMYK, so the sliders stay. In RGB sliders the same pick stays RGB.
 #[test]
