@@ -239,7 +239,7 @@ pub struct Prefs {
     /// User Interface › Accent Color: the colour of what is on, chosen or focused.
     pub ui_accent: String,
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
-    /// greys and a blue accent).
+    /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
@@ -694,7 +694,7 @@ impl Default for Prefs {
             scratch_secondary: s("None"),
             ui_brightness: s("mediumDark"),
             ui_accent: s("coral"),
-            ui_color_scheme: s("modern"),
+            ui_color_scheme: s("classic"),
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
