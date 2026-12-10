@@ -366,7 +366,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// swatches and libraries, and with `cmyk` (a CMYK document) the CMYK inks. `inks`: the profiles of the
 /// document the picker edits when that is not the front document; it shows a CMYK color, tests the
 /// gamut and fills the CMYK fields through them. `None`: the active profiles.
-/// A CMYK color shows its inks in the CMYK fields in an RGB document too, through the active CMYK profile.
+/// A CMYK color shows its inks in the CMYK fields in an RGB document too, through the CMYK profile of `inks` when
+/// given, else the active one (the built-in coated CMYK when that profile has no converter).
 fn picker(app: &VectorcraftApp, key: &str, color: &Color, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
     let converter = picker_cmyk(cmyk || matches!(color, Color::Cmyk { .. }), inks).and_then(|cms| working_cmyk(&cms));
     let mut dialog = ColorPickerDialog::new(key, tl!("Color Picker"), opening_srgba(color, converter.as_ref(), inks))

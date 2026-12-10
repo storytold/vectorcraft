@@ -759,6 +759,46 @@ fn a_cmyk_color_opens_with_its_inks_and_a_typed_ink_keeps_the_others() {
     }
 }
 
+/// In a CMYK document, C0 M100 Y0 K0 typed into the picker's four CMYK fields paints exactly those inks, and the picker
+/// opened again on them shows them and answers OK without changing them.
+#[test]
+fn typed_cmyk_inks_stay_as_typed_through_ok_and_reopening() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+    let (app, _) = app();
+    let mut panel = Panel::new(crate::testing::windowed(app), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    panel.app().run("paint.setFill", json!({"color": {"c": 50, "m": 0, "y": 0, "k": 0}})).unwrap();
+    let names = ["Cyan", "Magenta", "Yellow", "Black"];
+    let fields = |panel: &Panel| names.map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+    let confirm = |panel: &mut Panel| {
+        let (ctx, id) = (panel.ctx().clone(), id(&panel.app()));
+        assert!(panel.app().dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id)));
+        panel.frame();
+    };
+    let fill = |panel: &Panel| crate::panels::current_paints(&panel.app()).0.color();
+    panel.app().run("ui.colorPicker", json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    for (name, value) in names.into_iter().zip(["0", "100", "0", "0"]) {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(value);
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+    }
+    assert_eq!(fields(&panel), ["0", "100", "0", "0"], "the fields show the typed inks");
+    confirm(&mut panel);
+    assert_eq!(fill(&panel), Some(Color::cmyk(0.0, 1.0, 0.0, 0.0)), "OK paints the typed inks");
+    panel.app().run("ui.colorPicker", json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert_eq!(fields(&panel), ["0", "100", "0", "0"], "the picker opens again on the typed inks");
+    confirm(&mut panel);
+    assert_eq!(fill(&panel), Some(Color::cmyk(0.0, 1.0, 0.0, 0.0)), "OK with nothing typed keeps the inks");
+}
+
 #[test]
 fn a_gradient_picker_closes_over_another_row_instead_of_editing_it() {
     // The picker edits stop 1 of the first object's gradient by index. A new selection puts another
