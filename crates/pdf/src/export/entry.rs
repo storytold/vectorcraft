@@ -385,6 +385,10 @@ pub(crate) struct RgbInCmyk {
     pub(super) kept: HashSet<String>,
 }
 
+/// The start of the export's warning about a CMYK document's RGB colors and images
+/// ([`RgbInCmyk::warning`]).
+pub const CMYK_DOCUMENT: &str = "this CMYK document has ";
+
 /// `n` `thing`s, in the plural unless `n` is 1.
 fn count(n: usize, thing: &str) -> String {
     format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
@@ -415,6 +419,6 @@ impl RgbInCmyk {
                 count(k, "RGB image")
             ));
         }
-        (!sentences.is_empty()).then(|| format!("this CMYK document has {}", sentences.join("; and ")))
+        (!sentences.is_empty()).then(|| format!("{CMYK_DOCUMENT}{}", sentences.join("; and ")))
     }
 }
