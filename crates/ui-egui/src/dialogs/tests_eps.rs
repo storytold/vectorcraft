@@ -68,6 +68,37 @@ fn export_as_eps_shows_eps_options_then_writes_and_remembers_them() {
 }
 
 #[test]
+fn export_as_eps_can_opt_in_to_editability_for_the_whole_document() {
+    let (mut app, written) = app(1);
+    app.run("file.exportAs", json!({"format": "eps"})).unwrap();
+    frame(&mut app);
+    confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("epsOptions"));
+    assert_eq!(fields(&app).bool("editableEps"), Some(false));
+    set(&mut app, "editableEps", json!(true));
+    confirm(&mut app);
+    assert!(kind(&app).is_none());
+    let written = written.borrow();
+    let [(_, bytes)] = written.as_slice() else { panic!("expected one whole-document EPS") };
+    assert!(vectorcraft_eps::has_editable_eps_data(bytes));
+    assert!(app.ui.eps_options.get("editableEps").is_none());
+}
+
+#[test]
+fn the_desktop_selection_export_refuses_an_editable_eps() {
+    let (mut app, written) = app(1);
+    let error = crate::io::export(&mut app, Some("eps"), Some("/out/selection.eps".into()), &json!({"exportSelection": true, "editableEps": true}))
+        .unwrap_err();
+    assert!(error.contains("whole document"), "{error}");
+    assert!(written.borrow().is_empty(), "a scoped editing request writes no file");
+
+    crate::io::export(&mut app, Some("eps"), Some("/out/selection.eps".into()), &json!({"exportSelection": true})).unwrap();
+    let written = written.borrow();
+    let [(_, bytes)] = written.as_slice() else { panic!("ordinary EPS writes one selection file") };
+    assert!(!vectorcraft_eps::has_editable_eps_data(bytes));
+}
+
+#[test]
 fn eps_options_take_saved_flattener_presets_and_refuse_bad_ones() {
     let (mut app, written) = app(1);
     app.run("flattener.presets.save", json!({"name": "Mine", "balance": 0})).unwrap();

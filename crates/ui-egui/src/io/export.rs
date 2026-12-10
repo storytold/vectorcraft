@@ -71,6 +71,9 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
     let f = fileio::writable_format(format, path.as_deref())?;
+    if selection && f.id == "eps" {
+        fileio::eps::check_scoped_export(&params, "document.exportSelection").map_err(|e| e.to_string())?;
+    }
     // A Shape Builder merge still being computed for a click is exported with the document.
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
