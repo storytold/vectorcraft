@@ -659,6 +659,7 @@ impl TextObject {
             && self.xf.determinant().abs() >= 1e-12
         {
             let before = frame.clone();
+            let before_in_document = before.transformed(self.xf);
             let after = path.transformed(self.xf.inverse());
             let same_shape = before.subpaths.len() == after.subpaths.len()
                 && before.subpaths.iter().zip(&after.subpaths).all(|(a, b)| a.anchors.len() == b.anchors.len());
@@ -668,8 +669,14 @@ impl TextObject {
                 let kinds: Vec<_> = (0..base.anchor_count()).map(|i| lc.kind(i)).collect();
                 let mut changed = false;
                 for (si, (old_sp, new_sp)) in before.subpaths.iter().zip(&after.subpaths).enumerate() {
-                    for (ai, (old, new)) in old_sp.anchors.iter().zip(&new_sp.anchors).enumerate() {
-                        if old == new {
+                    let Some((old_doc_sp, new_doc_sp)) = before_in_document.subpaths.get(si).zip(path.subpaths.get(si)) else { continue };
+                    for (ai, ((old, new), (old_doc, new_doc))) in
+                        old_sp.anchors.iter().zip(&new_sp.anchors).zip(old_doc_sp.anchors.iter().zip(&new_doc_sp.anchors)).enumerate()
+                    {
+                        // Compare in the same space as the supplied edit. Mapping a frame through
+                        // its document transform and back can round unaffected anchors slightly;
+                        // those round-off differences must not clear their live radii.
+                        if old_doc == new_doc {
                             continue;
                         }
                         let Some(source) = lc.sources().get(si).and_then(|s| s.get(ai)).copied() else { continue };
