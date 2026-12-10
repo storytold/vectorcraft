@@ -145,9 +145,9 @@ pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str
 /// there under another name is written without an error, and the folder gets only a hidden
 /// `.xdp-` file in its place. Empty and `.` components are ignored, so `/run/user/1000/doc/a1b2/./poster.png`
 /// is the same file as `/run/user/1000/doc/a1b2/poster.png`; a path that ends in `/` or `/.` names a folder,
-/// and a path with a `..` component is not recognized ([`without_dot_components`]).
+/// and a path with a `..` component anywhere, the document's folder or the file included, is not recognized.
 pub fn in_document_portal(path: &str) -> bool {
-    if path.ends_with('/') || path.ends_with("/.") {
+    if path.ends_with('/') || path.ends_with("/.") || path.split('/').any(|c| c == "..") {
         return false;
     }
     let path = without_dot_components(path);
@@ -185,7 +185,8 @@ pub fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a st
     let name = path.rsplit('/').next().unwrap_or(path);
     Err(EngineError::Other(format!(
         "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other file{s} \
-         beside it: export one artboard, or use Export for Screens, which writes into a folder",
+         with it (a file per artboard, linked images, an image map or a web page's images): change the options so that the \
+         export writes only “{name}”; for a file per artboard, Export for Screens writes into a folder",
         s = if others == 1 { "" } else { "s" }
     )))
 }

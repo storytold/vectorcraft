@@ -129,6 +129,10 @@ fn document_portal_paths_are_one_file_in_a_portal_folder() {
         "/run/user/1000/doc/a1b2/./",
         "/run/user/1000/doc/a1b2/poster/.",
         "/run/user/1000/doc/a1b2/../a1b2/poster",
+        // `..` as the folder or the file: `/run/user/1000/doc/../poster.png` is `/run/user/1000/poster.png`.
+        "/run/user/1000/doc/../poster.png",
+        "/run/flatpak/doc/../poster.png",
+        "/run/user/1000/doc/a1b2/..",
     ] {
         assert!(!in_document_portal(path), "{path}");
         assert!(export_names::portal_grants_only(path, [path, "/tmp/other.png"]).is_ok(), "{path}");
