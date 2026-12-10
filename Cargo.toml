@@ -58,6 +58,8 @@ craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "beb208e697
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "beb208e6977b0bea9d04eb46579c133a43529685" }
 # The anchor-based path model, shape generators, hit testing and shape recognition over kurbo.
 craft-geom = { git = "https://github.com/storytold/craft-libs", rev = "beb208e6977b0bea9d04eb46579c133a43529685" }
+# Booleans (Pathfinder), Shape Builder regions, Live Paint planar maps, offset, outline stroke and simplify.
+craft-pathops = { git = "https://github.com/storytold/craft-libs", rev = "beb208e6977b0bea9d04eb46579c133a43529685" }
 # Geometry assertions and proptest strategies for the path model (`geom` feature).
 craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "beb208e6977b0bea9d04eb46579c133a43529685", features = ["geom"] }
 # The framework facade (`craft::ui`, `craft::settings`, `craft::platform`, ...). No default features: each crate names
@@ -73,7 +75,6 @@ craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "beb208
 # internal
 vectorcraft-color = { path = "crates/color" }
 vectorcraft-doc = { path = "crates/doc" }
-vectorcraft-pathops = { path = "crates/pathops" }
 vectorcraft-brush = { path = "crates/brush" }
 vectorcraft-trace = { path = "crates/trace" }
 # Without its default `bundled-fonts`: a crate that wants the fonts asks for them (the apps and
@@ -143,7 +144,6 @@ usvg = { version = "0.48", default-features = false, features = ["svgz"] }
 krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
 skrifa = "0.47"
 harfrust = "0.13"
-linesweeper = "0.5"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rustix = { version = "1.1", default-features = false }
 # Zstandard decoder (pure Rust, builds for wasm32 too): the editing copy an EPS carries of its art.

@@ -436,6 +436,9 @@ fn save_pdf_and_summary_wait_for_the_drawing_that_opened_them() {
     app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.5"})).unwrap();
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    pump(&mut app);
+    assert!(summary(&app).contains("original drawing"));
     let error = app.run(SAVE_SUMMARY, json!({"path": "/tmp/summary.txt"})).unwrap_err();
     assert!(error.contains("original drawing"), "{error}");
     confirm(&mut app);
@@ -444,6 +447,8 @@ fn save_pdf_and_summary_wait_for_the_drawing_that_opened_them() {
     assert_eq!(fget(&app, "compatibility"), "1.5");
 
     app.run("document.activate", json!({"index": 0})).unwrap();
+    pump(&mut app);
+    assert!(!summary(&app).contains("original drawing"));
     confirm(&mut app);
     assert!(!is_open(&app));
     let w = written.borrow();
@@ -561,6 +566,96 @@ fn a_page_of_the_arts_bounds_shows_the_title_only_when_it_is_the_documents_own()
         assert!(!pdf.contains("/DisplayDocTitle true"), "useArtboards {artboards}");
     }
     assert!(texts[2].contains("/Title(Spring Sale)") && texts[2].contains("/DisplayDocTitle true"));
+}
+
+#[test]
+fn changing_compression_dpi_does_not_encode_pdf_pages_on_the_ui_thread() {
+    use std::cell::Cell;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    use craft::pdf::syntax::object::{Name, Object};
+    use craft_geom::Affine;
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
+
+    let mut edit_page_counts = Vec::new();
+    for with_image in [true, false] {
+        let (mut app, written) = app();
+        if with_image {
+            const PIXELS: u32 = 2048;
+            let rgb = RgbImage::from_fn(PIXELS, PIXELS, |x, y| Rgb([(x % 256) as u8, (y % 256) as u8, ((x * y) % 251) as u8]));
+            let mut png = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(rgb).write_to(&mut png, ImageFormat::Png).unwrap();
+            app.session
+                .edit("Place", |doc, _| {
+                    let key = "dpi-witness";
+                    doc.images.insert(key.into(), ImageBlob::png(png.into_inner()));
+                    let image = ImageObject {
+                        key: key.into(),
+                        width: PIXELS,
+                        height: PIXELS,
+                        xf: Affine::scale(72.0 / f64::from(PIXELS)),
+                        link: None,
+                        placement: Default::default(),
+                        pixels: None,
+                    };
+                    let id = doc.alloc_id();
+                    doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(image))))?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        app.run(
+            "ui.savePdfDialog",
+            json!({
+                "path": "/tmp/dpi-witness.pdf",
+                "range": "1",
+                "compression": {"color": {"downsample": "bicubic", "ppi": 300, "abovePpi": 450, "compression": "zip"}}
+            }),
+        )
+        .unwrap();
+        set_field(&app, "section", json!("compression"));
+        pump(&mut app);
+
+        // The PDF writer reports page starts through a thread-local sink. A worker's reports cannot reach this one.
+        let counts = [300, 150, 150].map(|ppi| {
+            set_field(&app, "compression.color.ppi", json!(ppi));
+            assert_eq!(fget(&app, "compression.color.ppi").as_f64(), Some(f64::from(ppi)));
+            let pages = Rc::new(Cell::new(0));
+            let seen = pages.clone();
+            let progress: ProgressSink = Rc::new(move |_, _, step| {
+                if step.starts_with("Writing page ") {
+                    seen.set(seen.get() + 1);
+                }
+            });
+            scope(&CancelToken::new(), Some(progress), || pump(&mut app));
+            pages.get()
+        });
+        assert!(written.borrow().is_empty(), "DPI edits never write the final file");
+        edit_page_counts.push(counts);
+
+        confirm(&mut app);
+        let files = written.borrow();
+        assert_eq!(files.len(), 1, "Export writes exactly one file");
+        assert_eq!(files[0].0, "/tmp/dpi-witness.pdf");
+        let pdf = craft::pdf::syntax::Pdf::new(Arc::new(files[0].1.clone())).unwrap();
+        let sizes: Vec<_> = pdf
+            .objects()
+            .into_iter()
+            .filter_map(|object| match object {
+                Object::Stream(stream) if stream.dict().get::<Name<'_>>(b"Subtype").is_some_and(|name| name.as_ref() == b"Image") => {
+                    Some((stream.dict().get::<u32>(b"Width").unwrap(), stream.dict().get::<u32>(b"Height").unwrap()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, if with_image { vec![(150, 150)] } else { vec![] }, "Export uses the final DPI");
+    }
+
+    assert_eq!(edit_page_counts, [[0; 3]; 2], "same, changed, and repeated DPI should not encode on the UI thread, with or without an image");
 }
 
 #[test]
@@ -1037,24 +1132,33 @@ fn save_pdf_flattens_transparent_document_without_modal_prompt() {
 
 #[test]
 fn summary_warnings_include_flattener_resolutions_when_flattening_transparency() {
-    let (mut app, _) = app();
+    let (mut app, written) = app();
     app.run("transparency.set", json!({"opacity": 50})).unwrap();
 
     app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+    set_field(&app, "section", json!("summary"));
     pump(&mut app);
     let text = summary(&app);
     assert!(text.contains("1200") && text.contains("300"), "{text}");
 
     // With a custom flattener override, the resolution in the warning reflects the options
+    set_field(&app, "section", json!("advanced"));
     dialog_set(&mut app, "flattener.lineArtPpi", json!(600));
     dialog_set(&mut app, "flattener.gradientPpi", json!(200));
     pump(&mut app);
-    let text = summary(&app);
-    assert!(text.contains("600") && text.contains("200"), "{text}");
+    assert!(!summary(&app).contains("1200"), "the hidden Summary must drop its old document report");
+
+    let saved = save_summary_to(&mut app, &written, "/tmp/flattener-summary.txt");
+    assert!(saved.contains("600") && saved.contains("200") && !saved.contains("1200"), "{saved}");
+    pump(&mut app);
+    set_field(&app, "section", json!("summary"));
+    pump(&mut app);
+    assert_eq!(summary(&app), saved);
 
     // An opaque document is not flattened, so there is nothing to warn about.
     let (mut plain, _) = app_without_transparency();
     plain.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+    set_field(&plain, "section", json!("summary"));
     pump(&mut plain);
     assert!(!summary(&plain).contains("1200"));
 }
