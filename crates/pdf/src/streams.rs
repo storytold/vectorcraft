@@ -210,7 +210,7 @@ fn budget(dict: &Dict<'_>) -> usize {
 fn decode(data: &[u8], dict: &Dict<'_>, keep: bool) -> Result<Option<Vec<u8>>, TooBig> {
     let filters = filters(dict);
     let max = budget(dict);
-    if !keep && most_after(data.len(), &filters) <= max as u128 {
+    if !keep && (filters.is_empty() || most_after(data.len(), &filters) <= max as u128) {
         return Ok(None);
     }
     let params = params(dict);
