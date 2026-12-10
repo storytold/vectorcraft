@@ -85,6 +85,12 @@ fn image_maps_list_the_objects_with_a_url() {
     assert_eq!(r["linked"][0], dir.join("pic.html").to_string_lossy().as_ref());
     assert!(std::fs::read_to_string(dir.join("pic.html")).unwrap().contains("src=\"pic.jpeg\""));
     let _ = std::fs::remove_dir_all(dir);
+    // A document portal folder keeps only the answered name: the map beside the image is refused,
+    // and the message names the image map among the options to change.
+    let portal = "/run/user/1000/doc/a1b2c3d4/pic.jpeg";
+    let error = s.execute("document.export", &json!({"path": portal, "imageMap": "client"})).unwrap_err().to_string();
+    assert!(error.contains("only “pic.jpeg”") && error.contains("1 other file ") && error.contains("an image map"), "{error}");
+    assert!(error.contains("change the options so that the export writes only “pic.jpeg”"), "{error}");
     // One file only: Export for Screens can't add the map.
     assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "jpg", "imageMap": "client"}]})).is_err());
 }
