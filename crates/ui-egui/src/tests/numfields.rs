@@ -66,6 +66,10 @@ fn a_size_field_shows_the_document_units_decimals() {
     assert!(mm.windows(2).any(|t| t == ["35.3213", "mm"]), "millimeters show four decimals: {mm:?}");
     let pt = shown(UnitKind::Points);
     assert!(pt.windows(2).any(|t| t == ["100.123", "pt"]), "points show three decimals: {pt:?}");
+    for (kind, suffix) in [(UnitKind::Q, "Q"), (UnitKind::Ha, "H")] {
+        let text = shown(kind);
+        assert!(text.windows(2).any(|pair| pair == ["141.285", suffix]), "{kind:?} shows three decimals: {text:?}");
+    }
 }
 
 /// Preferences › Units › Numbers Without Units Are Points (#394): on (the default), a bare number typed into a picas
