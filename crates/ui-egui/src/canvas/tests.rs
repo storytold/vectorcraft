@@ -7816,6 +7816,7 @@ fn leaving_isolation_shows_the_frame_from_before_it_again() {
     shapes(&mut app, &ctx);
     let dimmed = tex(&app);
     assert!(app.canvas.key.as_ref().is_some_and(|k| k.isolated.is_some()), "the dimmed frame is shown");
+    assert_ne!(dimmed, before, "the dimmed frame is drawn into a texture of its own");
     for (run, params, shown) in [("object.exitIsolation", json!({}), before), ("object.isolate", json!({"id": g}), dimmed)] {
         app.run(run, params).unwrap();
         app.canvas.renderer.stats.drawn = usize::MAX;
@@ -7889,6 +7890,45 @@ fn a_brightness_change_in_isolation_drops_the_frame_from_before_it() {
     shapes(&mut app, &ctx);
     assert_ne!(app.canvas.renderer.stats.drawn, usize::MAX, "leaving isolation mode rendered the frame");
     assert_ne!(app.canvas.texture.as_ref().map(egui::TextureHandle::id), before, "the frame from before isolation mode is not shown");
+}
+
+/// After a zoom in isolation mode, leaving it renders the frame for the new view instead of showing
+/// the frame kept from before isolation mode, which was drawn at the old zoom.
+#[test]
+fn leaving_isolation_after_a_zoom_renders_the_new_view() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, g) = isolation_canvas(&ctx);
+    let before = app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    shapes(&mut app, &ctx);
+    app.view_mut().unwrap().zoom *= 2.0;
+    shapes(&mut app, &ctx);
+    app.run("object.exitIsolation", json!({})).unwrap();
+    app.canvas.renderer.stats.drawn = usize::MAX;
+    shapes(&mut app, &ctx);
+    assert_ne!(app.canvas.renderer.stats.drawn, usize::MAX, "leaving isolation mode rendered the frame");
+    assert_ne!(app.canvas.texture.as_ref().map(egui::TextureHandle::id), before, "the frame drawn at the old zoom is not shown");
+}
+
+/// The frame kept from before isolation mode is dropped when the canvas shows another document,
+/// and when the UI moves to a new graphics context, whose textures the kept frame does not belong to.
+#[test]
+fn the_frame_from_before_isolation_is_dropped_with_its_document_and_context() {
+    let ctx = crate::testing::ui_context();
+    for new_context in [false, true] {
+        let (mut app, g) = isolation_canvas(&ctx);
+        app.adopt_context(&ctx);
+        app.run("object.isolate", json!({"id": g})).unwrap();
+        shapes(&mut app, &ctx);
+        assert!(app.canvas.isolation_frame.is_some(), "context {new_context}: entering isolation mode keeps the frame from before it");
+        if new_context {
+            app.adopt_context(&crate::testing::ui_context());
+        } else {
+            app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+            shapes(&mut app, &ctx);
+        }
+        assert!(app.canvas.isolation_frame.is_none(), "context {new_context}: the kept frame is dropped");
+    }
 }
 
 /// An edit to a 3D effect renders the part it changed on this thread, measured by the renderer

@@ -209,7 +209,8 @@ impl IsolationFrame {
 /// before isolation mode last changed ([`IsolationFrame`]) has the isolation of `key` and differs
 /// from it only in the document, and only a part of it, or nothing, needs drawing again
 /// ([`changed_pixels`]), it is shown again, the frame shown is kept instead, and that part is
-/// returned. Otherwise the frame shown is kept, and stays shown until the new frame is drawn.
+/// returned. Otherwise the frame shown is kept, and stays shown until the new frame is drawn. A
+/// kept frame of another document than `key`'s is dropped.
 fn isolation_changed(
     app: &mut VectorcraftApp,
     key: &CacheKey,
@@ -218,6 +219,9 @@ fn isolation_changed(
     view: Affine,
     (w, h): (u32, u32),
 ) -> Option<Option<[u32; 4]>> {
+    if app.canvas.isolation_frame.as_ref().is_some_and(|kept| kept.key.doc != key.doc) {
+        app.canvas.isolation_frame = None;
+    }
     let shown = app.canvas.key.as_ref()?;
     if shown.doc != key.doc || shown.isolated == key.isolated {
         return None;
