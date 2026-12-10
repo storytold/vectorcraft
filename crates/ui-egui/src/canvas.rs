@@ -53,7 +53,7 @@ pub use fill::Fill;
 use home::home;
 pub use panes::{Layout as TileLayout, Panes};
 pub(crate) use panes::{consolidate, pane, tile, tiled_area};
-pub(crate) use raster::{KeptFrame, color_image_owned, render_job};
+pub(crate) use raster::{IsolationFrame, KeptFrame, color_image_owned, render_job};
 #[cfg(test)]
 pub(crate) use raster::{TEST_STACK_BUDGET, assert_handed_over, clear_handed_over};
 pub(crate) use rulers::{general_lengths, stroke_lengths};

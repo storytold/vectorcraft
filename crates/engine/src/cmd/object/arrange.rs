@@ -423,73 +423,6 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{NodeId, Session, json};
-
-    fn clipped_art() -> (Session, NodeId, NodeId, NodeId) {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-        let mut rect =
-            |x| NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
-        let art = rect(10);
-        let mask = rect(30);
-        let group = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
-        // Make keeps the mask on top; start with it first to also cover legacy ordering.
-        s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
-        s.execute("object.arrange.sendToBack", &json!({})).unwrap();
-        (s, group, art, mask)
-    }
-
-    #[test]
-    fn new_group_honors_index_zero_with_a_marked_mask_first_or_on_top() {
-        for compound in [false, true] {
-            for on_top in [false, true] {
-                let (mut s, group, art, mask) = clipped_art();
-                if on_top {
-                    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
-                    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
-                }
-                let before = s.doc().unwrap().doc.node(group).unwrap();
-                assert_eq!(before.clipping_path().unwrap().id, mask);
-                assert!(before.clipping_path().unwrap().is_clipping_path());
-                assert_eq!(before.children().unwrap().last().unwrap().id == mask, on_top);
-                let selection = s.doc().unwrap().selection.objects.clone();
-                let made = NodeId(
-                    s.execute("object.newGroup", &json!({"parent": group.0, "index": 0, "compound": compound})).unwrap()["id"].as_u64().unwrap(),
-                );
-                let st = s.doc().unwrap();
-                let parent = st.doc.node(group).unwrap();
-                let expected = if on_top { vec![made, art, mask] } else { vec![made, mask, art] };
-                assert_eq!(parent.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), expected);
-                assert_eq!(parent.clipping_path().unwrap().id, mask);
-                assert_eq!(st.selection.objects, selection);
-            }
-        }
-    }
-
-    #[test]
-    fn new_group_keeps_an_unmarked_legacy_mask_first() {
-        for compound in [false, true] {
-            let (mut s, group, art, mask) = clipped_art();
-            // Old files and code-built clips may identify their mask only by its position.
-            s.edit("Legacy mask fixture", |d, _| {
-                d.node_mut(mask).unwrap().set_clipping_path(false);
-                Ok(())
-            })
-            .unwrap();
-            assert!(!s.doc().unwrap().doc.node(group).unwrap().clipping_path().unwrap().is_clipping_path());
-            let made =
-                NodeId(s.execute("object.newGroup", &json!({"parent": group.0, "index": 0, "compound": compound})).unwrap()["id"].as_u64().unwrap());
-            let st = s.doc().unwrap();
-            let parent = st.doc.node(group).unwrap();
-            assert_eq!(parent.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [mask, made, art]);
-            assert_eq!(parent.clipping_path().unwrap().id, mask);
-            assert!(!parent.clipping_path().unwrap().is_clipping_path());
-        }
-    }
-}
-
 /// Leaving isolation mode in `isolated` for `next` (None: out of isolation mode) adds the paths drawn
 /// in each Live Paint group that is `isolated` or holds it to that group, as `livePaint.merge` does,
 /// innermost group first, one undo step per group ([`crate::cmd::buildcmds::merge_drawn_in_isolation`]).
@@ -574,4 +507,71 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc_mut()?;
     st.revision += 1;
     ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeId, Session, json};
+
+    fn clipped_art() -> (Session, NodeId, NodeId, NodeId) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let mut rect =
+            |x| NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+        let art = rect(10);
+        let mask = rect(30);
+        let group = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+        // Make keeps the mask on top; start with it first to also cover legacy ordering.
+        s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+        s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+        (s, group, art, mask)
+    }
+
+    #[test]
+    fn new_group_honors_index_zero_with_a_marked_mask_first_or_on_top() {
+        for compound in [false, true] {
+            for on_top in [false, true] {
+                let (mut s, group, art, mask) = clipped_art();
+                if on_top {
+                    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+                    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+                }
+                let before = s.doc().unwrap().doc.node(group).unwrap();
+                assert_eq!(before.clipping_path().unwrap().id, mask);
+                assert!(before.clipping_path().unwrap().is_clipping_path());
+                assert_eq!(before.children().unwrap().last().unwrap().id == mask, on_top);
+                let selection = s.doc().unwrap().selection.objects.clone();
+                let made = NodeId(
+                    s.execute("object.newGroup", &json!({"parent": group.0, "index": 0, "compound": compound})).unwrap()["id"].as_u64().unwrap(),
+                );
+                let st = s.doc().unwrap();
+                let parent = st.doc.node(group).unwrap();
+                let expected = if on_top { vec![made, art, mask] } else { vec![made, mask, art] };
+                assert_eq!(parent.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), expected);
+                assert_eq!(parent.clipping_path().unwrap().id, mask);
+                assert_eq!(st.selection.objects, selection);
+            }
+        }
+    }
+
+    #[test]
+    fn new_group_keeps_an_unmarked_legacy_mask_first() {
+        for compound in [false, true] {
+            let (mut s, group, art, mask) = clipped_art();
+            // Old files and code-built clips may identify their mask only by its position.
+            s.edit("Legacy mask fixture", |d, _| {
+                d.node_mut(mask).unwrap().set_clipping_path(false);
+                Ok(())
+            })
+            .unwrap();
+            assert!(!s.doc().unwrap().doc.node(group).unwrap().clipping_path().unwrap().is_clipping_path());
+            let made =
+                NodeId(s.execute("object.newGroup", &json!({"parent": group.0, "index": 0, "compound": compound})).unwrap()["id"].as_u64().unwrap());
+            let st = s.doc().unwrap();
+            let parent = st.doc.node(group).unwrap();
+            assert_eq!(parent.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [mask, made, art]);
+            assert_eq!(parent.clipping_path().unwrap().id, mask);
+            assert!(!parent.clipping_path().unwrap().is_clipping_path());
+        }
+    }
 }
