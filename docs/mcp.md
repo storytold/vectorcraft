@@ -9541,9 +9541,12 @@ or star was drawn about (for a triangle that was not scaled unevenly or sheared,
 equally far from), and for any other object
 at the center of its bounding box turned with it. A press there grabs the object. A single selected live shape turns
 about that point with the Selection tool's rotate zone, the Rotate tool's default reference point and `object.rotate`
-without `origin`, so the point stays in place through a rotation; `object.rotate {pivot: "box"}` turns it about its
-bounding box's center instead. A saved `object.rotate` step without `pivot` turns about the bounding box's center, as
-it did when it was recorded.
+without `origin`, so the point stays in place through a rotation. With anchors selected with Direct Selection or with
+ruler guides selected, the rotation turns about the center it used before. `object.rotate {pivot: "box"}` turns a live
+shape about its bounding box's center instead. A rotation without `origin` records `pivot: "shape"` whatever is
+selected, and a saved `object.rotate` step without `pivot` turns about the bounding box's center, as it did when it
+was recorded. A malformed `origin` (not `[x, y]` with two numbers) is an error for `object.rotate`, `object.scale`,
+`object.reflect` and `object.shear`.
 
 `recentUrls` keeps the 30 newest distinct URLs given in the session, newest first. The panel's URL menu lists the
 first 10 of them by default; the panel menu's Panel Options… opens the `attributesPanelOptions` dialog (field `count`),

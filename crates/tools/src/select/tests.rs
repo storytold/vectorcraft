@@ -3374,6 +3374,27 @@ fn the_rotate_zone_turns_a_live_triangle_about_its_centre_point() {
     assert!((m * Point::new(200.0, 140.0)).distance(Point::new(200.0, 140.0)) > 1.0, "it turns");
 }
 
+/// #11385: a single live triangle gives the rotate tools its drawn-about center only alone: with
+/// one of its anchors direct-selected, or with a ruler guide selected beside it, the rotate zone
+/// turns about the middle of the selection's box.
+#[test]
+fn selected_anchors_or_guides_turn_a_live_triangle_about_its_box() {
+    let (d, id) = doc_with_live_triangle();
+    let mut alone = Selection::default();
+    alone.add(id);
+    let p = paint();
+    let b = OrientedBox::aligned(Rect::new(150.0, 150.0, 250.0, 220.0));
+    assert!(single_shape_center(&d, &alone).is_some_and(|c| c.distance(Point::new(200.0, 200.0)) < 1e-9));
+    let mut anchors = alone.clone();
+    anchors.anchors.entry(id).or_default().insert((0, 0));
+    assert_eq!(single_shape_center(&d, &anchors), None, "an anchor selected");
+    assert_eq!(rotate_pivot(&cx(&d, &anchors, &p), &b), b.center(), "an anchor selected");
+    let mut guides = alone.clone();
+    guides.guides.push(id);
+    assert_eq!(single_shape_center(&d, &guides), None, "a guide selected");
+    assert_eq!(rotate_pivot(&cx(&d, &guides, &p), &b), b.center(), "a guide selected");
+}
+
 /// #6437: in Outline view, where an image is drawn as its frame, a click inside it on the edge of
 /// a path behind selects that path, with the image selected or not. In Preview the image takes
 /// the click.

@@ -5,6 +5,18 @@ use super::{
     selected_roots_to_transform,
 };
 
+/// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
+/// omitted or null `origin` gives the transform's default point.
+fn check_origin(p: &Value, cmd: &str) -> Result<()> {
+    match p.get("origin") {
+        None | Some(Value::Null) => Ok(()),
+        Some(v) => match point_param(p, "origin") {
+            Some(o) if v.as_array().is_some_and(|a| a.len() == 2) && o.x.is_finite() && o.y.is_finite() => Ok(()),
+            _ => Err(bad(cmd, "origin must be [x, y] with two numbers")),
+        },
+    }
+}
+
 fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     if let Some(o) = point_param(p, "origin") {
         return Ok(o);
@@ -526,6 +538,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["angle"], "object.rotate")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.rotate")?;
     check_switches(p, &["absolute"], "object.rotate")?;
+    check_origin(p, "object.rotate")?;
     let ids = selected_roots_to_transform(s)?;
     // A bounding box angle is that of objects; ruler guides selected alone have none.
     if bool_or(p, "absolute", false) && ids.is_empty() {
@@ -544,6 +557,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["sy"], "object.scale")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.scale")?;
+    check_origin(p, "object.scale")?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;
     let sx = f64_req(p, "sx", "object.scale")?;
@@ -583,6 +597,7 @@ fn basis_frame(s: &mut Session, p: &Value, cmd: &str, ids: &[NodeId]) -> Result<
 
 pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.reflect")?;
+    check_origin(p, "object.reflect")?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;
     // A named axis is the bounding box's own (see [`basis_frame`]); an angle is a line on the page.
@@ -636,6 +651,7 @@ pub fn shear_tangent(angle: f64) -> std::result::Result<f64, String> {
 pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["angle"], "object.shear")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.shear")?;
+    check_origin(p, "object.shear")?;
     let t = shear_tangent(f64_or(p, "angle", 0.0)).map_err(|e| bad("object.shear", e))?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;

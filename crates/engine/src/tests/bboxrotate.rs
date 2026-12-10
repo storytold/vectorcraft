@@ -1294,6 +1294,31 @@ fn a_rotate_recorded_on_two_objects_plays_on_a_live_triangle_about_its_centre() 
     assert!(s.journal.last().unwrap().1.get("pivot").is_none(), "{:?}", s.journal.last());
 }
 
+/// A malformed `origin` is an error for Rotate, Scale, Reflect and Shear and changes nothing; it is
+/// not read as an omitted one. A null `origin` gives the default point.
+#[test]
+fn a_malformed_origin_is_an_error() {
+    let mut s = session();
+    let id = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 200, "radius": 60, "sides": 3})).unwrap());
+    sel(&mut s, &[id]);
+    let before = s.doc().unwrap().doc.clone();
+    for (cmd, mut p) in [
+        ("object.rotate", json!({"angle": 30})),
+        ("object.scale", json!({"sx": 50})),
+        ("object.reflect", json!({"axis": "vertical"})),
+        ("object.shear", json!({"angle": 20})),
+    ] {
+        for origin in [json!([0]), json!([10, 20, 30]), json!("centre"), json!({"x": 0, "y": 0})] {
+            p["origin"] = origin;
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+        }
+    }
+    s.execute("object.rotate", &json!({"angle": 30, "origin": null})).unwrap();
+    let centre = s.doc().unwrap().doc.node(id).unwrap().live_shape().unwrap().center().unwrap();
+    assert!(centre.distance(Point::new(300.0, 200.0)) < 1e-9, "a null origin: {centre:?}");
+}
+
 /// #11385: `pivot: "box"`, and a saved `object.rotate` step without `pivot` (recorded before it),
 /// turn a live triangle about its bounding box's center, as before.
 #[test]

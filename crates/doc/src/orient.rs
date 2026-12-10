@@ -119,7 +119,7 @@ impl Node {
     /// their art from `symbols`: the center a live rectangle, ellipse, polygon or star was drawn
     /// about ([`LiveShape::center`](crate::LiveShape::center)), else the center of its geometric
     /// bounding box square to its own angle ([`Node::bbox_angle`]). Either one stays in place when
-    /// the object turns about it. None for an object with no bounds.
+    /// the object turns about it. None for an object with no bounds and no finite live-shape center.
     pub fn center_point_with(&self, symbols: &SymbolBoxes) -> Option<Point> {
         if let Some(c) = self.live_shape().and_then(crate::LiveShape::center).filter(|c| c.x.is_finite() && c.y.is_finite()) {
             return Some(c);
