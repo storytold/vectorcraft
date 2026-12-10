@@ -1137,3 +1137,23 @@ fn an_effect_s_editor_sends_nothing_for_the_defaults_its_rows_fill_in() {
         assert_eq!(editor_edit(&e.id, &rows, &shown, &filled), (serde_json::Map::new(), None), "{}", e.id);
     }
 }
+
+/// A plug-in effect's parameter named `texturePath`, a texture effect's Load Texture… field, is the plug-in's: its
+/// editor lists it.
+#[test]
+fn a_plug_in_parameter_named_texture_path_has_an_editor_row() {
+    use vectorcraft_plugins::wat as tpl;
+    let params = r#"{"texturePath":{"type":"string","default":"x","label":"Path"},
+        "on":{"type":"bool","default":false,"label":"On"}}"#;
+    let src = tpl::module(&tpl::manifest("test.ui.pathkey", "effect", params), tpl::ECHO, "", 1);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap())})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("effect.apply", json!({"effect": "plugin.test.ui.pathkey"})).unwrap();
+    let e = node(&app).appearance.effects[0].clone();
+    let keys: Vec<String> = editor_rows(&app, &e, &editor_params(&e)).iter().map(|row| row.key.to_string()).collect();
+    app.run("plugin.remove", json!({"id": "test.ui.pathkey"})).unwrap();
+    assert!(keys.iter().any(|k| k == "on"), "{keys:?}");
+    assert!(keys.iter().any(|k| k == "texturePath"), "{keys:?}");
+}
