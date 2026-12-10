@@ -975,11 +975,16 @@ fn a_comparison_waits_while_a_dialog_is_open_over_another_document() {
 /// the flyout to close: the panel asks nothing, so the save goes on, writes the file and leaves the flyout open.
 #[test]
 fn a_comparison_goes_on_while_a_panel_shows_in_its_flyout_over_another_document() {
-    let (d, path, mut app) = opened_then_put_back("compare-under-flyout", true);
+    let (d, path, app) = opened_then_put_back("compare-under-flyout", true);
     let before = std::fs::read(&path).unwrap();
-    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    frame(&mut app);
+    crate::opening::tests::assert_only_the_flyout(&app);
+    // The save starts in the opened document, and no pass runs before its comparison answers: a pass would collect it.
+    crate::chrome::show_document(&mut app, 0);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    crate::chrome::show_document(&mut app, 1);
     io::save::wait_for_answers(&mut app);
     frame(&mut app);
     crate::background::wait_all(&mut app);
