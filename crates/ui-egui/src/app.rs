@@ -268,6 +268,7 @@ impl VectorcraftApp {
             menus: Default::default(),
             shortcuts_dialog: None,
             shortcut_overrides: Default::default(),
+            shortcuts_pinned: None,
             told: Default::default(),
             missing_font_edit_token: None,
             held: Default::default(),

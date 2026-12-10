@@ -35,7 +35,7 @@ use vectorcraft_engine::script::DialogAnswer;
 use vectorcraft_tools::params::stops_json;
 
 use super::preview::LivePreview;
-use crate::panels::color::{WorkingRgb, color_of_values, gamut, gamut_of, model_values};
+use crate::panels::color::{WorkingRgb, gamut, gamut_of, model_values, picked_color};
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries};
 use crate::panels::{color_json, srgba};
 use crate::{VectorcraftApp, screen_color};
@@ -152,15 +152,6 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool) -> (Target, Color, bool) {
         }
         Paint::Gradient(_) => (fallback, app.session.last_solid, true),
         Paint::None | Paint::Pattern { .. } => (fallback, app.session.last_solid, false),
-    }
-}
-
-/// The colour a pick stands for in the document: its own model values when it has them (CMYK inks,
-/// Lab outside sRGB), else the display sRGB in the working RGB space.
-fn color_of(picked: &PickedColor) -> Color {
-    match &picked.model {
-        Some(values) => color_of_values(values),
-        None => screen_color::sampled(&cms::active(), [picked.color.r, picked.color.g, picked.color.b]),
     }
 }
 
@@ -293,7 +284,7 @@ fn script_pick(picked: &PickedColor, cmyk: bool, profiles: &(Option<String>, Opt
     let c = match picked.model.as_ref().map(|v| v.model) {
         None | Some("hsb") => screen_color::sampled(&own, [picked.color.r, picked.color.g, picked.color.b]),
         Some(_) => {
-            let c = color_of(picked);
+            let c = picked_color(picked);
             if matches!(c, Color::Rgb { .. }) && shown.settings().rgb != own.settings().rgb {
                 shown.convert_into(&own, &c, own.settings().intent)
             } else {
@@ -716,7 +707,7 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
     {
         return;
     }
-    let (cmd, params) = paint_command(app, &open.target, in_document_model(app, color_of(picked)));
+    let (cmd, params) = paint_command(app, &open.target, in_document_model(app, picked_color(picked)));
     let untouched = !app.session.in_interaction() && picked.color == open.start;
     let artboard = matches!(open.target, Target::Artboard { .. });
     let selected = artboard || app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
@@ -738,7 +729,7 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
     if open.keep && !app.session.in_interaction() && picked.color == open.start {
         return Ok(());
     }
-    let c = in_document_model(app, color_of(picked));
+    let c = in_document_model(app, picked_color(picked));
     let (cmd, params) = paint_command(app, &open.target, c);
     preview.commit(app, cmd, params)?;
     // A color picked for the fill or stroke also becomes the Color Guide's base color.
