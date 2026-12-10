@@ -22,6 +22,14 @@ fn brushed(b: Option<Rect>, reach: f64) -> Option<Rect> {
     if reach > 0.0 { b.map(|b| b.inflate(reach, reach)) } else { b }
 }
 
+/// The node's solid colorize paint when the shown source is absent or accepts colorization.
+fn image_colorize_paint<'a>(n: &'a Node, source: Option<&vectorcraft_doc::ImageBlob>) -> Option<&'a Paint> {
+    n.extras()
+        .colorize
+        .as_deref()
+        .filter(|p| matches!(p, Paint::Solid { .. }) && source.is_none_or(vectorcraft_doc::ImageBlob::takes_colorize))
+}
+
 /// Can the patch shade its own outline without folding across it? The differences of adjacent
 /// tensor control points bound each directional derivative in a convex cone. If every pair of
 /// derivatives has the same strict orientation, averaging them along any segment keeps them
@@ -412,11 +420,7 @@ impl Exporter<'_> {
         };
         let expanded = n.is_distorted_image().then(|| vectorcraft_effects::expand_live_deep(Some(doc), n));
         let source = shown.as_ref().and_then(|im| doc.image_blob(im));
-        let colorize = n
-            .extras()
-            .colorize
-            .as_deref()
-            .filter(|p| matches!(p, Paint::Solid { .. }) && source.is_none_or(vectorcraft_doc::ImageBlob::takes_colorize));
+        let colorize = image_colorize_paint(n, source);
         let piece = self
             .piece_image
             .as_ref()
