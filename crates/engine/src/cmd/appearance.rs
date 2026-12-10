@@ -2026,6 +2026,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             json!({ "ids": [] })
         };
+        picked.to_defaults(s, &attrs.appearance);
         s.eyedropper_sample = Some(node);
         return Ok(copied);
     }
