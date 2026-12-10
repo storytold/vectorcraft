@@ -115,18 +115,15 @@ impl Ellipse {
     }
 
     /// The tick of this ellipse nearest the angle toward `p`, when their points on the outline lie
-    /// within `tol` (document units) of each other. `None` when the turn to it from there or from
-    /// `raw`, the pie angle without a snap, reaches the pie's other angle, `other`: a snap onto it
-    /// makes a slice a whole ellipse, and one past it makes a thin slice almost a whole ellipse, or
-    /// the reverse.
-    fn snap_tick(&self, p: Point, raw: f64, tol: f64, other: f64) -> Option<f64> {
+    /// within `tol` (document units) of each other. `None` when `tol` is not positive or the turn
+    /// to the tick reaches the pie's other angle, `other`: a snap onto it makes a slice a whole
+    /// ellipse, and one past it makes a thin slice almost a whole ellipse, or the reverse.
+    fn snap_tick(&self, p: Point, tol: f64, other: f64) -> Option<f64> {
         let here = self.angle_toward(p);
         let tick = (here / f64::from(TICK_DEG)).round() * f64::from(TICK_DEG);
-        let reaches = |from: f64| {
-            let (to_tick, to_other) = (turn(from, tick), turn(from, other));
-            to_other.abs() <= 1e-9 || (to_tick * to_other > 0.0 && to_other.abs() <= to_tick.abs() + 1e-9)
-        };
-        (tol > 0.0 && !reaches(raw) && !reaches(here) && self.point_at(tick).distance(self.point_at(here)) <= tol).then(|| tick.rem_euclid(360.0))
+        let (to_tick, to_other) = (turn(here, tick), turn(here, other));
+        let reaches = to_other.abs() <= 1e-9 || (to_tick * to_other > 0.0 && to_other.abs() <= to_tick.abs() + 1e-9);
+        (tol > 0.0 && !reaches && self.point_at(tick).distance(self.point_at(here)) <= tol).then(|| tick.rem_euclid(360.0))
     }
 
     /// The angle ticks, from 0° on: each lies just outside the outline on the ray from the center
@@ -247,10 +244,7 @@ impl PieDrag {
             out.push(Action::Begin("Live Shape".into()));
         }
         let raw = ellipse.angle_toward(p);
-        // A preview can leave the ellipse on show, which the ticks ring, a little off (Align to
-        // Pixel Grid).
-        let (shown, _) = Ellipse::of(cx.doc, self.widget.id).unwrap_or((ellipse, (0.0, 0.0)));
-        self.angle = cx.smart_guides.then(|| shown.snap_tick(p, raw, cx.snap_tol(), other)).flatten().unwrap_or(raw);
+        self.angle = cx.smart_guides.then(|| ellipse.snap_tick(p, cx.snap_tol(), other)).flatten().unwrap_or(raw);
         self.target = Some((ellipse, other));
         self.at = p;
         let mut params = json!({ "id": self.widget.id.0 });
@@ -283,13 +277,13 @@ impl PieDrag {
         out
     }
 
-    /// With Smart Guides on, the angle ticks around the ellipse on show; with measurement labels
-    /// on, the angle readout next to the pointer.
+    /// With Smart Guides on, the angle ticks around the ellipse each preview applies to; with
+    /// measurement labels on, the angle readout next to the pointer.
     pub fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         if !self.began {
             return vec![];
         }
-        let Some((ellipse, _)) = Ellipse::of(cx.doc, self.widget.id) else { return vec![] };
+        let Some((ellipse, _)) = self.target(cx) else { return vec![] };
         let mut out = if cx.smart_guides { ellipse.ticks(cx) } else { vec![] };
         if cx.measurement_labels {
             out.push(Overlay::Measure { p: self.at, text: format!("{:.1}°", self.angle) });
@@ -636,36 +630,29 @@ mod tests {
         assert_eq!((previewed(&a, PieEnd::End), a.last()), (45.0, Some(&Action::Commit)));
     }
 
-    /// A preview applies to the document as the drag began, so the angle is measured on its
-    /// ellipse; the ticks ring the one on show, and the snap is measured there.
+    /// The angle, snap and ticks use the ellipse each preview applies to, regardless of the ellipse
+    /// on show.
     #[test]
     fn a_pie_widget_drag_measures_on_the_document_its_preview_applies_to() {
         let (began, _, s) = doc_with_ellipse((0.0, 360.0));
         let p = paint();
-        let c = cx(&began, &s, &p);
+        let c = ToolContext { zoom: 4.0, ..cx(&began, &s, &p) };
         let mut drag = press(&c, PieEnd::End);
         let (shown, _, _) = ellipse_doc(200.0, 100.0, (0.0, 360.0), Affine::translate((100.0, 140.0)));
-        let moved = ToolContext { interaction_doc: Some(&began), ..cx(&shown, &s, &p) };
-        let free = ToolContext { smart_guides: false, interaction_doc: Some(&began), ..cx(&shown, &s, &p) };
+        let moved = ToolContext { zoom: 4.0, interaction_doc: Some(&began), ..cx(&shown, &s, &p) };
+        let free = ToolContext { smart_guides: false, zoom: 4.0, interaction_doc: Some(&began), ..cx(&shown, &s, &p) };
         assert!((previewed(&drag.drag(&free, toward(&c, 60.2)), PieEnd::End) - 60.2).abs() < 1e-9);
-        assert_eq!(previewed(&drag.drag(&moved, toward(&moved, 60.2)), PieEnd::End), 60.0);
+        assert_eq!(previewed(&drag.drag(&moved, toward(&c, 60.2)), PieEnd::End), 60.0);
+        assert_eq!(previewed(&drag.drag(&c, toward(&c, 60.2)), PieEnd::End), 60.0);
         assert_eq!(release(&drag, &moved), vec![Action::Commit], "the document the preview applies to did not change");
         let o = drag.overlays(&moved);
-        assert!(matches!(&o[0], Overlay::Line { a, .. } if a.x > 300.0 && (a.y - 190.0).abs() < 1e-9), "{o:?}");
-        // A tolerance of 0 snaps nothing, even right on a tick of the ellipse on show.
-        let exact = ToolContext { snapping_tolerance: 0.0, interaction_doc: Some(&began), ..cx(&shown, &s, &p) };
-        assert!((previewed(&drag.drag(&exact, Point::new(50.0, 190.0)), PieEnd::End) - 180.0).abs() > 1.0);
-        // The pointer past the other angle on the ellipse the preview applies to and not yet past it
-        // on the one on show, then the reverse. The tick at 35° is past the other angle.
-        let (began, _, s) = doc_with_ellipse((34.9, 120.0));
+        assert!(matches!(&o[0], Overlay::Line { a, .. } if a.x > 300.0 && (a.y - 150.0).abs() < 1e-9), "{o:?}");
+        // A pointer on a tick's ray of the ellipse on show stays free when no tick of the ellipse
+        // the preview applies to is within reach.
+        let pointer = toward(&moved, 60.0);
         let (b, _) = Ellipse::of(&began, s.objects[0]).unwrap();
-        for (top, deg) in [(99.7, 34.95), (100.3, 34.85)] {
-            let (shown, _, _) = ellipse_doc(200.0, 100.0, (34.9, 120.0), Affine::translate((100.0, top)));
-            let mut drag = press(&cx(&began, &s, &p), PieEnd::End);
-            let c = ToolContext { interaction_doc: Some(&began), ..cx(&shown, &s, &p) };
-            let got = previewed(&drag.drag(&c, b.point_at(deg)), PieEnd::End);
-            assert!((got - deg).abs() < 1e-9, "toward {deg}: {got}");
-        }
+        let raw = b.angle_toward(pointer);
+        assert!((previewed(&drag.drag(&moved, pointer), PieEnd::End) - raw).abs() < 1e-9);
     }
 
     /// When a command during the drag removes the ellipse or makes it a plain path, the drag
