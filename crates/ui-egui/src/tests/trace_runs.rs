@@ -10,6 +10,9 @@ use vectorcraft_engine::{EngineError, Session};
 use crate::export_progress::{self, DELAY};
 use crate::{VectorcraftApp, trace_runs};
 
+/// How long a test waits for a trace to end.
+const WAIT: Duration = Duration::from_secs(60);
+
 /// An app with a 100 × 100 pt document and a 40 × 40 px image placed in it, selected; traces run
 /// off the UI thread.
 fn app() -> VectorcraftApp {
@@ -130,7 +133,7 @@ fn a_trace_from_the_panel_in_a_flyout_is_applied_while_the_flyout_shows() {
     let (mut app, mut frame) = in_flyout();
     let before = undos(&app);
     trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), true).unwrap();
-    trace_runs::wait_until_done(&mut app);
+    assert!(trace_runs::wait_until_done(&mut app, WAIT), "the trace ended");
     frame(&mut app);
     assert!(app.trace_runs.running.is_empty(), "the trace was applied");
     assert_eq!(undos(&app), before + 1, "one undo step");
@@ -145,7 +148,7 @@ fn a_dialog_over_the_flyout_still_holds_the_trace() {
     let before = undos(&app);
     trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), true).unwrap();
     crate::menus::invoke(&mut app, "view.rotate", json!({}));
-    trace_runs::wait_until_done(&mut app);
+    assert!(trace_runs::wait_until_done(&mut app, WAIT), "the trace ended");
     frame(&mut app);
     assert_eq!((app.trace_runs.running.len(), undos(&app)), (1, before), "held while the Rotate View dialog asks");
     let dialog = super::picks::open_dialogs(&app).pop().expect("the Rotate View dialog").id;
