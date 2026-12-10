@@ -330,6 +330,8 @@ pub struct Prefs {
     pub pdf_text_as: String,
     // Clipboard Handling
     pub copy_as_svg: bool,
+    /// On Copy: PDF: Copy and Cut also give other apps a PDF of the art (on by default). Saved
+    /// preferences keep the value they were saved with.
     pub copy_as_pdf: bool,
     pub copy_aicb: bool,
     pub aicb_mode: String,
@@ -439,7 +441,7 @@ pub struct Prefs {
     pub print_presets: Vec<cmd::printpresets::PrintPreset>,
     /// Constrain Width and Height Proportions: the link between W and H in the Transform panel,
     /// the Properties panel and the Control bar (their size fields pass `proportional` to
-    /// `object.setBounds`).
+    /// `object.setBounds`), and in the Pattern Options panel (to `pattern.options`).
     pub constrain_proportions: bool,
     /// One Corner Radius field sets every corner of a live rectangle (off: a field per corner).
     pub single_corner_radius: bool,
@@ -724,7 +726,7 @@ impl Default for Prefs {
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
             copy_as_svg: true,
-            copy_as_pdf: false,
+            copy_as_pdf: true,
             copy_aicb: false,
             aicb_mode: s("preserveAppearance"),
             paste_text_formatting: s("keep"),
