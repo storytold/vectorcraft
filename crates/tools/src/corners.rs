@@ -108,7 +108,8 @@ impl PathWidgets {
             .map(|c| {
                 // On the bisector at the centre of the arc as drawn, at least the minimum inset
                 // in and at most half the shorter side.
-                let (radius, drawn) = (lc.radius(c.index), lc.drawn_radius(c.index));
+                let radius = if lc.radii_relative() { lc.radius(c.index) * c.max_radius() } else { lc.radius(c.index) };
+                let drawn = lc.drawn_radius(c.index);
                 let k = (drawn / c.sin()).max(MIN_INSET_PX / (scale * (1.0 + c.cos()).sqrt())).min(c.lu.min(c.lv) / 2.0);
                 let at = lc.xf * c.on_bisector(k);
                 Widget { corner: *c, radius, drawn, kind: lc.kind(c.index), angle: angle_in(lc.xf, c), at, picked: picked.contains(&c.index) }
@@ -325,6 +326,13 @@ pub fn widget_at(cx: &ToolContext, p: Point, any_path: bool) -> Option<(bool, Po
     w.widget(i, k).map(|w| (w.picked, w.at))
 }
 
+/// [`widget_at`] using Direct Selection's tool-local area-frame anchor picks.
+pub(crate) fn widget_at_frames(cx: &ToolContext, p: Point, any_path: bool, frames: &[(NodeId, Vec<(usize, usize)>)]) -> Option<(bool, Point)> {
+    let w = CornerWidgets::for_tool(cx, any_path)?.with_frame_picks(cx.doc, frames);
+    let (i, k) = w.hit(p, cx.tol(5.0))?;
+    w.widget(i, k).map(|w| (w.picked, w.at))
+}
+
 /// A double-click on a corner widget opens the Corners dialog for the picked corners of its path
 /// that show, or for the clicked widget's corner alone when it is not picked (Direct Selection;
 /// the Selection tool shows the Transform panel instead). With Direct Selection the
@@ -482,7 +490,7 @@ impl CornerDrag {
         });
         let frame_set = widgets.paths.get(widget.0).and_then(|path| {
             let is_area = cx.doc.node(path.id).is_some_and(crate::select::is_area_type);
-            (!ev.mods.shift && is_area && (path.whole || unpicked)).then_some(path.id)
+            (!ev.mods.shift && !ev.mods.alt && is_area && (path.whole || unpicked)).then_some(path.id)
         });
         let click = (any_path && !cx.doc.node(widgets.paths.get(widget.0)?.id).is_some_and(crate::select::is_area_type))
             .then(|| {

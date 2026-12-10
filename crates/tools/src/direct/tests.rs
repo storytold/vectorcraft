@@ -2989,6 +2989,96 @@ fn an_area_frame_corner_over_a_handle_end_takes_the_press_on_it() {
     assert_eq!(hit_handle(&c, press, c.point_tol()), None, "Direct Selection leaves the handle end to the frame corner");
 }
 
+fn live_area_frame(id: NodeId, rect: Rect) -> vectorcraft_doc::Node {
+    use vectorcraft_doc::{LiveShape, TextKind, TextObject};
+    let live =
+        LiveShape::Path { base: craft_geom::shapes::rectangle(rect), radii: vec![0.0; 4], kinds: vec![Default::default(); 4], radii_relative: false };
+    let mut text = TextObject::point(Point::ZERO, "Area", Default::default());
+    text.kind = TextKind::Area { frame: live.to_path() };
+    text.frame_corners = Some(Box::new(live));
+    vectorcraft_doc::Node::new(id, NodeKind::Text(Box::new(text)))
+}
+
+#[test]
+fn a_frame_corner_set_click_keeps_only_its_picks_and_alt_does_not_set_selection() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let (a, b) = (d.alloc_id(), d.alloc_id());
+    d.insert(Some(l), 0, live_area_frame(a, Rect::new(100.0, 100.0, 200.0, 200.0))).unwrap();
+    d.insert(Some(l), 1, live_area_frame(b, Rect::new(250.0, 100.0, 350.0, 200.0))).unwrap();
+    let mut selection = Selection::default();
+    selection.set([a, b]);
+    let p = paint();
+    let context = cx(&d, &selection, &p);
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&context, &PointerEvent::new(PointerKind::Down, 110.0, 110.0));
+    tool.pointer(&context, &PointerEvent::new(PointerKind::Up, 110.0, 110.0));
+    assert_eq!(tool.frame.keys().copied().collect::<Vec<_>>(), [a]);
+
+    let rect_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        2,
+        vectorcraft_doc::Node::path(
+            rect_id,
+            craft_geom::shapes::rectangle(Rect::new(250.0, 100.0, 350.0, 200.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let mut selection = Selection::default();
+    selection.set([a, rect_id]);
+    let context = cx(&d, &selection, &p);
+    let alt = Mods { alt: true, ..Mods::default() };
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&context, &PointerEvent::new(PointerKind::Down, 110.0, 110.0).with_mods(alt));
+    let actions = tool.pointer(&context, &PointerEvent::new(PointerKind::Up, 110.0, 110.0).with_mods(alt));
+    assert!(!actions.iter().any(|action| matches!(action, Action::Exec(command, _) if command == "select.set")));
+    assert!(actions.iter().any(|action| matches!(action, Action::Exec(command, _) if command == "object.setLiveShape")));
+}
+
+#[test]
+fn a_frame_handle_edit_remaps_local_picks_after_the_corner_is_uncut() {
+    use vectorcraft_doc::{LiveCorners, LiveShape, TextKind, TextObject};
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let live = LiveShape::Path {
+        base: craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 260.0, 200.0)),
+        radii: vec![20.0; 4],
+        kinds: vec![Default::default(); 4],
+        radii_relative: false,
+    };
+    let mut text = TextObject::point(Point::ZERO, "Area", Default::default());
+    text.kind = TextKind::Area { frame: live.to_path() };
+    text.frame_corners = Some(Box::new(live));
+    d.insert(Some(l), 0, vectorcraft_doc::Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    let mut selection = Selection::default();
+    selection.set([id]);
+    let p = paint();
+    let context = cx(&d, &selection, &p);
+    let mut tool = DirectSelectionTool::new(false);
+    tool.frame = BTreeMap::from([(id, BTreeSet::from([(0, 2)]))]);
+    tool.frame_revision = context.revision;
+    tool.press_handle(&context, &PointerEvent::new(PointerKind::Down, 0.0, 0.0), Point::ZERO, (id, 0, 2, false), BTreeMap::new());
+
+    let selected_source = LiveCorners::of(d.node(id).unwrap()).unwrap().sources()[0][2];
+    let node = d.node_mut(id).unwrap();
+    let NodeKind::Text(text) = &mut node.kind else { panic!("area frame fixture") };
+    let LiveShape::Path { radii, .. } = text.frame_corners.as_deref_mut().unwrap() else { panic!("path live shape") };
+    radii[1] = 0.0;
+    let path = text.frame_corners.as_deref().unwrap().to_path();
+    if let TextKind::Area { frame } = &mut text.kind {
+        *frame = path;
+    }
+    let context = cx(&d, &selection, &p);
+    tool.notify(&context, FRAME_PICKED);
+    let live = LiveCorners::of(d.node(id).unwrap()).unwrap();
+    let expected: BTreeSet<_> =
+        live.sources()[0].iter().enumerate().filter_map(|(ai, source)| (*source == selected_source).then_some((0, ai))).collect();
+    assert_eq!(tool.frame.get(&id), Some(&expected));
+}
+
 /// A hidden path inside a selected group is not edited, so its anchor over a shown handle's end
 /// does not take the press from the handle.
 #[test]

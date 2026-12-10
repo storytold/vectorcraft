@@ -380,14 +380,18 @@ pub(crate) fn candidate_paths(cx: &ToolContext) -> Vec<NodeId> {
     candidates(cx, false)
 }
 
-/// [`candidate_paths`], with selected text frames and text paths outside perspective among the selected ones:
-/// the objects whose anchors the Add, Delete and Anchor Point tools edit (#10862).
+/// [`candidate_paths`], with selected type on a path outside perspective among the selected ones:
+/// the objects whose anchors the Anchor Point tool edits (#10862).
 pub(crate) fn anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
     candidates(cx, true)
 }
 
 fn candidates(cx: &ToolContext, include_text: bool) -> Vec<NodeId> {
-    let picks = |n: &vectorcraft_doc::Node| n.path_data().is_some() || (include_text && crate::select::is_threadable(n));
+    let picks = |n: &vectorcraft_doc::Node| match &n.kind {
+        NodeKind::Path { .. } => true,
+        NodeKind::Text(t) => include_text && n.extras().perspective.is_none() && matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }),
+        _ => false,
+    };
     let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(picks)).collect();
     let mut rest = vec![];
     walk_pickable(cx, |n| {
@@ -454,7 +458,7 @@ fn shown(cx: &ToolContext, include_text: bool) -> Vec<NodeId> {
     }
     let mut v = vec![];
     for n in cx.selection.objects.iter().filter_map(|id| cx.doc.node(*id)) {
-        if include_text && crate::select::is_threadable(n) {
+        if include_text && n.extras().perspective.is_none() && matches!(n.kind, NodeKind::Text(_)) {
             v.push(n.id);
         } else {
             inside(n, &mut v);

@@ -1431,7 +1431,7 @@ fn an_area_frame_corner_over_a_handle_end_leaves_it_to_anchor_point() {
     let c = cx(&d, &s, &p);
     let press = Point::new(150.6, 150.0);
     assert!(
-        matches!(AnchorTool::press_target(&c, press), State::Handle { id: h, si: 0, ai: 0, out: true, .. } if h == id),
+        matches!(AnchorTool::press_target(&c, press, false), State::Handle { id: h, si: 0, ai: 0, out: true, .. } if h == id),
         "the Anchor Point tool takes the handle end"
     );
 }

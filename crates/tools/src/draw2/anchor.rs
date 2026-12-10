@@ -340,13 +340,14 @@ impl AnchorTool {
 
     /// Preserve Path hit semantics; compare Path and Blend owners by selection and stacking.
     /// Hover and pointer-down share the same decision.
-    fn press_target(cx: &ToolContext, p: Point) -> State {
+    fn press_target(cx: &ToolContext, p: Point, lent: bool) -> State {
         let (point, tol) = (cx.point_tol(), cx.pick_tol());
-        let mut target = if let Some((id, si, ai, out)) = hit_handle_over(cx, p, point, || anchor_owners(cx)) {
+        let owners = if lent { super::shown_anchor_owners(cx) } else { anchor_owners(cx) };
+        let mut target = if let Some((id, si, ai, out)) = hit_handle_over(cx, p, point, || owners.clone()) {
             State::Handle { id, si, ai, out, start: p, began: false }
-        } else if let Some((id, si, ai)) = hit_owner_anchor(cx, p, point) {
+        } else if let Some((id, si, ai)) = super::anchor_in(cx, owners.clone(), p, point) {
             State::Convert { id, si, ai, start: p, began: false }
-        } else if let Some((id, si, seg, t)) = hit_owner_segment(cx, p, tol) {
+        } else if let Some((id, si, seg, t)) = super::segment_in(cx, owners, p, tol) {
             State::Reshape { id, si, seg, t, start: p, began: false, spine: false }
         } else {
             State::Idle
@@ -547,7 +548,7 @@ impl Tool for AnchorTool {
             ("scissors", PointerKind::Down) => self.scissors_press(cx, ev),
             ("anchorPoint", PointerKind::Down) => {
                 self.space_resume = None;
-                self.state = Self::press_target(cx, p);
+                self.state = Self::press_target(cx, p, self.lent);
                 if ev.mods.shift {
                     self.state = Self::moving(cx, self.state);
                 }
@@ -834,7 +835,7 @@ impl Tool for AnchorTool {
 /// segment (a path's or a selected blend's spine's), else its caret. Handles and anchors win
 /// over the segments through them, as the press has it.
 pub(crate) fn press_cursor(cx: &ToolContext, p: Point) -> Cursor {
-    if matches!(AnchorTool::press_target(cx, p), State::Reshape { .. }) { Cursor::ReshapeSegment } else { Cursor::AnchorPoint }
+    if matches!(AnchorTool::press_target(cx, p, false), State::Reshape { .. }) { Cursor::ReshapeSegment } else { Cursor::AnchorPoint }
 }
 
 #[cfg(test)]

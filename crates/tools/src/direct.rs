@@ -1169,7 +1169,9 @@ impl Tool for DirectSelectionTool {
         let point = cx.point_tol();
         // The order of the checks is the order `pointer` tries them in on a press.
         let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
-        if CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w)))) {
+        if CornerDrag::hit_frames(cx, &ev, true, &self.frame_anchors(cx))
+            .is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w))))
+        {
             return false;
         }
         if !over_path_type_anchor(cx, p) && BracketDrag::hit_any(cx, &ev).is_some() {
@@ -1298,6 +1300,7 @@ impl Tool for DirectSelectionTool {
                 vec![]
             }
             (PointerKind::Down, _) => {
+                self.pending_frame_sources.clear();
                 // A press anywhere but on a handle lets the picked handles go.
                 let picks = self.picked_handles(cx);
                 self.handles.clear();
@@ -1565,7 +1568,7 @@ impl Tool for DirectSelectionTool {
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
         if !self.group
             && (matches!(self.state, State::Corner(_))
-                || corners::widget_at(cx, p, true).is_some_and(|(picked, w)| picked || !yields_to_point(cx, p, w)))
+                || corners::widget_at_frames(cx, p, true, &self.frame_anchors(cx)).is_some_and(|(picked, w)| picked || !yields_to_point(cx, p, w)))
         {
             return Cursor::CornerRadius;
         }
@@ -2084,6 +2087,9 @@ impl DirectSelectionTool {
         (id, si, ai, out): (NodeId, usize, usize, bool),
         picks: PickedHandles,
     ) -> Vec<Action> {
+        if cx.doc.node(id).is_some_and(is_area_type) {
+            self.pending_frame_sources = frame_source_ids(cx, &self.frame_anchors(cx));
+        }
         let drag = cx.doc.node(id).and_then(|n| match &n.kind {
             NodeKind::Path { path, .. } => {
                 let a = path.subpaths.get(si)?.anchors.get(ai)?;
@@ -2343,21 +2349,27 @@ impl DirectSelectionTool {
             self.pending_frame_sources = corner.frame_sources();
             self.frame = before.into_iter().filter(|(id, _)| !self.pending_frame_sources.contains_key(id)).collect();
         } else {
-            if let Some(id) = corner.frame_set_selection()
+            let set_frame = corner.frame_set_selection();
+            if let Some(id) = set_frame
                 && cx.selection.objects != [id]
             {
                 out.push(Action::Exec("select.set".into(), json!({"ids": [id.0]})));
             }
-            let (frames, emptied) = replace_participating_frame_picks(before, corner.participating_frame_anchors(cx.doc));
+            let (mut frames, emptied) = replace_participating_frame_picks(before, corner.participating_frame_anchors(cx.doc));
+            if let Some(id) = set_frame {
+                frames.retain(|frame_id, _| *frame_id == id);
+            }
             for id in emptied {
-                if cx.selection.contains(id) {
+                if set_frame.is_none() && cx.selection.contains(id) {
                     out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
                 }
             }
             self.frame = frames;
         }
         out.extend(corner.finish());
-        out.push(Action::Notify(FRAME_PICKED.into()));
+        if !self.frame.is_empty() || !self.pending_frame_sources.is_empty() {
+            out.push(Action::Notify(FRAME_PICKED.into()));
+        }
         out
     }
 
