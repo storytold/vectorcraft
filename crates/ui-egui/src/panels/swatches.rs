@@ -385,9 +385,7 @@ fn groups(app: &VectorcraftApp, index: &SwatchIndex, kind: Kind, query: &str) ->
     out
 }
 
-/// The swatch the active paint comes from: a linked colour's global swatch (a tint's tint swatch when there is one),
-/// a process colour's swatch of that colour (a colour no swatch has: none, so text in a colour of its own highlights
-/// nothing), a gradient's gradient swatch, or None; nothing for selected images.
+/// The swatch the active paint comes from ([`swatch_of`]); nothing for selected images.
 fn active_swatch(app: &VectorcraftApp) -> Option<String> {
     // Images and placed files have no fill or stroke: no swatch (not None).
     let st = app.session.active()?;
@@ -397,20 +395,27 @@ fn active_swatch(app: &VectorcraftApp) -> Option<String> {
     if !st.selection.objects.is_empty() && st.selection.objects.iter().all(unpainted) {
         return None;
     }
-    match active_paint(app) {
+    swatch_of(&st.doc, &active_paint(app))
+}
+
+/// The swatch of `d` that `paint` comes from: a linked color's global swatch (a tint's tint swatch when there is one),
+/// a process color's swatch of that color (a color no swatch has: none, so text in a color of its own highlights
+/// nothing), a gradient's gradient swatch, the first swatch of a pattern's pattern, or `[None]` for no paint.
+pub(crate) fn swatch_of(d: &Document, paint: &Paint) -> Option<String> {
+    match paint {
         Paint::Solid { swatch: Some(n), tint, .. } => {
-            let d = &app.session.active()?.doc;
-            let tint_swatch = d.swatches_iter().find(|w| w.tint_of() == Some((n.as_str(), tint)));
+            let tint_swatch = d.swatches_iter().find(|w| w.tint_of() == Some((n.as_str(), *tint)));
             Some(tint_swatch.map_or(n.clone(), |w| w.name.clone()))
         }
         // A process colour isn't linked: the swatch of that very colour.
         Paint::Solid { color, swatch: None, .. } => {
-            let d = &app.session.active()?.doc;
-            d.swatches_iter().find(|w| matches!(w.paint, Paint::Solid { color: c, swatch: None, .. } if c == color)).map(|w| w.name.clone())
+            d.swatches_iter().find(|w| matches!(w.paint, Paint::Solid { color: c, swatch: None, .. } if c == *color)).map(|w| w.name.clone())
         }
-        Paint::Gradient(g) => g.swatch,
+        Paint::Gradient(g) => g.swatch.clone(),
+        Paint::Pattern { pattern, .. } => {
+            d.swatches_iter().find(|w| matches!(&w.paint, Paint::Pattern { pattern: p, .. } if p == pattern)).map(|w| w.name.clone())
+        }
         Paint::None => Some("[None]".to_string()),
-        _ => None,
     }
 }
 

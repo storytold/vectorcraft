@@ -1010,6 +1010,85 @@ fn with_nothing_selected_the_swatches_set_up_new_art() {
     }
 }
 
+/// A row's swatches show the swatch its paint comes from chosen: the fill row's its fill's, the stroke row's its
+/// stroke's, and after a pick the picked one.
+#[test]
+fn a_rows_swatches_show_its_current_swatch_chosen() {
+    let mut app = app_with_rect();
+    run(&mut app, "paint.setFill", json!({"swatch": "Red"}));
+    run(&mut app, "paint.setStroke", json!({"swatch": "Blue"}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    assert!(panel.selected("Red") && !panel.selected("Blue"), "the fill row's swatches choose its fill's swatch");
+    panel.click("Green");
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    assert!(panel.selected("Green") && !panel.selected("Red"), "after a pick the picked swatch is chosen");
+    panel.click(&chip_of("Fill:"));
+    panel.click(&chip_of("Stroke:"));
+    panel.frame();
+    assert!(panel.selected("Blue") && !panel.selected("Green"), "the stroke row's swatches choose its stroke's swatch");
+}
+
+/// A fill painted with a pattern shows the pattern's swatch chosen.
+#[test]
+fn a_rows_swatches_choose_its_patterns_swatch() {
+    let mut app = app_with_rect();
+    let art = app.session.active().unwrap().selection.objects[0].0;
+    let tile = run(&mut app, "shape.rectangle", json!({"x": 150, "y": 150, "width": 10, "height": 10}))["id"].clone();
+    run(&mut app, "object.pattern.make", json!({"ids": [tile], "name": "Dots", "width": 20, "height": 20}));
+    run(&mut app, "object.pattern.done", json!({}));
+    run(&mut app, "select.set", json!({"ids": [art]}));
+    run(&mut app, "paint.setFill", json!({"swatch": "Dots"}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    assert!(panel.selected("Dots") && !panel.selected("Black"), "the pattern's swatch is chosen");
+}
+
+/// A color no swatch holds leaves the swatches unchosen.
+#[test]
+fn a_rows_swatches_choose_nothing_for_a_paint_no_swatch_holds() {
+    let mut app = app_with_rect();
+    run(&mut app, "paint.setFill", json!({"color": "#123456"}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    assert!(panel.shows("Black"), "the swatches are open");
+    assert!(!panel.selected("Black") && !panel.selected("White") && !panel.selected("[None]"), "no swatch is chosen");
+}
+
+/// The Characters fill swatch of a type object shows the characters' swatch chosen.
+#[test]
+fn the_characters_swatches_show_the_characters_swatch_chosen() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+    let t = run(&mut app, "text.create", json!({"x": 0, "y": 60, "text": "Hi"}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [t]}));
+    run(&mut app, "paint.setFill", json!({"swatch": "Orange", "target": "contents", "id": t}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click("Characters fill swatch");
+    panel.frame();
+    assert!(panel.selected("Orange") && !panel.selected("Black"), "the characters' swatch is chosen");
+}
+
+/// With more swatches than the popover shows at once, opening it scrolls the row's swatch into view.
+#[test]
+fn a_rows_swatches_open_scrolled_to_its_current_swatch() {
+    let mut app = app_with_rect();
+    for i in 0..200 {
+        run(&mut app, "swatch.new", json!({"name": format!("Ink {i}"), "color": format!("#{:02x}{:02x}40", i % 256, (i * 7) % 256)}));
+    }
+    run(&mut app, "paint.setFill", json!({"swatch": "Ink 199"}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("Ink 199") && panel.in_view("Ink 199"), "the last swatch is in view");
+    assert!(panel.selected("Ink 199"), "and chosen");
+}
+
 /// "weight target": the stroke row's weight is the same field with or without a selection: typed in,
 /// it sets the selected stroke's weight, or with nothing selected the next object drawn's.
 #[test]
