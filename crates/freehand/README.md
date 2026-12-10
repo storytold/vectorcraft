@@ -113,7 +113,7 @@ inspecting existing files locally. All fixtures checked into this repository are
   each supported version, each refused version, a symbol that contains itself, and groups nested
   past the depth cap.
 * Property tests of random bytes and of mutations of a synthetic file.
-* `engine/tests/import_fuzz.rs` mutates a synthetic file and checks that whatever opens also
+* `crates/engine/tests/import_fuzz.rs` mutates a synthetic file and checks that whatever opens also
   renders and exports. A file with groups nested 10_000 deep, and a file with a record cycle,
   are opened on a 1 MB stack: they open within the depth cap, or the reader refuses them, and
   neither overflows.

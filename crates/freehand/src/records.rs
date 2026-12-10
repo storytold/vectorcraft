@@ -499,6 +499,9 @@ fn text_blok(x: &mut Ctx<'_, '_>) -> Result<String, Error> {
     }
     let end = x.c.pos + body;
     let n = len.min(body / 2);
+    if n.saturating_mul(2) > x.limits.max_string {
+        return Err(crate::entries());
+    }
     let mut units = Vec::new();
     for _ in 0..n {
         let u = x.c.u16()?;
@@ -508,6 +511,10 @@ fn text_blok(x: &mut Ctx<'_, '_>) -> Result<String, Error> {
         units.push(u);
     }
     x.c.pos = end;
+    let decoded = char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8()).sum::<usize>();
+    if decoded > x.limits.max_string {
+        return Err(crate::entries());
+    }
     Ok(String::from_utf16_lossy(&units))
 }
 
@@ -1513,5 +1520,20 @@ mod tests {
             [Rec::None, Rec::Holder { parent: 0, value: 1 }, Rec::None, Rec::Holder { parent: 0, value: 3 }, Rec::Holder { parent: 2, value: 4 }]
         ));
         assert_eq!(cursor.remaining(), 0);
+    }
+    #[test]
+    fn text_payload_limit_preserves_the_next_record_when_accepted() {
+        let bytes = [0, 2, 0, 4, 0, 65, 0, 66, 0, 67, 0, 68, 0, 0, 0, 7];
+        for max_string in [2, 8] {
+            let limits = Limits { max_string, ..Limits::default() };
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &limits, nodes: 0, items: 0 };
+            if max_string < 8 {
+                assert!(text_blok(&mut ctx).is_err());
+            } else {
+                assert_eq!(text_blok(&mut ctx).unwrap(), "ABCD");
+                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { value: 7, .. })));
+            }
+        }
     }
 }

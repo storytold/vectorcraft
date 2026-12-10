@@ -107,9 +107,6 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     if super::cdr::is_cmx(bytes) {
         return format("cmx");
     }
-    if vectorcraft_freehand::is_freehand(bytes) {
-        return format("freehand");
-    }
     if vectorcraft_format::sniff(bytes) {
         // A template keeps its meaning from the extension, like .ait.
         return by_name.filter(|f| f.id == "template").or_else(|| format("vectorcraft"));
@@ -165,6 +162,9 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     }
     if clipboard::looks_like_svg(&String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])) {
         return format("svg");
+    }
+    if vectorcraft_freehand::is_freehand(bytes) {
+        return format("freehand");
     }
     // HP-GL has no signature: a file that starts with plotter instructions, named as one or with an
     // extension no other format (text, the formats VectorCraft names as unsupported, and the files

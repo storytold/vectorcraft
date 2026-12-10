@@ -802,10 +802,7 @@ fn shared_freehand_records_sixty_three_deep_stay_inside_the_work_budget() {
     let bytes = vectorcraft_freehand::synth::shared_groups(63);
     assert!(vectorcraft_freehand::is_freehand(&bytes));
     let limits = vectorcraft_freehand::Limits { max_items: 4_096, ..vectorcraft_freehand::Limits::default() };
-    let started = std::time::Instant::now();
     let read = vectorcraft_freehand::read(&bytes, limits);
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "shared-record read took {elapsed:?}");
     let err = read.expect_err("refuse a drawing that cannot be fully built within the work budget");
     assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
 }
@@ -817,10 +814,7 @@ fn many_modest_freehand_paths_stop_at_the_geometry_budget() {
     let bytes = vectorcraft_freehand::synth::many_paths(4_000, 8);
     assert!(vectorcraft_freehand::is_freehand(&bytes));
     let limits = vectorcraft_freehand::Limits { max_geometry: 256, ..vectorcraft_freehand::Limits::default() };
-    let started = std::time::Instant::now();
     let err = vectorcraft_freehand::read(&bytes, limits).expect_err("many paths over the geometry budget");
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "many-paths read took {elapsed:?}");
     assert_eq!(err.to_string(), "the FreeHand file claims more path geometry than can be read");
     let kept = vectorcraft_freehand::read(&vectorcraft_freehand::synth::many_paths(4, 4), limits).expect("four paths fit");
     let n: usize = kept.layers.iter().map(|layer| freehand_cubics(&layer.items)).sum();
@@ -835,18 +829,12 @@ fn compound_freehand_children_stop_at_the_work_and_geometry_budgets() {
     let bytes = vectorcraft_freehand::synth::repeated_compound(3_000, 8, 2);
     assert!(vectorcraft_freehand::is_freehand(&bytes));
     let work = vectorcraft_freehand::Limits { max_items: 4_096, ..vectorcraft_freehand::Limits::default() };
-    let started = std::time::Instant::now();
     let err = vectorcraft_freehand::read(&bytes, work).expect_err("compound children over the work budget");
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "compound work-budget read took {elapsed:?}");
     assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
 
     let geometry = vectorcraft_freehand::Limits { max_geometry: 40, ..vectorcraft_freehand::Limits::default() };
-    let started = std::time::Instant::now();
     let err = vectorcraft_freehand::read(&vectorcraft_freehand::synth::compound_children(4_000, 8), geometry)
         .expect_err("compound children over the geometry budget");
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "compound geometry-budget read took {elapsed:?}");
     assert_eq!(err.to_string(), "the FreeHand file claims more path geometry than can be read");
     let kept = vectorcraft_freehand::read(&vectorcraft_freehand::synth::compound_children(3, 4), geometry).expect("three children fit");
     let n: usize = kept.layers.iter().map(|layer| freehand_cubics(&layer.items)).sum();

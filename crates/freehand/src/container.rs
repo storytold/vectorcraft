@@ -17,7 +17,7 @@ use crate::records::{self, RawFile};
 /// Caps on untrusted sizes. Past one of these the file is refused instead of allocating.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Compressed file bytes read from the AGD block.
+    /// Whole-file bytes, including any wrapper, AGD block, dictionary and record list.
     pub max_input: usize,
     /// Decompressed record stream. Also the budget for expanded paragraph text,
     /// run metadata and the storage needed to resolve UTF-16 offsets. A separate allowance
@@ -266,15 +266,17 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     // Anything after the list (a `FlateDecode` trailer, when present) is not the drawing.
     let mut body = Cur::new(stream);
     let recs = records::parse(&mut body, &types, version, limits)?;
-    let (block_id, props_id, fallback) = read_tail(body.rest());
+    let (block_id, props_id, fallback) = read_tail(body.rest())?;
     Ok(RawFile { version, recs, names: types, block_id, props_id, fallback })
 }
 
 /// Document-level references in the unlisted tail use the same encoding as record ids.
-fn read_tail(data: &[u8]) -> (u32, u32, Option<(f64, f64)>) {
+type DocumentTail = (u32, u32, Option<(f64, f64)>);
+
+fn read_tail(data: &[u8]) -> Result<DocumentTail, Error> {
     let mut tail = Cur::new(data);
-    let block = tail.id().unwrap_or_default();
-    let props = tail.id().unwrap_or_default();
+    let block = if tail.remaining() == 0 { 0 } else { tail.id()? };
+    let props = if tail.remaining() == 0 { 0 } else { tail.id()? };
     let fallback = (|| {
         let _ = tail.id().ok()?;
         tail.skip(20).ok()?;
@@ -282,7 +284,7 @@ fn read_tail(data: &[u8]) -> (u32, u32, Option<(f64, f64)>) {
         let height = tail.fixed().ok()?;
         (width > 0.0 && height > 0.0 && width < 1.0e7 && height < 1.0e7).then_some((width, height))
     })();
-    (block, props, fallback)
+    Ok((block, props, fallback))
 }
 
 #[cfg(test)]
@@ -295,6 +297,14 @@ mod tests {
         tail.extend_from_slice(&[0; 20]);
         tail.extend_from_slice(&(400_i32 << 16).to_be_bytes());
         tail.extend_from_slice(&(200_i32 << 16).to_be_bytes());
-        assert_eq!(read_tail(&tail), (69_376, 69_377, Some((400.0, 200.0))));
+        assert_eq!(read_tail(&tail).unwrap(), (69_376, 69_377, Some((400.0, 200.0))));
+    }
+    #[test]
+    fn optional_document_tail_refuses_partial_started_references() {
+        assert!(read_tail(&[]).is_ok());
+        assert!(read_tail(&[0, 1]).is_ok());
+        for bytes in [&[0][..], &[0xff, 0xff], &[0, 1, 0], &[0, 1, 0xff, 0xff], &[0, 1, 0xff, 0xff, 0]] {
+            assert!(read_tail(bytes).is_err());
+        }
     }
 }

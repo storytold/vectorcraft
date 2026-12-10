@@ -110,3 +110,11 @@ fn freehand_is_readable_and_not_writable() {
     let sniffed = open_bytes(&mut s, "renamed.bin", &vectorcraft_freehand::synth::demo(), None).unwrap();
     assert_eq!(sniffed["format"], "freehand");
 }
+
+#[test]
+fn svg_product_names_do_not_select_the_freehand_reader() {
+    for version in [10, 11] {
+        let svg = format!(r#"<svg id="FreeHand{version}" xmlns="http://www.w3.org/2000/svg"/>"#);
+        assert_eq!(super::detect("drawing.svg", svg.as_bytes()).unwrap().id, "svg");
+    }
+}

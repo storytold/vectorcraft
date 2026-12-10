@@ -176,6 +176,7 @@ struct Builder<'a> {
     styles: HashMap<u32, (u32, u32, u32)>,
     text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
     stack: Vec<u32>,
+    mask_only: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -201,6 +202,7 @@ impl<'a> Builder<'a> {
             styles: HashMap::new(),
             text_styles: HashMap::new(),
             stack: Vec::new(),
+            mask_only: false,
         }
     }
 
@@ -369,10 +371,10 @@ impl<'a> Builder<'a> {
         match self.step(id) {
             Step::Group { elements, xform, clip } => {
                 let next = mul(matrix, self.xform(xform));
-                let kids = self.children(elements, next)?;
                 if clip {
-                    Ok(self.clip(kids))
+                    self.clip_source(elements, next)
                 } else {
+                    let kids = self.children(elements, next)?;
                     // An empty group is still a group. FreeHand stores some with a child list
                     // whose count is zero; dropping them flattened the layer.
                     Ok(vec![Item::Group(kids)])
@@ -426,6 +428,28 @@ impl<'a> Builder<'a> {
                 Step::Other(if n.is_empty() { "unknown".into() } else { n.to_string() })
             }
             None => Step::Missing,
+        }
+    }
+
+    fn clip_source(&mut self, list: u32, matrix: Matrix) -> Result<Vec<Item>, Error> {
+        let ids = self.list(list);
+        self.spend_work(ids.len())?;
+        let Some((&first, rest)) = ids.split_first() else { return Ok(vec![Item::Group(Vec::new())]) };
+        let was_mask = self.mask_only;
+        self.mask_only = true;
+        let mask = self.one(first, matrix);
+        self.mask_only = was_mask;
+        let mut mask = mask?;
+        let mut children = Vec::new();
+        for &id in rest {
+            children.extend(self.one(id, matrix)?);
+        }
+        if matches!(mask.as_slice(), [Item::Path(_) | Item::Compound(_)]) {
+            mask.extend(children);
+            Ok(self.clip(mask))
+        } else {
+            self.note("a clipping mask could not be imported");
+            Ok(vec![Item::Group(children)])
         }
     }
 
@@ -525,6 +549,11 @@ impl<'a> Builder<'a> {
         };
         let m = mul(matrix, local);
         let sub = map_sub(sub, m);
+        if !sub.start.iter().chain(sub.cubics.iter().flatten().flatten()).all(|v| v.is_finite()) {
+            self.refund_geometry(bound);
+            self.note("non-finite shape coordinates were left out");
+            return Ok(None);
+        }
         let used = sub.cubics.len();
         if used > bound {
             return Err("the FreeHand file claims more path geometry than can be read".into());
@@ -543,7 +572,7 @@ impl<'a> Builder<'a> {
     /// not resolve keeps the shape and a warning.
     fn with_content(&mut self, path: Path, compound: bool, content: u32, matrix: Matrix) -> Result<Item, Error> {
         let plain = |path: Path| if compound { Item::Compound(path) } else { Item::Path(path) };
-        if content == 0 {
+        if self.mask_only || content == 0 {
             return Ok(plain(path));
         }
         let art = self.one(content, matrix)?;
@@ -587,12 +616,16 @@ impl<'a> Builder<'a> {
             ]
         });
         let origin = apply(m, [left, top]);
+        let axes = [m[0], m[3], -m[1], -m[4]];
+        if !origin.iter().chain(axes.iter()).all(|v| v.is_finite()) {
+            self.note("non-finite text coordinates were left out");
+            return None;
+        }
         let runs = self.runs(text.text, text.attrs);
         if runs.iter().all(|r| r.text.is_empty()) {
             return None;
         }
         // Glyph and frame coordinates run downwards from the FreeHand box top.
-        let axes = [m[0], m[3], -m[1], -m[4]];
         Some(Item::Text(Text { x: origin[0], y: origin[1], width, height, axes, runs }))
     }
 
@@ -1329,7 +1362,7 @@ fn poly_line(pts: &[[f64; 2]], closed: bool) -> Subpath {
 fn has_drawable(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_drawable(kids),
-        Item::Path(path) | Item::Compound(path) => !path.subpaths.is_empty(),
+        Item::Path(path) | Item::Compound(path) => !path.subpaths.is_empty() && (!matches!(path.fill, Fill::None) || path.stroke.is_some()),
         Item::Text(text) => text.runs.iter().any(|run| !run.text.is_empty()),
     })
 }
@@ -1576,5 +1609,99 @@ mod tests {
         let runs = builder.runs(5, 0);
         assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<String>(), "\n\nABC\n\nABC");
         assert!(runs.first().unwrap().size < runs.last().unwrap().size);
+    }
+    #[test]
+    fn source_mask_survives_content_fills_and_missing_first_children() {
+        let shape = |style| Rec::Shape(ShapeRec::Rect { style, xform: 0, b: [0., 0., 10., 10.], rx: 0., ry: 0. });
+        let file = RawFile {
+            version: 11,
+            names: vec!["MName".into(), "MName".into()],
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![
+                Rec::Str("contents".into()),
+                Rec::Str("fill".into()),
+                Rec::Pairs { parent: 0, pairs: vec![(1, 5), (2, 6)] },
+                shape(3),
+                shape(7),
+                Rec::Fill(FillRec::Solid(8)),
+                Rec::Pairs { parent: 0, pairs: vec![(2, 6)] },
+                Rec::Color(ColorRec::Rgb(0., 0., 0.)),
+                Rec::List { ids: vec![4, 5] },
+                Rec::List { ids: vec![0, 5] },
+                Rec::List { ids: vec![4] },
+            ],
+        };
+        let mut builder = Builder::new(&file, &Limits::default());
+        let ordinary = builder.one(4, IDENTITY).unwrap();
+        assert!(matches!(ordinary.as_slice(), [Item::ClipGroup { .. }]));
+        let clipped = builder.clip_source(9, IDENTITY).unwrap();
+        assert!(matches!(clipped.as_slice(), [Item::ClipGroup { children, .. }] if children.len() == 1));
+        let missing = builder.clip_source(10, IDENTITY).unwrap();
+        assert!(matches!(missing.as_slice(), [Item::Group(children)] if matches!(children.as_slice(), [Item::Path(_)])));
+        assert!(builder.notes.contains_key("a clipping mask could not be imported"));
+        let empty = builder.clip_source(11, IDENTITY).unwrap();
+        assert!(matches!(empty.as_slice(), [Item::ClipGroup { children, .. }] if children.is_empty()));
+    }
+
+    #[test]
+    fn unpainted_content_keeps_the_shapes_fallback_fill() {
+        let file = RawFile {
+            version: 11,
+            names: vec![],
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![Rec::Shape(ShapeRec::Rect { style: 0, xform: 0, b: [0., 0., 5., 5.], rx: 0., ry: 0. })],
+        };
+        let mut builder = Builder::new(&file, &Limits::default());
+        let path = Path {
+            subpaths: vec![rect_sub([0., 0., 10., 10.], 0., 0.).unwrap()],
+            even_odd: false,
+            fill: Fill::Solid(Rgba { r: 0., g: 0., b: 0., a: 1. }),
+            stroke: None,
+        };
+        let result = builder.with_content(path.clone(), false, 1, IDENTITY).unwrap();
+        assert_eq!(result, Item::Path(path));
+        assert!(builder.notes.contains_key("content fills were left unfilled"));
+    }
+
+    #[test]
+    fn overflowing_shape_transforms_warn_and_refund_geometry() {
+        let file = RawFile { version: 11, names: vec![], block_id: 0, props_id: 0, fallback: None, recs: vec![] };
+        let mut builder = Builder::new(&file, &Limits::default());
+        let shape = ShapeRec::Rect { style: 0, xform: 0, b: [4., 4., 8., 8.], rx: 0., ry: 0. };
+        let matrix = [f64::MAX / 2., 0., 0., 0., f64::MAX / 2., 0.];
+        let geometry = builder.geometry;
+        assert!(builder.shape_item(&shape, matrix).unwrap().is_none());
+        assert_eq!(builder.geometry, geometry);
+        assert!(builder.notes.contains_key("non-finite shape coordinates were left out"));
+        assert!(builder.shape_item(&shape, IDENTITY).unwrap().is_some());
+    }
+
+    #[test]
+    fn overflowing_text_origins_do_not_expand_the_story() {
+        let file = RawFile {
+            version: 11,
+            names: vec![],
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![Rec::Str("Ink".into()), Rec::Paragraph(crate::records::ParaRec { block: 1, runs: vec![] }), Rec::Story { paras: vec![2] }],
+        };
+        let mut builder = Builder::new(&file, &Limits::default());
+        let matrix = [f64::MAX / 2., 0., 0., 0., f64::MAX / 2., 0.];
+        let column = crate::records::TextRec {
+            xform: 0,
+            text: 3,
+            attrs: 0,
+            props: vec![Prop { kind: 0, id: 0x134C, num: 4 << 16 }, Prop { kind: 0, id: 0x13DC, num: 4 << 16 }],
+        };
+        let text_budget = builder.text_budget;
+        assert!(builder.text_item(1, &column, matrix).is_none());
+        assert_eq!(builder.text_budget, text_budget);
+        assert!(builder.notes.contains_key("non-finite text coordinates were left out"));
+        assert!(builder.text_item(1, &column, IDENTITY).is_some());
     }
 }
