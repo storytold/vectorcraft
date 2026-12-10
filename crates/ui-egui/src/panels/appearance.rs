@@ -1526,7 +1526,11 @@ fn show_row_popup(app: &mut VectorcraftApp, ui: &mut Ui, links: &[(RowKey, egui:
 /// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint); a pick
 /// or a press outside puts them away, as does the row leaving the view.
 fn show_swatch_popup(
-    app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, egui::Response)], node: Option<&Node>, new_art: &Appearance,
+    app: &mut VectorcraftApp,
+    ui: &mut Ui,
+    swatches: &[(RowKey, Painted, egui::Response)],
+    node: Option<&Node>,
+    new_art: &Appearance,
 ) {
     let panel = &mut app.ui.appearance_panel;
     let Some(row) = panel.swatches_for else { return };
@@ -1544,7 +1548,8 @@ fn show_swatch_popup(
         _ => None,
     };
     let mut open = true;
-    let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| swatch_picker(app, ui, *target, paint)).inner;
+    let picked =
+        Popover::new(tl!("Swatches"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| swatch_picker(app, ui, *target, paint)).inner;
     if !open || picked == Some(true) {
         app.ui.appearance_panel.swatches_for = None;
     }
