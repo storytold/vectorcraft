@@ -26,7 +26,7 @@ use craft::behavior::{IconId, Selection, keyed};
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Bind, CollectionEvent, FieldLayout, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, FieldLayout, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::display::{Elide, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
@@ -791,12 +791,17 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut footer_pick = None;
     let (mut activated, mut menu_for, mut row_act, mut info_reveal) = (None, None, None, None);
     let mut info_copy = None;
+    // Link Info scrolls in at most half the panel's height, so its first rows and the footer's buttons stay in view in
+    // a short panel.
+    let info_room = ui.available_height() / 2.0;
     Panel::new(tl!("Links"))
         .collection_body()
         .footer(|ui, _| {
             Stack::new().fill_width().show(ui, |ui, _| {
                 if o.info {
-                    info_reveal = link_info(ui, view, cache.info.as_ref().map(|(id, i)| (*id, i)), units, &mut info_copy);
+                    Stack::new().fill_width().scroll(Scroll::vertical()).room_height(info_room).show(ui, |ui, _| {
+                        info_reveal = link_info(ui, view, cache.info.as_ref().map(|(id, i)| (*id, i)), units, &mut info_copy);
+                    });
                 }
                 let info = FooterAction::new(IconId::new(if o.info { "chevron-down" } else { "chevron-right" }), tl!("Show Link Info"));
                 let actions = std::iter::once(info).chain(
