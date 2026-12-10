@@ -394,6 +394,7 @@ pub struct CornerDrag {
     /// Direct Selection: what a click (no drag) on the pressed widget selects.
     click: Option<CornerClick>,
     frame_click: Option<(NodeId, BTreeSet<(usize, usize)>)>,
+    frame_set: Option<NodeId>,
     frame_initial: BTreeMap<NodeId, BTreeSet<(usize, usize)>>,
     frame_sources: BTreeMap<NodeId, BTreeSet<usize>>,
     /// The pressed widget's corner was not picked: the press adds it to the edit.
@@ -479,6 +480,10 @@ impl CornerDrag {
             }
             Some((path.id, picked))
         });
+        let frame_set = widgets.paths.get(widget.0).and_then(|path| {
+            let is_area = cx.doc.node(path.id).is_some_and(crate::select::is_area_type);
+            (!ev.mods.shift && is_area && (path.whole || unpicked)).then_some(path.id)
+        });
         let click = (any_path && !cx.doc.node(widgets.paths.get(widget.0)?.id).is_some_and(crate::select::is_area_type))
             .then(|| {
                 let path = widgets.paths.get(widget.0)?;
@@ -522,13 +527,16 @@ impl CornerDrag {
         }
         let mut frame_initial = BTreeMap::new();
         let mut frame_sources = BTreeMap::new();
-        for path in &widgets.paths {
+        for path in widgets.paths.iter().chain(&widgets.hidden_paths) {
             let Some(lc) = cx.doc.node(path.id).filter(|n| crate::select::is_area_type(n)).and_then(LiveCorners::of) else { continue };
             let refs = selected_frame_refs(cx, frames, path.id, &lc);
-            let mut sources: BTreeSet<_> = refs.iter().filter_map(|(si, ai)| lc.sources().get(*si)?.get(*ai).copied()).collect();
-            sources.extend(path.edited());
             frame_initial.insert(path.id, refs);
-            frame_sources.insert(path.id, sources);
+            if widgets.paths.iter().any(|shown| shown.id == path.id) {
+                let mut sources: BTreeSet<_> =
+                    frame_initial[&path.id].iter().filter_map(|(si, ai)| lc.sources().get(*si)?.get(*ai).copied()).collect();
+                sources.extend(path.edited());
+                frame_sources.insert(path.id, sources);
+            }
         }
         let outlines = widgets
             .paths
@@ -556,6 +564,7 @@ impl CornerDrag {
             at: p,
             click,
             frame_click,
+            frame_set,
             frame_initial,
             frame_sources,
             unpicked,
@@ -737,6 +746,10 @@ impl CornerDrag {
         } else {
             vec![]
         }
+    }
+
+    pub(crate) fn frame_set_selection(&self) -> Option<NodeId> {
+        self.frame_set
     }
 
     /// The radius readout next to the pointer; at the largest radius, the corners there in red.

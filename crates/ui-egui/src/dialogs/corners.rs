@@ -46,7 +46,13 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             .as_array()
             .and_then(|a| a.iter().map(|k| usize::try_from(k.as_u64()?).ok()).collect())
             .ok_or_else(|| format!("`corners` must be an array of anchor indices, not {v}"))?,
-        None => live.picked(st.selection.partial(id)),
+        None => app
+            .session
+            .frame_corner_picks()
+            .into_iter()
+            .find(|(picked_id, _)| *picked_id == id)
+            .map(|(_, refs)| live.corners_of(&refs.into_iter().collect()))
+            .unwrap_or_else(|| live.picked(st.selection.partial(id))),
     };
     // Every corner given is one of the path's: none is left out of the edit.
     if corners.is_empty() || !corners.iter().all(|k| live.corner(*k).is_some()) {

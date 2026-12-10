@@ -535,6 +535,43 @@ impl TextObject {
                 self.frame_corners = corners;
                 return true;
             }
+            // A stored but uncut shape (including dormant chamfer kinds) has no drawn cut
+            // anchors for `edit_corner_anchors` to rebuild. Move its mapped base anchors directly
+            // so the live metadata and dormant kinds survive.
+            if let Some(lc) = crate::LiveCorners::new(frame, Some(live.as_ref()))
+                && !lc.is_cut()
+            {
+                let mut base = lc.base.transformed(lc.xf);
+                let mut mapped = Vec::with_capacity(refs.len());
+                for &(si, ai) in refs {
+                    let Some(source) = lc.sources().get(si).and_then(|sp| sp.get(ai)).copied() else { return false };
+                    let mut offset = 0;
+                    let source_ref = base.subpaths.iter().enumerate().find_map(|(bsi, sp)| {
+                        let found = (offset..offset + sp.anchors.len()).contains(&source).then_some((bsi, source - offset));
+                        offset += sp.anchors.len();
+                        found
+                    });
+                    let Some(source_ref) = source_ref else { return false };
+                    mapped.push(source_ref);
+                }
+                if !move_anchors(&mut base, self.xf.inverse(), &mapped, d) {
+                    return false;
+                }
+                let count = base.anchor_count();
+                let next = crate::LiveShape::Path {
+                    base,
+                    radii: (0..count).map(|i| lc.radius(i)).collect(),
+                    kinds: (0..count).map(|i| lc.kind(i)).collect(),
+                    radii_relative: lc.radii_relative(),
+                };
+                let path = next.to_path();
+                if !path.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()) {
+                    return false;
+                }
+                self.kind = TextKind::Area { frame: path };
+                self.frame_corners = Some(Box::new(next));
+                return true;
+            }
         }
         self.reshape_area(|frame, to_text| move_anchors(frame, to_text, refs, d))
     }
@@ -669,8 +706,12 @@ impl TextObject {
                 }
                 if changed {
                     let next = crate::LiveShape::Path { base, radii: std::mem::take(&mut radii), kinds, radii_relative: lc.radii_relative() };
+                    let path = next.to_path();
+                    if !path.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()) {
+                        return false;
+                    }
                     if let TextKind::Area { frame } = &mut self.kind {
-                        *frame = next.to_path();
+                        *frame = path;
                         self.frame_corners = Some(Box::new(next));
                         return true;
                     }

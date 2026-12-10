@@ -766,7 +766,10 @@ fn auto_add_delete(cx: &ToolContext, p: Point, m: Mods, tol: f64) -> Option<Acti
     let anchor = crate::draw2::anchor_in(cx, editable_anchor_owners(cx), p, tol).map(|hit @ (id, si, _)| {
         if let Some(NodeKind::Text(text)) = cx.doc.node(id).map(|n| &n.kind)
             && let vectorcraft_doc::TextKind::Area { frame } = &text.kind
-            && frame.subpaths.get(si).is_some_and(|sp| sp.anchors.len() <= 3)
+            && let Some(count) = vectorcraft_doc::LiveCorners::of(cx.doc.node(id).unwrap())
+                .and_then(|live| live.base.subpaths.get(si).map(|sp| sp.anchors.len()))
+                .or_else(|| frame.subpaths.get(si).map(|sp| sp.anchors.len()))
+            && count <= 3
         {
             return Action::Status("An area text frame needs at least three anchors per closed contour.".into());
         }

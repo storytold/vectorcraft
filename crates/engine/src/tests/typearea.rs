@@ -752,7 +752,7 @@ fn setting_rounded_area_handle_keeps_requested_anchor_kind_and_other_corners() {
     s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 12})).unwrap();
     s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 0, "to": "corner"})).unwrap();
     let path = text(&s, id).area_frame().unwrap();
-    let ai = path.subpaths[0].anchors.iter().position(|a| a.p.x > 50.0 && a.p.y < 50.0).unwrap();
+    let ai = path.subpaths[0].anchors.iter().position(|a| a.p == Point::new(40.0, 40.0)).unwrap();
     let a = path.subpaths[0].anchors[ai];
     let target = a.p + craft_geom::Vec2::new(2.0, 3.0);
     s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": ai, "to": "smooth", "x": target.x, "y": target.y})).unwrap();

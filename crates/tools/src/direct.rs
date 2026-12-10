@@ -2343,6 +2343,11 @@ impl DirectSelectionTool {
             self.pending_frame_sources = corner.frame_sources();
             self.frame = before.into_iter().filter(|(id, _)| !self.pending_frame_sources.contains_key(id)).collect();
         } else {
+            if let Some(id) = corner.frame_set_selection()
+                && cx.selection.objects != [id]
+            {
+                out.push(Action::Exec("select.set".into(), json!({"ids": [id.0]})));
+            }
             let (frames, emptied) = replace_participating_frame_picks(before, corner.participating_frame_anchors(cx.doc));
             for id in emptied {
                 if cx.selection.contains(id) {
