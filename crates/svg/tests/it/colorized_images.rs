@@ -289,15 +289,24 @@ fn opaque_images_in_colors_of_one_rgb_keep_their_own_midtones() {
     second.id = d.alloc_id();
     second.extras_mut().colorize = Some(Box::new(Paint::solid(rgb)));
     if let NodeKind::Image(im) = &mut second.kind {
-        im.xf = Affine::translate((10.0, 30.0)) * Affine::scale(10.0);
+        im.xf = Affine::translate((50.0, 10.0)) * Affine::scale(20.0);
     }
     d.insert(d.default_layer(), 1, second).unwrap();
     let to8 = |c: Color| c.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round() as u8);
     let (want_cmyk, want_rgb) = (to8(cmyk), to8(rgb));
     assert!((0..3).any(|c| want_cmyk[c].abs_diff(want_rgb[c]) > 4), "{want_cmyk:?} {want_rgb:?}");
-    let out = export_full(&d, &ExportOptions { artboard: Some(0), ..Default::default() }, None);
-    let got = samples(&out.svg, &[(15, 15), (15, 35)]);
+    let out = export_full(&d, &ExportOptions { images: ImageMode::Link, artboard: Some(0), ..Default::default() }, None);
+    // The midtone pixel of each written PNG, in document order.
+    let got: Vec<[u8; 3]> = out
+        .linked
+        .iter()
+        .map(|file| {
+            let p = image::load_from_memory(&file.bytes).unwrap().to_rgba8().get_pixel(0, 0).0;
+            [p[0], p[1], p[2]]
+        })
+        .collect();
+    assert_eq!(got.len(), 2, "one PNG for each color");
     for (actual, expected) in got.iter().zip([want_cmyk, want_rgb]) {
-        assert!((0..3).all(|c| actual[c].abs_diff(expected[c]) <= 2), "{got:?}, expected {want_cmyk:?} and {want_rgb:?}");
+        assert!((0..3).all(|c| actual[c].abs_diff(expected[c]) <= 1), "{got:?}, expected {want_cmyk:?} and {want_rgb:?}");
     }
 }

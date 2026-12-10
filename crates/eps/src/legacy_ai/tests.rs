@@ -1198,7 +1198,8 @@ fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
     let images = rasters(&text);
     assert_eq!(images.len(), 1);
     let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
-    let samples: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
+    let samples: Vec<u8> =
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
     let expected = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round() as u8);
     assert_eq!(samples.len(), 6);
     let close = (0..3).all(|c| samples[c].abs_diff(expected[c]) <= 1);
