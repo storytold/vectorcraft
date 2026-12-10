@@ -732,7 +732,8 @@ fn pull_request_changes() -> Result<(Vec<String>, Vec<String>), String> {
     if parents.split_whitespace().count() != 3 {
         return Err(format!("HEAD {head} is not the merge of a pull request into its base"));
     }
-    let files = git(&["diff", "--name-only", "--no-renames", "HEAD^1", "HEAD"])?.lines().map(String::from).collect();
+    // core.quotepath=false keeps a non-ASCII path unquoted, so the crates/text/ prefix check still matches it.
+    let files = git(&["-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "HEAD^1", "HEAD"])?.lines().map(String::from).collect();
     let lines = git(&["diff", "-U0", "--no-renames", "HEAD^1", "HEAD", "--", "*.rs"])?
         .lines()
         .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++") && !l.starts_with("---"))
@@ -757,7 +758,8 @@ fn touches_fonts(files: &[String], lines: &[String]) -> bool {
     };
     let line = |l: &str| {
         let l = l.to_ascii_lowercase();
-        l.contains("font") || l.contains("bundled") || (l.contains("cfg") && l.contains("feature"))
+        // A feature gate may put cfg and feature on separate lines, so either word alone counts.
+        l.contains("font") || l.contains("bundled") || l.contains("cfg") || l.contains("feature")
     };
     files.iter().any(|f| file(f)) || lines.iter().any(|l| line(l))
 }
@@ -1048,6 +1050,15 @@ mod tests {
         assert_eq!(targets_for(std::slice::from_ref(&xtask), Some(&without)), ["--bins", "--tests"]);
         assert_eq!(targets_for(&[xtask, engine.clone()], Some(&without)), ["--lib", "--bins", "--tests"]);
         assert_eq!(targets_for(&[engine], None), ["--lib", "--bins", "--tests"]);
+    }
+
+    #[test]
+    fn a_split_feature_gate_or_a_non_ascii_text_path_runs_the_tests_without_bundled_fonts() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let ui = v(&["crates/ui-egui/src/panels/layers.rs"]);
+        // A feature gate whose cfg and feature sit on separate lines.
+        assert!(touches_fonts(&ui, &v(&["+#[cfg(", r#"+    feature = "default""#, "+)]"])));
+        assert!(touches_fonts(&v(&["crates/text/\u{fc}n\u{ef}.rs"]), &[]));
     }
 
     #[test]
