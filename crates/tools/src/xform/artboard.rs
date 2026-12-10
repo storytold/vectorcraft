@@ -12,7 +12,7 @@
 //! leaves the artboard where it was; Shift held once the drag is under way keeps the move or copy
 //! to the level, upright or 45° line, counted from General › Constrain Angle), drag a handle resizes it
 //! (Shift proportional, Alt from centre; with the `scaleArt` option on, Scale Artwork with Artboard,
-//! always proportional, and the art fully inside scales with it), drag on the pasteboard draws a new artboard, Delete removes
+//! always proportional, and the art on it scales with it, as a move takes it), drag on the pasteboard draws a new artboard, Delete removes
 //! the active one (Copy, Cut and Paste take it with its art: `artboard.copy`), the arrow keys move the
 //! selected artboards by the keyboard increment (Shift ten times as far; with their artwork when
 //! `moveArt` is on) and Escape returns to
@@ -83,7 +83,7 @@ pub struct ArtboardTool {
     pub others: Vec<usize>,
     /// Move artwork with the artboard.
     pub move_art: bool,
-    /// Scale artwork with the artboard: a resize takes the art fully inside it along, and keeps the
+    /// Scale artwork with the artboard: a resize takes the art on it along, and keeps the
     /// artboard's proportions.
     pub scale_art: bool,
     drag: Option<Drag>,
@@ -195,12 +195,13 @@ impl ArtboardTool {
         self.others = kept.into_iter().filter(|j| *j != self.active).collect();
     }
 
-    /// Gather the Smart Guide targets for dragging artboard `index` (call before the first preview,
-    /// while the document still shows where everything started).
-    fn begin_snapping(&mut self, cx: &ToolContext, index: usize, art_moves: bool) {
+    /// Gather Smart Guide targets before the first preview. A move or resize excludes art carried
+    /// by the artboards in `moving`. An Alt-drag copy keeps the originals as targets.
+    fn begin_snapping(&mut self, cx: &ToolContext, index: usize, moving: &[usize], art_moves: bool) {
         self.guides.clear();
         self.targets = cx.smart_guides.then(|| {
-            let art = if art_moves { cx.doc.art_moving_with(index, cx.move_locked_with_artboard) } else { vec![] };
+            let art: Vec<_> =
+                if art_moves { moving.iter().flat_map(|&i| cx.doc.art_moving_with(i, cx.move_locked_with_artboard)).collect() } else { vec![] };
             Targets::for_artboard(cx.doc, index, &art).styled(cx)
         });
         // Nothing to skip: no artboard has this index.
@@ -457,7 +458,7 @@ impl Tool for ArtboardTool {
                         return out;
                     }
                     out.push(Action::Begin(label(m.alt).into()));
-                    self.begin_snapping(cx, index, self.move_art);
+                    self.begin_snapping(cx, index, &moving, self.move_art);
                 } else if m.alt != copy {
                     // Alt pressed or released mid-drag: start over as a copy or a move.
                     out.push(Action::Cancel);
@@ -481,7 +482,7 @@ impl Tool for ArtboardTool {
                 let mut out = vec![];
                 if !began {
                     out.push(Action::Begin("Resize Artboard".into()));
-                    self.begin_snapping(cx, index, self.scale_art);
+                    self.begin_snapping(cx, index, &[index], self.scale_art);
                 }
                 self.drag = Some(Drag::Resize { index, handle, rect, grab, began: true });
                 let proportional = m.shift || self.scale_art;
