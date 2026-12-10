@@ -1915,9 +1915,11 @@ and Separation and DeviceN inks become spot swatches the art links to at its tin
 (DeviceCMYK, or ICC-based with four components) keep their ink amounts: a CMYK JPEG as it is, any other as a CMYK TIFF
 (masked CMYK images keep their inks, the mask coming in as an opacity mask; ones with 1, 2 or 4 bits per sample open in RGB with a warning). In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
-`/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too. DeviceGray images open as grayscale
-images of their gray levels (with an alpha channel when masked), at any bit depth, so PDF export writes them in DeviceGray;
-one whose transfer functions tint its grays opens in RGB.
+`/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too. Outside Alpha soft-mask groups,
+decoded DeviceGray images open as grayscale images of their gray levels, with an alpha channel when masked, at any bit depth.
+Transfer functions that tint decoded grays leave the image in RGB. A DeviceGray image with only a DCTDecode filter and no
+Mask, SMask or Decode entry keeps its JPEG data without applying transfer functions. Inside Alpha soft-mask groups,
+import stores white RGBA pixels instead. PDF export writes stored grayscale images in DeviceGray.
 `colorMode: "rgb" | "cmyk"` opens any file in that mode instead, its colours converted as `file.documentColorMode` does
 (`grays` too):
 
@@ -17738,7 +17740,8 @@ copies fonts into that folder. The installed fonts are cataloged once per sessio
 by family name), so opening, placing, pasting and importing files find them whatever ran before. `text.fontList`
 lists every family available, the installed ones included, each by its English (canonical) name — the same string
 `text.setStyle {font}` and documents use — without the system's hidden families, whose names start with "."
-(macOS's ".SF NS", ".LastResort"), which still resolve when a document names them. Preferences › Type › Show Font
+(macOS's ".SF NS", ".LastResort"), and on macOS without the installed families the system does not list as available
+(fonts it keeps for documents only, and fonts turned off in Font Book). Those still resolve when a document names them. Preferences › Type › Show Font
 Names in English (`fontNamesInEnglish`) only changes the UI menu labels, not this list. With `family` it gives that
 family's styles (upright by weight, then italics) and fails when the family isn't available; `axes` lists a variable
 font's variation axes (`tag`, `name`, `min`, `default`, `max`, `hidden`, and `value`, the setting of `style`, else of the
