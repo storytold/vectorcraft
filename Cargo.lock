@@ -8435,6 +8435,7 @@ dependencies = [
  "craft-dxf",
  "craft-geom",
  "craft-image-codecs",
+ "craft-pathops",
  "craft-plotter",
  "image",
  "kurbo 0.13.1",
@@ -8443,7 +8444,6 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-pathops",
  "vectorcraft-text",
  "web-time",
 ]
@@ -8537,6 +8537,7 @@ version = "0.25.3"
 dependencies = [
  "craft-geom",
  "craft-image-codecs",
+ "craft-pathops",
  "craft-raster3d",
  "craft-svg",
  "image",
@@ -8545,7 +8546,6 @@ dependencies = [
  "svgtypes 0.16.1",
  "vectorcraft-color",
  "vectorcraft-doc",
- "vectorcraft-pathops",
  "vectorcraft-plugins",
  "vectorcraft-text",
  "vectorcraft-three-d",
@@ -8570,6 +8570,7 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-jxl",
+ "craft-pathops",
  "craft-proof",
  "craft-stream-codecs",
  "craft-xml",
@@ -8610,7 +8611,6 @@ dependencies = [
  "vectorcraft-format",
  "vectorcraft-js",
  "vectorcraft-metafile",
- "vectorcraft-pathops",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-quicklook",
@@ -8636,6 +8636,7 @@ dependencies = [
  "craft-eps",
  "craft-geom",
  "craft-image-codecs",
+ "craft-pathops",
  "craft-pdf",
  "craft-ps",
  "craft-stream-codecs",
@@ -8654,7 +8655,6 @@ dependencies = [
  "vectorcraft-effects",
  "vectorcraft-eps",
  "vectorcraft-metafile",
- "vectorcraft-pathops",
  "vectorcraft-pdf",
  "vectorcraft-render",
  "vectorcraft-testkit",
@@ -8718,26 +8718,14 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-metafile",
+ "craft-pathops",
  "image",
  "kurbo 0.13.1",
  "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-pathops",
  "vectorcraft-text",
-]
-
-[[package]]
-name = "vectorcraft-pathops"
-version = "0.25.3"
-dependencies = [
- "craft-geom",
- "kurbo 0.13.1",
- "linesweeper",
- "proptest",
- "thiserror 2.0.21",
- "vectorcraft-testkit",
 ]
 
 [[package]]
@@ -8830,6 +8818,7 @@ dependencies = [
  "craft-geom",
  "craft-gif",
  "craft-image-codecs",
+ "craft-pathops",
  "craft-psd",
  "craft-stream-codecs",
  "craft-tiff",
@@ -8845,7 +8834,6 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-pathops",
  "vectorcraft-plugins",
  "vectorcraft-testkit",
  "vectorcraft-text",
@@ -8872,6 +8860,7 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-mime",
+ "craft-pathops",
  "craft-svg",
  "craft-xml",
  "data-url",
@@ -8891,7 +8880,6 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-pathops",
  "vectorcraft-render",
  "vectorcraft-testkit",
  "vectorcraft-text",
@@ -8948,9 +8936,9 @@ name = "vectorcraft-three-d"
 version = "0.25.3"
 dependencies = [
  "craft-geom",
+ "craft-pathops",
  "craft-pbr",
  "proptest",
- "vectorcraft-pathops",
 ]
 
 [[package]]
@@ -8968,6 +8956,7 @@ version = "0.25.3"
 dependencies = [
  "craft-geom",
  "craft-image-codecs",
+ "craft-pathops",
  "kurbo 0.13.1",
  "serde",
  "serde_json",
@@ -8975,7 +8964,6 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-pathops",
  "vectorcraft-text",
  "vectorcraft-tools",
 ]
@@ -9005,6 +8993,7 @@ dependencies = [
  "craft-dwg",
  "craft-geom",
  "craft-image-codecs",
+ "craft-pathops",
  "egui",
  "egui_extras",
  "egui_kittest",

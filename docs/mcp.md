@@ -17736,7 +17736,8 @@ copies fonts into that folder. The installed fonts are cataloged once per sessio
 by family name), so opening, placing, pasting and importing files find them whatever ran before. `text.fontList`
 lists every family available, the installed ones included, each by its English (canonical) name — the same string
 `text.setStyle {font}` and documents use — without the system's hidden families, whose names start with "."
-(macOS's ".SF NS", ".LastResort"), which still resolve when a document names them. Preferences › Type › Show Font
+(macOS's ".SF NS", ".LastResort"), and on macOS without the installed families the system does not list as available
+(fonts it keeps for documents only, and fonts turned off in Font Book). Those still resolve when a document names them. Preferences › Type › Show Font
 Names in English (`fontNamesInEnglish`) only changes the UI menu labels, not this list. With `family` it gives that
 family's styles (upright by weight, then italics) and fails when the family isn't available; `axes` lists a variable
 font's variation axes (`tag`, `name`, `min`, `default`, `max`, `hidden`, and `value`, the setting of `style`, else of the

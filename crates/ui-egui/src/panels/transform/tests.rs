@@ -1734,3 +1734,32 @@ fn the_rotate_field_shows_the_boxs_angle_in_another_document_at_the_same_revisio
     let shown = degrees(&p, "Rotate").unwrap();
     assert!((shown - 45.0).abs() < 1e-6, "the field shows the second document's box at 45°, not 77: {shown}");
 }
+
+/// #11356: X, Y, W and H show a length with the document unit's decimals, three in points and four in millimeters, in
+/// the panel, the Control bar and the Artboard tool's fields; a typed change of 0.001 mm resizes the selection.
+#[test]
+fn length_fields_show_the_document_units_decimals() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100.1234})).unwrap();
+    let mut p = panel(app);
+    assert_eq!(p.value("Height"), Some("100.123 pt".to_owned()), "points show three decimals");
+    p.app().run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    p.frame();
+    assert_eq!(p.value("Width"), Some("35.2778 mm".to_owned()), "millimeters show four decimals");
+    p.type_into("Width", "35.2788");
+    let width = p.app().selection_box().unwrap().rect.width();
+    assert!((width - 35.2788 * 72.0 / 25.4).abs() < 1e-6, "a 0.001 mm change resizes the selection: {width}");
+
+    let mut app = new_app();
+    app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
+    let mut p = Panel::new(app, bar);
+    p.room(egui::vec2(1600.0, 200.0));
+    assert_eq!(p.value("Width"), Some("35.2778 mm".to_owned()), "the Control bar");
+
+    let mut app = new_app();
+    app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    let p = panel(app);
+    assert_eq!(p.value("Width"), Some("105.8333 mm".to_owned()), "the Artboard tool's fields");
+}

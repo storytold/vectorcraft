@@ -98,6 +98,20 @@
       <Component Id="VectorcraftCli">
         <File Id="VectorcraftCliExe" Source="$(var.BinDir)\vectorcraft-cli.exe" KeyPath="yes" />
       </Component>
+
+      <!-- The Explorer thumbnail handler for documents and templates, registered with the values
+           its DllRegisterServer writes (apps/vectorcraft-thumbnail-handler, registry_values), under
+           Software\Classes of the installation's scope. It runs vectorcraft-cli.exe from its own
+           folder. Uninstalling removes the values. -->
+      <Component Id="VectorcraftThumbnailHandler">
+        <File Id="ThumbnailHandlerDll" Source="$(var.BinDir)\vectorcraft_thumbnail_handler.dll" KeyPath="yes" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\CLSID\{1971F5DA-D761-4655-AB25-6B3825BD1748}" Value="VectorCraft document thumbnail handler" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\CLSID\{1971F5DA-D761-4655-AB25-6B3825BD1748}\InprocServer32" Value="[#ThumbnailHandlerDll]" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\CLSID\{1971F5DA-D761-4655-AB25-6B3825BD1748}\InprocServer32" Name="ThreadingModel" Value="Apartment" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.vectorcraft\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}" Value="{1971F5DA-D761-4655-AB25-6B3825BD1748}" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.drawcraft\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}" Value="{1971F5DA-D761-4655-AB25-6B3825BD1748}" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.vctemplate\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}" Value="{1971F5DA-D761-4655-AB25-6B3825BD1748}" Type="string" />
+      </Component>
     </ComponentGroup>
 
     <!-- Installed only with INSTALLDESKTOPSHORTCUT set (the Shortcuts page's box); removed with the

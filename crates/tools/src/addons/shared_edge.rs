@@ -7,14 +7,14 @@
 //! an end inside a stretch that could merge.
 
 use craft_geom::{BezPath, Point};
+use craft_pathops::addons::pathtools::{Follow, MergePlan, MergePreview, ends_at, merge_preview, stretches_at};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools::{Follow, MergePlan, MergePreview, ends_at, merge_preview, stretches_at};
 
 use crate::builder::HIGHLIGHT_RED;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
-pub use vectorcraft_pathops::addons::pathtools::{COINCIDENCE, MAX_COINCIDENCE};
+pub use craft_pathops::addons::pathtools::{COINCIDENCE, MAX_COINCIDENCE};
 
 /// The tool's id.
 pub const ID: &str = "sharedEdge";

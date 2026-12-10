@@ -473,14 +473,14 @@ fn first_clip(d: &Document) -> Option<Node> {
     // The clipping paths together clip to where they overlap.
     for outer in clips.iter().rev() {
         if let (NodeKind::Path { path: o, rule: or, .. }, NodeKind::Path { path, rule, .. }) = (&outer.kind, &mut innermost.kind) {
-            *path = vectorcraft_pathops::boolean(path, *rule, o, *or, vectorcraft_pathops::BoolOp::Intersect);
+            *path = craft_pathops::boolean(path, *rule, o, *or, craft_pathops::BoolOp::Intersect);
             *rule = craft_geom::FillRule::NonZero;
         }
     }
     // An even-odd clipping path is kept as the same area under the nonzero rule, the rule of the
     // clip groups the Links commands make and match again.
     if let NodeKind::Path { path, rule: rule @ craft_geom::FillRule::EvenOdd, .. } = &mut innermost.kind
-        && let Ok(nonzero) = vectorcraft_pathops::try_boolean_n(&[(&*path, craft_geom::FillRule::EvenOdd)], |inside| !inside.is_empty())
+        && let Ok(nonzero) = craft_pathops::try_boolean_n(&[(&*path, craft_geom::FillRule::EvenOdd)], |inside| !inside.is_empty())
     {
         (*path, *rule) = (nonzero, craft_geom::FillRule::NonZero);
     }
