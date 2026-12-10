@@ -1908,8 +1908,11 @@ and Separation and DeviceN inks become spot swatches the art links to at its tin
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
-The importer stores their decoded masks as opacity masks and reports mask decoding failures.
+The importer stores their decoded masks as opacity masks and skips the JPEG when the decoder rejects it.
 Repeated placements reuse the stored image data and position each opacity mask separately.
+Gray and RGB JPEGs with an in-scope `/DefaultRGB` or `/DefaultGray` replacement are decoded.
+These JPEGs are also decoded on pages that draw images under transfer functions, and in pattern cells, soft masks, and Type 3 glyph artwork.
+The importer applies those functions before storing the pixels.
 `colorMode: "rgb" | "cmyk"` opens any file in that mode instead, its colours converted as `file.documentColorMode` does
 (`grays` too):
 

@@ -1,1 +1,1 @@
-PDF import reuses retained JPEG data across placements and skips images whose mask decoding fails (#11368).
+PDF import reuses retained JPEG data across placements. Gray and RGB JPEGs are decoded in pattern cells, soft masks, and Type 3 glyph artwork. They are also decoded on pages with image transfer functions or when a resource default replaces their device color space. Images rejected by the decoder are skipped (#11368).

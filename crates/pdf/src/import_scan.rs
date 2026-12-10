@@ -1,8 +1,6 @@
-//! What the interpreter doesn't tell the import, read from the file itself: the optional content
-//! groups (layers) with their states and nesting, which group each marked-content sequence belongs
-//! to, the overprint parameters each path and each stretch of text is painted with, the Separation
-//! and DeviceN inks they are painted in (by their colorant names, which the interpreter drops), and
-//! the names of the fonts.
+//! The import scan reads optional content groups, their states and nesting, and marked content group membership.
+//! It also reads path and text overprint parameters, Separation and DeviceN ink names, image transfer
+//! functions, and font names from the PDF.
 //!
 //! hayro-interpret reports a marked-content sequence by its tag alone and skips the content of
 //! groups that are off. So each page's content is walked here in the interpreter's order (page
@@ -284,6 +282,8 @@ pub(crate) struct Scan {
     /// whether it is drawn where a `/DefaultCMYK` is in scope, which replaces DeviceCMYK there
     /// (ISO 32000-2 §8.6.5.6). An image drawn both ways is `true`.
     pub cmyk_defaults: HashMap<Option<ObjectIdentifier>, bool>,
+    /// An image is drawn under a transfer function on this page.
+    pub has_transfer_images: bool,
     /// The colorant names of the Separation and DeviceN spaces the page sets (`cs`, `CS`), and of
     /// those of the shading patterns it sets (`scn`, `SCN`) and of the shadings it draws (`sh`),
     /// each once (none when the page uses more than [`MAX_INKS`] inks or changes ink more than
@@ -403,8 +403,8 @@ pub(crate) enum TextOverprint {
     Mixed,
 }
 
-/// What the walk follows of the graphics state: the overprint parameters (ISO 32000-1 §8.6.7;
-/// `OP`, `op` and `OPM` in Table 58) and the inks fills and strokes paint in.
+/// This tracks overprint parameters (ISO 32000-1 §8.6.7; `OP`, `op` and `OPM` in Table 58),
+/// fill and stroke inks, and transfer functions for images.
 #[derive(Clone, Copy, Default)]
 struct State {
     stroke: bool,
@@ -413,6 +413,7 @@ struct State {
     nonzero: bool,
     /// The inks of fills and of strokes.
     inks: [Inks; 2],
+    transfer: bool,
 }
 
 /// A marked-content tag as [`Scan::tags`] keeps it: its FNV-1a hash (the tags are only compared,
@@ -680,6 +681,8 @@ impl Walker<'_, '_> {
 
     /// An image drawn with `res` in scope, as the interpreter looks up its `/DefaultCMYK`.
     fn drawn_image(&mut self, id: Option<ObjectIdentifier>, res: &Resources<'_>) {
+        let transfer = self.state().transfer;
+        self.out.has_transfer_images |= transfer;
         let default = res.get_color_space(&Name::new_unescaped(b"DefaultCMYK")).is_some();
         *self.out.cmyk_defaults.entry(id).or_default() |= default;
     }
@@ -791,6 +794,9 @@ impl Walker<'_, '_> {
                         // Without `/op`, `/OP` sets both.
                         s.fill = d.get::<bool>(b"op").or(stroke).unwrap_or(s.fill);
                         s.nonzero = d.get::<u8>(b"OPM").map_or(s.nonzero, |m| m != 0);
+                        if let Some(transfer) = d.get::<Object<'_>>(b"TR2").or_else(|| d.get::<Object<'_>>(b"TR")) {
+                            s.transfer = !matches!(transfer, Object::Name(_));
+                        }
                     }
                 }
                 TypedInstruction::FillPathEvenOdd(_) | TypedInstruction::FillPathNonZero(_) | TypedInstruction::FillPathNonZeroCompatibility(_) => {

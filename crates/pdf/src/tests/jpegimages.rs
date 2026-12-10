@@ -39,12 +39,16 @@ fn pdf_with_images(images: &[(String, Vec<u8>)], extra: &[Vec<u8>]) -> Vec<u8> {
 }
 
 pub(crate) fn pdf_with_placements(images: &[(String, Vec<u8>)], extra: &[Vec<u8>], placements: usize) -> Vec<u8> {
-    let xobjects: String = (0..images.len()).map(|i| format!("/Im{i} {} 0 R ", 5 + i)).collect();
     let content: String = (0..placements).map(|i| format!("q 50 0 0 50 {} 10 cm /Im{} Do Q\n", 10 + 60 * i, i % images.len())).collect();
+    pdf_with_content(images, extra, &content, "", "")
+}
+
+pub(crate) fn pdf_with_content(images: &[(String, Vec<u8>)], extra: &[Vec<u8>], content: &str, resources: &str, more_xobjects: &str) -> Vec<u8> {
+    let xobjects: String = (0..images.len()).map(|i| format!("/Im{i} {} 0 R ", 5 + i)).collect();
     let mut objs = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /XObject << {xobjects}>> >> /Contents 4 0 R >>").into_bytes(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /XObject << {xobjects}{more_xobjects} >> {resources} >> /Contents 4 0 R >>").into_bytes(),
         stream("", content.as_bytes()),
     ];
     for (dict, data) in images {
@@ -76,17 +80,18 @@ fn profile_stream(n: u8, icc: &[u8]) -> Vec<u8> {
 /// Each image of `d` in paint order: its blob, and its opacity mask's blob.
 fn images(d: &Document) -> Vec<(&ImageBlob, Option<&ImageBlob>)> {
     let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
-    children
-        .iter()
-        .filter_map(|n| {
-            let NodeKind::Image(im) = &n.kind else { return None };
+    let mut found = Vec::new();
+    for child in children {
+        child.walk(&mut |n| {
+            let NodeKind::Image(im) = &n.kind else { return };
             let mask = n.extras().mask.as_ref().map(|m| match &m.art.kind {
                 NodeKind::Image(a) => &d.images[&a.key],
                 other => panic!("mask art is an image: {other:?}"),
             });
-            Some((&d.images[&im.key], mask))
-        })
-        .collect()
+            found.push((&d.images[&im.key], mask));
+        });
+    }
+    found
 }
 
 /// The filters of the image XObjects of `pdf` that aren't soft masks.
@@ -112,6 +117,110 @@ fn written_filters(pdf: &[u8]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+fn assert_transfer_draws(nested: bool) {
+    let profile = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let invert = "/TR2 << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> /TR /Identity";
+    let resources = format!("/ExtGState << /Invert << {invert} >> >>");
+    let mut extra = vec![profile_stream(3, &profile)];
+    let (draw, more) = if nested {
+        extra.push(stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Im0 5 0 R >> {resources} >>"),
+            b"/Invert gs /Im0 Do",
+        ));
+        ("/Transferred Do", "/Transferred 7 0 R")
+    } else {
+        ("/Invert gs /Im0 Do", "")
+    };
+    let content = format!("q 50 0 0 50 10 10 cm {draw} Q q 50 0 0 50 70 10 cm /Im0 Do Q q 50 0 0 50 130 10 cm {draw} Q");
+    let source =
+        pdf_with_content(&[("/Width 2 /Height 2 /ColorSpace [/ICCBased 6 0 R]".to_string(), jpeg(2, 2, 3))], &extra, &content, &resources, more);
+    let d = import(&source).unwrap();
+    let got = images(&d);
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|(blob, _)| blob.mime == "image/png"));
+    let rgba = |i: usize| craft_image_codecs::decode(&got[i].0.bytes).unwrap().to_rgba8();
+    let (flipped, normal, repeated) = (rgba(0), rgba(1), rgba(2));
+    assert!(normal.len() >= 4);
+    let expected: Vec<_> = normal.as_chunks::<4>().0.iter().flat_map(|p| [255 - p[0], 255 - p[1], 255 - p[2], p[3]]).collect();
+    assert_eq!(flipped, expected);
+    assert_eq!(flipped, repeated);
+}
+
+#[test]
+fn jpeg_color_state_transfer_functions_decode_each_draw() {
+    assert_transfer_draws(false);
+}
+
+#[test]
+fn jpeg_color_state_transfer_functions_in_forms_decode_each_draw() {
+    assert_transfer_draws(true);
+}
+
+#[test]
+fn jpeg_color_state_identity_and_restored_functions_keep_jpeg_data() {
+    let profile = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let source = pdf_with_content(
+        &[("/Width 2 /Height 2 /ColorSpace [/ICCBased 6 0 R]".to_string(), jpeg(2, 2, 3))],
+        &[profile_stream(3, &profile)],
+        "q /Invert gs Q q 50 0 0 50 10 10 cm /Im0 Do Q /Reset gs q 50 0 0 50 70 10 cm /Im0 Do Q",
+        "/ExtGState << /Invert << /TR2 << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >> /Reset << /TR2 /Identity /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >> >>",
+        "",
+    );
+    let d = import(&source).unwrap();
+    let got = images(&d);
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|(blob, _)| blob.mime == "image/jpeg"));
+    assert!(std::ptr::eq(got[0].0, got[1].0));
+}
+
+fn assert_default_scope(space: &str, channels: usize, profile: &[u8], default: &str) {
+    let extra = [
+        profile_stream(channels as u8, profile),
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", &[255, 128, 255, 128]),
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Im0 5 0 R >> /ColorSpace << /{default} [/ICCBased 6 0 R] >> >>"
+            ),
+            b"/Im0 Do",
+        ),
+    ];
+    let color = jpeg(2, 2, channels);
+    let dict = format!("/Width 2 /Height 2 /ColorSpace /{space} /SMask 7 0 R");
+    let source = pdf_with_content(
+        &[(dict.clone(), color.clone())],
+        &extra,
+        "q 50 0 0 50 10 10 cm /Scoped Do Q q 50 0 0 50 70 10 cm /Im0 Do Q q 50 0 0 50 130 10 cm /Scoped Do Q",
+        "",
+        "/Scoped 8 0 R",
+    );
+    let d = import(&source).unwrap();
+    let got = images(&d);
+    assert_eq!(got.len(), 3);
+    assert_eq!([got[0].0.mime.as_str(), got[1].0.mime.as_str(), got[2].0.mime.as_str()], ["image/png", "image/jpeg", "image/png"]);
+    let decode = if channels == 1 { "/Decode [0 1]" } else { "/Decode [0 1 0 1 0 1]" };
+    let control = pdf_with_content(&[(format!("{dict} {decode}"), color)], &extra, "q 50 0 0 50 10 10 cm /Scoped Do Q", "", "/Scoped 8 0 R");
+    let control = import(&control).unwrap();
+    let expected = images(&control);
+    assert_eq!(expected.len(), 1);
+    let rgba = |blob: &ImageBlob| craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8();
+    let first = rgba(got[0].0);
+    assert!(!first.is_empty());
+    assert_eq!(first, rgba(expected[0].0));
+    assert_eq!(first, rgba(got[2].0));
+}
+
+#[test]
+fn jpeg_color_state_default_rgb_replacements_stay_in_scope() {
+    let profile = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    assert_default_scope("DeviceRGB", 3, &profile, "DefaultRGB");
+}
+
+#[test]
+fn jpeg_color_state_default_gray_replacements_stay_in_scope() {
+    let profile = cms::icc_bytes(cms::GRAY).unwrap().to_vec();
+    assert_default_scope("DeviceGray", 1, &profile, "DefaultGray");
 }
 
 #[test]
