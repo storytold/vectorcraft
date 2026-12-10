@@ -637,7 +637,7 @@ fn line_end_leave(cx: &ToolContext, grab: Point) -> Option<Leave> {
 /// [`hovered_anchor`] marks it. In normal viewmode, an opaque fill in front occludes unselected
 /// objects behind it (#3405).
 fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, Point)> {
-    let mut owners = anchor_owners(cx, edits_anchors_of);
+    let mut owners = picked_anchor_owners(cx);
     // The members of a selected group count as selected.
     let selected = in_selection_all(cx);
     owners.sort_by_key(|id| !selected.contains(id));
@@ -866,13 +866,16 @@ fn yields_to_point(cx: &ToolContext, p: Point, widget: Point) -> bool {
 /// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and
 /// nearer to it than the handle's anchor (a short handle leaves its anchor to be picked): (path,
 /// subpath, anchor, is_out). The canvas paints the anchors of the selected objects over the
-/// handle ends, so an end with one of those anchors that Direct Selection edits no farther from
+/// handle ends, so an end with one of those anchors that [`hit_anchor`] picks no farther from
 /// `p` is left to the anchor; a press nearer to the end than to that anchor still takes the end.
 pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, bool)> {
-    hit_handle_over(cx, p, tol, || {
-        let editable = cx.doc.editable();
-        in_selection_all(cx).into_iter().filter(|&id| editable(id) && cx.doc.node(id).is_some_and(edits_anchors_of)).collect()
-    })
+    hit_handle_over(cx, p, tol, || picked_anchor_owners(cx))
+}
+
+/// The objects whose anchors [`hit_anchor`] picks, topmost first: the editable paths, area type
+/// frames and type on a path within isolation mode's scope.
+fn picked_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
+    anchor_owners(cx, edits_anchors_of)
 }
 
 /// [`hit_handle`] for a tool whose anchor hit takes the anchors of the objects `owners` lists:

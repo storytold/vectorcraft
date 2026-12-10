@@ -2905,6 +2905,32 @@ fn a_hidden_anchor_over_a_handle_end_leaves_the_handle_its_press() {
     assert_eq!(hit_handle(&c, press, c.point_tol()), Some((id, 0, 0, true)));
 }
 
+/// In isolation mode a selected path outside the isolated group is not picked, so its anchor over
+/// a shown handle's end inside the group does not take the press from the handle.
+#[test]
+fn an_anchor_outside_isolation_over_a_handle_end_leaves_the_handle_its_press() {
+    use craft_geom::{Anchor, SubPath};
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let g = d.alloc_id();
+    d.insert(Some(l), 0, vectorcraft_doc::Node::group(g, vec![std::sync::Arc::new(curve_with_handle_at_150(id))])).unwrap();
+    let outside = d.alloc_id();
+    let line = PathData::single(SubPath::new(vec![Anchor::corner(Point::new(151.0, 150.0)), Anchor::corner(Point::new(300.0, 300.0))], false));
+    d.insert(Some(l), 1, vectorcraft_doc::Node::path(outside, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([id, outside]);
+    s.anchors.insert(id, [(0, 0)].into());
+    let p = paint();
+    let c = ToolContext { isolation: Some(g), ..cx(&d, &s, &p) };
+    let press = Point::new(150.6, 150.0);
+    assert_eq!(hit_anchor(&c, press, c.point_tol()), None, "the anchor outside isolation does not take the press");
+    assert_eq!(hit_handle(&c, press, c.point_tol()), Some((id, 0, 0, true)));
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, press.x, press.y));
+    assert!(matches!(t.state, State::Handle { .. }), "the press takes the handle");
+}
+
 /// On an instance of a dynamic symbol, a Direct Selection click picks the object of the symbol's
 /// art under the pointer, which is then outlined; Alt and Shift, a static symbol and Group
 /// Selection pick the instance whole, as before.
