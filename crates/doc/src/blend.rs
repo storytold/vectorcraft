@@ -653,6 +653,40 @@ fn reverse_closed(sp: &mut SubPath) {
     sp.anchors.rotate_right(1);
 }
 
+/// Choose one direction for each entirely open key, so its contours keep their relative winding
+/// and one oriented stroke still fits them all. A picked end sets that key's direction.
+fn open_key_turns(a: &PathData, b: &PathData, la: Option<(usize, usize)>, lb: Option<(usize, usize)>) -> Option<(bool, bool)> {
+    if a.subpaths.iter().chain(&b.subpaths).any(|sp| sp.closed) {
+        return None;
+    }
+    let picked = |path: &PathData, at: Option<(usize, usize)>| {
+        let (subpath, anchor) = at?;
+        let sp = path.subpaths.get(subpath)?;
+        let last = sp.anchors.len().checked_sub(1)?;
+        (last > 0 && (anchor == 0 || anchor == last) && point_of(sp).is_none()).then_some(anchor == last)
+    };
+    let (pa, pb) = (picked(a, la), picked(b, lb));
+    let (mut ta, mut tb) = (pa.unwrap_or(false), pb.unwrap_or(false));
+    if pa.is_none() || pb.is_none() {
+        // For endpoint pairs the dot product compares the summed squared distances. It also
+        // distinguishes separated collinear paths whose ordinary distance sums tie.
+        let chord = |sp: &SubPath| match (sp.anchors.first(), sp.anchors.last()) {
+            (Some(start), Some(end)) => end.p - start.p,
+            _ => Vec2::ZERO,
+        };
+        let dot: f64 = a.subpaths.iter().zip(&b.subpaths).map(|(a, b)| chord(a).dot(chord(b))).sum();
+        let aligned_dot = if ta == tb { dot } else { -dot };
+        if aligned_dot < 0.0 {
+            if pb.is_some() {
+                ta = !ta;
+            } else {
+                tb = !tb;
+            }
+        }
+    }
+    Some((ta, tb))
+}
+
 /// How a key's subpaths were turned for its blend, so that its stroke's profiles, pen
 /// recordings and arrowheads turn with it: position `u` along the turned subpath is position
 /// `start + u` (`start - u` when `reversed`) along the key's own, wrapping round a closed one.
@@ -1065,10 +1099,12 @@ pub struct PathPair {
 
 impl PathPair {
     /// `starts`: the anchor of each path its blend starts from (the Blend tool's clicks), counted
-    /// through its subpaths in order; the subpath holding it starts there. Subpaths with neither
-    /// start, when closed, start where they twist least.
+    /// through its subpaths in order. A closed subpath with no picked start starts where it
+    /// twists least. Between entirely open keys, a picked end sets its key's direction and the
+    /// other key matches it unless its end was picked too. Each turned key reverses as a whole.
     pub fn new(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>)) -> Self {
         let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
+        let open_turns = open_key_turns(a, b, la, lb);
         let n = a.subpaths.len().max(b.subpaths.len());
         let ca = a.bounds().map(|r| r.center()).unwrap_or_default();
         let cb = b.bounds().map(|r| r.center()).unwrap_or_default();
@@ -1088,13 +1124,24 @@ impl PathPair {
             let (mut oa, mut ob) = (Orient::of(&sa), Orient::of(&sb));
             let (ka, kb) = (la.filter(|l| l.0 == i).map(|l| l.1), lb.filter(|l| l.0 == i).map(|l| l.1));
             let explicit = ka.is_some() || kb.is_some();
-            if let Some(s) = ka {
-                oa.start_at(&sa, s);
-                start_at(&mut sa, s);
-            }
-            if let Some(s) = kb {
-                ob.start_at(&sb, s);
-                start_at(&mut sb, s);
+            if let Some((ta, tb)) = open_turns {
+                if ta {
+                    oa.reverse();
+                    sa.reverse();
+                }
+                if tb {
+                    ob.reverse();
+                    sb.reverse();
+                }
+            } else {
+                if let Some(s) = ka {
+                    oa.start_at(&sa, s);
+                    start_at(&mut sa, s);
+                }
+                if let Some(s) = kb {
+                    ob.start_at(&sb, s);
+                    start_at(&mut sb, s);
+                }
             }
             // A closed subpath paired with an open one: the open one becomes a closed path that runs
             // along it and back, so every step keeps its closing segment and the closed one starts
@@ -2639,10 +2686,120 @@ mod tests {
         // Starting `b` at its anchor 2 (its first corner again) pairs like corners.
         let r = PathPair::new(&a, &b, (Some(0), Some(2))).at(0.5).bounds().unwrap();
         assert!((r.width() - 10.0).abs() < 1e-6 && (r.height() - 10.0).abs() < 1e-6, "{r:?}");
-        // An open path clicked at its end runs the other way.
+        // Force the opposite pairing by picking the first key's start and the second key's end.
         let line = |x: f64| PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 10.0, 0.0)], false));
-        let m = PathPair::new(&line(0.0), &line(100.0), (None, Some(1))).at(0.5);
+        let m = PathPair::new(&line(0.0), &line(100.0), (Some(0), Some(1))).at(0.5);
         assert_eq!(m.subpaths[0].anchors[0].p, Point::new(55.0, 0.0));
+    }
+
+    /// Two wavy open lines that cross, the second drawn the other way (right to left), with
+    /// different anchor counts, as two Pencil strokes are.
+    fn crossing_waves() -> (PathData, PathData) {
+        let wave = |n: usize, sign: f64| -> Vec<Point> {
+            (0..=n)
+                .map(|i| {
+                    let x = 200.0 * i as f64 / n as f64;
+                    Point::new(x, 50.0 + sign * 30.0 * (x / 200.0 * std::f64::consts::TAU).sin())
+                })
+                .collect()
+        };
+        let a = wave(17, 1.0);
+        let mut b = wave(9, -1.0);
+        b.reverse();
+        (PathData::single(SubPath::polyline(&a, false)), PathData::single(SubPath::polyline(&b, false)))
+    }
+
+    #[test]
+    fn open_paths_drawn_opposite_ways_blend_end_to_end() {
+        let (a, b) = crossing_waves();
+        // Without clicks, each end blends to the nearer end of the other line: the step halfway
+        // spans the lines' width instead of folding up in the middle.
+        let mid = PathPair::new(&a, &b, (None, None)).at(0.5);
+        let r = mid.bounds().unwrap();
+        assert!(r.width() > 199.0, "{r:?}");
+        let first = mid.subpaths[0].anchors[0].p;
+        assert!(first.distance(Point::new(0.0, 50.0)) < 1e-6, "{first:?}");
+        // A click on an anchor in the middle of an open line leaves its direction to the blend.
+        let mid = PathPair::new(&a, &b, (Some(8), Some(4))).at(0.5);
+        assert!(mid.bounds().unwrap().width() > 199.0);
+        // Clicks on an end of each line still pair those ends, even when that twists: A's left
+        // end with B's right end.
+        let twisted = PathPair::new(&a, &b, (Some(0), Some(0))).at(0.5);
+        assert!(twisted.bounds().unwrap().width() < 50.0, "the clicked ends pair up");
+        // Clicking an end of only one line turns the other to match it.
+        let mid = PathPair::new(&a, &b, (Some(a.subpaths[0].anchors.len() - 1), None)).at(0.5);
+        let first = mid.subpaths[0].anchors[0].p;
+        assert!(first.distance(Point::new(200.0, 50.0)) < 1e-6, "{first:?}");
+        assert!(mid.bounds().unwrap().width() > 199.0);
+    }
+
+    #[test]
+    fn open_paths_along_one_line_drawn_opposite_ways_blend_end_to_end() {
+        // The ends are as far apart paired either way (110 + 90 = 100 + 100), yet B runs back.
+        let a = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false));
+        let b = PathData::single(SubPath::polyline(&[Point::new(110.0, 0.0), Point::new(100.0, 0.0)], false));
+        let mid = PathPair::new(&a, &b, (None, None)).at(0.5);
+        let r = mid.bounds().unwrap();
+        assert!((r.width() - 10.0).abs() < 1e-9, "the step halfway keeps its length: {r:?}");
+        assert_eq!(mid.subpaths[0].anchors[0].p, Point::new(50.0, 0.0));
+    }
+
+    #[test]
+    fn turning_open_subpaths_keeps_a_filled_paths_holes() {
+        // Two open triangles each, closed only by their fill: A's both run one way (no hole
+        // under nonzero), B's inner one runs back (a hole).
+        let tri = |c: Point, s: f64, back: bool| {
+            let mut pts = vec![c + Vec2::new(-s, s), c + Vec2::new(s, s), c + Vec2::new(0.0, -s)];
+            if back {
+                pts.reverse();
+            }
+            SubPath::polyline(&pts, false)
+        };
+        let a = PathData::new(vec![tri(Point::new(50.0, 50.0), 40.0, false), tri(Point::new(50.0, 50.0), 10.0, false)]);
+        let b = PathData::new(vec![tri(Point::new(250.0, 50.0), 40.0, false), tri(Point::new(250.0, 50.0), 10.0, true)]);
+        let near_b = PathPair::new(&a, &b, (None, None)).at(1.0);
+        for (got, want) in near_b.subpaths.iter().zip(&b.subpaths) {
+            assert!(got.area() * want.area() > 0.0, "each subpath keeps B's winding");
+        }
+        // Pick B's last anchor on its inner contour. Both contours must reverse together.
+        let explicit = PathPair::new(&a, &b, (Some(0), Some(5))).at(1.0);
+        for (got, want) in explicit.subpaths.iter().zip(&b.subpaths) {
+            assert!(got.area() * want.area() < 0.0, "both contours reverse to keep B's hole");
+        }
+        assert_eq!(explicit.subpaths[1].anchors[0].p, b.subpaths[1].anchors[2].p);
+    }
+
+    #[test]
+    fn a_turned_key_turns_its_arrowheads_and_width_profile() {
+        let stroked = |start: Option<crate::appearance::Arrowhead>, end, profile| {
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+            if let Some(s) = ap.stroke_mut() {
+                (s.start_arrow, s.end_arrow, s.arrow_scale, s.profile) = (start, end, (50.0, 150.0), profile);
+            }
+            ap
+        };
+        let (a, b) = crossing_waves();
+        let two_contours = |mut waves: PathData, left: f64, right: f64| {
+            waves.subpaths.push(SubPath::polyline(&[Point::new(left, 120.0), Point::new(right, 120.0)], false));
+            waves
+        };
+        let (a, b) = (two_contours(a, 0.0, 200.0), two_contours(b, 200.0, 0.0));
+        let b_later_end = b.subpaths[0].anchors.len() + 1;
+        let line = |p: PathData, ap: Appearance| Node::path(NodeId(1), p, ap);
+        // B, drawn right to left, has its end arrowhead and its thin end on the left.
+        let taper = WidthProfile { points: vec![(0.0, 1.0, 0.5), (1.0, 0.0, 0.0)] };
+        let a = line(a, stroked(None, None, None));
+        let b = line(b, stroked(None, Some(crate::appearance::Arrowhead::Triangle), Some(taper)));
+        // Near B the steps run left to right, like A: the arrowhead and the thin end stay left.
+        let step = Lerp::new(&a, &b, (Some(0), Some(b_later_end))).at(1.0);
+        let s = step.appearance.stroke().unwrap();
+        assert_eq!((s.start_arrow.as_ref(), s.end_arrow.as_ref()), (Some(&crate::appearance::Arrowhead::Triangle), None));
+        assert_eq!(s.arrow_scale, (150.0, 50.0));
+        let p = s.profile.as_ref().unwrap();
+        assert!(p.at(0.0).0 < 1e-9 && (p.at(1.0).0 - 0.5).abs() < 1e-9 && (p.at(1.0).1 - 1.0).abs() < 1e-9, "{p:?}");
+        // Keys drawn the same way are left as they are.
+        let same = Lerp::new(&b, &b, (None, None)).at(1.0);
+        assert_eq!(same.appearance.stroke().unwrap().end_arrow.as_ref(), Some(&crate::appearance::Arrowhead::Triangle));
     }
 
     /// A square blended to a straight line: every step keeps its closing segment, whichever key
@@ -3760,14 +3917,18 @@ mod tests {
         let s = stroke(&blend.at(1.0));
         assert_eq!(s.profile.as_ref().map(|p| p.at(1.0)), Some((0.0, 1.0)), "{:?}", s.profile);
         assert_eq!((s.start_arrow, s.end_arrow, s.arrow_scale), (None, Some(Arrowhead::Triangle), (100.0, 200.0)));
-        // A key whose other subpaths keep their direction keeps its one stroke as it is.
+        // Open contours turn together, including their shared stroke recording.
         let two = |x: f64| {
             let sub = |y: f64| SubPath::polyline(&[Point::new(x, y), Point::new(x + 10.0, y)], false);
             PathData::new(vec![sub(0.0), sub(20.0)])
         };
         let ramps = keyed(two(100.0), &|s| s.pressure = Some(PressureProfile { points: vec![(0.0, 1.0), (1.0, 0.0)] }));
-        let s = stroke(&Lerp::new(&keyed(two(0.0), &|_| {}), &ramps, (None, Some(1))).at(1.0));
-        assert!((pressure(&s, 0.0) - 1.0).abs() < 1e-9, "{:?}", s.pressure);
+        let step = Lerp::new(&keyed(two(0.0), &|_| {}), &ramps, (None, Some(1))).at(1.0);
+        let paths = &step.path_data().unwrap().subpaths;
+        assert_eq!(paths[0].anchors[0].p, Point::new(110.0, 0.0));
+        assert_eq!(paths[1].anchors[0].p, Point::new(110.0, 20.0));
+        let s = stroke(&step);
+        assert!(pressure(&s, 0.0).abs() < 1e-9 && (pressure(&s, 1.0) - 1.0).abs() < 1e-9, "{:?}", s.pressure);
         // A closed key started half way round starts its recordings there too, keeping the step
         // where its own start was and the whole turn its rotation makes.
         let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
