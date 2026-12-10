@@ -819,17 +819,51 @@ fn split_cfg_attributes(text: &str) -> Vec<(usize, usize, String)> {
         let start = from + i;
         // Start after the attribute's opening bracket, which is the second character for an outer
         // #[cfg( and the third for an inner #![cfg(.
+        let scan_from = start + text[start..].find('[').map_or(1, |k| k + 1);
+        let mut end = scan_from;
         let mut depth = 0usize;
-        let mut end = start + text[start..].find('[').map_or(1, |k| k + 1);
-        for (k, ch) in text[end..].char_indices() {
-            if ch == '[' {
+        let bytes = text.as_bytes();
+        let mut i = scan_from;
+        while i < bytes.len() {
+            let two = &bytes[i..(i + 2).min(bytes.len())];
+            if two == b"//" {
+                // A line comment: skip to the end of the line.
+                i += bytes[i..].iter().position(|b| *b == b'\n').unwrap_or(bytes.len() - i);
+            } else if two == b"/*" {
+                // A block comment, which may nest.
+                let mut level = 1usize;
+                i += 2;
+                while i < bytes.len() && level > 0 {
+                    let t = &bytes[i..(i + 2).min(bytes.len())];
+                    if t == b"/*" {
+                        level += 1;
+                        i += 2;
+                    } else if t == b"*/" {
+                        level -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if bytes[i] == b'"' {
+                // A string literal: skip to its closing quote.
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            } else if bytes[i] == b'[' {
                 depth += 1;
-            } else if ch == ']' {
+                i += 1;
+            } else if bytes[i] == b']' {
                 if depth == 0 {
-                    end = start + 2 + k;
+                    end = i;
                     break;
                 }
                 depth -= 1;
+                i += 1;
+            } else {
+                i += 1;
             }
         }
         let seg = &text[start..=end.min(text.len() - 1)];
@@ -1195,6 +1229,18 @@ mod tests {
         let inside = lines_inside_split_cfg("src/\u{fc}n\u{ef}.rs", quoted, &|_| Some(outer_source.to_owned()), &|_| Some(outer_source.to_owned()));
         assert_eq!(inside.len(), 2);
         assert!(touches_fonts(&["src/\u{fc}n\u{ef}.rs".to_owned()], &inside));
+    }
+
+    #[test]
+    fn a_bracket_in_a_comment_does_not_end_a_split_feature_gate() {
+        let source = "#![cfg(all( // ]\n    feature = \"web\",\n    target_os = \"linux\"\n))]\nfn b() {}\n";
+        assert_eq!(split_cfg_attributes(source).iter().map(|(s, e, _)| (*s, *e)).collect::<Vec<_>>(), [(1, 4)]);
+        let block = "#[cfg(all( /* ] */\n    feature = \"web\",\n    target_os = \"linux\"\n))]\nfn b() {}\n";
+        assert_eq!(split_cfg_attributes(block).iter().map(|(s, e, _)| (*s, *e)).collect::<Vec<_>>(), [(1, 4)]);
+        let patch = "+++ b/src/x.rs\n@@ -3 +3 @@\n-    target_os = \"linux\"\n+    target_os = \"windows\"\n";
+        let inside = lines_inside_split_cfg("src/x.rs", patch, &|_| Some(source.to_owned()), &|_| Some(source.to_owned()));
+        assert_eq!(inside.len(), 2);
+        assert!(touches_fonts(&["src/x.rs".to_owned()], &inside));
     }
 
     #[test]
