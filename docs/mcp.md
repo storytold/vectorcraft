@@ -11587,8 +11587,8 @@ decides whether Alt reaches the in-window menu bar. On, Alt pressed and released
 the standard Windows menu keys ([About Menus](https://learn.microsoft.com/en-us/windows/win32/menurc/about-menus)). Off,
 neither does: F10 still gives the menu bar the keyboard, a letter then opens its menu, a click still opens a menu, and a
 shortcut bound to Alt with a letter still runs its command; the menus then underline their letters only while the menu
-bar has the keyboard. macOS has the system menu bar, which Alt (Option) does not reach, so the Preferences dialog does not
-list the setting there. A value that is not a boolean is an error.
+bar has the keyboard. The macOS desktop app uses the system menu bar, which Alt (Option) does not reach, and its
+Preferences dialog does not list the setting; the web build lists it on every system. A value that is not a boolean is an error.
 
 With Preferences › Devices › Enable Touch Gestures on, a two-finger tap on the canvas undoes and a three-finger tap
 redoes. In the Touch workspace a two-finger tap runs `tool.toggleTouchMode` (Switch Selection and Drawing Modes, `{}`,
