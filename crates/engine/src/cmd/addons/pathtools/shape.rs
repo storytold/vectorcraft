@@ -6,7 +6,7 @@
 use craft_geom::{Affine, FillRule, PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind, Scaling};
-use vectorcraft_pathops::addons::pathtools::shapes::{ParametricShape, ShapeKind, recognise};
+use vectorcraft_pathops::addons::pathtools::shapes::{ParametricShape, ShapeKind, recognise_with_order};
 use vectorcraft_render::effects;
 use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read, stored, to_json};
 
@@ -152,6 +152,10 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let (was, now) = (old.path(), shape.path());
         let stays = |(si, ai): (usize, usize)| {
             let (Some(was), Some(now)) = (&was, &now) else { return false };
+            // A slice of a single contour starts at its center, regardless of its boundary count.
+            if (si, ai) == (0, 0) && old.kind == shape.kind && old.sliced() && shape.sliced() && old.kind != ShapeKind::Ring {
+                return true;
+            }
             old.kind == shape.kind
                 && (!old.kind.counted() || old.count == shape.count)
                 && ((!old.sliced() && !shape.sliced()) || (old.slice_start == shape.slice_start && old.slice_end == shape.slice_end))
@@ -196,9 +200,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     for id in roots {
         let Some(n) = d.node(id).filter(|n| d.is_editable(id) && read(n).is_none()) else { continue };
         if let NodeKind::Path { path, guide: false, clipping: false, .. } = &n.kind
-            && let Some(shape) = recognise(path)
+            && let Some((shape, order)) = recognise_with_order(path)
         {
-            found.push((id, shape, outline(&shape, C)?));
+            found.push((id, shape, outline(&shape, C)?, order));
         }
     }
     if found.is_empty() {
@@ -206,7 +210,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids: Vec<u64> = found.iter().map(|(id, ..)| id.0).collect();
     s.edit(CONVERT, |d, sel| {
-        for (id, shape, path) in found {
+        for (id, shape, path, order) in found {
+            // The outline's anchor `i` stands where the path's anchor `order[i]` stood.
+            let same = path.subpaths.len() == 1 && path.subpaths.first().is_some_and(|sp| sp.anchors.len() == order.len());
+            sel.renumber_key_anchor(id, |(si, ai)| (same && si == 0).then(|| order.iter().position(|&old| old == ai).map(|i| (0, i))).flatten());
             shape_node(d.node_mut(id).ok_or(EngineError::NoNode(id))?, &shape, path);
             sel.anchors.remove(&id);
             sel.segments.remove(&id);

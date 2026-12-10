@@ -1590,12 +1590,13 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
     let (ids, before, after) = edit_paths(s, &roots, "Simplify", |path, anchors, segments, key| {
         let Some(picked) = selected_segments(path, anchors, segments).filter(|_| !whole) else {
-            let np = po::simplify_with(path, &opts);
-            let key = key.and_then(|r| refitted_key(path, &np, r));
-            return (np, None, key);
+            let Some(key) = key else { return (po::simplify_with(path, &opts), None, None) };
+            let fit = po::simplify_with_origin(path, &opts);
+            let key = po::refitted_key_anchor(path, &fit, key);
+            return (fit.path, None, key);
         };
         let part = po::simplify_part(path, &picked, &opts);
-        refitted_part(part, anchors, segments, key)
+        refitted_part(path, part, anchors, segments, key)
     })?;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "before": before, "after": after });
     if let Some(l) = level {
@@ -1604,21 +1605,11 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Where anchor `(si, ai)` of `old` is in `new` after a whole-path refit: unchanged indices,
-/// corresponding open ends, and exact points matched in order by [`po::refitted_anchors`].
-/// Returns `None` if the subpath counts differ or no such anchor exists.
-pub(in crate::cmd) fn refitted_key(old: &PathData, new: &PathData, (si, ai): AnchorRef) -> Option<AnchorRef> {
-    if old.subpaths.len() != new.subpaths.len() {
-        return None;
-    }
-    let (was, now) = (old.subpaths.get(si)?, new.subpaths.get(si)?);
-    po::refitted_anchors(was, now).get(ai).copied().flatten().map(|i| (si, i))
-}
-
 /// A path with only the runs of `part` refitted, and what stays direct-selected: the anchors it had
 /// selected that are still there, and the refitted runs (their anchors, and their segments when
 /// segments were selected), and where the key anchor `key` went (`None` when it is gone).
 fn refitted_part(
+    original: &PathData,
     part: po::SimplifiedPart,
     anchors: Option<&BTreeSet<AnchorRef>>,
     segments: Option<&BTreeSet<SegmentRef>>,
@@ -1630,7 +1621,7 @@ fn refitted_part(
         kept.extend([(si, i), (si, (i + 1) % m)]);
     }
     let segs = segments.map(|_| part.segments.clone());
-    let key = key.and_then(|r| part.anchors.get(&r).copied());
+    let key = key.and_then(|r| po::refitted_key_anchor_where(original, &part, r, |mapped| kept.contains(&mapped)));
     (part.path, Some((kept, segs)), key)
 }
 
@@ -1646,11 +1637,12 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = checked_ids_or_selection(s, p, C)?;
     let (ids, before, after) = edit_paths(s, &roots, "Smooth", |path, anchors, segments, key| {
         let Some(picked) = selected_segments(path, anchors, segments).filter(|_| !given) else {
-            let np = po::smooth_level(path, level);
-            let key = key.and_then(|r| refitted_key(path, &np, r));
-            return (np, None, key);
+            let Some(key) = key else { return (po::smooth_level(path, level), None, None) };
+            let fit = po::smooth_level_with_origin(path, level);
+            let key = po::refitted_key_anchor(path, &fit, key);
+            return (fit.path, None, key);
         };
-        refitted_part(po::simplify_part(path, &picked, &po::smooth_options(path, level)), anchors, segments, key)
+        refitted_part(path, po::simplify_part(path, &picked, &po::smooth_options(path, level)), anchors, segments, key)
     })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "before": before, "after": after, "level": level }))
 }

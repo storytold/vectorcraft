@@ -335,6 +335,161 @@ fn simplify_of_a_whole_path_keeps_the_key_anchor_on_a_surviving_corner() {
 }
 
 #[test]
+fn simplify_moves_the_key_from_a_removed_coincident_anchor_to_the_survivor() {
+    let mut s = session();
+    let id = keyed(&mut s, "M0 0 L10 0 L20 0 L10 0 L10 20", json!([[0, 1], [0, 3]]), [0, 1]);
+    s.execute("object.path.simplify", &json!({"tolerance": 1, "straightLines": true, "wholePaths": true})).unwrap();
+    assert_eq!(pts(&s, id), [(0.0, 0.0), (20.0, 0.0), (10.0, 0.0), (10.0, 20.0)]);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 2))), Some((10.0, 0.0))));
+}
+
+#[test]
+fn simplify_curve_fitting_keeps_the_key_on_the_surviving_corner_after_a_collapsed_span() {
+    for anchor in [2, 1] {
+        let mut s = session();
+        let id = keyed(&mut s, "M0 0 L0 10 L1e-13 10 L1e-13 20", json!([[0, 1], [0, 2]]), [0, anchor]);
+        s.execute("object.path.simplify", &json!({"wholePaths": true})).unwrap();
+        assert_eq!(pts(&s, id), [(0.0, 0.0), (1e-13, 10.0), (1e-13, 20.0)]);
+        let expected = if anchor == 2 { Some((id, (0, 1))) } else { None };
+        assert_eq!(key_anchor(&s), expected);
+        let st = s.doc().unwrap();
+        let at = st.selection.key_anchor_point(&st.doc).map(|p| (p.x, p.y));
+        assert_eq!(at, expected.map(|_| (1e-13, 10.0)));
+    }
+}
+
+#[test]
+fn simplify_curve_fitting_keeps_the_key_on_the_surviving_corner_after_two_collapsed_spans() {
+    for anchor in [3, 2, 1] {
+        let mut s = session();
+        let d = "M0 0 L0 10 L1e-13 10 C1e-13 10.0000000000011 1e-13 10.0000000000011 1e-13 10 L1e-13 20";
+        let id = keyed(&mut s, d, json!([[0, 1], [0, 2], [0, 3]]), [0, anchor]);
+        s.execute("object.path.simplify", &json!({"wholePaths": true})).unwrap();
+        assert_eq!(pts(&s, id), [(0.0, 0.0), (1e-13, 10.0), (1e-13, 20.0)]);
+        let expected = if anchor == 2 || anchor == 3 { Some((id, (0, 1))) } else { None };
+        assert_eq!(key_anchor(&s), expected);
+        let st = s.doc().unwrap();
+        let at = st.selection.key_anchor_point(&st.doc).map(|p| (p.x, p.y));
+        assert_eq!(at, expected.map(|_| (1e-13, 10.0)));
+    }
+}
+
+#[test]
+fn simplify_keeps_either_coincident_key_at_a_collapsed_closed_seam() {
+    for anchor in [0, 1] {
+        let mut s = session();
+        let id = keyed(&mut s, "M0 0 L0 0 L100 0 L100 100 L0 100 Z", json!([[0, 0], [0, 1]]), [0, anchor]);
+        s.execute("object.path.simplify", &json!({"wholePaths": true})).unwrap();
+        assert_eq!(pts(&s, id), [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+        assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 0))), Some((0.0, 0.0))));
+    }
+}
+
+#[test]
+fn simplify_selected_run_keeps_the_key_on_the_surviving_corner_after_a_collapsed_span() {
+    for anchor in [2, 3] {
+        let mut s = session();
+        let id = keyed(&mut s, "M-10 0 L0 0 L0 10 L1e-13 10 L1e-13 20 L10 20", json!([[0, 1], [0, 2], [0, 3], [0, 4]]), [0, anchor]);
+        s.execute("object.path.simplify", &json!({})).unwrap();
+        assert_eq!(pts(&s, id), [(-10.0, 0.0), (0.0, 0.0), (1e-13, 10.0), (1e-13, 20.0), (10.0, 20.0)]);
+        let expected = if anchor == 3 { Some((id, (0, 2))) } else { None };
+        assert_eq!(key_anchor(&s), expected);
+        let st = s.doc().unwrap();
+        let at = st.selection.key_anchor_point(&st.doc).map(|p| (p.x, p.y));
+        assert_eq!(at, expected.map(|_| (1e-13, 10.0)));
+    }
+}
+
+#[test]
+fn simplify_curve_fitting_keeps_either_coincident_start_key() {
+    for anchor in [0, 1] {
+        let mut s = session();
+        let id = keyed(&mut s, "M0 0 L0 0 L0 50 L0 100", json!([[0, 0], [0, 1]]), [0, anchor]);
+        s.execute("object.path.simplify", &json!({"tolerance": 1, "straightLines": false, "wholePaths": true})).unwrap();
+        assert_eq!(pts(&s, id), [(0.0, 0.0), (0.0, 100.0)]);
+        let expected = Some((id, (0, 0)));
+        assert_eq!(key_anchor(&s), expected);
+    }
+}
+
+#[test]
+fn simplify_curve_fitting_keeps_either_coincident_end_key() {
+    for (d, last) in [("M0 0 L50 0 L100 0 L100 0", (100.0, 0.0)), ("M0 0 L0 50 L0 100 L0 100", (0.0, 100.0))] {
+        for anchor in [2, 3] {
+            let mut s = session();
+            let id = keyed(&mut s, d, json!([[0, 2], [0, 3]]), [0, anchor]);
+            s.execute("object.path.simplify", &json!({"tolerance": 1, "straightLines": false, "wholePaths": true})).unwrap();
+            assert_eq!(pts(&s, id), [(0.0, 0.0), last]);
+            let expected = (Some((id, (0, 1))), Some(last));
+            assert_eq!((key_anchor(&s), key_at(&s)), expected);
+        }
+    }
+}
+
+#[test]
+fn simplify_selected_run_keeps_either_coincident_end_key() {
+    for anchor in [3, 4] {
+        let mut s = session();
+        let id = keyed(&mut s, "M-50 -50 L0 0 L0 50 L0 100 L0 100", json!([[0, 1], [0, 2], [0, 3], [0, 4]]), [0, anchor]);
+        s.execute("object.path.simplify", &json!({"tolerance": 1, "straightLines": false})).unwrap();
+        assert_eq!(pts(&s, id), [(-50.0, -50.0), (0.0, 0.0), (0.0, 100.0)]);
+        let expected = (Some((id, (0, 2))), Some((0.0, 100.0)));
+        assert_eq!((key_anchor(&s), key_at(&s)), expected);
+    }
+}
+
+#[test]
+fn simplify_selected_run_before_an_unselected_segment_keeps_either_coincident_end_key() {
+    for anchor in [2, 3] {
+        let mut s = session();
+        let id = keyed(&mut s, "M0 0 L0 50 L0 100 L0 100 L50 100", json!([[0, 0], [0, 1], [0, 2], [0, 3]]), [0, anchor]);
+        s.execute("object.path.simplify", &json!({"tolerance": 1, "straightLines": false})).unwrap();
+        assert_eq!(pts(&s, id), [(0.0, 0.0), (0.0, 100.0), (50.0, 100.0)]);
+        let expected = (Some((id, (0, 1))), Some((0.0, 100.0)));
+        assert_eq!((key_anchor(&s), key_at(&s)), expected);
+    }
+}
+
+#[test]
+fn simplify_keeps_the_key_on_the_surviving_coincident_corner() {
+    let mut s = session();
+    let id = keyed(&mut s, "M0 0 L10 0 L20 0 L10 0 L10 20", json!([[0, 1], [0, 3]]), [0, 3]);
+    s.execute("object.path.simplify", &json!({"tolerance": 1, "straightLines": true, "wholePaths": true})).unwrap();
+    assert_eq!(pts(&s, id), [(0.0, 0.0), (20.0, 0.0), (10.0, 0.0), (10.0, 20.0)]);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 2))), Some((10.0, 0.0))));
+}
+
+#[test]
+fn smooth_keeps_the_key_on_the_surviving_coincident_turn() {
+    for surviving in [false, true] {
+        let mut s = session();
+        let id = keyed(&mut s, "M0 0 L10 0 L20 0 L10 0 L20 0", json!([[0, 1], [0, 3]]), [0, if surviving { 3 } else { 1 }]);
+        s.execute("object.path.smooth", &json!({"ids": [id.0], "level": 50})).unwrap();
+        let expected = (Some((id, (0, 2))), Some((10.0, 0.0)));
+        assert_eq!((key_anchor(&s), key_at(&s)), expected);
+    }
+}
+
+#[test]
+fn simplify_keeps_the_key_on_the_restored_closed_path_start() {
+    let mut s = session();
+    let id = keyed(&mut s, "M50 0 L75 0 L100 0 L100 100 L0 100 L0 0 L25 0 Z", json!([[0, 0], [0, 2]]), [0, 0]);
+    s.execute("object.path.simplify", &json!({"tolerance": 1, "straightLines": true, "wholePaths": true})).unwrap();
+    assert_eq!(pts(&s, id), [(50.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)]);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 0))), Some((50.0, 0.0))));
+}
+
+#[test]
+fn simplify_selected_run_keeps_the_key_on_the_restored_closed_path_start() {
+    let mut s = session();
+    let selected = json!([[0, 5], [0, 6], [0, 0], [0, 1], [0, 2]]);
+    let id = keyed(&mut s, "M50 0 L75 0 L100 0 L100 100 L0 100 L0 0 L25 0 Z", selected, [0, 0]);
+    s.execute("object.path.simplify", &json!({"tolerance": 1, "straightLines": true})).unwrap();
+    assert_eq!(pts(&s, id), [(50.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)]);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 0))), Some((50.0, 0.0))));
+}
+
+#[test]
 fn simplify_keeps_the_key_on_a_corner_across_a_closed_paths_start() {
     for whole in [false, true] {
         let mut s = session();
@@ -364,6 +519,31 @@ fn simplify_of_selected_segments_keeps_the_key_anchor_on_its_point() {
     let r = s.execute("object.path.simplify", &json!({"tolerance": 1})).unwrap();
     assert_eq!(r["after"], json!(7), "{r}");
     assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 5))), Some((90.0, 0.0))));
+}
+
+#[test]
+fn simplify_selected_segments_keeps_the_key_on_an_interior_corner() {
+    let mut s = session();
+    let id = keyed(&mut s, "M0 0 L10 0 L20 0 L20 10 L20 20 L30 20 L40 20", json!([[0, 0], [0, 1], [0, 2], [0, 3], [0, 4]]), [0, 2]);
+    s.execute("object.path.simplify", &json!({"tolerance": 1, "straightLines": true})).unwrap();
+    assert_eq!(pts(&s, id), [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (30.0, 20.0), (40.0, 20.0)]);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 1))), Some((20.0, 0.0))));
+    let selected = s.doc().unwrap().selection.anchors.get(&id).unwrap();
+    assert_eq!(selected.iter().copied().collect::<Vec<_>>(), [(0, 0), (0, 1), (0, 2)]);
+}
+
+#[test]
+fn simplify_selected_segments_moves_a_removed_key_to_the_selected_coincident_survivor() {
+    let mut s = session();
+    let id = keyed(&mut s, "M10 0 L-10 -10 L0 0 L10 0 L20 0 L10 0 L10 20", json!([[0, 2], [0, 3], [0, 4], [0, 5]]), [0, 3]);
+    // The selected run spans anchors 2 through 5 and removes anchor 3 between 2 and 4.
+    // Its endpoint survives at the key's point, which also belongs to unselected anchor 0.
+    s.execute("object.path.simplify", &json!({"tolerance": 1, "straightLines": true})).unwrap();
+    assert_eq!(pts(&s, id), [(10.0, 0.0), (-10.0, -10.0), (0.0, 0.0), (20.0, 0.0), (10.0, 0.0), (10.0, 20.0)]);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 4))), Some((10.0, 0.0))));
+    let selected = s.doc().unwrap().selection.anchors.get(&id).unwrap();
+    assert!(selected.contains(&(0, 4)));
+    assert!(!selected.contains(&(0, 0)));
 }
 
 #[test]
@@ -462,6 +642,18 @@ fn merge_edge_keeps_keys_on_untouched_subpaths_on_each_side() {
         assert_eq!(before.subpaths.get(1), after.subpaths.get(1));
         assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (1, 1))), at));
     }
+}
+
+#[test]
+fn merge_edge_keeps_the_key_on_the_opposite_edge() {
+    let mut s = session();
+    let a = keyed(&mut s, "M100 100 L150 104 L200 100 L200 50 L100 50 Z", json!([[0, 3], [0, 4]]), [0, 3]);
+    let b = path(&mut s, "M200 100 L125 100 L100 100 L100 150 L200 150 Z");
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 3], [0, 4]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": a.0, "anchor": [0, 3]})).unwrap();
+    let r = s.execute("addon.pathtools.mergeEdge", &json!({"a": a.0, "b": b.0, "at": [125, 100]})).unwrap();
+    assert_eq!(r["made"], json!("edge"));
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((a, (0, 4))), Some((200.0, 50.0))));
 }
 
 #[test]
@@ -587,6 +779,43 @@ fn the_smooth_tool_keeps_the_key_on_the_last_of_coincident_open_ends() {
 }
 
 #[test]
+fn the_smooth_tool_moves_either_coincident_key_to_the_survivor() {
+    for surviving in [false, true] {
+        let mut s = session();
+        let zigzag = std::iter::once("M100 200".to_string())
+            .chain((1..=40).map(|i| format!("L{} {}", 100 + i * 5, if i % 2 == 0 { 200 } else { 205 })))
+            .chain(["L400 300 L200 200 L200 100".to_string()])
+            .collect::<Vec<_>>()
+            .join(" ");
+        let id = keyed(&mut s, &zigzag, json!([[0, 20], [0, 42]]), [0, if surviving { 42 } else { 20 }]);
+        let r = s.execute("path.smoothRegion", &json!({"points": [[150, 200], [200, 200], [250, 200]], "radius": 15})).unwrap();
+        assert!(r["after"].as_u64().unwrap() < r["before"].as_u64().unwrap(), "{r}");
+        let points = pts(&s, id);
+        let index = points.iter().position(|&p| p == (200.0, 200.0)).unwrap();
+        assert_eq!(points.iter().filter(|&&p| p == (200.0, 200.0)).count(), 1);
+        assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, index))), Some((200.0, 200.0))));
+    }
+}
+
+#[test]
+fn the_smooth_tool_keeps_the_key_on_the_restored_closed_path_start() {
+    let mut s = session();
+    let outline = std::iter::once("M200 200 L300 200".to_string())
+        .chain((1..=40).map(|i| format!("L{} {}", if i % 2 == 0 { 300 } else { 301 }, 200 + i * 5)))
+        .chain(["L100 400 L100 200 Z".to_string()])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let id = keyed(&mut s, &outline, json!([[0, 0], [0, 42]]), [0, 0]);
+    let start = pts(&s, id)[0];
+    // The top corners bound a straight run whose refit removes the midpoint at the start.
+    // The restart splits that line at its midpoint, and the right edge loses zigzag anchors.
+    let r = s.execute("path.smoothRegion", &json!({"points": [[90, 200], [310, 200], [310, 410]], "radius": 15})).unwrap();
+    assert!(r["after"].as_u64().unwrap() < r["before"].as_u64().unwrap(), "{r}");
+    assert_eq!(pts(&s, id)[0], start);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 0))), Some(start)));
+}
+
+#[test]
 fn the_smooth_tool_keeps_the_key_anchor_on_another_subpath() {
     let mut s = session();
     let zigzag = std::iter::once("M100 200".to_string())
@@ -678,6 +907,35 @@ fn parametric_shapes_preserve_keys_only_when_their_used_layout_stays() {
 }
 
 #[test]
+fn converting_a_shape_maps_the_key_through_reversed_anchor_order() {
+    let mut s = session();
+    let id = keyed(&mut s, "M90 90 L90 10 L10 10 L10 90 Z", json!([[0, 0], [0, 1]]), [0, 0]);
+    s.execute("addon.pathtools.shape.convert", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 3))), Some((90.0, 90.0))));
+}
+
+#[test]
+fn converting_a_shape_keeps_the_key_with_forward_anchor_order() {
+    let mut s = session();
+    let id = keyed(&mut s, "M90 90 L10 90 L10 10 L90 10 Z", json!([[0, 0], [0, 1]]), [0, 0]);
+    s.execute("addon.pathtools.shape.convert", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 0))), Some((90.0, 90.0))));
+}
+
+#[test]
+fn changing_a_slice_angle_keeps_the_key_on_its_center() {
+    let mut s = session();
+    let r = s.execute("addon.pathtools.shape.create", &json!({"kind": "rectangle", "center": [200, 150], "sliceStart": 0, "sliceEnd": 90})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 0]})).unwrap();
+    let before = pts(&s, id).len();
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceEnd": 200})).unwrap();
+    assert_ne!(pts(&s, id).len(), before);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 0))), Some((200.0, 150.0))));
+}
+
+#[test]
 fn whole_parametric_shapes_keep_keys_when_equal_slice_angles_change() {
     let mut s = session();
     let r = s.execute("addon.pathtools.shape.create", &json!({"kind": "rectangle", "center": [200, 150]})).unwrap();
@@ -755,6 +1013,24 @@ fn simplify_keeps_the_key_anchor_on_a_subpath_it_leaves_as_it_is() {
     let r = s.execute("object.path.simplify", &json!({"tolerance": 1})).unwrap();
     assert_eq!(r["after"], json!(5), "{r}");
     assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 2))), Some((50.0, 150.0))));
+}
+
+#[test]
+fn simplify_keeps_the_key_when_a_later_degenerate_subpath_drops() {
+    let mut s = session();
+    let id = keyed(&mut s, "M0 0 L50 0 L100 0 M200 200 L200 200", json!([[0, 0], [0, 2]]), [0, 2]);
+    s.execute("object.path.simplify", &json!({"tolerance": 1, "wholePaths": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths.len(), 1);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 1))), Some((100.0, 0.0))));
+}
+
+#[test]
+fn simplify_moves_the_key_past_an_earlier_dropped_subpath() {
+    let mut s = session();
+    let id = keyed(&mut s, "M200 200 L200 200 M0 0 L50 0 L100 0", json!([[1, 0], [1, 2]]), [1, 2]);
+    s.execute("object.path.simplify", &json!({"tolerance": 1, "wholePaths": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths.len(), 1);
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 1))), Some((100.0, 0.0))));
 }
 
 #[test]

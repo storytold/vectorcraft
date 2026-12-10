@@ -86,9 +86,12 @@ fn merge_edge(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|(id, old, new)| {
             let key = st.selection.key_anchor.filter(|(k, _)| *k == id).and_then(|(_, (si, ai))| match plan {
                 pt::MergePlan::Edge { a: sa, b: sb } => {
-                    // The stretch's subpath is replaced in place; other subpaths keep their indices.
-                    let subpath = if id == a { sa.subpath } else { sb.subpath };
-                    (si != subpath).then_some((si, ai))
+                    let stretch = if id == a { sa } else { sb };
+                    if si != stretch.subpath {
+                        Some((si, ai))
+                    } else {
+                        pt::merged_anchor(old.subpaths.get(si)?, new.subpaths.get(si)?, stretch, ai).map(|i| (si, i))
+                    }
                 }
                 pt::MergePlan::Ends { a: ea, b: eb } => match if id == a { ea } else { eb } {
                     pt::EndSide::Anchor { .. } => Some((si, ai)),
