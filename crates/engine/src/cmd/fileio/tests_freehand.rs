@@ -131,9 +131,13 @@ fn freehand_data_does_not_select_the_positional_pict_reader() {
             assert!(!vectorcraft_freehand::is_freehand(&pict));
             assert_eq!(super::detect("picture.bin", &pict).unwrap().id, "pict");
         }
-        let freehand = vectorcraft_freehand::synth::with_pict_header(&picture);
-        assert!(vectorcraft_metafile::is_pict(&freehand), "fixture exercises the ambiguous probe");
-        assert!(vectorcraft_freehand::read(&freehand, vectorcraft_freehand::Limits::default()).is_ok());
-        assert_eq!(super::detect("drawing.bin", &freehand).unwrap().id, "freehand");
+        for padding in [0, 32] {
+            let mut extended = picture.clone();
+            extended.resize(picture.len() + padding, 0);
+            let freehand = vectorcraft_freehand::synth::with_pict_header(&extended).expect("picture fits Data record");
+            assert!(vectorcraft_metafile::is_pict(&freehand), "fixture exercises the ambiguous probe");
+            assert!(vectorcraft_freehand::read(&freehand, vectorcraft_freehand::Limits::default()).is_ok());
+            assert_eq!(super::detect("drawing.bin", &freehand).unwrap().id, "freehand");
+        }
     }
 }

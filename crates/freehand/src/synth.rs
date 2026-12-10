@@ -775,17 +775,19 @@ pub fn demo() -> Vec<u8> {
 }
 
 /// A FreeHand 8 Data record whose opaque bytes match the positional PICT probe.
-pub fn with_pict_header(picture: &[u8]) -> Vec<u8> {
+/// Returns an error when the supplied picture cannot fit the record's 16-bit block count.
+pub fn with_pict_header(picture: &[u8]) -> Result<Vec<u8>, &'static str> {
+    // The picture starts at file offset 512, after the AGD header and Data length fields.
+    let picture_end = (512usize - 12 - 6).checked_add(picture.len()).ok_or("picture is too large for a Data record")?;
+    let blocks = u16::try_from(picture_end.max(512).div_ceil(4)).map_err(|_| "picture is too large for a Data record")?;
+    let size = u32::from(blocks) * 4;
     let mut data = Buf(Vec::new());
-    data.u16(128);
-    data.u32(512);
-    data.zeros(512);
-    // The AGD header is twelve bytes. The Data length fields take six more.
+    data.u16(blocks);
+    data.u32(size);
+    data.zeros(usize::from(blocks) * 4);
     let at: usize = 512 - 12;
-    if let Some(slot) = data.0.get_mut(at..at.saturating_add(picture.len())) {
-        slot.copy_from_slice(picture);
-    }
-    pack_at(&[("Data", data.0)], 0, 0, 8)
+    data.0[at..at + picture.len()].copy_from_slice(picture);
+    Ok(pack_at(&[("Data", data.0)], 0, 0, 8))
 }
 
 /// The same drawing as [`demo`], stored with the layout of FreeHand `version` (8, 9, 10 or 11).

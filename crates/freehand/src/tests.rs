@@ -1,5 +1,17 @@
 use super::*;
 
+#[test]
+fn pict_fixture_keeps_long_headers_and_aligns_the_document_tail() {
+    for len in [18, 19, 23] {
+        let picture = vec![0x7b; len];
+        let file = synth::with_pict_header(&picture).expect("picture fits");
+        assert_eq!(&file[512..512 + len], picture.as_slice());
+        assert!(read(&file, Limits::default()).is_ok(), "Data record and trailer stay aligned");
+    }
+    let too_large = vec![0; usize::from(u16::MAX) * 4];
+    assert!(synth::with_pict_header(&too_large).is_err());
+}
+
 // Exercise the same entry points with ordinary tests and cargo-fuzz.
 #[path = "../fuzz/fuzz_targets/read.rs"]
 mod fuzz_read;
