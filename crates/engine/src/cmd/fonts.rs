@@ -2400,9 +2400,12 @@ mod open_tests {
             );
             let style = BTreeSet::from([("Warning Style Control".into(), "Bold".into(), None)]);
             let warning = substitutions(&db, style, (written, drawn)).unwrap();
-            assert_eq!(warning, format!(
-                "font styles that aren't available {written} in the closest style: Warning Style Control Bold {drawn} in Warning Style Control Regular (pick a style the family has)"
-            ));
+            assert_eq!(
+                warning,
+                format!(
+                    "font styles that aren't available {written} in the closest style: Warning Style Control Bold {drawn} in Warning Style Control Regular (pick a style the family has)"
+                )
+            );
             let exact = BTreeSet::from([("Warning Style Control".into(), "Regular".into(), None)]);
             assert_eq!(substitutions(&db, exact, (written, drawn)), None);
         }
