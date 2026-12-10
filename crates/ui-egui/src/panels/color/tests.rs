@@ -137,6 +137,30 @@ fn the_mode_follows_the_colours_model() {
     assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders), "new art shows the mode picked last");
 }
 
+/// #11407: a spectrum pick (sRGB, no model values) on a selected object keeps the CMYK sliders the panel shows: the
+/// colour goes in as CMYK, so the sliders stay. In RGB sliders the same pick stays RGB.
+#[test]
+fn a_spectrum_pick_keeps_the_shown_cmyk_sliders() {
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 0, "m": 100, "y": 0, "k": 0}})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::CmykSliders;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders));
+    let spectrum = PickedColor::rgb(Srgba::rgb(0.2, 0.7, 0.3));
+    let tgt = target_now(&app);
+    let picked = picked_in(&app, shown_mode(&app), &spectrum);
+    choose(&mut app, &tgt, picked, Live::Released, false);
+    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Cmyk { .. })), "the pick goes in as CMYK");
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders), "the sliders stay CMYK");
+    // RGB sliders: the pick stays RGB.
+    app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    let tgt = target_now(&app);
+    let picked = picked_in(&app, shown_mode(&app), &spectrum);
+    choose(&mut app, &tgt, picked, Live::Released, false);
+    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Rgb { .. })), "RGB sliders keep RGB");
+}
+
 /// #1675: the mode picked last is kept with the UI state, which the app saves with its
 /// preferences. The old four-key `ui` table still reads, and a saved value that isn't a menu mode
 /// reads as none, with the rest of the state still loading.
