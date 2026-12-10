@@ -200,6 +200,9 @@ pub(super) fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     // grid already, the document and its undo history stay as they are.
     let d = &s.doc()?.doc;
     if ids.iter().all(|id| on_plane(d, &g, *id, plane)) && grid_kept(d, &g) {
+        if !ids.is_empty() {
+            crate::cmd::perspgrid::plane_positioning_used(s, plane)?;
+        }
         return Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "plane": plane.id() }));
     }
     s.edit("Attach to Active Plane", |d, _| {

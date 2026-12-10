@@ -115,10 +115,6 @@ pub struct GradientUi {
     /// A Location gesture's stop was lost in another edit's preview it joined and the selection was cleared: the stop
     /// selected when it began, selected again if that preview is canceled or undone.
     pub(crate) location_restore: Option<LocationRestore>,
-    /// Counts the stop popovers the slider's color requests opened. The slider is drawn under this number, so the
-    /// color popover the framework's editor opens with each request starts closed in the next pass and only the stop
-    /// popover stays.
-    pub(crate) slider_generation: u64,
 }
 
 /// The selection a Location gesture cleared in a joined preview, and the preview whose rollback restores it.
@@ -1458,18 +1454,14 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     let mut shared = selected;
     let midpoints = midpoint_selectable(app);
     let given = given_stops(g, app.ui.gradient_panel.previewed.as_ref());
-    let out = ui
-        .push_id(app.ui.gradient_panel.slider_generation, |ui| {
-            GradientEditor::new(tl!("Gradient"), Bind::given(given))
-                .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
-                .fields(false)
-                .midpoints(midpoints)
-                .sampler(&sampler)
-                .shared_selection(Bind::bound(&mut shared))
-                .drop_target::<PanelDrag>()
-                .show(ui)
-        })
-        .inner;
+    let out = GradientEditor::new(tl!("Gradient"), Bind::given(given))
+        .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
+        .fields(false)
+        .midpoints(midpoints)
+        .sampler(&sampler)
+        .shared_selection(Bind::bound(&mut shared))
+        .drop_target::<PanelDrag>()
+        .show(ui);
     let events = &out.edit.events;
     if !is_grad {
         // The slider shows the default gradient: an edit of it applies a gradient first.
@@ -1505,9 +1497,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         }
     }
     if let Some(request) = &out.color_requested {
-        // The editor also opens its own color popover on the request (with its fields off, it does so whether or not
-        // `color_popover` is set), and the panel does not apply that popover's colors: a new generation drops it.
-        app.ui.gradient_panel.slider_generation += 1;
+        // Without `color_popover` the editor opens no color popover of its own, so the stop popover is the only one.
         open_popover(app, request.index, request.rect.unwrap_or(out.edit.response.rect));
     }
     // A colour swatch dropped on the slider: a global or spot colour (or a tint of one) stays linked,

@@ -554,7 +554,8 @@ impl PerspectiveGrid {
     /// plane's axes with one scale for both, each axis turned so that right and down on the page
     /// stay right and down at that corner. The scale is the plane-space length of `b`'s longer side
     /// measured between its top-left and bottom-right corners, over that side's length on the page;
-    /// a box with no size keeps plane units. `None` when the plane cannot hold `b`: beyond the
+    /// a collapsed extent uses the other axis, and a box with no size keeps plane units. `None`
+    /// when the plane cannot hold `b`: beyond the
     /// horizon, or a scale that is not finite or not above 1e-12.
     pub fn keep_shape_homography(&self, plane: Plane, b: Rect) -> Option<Homography> {
         let h = self.homography(plane)?;
@@ -565,16 +566,15 @@ impl PerspectiveGrid {
         let sx = if h.apply(a + Vec2::new(1.0, 0.0))?.x < tl.x { -1.0 } else { 1.0 };
         let sy = if h.apply(a + Vec2::new(0.0, 1.0))?.y < tl.y { -1.0 } else { 1.0 };
         let (w, ht) = (b.width().abs(), b.height().abs());
+        let scale = |span: f64, length: f64| (length > 0.0).then(|| span.abs() / length).filter(|k| k.is_finite() && *k > 1e-12);
+        let (u, v) = (scale(c.x - a.x, w), scale(c.y - a.y, ht));
         let k = if w == 0.0 && ht == 0.0 {
             1.0
         } else if w >= ht {
-            (c.x - a.x).abs() / w
+            u.or(v)?
         } else {
-            (c.y - a.y).abs() / ht
+            v.or(u)?
         };
-        if !(k.is_finite() && k > 1e-12) {
-            return None;
-        }
         let m = Affine::new([sx * k, 0.0, 0.0, sy * k, a.x - sx * k * b.x0, a.y - sy * k * b.y0]);
         h.checked_then_after(&Homography::from_affine(m))
     }
@@ -1131,6 +1131,36 @@ mod tests {
                 assert!(m.apply(tl + Vec2::new(1.0, 0.0)).unwrap().x > tl.x, "{pl:?} {w}×{h}: right stays right");
                 assert!(m.apply(tl + Vec2::new(0.0, 1.0)).unwrap().y > tl.y, "{pl:?} {w}×{h}: down stays down");
             }
+        }
+    }
+
+    #[test]
+    fn keep_shape_homography_uses_the_other_axis_when_the_longer_sides_extent_collapses() {
+        for wide in [false, true] {
+            let mut g = grid(if wide { 3 } else { 2 });
+            let vanishing = if wide {
+                g.vp_vertical = [-2000.0, -300.0];
+                Point::new(g.vp_vertical[0], g.vp_vertical[1])
+            } else {
+                g.horizon = -300.0;
+                Point::new(g.vp_left, g.horizon)
+            };
+            let toward_origin = Point::new(g.origin[0], g.origin[1]) - vanishing;
+            let (a, b) = if wide { (0.9, 0.98) } else { (0.6, 0.8) };
+            let bounds = Rect::from_points(vanishing + toward_origin * a, vanishing + toward_origin * b);
+            assert_eq!(bounds.width() >= bounds.height(), wide);
+            let hi = g.homography(Plane::Left).unwrap().inverse().unwrap();
+            let first = Point::new(bounds.x0, bounds.y0);
+            let last = Point::new(bounds.x1, bounds.y1);
+            let delta = hi.apply(last).unwrap() - hi.apply(first).unwrap();
+            assert!((if wide { delta.x } else { delta.y }).abs() < 1e-9);
+            let map = g.keep_shape_homography(Plane::Left, bounds).expect("a visible rectangle has a nonzero plane extent");
+            assert!(map.apply(first).unwrap().distance(first) < 1e-9);
+            let q = hi.apply(map.apply(first).unwrap()).unwrap();
+            let right = hi.apply(map.apply(first + Vec2::new(1.0, 0.0)).unwrap()).unwrap() - q;
+            let down = hi.apply(map.apply(first + Vec2::new(0.0, 1.0)).unwrap()).unwrap() - q;
+            assert!(right.x.abs() > 1e-12 && down.y.abs() > 1e-12);
+            assert!((right.x.abs() - down.y.abs()).abs() < 1e-9);
         }
     }
 
