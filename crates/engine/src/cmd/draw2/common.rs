@@ -329,7 +329,11 @@ pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: imp
         }
     }
     if !within {
-        let message = if is_area { "An area text frame must stay within the canvas." } else { "type on a path keeps at least two anchors on its path, within the canvas" };
+        let message = if is_area {
+            "An area text frame must stay within the canvas."
+        } else {
+            "type on a path keeps at least two anchors on its path, within the canvas"
+        };
         return Err(EngineError::Other(format!("{message} (object {id})")));
     }
     if path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2) {
