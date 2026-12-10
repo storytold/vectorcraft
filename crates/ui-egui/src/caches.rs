@@ -39,6 +39,8 @@ pub struct CanvasCache {
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.
     pub reused: Option<f64>,
+    /// The frame shown before isolation mode last changed ([`canvas::IsolationFrame`]).
+    pub(crate) isolation_frame: Option<canvas::IsolationFrame>,
     /// Set in the web build, which has no render worker: while the view changes on a document whose
     /// last render took more than 8 ms, the canvas draws the frame shown reprojected and renders
     /// once the view has been still for [`canvas::STILL_SECS`].
