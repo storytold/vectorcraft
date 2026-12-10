@@ -370,7 +370,7 @@ impl ImageBlob {
         Ok(plates)
     }
 
-    /// The current thread's cached plates for this image, without decoding or replacing the cache.
+    /// `separated_cached` returns cached plates for this image without decoding or replacing the current thread's cache.
     pub fn separated_cached(&self) -> Option<Arc<Separated>> {
         if !self.is_separated() {
             return None;
