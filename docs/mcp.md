@@ -1967,7 +1967,7 @@ an embedded file (`vectorcraft-editing.vectorcraft`; files named `drawcraft-edit
 hash of the pages it was written with. `open_file` / `document.open` of such a PDF, `.ai` or `.ait` (no `pages` picked) restores the
 document exactly (`restored: true`); when another app changed the pages, or the data can't be read, the artwork is
 imported instead and the first warning says why. The native document, in an embedded file stream compressed with Flate, LZW or
-run-length and no decode parameters (as the PDF export writes it), may decode to more than the 256 MB other streams are held to: up to the size the embedded file declares (or 256 MB, if more), at most 2 GB (1 GB on the web), and up
+run-length and no decode parameters (as the PDF export writes it), may decode to more than the 256 MB that streams other than images are held to: up to the size the embedded file declares (or 256 MB, if more), at most 2 GB (1 GB on the web), and up
 to that most when it declares none (stored without compression, it is read whole); past that the artwork is
 imported with that warning, and a save of a larger document writes the PDF without it, with a setting note. Choosing a
 standard turns it off (PDF/A refuses it). Under automation
