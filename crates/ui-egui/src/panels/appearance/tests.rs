@@ -455,6 +455,68 @@ fn groups_show_a_contents_row_and_type_a_characters_row_in_their_slot() {
     assert!(top(&panel, "Fill:") < top(&panel, "Characters"));
 }
 
+#[test]
+fn the_characters_fill_chip_applies_a_swatch_to_the_text_or_active_range_and_undo_restores_it() {
+    use craft::ui::contract::Role;
+
+    fn runs(node: &Node) -> Vec<(&str, String, String, f64)> {
+        let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+        text.runs
+            .iter()
+            .map(|run| {
+                (run.text.as_str(), run.style.fill.color().unwrap().to_hex(), run.style.stroke.color().unwrap().to_hex(), run.style.stroke_width)
+            })
+            .collect()
+    }
+
+    for active_range in [false, true] {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+        let id = app.run("text.create", json!({"x": 0, "y": 60, "text": "AAA BBB"})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 7, "fill": "#6224ad", "stroke": "#20a46d", "strokeWidth": 2})).unwrap();
+        app.run("appearance.addFill", json!({})).unwrap();
+        let object_fill = node(&app).appearance.items.iter().rposition(AppearanceItem::is_fill).expect("the new object fill");
+        app.run("appearance.setItem", json!({"id": id, "index": object_fill, "color": "#ec8010"})).unwrap();
+        app.run("swatch.new", json!({"name": "Character blue", "color": "#2979ff"})).unwrap();
+        if active_range {
+            app.select_tool("type");
+            app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+            app.session.set_tool_option("select", &json!({"start": 4, "end": 7}));
+            assert_eq!(super::super::character::text_editing(&app), Some((NodeId(id.as_u64().unwrap()), 4, 7)));
+        }
+
+        let before = node(&app);
+        assert_eq!(runs(&before), [("AAA BBB", "#6224ad".into(), "#20a46d".into(), 2.0)]);
+        assert_eq!(before.appearance.items[object_fill].paint().color().unwrap().to_hex(), "#ec8010");
+        let steps = undo_steps(&app);
+        let mut panel = Panel::new(app, show);
+        assert!(panel.shows_role("Characters", Role::LINK));
+        assert!(panel.shows_role("Characters fill swatch", Role::COLOR_WELL));
+        assert!(panel.shows_role("Fill swatch", Role::COLOR_WELL));
+        assert!(!panel.shows("Character blue"));
+        if active_range {
+            panel.click("Characters fill swatch");
+        } else {
+            panel.double_click("Characters fill swatch");
+        }
+        panel.click("Character blue");
+
+        let mut app = panel.app();
+        let after = node(&app);
+        assert_eq!(after.appearance, before.appearance, "the object fill is unchanged");
+        let expected = if active_range {
+            vec![("AAA ", "#6224ad".into(), "#20a46d".into(), 2.0), ("BBB", "#2979ff".into(), "#20a46d".into(), 2.0)]
+        } else {
+            vec![("AAA BBB", "#2979ff".into(), "#20a46d".into(), 2.0)]
+        };
+        assert_eq!(runs(&after), expected);
+        assert_eq!(undo_steps(&app), steps + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(node(&app), before);
+    }
+}
+
 /// Add New Fill (button, menu or shortcut) with rows picked: the copy of the active row lands
 /// right above it and is then the only picked row.
 #[test]
@@ -1074,4 +1136,24 @@ fn an_effect_s_editor_sends_nothing_for_the_defaults_its_rows_fill_in() {
         craft::ui::patterns::form_dialogs::open_fields(&rows, &mut filled);
         assert_eq!(editor_edit(&e.id, &rows, &shown, &filled), (serde_json::Map::new(), None), "{}", e.id);
     }
+}
+
+/// A plug-in effect's parameter named `texturePath`, a texture effect's Load Texture… field, is the plug-in's: its
+/// editor lists it.
+#[test]
+fn a_plug_in_parameter_named_texture_path_has_an_editor_row() {
+    use vectorcraft_plugins::wat as tpl;
+    let params = r#"{"texturePath":{"type":"string","default":"x","label":"Path"},
+        "on":{"type":"bool","default":false,"label":"On"}}"#;
+    let src = tpl::module(&tpl::manifest("test.ui.pathkey", "effect", params), tpl::ECHO, "", 1);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap())})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("effect.apply", json!({"effect": "plugin.test.ui.pathkey"})).unwrap();
+    let e = node(&app).appearance.effects[0].clone();
+    let keys: Vec<String> = editor_rows(&app, &e, &editor_params(&e)).iter().map(|row| row.key.to_string()).collect();
+    app.run("plugin.remove", json!({"id": "test.ui.pathkey"})).unwrap();
+    assert!(keys.iter().any(|k| k == "on"), "{keys:?}");
+    assert!(keys.iter().any(|k| k == "texturePath"), "{keys:?}");
 }
