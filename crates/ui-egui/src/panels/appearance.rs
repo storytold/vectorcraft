@@ -202,6 +202,8 @@ pub(crate) struct AppearancePanel {
     pub(crate) menu: Option<RowKey>,
     /// The Rasterize effect whose inline editor has Other picked as its Resolution.
     pub(crate) other_resolution: Option<OtherResolution>,
+    /// The text and document that opened the Characters row's swatches.
+    characters_swatch_target: Option<Painted>,
 }
 
 /// A Rasterize effect whose inline editor has Other picked as its Resolution. The effect stores a
@@ -920,29 +922,28 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
         row = row.trailing_space(row_weight(cx.app, None, &()));
     }
     let painted = if new_art { Painted::NewArt { fill } } else { Painted::Item(i) };
-    let pass = cx.pass;
-    row.trailing_field(paint_swatch(it.is_fill(), it.paint()), move |out: SwatchOutput| {
+    let well = paint_swatch(crate::i18n::fmt(tl!("{row} swatch"), &[("row", name)]), it.paint())
+        .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"));
+    row.trailing_field(well, swatch_output(cx.pass, key, painted))
+}
+
+fn swatch_output(pass: &RefCell<Pass>, key: RowKey, painted: Painted) -> impl FnOnce(SwatchOutput) + '_ {
+    move |out| {
         let mut pass = pass.borrow_mut();
         if let Some(activation) = out.activation {
             pass.acts.push(Act::Swatch(key, painted, activation.mods.shift));
         }
         pass.swatches.push((key, painted, out.response));
-    })
+    }
 }
 
-/// The well of a fill (`fill`) or stroke row, named for it: `paint` as its face, its colour (a solid paint's) as its
-/// value. The well is a small control, so it stands inside its control-high row and the wells of neighboring rows do
-/// not touch.
-fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
+/// The well shows the paint as its face and the solid colour as its accessible value.
+fn paint_swatch(label: impl Into<Label>, paint: &Paint) -> Swatch {
     let color = paint.color().map_or(Srgba::BLACK, |c| {
         let [r, g, b] = c.to_rgb();
         Srgba::rgb(r, g, b)
     });
-    let row = if fill { tl!("Fill") } else { tl!("Stroke") };
-    Swatch::new(crate::i18n::fmt(tl!("{row} swatch"), &[("row", row)]), color)
-        .face(paint_preview::rect_face(paint))
-        .size(ControlSize::Sm)
-        .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"))
+    Swatch::new(label, color).face(paint_preview::rect_face(paint)).size(ControlSize::Sm)
 }
 
 /// The weight field of a stroke row, or the room it takes in a fill row: the Stroke panel's field as a small control,
@@ -1013,11 +1014,15 @@ fn contents_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     let mut row = ListRow::new(label.clone()).toggle(ToggleCell::eye(EYE, true));
     if characters {
         row = row.cell_field(NAME, crate::panels::option_link(label).tooltip(tl!("Click to edit")), link_output(cx.pass, RowKey::Contents));
-        // The characters' stroke closes the row, their fill before it.
-        for stroke in [true, false] {
-            let paint = n.proxy_paint_only(stroke, None).cloned().unwrap_or(Paint::None);
-            let chip = Picture::painter(Label::Empty, ThumbAspect::SQUARE, move |painter, rect| paint_preview::paint_rect(painter, rect, &paint));
-            row = row.trailing_field(chip, |_| {});
+        // The characters' stroke stays a preview. The fill opens the document's swatches.
+        let stroke = n.proxy_paint_only(true, None).cloned().unwrap_or(Paint::None);
+        let preview = Picture::painter(Label::Empty, ThumbAspect::SQUARE, move |painter, rect| paint_preview::paint_rect(painter, rect, &stroke));
+        row = row.trailing_field(preview, |_| {});
+        if let Some(st) = cx.app.session.active() {
+            let fill = n.proxy_paint_only(false, None).unwrap_or(&Paint::None);
+            let target = Painted::CharactersFill { document: (st.uid, st.reverts), node: n.id };
+            let well = paint_swatch(tl!("Characters fill swatch"), fill).tooltip(tl!("Click to choose a swatch"));
+            row = row.trailing_field(well, swatch_output(cx.pass, RowKey::Contents, target));
         }
     }
     match n.kind {
@@ -1113,7 +1118,9 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
     let opening = fields_of(&effect_params(&effect, &DialogFields::new()), values);
     let mut rows = effect_params(&effect, &opening);
     // Load Texture… loads its file in the effect's dialog: the editor shows the parameters.
-    rows.retain(|row| row.key != "texturePath");
+    if crate::dialogs::effect_params::loads_texture(&e.id) {
+        rows.retain(|row| row.key != "texturePath");
+    }
     // An effect with no rows of its own (a plug-in since removed) shows its values as they are.
     if rows.is_empty() { stored_params(&effect, values) } else { rows }
 }
@@ -1457,12 +1464,20 @@ fn follow_link(app: &mut VectorcraftApp, node: Option<&Node>, key: RowKey) {
 /// new art making that paint the one the Color panel edits); a plain click shows or hides the
 /// document's swatches.
 fn swatch_pressed(app: &mut VectorcraftApp, key: RowKey, painted: Painted, shift: bool) {
-    if !shift {
-        let panel = &mut app.ui.appearance_panel;
-        panel.swatches_for = (panel.swatches_for != Some(key)).then_some(key);
-        return;
-    }
     match painted {
+        Painted::CharactersFill { .. } => {
+            select_row(app, Sel::Contents);
+            // A second click still opens the same swatches, including when used as a double-click.
+            let panel = &mut app.ui.appearance_panel;
+            panel.swatches_for = Some(key);
+            panel.characters_swatch_target = Some(painted);
+            return;
+        }
+        _ if !shift => {
+            let panel = &mut app.ui.appearance_panel;
+            panel.swatches_for = (panel.swatches_for != Some(key)).then_some(key);
+            return;
+        }
         Painted::Item(i) => select_row(app, Sel::Item(i)),
         Painted::NewArt { fill } => {
             app.run("paint.toggleActive", json!({ "fill": fill })).ok();
@@ -1511,8 +1526,11 @@ fn show_row_popup(app: &mut VectorcraftApp, ui: &mut Ui, links: &[(RowKey, egui:
 /// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint); a pick
 /// or a press outside puts them away, as does the row leaving the view.
 fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, egui::Response)]) {
-    let Some(row) = app.ui.appearance_panel.swatches_for else { return };
-    let Some((_, target, opener)) = swatches.iter().find(|(key, ..)| *key == row) else {
+    let panel = &mut app.ui.appearance_panel;
+    let Some(row) = panel.swatches_for else { return };
+    let Some((_, target, opener)) = swatches.iter().find(|(key, target, _)| {
+        *key == row && (!matches!(target, Painted::CharactersFill { .. }) || panel.characters_swatch_target == Some(*target))
+    }) else {
         app.ui.appearance_panel.swatches_for = None;
         return;
     };
@@ -1545,12 +1563,12 @@ fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
     values
 }
 
-/// The paint a fill/stroke row's swatch sets: of the selection's fill/stroke row `index`, or, with
-/// nothing selected, the next object drawn's top fill (`fill`) or stroke.
+/// The paint a swatch sets. A Characters popover belongs to the text and document that opened it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Painted {
     Item(usize),
     NewArt { fill: bool },
+    CharactersFill { document: (u64, u64), node: NodeId },
 }
 
 /// The swatches of one version of a document: the swatch picker's presets.
@@ -1602,6 +1620,14 @@ fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted) -> bool
         // With nothing selected these set up the next object drawn.
         Painted::NewArt { fill: true } => ("paint.setFill", json!({})),
         Painted::NewArt { fill: false } => ("paint.setStroke", json!({})),
+        Painted::CharactersFill { node, .. } => {
+            let params = if super::character::text_editing(app).is_some_and(|(id, start, end)| id == node && start != end) {
+                json!({"target": "contents"})
+            } else {
+                json!({"target": "contents", "id": node.0})
+            };
+            ("paint.setFill", params)
+        }
     };
     if let (Some(p), Some(extra)) = (params.as_object_mut(), paint.as_object()) {
         p.extend(extra.clone());
