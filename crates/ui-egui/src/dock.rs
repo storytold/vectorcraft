@@ -410,8 +410,8 @@ impl GestureStyle {
 
 /// What a drag of the active tool can change that the Layers panel's rows show: the rows of the document's tree
 /// ([`panels::layers::rows_differ`]), the selection they mark, the rows open, highlighted and revealed, the current layer
-/// and isolation mode. The paint of the selected objects is not read: as after a move, their thumbnails are drawn again
-/// when the drag ends.
+/// and isolation mode. Paint that a row shows only in its thumbnail is not read: as after a move, the thumbnails are
+/// drawn again when the drag ends. Paint that marks a row as a styled target is read.
 struct GestureRows;
 
 /// One pass's [`GestureRows`].

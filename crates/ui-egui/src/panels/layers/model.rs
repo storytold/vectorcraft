@@ -173,6 +173,8 @@ struct RowLook {
     layer: Option<([u8; 3], bool, bool, bool, bool)>,
     /// Whether a ruler guide is vertical, which names its row and picks its glyph.
     vertical_guide: Option<bool>,
+    /// Whether the object is a blend, whose rows end with its spine's.
+    blend: bool,
     clips: bool,
     masked: bool,
     effects: bool,
@@ -196,6 +198,7 @@ impl RowLook {
                 NodeKind::RulerGuide { vertical, .. } => Some(vertical),
                 _ => None,
             },
+            blend: matches!(n.kind, NodeKind::Blend { .. }),
             clips: n.clips(),
             masked: n.extras().mask.is_some(),
             effects: has_effects(n),
