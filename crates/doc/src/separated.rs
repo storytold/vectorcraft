@@ -596,7 +596,7 @@ mod tests {
         assert!(most.is_separated() && most.separated().is_some());
         let over = tiff(MAX_PLATES);
         assert!(!over.is_separated() && over.separated().is_none() && over.spot_plates().is_empty());
-        assert!(read_plates(&over.bytes).is_none(), "read_plates stops at the limit too");
+        assert!(read_plates(&over.bytes, false).is_none(), "read_plates stops at the limit too");
     }
 
     #[test]
