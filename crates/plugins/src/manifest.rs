@@ -1929,7 +1929,7 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":5}"#, "`api` is 5; this host implements plug-in API levels 1 to 4"),
+            (r#"{"id":"a","name":"x","kind":"filter","api":6}"#, "`api` is 6; this host implements plug-in API levels 1 to 5"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
         ] {

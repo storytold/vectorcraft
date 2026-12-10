@@ -327,6 +327,37 @@ fn branding_has_the_japanese_business_card() {
     assert!((b.width() - 91.0 * mm).abs() < 1e-6 && (b.height() - 55.0 * mm).abs() < 1e-6, "{b:?}");
 }
 
+/// The width and height in millimetres of the first artboard `file.new` makes from `p`.
+fn new_doc_mm(s: &mut Session, p: Value) -> (f64, f64) {
+    s.execute("file.new", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let b = boards(s)[0];
+    let mm = |pt: f64| (pt * 25.4 / 72.0 * 1000.0).round() / 1000.0;
+    (mm(b.width()), mm(b.height()))
+}
+
+/// Print lists the ISO and the JIS B4 and B5 by name after A5, and the B4 and B5 of earlier versions
+/// still name the ISO sizes.
+#[test]
+fn print_has_iso_and_jis_b4_and_b5() {
+    let mut s = Session::new();
+    let print = presets(&mut s, "Print");
+    let names: Vec<&str> = print.iter().map(|p| p["name"].as_str().unwrap()).collect();
+    let at = names.iter().position(|n| *n == "A5").unwrap_or_else(|| panic!("{names:?}"));
+    assert_eq!(names[at + 1..at + 5], ["B4 (ISO)", "B5 (ISO)", "B4 (JIS)", "B5 (JIS)"]);
+    assert!(!names.contains(&"B4") && !names.contains(&"B5"), "{names:?}");
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4 (JIS)"})), (257.0, 364.0));
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "b5 (jis)"})), (182.0, 257.0));
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4 (ISO)"})), (250.0, 353.0));
+    // The old names, with and without the category, any case.
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4"})), (250.0, 353.0));
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "b5", "presetCategory": "Print"})), (176.0, 250.0));
+    assert_eq!(presets(&mut s, "Recent")[0]["name"], "B5 (ISO)");
+    // A saved preset called B4 comes before the old name.
+    s.execute("file.newPresets.save", &json!({"name": "B4", "width": 300, "height": 200})).unwrap();
+    s.execute("file.new", &json!({"preset": "B4"})).unwrap();
+    assert_eq!((boards(&s)[0].width(), boards(&s)[0].height()), (300.0, 200.0));
+}
+
 #[test]
 fn recent_remembers_the_last_sizes() {
     let mut s = Session::new();

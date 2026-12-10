@@ -1036,7 +1036,7 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
         _ => String::new(),
     };
     let name = if name.trim().is_empty() || name.starts_with('<') { "Graphic".to_string() } else { name };
-    let thumbnail = super::fileio::preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
+    let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(LibraryGraphic { id: String::new(), name, width: bounds.width(), height: bounds.height(), data, thumbnail })
 }
@@ -1157,7 +1157,7 @@ fn pattern_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Library
         Some(a) => a.rect = r,
         None => return Err(bad(cmd, "the graphic's document has no artboard")),
     }
-    let thumbnail = super::fileio::preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
+    let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(LibraryPattern { name: name.clone(), pattern: name, data, thumbnail })
 }

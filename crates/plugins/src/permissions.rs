@@ -19,8 +19,13 @@ use crate::{Error, Kind, Result};
 /// this. Level 2 adds the host imports ([`PROGRESS_API`]) and a live effect's `paintOutput`
 /// ([`crate::painted`]); level 3 adds a filter's `writes` ([`WRITES_API`]), a live effect's
 /// `appearanceOutput` ([`APPEARANCE_API`]) and a manifest's `context` ([`CONTEXT_API`]). Level 4
-/// adds an importer's `outputKinds` ([`OUTPUT_KINDS_API`]).
-pub const API_LEVEL: u32 = 4;
+/// adds an importer's `outputKinds` ([`OUTPUT_KINDS_API`]); level 5 a live effect's `overlay`
+/// ([`OVERLAY_API`]).
+pub const API_LEVEL: u32 = 5;
+
+/// The API level that adds the `overlay` a live effect may return ([`crate::overlay`]). Hosts from
+/// before it refuse the manifest, so an effect that returns one never runs where it isn't shown.
+pub const OVERLAY_API: u32 = 5;
 
 /// The API level that adds an importer's `outputKinds` ([`crate::OutputKind`]): type, embedded
 /// images, layers and artboards in what it returns ([`crate::import`]).

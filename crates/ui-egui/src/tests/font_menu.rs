@@ -319,7 +319,10 @@ fn menus_that_only_pick_a_font_leave_the_document_alone() {
         assert_eq!((font_of(&app, id), steps(&app)), ("Inter".to_string(), before), "nothing previewed or applied on the text");
     }
     assert!(panel.app().ui.favorite_fonts.is_empty());
+    // The open list scrolls past its first rows: typing the family's name lists it.
     panel.click("Font");
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text("Source Serif");
     panel.click("Favorite Source Serif 4");
     assert_eq!(panel.app().ui.favorite_fonts, ["Source Serif 4"], "a star is still toggled");
     assert_eq!(steps(&panel.app()), before);

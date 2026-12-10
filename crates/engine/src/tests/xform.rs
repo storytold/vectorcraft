@@ -1724,6 +1724,26 @@ fn artboard_move_copy_reports_the_copies_and_follows_move_art() {
     assert_eq!(ids.len(), 3, "every artboard has an id of its own");
 }
 
+/// Move Artwork with Artboard takes the art partly on the artboard, as an Alt-drag copy does
+/// (#1295): an overhanging background moves, art the other artboard owns stays, in one undo step.
+#[test]
+fn artboard_move_takes_art_partly_on_the_artboard() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 200, "height": 200})).unwrap();
+    let background = rect(&mut s, -10.0, -10.0, 820.0, 620.0);
+    // 20 pt on artboard 1 and 100 pt on artboard 2, its center on neither.
+    let span = rect(&mut s, 780.0, 50.0, 220.0, 20.0);
+    let before = s.doc().unwrap().doc.clone();
+    let out = s.execute("artboard.move", &json!({"index": 0, "dx": 0, "dy": 1000, "moveArt": true})).unwrap();
+    assert_eq!(out["moved"], json!([background.0]));
+    assert_eq!(bounds(&s, background), Rect::new(-10.0, 990.0, 810.0, 1610.0));
+    assert_eq!(bounds(&s, span), Rect::new(780.0, 50.0, 1000.0, 70.0), "artboard 2 owns it");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(*s.doc().unwrap().doc, *before, "one undo step");
+    let out = s.execute("artboard.move", &json!({"index": 1, "dx": 0, "dy": 1000, "moveArt": true})).unwrap();
+    assert_eq!(out["moved"], json!([span.0]), "the background stays with artboard 1");
+}
+
 fn stroke_width(s: &Session, id: NodeId) -> f64 {
     s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().width
 }
@@ -1732,26 +1752,28 @@ fn guide_positions(s: &Session) -> Vec<f64> {
     s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.pos).collect()
 }
 
-/// Scale Artwork with Artboard (#602): `artboard.setProps {scaleArt}` takes the art fully inside the
-/// artboard and its guides from the old rectangle onto the new one, each side by its own ratio, in
-/// one undo step; art partly outside and canvas guides stay.
+/// Scale Artwork with Artboard (#602): `artboard.setProps {scaleArt}` takes the art on the artboard
+/// (partly on it too, as Move Artboard takes it, #1295) and its guides from the old rectangle onto
+/// the new one, each side by its own ratio, in one undo step; art off it and canvas guides stay.
 #[test]
 fn artboard_set_props_scales_the_art_and_guides_with_the_artboard() {
     let mut s = session();
     let inside = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
     s.execute("stroke.set", &json!({"weight": 4})).unwrap();
     let partly = rect(&mut s, 700.0, 500.0, 200.0, 200.0);
+    let outside = rect(&mut s, 900.0, 100.0, 50.0, 50.0);
     for (vertical, pos, artboard) in [(true, 400.0, json!(0)), (false, 300.0, json!(0)), (true, 400.0, json!(null))] {
         s.execute("guide.add", &json!({"vertical": vertical, "pos": pos, "artboard": artboard})).unwrap();
     }
     let before = s.doc().unwrap().doc.clone();
     // Half the size: half the art, half the stroke (Scale Strokes & Effects).
     let out = s.execute("artboard.setProps", &json!({"index": 0, "width": 400, "height": 300, "scaleArt": true, "strokes": true})).unwrap();
-    assert_eq!(out["scaled"], json!([inside.0]));
+    assert_eq!(out["scaled"], json!([inside.0, partly.0]));
     assert_eq!(s.doc().unwrap().doc.artboards[0].rect, Rect::new(0.0, 0.0, 400.0, 300.0));
     assert_eq!(bounds(&s, inside), Rect::new(50.0, 50.0, 150.0, 100.0));
     assert_eq!(stroke_width(&s, inside), 2.0);
-    assert_eq!(bounds(&s, partly), Rect::new(700.0, 500.0, 900.0, 700.0), "art partly outside stays");
+    assert_eq!(bounds(&s, partly), Rect::new(350.0, 250.0, 450.0, 350.0), "art partly on it scales too");
+    assert_eq!(bounds(&s, outside), Rect::new(900.0, 100.0, 950.0, 150.0), "art off it stays");
     assert_eq!(guide_positions(&s), vec![200.0, 150.0, 400.0], "the artboard's guides scale, the canvas guide stays");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(*s.doc().unwrap().doc, *before, "one undo step");
@@ -1823,20 +1845,23 @@ fn artboard_set_props_resizes_several_artboards_and_scales_each_object_once() {
     }
 }
 
-/// Move Artwork is independent of scaling and takes only fully contained art and board guides.
+/// Move Artwork is independent of scaling and takes the art on the artboard (partly on it too,
+/// as Move Artboard takes it, #1295) and board guides; art off it stays.
 #[test]
 fn coordinate_moves_honor_move_art_and_keep_resize_behavior() {
     let mut s = session();
     let inside = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
     s.execute("stroke.set", &json!({"weight": 4})).unwrap();
     let partly = rect(&mut s, 700.0, 500.0, 200.0, 200.0);
+    let outside = rect(&mut s, 900.0, 100.0, 50.0, 50.0);
     s.execute("guide.add", &json!({"vertical": true, "pos": 400, "artboard": 0})).unwrap();
     s.execute("guide.add", &json!({"vertical": true, "pos": 400})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     for scale in [false, true] {
         let out = s.execute("artboard.setProps", &json!({"index": 0, "x": 30, "y": -10, "moveArt": true, "scaleArt": scale})).unwrap();
         assert_eq!(bounds(&s, inside), Rect::new(130.0, 90.0, 330.0, 190.0));
-        assert_eq!(bounds(&s, partly), Rect::new(700.0, 500.0, 900.0, 700.0));
+        assert_eq!(bounds(&s, partly), Rect::new(730.0, 490.0, 930.0, 690.0));
+        assert_eq!(bounds(&s, outside), Rect::new(900.0, 100.0, 950.0, 150.0));
         assert_eq!(stroke_width(&s, inside), 4.0);
         assert_eq!(guide_positions(&s), vec![430.0, 400.0]);
         assert_eq!(out, if scale { json!({"scaled": []}) } else { Value::Null });

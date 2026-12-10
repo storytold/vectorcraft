@@ -908,10 +908,11 @@ fn local_order_puts_overlapping_fill_walls_and_stroke_faces_in_depth_order() {
         .map(|f| Placed { paints: if f.paints == Paints::Other { Paints::Stroke } else { f.paints }, outline: vec![], plane: None, ..*f })
         .collect();
     assert_eq!(draw_order(&covering, false), [2, 1, 0, 3]);
-    // Another shape's stroke, and a stroke face at the same depth where they overlap, move nothing.
+    // Another shape's stroke is ordered by the depth where it overlaps the fill.
     let other_shape: Vec<Placed> =
         faces[..3].iter().map(|f| Placed { member: usize::from(f.paints == Paints::Other), outline: f.outline.clone(), ..*f }).collect();
-    assert_eq!(draw_order(&other_shape, true), [2, 1, 0]);
+    assert_eq!(draw_order(&other_shape, true), [2, 0, 1]);
+    // A stroke face at the same depth where they overlap leaves the order as given.
     let level = [at(5.0, 0.0, 0.0, Paints::Fill), at(2.0, 5.0, 0.0, Paints::Other)];
     assert_eq!(draw_order(&level, true), [1, 0]);
     // A stroke face moved after its fill's wall does not pass a nearer face of another shape that
@@ -924,13 +925,15 @@ fn local_order_puts_overlapping_fill_walls_and_stroke_faces_in_depth_order() {
     // it, 2 the other stroke's face in front.
     let both = [at(3.0, 0.0, 0.0, Paints::Fill), at(3.0, 0.0, -1.0, Paints::Stroke), at(2.0, 5.0, 1.0, Paints::Other)];
     assert_eq!(draw_order(&both, true), [0, 1, 2]);
-    // Faces of a shape's strokes go in the order of their depths where they overlap too, with no
-    // fill face among them: 1 is nearer than 0 there, though sorted before it.
+    // The same depth rule applies without a fill and to an entirely fill-only shape:
+    // 1 is nearer than 0 where they overlap, though sorted before it.
     for (case, (back, front)) in
-        [(Paints::Other, Paints::Other), (Paints::Stroke, Paints::Other), (Paints::Stroke, Paints::Stroke)].into_iter().enumerate()
+        [(Paints::Other, Paints::Other), (Paints::Stroke, Paints::Other), (Paints::Stroke, Paints::Stroke), (Paints::Fill, Paints::Fill)]
+            .into_iter()
+            .enumerate()
     {
-        let strokes = [at(5.0, 0.0, 0.0, back), at(2.0, 5.0, 1.0, front)];
-        assert_eq!(draw_order(&strokes, true), [0, 1], "case {case}");
+        let walls = [at(5.0, 0.0, 0.0, back), at(2.0, 5.0, 1.0, front)];
+        assert_eq!(draw_order(&walls, true), [0, 1], "case {case}");
     }
 }
 

@@ -39,6 +39,8 @@ pub struct CanvasCache {
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.
     pub reused: Option<f64>,
+    /// The frame shown before isolation mode last changed ([`canvas::IsolationFrame`]).
+    pub(crate) isolation_frame: Option<canvas::IsolationFrame>,
     /// Set in the web build, which has no render worker: while the view changes on a document whose
     /// last render took more than 8 ms, the canvas draws the frame shown reprojected and renders
     /// once the view has been still for [`canvas::STILL_SECS`].
@@ -78,6 +80,9 @@ pub struct CanvasCache {
     /// Characters and Auto Spell Check draw over. A pass that draws neither drops them
     /// ([`canvas::marks::marks_of`]).
     pub text_nodes: canvas::marks::TextNodes,
+    /// What live-effect plug-ins show besides geometry, for the frame shown
+    /// ([`canvas::plugin_overlays`]).
+    pub plugin_overlays: Option<canvas::plugin_overlays::PluginOverlays>,
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
     pub momentary: Option<craft::ui::canvas::Momentary>,
@@ -134,6 +139,9 @@ pub struct CanvasCache {
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,
+    /// The open document uid and selection when a selection tool's press landed: its release makes the artboard of a
+    /// new selection in that same document the active one (`tool_adapter::released_with`, #10842).
+    pub press_selection: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,
     /// The input time of the last pass whose pointer button events all landed on a canvas, with no other layer over it:
     /// the menus' state key leaves such a press out (`menus::model::last_press`).
     pub pressed_at: Option<f64>,
