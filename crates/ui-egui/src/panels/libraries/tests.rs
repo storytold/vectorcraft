@@ -380,6 +380,51 @@ fn the_list_view_shows_hex_values_and_takes_drops_by_row() {
     assert!(!panel.shows("#0044aa"), "back to chips");
 }
 
+#[test]
+fn cmyk_library_items_show_ink_values_and_apply_the_stored_color() {
+    let mut app = app();
+    app.run("file.new", json!({"colorMode": "cmyk"})).unwrap();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    // Original synthetic swatch values from the stock replay. An unnamed drop gets a hex key.
+    let paint = json!({"c": 18, "m": 72, "y": 27, "k": 11});
+    let added = app.run("library.add", json!({"kind": "fillColor", "color": paint})).unwrap();
+    let key = added["name"].as_str().unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Print Pink", "color": {"c": 24, "m": 64, "y": 20, "k": 9}})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Ocean Blue", "color": "#0044aa"})).unwrap();
+    let id = art(&mut app, 10.0, None)[0];
+    let fill = |panel: &Harness| panel.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint().color();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+
+    let ink_values = "C 18% M 72% Y 27% K 11%";
+    let tip = format!("{key}, {ink_values}");
+    assert!(panel.shows(&tip), "the tile's accessible name includes the stored ink values");
+    assert!(panel.painted(&tip).is_empty(), "the tooltip is absent before hovering");
+    panel.hover(&tip);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    assert!(!panel.painted(&tip).is_empty(), "the actual tooltip shows the CMYK components");
+    assert!(panel.shows("Print Pink, C 24% M 64% Y 20% K 9%"));
+    assert!(panel.shows("Ocean Blue"), "RGB tile keeps its name");
+
+    let cmyk = Color::cmyk(0.18, 0.72, 0.27, 0.11);
+    assert_ne!(fill(&panel), Some(cmyk));
+    panel.frame_with(vec![egui::Event::PointerGone]);
+    panel.frame();
+    panel.click(&tip);
+    assert_eq!(fill(&panel), Some(cmyk), "the tile still applies the exact stored CMYK color");
+    let library = panel.app().run("library.get", json!({})).unwrap();
+    assert_eq!(library["colors"][0]["name"], key, "the displayed values do not replace the item key");
+
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    assert!(!panel.painted(ink_values).is_empty(), "list paints the original ink values");
+    assert!(panel.description(key).is_some_and(|text| text.contains(ink_values)), "the list reads the ink values with the name");
+    assert!(panel.description("Print Pink").is_some_and(|text| text.contains("C 24% M 64% Y 20% K 9%")));
+    assert!(panel.description("Ocean Blue").is_some_and(|text| text.contains("#0044aa")));
+}
+
 /// Dragging in the panel and dropping on it: items move before or after another of their kind
 /// and into or out of groups, groups move by their headers, art and swatches are added where they
 /// are dropped, and a click on a gradient or pattern paints the selection.

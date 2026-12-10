@@ -136,6 +136,7 @@ impl VectorcraftApp {
                 view_sized_bounds: None,
                 web_patch_renderer: None,
                 reused: None,
+                isolation_frame: None,
                 waits_for_still: cfg!(target_arch = "wasm32"),
                 still: None,
                 fill: None,
@@ -150,6 +151,7 @@ impl VectorcraftApp {
                 hidden_chars: Default::default(),
                 spelling: Default::default(),
                 text_nodes: Default::default(),
+                plugin_overlays: None,
                 momentary: None,
                 hand: None,
                 zoom_tool: None,
@@ -172,6 +174,7 @@ impl VectorcraftApp {
                 carry_target: None,
                 last_drag: None,
                 escaped_press: false,
+                press_selection: None,
                 pressed_at: None,
                 keys_at: None,
                 host_caps_lock: None,
@@ -265,6 +268,7 @@ impl VectorcraftApp {
             menus: Default::default(),
             shortcuts_dialog: None,
             shortcut_overrides: Default::default(),
+            shortcuts_pinned: None,
             told: Default::default(),
             missing_font_edit_token: None,
             held: Default::default(),
@@ -335,8 +339,8 @@ impl VectorcraftApp {
         self
     }
 
-    /// Lets agents into this window while the ArtCraft Launcher's switch names VectorCraft
-    /// ([`crate::agents`]): their requests, the input they inject and the saves they start read and
+    /// Lets agents into this window while the person lets them use it (“Let AI agents use this
+    /// window”, or with the `AI-MCP` flag the ArtCraft Launcher's switch; [`crate::agents`]): their requests, the input they inject and the saves they start read and
     /// write only inside the agent folders, as with [`Self::with_automation_roots`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
@@ -485,6 +489,13 @@ impl VectorcraftApp {
         prefs_dialog::draft_language(self).unwrap_or_else(|| i18n::Lang::from_pref(&self.session.prefs.interface_language))
     }
 
+    /// The direction the UI is laid out in: User Interface › Direction (the Preferences window's choice while it is
+    /// open), where `language` takes the direction of [`Self::ui_language`].
+    pub fn ui_direction(&self) -> craft::i18n::Direction {
+        let choice = prefs_dialog::draft_direction(self);
+        interface_direction(choice.as_deref().unwrap_or(&self.session.prefs.ui_direction), self.ui_language())
+    }
+
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
@@ -529,7 +540,8 @@ impl VectorcraftApp {
         }
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
-        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi());
+        // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
+        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
 
@@ -705,6 +717,10 @@ impl VectorcraftApp {
         if self.session.poll_language_packs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        // Type measured before the fonts changed is laid out again once nothing is under way in
+        // its document. What it waits for ends with input or a command, each of which brings a
+        // frame, so a wait asks for none.
+        self.session.poll_fonts();
         crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
@@ -918,6 +934,7 @@ impl VectorcraftApp {
         // after the input. Publish it now: an idle web host may have no further frame to run it in.
         self.flush_clipboard_out();
         crate::cursors::request_busy(self, &ctx);
+        crate::cursors::trim_window_images(&ctx);
         // A pass egui will discard and rerun is not a presented frame: it must not become the
         // frame-time sample, and it must not issue a capture of what it drew.
         if !ctx.will_discard() {
@@ -936,6 +953,16 @@ impl VectorcraftApp {
 /// Use the same supported scale for the interface and the canvas. Invalid saved values fall back to 100%.
 fn applied_ui_scaling(saved: f64) -> f32 {
     if saved.is_finite() && saved > 0.0 { saved.clamp(0.75, 2.0) as f32 } else { 1.0 }
+}
+
+/// The interface direction for User Interface › Direction's `choice` with the interface in `lang`: `ltr` and `rtl`
+/// choose it, and `language` or any other value takes `lang`'s.
+pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n::Direction {
+    match choice {
+        "ltr" => craft::i18n::Direction::Ltr,
+        "rtl" => craft::i18n::Direction::Rtl,
+        _ => craft::i18n::direction(lang.code()),
+    }
 }
 
 /// The root values the preferences give every frame: the theme, the interface scale (UI Scaling

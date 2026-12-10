@@ -469,6 +469,47 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn canvas_alternates_refresh_an_already_floating_glyphs_panel() {
+    use vectorcraft_text::FontDb;
+    use vectorcraft_text::test_fonts::{alternates_family, alternates_font};
+
+    let mut h = Harness::new();
+    let db = FontDb::global();
+    db.add_font(alternates_font(true).expect("the test font builds"));
+    db.family_list();
+    h.app.session.select_tool("type", Default::default()).unwrap();
+    let id = h.app.run("text.create", json!({"x": 120, "y": 80, "text": "xay"})).unwrap()["id"].clone();
+    h.app.run("text.setRangeStyle", json!({"id": id, "font": alternates_family(true)})).unwrap();
+    h.app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    h.app.session.set_tool_option("select", &json!({"start": 1, "end": 2}));
+    let viewport = h.float("glyphs");
+    h.host.borrow_mut().focus = ViewportId::ROOT;
+    h.frames(10);
+
+    let shows = |h: &Harness, category: &str| h.host.borrow().windows[&viewport].texts.iter().any(|(text, _)| text == category);
+    assert!(shows(&h, "Entire Font"), "the already-visible window starts with the full grid");
+    h.ctx.enable_accesskit();
+    let full = h.main_frame(vec![]);
+    let update = full.platform_output.accesskit_update.expect("the canvas reports its accessible controls");
+    let bounds = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Show all alternates in the Glyphs panel"))
+        .and_then(|(_, node)| node.bounds())
+        .expect("the selected character offers more alternates on the canvas");
+    let arrow = pos2(((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32);
+    h.frame(vec![Event::PointerMoved(arrow)]);
+    h.frame(vec![button(arrow, true)]);
+    h.frame(vec![button(arrow, false)]);
+    h.frames(3);
+
+    assert_eq!(h.viewport("glyphs"), viewport, "the existing floating window stays open");
+    assert_eq!(h.app.ui.glyphs_panel.category, "Alternates for Selection", "the canvas button requests alternates");
+    assert!(shows(&h, "Alternates for Selection"), "the floating panel paints the requested category");
+    assert!(!shows(&h, "Entire Font"), "the previous category is gone without entering the panel");
+}
+
+#[test]
 fn select_all_returns_to_the_art_after_closing_a_focused_artboards_window() {
     let mut h = Harness::new();
     h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
@@ -780,6 +821,43 @@ fn a_minimized_palette_window_does_not_cover_the_canvas() {
     h.host.borrow_mut().windows.get_mut(&viewport).unwrap().minimized = false;
     h.frames(2);
     assert!(os_window_at(&h.app, &h.ctx, middle), "the restored window covers the canvas again");
+}
+
+/// A click on a Fill row's swatch, or on the Opacity: link, in a floating Appearance panel's OS window opens its
+/// popover in a popup window, and the popover stays open once that window takes the focus (#11217).
+#[test]
+fn a_native_appearance_windows_popovers_stay_open_when_their_window_takes_the_focus() {
+    for opener in ["Fill swatch", "Opacity:"] {
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+        h.app.run("select.all", json!({})).unwrap();
+        let viewport = h.float("appearance");
+        h.frames(2);
+        let at = {
+            let host = h.host.borrow();
+            let window = &host.windows[&viewport];
+            window.nodes.iter().chain(&window.texts).find(|(name, _)| name == opener).map(|(_, rect)| rect.center())
+        };
+        let at = at.unwrap_or_else(|| panic!("the window shows {opener}"));
+        let before: Vec<ViewportId> = h.host.borrow().windows.keys().copied().collect();
+        frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+        frame_in(&mut h, viewport, vec![button(at, false)]);
+        h.frames(1);
+        let open = |h: &Harness| {
+            let panel = &h.app.ui.appearance_panel;
+            if opener == "Opacity:" { panel.popup_row.is_some() } else { panel.swatches_for.is_some() }
+        };
+        assert!(open(&h), "{opener} opens its popover");
+        let popup = h.host.borrow().windows.iter().find(|(id, w)| !before.contains(id) && w.visible).map(|(id, _)| *id);
+        let popup = popup.unwrap_or_else(|| panic!("{opener}'s popover shows in a popup window"));
+        // The OS gives a popup window that opens the focus.
+        h.host.borrow_mut().focus = popup;
+        for frame in 0..6 {
+            h.frames(1);
+            assert!(open(&h), "{opener}'s popover is still open {frame} frames after its window took the focus");
+        }
+    }
 }
 
 /// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.

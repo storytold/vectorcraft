@@ -812,6 +812,66 @@ fn a_canceled_transform_each_number_restores_the_value_before_it() {
     }
 }
 
+/// Types `text` into the Scale field `name` of the open dialog and leaves it with Tab.
+fn type_scale(panel: &mut crate::tests::panel_harness::Panel, name: &str, text: &str) {
+    use craft::ui::contract::Role as Control;
+    use egui::{Key, Modifiers};
+
+    panel.click_role(name, Control::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text(text);
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.frame();
+}
+
+/// The Transform effect's Scale fields keep a fraction of a percent: the field shows it, the dialog holds it and the
+/// applied effect scales by it (#11123).
+#[test]
+fn the_transform_effect_scale_keeps_a_fraction_of_a_percent() {
+    use craft::ui::contract::Role as Control;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("effect.dialog", json!({"effect": "distort.transform"})).unwrap();
+    panel.frame();
+    type_scale(&mut panel, "Scale Horizontal:", "99.8");
+    type_scale(&mut panel, "Scale Vertical:", "50.25");
+    assert_eq!(panel.value_role("Scale Horizontal:", Control::SPIN_BUTTON).as_deref(), Some("99.8%"));
+    assert_eq!(panel.value_role("Scale Vertical:", Control::SPIN_BUTTON).as_deref(), Some("50.25%"));
+    let held = fields(&panel.app());
+    assert_eq!((held["scaleH"].as_f64(), held["scaleV"].as_f64()), (Some(99.8), Some(50.25)));
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    assert!(!is_open(&app), "OK closes the dialog");
+    let params = &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params;
+    assert_eq!((params["scaleH"].as_f64(), params["scaleV"].as_f64()), (Some(99.8), Some(50.25)));
+}
+
+/// Object > Transform > Transform Each's Scale fields keep a fraction of a percent, as the Transform effect's do.
+#[test]
+fn transform_each_scale_keeps_a_fraction_of_a_percent() {
+    use craft::ui::contract::Role as Control;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    open_each(&mut panel.app(), false);
+    panel.frame();
+    type_scale(&mut panel, "Scale Horizontal:", "99.8");
+    assert_eq!(panel.value_role("Scale Horizontal:", Control::SPIN_BUTTON).as_deref(), Some("99.8%"));
+    assert_eq!(num(&panel.app(), "scaleH"), 99.8);
+}
+
 /// The corners in the open dialog, and those of the first object's first effect.
 fn free_distort_corners(app: &VectorcraftApp) -> (Value, Value) {
     let s = app.session.active().unwrap();

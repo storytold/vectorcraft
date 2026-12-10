@@ -15,10 +15,10 @@ use craft::draw::ui::transform::{
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, GlyphLabel, LabelKind, LabelPress, Props, Show, ShowContainer, SideLabel, Sizing};
+use craft::ui::contract::{Bind, Entry, GlyphLabel, LabelKind, LabelPress, LeastWidth, Props, Show, ShowContainer, SideLabel, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{Anchor9, ReferencePointLook};
 use craft::ui::popover::Popover;
@@ -388,6 +388,9 @@ fn set_object_bounds(app: &mut VectorcraftApp, source: TransformSource, row: &Tr
     let (w, h) = sides(row);
     let p = row.state.pivot;
     let (key, value, sized) = match source {
+        // While a symbol instance's registration point decides the reference, the locator shows it and
+        // takes no pick: one would not move the instance and would wait for the next ordinary selection.
+        TransformSource::Reference if symbol_registration(app).is_some() => return,
         TransformSource::Reference => return pick_reference(app, row),
         // `object.setBounds`'s x and y put the reference (the registration point) at the typed place.
         TransformSource::Field(TransformField::X) => ("x", reference.bounds_xy(p.x, 0.0).0, false),
@@ -428,21 +431,25 @@ pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui) -> Option
     Some(out)
 }
 
-/// A field of an angle: its icon in place of its label, which scrubs it, the value in degrees and the presets on a
-/// ladder of stops.
+/// An angle field with a scrubbable label or icon, a degree value and optional presets.
 fn angle_field(
     ui: &mut Ui,
     label: &'static str,
-    icon: &'static str,
+    icon: Option<&'static str>,
     shown: f64,
     range: RangeInclusive<f64>,
     presets: &[f64],
     enabled: bool,
 ) -> Option<NumberOutput> {
     let entries: Vec<Entry<NumberPick>> = presets.iter().map(|v| Entry::new(NumberPick::Number(*v), format!("{v}°"))).collect();
+    let side = SideLabel::new().tooltip(label).scrub(true);
+    let side = match icon {
+        Some(icon) => side.kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new(icon)))),
+        None => side,
+    };
     Field::new(label)
         .sizing(Sizing::Content)
-        .side(SideLabel::new().kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new(icon)))).tooltip(label).scrub(true))
+        .side(side)
         .enabled(enabled)
         .show(ui, |ui, _| {
             let field = NumberField::new(label, Bind::given(Some(shown))).unit("°").commit_decimals(2).range(range.clone());
@@ -478,7 +485,7 @@ fn previewed_angle(app: &VectorcraftApp) -> Option<f64> {
 pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64]) {
     let bx = app.selection_box();
     let angle = previewed_angle(app).or(bx.as_ref().map(|b| b.angle)).unwrap_or(0.0);
-    let Some(out) = angle_field(ui, tl!("Rotate"), "rotate-ccw", angle, -360.0..=f64::INFINITY, presets, bx.is_some()) else { return };
+    let Some(out) = angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), angle, -360.0..=f64::INFINITY, presets, bx.is_some()) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
         // The angle shown is the preview's while the gesture runs: its release keeps it.
@@ -494,19 +501,26 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
     });
 }
 
-/// Shear is relative: the field rests at 0° and a new value from -359° to 359° shears by it. The field has no minimum,
-/// so `object.shear` checks every value: it refuses ±90°, ±270° and a value outside -359° to 359°, and the status bar
-/// shows its error.
-fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui) {
+enum ShearAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// A relative shear field rests at 0°. `object.shear` validates its angles and the status bar shows refusals.
+fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui, axis: ShearAxis) {
+    let (label, icon, axis) = match axis {
+        ShearAxis::Horizontal => (tl!("Shear"), Some("dc-shear"), "horizontal"),
+        ShearAxis::Vertical => (tl!("Vertical Shear"), None, "vertical"),
+    };
     let has = app.selection_box().is_some();
-    let Some(out) = angle_field(ui, tl!("Shear"), "dc-shear", 0.0, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, has) else { return };
+    let Some(out) = angle_field(ui, label, icon, 0.0, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, has) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
         if let Some(a) = *v
             && a != 0.0
         {
             let origin = gesture_origin(app);
-            live_transform(app, "object.shear", json!({"angle": a, "axis": "horizontal", "origin": origin, "copy": copy}), live);
+            live_transform(app, "object.shear", json!({"angle": a, "axis": axis, "origin": origin, "copy": copy}), live);
         }
     });
 }
@@ -581,6 +595,18 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
     }
 }
 
+/// The icons of the Flip Horizontal and Flip Vertical buttons, in that order. Lucide's flip icons are
+/// named for their mirror line: `flip-vertical-2` draws a vertical line (the left-right flip),
+/// `flip-horizontal-2` a horizontal one (top-bottom). The flips mirror along the selection's
+/// bounding box, which turns with rotated objects ([`vectorcraft_doc::Document::bbox_angle`]), so
+/// when the box is nearer a quarter turn than upright, Flip Horizontal mirrors top to bottom on the
+/// page and the two buttons swap icons.
+pub fn flip_icons(app: &mut VectorcraftApp) -> [IconId; 2] {
+    let angle = app.selection_box().map_or(0.0, |b| b.angle.to_radians());
+    let (left_right, top_bottom) = (IconId::new("flip-vertical-2"), IconId::new("flip-horizontal-2"));
+    if angle.sin().abs() > angle.cos().abs() { [top_bottom, left_right] } else { [left_right, top_bottom] }
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
         Text::new(tl!("No document")).shade(Shade::Muted).show(ui);
@@ -597,13 +623,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     object_fields(app, ui, panel_groups());
     Row::new().show(ui, |ui, _| {
         rotate_field(app, ui, &ANGLE_PRESETS);
-        shear_field(app, ui);
+        shear_field(app, ui, ShearAxis::Horizontal);
     });
-    // Lucide's flip icons are named for their mirror line: flip-vertical-2 draws a vertical
-    // line (the left-right flip), flip-horizontal-2 a horizontal one (top-bottom).
+    shear_field(app, ui, ShearAxis::Vertical);
     Row::new().show(ui, |ui, _| {
-        IconButton::command(IconId::new("flip-vertical-2"), FLIP_HORIZONTAL).show(ui);
-        IconButton::command(IconId::new("flip-horizontal-2"), FLIP_VERTICAL).show(ui);
+        let [horizontal, vertical] = flip_icons(app);
+        IconButton::command(horizontal, FLIP_HORIZONTAL).show(ui);
+        IconButton::command(vertical, FLIP_VERTICAL).show(ui);
     });
     // Live shape properties (a path with live corners is no shape), ruled off from the fields as the options are.
     if let Some(n) = first_selected(app)
@@ -691,14 +717,17 @@ pub(crate) fn link(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The Transform panel in a popover under `opener`, which a click on it toggles: the Control bar's Transform [`link`],
-/// and its X:, Y:, W: and H: labels.
+/// and its X:, Y:, W: and H: labels. Its body fills a column at least a dock column wide, so the fields fill that width
+/// with their labels beside them when nothing below them sets the width, as with the Artboard tool (#11163).
 pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response) {
     // The popover's body edits the app, so the open flag is held apart from it for the pass.
     let mut open = app.ui.transform_panel.popover;
     if opener.clicked() {
         open = !open;
     }
-    let shown = Popover::new(tl!("Transform"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| show(app, ui));
+    let shown = Popover::new(tl!("Transform"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| {
+        Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| show(app, ui));
+    });
     let clicking = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let panel = &mut app.ui.transform_panel;
     panel.closed_by_press = shown.output.closed == Some(CloseReason::Outside) || (panel.closed_by_press && clicking);

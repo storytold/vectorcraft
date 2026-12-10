@@ -327,8 +327,8 @@ impl FontDb {
         self.add_fonts(files) > 0 || self.is_loaded(family)
     }
 
-    /// Resolve a family + style to a face, falling back to the closest style of the family, then to
-    /// Source Sans 3 Regular. Installed system fonts are found by name whatever ran before. `None`
+    /// Resolve a family + style to a face, falling back to the closest style of the family,
+    /// then to an installed metric substitute on Linux, then to Source Sans 3. `None`
     /// only if no font at all is loaded (the bundled fonts failed to parse, or were left out with
     /// the `bundled-fonts` feature and none was added), in which case text has no glyphs. A
     /// composite font gives its base font's face ([`Self::composite_base`]).
@@ -338,6 +338,18 @@ impl FontDb {
         }
         let (family, style) = self.canonical(family, style);
         let (family, style) = (family.as_str(), style.as_str());
+        let found = self.named_face(family, style);
+        #[cfg(target_os = "linux")]
+        let found =
+            found.or_else(|| craft::font_catalog::metric_family_candidates(family).iter().find_map(|candidate| self.named_face(candidate, style)));
+        found
+            .or_else(|| self.find(FALLBACK_FAMILY, style))
+            .or_else(|| self.find(FALLBACK_FAMILY, "Regular"))
+            .or_else(|| self.read_faces().first().cloned())
+    }
+
+    /// Find a canonical family and its best style without substituting another family.
+    fn named_face(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
         let found = self.find(family, style);
         if found.as_ref().is_some_and(|f| norm(&f.style) == norm(style)) {
             return found;
@@ -353,9 +365,6 @@ impl FontDb {
             }
         }
         found
-            .or_else(|| self.find(FALLBACK_FAMILY, style))
-            .or_else(|| self.find(FALLBACK_FAMILY, "Regular"))
-            .or_else(|| self.read_faces().first().cloned())
     }
 
     /// [`FontDb::face`] in version `version` of the family and style (a [`FontFace::version`]), when
@@ -422,15 +431,20 @@ impl FontDb {
     }
 
     /// The face of character style `st`: [`Self::face_version`] of its font, instanced at its
-    /// Variable Font settings ([`Self::instance`]).
+    /// Variable Font settings ([`Self::instance`]). Where type takes its face: when a host's font
+    /// index lists the face and it isn't drawn, it is asked of the host (RFC-0034). A lookup that
+    /// must ask nothing (a font menu's sample, a check) uses [`Self::face_version`].
     pub fn style_face(&self, st: &vectorcraft_doc::CharStyle) -> Option<Arc<FontFace>> {
         if let Some(id) = st.file_font_id
             && let Some(face) = self.read_file_faces().by_id.get(&id).and_then(std::sync::Weak::upgrade)
         {
             return Some(face);
         }
-        let face = self.face_version(&st.font_family, &st.font_style, st.font_version.as_deref())?;
-        Some(self.instance(&face, &st.font_axes))
+        let face = self.face_version(&st.font_family, &st.font_style, st.font_version.as_deref());
+        // Where type takes its face, a face a host's index lists is asked for (RFC-0034), also
+        // when the database has no face to draw it in meanwhile.
+        self.request_host_face(&st.font_family, &st.font_style, face.as_deref());
+        Some(self.instance(&face?, &st.font_axes))
     }
 
     /// The em size characters of style `st` are set at, in `vertical` type or not: its size, or

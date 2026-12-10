@@ -169,7 +169,8 @@ fn a_held_confirm_hides_the_paths_outside_the_read_root() {
     let outside = s(base.join("outside/b.svg"));
     let params = json!({"fields": [{"field": "file", "value": outside}], "action": "confirm"});
     let (mut req, reply) = ControlRequest::new("ui.dialog.set", params);
-    app.held_confirms.push(crate::control::HeldConfirm::hold(&mut req, None, crate::control::Hiding::default()));
+    let target = (egui::Id::unique("held-confirm"), 1);
+    app.held_confirms.push(crate::control::HeldConfirm::hold(&mut req, target, None, crate::control::Hiding::default()));
     // The control channel answers the held confirm with the app's refusal.
     req.reply.send(json!({"ok": false, "error": format!("cannot read {outside}")})).unwrap();
     app.poll_held();
@@ -1826,6 +1827,39 @@ fn dialog_set_cannot_redirect_plugin_command() {
     let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "amount", "value": 2}));
     assert_eq!(r["ok"], true, "{r}");
     app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// The refusal docs/control-protocol.md and docs/mcp.md (`answer_dialog`) give for a field a dialog does not list.
+const CONTROL_UNKNOWN_FIELD: &str = "\"unknown field `<field>`\"";
+
+/// The `__command` and `__params` of a question and of the parameter dialog, sent as docs/control-protocol.md and
+/// docs/mcp.md's `answer_dialog` describe, are refused as fields the dialog does not list, alone and with
+/// `action: "confirm"`, and OK does not run.
+#[test]
+fn the_documented_refusal_of_a_command_field_is_unknown_field() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &[CONTROL_UNKNOWN_FIELD]);
+    crate::testing::assert_documented("docs/mcp.md", include_str!("../../../../docs/mcp.md"), &[CONTROL_UNKNOWN_FIELD]);
+    let (mut app, tx) = controlled();
+    let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
+    crate::dialogs::confirm::ask(&mut app, "Add a rectangle?", "", "shape.rectangle", rect);
+    for field in ["__command", "__params"] {
+        for set in [json!({"field": field, "value": "file.close"}), json!({"fields": [{"field": field, "value": "file.close"}], "action": "confirm"})]
+        {
+            let r = request(&mut app, &tx, "ui.dialog.set", set.clone());
+            assert_eq!(r["error"], format!("unknown field `{field}`"), "confirm: {set}: {r}");
+        }
+    }
+    assert_eq!(objects(&app), 0, "OK did not run");
+    let r = request(&mut app, &tx, "ui.dialog.cancel", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    let fixed = json!({"__params": {"x": 10, "y": 10}, "width": 20, "height": 20}).as_object().cloned().unwrap();
+    crate::dialogs::command::open(&mut app, "shape.rectangle", "Rectangle", fixed).unwrap();
+    for field in ["__command", "__params"] {
+        let set = json!({"fields": [{"field": "width", "value": 30}, {"field": field, "value": "file.close"}], "action": "confirm"});
+        let r = request(&mut app, &tx, "ui.dialog.set", set.clone());
+        assert_eq!(r["error"], format!("unknown field `{field}`"), "parameter dialog: {set}: {r}");
+    }
+    assert_eq!(objects(&app), 0, "OK did not run");
 }
 
 /// The `__` fields Transform Each keeps for itself are not controls: `ui.dialog.set` refuses them as

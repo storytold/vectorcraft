@@ -1,7 +1,8 @@
 //! Cutter output: `cut.preview`, `cut.dryRun` and `cut.export` lay the selected paths out on a
 //! cutter's media ([`vectorcraft_cut`]), and give the toolpaths with their length and time, the
 //! program as text, or the program in a cutter language; `cut.machines` lists the machines a job
-//! can be set up for. None of them changes the document or talks to a device.
+//! can be set up for. None of them changes the document or talks to a device. [`program`] gives the
+//! Cut dialog the program it sends.
 //!
 //! `cut.marks` adds registration marks for print and cut on a locked top-level layer named
 //! [`MARKS_LAYER`] that carries [`MARKS_KEY`]. While that layer is visible and holds marks, the cut
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_cut::marks::{self, Mark};
 use vectorcraft_cut::{
-    Generation, Language, Layout, Limits, MACHINES, MM_PER_PT, Machine, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut, Tool, Tooling,
+    Generation, Language, Layout, Limits, MACHINES, MM_PER_PT, Machine, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut, Program, Tool, Tooling,
 };
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineCap, Node, NodeId, NodeKind, StrokeAlign};
 
@@ -42,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cutting Machines",
             [],
             None,
-            "{} the machines a cut job can be set up for (`machine` in cut.preview, cut.dryRun and cut.export); none of them has been checked on the machine itself → {machines: [{id, name, languages: [language ids, the default first], mediaWidth?: mm, mediaLength?: mm, steps: {language id: mm per program step}, speed?: [min, max] the machine's own steps (absent: set on its panel), force?: [min, max] (as speed), holders: the number of tool holders, tools: [tool ids, the default first], usb?: [vendor, product], verified: false, notes}], tools: [{id, name, pen}], languages: [{id, name, extension, setsSpeed, setsForce, setsBladeOffset}]}",
+            "{} the machines a cut job can be set up for (`machine` in cut.preview, cut.dryRun and cut.export); none of them has been checked on the machine itself → {machines: [{id, name, languages: [language ids, the default first; empty: no program is written for the machine yet, and a cut job for it is refused], mediaWidth?: mm (the widest cut across the media), mediaLoad?: mm (the widest media it loads, where that is wider than mediaWidth), mediaLength?: mm, steps: {language id: mm per program step}, speed?: [min, max] the machine's own steps (absent: set on its panel), speeds?: [cm/s] the only speeds a machine with tool conditions takes, force?: [min, max] (as speed), acceleration?: [min, max] (as speed; GP-GL only), conditions?: the tool conditions a GP-GL program selects (numbered from 1), holders: the number of tool holders, tools: [tool ids, the default first], usb?: [vendor, product], verified: false, notes}], tools: [{id, name, pen, depth?: [min, max] the blade depths a program may set, in the machine's own steps (absent: the machine does not set the tool's depth)}], languages: [{id, name, extension, setsSpeed, setsForce, setsAcceleration, setsCondition, setsBladeOffset, setsDepth}]}",
             always,
             machines
         ),
@@ -51,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Preview Cut",
             [],
             None,
-            "{ids?: [object ids] (default: the selection), machine?: a cut.machines id (its languages, tools, speed and force ranges are checked, and its media size is used where mediaWidth or mediaLength is left out), language?: \"hpgl\"|\"gpgl\"|\"silhouetteLegacy\"|\"silhouetteCameo3\"|\"silhouetteCameo4\" (the machine's first, else hpgl; with registration marks: the machine's first Silhouette language, else silhouetteCameo4, and a language that is not a Silhouette one is refused; travel starts at the language's origin, the bottom-left corner for hpgl, the top-left for the others, and the first registration mark for a Silhouette language with marks, and gpgl and the Silhouette languages end with a head-up move below the cut, counted in travel), tool?: \"blade\"|\"ratchet\"|\"autoblade\"|\"deepCut\"|\"kraft\"|\"rotary\"|\"punch\"|\"pen\" (the machine's first, else blade; with a machine, only its listed tools for holder 1), toolSpeed?: the machine's own speed steps (GP-GL languages only; within the machine's range, else from 1 to 255; left out: set on the panel), toolForce?: force steps (Silhouette languages only; as toolSpeed), bladeOffset?: mm (Silhouette languages only, not with a pen; from 0 to 2; default 0.9), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000, at most the machine's; unchecked when left out without a machine), mediaLength?: mm (as mediaWidth), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), mediaPaths and mediaTravel: the same in media mm (with registration marks, from the first mark's top-left corner), pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] mm from the media's top-left corner, or with registration marks from the first mark's top-left corner, mediaWidth?: mm, mediaLength?: mm (given, or the machine's), language, registration: {system, origin: [x, y] mm of the first mark from the artboard's top-left corner, width: mm, length: mm}, or null without registration marks, warnings}",
+            "{ids?: [object ids] (default: the selection), machine?: a cut.machines id (its languages, tools, speeds, force, acceleration and tool conditions are checked, and its media size is used where mediaWidth or mediaLength is left out), language?: \"hpgl\"|\"dmpl\"|\"gpgl\"|\"silhouetteLegacy\"|\"silhouetteCameo3\"|\"silhouetteCameo4\"|\"cammGx24\"|\"cammGxPro\" (the machine's first, else hpgl; with registration marks: the machine's first Silhouette language, else silhouetteCameo4, and a language that is not a Silhouette one is refused; travel starts at the language's origin, the bottom-left corner for hpgl and dmpl, the media's left edge level with the cut's lowest point for the camm languages, the top-left for the others, and the first registration mark for a Silhouette language with marks; dmpl ends with a head-up move back to its origin, and gpgl and the Silhouette languages with a head-up move below the cut, each counted in travel), tool?: \"blade\"|\"ratchet\"|\"autoblade\"|\"deepCut\"|\"kraft\"|\"rotary\"|\"punch\"|\"pen\" (the machine's first, else blade; with a machine, only its listed tools for holder 1), toolSpeed?: the machine's own speed steps (cm/s for a machine with tool conditions; GP-GL languages only; within the machine's range and, with tool conditions, one of its speeds, else from 1 to 255; left out: set on the panel), toolForce?: force steps (GP-GL languages only; as toolSpeed, except without a machine Silhouette languages take 1 to 33; in gpgl only with toolAcceleration), toolAcceleration?: acceleration steps (gpgl only, with toolForce; as toolSpeed), toolCondition?: the machine's tool condition to cut with (gpgl only; from 1 to the machine's conditions, else from 1 to 8; the speed, force and acceleration given are set on it; left out: the one selected on the machine), bladeOffset?: mm (Silhouette languages only, not with a pen; from 0 to 2; default 0.9), toolDepth?: blade depth in the machine's own steps (silhouetteCameo3 and silhouetteCameo4 only, for a tool with a depth range in cut.machines: autoblade 1 to 10; the ratchet, deepCut and kraft blades are adjusted by hand; left out: the machine keeps its own), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000, at most the machine's mediaLoad, else its mediaWidth, and the cut is still held to its mediaWidth; unchecked when left out without a machine), mediaLength?: mm (from 1 to 100000, at most the machine's mediaLength; unchecked when left out without a machine), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), mediaPaths and mediaTravel: the same in media mm (with registration marks, from the first mark's top-left corner), pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] mm from the media's top-left corner, or with registration marks from the first mark's top-left corner, mediaWidth?: mm, mediaLength?: mm (given, or the machine's), language, registration: {system, origin: [x, y] mm of the first mark from the artboard's top-left corner, width: mm, length: mm}, or null without registration marks, warnings}",
             has_doc,
             preview
         ),
@@ -60,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Dry Run Cut",
             [],
             None,
-            "{…the keys of cut.preview} the program cut.export would write for the visible paths among the objects, as text, one command per line; nothing is written or sent → {language, transcript: [lines] (at most 10,000), lines: the program's line count, bytes, pathCount, cutLength: mm, seconds, warnings}",
+            "{…the keys of cut.preview} the program cut.export would write for the visible paths among the objects, as text, one command per line without its line ending; nothing is written or sent → {language, transcript: [lines] (at most 10,000), lines: the program's line count, bytes, pathCount, cutLength: mm, seconds, warnings}",
             has_doc,
             dry_run
         ),
@@ -100,9 +101,13 @@ fn machine_json(m: &Machine) -> Value {
     let range = |r: &std::ops::RangeInclusive<u32>| json!([r.start(), r.end()]);
     for (key, value) in [
         ("mediaWidth", m.media_width_mm.map(|v| json!(v))),
+        ("mediaLoad", m.media_load_mm.map(|v| json!(v))),
         ("mediaLength", m.media_length_mm.map(|v| json!(v))),
         ("speed", m.speed.as_ref().map(range)),
+        ("speeds", m.conditions.map(|c| json!(c.speeds))),
         ("force", m.force.as_ref().map(range)),
+        ("acceleration", m.conditions.map(|c| range(&c.acceleration))),
+        ("conditions", m.conditions.map(|c| json!(c.count))),
         ("usb", m.usb.map(|(v, p)| json!([v, p]))),
     ] {
         if let Some(value) = value {
@@ -113,7 +118,16 @@ fn machine_json(m: &Machine) -> Value {
 }
 
 fn machines(_: &mut Session, _: &Value) -> Result<Value> {
-    let tools: Vec<Value> = Tool::ALL.iter().map(|t| json!({"id": t.id(), "name": t.name(), "pen": t.is_pen()})).collect();
+    let tools: Vec<Value> = Tool::ALL
+        .iter()
+        .map(|t| {
+            let mut tool = json!({"id": t.id(), "name": t.name(), "pen": t.is_pen()});
+            if let Some(depth) = t.depth() {
+                tool["depth"] = json!([depth.start(), depth.end()]);
+            }
+            tool
+        })
+        .collect();
     let languages: Vec<Value> = Language::ALL
         .iter()
         .map(|l| {
@@ -123,7 +137,10 @@ fn machines(_: &mut Session, _: &Value) -> Result<Value> {
                 "extension": l.extension(),
                 "setsSpeed": l.sets_speed(),
                 "setsForce": l.sets_force(),
+                "setsAcceleration": l.sets_acceleration(),
+                "setsCondition": l.sets_condition(),
                 "setsBladeOffset": l.sets_blade_offset(),
+                "setsDepth": l.sets_depth(),
             })
         })
         .collect();
@@ -562,6 +579,12 @@ fn dry_run(s: &mut Session, p: &Value) -> Result<Value> {
     let (program, warnings) = vectorcraft_cut::program(&plan).map_err(|e| bad(C, e.to_string()))?;
     add_warnings(&mut plan, warnings);
     let mut transcript = program.transcript();
+    // A CAMM-GL III command carries the CR of its CR LF line ending.
+    for line in &mut transcript {
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
     let lines = transcript.len();
     transcript.truncate(MAX_TRANSCRIPT_LINES);
     Ok(json!({
@@ -609,6 +632,27 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None => out["dataBase64"] = json!(vectorcraft_format::base64_encode(&bytes)),
     }
     Ok(out)
+}
+
+/// The program `cut.export` writes for `p` (the keys of cut.preview), and its plan with the
+/// encoding's warnings added: what the Cut dialog's Send sends. Not a command, so automation can
+/// preview and export a cut job but not send one to a machine. When the job goes to `file`, an
+/// error if that is the file the document was read from and reading it left things out.
+pub fn program(s: &Session, p: &Value, file: Option<&str>) -> Result<(Plan, Program)> {
+    const C: &str = "cut.export";
+    if let Some(losses) = file.and_then(|file| super::fileio::overwrite_losses(s.doc().ok()?, file, &json!({}))) {
+        let what = super::fileio::losses_summary(losses);
+        return Err(bad(
+            C,
+            format!(
+                "this is the file the document was read from, and reading it left things out ({what}): sending the job there would lose them for good. Choose another file"
+            ),
+        ));
+    }
+    let (mut plan, _) = planned(s, p, C)?;
+    let (program, warnings) = vectorcraft_cut::program(&plan).map_err(|e| bad(C, e.to_string()))?;
+    add_warnings(&mut plan, warnings);
+    Ok((plan, program))
 }
 
 /// Adds the encoding's warnings that the plan does not already have.
@@ -740,11 +784,20 @@ fn options(p: &Value, cmd: &str) -> Result<Options> {
         limits: Limits {
             media_width_mm: optional("mediaWidth")?,
             media_length_mm: optional("mediaLength")?,
+            cut_width_mm: None,
             max_passes: small("maxPasses")?,
             max_overcut_mm: optional("maxOvercut")?,
         },
         language,
-        tooling: Tooling { tool, speed: steps("toolSpeed")?, force: steps("toolForce")?, blade_offset_mm: optional("bladeOffset")? },
+        tooling: Tooling {
+            tool,
+            speed: steps("toolSpeed")?,
+            force: steps("toolForce")?,
+            acceleration: steps("toolAcceleration")?,
+            condition: small("toolCondition")?,
+            blade_offset_mm: optional("bladeOffset")?,
+            depth: small("toolDepth")?,
+        },
         machine,
         // `planned` reads the document's registration marks.
         print_and_cut: None,
