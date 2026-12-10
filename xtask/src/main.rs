@@ -493,7 +493,7 @@ fn cmd_ci_archive() -> Result<(), String> {
     cache_units::record_xtask()?;
     let checked = shards::run()?;
     let archived = archived_runs(&checked)?;
-    let all = archived_crates(&archived);
+    let all = selected(archived_crates(&archived), &selection_skip(), "ci archive");
     let lock = rustc_lock::lock_file();
     let built = archive_build(&all, &lock).and_then(|(c, what)| cache_units::run_split(c, &what));
     let _ = std::fs::remove_file(&lock);
@@ -510,11 +510,52 @@ fn cmd_ci_archive() -> Result<(), String> {
             eprintln!("ci archive: shard {} runs part {} of shard {}'s archive", i + 1, p.index, i + 2 - p.index);
             continue;
         }
-        let (c, what) = archive_command(&all, r, &file);
+        // A shard whose crates the selection leaves out still gets an archive, which holds no test:
+        // the build job checks that every shard's archive exists, and the gate skips its leg.
+        let kept = shards::Run { crates: r.crates.iter().filter(|m| all.contains(m)).cloned().collect(), ..r.clone() };
+        let filter = if kept.crates.is_empty() { "none()".to_owned() } else { shards::filterset(&kept) };
+        let (c, what) = archive_command(&all, &filter, &file);
         run(c, &what)?;
     }
     cache_units::drop_units(&integration);
     Ok(())
+}
+
+/// The workspace members whose tests a pull request's test selection leaves out: the gate's
+/// `GATE_TEST_SKIP` (craft-common-actions gate.yml, `select-tests`), read only when `GATE_TESTS` is
+/// `some`. Otherwise it is empty and the build stays whole: pushes to main, the nightly run and the
+/// `full-ci` label leave the variables unset, a selection of every test sets `all`, and a value
+/// this does not know is no selection to narrow by.
+fn selection_skip() -> Vec<String> {
+    skip_from(std::env::var("GATE_TESTS").ok().as_deref(), std::env::var("GATE_TEST_SKIP").ok().as_deref())
+}
+
+/// [`selection_skip`] from the values of `GATE_TESTS` and `GATE_TEST_SKIP`.
+fn skip_from(tests: Option<&str>, skip: Option<&str>) -> Vec<String> {
+    match tests.map(str::trim) {
+        Some("some") => skip.unwrap_or_default().split_whitespace().map(String::from).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `crates` without the members in `skip`. It keeps every crate, and says why, when `skip` names a
+/// crate that is not one of them (the selection and the shards then disagree about the workspace)
+/// or when it would leave none (the gate runs no build for a selection of no test).
+fn selected(crates: Vec<shards::Member>, skip: &[String], what: &str) -> Vec<shards::Member> {
+    if skip.is_empty() {
+        return crates;
+    }
+    if let Some(unknown) = skip.iter().find(|s| !crates.iter().any(|m| &m.name == *s)) {
+        eprintln!("{what}: GATE_TEST_SKIP names {unknown}, which no shard tests; keeping every crate");
+        return crates;
+    }
+    let kept: Vec<shards::Member> = crates.iter().filter(|m| !skip.contains(&m.name)).cloned().collect();
+    if kept.is_empty() {
+        eprintln!("{what}: GATE_TEST_SKIP leaves out every crate; keeping every crate");
+        return crates;
+    }
+    eprintln!("{what}: the pull request's test selection leaves out {} of {} crates: {}", crates.len() - kept.len(), crates.len(), skip.join(", "));
+    kept
 }
 
 /// The run of each shard, whose tests `ci archive` writes to the shard's archive with one cargo
@@ -556,13 +597,12 @@ fn archive_build(crates: &[shards::Member], lock: &Path) -> Result<(Command, Str
     Ok((c, format!("cargo test {} --no-run ({} crates)", all.shown(), crates.len())))
 }
 
-/// The `cargo nextest archive` command that writes the tests of run `r` to `file`: the package and
-/// target selection of [`archive_build`] over `crates`, with a filterset that keeps `r`'s
-/// targets of `r`'s crates; and its description.
-fn archive_command(crates: &[shards::Member], r: &shards::Run, file: &Path) -> (Command, String) {
-    let filter = shards::filterset(r);
+/// The `cargo nextest archive` command that writes the tests `filter` keeps (a run's
+/// [`shards::filterset`]) to `file`, with the package and target selection of [`archive_build`]
+/// over `crates`; and its description.
+fn archive_command(crates: &[shards::Member], filter: &str, file: &Path) -> (Command, String) {
     let mut c = cargo();
-    c.args(["nextest", "archive"]).args(shards::select(crates)).args(shards::Targets::All.args()).arg("-E").arg(&filter);
+    c.args(["nextest", "archive"]).args(shards::select(crates)).args(shards::Targets::All.args()).arg("-E").arg(filter);
     c.arg("--archive-file").arg(file);
     (c, format!("cargo nextest archive {} ({} crates) -E '{filter}' --archive-file {}", shards::Targets::All.shown(), crates.len(), file.display()))
 }
@@ -572,7 +612,9 @@ fn archive_command(crates: &[shards::Member], r: &shards::Run, file: &Path) -> (
 fn cmd_ci_doctests() -> Result<(), String> {
     let shards = shards::assigned()?;
     let runs: Vec<shards::Run> = shards.iter().filter(|s| s.part.is_none_or(|p| p.is_first())).flat_map(|s| s.runs.iter().cloned()).collect();
-    doctest_packages(&archived_crates(&runs.iter().filter(|r| r.targets != shards::Targets::Integration).collect::<Vec<_>>()))
+    let crates = archived_crates(&runs.iter().filter(|r| r.targets != shards::Targets::Integration).collect::<Vec<_>>());
+    // The members the pull request's selection leaves out were not built (`ci archive`).
+    doctest_packages(&selected(crates, &selection_skip(), "ci doctests"))
 }
 
 /// The `ci` steps that `ci after-archive` runs in the gate's `build` job, whose cache entry keeps
@@ -800,7 +842,7 @@ mod tests {
         let filters: Vec<String> = archived
             .iter()
             .map(|r| {
-                let c = args(&archive_command(&all, r, file).0);
+                let c = args(&archive_command(&all, &shards::filterset(r), file).0);
                 assert_eq!(c[..2], ["nextest", "archive"]);
                 // The archive's own cargo build selects what the build built, so it finds it fresh.
                 assert_eq!(&c[2..2 + selection.len()], selection, "{c:?}");
@@ -817,6 +859,31 @@ mod tests {
         assert_eq!(archived.len(), shards::GROUPS.len());
         assert!(archived.iter().zip(&real).all(|(r, s)| s.runs == [(*r).clone()]));
         assert_eq!(archived_crates(&archived).len(), shards::members(&metadata().unwrap()).unwrap().len());
+    }
+
+    #[test]
+    fn only_a_pull_requests_selection_of_some_tests_narrows_the_build() {
+        let m =
+            |name: &str| shards::Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true };
+        let crates = vec![m("a"), m("b"), m("c")];
+        let names = |kept: Vec<shards::Member>| kept.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        // Pushes, the nightly run and full-ci set nothing; a selection of every test or of none, or
+        // a value from a newer gate, keeps the whole build.
+        for tests in [None, Some("all"), Some("none"), Some(""), Some("most")] {
+            assert!(skip_from(tests, Some("a b")).is_empty(), "{tests:?}");
+        }
+        let skip = skip_from(
+            Some("some"),
+            Some(
+                " a  c
+",
+            ),
+        );
+        assert_eq!(names(selected(crates.clone(), &skip, "test")), ["b"]);
+        // A skip the shards do not know, or one that leaves nothing, fails open to every crate.
+        assert_eq!(names(selected(crates.clone(), &skip_from(Some("some"), Some("a renamed")), "test")).len(), 3);
+        assert_eq!(names(selected(crates.clone(), &skip_from(Some("some"), Some("a b c")), "test")).len(), 3);
+        assert_eq!(names(selected(crates, &skip_from(Some("some"), None), "test")).len(), 3);
     }
 
     #[test]
