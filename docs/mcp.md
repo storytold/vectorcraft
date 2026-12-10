@@ -19339,7 +19339,10 @@ Commands:
   blending mode. Only editable paths in scope take part, as for the trim. A path that takes in a selected path, or a
   piece of one, is selected in its place. The joining is part of the trim's undo step. Its work is bounded: the open
   ends are gathered once per trim by position, and a trim joins at no more than 4,000 places, makes no more than 1,000
-  joins and compares no more than 100,000 pairs of ends. Past a limit the trim still applies, every join made is whole
+  joins, compares no more than 100,000 pairs of ends and looks at no more than 1,000,000 ends. Only ends a cut made
+  are new: a subpath the trim leaves whole keeps its ends as they were, and the clipping path of a clip group or a
+  clipped layer (the members of a compound clipping path included) takes no part. Direct-selected anchors and
+  segments on a path a join changes are deselected. Past a limit the trim still applies, every join made is whole
   and the other new ends stay open where the trim left them; the result then has `joinLimit: true`. With `joinEnds`
   the result also has `joined`, the number of joins, and `ids` lists the paths left after joining.
   → `{ids, removed}`: the paths left of those trimmed, and the stretches removed.

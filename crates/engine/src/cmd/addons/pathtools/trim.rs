@@ -36,7 +36,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Trim at Crossings",
         [],
         None,
-        "{at: [x, y], tolerance?: pt 0..100 (3; how near `at` a path counts as under it), join?: bool (true), joinEnds?: false | true | {sameLayer?: true, sameStyle?: false} (weld each new end a trim leaves to another open end lying on it, as Join does: an end that was there before when there is one, that path keeping its look and place, else another new end, the lower path in paint order keeping its look; the two ends of one subpath close it; sameLayer: only paths on the same top-level layer; sameStyle: only paths with the same appearance, opacity and blending mode; the joining is bounded: at most 4000 places, 1000 joins and 100000 pairs of ends compared per trim; past a limit the trim still applies, each join made is whole and the other new ends stay open)} or {rect: [x, y, width, height], join?, joinEnds?} or {points: [[x, y]…] (2 to 100000 points), join?, joinEnds?} remove stretches of paths, a stretch running between two neighboring places where the path is crossed by another path or by itself, or from such a place to an open end: `at` removes the stretch of the nearest path at that point, `rect` every stretch the rectangle touches, `points` every stretch the line through the points crosses. Give exactly one of the three. With `join` true the stretches a path keeps side by side stay one piece; with false, in a subpath that loses a stretch, each stretch that stays between two crossings or between a crossing and an open end becomes a piece of its own. Every path that can be edited takes part, selected or not, compound path members included; hidden and locked paths, guides and clipping paths (compound ones' members included) are neither trimmed nor counted as crossing; in isolation mode only paths inside the isolated object are trimmed. A path that ends on another, or within 0.001 pt of it, marks a place on the other; paths that lie along each other don't cross. A closed path that loses a stretch becomes open, with `join` true an open path of only one subpath that loses just one middle stretch becomes two paths with its appearance in its place in the stacking order (with `join` false each stretch that stays between two crossings or between a crossing and an open end in a trimmed subpath becomes a piece of its own), and a path nothing crosses is removed whole; a live shape becomes a plain path. One undo step, none when nothing is removed → {ids (the paths left of those trimmed, after joining), removed (stretches), joined? (with joinEnds: how many joins), joinLimit?: true (with joinEnds, when a limit stopped the joining)}",
+        "{at: [x, y], tolerance?: pt 0..100 (3; how near `at` a path counts as under it), join?: bool (true), joinEnds?: false | true | {sameLayer?: true, sameStyle?: false} (weld each new end a trim leaves to another open end lying on it, as Join does: an end that was there before when there is one, that path keeping its look and place, else another new end, the lower path in paint order keeping its look; the two ends of one subpath close it; sameLayer: only paths on the same top-level layer; sameStyle: only paths with the same appearance, opacity and blending mode; only ends a cut made are new: a subpath the trim leaves whole keeps its ends as they were, and the clipping path of a clip group, compound members included, takes no part; the joining is bounded: at most 4000 places, 1000 joins, 100000 pairs of ends compared and 1000000 ends looked at per trim; past a limit the trim still applies, each join made is whole and the other new ends stay open)} or {rect: [x, y, width, height], join?, joinEnds?} or {points: [[x, y]…] (2 to 100000 points), join?, joinEnds?} remove stretches of paths, a stretch running between two neighboring places where the path is crossed by another path or by itself, or from such a place to an open end: `at` removes the stretch of the nearest path at that point, `rect` every stretch the rectangle touches, `points` every stretch the line through the points crosses. Give exactly one of the three. With `join` true the stretches a path keeps side by side stay one piece; with false, in a subpath that loses a stretch, each stretch that stays between two crossings or between a crossing and an open end becomes a piece of its own. Every path that can be edited takes part, selected or not, compound path members included; hidden and locked paths, guides and clipping paths (compound ones' members included) are neither trimmed nor counted as crossing; in isolation mode only paths inside the isolated object are trimmed. A path that ends on another, or within 0.001 pt of it, marks a place on the other; paths that lie along each other don't cross. A closed path that loses a stretch becomes open, with `join` true an open path of only one subpath that loses just one middle stretch becomes two paths with its appearance in its place in the stacking order (with `join` false each stretch that stays between two crossings or between a crossing and an open end in a trimmed subpath becomes a piece of its own), and a path nothing crosses is removed whole; a live shape becomes a plain path. One undo step, none when nothing is removed → {ids (the paths left of those trimmed, after joining), removed (stretches), joined? (with joinEnds: how many joins), joinLimit?: true (with joinEnds, when a limit stopped the joining)}",
         has_doc,
         trim
     )]
@@ -90,11 +90,11 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let root = crate::cmd::ordinary_isolation(st);
     let trimmed = plan::plan_joined(&st.doc, root, &pick, Limits::COMMAND, &mut Stretches::default(), join).map_err(|e| bad(C, e.message()))?;
     let removed: usize = trimmed.iter().map(|t| t.count).sum();
-    // Where the removed stretches ended: the places new ends may be joined.
+    // The ends the trimmed paths had, and where the removed stretches were cut: the places new
+    // ends may be joined (not where a stretch ran to an open end, which leaves no new end).
+    let old = join::old_ends(trimmed.iter().filter_map(|t| st.doc.node(t.id).and_then(|n| n.path_data())));
     let (cuts, too_many_cuts) = match join_ends {
-        Some(_) => {
-            join::places(trimmed.iter().flat_map(|t| &t.removed).flat_map(|sp| [sp.anchors.first(), sp.anchors.last()]).flatten().map(|a| a.p))
-        }
+        Some(_) => join::places(join::cut_places(trimmed.iter().flat_map(|t| &t.removed), &old)),
         None => (vec![], false),
     };
     let plan: Vec<(NodeId, Vec<_>)> = trimmed.into_iter().map(|t| (t.id, t.pieces)).collect();
@@ -144,7 +144,12 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sel.remove_all(gone);
         if let Some(rule) = join_ends {
-            welded = join::weld(d, root, &cuts, &all, rule)?;
+            welded = join::weld(d, root, &cuts, &all, &old, rule, join::Limits::TRIM)?;
+            // A path a join changed has its anchors numbered anew: what was direct-selected on it goes.
+            for id in &welded.changed {
+                sel.anchors.remove(id);
+                sel.segments.remove(id);
+            }
             // A path that took in a selected one is selected in its place.
             for (keep, other) in &welded.merged {
                 if selected_ids.contains(other) && selected_ids.insert(*keep) {

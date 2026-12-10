@@ -27,6 +27,21 @@ pub(super) const MAX_JOINS: usize = 1_000;
 pub(super) const MAX_PAIRS: usize = 100_000;
 /// Most ends one trim puts back into the grid after joins.
 pub(super) const MAX_REINDEXED: usize = 1_000_000;
+/// Most ends one trim's lookups look at.
+pub(super) const MAX_SCANNED: usize = 1_000_000;
+
+/// How much work one trim's joining may do: [`Limits::TRIM`], or less in tests.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    pub joins: usize,
+    pub pairs: usize,
+    pub reindexed: usize,
+    pub scanned: usize,
+}
+
+impl Limits {
+    pub const TRIM: Limits = Limits { joins: MAX_JOINS, pairs: MAX_PAIRS, reindexed: MAX_REINDEXED, scanned: MAX_SCANNED };
+}
 
 /// When the new ends a trim leaves are welded to other open ends that lie on them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,13 +79,19 @@ fn cell(p: Point) -> Cell {
     ((p.x / JOIN_REACH).floor() as i64, (p.y / JOIN_REACH).floor() as i64)
 }
 
-/// The places a trim's removed stretches ended, each once (one per grid cell), at most
-/// [`MAX_PLACES`] of them; true when there were more.
+/// A point as a key: the same key only for the very same point.
+fn key(p: Point) -> (u64, u64) {
+    (p.x.to_bits(), p.y.to_bits())
+}
+
+/// The places a trim's removed stretches ended, each once (only the very same point counts as
+/// one: a lookup at one point does not reach every end near another), at most [`MAX_PLACES`] of
+/// them; true when there were more.
 pub(super) fn places(ends: impl IntoIterator<Item = Point>) -> (Vec<Point>, bool) {
     let mut seen = HashSet::new();
     let mut out = vec![];
     for p in ends {
-        if seen.insert(cell(p)) {
+        if seen.insert(key(p)) {
             if out.len() == MAX_PLACES {
                 return (out, true);
             }
@@ -89,20 +110,37 @@ struct Ends {
     order: HashMap<NodeId, usize>,
     /// Ends put back after joins.
     reindexed: usize,
+    /// Ends looked at by lookups.
+    scanned: usize,
 }
 
 impl Ends {
-    /// One walk of `d`: in isolation mode (`scope`) only paths inside the isolated object.
+    /// One walk of `d`: in isolation mode (`scope`) only paths inside the isolated object. The
+    /// clipping path of a clip group or a clipped layer is left out whole, the members of a
+    /// compound clipping path included, as the trim leaves them out.
     fn new(d: &Document, scope: Option<NodeId>) -> Ends {
         let editable = d.editable();
+        let mut masks = HashSet::new();
+        d.walk(|n| {
+            if n.clips()
+                && let Some(first) = n.children().and_then(|c| c.first())
+            {
+                first.walk(&mut |m| {
+                    masks.insert(m.id);
+                });
+            }
+        });
         let mut ids = vec![];
         d.walk(|n| {
             let NodeKind::Path { guide: false, clipping: false, .. } = &n.kind else { return };
+            if masks.contains(&n.id) {
+                return;
+            }
             if editable(n.id) && scope.is_none_or(|s| n.id == s || d.ancestry(n.id).is_some_and(|a| a.contains(&s))) {
                 ids.push(n.id);
             }
         });
-        let mut ends = Ends { cells: HashMap::new(), by_path: HashMap::new(), order: HashMap::new(), reindexed: 0 };
+        let mut ends = Ends { cells: HashMap::new(), by_path: HashMap::new(), order: HashMap::new(), reindexed: 0, scanned: 0 };
         for (i, id) in ids.into_iter().enumerate() {
             ends.order.insert(id, i);
             ends.add(d, id);
@@ -134,17 +172,16 @@ impl Ends {
         }
     }
 
-    /// The ends within [`JOIN_REACH`] of `p`, in paint order.
-    fn at(&self, p: Point) -> Vec<End> {
+    /// The ends within [`JOIN_REACH`] of `p`, in paint order. Each end is in one cell, so the nine
+    /// cells give each once; the ends looked at count in `scanned`.
+    fn at(&mut self, p: Point) -> Vec<End> {
         let (cx, cy) = cell(p);
         let mut out: Vec<End> = vec![];
         for x in cx - 1..=cx + 1 {
             for y in cy - 1..=cy + 1 {
-                for (e, q) in self.cells.get(&(x, y)).into_iter().flatten() {
-                    if q.distance(p) <= JOIN_REACH && !out.contains(e) {
-                        out.push(*e);
-                    }
-                }
+                let here = self.cells.get(&(x, y)).map_or(&[][..], Vec::as_slice);
+                self.scanned += here.len();
+                out.extend(here.iter().filter(|(_, q)| q.distance(p) <= JOIN_REACH).map(|(e, _)| *e));
             }
         }
         out.sort_by_key(|e| (self.order.get(&e.0).copied().unwrap_or(usize::MAX), e.1, !e.2));
@@ -184,16 +221,39 @@ fn snap_end(d: &mut Document, (id, si, first): End, to: Point) -> Result<()> {
     Ok(())
 }
 
-/// The ends of the open subpaths of the paths `ids`.
-fn ends_of(d: &Document, ids: &[NodeId]) -> HashSet<End> {
+/// The ends a cut made among the ends of the open subpaths of the paths `ids`: every end but one
+/// at an end the trimmed paths had before (`old`), which a subpath the trim left whole keeps.
+fn ends_of(d: &Document, ids: &[NodeId], old: &HashSet<(u64, u64)>) -> HashSet<End> {
     let mut out = HashSet::new();
     for &id in ids {
         let Some(path) = d.node(id).and_then(|n| n.path_data()) else { continue };
-        for (si, _) in path.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed) {
-            out.extend([(id, si, true), (id, si, false)]);
+        for (si, sp) in path.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed) {
+            for (first, a) in [(true, sp.anchors.first()), (false, sp.anchors.last())] {
+                if a.is_some_and(|a| !old.contains(&key(a.p))) {
+                    out.insert((id, si, first));
+                }
+            }
         }
     }
     out
+}
+
+/// The ends of the open subpaths of `paths` (the paths a trim cuts, before it cuts them), as
+/// [`ends_of`] and [`cut_places`] take them.
+pub(super) fn old_ends<'a>(paths: impl IntoIterator<Item = &'a craft_geom::PathData>) -> HashSet<(u64, u64)> {
+    let mut out = HashSet::new();
+    for pd in paths {
+        for sp in pd.subpaths.iter().filter(|sp| !sp.closed) {
+            out.extend([sp.anchors.first(), sp.anchors.last()].into_iter().flatten().map(|a| key(a.p)));
+        }
+    }
+    out
+}
+
+/// The ends of the removed stretches `removed` that are cuts: not ends their paths had before
+/// (`old`), where a stretch ran to an open end and no new end is left.
+pub(super) fn cut_places<'a>(removed: impl IntoIterator<Item = &'a craft_geom::SubPath>, old: &HashSet<(u64, u64)>) -> Vec<Point> {
+    removed.into_iter().flat_map(|sp| [sp.anchors.first(), sp.anchors.last()]).flatten().map(|a| a.p).filter(|p| !old.contains(&key(*p))).collect()
 }
 
 /// `new` after end `keep` was joined by end `other` (`keep`'s subpath taking the result, its far end
@@ -228,6 +288,8 @@ pub(super) struct Welded {
     pub count: usize,
     /// A limit stopped the joining; the ends not reached stay open.
     pub limited: bool,
+    /// Every path a join changed that is still there: its anchors are numbered anew.
+    pub changed: Vec<NodeId>,
 }
 
 /// Weld the new ends a trim left at the places `at` to other open ends lying on them, as Join does,
@@ -236,15 +298,28 @@ pub(super) struct Welded {
 /// carries them onto another path. A new end joins an end that was there before when there is one
 /// (that path keeps its look, layer and place), and otherwise another new end, the lower path in
 /// paint order keeping its look. The two ends of one subpath close it.
-pub(super) fn weld(d: &mut Document, scope: Option<NodeId>, at: &[Point], fresh: &[NodeId], rule: JoinRule) -> Result<Welded> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn weld(
+    d: &mut Document,
+    scope: Option<NodeId>,
+    at: &[Point],
+    fresh: &[NodeId],
+    old: &HashSet<(u64, u64)>,
+    rule: JoinRule,
+    limits: Limits,
+) -> Result<Welded> {
     let mut out = Welded::default();
     let mut ends = Ends::new(d, scope);
-    let mut new = ends_of(d, fresh);
+    let mut new = ends_of(d, fresh, old);
     let mut pairs = 0usize;
     'places: for &p in at {
         // Each join takes two ends away from this place, so the loop ends.
         loop {
             let here = ends.at(p);
+            if ends.scanned > limits.scanned {
+                out.limited = true;
+                break 'places;
+            }
             let is_new = |e: &End| new.contains(e);
             let mut pair = None;
             'find: for a in here.iter().filter(|e| is_new(e)) {
@@ -253,7 +328,7 @@ pub(super) fn weld(d: &mut Document, scope: Option<NodeId>, at: &[Point], fresh:
                 others.sort_by_key(|b| is_new(b));
                 for b in others {
                     pairs += 1;
-                    if pairs > MAX_PAIRS {
+                    if pairs > limits.pairs {
                         out.limited = true;
                         break 'places;
                     }
@@ -264,7 +339,7 @@ pub(super) fn weld(d: &mut Document, scope: Option<NodeId>, at: &[Point], fresh:
                 }
             }
             let Some((a, b)) = pair else { break };
-            if out.count == MAX_JOINS || ends.reindexed > MAX_REINDEXED {
+            if out.count == limits.joins || ends.reindexed > limits.reindexed {
                 out.limited = true;
                 break 'places;
             }
@@ -287,6 +362,15 @@ pub(super) fn weld(d: &mut Document, scope: Option<NodeId>, at: &[Point], fresh:
             ends.remove(keep.0);
             ends.remove(other.0);
             ends.reindexed += ends.add(d, keep.0);
+            // A path joined by one of its several subpaths keeps the others.
+            if other.0 != keep.0 && d.node(other.0).is_some() {
+                ends.reindexed += ends.add(d, other.0);
+            }
+            for id in [keep.0, other.0] {
+                if !out.changed.contains(&id) {
+                    out.changed.push(id);
+                }
+            }
             after_join(&mut new, keep, other);
             out.count += 1;
             if !out.kept.contains(&keep.0) {
@@ -295,5 +379,6 @@ pub(super) fn weld(d: &mut Document, scope: Option<NodeId>, at: &[Point], fresh:
         }
     }
     out.kept.retain(|k| d.node(*k).is_some());
+    out.changed.retain(|k| d.node(*k).is_some());
     Ok(out)
 }

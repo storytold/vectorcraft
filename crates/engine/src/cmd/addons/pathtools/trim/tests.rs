@@ -1210,3 +1210,114 @@ fn the_tools_join_ends_option_joins_what_its_click_leaves() {
     click(&mut s);
     assert!(exists(&s, h) && !exists(&s, v), "on: v's new end joins h's end");
 }
+
+/// A path made from the SVG path data `d`, which may hold several subpaths.
+fn svg(s: &mut Session, d: &str) -> NodeId {
+    NodeId(s.execute("path.create", &json!({ "anchors": [], "d": d })).unwrap()["id"].as_u64().unwrap())
+}
+
+/// Review #11545: a path a join turns round loses the anchors direct-selected on it, which
+/// would name other points after the join.
+#[test]
+fn a_path_a_join_turns_round_loses_its_direct_selected_anchors() {
+    let mut s = session();
+    // h runs from the crossing to the left, so the join turns it round.
+    let h = line(&mut s, &[(100.0, 100.0), (0.0, 100.0)], false);
+    let v = line(&mut s, &[(100.0, 0.0), (100.0, 200.0)], false);
+    s.execute("select.anchors", &json!({"id": h.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [100, 50], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    assert!(exists(&s, h) && !exists(&s, v));
+    assert!(!s.doc().unwrap().selection.anchors.contains_key(&h), "{:?}", s.doc().unwrap().selection.anchors);
+}
+
+/// Review #11545: two cut places in one grid cell but further apart than the join reach are
+/// both kept.
+#[test]
+fn cut_places_in_one_cell_are_both_kept() {
+    use craft_geom::Point;
+    let (p, more) = super::join::places([Point::new(0.00001, 0.00001), Point::new(0.00099, 0.00099), Point::new(0.00099, 0.00099)]);
+    assert_eq!((p.len(), more), (2, false), "only the very same point counts once");
+}
+
+/// Review #11545: an open member of a compound clipping path is not joined to a cut end that
+/// lies on its end; the mask stays as it was.
+#[test]
+fn a_cut_end_does_not_join_a_member_of_a_compound_clipping_path() {
+    let mut s = session();
+    let art = line(&mut s, &[(50.0, 50.0), (250.0, 50.0), (250.0, 250.0), (50.0, 250.0)], true);
+    let m1 = line(&mut s, &[(100.0, 100.0), (160.0, 160.0)], false);
+    let m2 = line(&mut s, &[(60.0, 200.0), (90.0, 230.0)], false);
+    s.execute("select.set", &json!({"ids": [m1.0, m2.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let mask = s.doc().unwrap().selection.objects[0];
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    // A plus whose right arm goes: h's new end lies on the mask member's end at (100, 100).
+    let (h, _) = plus(&mut s);
+    let before = path(&s, m1);
+    let r = s.execute(TRIM, &json!({"at": [150, 100], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(0), "{r}");
+    assert!(exists(&s, h));
+    assert_eq!(path(&s, m1), before, "the mask member is unchanged");
+}
+
+/// Review #11545 (major): a subpath the trim leaves whole keeps its ends as they were: an end of
+/// it at the open end a removed stretch ran to is not new, and does not join there.
+#[test]
+fn an_untouched_subpath_does_not_join_at_an_open_end_a_stretch_ran_to() {
+    let mut s = session();
+    // Two subpaths: A runs right from (0, 10), B down from the same point.
+    let ab = svg(&mut s, "M0 10 L40 10 M0 10 L0 50");
+    line(&mut s, &[(20.0, 0.0), (20.0, 30.0)], false);
+    // Another path ending at (0, 10).
+    let c = line(&mut s, &[(0.0, 10.0), (-30.0, 10.0)], false);
+    // A's stretch from its open end at (0, 10) to the crossing at x = 20 goes.
+    let r = s.execute(TRIM, &json!({"at": [10, 10], "joinEnds": true})).unwrap();
+    assert_eq!(r["removed"], json!(1), "{r}");
+    assert_eq!(r["joined"], json!(0), "B is not cut: {r}");
+    assert!(exists(&s, c) && exists(&s, ab));
+    assert_eq!(path(&s, ab).subpaths.len(), 2);
+}
+
+/// Review #11545: a path of two subpaths that each get a new end on another path's end joins
+/// both: the path keeps its other subpath after the first join, and that subpath's end still
+/// takes part.
+#[test]
+fn both_subpaths_of_one_path_join_where_they_were_cut() {
+    let mut s = session();
+    let h1 = line(&mut s, &[(0.0, 100.0), (100.0, 100.0)], false);
+    let h2 = line(&mut s, &[(300.0, 100.0), (400.0, 100.0)], false);
+    let p = svg(&mut s, "M100 0 L100 200 M400 0 L400 200");
+    // A rectangle across both upper halves: each subpath's new end lies on an h's end.
+    let r = s.execute(TRIM, &json!({"rect": [95, 40, 310, 20], "joinEnds": true})).unwrap();
+    assert_eq!(r["removed"], json!(2), "{r}");
+    assert_eq!(r["joined"], json!(2), "{r}");
+    assert!(exists(&s, h1) && exists(&s, h2) && !exists(&s, p));
+    assert!(runs_through(&s, h1, &[(0.0, 100.0), (100.0, 100.0), (100.0, 200.0)]), "{:?}", anchors(&s, h1));
+    assert!(runs_through(&s, h2, &[(300.0, 100.0), (400.0, 100.0), (400.0, 200.0)]), "{:?}", anchors(&s, h2));
+}
+
+/// Review #11545: the ends looked at by lookups count against a limit too; past it the joining
+/// stops and says so.
+#[test]
+fn the_ends_looked_at_count_against_a_limit() {
+    let mut s = session();
+    plus(&mut s);
+    s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [100, 50]})).unwrap();
+    let fresh: Vec<NodeId> = ids(&r);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Weld by hand after the same trim, with room to look at one end only.
+    s.execute(TRIM, &json!({"at": [100, 50]})).unwrap();
+    let mut d: vectorcraft_doc::Document = (*s.doc().unwrap().doc).clone();
+    let rule = super::join::join_rule(&json!({"joinEnds": true})).unwrap().unwrap();
+    let at = [craft_geom::Point::new(100.0, 100.0)];
+    let tight = super::join::Limits { scanned: 1, ..super::join::Limits::TRIM };
+    let old = std::collections::HashSet::new();
+    let w = super::join::weld(&mut d, None, &at, &fresh, &old, rule, tight).unwrap();
+    assert!(w.limited && w.count == 0, "{w:?}");
+    let w = super::join::weld(&mut d, None, &at, &fresh, &old, rule, super::join::Limits::TRIM).unwrap();
+    assert!(!w.limited && w.count == 1, "{w:?}");
+}
