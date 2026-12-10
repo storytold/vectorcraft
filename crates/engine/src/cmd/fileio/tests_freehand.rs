@@ -118,3 +118,22 @@ fn svg_product_names_do_not_select_the_freehand_reader() {
         assert_eq!(super::detect("drawing.svg", svg.as_bytes()).unwrap().id, "svg");
     }
 }
+
+#[test]
+fn freehand_data_does_not_select_the_positional_pict_reader() {
+    for version in [vec![0x11, 0x01], vec![0, 0x11, 2, 0xff, 0x0c, 0]] {
+        let mut picture = vec![0, 0, 0, 0, 0, 0, 0, 100, 0, 100];
+        picture.extend(version);
+        for offset in [0, 512] {
+            let mut pict = vec![0; offset];
+            pict.extend(&picture);
+            assert!(vectorcraft_metafile::is_pict(&pict));
+            assert!(!vectorcraft_freehand::is_freehand(&pict));
+            assert_eq!(super::detect("picture.bin", &pict).unwrap().id, "pict");
+        }
+        let freehand = vectorcraft_freehand::synth::with_pict_header(&picture);
+        assert!(vectorcraft_metafile::is_pict(&freehand), "fixture exercises the ambiguous probe");
+        assert!(vectorcraft_freehand::read(&freehand, vectorcraft_freehand::Limits::default()).is_ok());
+        assert_eq!(super::detect("drawing.bin", &freehand).unwrap().id, "freehand");
+    }
+}

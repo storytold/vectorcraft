@@ -774,6 +774,20 @@ pub fn demo() -> Vec<u8> {
     demo_at(9)
 }
 
+/// A FreeHand 8 Data record whose opaque bytes match the positional PICT probe.
+pub fn with_pict_header(picture: &[u8]) -> Vec<u8> {
+    let mut data = Buf(Vec::new());
+    data.u16(128);
+    data.u32(512);
+    data.zeros(512);
+    // The AGD header is twelve bytes. The Data length fields take six more.
+    let at: usize = 512 - 12;
+    if let Some(slot) = data.0.get_mut(at..at.saturating_add(picture.len())) {
+        slot.copy_from_slice(picture);
+    }
+    pack_at(&[("Data", data.0)], 0, 0, 8)
+}
+
 /// The same drawing as [`demo`], stored with the layout of FreeHand `version` (8, 9, 10 or 11).
 pub fn demo_at(version: u8) -> Vec<u8> {
     let version = version.clamp(8, 11);
