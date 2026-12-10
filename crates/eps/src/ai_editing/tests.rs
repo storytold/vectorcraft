@@ -13730,6 +13730,67 @@ fn an_envelope_of_type_is_read_back_live_with_its_type() {
     }
 }
 
+/// Type in an envelope's contents bound to a text variable keeps its binding: written live, with
+/// Edit Contents off and on, the envelope opens live again with the variable binding its type, and
+/// again when saved as it opened.
+#[test]
+fn type_in_an_envelope_keeps_its_text_variable() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let typed = |n: &Node| match &n.kind {
+            NodeKind::Envelope { content, .. } => content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        for round in ["saved", "saved again"] {
+            let what = format!("editing {editing}, {round}");
+            let mut doc = alone(envelope.clone());
+            doc.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+            for id in typed(&envelope) {
+                doc.variables.bind(id, "name");
+            }
+            let (p, warnings) = private_data(&doc, &opts()).unwrap();
+            assert!(!warnings.iter().any(|w| w == writer::ENVELOPES || w == writer::BINDINGS), "{what}: {warnings:?}");
+            let mut page = doc.clone();
+            let ids: Vec<vectorcraft_doc::NodeId> = page.layers[0].children().into_iter().flatten().map(|n| n.id).collect();
+            for id in ids {
+                if let Some(n) = page.node_mut(id) {
+                    *n = vectorcraft_effects::expand_live_deep(Some(&doc), n);
+                }
+            }
+            let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0);
+            assert!(layers, "{what}: {notes:?}");
+            let top = read.layers[0].children().cloned().unwrap_or_default();
+            let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+            let bound = typed(back);
+            assert_eq!(bound.len(), 1, "{what}: {back:#?} {notes:?}");
+            assert_eq!(read.variables.objects_of("name"), bound, "{what}: {notes:?}");
+            envelope = (**back).clone();
+        }
+    }
+}
+
+#[test]
+fn type_grouped_inside_an_envelope_warns_that_its_binding_is_omitted() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        let text = content.pop().expect("the envelope contains a text object");
+        let text_id = text.id;
+        content.push(Arc::new(Node::group(doc.alloc_id(), vec![text])));
+        let mut doc = alone(envelope);
+        doc.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+        doc.variables.bind(text_id, "name");
+
+        let (_, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(!warnings.iter().any(|warning| warning == writer::ENVELOPES), "editing {editing}: {warnings:?}");
+        assert!(warnings.iter().any(|warning| warning == writer::BINDINGS), "editing {editing}: {warnings:?}");
+    }
+}
+
 /// A top object over (30, 10)-(170, 90) whose top side is `top` straight segments, falling and
 /// rising by 10 pt between its anchors, and whose other sides are one straight segment each.
 fn uneven_top_object(top: usize) -> kurbo::BezPath {

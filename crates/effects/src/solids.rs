@@ -1465,50 +1465,36 @@ fn half(p: &[Point], values: &[f64], sign: f64) -> Vec<Point> {
 /// A face drawn last (a planar end turned toward the viewer, at depth `f64::MAX`) keeps its place:
 /// no face moves across it. Otherwise `order` as it is.
 fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
-    // The faces of each shape that take part, from left to right for a sweep along x.
-    let mut shapes: Vec<Vec<usize>> = vec![];
-    for (k, f) in faces.iter().enumerate() {
-        if f.outline.len() < 3 || f.plane.is_none() {
-            continue;
-        }
-        if shapes.len() <= f.member {
-            shapes.resize_with(f.member + 1, Vec::new);
-        }
-        shapes[f.member].push(k);
-    }
-    if !shapes.iter().any(|list| list.iter().any(|&k| faces[k].paints != Paints::Fill)) || u32::try_from(faces.len()).is_err() {
+    if u32::try_from(faces.len()).is_err() {
         return order;
     }
-    for list in &mut shapes {
-        list.sort_by(|&a, &b| faces[a].bounds.x0.total_cmp(&faces[b].bounds.x0));
-    }
+    // Planar faces from every member, from left to right for a sweep along x.
+    let mut sweep: Vec<usize> = (0..faces.len()).filter(|&k| faces[k].outline.len() >= 3 && faces[k].plane.is_some()).collect();
+    sweep.sort_by(|&a, &b| faces[a].bounds.x0.total_cmp(&faces[b].bounds.x0));
     // A fill wall and a face of the same shape's covering stroke keep the order [`draw_order`] gave
     // them: the stroke's solid holds the wall, which never shows.
     let covered = |f: &Placed, s: &Placed| f.paints == Paints::Fill && f.side && s.paints == Paints::Stroke && f.member == s.member;
-    // Is there a face of a shape's strokes and a face of the same shape's fill or strokes that the
-    // order of their depths draws the wrong way round where they overlap?
+    // Is any pair drawn in the wrong order where its faces overlap?
     let mut position = vec![0usize; faces.len()];
     for (at, &k) in order.iter().enumerate() {
         position[k] = at;
     }
     let mut checks = 0usize;
     let mut misordered = false;
-    'shapes: for list in &shapes {
-        for (i, &f) in list.iter().enumerate() {
-            let a = &faces[f];
-            for &s in list.iter().skip(i + 1).take_while(|&&s| faces[s].bounds.x0 < a.bounds.x1) {
-                if checks >= MAX_LOCAL_CHECKS {
-                    break 'shapes;
-                }
-                checks += 1;
-                let b = &faces[s];
-                if (a.paints == Paints::Fill && b.paints == Paints::Fill) || covered(a, b) || covered(b, a) || !rects_overlap(a.bounds, b.bounds) {
-                    continue;
-                }
-                if nearer_where_overlapping(a, b).is_some_and(|a_nearer| a_nearer != (position[f] > position[s])) {
-                    misordered = true;
-                    break 'shapes;
-                }
+    'probe: for (i, &f) in sweep.iter().enumerate() {
+        let a = &faces[f];
+        for &s in sweep.iter().skip(i + 1).take_while(|&&s| faces[s].bounds.x0 < a.bounds.x1) {
+            if checks >= MAX_LOCAL_CHECKS {
+                break 'probe;
+            }
+            checks += 1;
+            let b = &faces[s];
+            if covered(a, b) || covered(b, a) || !rects_overlap(a.bounds, b.bounds) {
+                continue;
+            }
+            if nearer_where_overlapping(a, b).is_some_and(|a_nearer| a_nearer != (position[f] > position[s])) {
+                misordered = true;
+                break 'probe;
             }
         }
     }
@@ -1517,8 +1503,6 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
     }
     // Moving those faces must not carry them past any other face they overlap, so every pair of
     // faces with a polygon and a plane that overlap goes in the order of their depths there.
-    let mut sweep: Vec<usize> = (0..faces.len()).filter(|&k| faces[k].outline.len() >= 3 && faces[k].plane.is_some()).collect();
-    sweep.sort_by(|&a, &b| faces[a].bounds.x0.total_cmp(&faces[b].bounds.x0));
     // Each pair in its order: a face, and a face drawn after it (as `u32`: there are fewer faces
     // than that, which is checked above).
     let mut pairs: Vec<(u32, u32)> = vec![];
