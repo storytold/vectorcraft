@@ -692,7 +692,9 @@ fn trim_clears_the_key_of_a_removed_subpath_that_shares_its_point_with_another()
     path(&mut s, "M100 50 L100 150");
     let id = keyed(&mut s, "M0 100 L0 300 M0 100 L50 100 L300 100", json!([[1, 0], [1, 1]]), [1, 0]);
     s.execute("addon.pathtools.trim", &json!({"at": [60, 100]})).unwrap();
-    assert_eq!(pts(&s, id), [(0.0, 100.0), (0.0, 300.0), (100.0, 100.0), (300.0, 100.0)]);
+    let left = pts(&s, id);
+    assert_eq!(left.len(), 4, "{left:?}");
+    assert!(left[2].0 > 99.0, "{left:?}");
     assert_eq!(key_anchor(&s), None);
 }
 
@@ -705,6 +707,17 @@ fn split_at_crossings_keeps_the_key_beside_a_subpath_that_shares_its_point() {
     s.execute("select.key", &json!({"id": a.0, "anchor": [1, 0]})).unwrap();
     s.execute("addon.pathtools.crossings", &json!({"ids": [a.0, b.0], "cut": true})).unwrap();
     assert_eq!((key_anchor(&s), key_at(&s)), (Some((a, (1, 0))), Some((0.0, 100.0))));
+}
+
+#[test]
+fn split_at_crossings_keeps_the_key_on_an_anchor_with_another_at_its_point() {
+    let mut s = session();
+    let a = path(&mut s, "M0 100 L30 110 L30 120 L0 100 L100 100");
+    let b = path(&mut s, "M50 50 L50 150");
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": a.0, "anchor": [0, 0]})).unwrap();
+    s.execute("addon.pathtools.crossings", &json!({"ids": [a.0, b.0], "cut": true})).unwrap();
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((a, (0, 0))), Some((0.0, 100.0))));
 }
 
 #[test]

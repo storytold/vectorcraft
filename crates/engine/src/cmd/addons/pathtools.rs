@@ -202,8 +202,9 @@ fn key_on(sel: &Selection, id: NodeId) -> Option<AnchorRef> {
 
 /// Where anchor `(si, ai)` of `path` comes among `pieces`, the paths that take its place: the index
 /// of the piece, and the anchor of that piece. `from` gives, for each subpath of the pieces in
-/// turn, the subpath of `path` it was cut from. An anchor of a cut subpath is found by its point;
-/// `None` when the pieces of its subpath have no anchor there, or it is not the only one there.
+/// turn, the subpath of `path` it was cut from. An anchor of a cut subpath is found by its point,
+/// among the ones there in the same order; `None` when the pieces have more anchors there, or
+/// fewer.
 fn anchor_in_pieces(path: &PathData, (si, ai): AnchorRef, pieces: &[PathData], from: &[usize]) -> Option<(usize, AnchorRef)> {
     let sp = path.subpaths.get(si)?;
     let subpaths = pieces.iter().enumerate().flat_map(|(n, piece)| piece.subpaths.iter().enumerate().map(move |(i, q)| (n, i, q)));
@@ -215,11 +216,9 @@ fn anchor_in_pieces(path: &PathData, (si, ai): AnchorRef, pieces: &[PathData], f
     }
     let p = sp.anchors.get(ai)?.p;
     let at = |sp: &SubPath| -> Vec<usize> { (0..sp.anchors.len()).filter(|&k| sp.anchors.get(k).is_some_and(|a| a.p.distance(p) <= 1e-6)).collect() };
-    if at(sp).len() != 1 {
-        return None;
-    }
-    let there: Vec<_> = cut.iter().flat_map(|(n, i, q)| at(q).into_iter().map(|k| (*n, (*i, k)))).collect();
-    if let [only] = there.as_slice() { Some(*only) } else { None }
+    let was = at(sp);
+    let now: Vec<_> = cut.iter().flat_map(|(n, i, q)| at(q).into_iter().map(|k| (*n, (*i, k)))).collect();
+    if was.len() == now.len() { was.iter().position(|k| *k == ai).and_then(|nth| now.get(nth).copied()) } else { None }
 }
 
 /// The distinct editable paths (not guides) under `roots`, in traversal order, compound path members included.

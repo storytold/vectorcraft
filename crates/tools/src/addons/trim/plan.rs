@@ -336,7 +336,7 @@ pub fn plan_joined(
         let Some((id, path, b)) = parts.get(i) else { continue };
         let reach = b.inflate(1e-3, 1e-3);
         let others = || parts.iter().enumerate().filter(|(j, (_, _, ob))| *j != i && reach.overlaps(*ob)).map(|(_, (_, o, _))| *o).collect();
-        let Some(Cut { subs, removed, count, from }) =trimmed(*id, path, &others, pick, on, join, &mut budget, &mut work, stretches)? else {
+        let Some(Cut { subs, removed, count, from }) = trimmed(*id, path, &others, pick, on, join, &mut budget, &mut work, stretches)? else {
             continue;
         };
         // A path of one subpath becomes a path per piece; the pieces of one with more stay its subpaths.
