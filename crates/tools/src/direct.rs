@@ -413,7 +413,7 @@ impl DirectSelectionTool {
 
     fn frame_picks_valid(&self, selection: &Selection, revision: (u64, u64)) -> bool {
         let dragging = matches!(self.state, State::TypeArea { began: true, .. })
-            || matches!(self.state, State::Handle { id, .. } if self.frame.contains_key(&id))
+            || matches!(self.state, State::Handle { id, .. } if self.frame.contains_key(&id) && revision == self.frame_revision)
             || matches!(self.state, State::Corner(ref c) if c.adjusting());
         !self.group
             && !self.frame.is_empty()
@@ -1321,6 +1321,8 @@ impl Tool for DirectSelectionTool {
                     self.mesh.unfocus();
                 }
                 if let Some(handle) = hit_handle_frames(cx, p, point, &self.frame_anchors(cx)) {
+                    self.frame = frame_picks.iter().map(|(id, refs)| (*id, refs.iter().copied().collect())).collect();
+                    self.frame_revision = cx.revision;
                     return self.press_handle(cx, ev, p, handle, picks);
                 }
                 if let Some((id, anchor, from)) = hit_spine_point(cx, p, point) {
@@ -2320,8 +2322,11 @@ impl DirectSelectionTool {
             self.pending_frame_sources = corner.frame_sources();
             self.frame = before.into_iter().filter(|(id, _)| !self.pending_frame_sources.contains_key(id)).collect();
         } else {
-            let frames = corner.frame_anchors(cx.doc);
-            self.frame = frames.into_iter().map(|(id, refs)| (id, refs.into_iter().collect())).collect();
+            let mut frames = before;
+            for (id, refs) in corner.frame_anchors(cx.doc) {
+                frames.entry(id).or_default().extend(refs);
+            }
+            self.frame = frames;
         }
         let mut out = corner.finish();
         out.push(Action::Notify(FRAME_PICKED.into()));

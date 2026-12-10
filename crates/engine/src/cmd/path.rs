@@ -966,6 +966,27 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit("Move", |d, sel| {
         if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+            if let Some(n) = d.node_mut(id)
+                && n.extras().perspective.is_none()
+                && let NodeKind::Text(t) = &mut n.kind
+                && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
+            {
+                let Some(anchor) = t.area_frame().and_then(|path| path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).copied()) else {
+                    return Err(EngineError::Other("no such anchor".into()));
+                };
+                if !t.move_area_anchors(&[(si, ai)], pos - anchor.p) {
+                    return Err(EngineError::Other("the area text frame could not be reshaped".into()));
+                }
+                let within = t
+                    .area_frame()
+                    .and_then(|path| path.bounds())
+                    .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
+                if !within {
+                    return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
+                }
+                super::typecmd::refresh_bounds(t);
+                return Ok(());
+            }
             return super::draw2::with_anchor_path(d, id, |path| {
                 let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
                 *a = a.transform(craft_geom::Affine::translate(pos - a.p));
@@ -2703,6 +2724,17 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
         if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
             let outside_perspective = d.node(id).is_some_and(|n| n.extras().perspective.is_none());
+            let was_cut = d.node(id).is_some_and(|n| match &n.kind {
+                NodeKind::Text(text) => match &text.kind {
+                    vectorcraft_doc::TextKind::Area { frame } => text
+                        .frame_corners
+                        .as_deref()
+                        .and_then(|live| vectorcraft_doc::LiveCorners::new(frame, Some(live)))
+                        .is_some_and(|lc| lc.is_cut()),
+                    _ => false,
+                },
+                _ => false,
+            });
             let kept = if let Some(NodeKind::Text(text)) = d.node_mut(id).filter(|_| outside_perspective).map(|n| &mut n.kind) {
                 if let vectorcraft_doc::TextKind::Area { frame } = &text.kind {
                     let (mut frame, mut corners) = (frame.clone(), text.frame_corners.clone());
@@ -2746,7 +2778,8 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 sel.key_anchor = None;
             }
             sel.add(id);
-            return Ok((idx, false));
+            let expanded = was_cut && d.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if t.frame_corners.is_none()));
+            return Ok((idx, expanded));
         }
         let (path, live) = match d.node(id).map(|n| &n.kind) {
             Some(NodeKind::Path { path, live, .. }) => (path, live),

@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::area::{AreaOptions, PathAlign, PathEffect};
 use super::char_style::CharStyle;
 use super::file_fonts::{FileFont, MAX_FILE_FONTS, text_hash};
@@ -448,6 +450,22 @@ impl TextObject {
     /// other type, a degenerate `xf` or a frame that would not be finite.
     pub fn transform_area(&mut self, a: Affine) -> bool {
         let xf = self.xf;
+        if let TextKind::Area { frame } = &self.kind
+            && let Some(live) = &self.frame_corners
+            && xf.determinant().is_finite()
+            && xf.determinant().abs() >= 1e-12
+        {
+            let mut next = frame.clone();
+            let mut corners = Some(live.clone());
+            let anchors = frame.anchors().map(|(si, ai, _)| (si, ai)).collect();
+            if crate::edit_corner_anchors(&mut next, &mut corners, &anchors, |base, _| base.transform(xf.inverse() * a * xf)).is_some()
+                && next.anchors().all(|(_, _, p)| p.p.is_finite() && p.h_in.is_finite() && p.h_out.is_finite())
+            {
+                self.kind = TextKind::Area { frame: next };
+                self.frame_corners = corners;
+                return true;
+            }
+        }
         self.reshape_area(|frame, to_text| {
             frame.transform(to_text * a * xf);
             true
@@ -534,6 +552,57 @@ impl TextObject {
     /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
     /// that would not be finite.
     pub fn set_anchor_path(&mut self, path: &PathData) -> bool {
+        if let TextKind::Area { frame } = &self.kind
+            && let Some(live) = &self.frame_corners
+            && self.xf.determinant().is_finite()
+            && self.xf.determinant().abs() >= 1e-12
+        {
+            let before = frame.clone();
+            let after = path.transformed(self.xf.inverse());
+            let same_shape = before.subpaths.len() == after.subpaths.len()
+                && before.subpaths.iter().zip(&after.subpaths).all(|(a, b)| a.anchors.len() == b.anchors.len());
+            if same_shape {
+                let mut base = before.clone();
+                let mut corners = Some(live.clone());
+                let mut changed = BTreeSet::new();
+                let mut targets = BTreeMap::new();
+                let Some(lc) = crate::LiveCorners::new(&before, Some(live.as_ref())) else { return false };
+                for (si, (old_sp, new_sp)) in before.subpaths.iter().zip(&after.subpaths).enumerate() {
+                    for (ai, (old, new)) in old_sp.anchors.iter().zip(&new_sp.anchors).enumerate() {
+                        if old != new {
+                            changed.insert((si, ai));
+                            let Some(source) = lc.sources().get(si).and_then(|s| s.get(ai)).copied() else { continue };
+                            let mut first = 0;
+                            let source_ref = lc.base.subpaths.iter().enumerate().find_map(|(bsi, sp)| {
+                                let r = (first..first + sp.anchors.len()).contains(&source).then_some((bsi, source - first));
+                                first += sp.anchors.len();
+                                r
+                            });
+                            if let Some(source_ref) = source_ref {
+                                targets.insert(source_ref, (*old, *new));
+                            }
+                        }
+                    }
+                }
+                if !changed.is_empty()
+                    && crate::edit_corner_anchors(&mut base, &mut corners, &changed, |outline, selected| {
+                        for &(si, ai) in selected {
+                            if let (Some((old, new)), Some(anchor)) = (targets.get(&(si, ai)), outline.anchor_mut(si, ai)) {
+                                anchor.p += new.p - old.p;
+                                anchor.h_in += new.h_in - old.h_in;
+                                anchor.h_out += new.h_out - old.h_out;
+                            }
+                        }
+                    })
+                    .is_some()
+                {
+                    let TextKind::Area { frame } = &mut self.kind else { unreachable!() };
+                    *frame = base;
+                    self.frame_corners = corners;
+                    return true;
+                }
+            }
+        }
         self.reshape_local(|frame, to_text| {
             *frame = path.transformed(to_text);
             true

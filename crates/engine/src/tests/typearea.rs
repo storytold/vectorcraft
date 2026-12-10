@@ -654,11 +654,55 @@ fn inserting_on_rounded_area_edge_keeps_other_corners_live() {
     let mut s = session();
     let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
     s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 20})).unwrap();
+    let anchors_before = text(&s, id).area_frame().unwrap().anchor_count();
     s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 2, "t": 0.5})).unwrap();
+    assert_eq!(text(&s, id).area_frame().unwrap().anchor_count(), anchors_before + 1);
     let st = s.doc().unwrap();
     let node = st.doc.node(id).unwrap();
     assert!(text(&s, id).frame_corners.is_some());
     assert!(LiveCorners::of(node).unwrap().radius(0) > 0.0);
+}
+
+#[test]
+fn removing_rounded_area_anchor_keeps_other_corners_live() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 12})).unwrap();
+    s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 0})).unwrap();
+    let st = s.doc().unwrap();
+    let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    assert_eq!(text(&s, id).area_frame().unwrap().anchor_count(), 3);
+    assert!((0..3).all(|i| live.radius(i) > 0.0));
+    assert!(text(&s, id).frame_corners.is_some());
+}
+
+#[test]
+fn changing_rounded_area_handle_keeps_other_corners_live() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 12})).unwrap();
+    let anchor = text(&s, id).area_frame().unwrap().subpaths[0].anchors[0];
+    let at = anchor.h_out + craft_geom::Vec2::new(3.0, 7.0);
+    s.execute("path.setHandle", &json!({"id": id.0, "anchor": 0, "which": "out", "x": at.x, "y": at.y, "independent": true})).unwrap();
+    let st = s.doc().unwrap();
+    let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    assert!((0..4).all(|i| live.radius(i) > 0.0));
+}
+
+#[test]
+fn moving_rounded_area_anchor_with_path_command_keeps_corners_live() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 12})).unwrap();
+    let path = text(&s, id).area_frame().unwrap();
+    let anchor = path.subpaths[0].anchors[0];
+    s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 0, "x": anchor.p.x + 2.0, "y": anchor.p.y + 3.0})).unwrap();
+    let st = s.doc().unwrap();
+    let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    assert!((0..4).all(|i| live.radius(i) > 0.0));
 }
 
 #[test]

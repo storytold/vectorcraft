@@ -478,14 +478,10 @@ fn auto_height(t: &mut TextObject) -> bool {
     }
     // Scale the frame about its top edge, keeping its anchors (and their order) as they are.
     let a = Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, h / b.height()) * Affine::translate((0.0, -b.y0));
-    let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind else { return false };
-    let mut next = frame.clone();
-    next.transform(a);
-    if next.bounds().is_none_or(|nb| ![nb.x0, nb.y0, nb.x1, nb.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD)) {
+    if !t.transform_area(a) {
         return false;
     }
-    *frame = next;
-    true
+    auto_height_frame(t).is_some_and(|next| [next.x0, next.y0, next.x1, next.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
 }
 
 /// The bisection [`auto_height`] runs for text in columns, from `lo` (taken not to fit) and `hi`
@@ -1165,7 +1161,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`TextObject::move_area_anchors`]) and lay its text out again. False, changing nothing, when
 /// `f` fails or the frame would reach past [`crate::MAX_COORD`] (the text flows over its height).
 pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObject) -> bool) -> bool {
-    let before = t.kind.clone();
+    let before = (t.kind.clone(), t.frame_corners.clone());
     let within = |t: &TextObject| match &t.kind {
         vectorcraft_doc::TextKind::Area { frame } => {
             frame.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
@@ -1175,7 +1171,7 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     let height = |t: &TextObject| auto_height_frame(t).map(|b| b.height());
     let was = height(t);
     if !(f(t) && within(t)) {
-        t.kind = before;
+        (t.kind, t.frame_corners) = before;
         return false;
     }
     // Setting the height by hand turns Auto Size off (as in Illustrator); a new width keeps it.

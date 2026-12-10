@@ -143,6 +143,7 @@ impl PathWidgets {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CornerWidgets {
     paths: Vec<PathWidgets>,
+    hidden_paths: Vec<PathWidgets>,
     /// Every corner of every selected path with corners is selected, those whose widgets are
     /// hidden included.
     every: bool,
@@ -150,7 +151,7 @@ pub struct CornerWidgets {
 
 impl CornerWidgets {
     pub fn with_frame_picks(mut self, doc: &Document, frames: &[(NodeId, Vec<(usize, usize)>)]) -> Self {
-        for path in &mut self.paths {
+        for path in self.paths.iter_mut().chain(&mut self.hidden_paths) {
             let Some((_, refs)) = frames.iter().find(|(id, _)| *id == path.id) else { continue };
             let Some(lc) = doc.node(path.id).filter(|n| crate::select::is_area_type(n)).and_then(LiveCorners::of) else { continue };
             let refs = refs.iter().copied().collect();
@@ -160,7 +161,7 @@ impl CornerWidgets {
                 widget.picked = picked.contains(&widget.corner.index);
             }
         }
-        self.every = self.paths.iter().all(|path| path.whole);
+        self.every = self.paths.iter().chain(&self.hidden_paths).all(|path| path.whole);
         self
     }
     /// The widgets at `zoom` (screen px per document point), if the selection has them: on any
@@ -169,10 +170,10 @@ impl CornerWidgets {
         // Made for the first path, then shared: the art on the locked artboards is measured once.
         let locks = std::cell::OnceCell::new();
         let editable = |id| locks.get_or_init(|| doc.editable())(id);
-        let mut paths: Vec<_> = selection.objects.iter().filter_map(|id| PathWidgets::of(doc, selection, *id, zoom, any_path, &editable)).collect();
-        let every = paths.iter().all(|p| p.whole);
-        paths.retain(|p| !p.widgets.is_empty());
-        (!paths.is_empty()).then_some(Self { paths, every })
+        let paths: Vec<_> = selection.objects.iter().filter_map(|id| PathWidgets::of(doc, selection, *id, zoom, any_path, &editable)).collect();
+        let (visible, hidden): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| !p.widgets.is_empty());
+        let every = !visible.is_empty() && visible.iter().chain(&hidden).all(|p| p.whole);
+        (!visible.is_empty()).then_some(Self { paths: visible, hidden_paths: hidden, every })
     }
 
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than: the widgets of
@@ -181,7 +182,10 @@ impl CornerWidgets {
         for p in &mut self.paths {
             p.widgets.retain(|w| w.angle <= max + 1e-9);
         }
-        self.paths.retain(|p| !p.widgets.is_empty());
+        let (visible, hidden): (Vec<_>, Vec<_>) = std::mem::take(&mut self.paths).into_iter().partition(|p| !p.widgets.is_empty());
+        self.paths = visible;
+        self.hidden_paths.extend(hidden);
+        self.every = self.paths.iter().chain(&self.hidden_paths).all(|p| p.whole);
         (!self.paths.is_empty()).then_some(self)
     }
 

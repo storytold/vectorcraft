@@ -112,6 +112,38 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let curvature = switch_or(p, "curvature", false, C)?;
     let removed = s.edit("Delete Anchor Point", |d, sel| {
         if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+            // Remove a rounded frame anchor from its uncut outline so untouched radii stay live.
+            if let Some(n) = d.node_mut(id)
+                && n.extras().perspective.is_none()
+                && let NodeKind::Text(t) = &mut n.kind
+                && let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind
+                && t.frame_corners.is_some()
+            {
+                let mut next = frame.clone();
+                let mut live = t.frame_corners.clone();
+                let anchors = [(si, ai)].into_iter().collect();
+                let did_remove = vectorcraft_doc::remove_corner_anchors(&mut next, &mut live, &anchors, |sp, gone| {
+                    if curvature {
+                        for &index in gone.iter().rev() {
+                            vectorcraft_tools::draw2::curvature_remove(sp, index);
+                        }
+                    } else {
+                        po::remove_anchors(sp, gone);
+                    }
+                })
+                .is_some();
+                if did_remove {
+                    if next.subpaths.iter().any(|sp| sp.anchors.len() < 3) {
+                        return Err(EngineError::Other("An area text frame needs at least three anchors per closed contour.".into()));
+                    }
+                    *frame = next;
+                    t.frame_corners = live;
+                    super::super::typecmd::refresh_bounds(t);
+                    sel.anchors.remove(&id);
+                    sel.segments.remove(&id);
+                    return Ok(false);
+                }
+            }
             // Type on a path keeps its path: the anchor goes only while two or more stay.
             with_anchor_path(d, id, |path| {
                 let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;

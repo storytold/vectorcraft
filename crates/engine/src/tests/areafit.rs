@@ -3,7 +3,7 @@
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
-use vectorcraft_doc::{AreaFit, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{AreaFit, LiveCorners, NodeKind, TextKind, TextObject};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -109,6 +109,7 @@ fn inspect_reports_overflow_and_fit_scale() {
 fn auto_height_follows_edits_in_the_same_undo_step() {
     let mut s = session();
     let id = area(&mut s, 200.0, 300.0, "One line", json!({"fit": "autoHeight"}));
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 8})).unwrap();
     let one = frame(&s, id);
     assert!(one.height() < 30.0, "the frame fits one line: {one:?}");
     assert_eq!((one.x0, one.y0, one.width()), (0.0, 0.0, 200.0), "top and width stay");
@@ -118,6 +119,10 @@ fn auto_height_follows_edits_in_the_same_undo_step() {
     assert_eq!(undo_len(&s), n + 1);
     let grown = frame(&s, id);
     assert!(grown.height() > one.height() * 2.0, "{grown:?}");
+    let st = s.doc().unwrap();
+    let live = LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    assert!(text(&s, id).frame_corners.is_some());
+    assert!((0..4).all(|i| live.radius(i) > 0.0));
     assert!(!overflows(&s, id), "the grown frame holds the text");
     // Tight: a point less overflows.
     let mut t = text(&s, id);
