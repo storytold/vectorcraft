@@ -468,6 +468,11 @@ pub(crate) fn apply_output(app: &mut VectorcraftApp, out: &ColorPanelOutput) {
     apply_with(app, &tgt, PanelTarget::Foreground, out);
 }
 
+/// The freeform popover has already verified the point it owns, even when the proxy paint is mixed.
+pub(crate) fn apply_point_output(app: &mut VectorcraftApp, index: usize, color: Color, out: &ColorPanelOutput) {
+    apply_with(app, &Target::Point { index, color }, PanelTarget::Foreground, out);
+}
+
 /// [`target`] with the "?" state of [`mixed_now`], for callers without the panel's pass.
 pub(crate) fn target_now(app: &VectorcraftApp) -> Target {
     target_with(app, mixed_now(app))

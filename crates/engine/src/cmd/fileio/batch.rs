@@ -93,6 +93,11 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     if s.previewing && cmds.iter().any(|step| step.get("command").and_then(Value::as_str).is_some_and(|id| id.starts_with("edit.undoGroup."))) {
         return Err(bad("command.batch", "`edit.undoGroup.*` steps are not accepted in a preview"));
     }
+    let require_save_path = match p.get("requireSavePath") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad("command.batch", "`requireSavePath` must be true or false")),
+    };
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
     // Concept to Vector jobs, the selected gradient stop, midpoint and freeform point, the
@@ -129,7 +134,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let confined = no_files.as_ref().map(|roots| (roots, confined_steps));
     // The first step begins the interaction the steps run inside.
     let first_interaction = s.interactions_begun;
-    let r = run_steps(s, &label, artboard, (inside, kept_paint_step, &mut preview_state), confined, &mut cmds, &mut grouped);
+    let r = run_steps(s, &label, artboard, require_save_path, (inside, kept_paint_step, &mut preview_state), confined, &mut cmds, &mut grouped);
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) if discard => {
@@ -274,13 +279,16 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
 /// gets that artboard as its `index`. A Fit to Artwork Bounds step that still names neither gets
 /// `index` 0, the command's default. A Fit to Artwork Bounds step's journal entry records the
 /// `indices` or `index` it got.
+/// With `require_save_path`, a `document.save` step must write a file.
 /// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them. `inside` is the
 /// first step with separate-command paint handling, and the step before which the new-art paints go
 /// into the slot it gives.
+#[allow(clippy::too_many_arguments)]
 fn run_steps(
     s: &mut Session,
     label: &str,
     artboard: Option<u64>,
+    require_save_path: bool,
     inside: (Option<u64>, Option<u64>, &mut Option<PreviewState>),
     no_files: Option<(&Arc<crate::file_access::AutomationRoots>, u64)>,
     cmds: &mut [Value],
@@ -359,7 +367,11 @@ fn run_steps(
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::file_access::confine(roots, || s.execute_step(&id, &params))));
         s.batch_previewing = batch_previewing;
         let result = result.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
-        let (v, noted) = result.map_err(|e| EngineError::Other(format!("batch step {} (`{id}`) failed: {e}", results.len())))?;
+        let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
+        let (v, noted) = result.map_err(|e| step_error(&e.to_string()))?;
+        if require_save_path && id == "document.save" && v.get("path").is_none() && v.get("dataBase64").is_some() {
+            return Err(step_error("the document has no file of its own to save to"));
+        }
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }

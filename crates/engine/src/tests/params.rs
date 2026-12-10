@@ -652,7 +652,7 @@ fn a_batch_checks_its_steps() {
     }
     assert_eq!(
         refusal("command.batch", json!({"steps": []})),
-        "unknown parameter `steps`; the command takes: label, commands, inside, artboard, fileAccess, previewFileAccess, discard, keepPreviewPaint, preservePaint"
+        "unknown parameter `steps`; the command takes: label, commands, inside, requireSavePath, artboard, fileAccess, previewFileAccess, discard, keepPreviewPaint, preservePaint"
     );
 }
 
