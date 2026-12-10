@@ -388,6 +388,17 @@ fn editing_data_past_256_mb_reopens() {
 }
 
 #[test]
+fn editing_data_with_decode_parameters_is_read_through_them() {
+    use std::io::Write;
+    // Two PNG rows of one byte, each after its filter type (None).
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&[0, b'h', 0, b'i']).unwrap();
+    let entries = "/Type /EmbeddedFile /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1 >>";
+    let e = open_pdf(&attachment_pdf(EDITING_FILE, entries, &z.finish().unwrap()), None).unwrap().editing().unwrap();
+    assert_eq!(e.data, b"hi");
+}
+
+#[test]
 fn editing_data_the_reader_cannot_decode_is_named() {
     let bytes = attachment_pdf(EDITING_FILE, "/Type /EmbeddedFile /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 0 >>", b"x");
     let e = open_pdf(&bytes, None).map(|_| ()).unwrap_err().to_string();

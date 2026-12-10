@@ -322,12 +322,13 @@ pub(crate) fn editing_refused(stream: &Stream<'_>) -> Option<Refusal> {
 
 /// The editing data in `stream`, decoded within its [`editing_budget`]: `None` past it. Data with
 /// no filters is the file's own bytes and comes back whole, as [`decode`] takes it for any stream.
-/// A filter or predictor this doesn't read, and damaged data, are left to the reader's own
-/// decoding, within its ordinary limit.
+/// Data with decode parameters (a predictor, or `EarlyChange` for one filter of several), a filter
+/// this doesn't read, and damaged data are left to the reader's own decoding, within its ordinary
+/// limit.
 pub(crate) fn editing_decoded(stream: &Stream<'_>) -> Option<Vec<u8>> {
     let dict = stream.dict();
     let reader = || stream.decoded().ok().map(Cow::into_owned);
-    if maybe_content(dict) || params(dict).iter().any(|p| p.get::<u8>(b"Predictor").unwrap_or(1) != 1) {
+    if maybe_content(dict) || [&b"DecodeParms"[..], b"DP"].iter().any(|k| dict.contains_key(k)) {
         return reader();
     }
     match decode_up_to(&stream.raw_data(), dict, true, editing_budget(dict)) {
