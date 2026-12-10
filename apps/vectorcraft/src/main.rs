@@ -89,7 +89,7 @@ use craft::settings::SharedSettings;
 use craft::ui::InstallSpec;
 use craft::ui::shell::embed;
 use craft::window::Prefix;
-use craft::window::policy::{TitleBarPref, decide_for};
+use craft::window::policy::decide_for;
 use craft::window::restore::Store;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
@@ -788,9 +788,14 @@ fn main() -> std::process::ExitCode {
     let wayland = shell_info.backend == Backend::Wayland;
     let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing);
     let shell_info = shell_info.caps(caps);
-    let titlebar_pref =
-        if engine_pref("systemTitleBar").and_then(|v| v.as_bool()).unwrap_or(false) { TitleBarPref::System } else { TitleBarPref::Integrated };
-    let decision = decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, titlebar_pref);
+    let (decision, desktop_keeps_frame) = window_frame::startup_titlebar(
+        shell_info.backend,
+        cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")),
+        engine_pref,
+        |key| std::env::var(key).ok(),
+        |pref| decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, pref),
+    );
+    let titlebar_from_env = decision.overridden.is_some();
     let custom_titlebar = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
     let options = native_options(custom_titlebar);
     #[cfg(target_os = "linux")]
@@ -982,6 +987,8 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_script_data(&mut session);
                 let mut app = VectorcraftApp::new(session, services);
                 load_prefs(&mut app, &settings);
+                app.titlebar_from_env = titlebar_from_env;
+                app.desktop_keeps_frame = desktop_keeps_frame;
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
                 egui_extras::install_image_loaders(ctx);
