@@ -33,6 +33,10 @@ pub(crate) struct Style {
     /// whatever its length (not by at most an eighth of it), and the fit is checked against the
     /// outline smoothed by `sigma` (not against the outline itself).
     pub contour: bool,
+    /// How loosely Black and White mode follows an outline, 0 (Paths 100: as tightly as `tol`
+    /// says) to 1 (Paths 0): bumps along an edge shorter than a length this sets, which grows with
+    /// the image's size, are smoothed away (see `fit::loosen`). The other modes leave it 0.
+    pub loose: f64,
 }
 
 impl Default for Style {
@@ -52,6 +56,7 @@ impl Default for Style {
             check_step: 0.03,
             upright: false,
             contour: false,
+            loose: 0.0,
         }
     }
 }
