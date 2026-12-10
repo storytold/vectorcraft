@@ -364,19 +364,19 @@ fn home_hides_floating_tools_and_restores_their_placement() {
 fn home_tools_visibility_and_reveal_keep_the_saved_floating_place() {
     let mut h = Harness::new();
     let tools = h.float("tools");
-    let params = json!({"panel": "tools", "toggle": true});
+    let params = json!({});
     let placement = floating_window(layout_of(&h.app.ui), "tools").unwrap().rect;
-    assert_eq!(crate::menus::checked(&h.app, "window.panel", &params), Some(true));
+    assert_eq!(crate::menus::checked(&h.app, "window.toolbar", &params), Some(true));
 
     h.app.run("app.home", json!({})).unwrap();
     assert!(!h.main_frame(vec![]).viewport_output.contains_key(&tools));
     assert!(!visible(&h.app, "tools"));
-    assert_eq!(crate::menus::checked(&h.app, "window.panel", &params), Some(false));
+    assert_eq!(crate::menus::checked(&h.app, "window.toolbar", &params), Some(false));
 
     let reason = tools_reveal_unavailable(&h.app).unwrap();
     for (command, args) in [
-        ("window.panel", params.clone()),
-        ("window.panel.activate", json!({"panel": "Tools"})),
+        ("window.toolbar", params.clone()),
+        ("window.panel.activate", json!({"panel": "tools"})),
         ("ui.dock", json!({"operation": "open", "panel": "tools"})),
         ("window.panel.layout", json!({"action": Action::activate(String::from("tools"))})),
     ] {
@@ -386,7 +386,7 @@ fn home_tools_visibility_and_reveal_keep_the_saved_floating_place() {
 
     h.app.run("window.panel.close", json!({"panel": "tools"})).unwrap();
     assert!(floating_window(layout_of(&h.app.ui), "tools").is_none());
-    assert_eq!(h.app.run("window.panel", params.clone()).unwrap_err(), reason);
+    assert_eq!(h.app.run("window.toolbar", params.clone()).unwrap_err(), reason);
     assert_eq!(h.app.run("window.panel.activate", json!({"panel": "tools"})).unwrap_err(), reason);
     assert!(floating_window(layout_of(&h.app.ui), "tools").is_none());
 
@@ -399,8 +399,13 @@ fn home_tools_visibility_and_reveal_keep_the_saved_floating_place() {
     h.main_frame(vec![]);
     assert!(window_viewport(&h.app, "tools").is_none());
     assert!(visible(&h.app, "tools"));
-    h.app.run("window.panel", params.clone()).unwrap();
-    assert_eq!(crate::menus::checked(&h.app, "window.panel", &params), Some(true));
+    assert_eq!(crate::menus::checked(&h.app, "window.toolbar", &params), Some(true));
+    assert_eq!(h.app.run("window.toolbar", params.clone()).unwrap(), json!(false));
+    assert_eq!(crate::menus::checked(&h.app, "window.toolbar", &params), Some(false));
+    assert_eq!(h.app.run("window.toolbar", params.clone()).unwrap(), json!(true));
+    assert!(visible(&h.app, "tools"));
+    assert!(floating_window(layout_of(&h.app.ui), "tools").is_none());
+    assert_eq!(crate::menus::checked(&h.app, "window.toolbar", &params), Some(true));
 }
 
 #[test]
