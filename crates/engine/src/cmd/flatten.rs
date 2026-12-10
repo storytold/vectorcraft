@@ -52,10 +52,17 @@ mod presets;
 mod report;
 
 pub(crate) use analysis::{carry, outlined_text, see_through_images};
-pub(crate) use apply::{expand_transparent_tile_images, flatten_document, flatten_expanded, has_transparent_tile_images};
+#[cfg(test)]
+pub(crate) use apply::flatten_expanded;
+pub(crate) use apply::{
+    expand_transparent_tile_images, flatten_document, flatten_document_noting, flatten_expanded_noting, has_transparent_tile_images,
+};
 #[cfg(test)]
 pub(crate) use apply::{with_clips_ignored, with_every_region};
 pub use commands::specs;
 pub use options::FlattenOptions;
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
 pub use report::{FlattenReport, Highlight, Overprints, report};
+
+/// The export warning given when flattening writes a gradient or mesh as an image.
+pub(crate) const GRADIENTS_RASTERIZED: &str = "gradients or meshes that meet transparency are written as images: see the flattener preset";

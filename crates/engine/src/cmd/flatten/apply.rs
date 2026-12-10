@@ -74,6 +74,8 @@ pub(super) struct Area {
     clip: Option<PathData>,
     /// The raster/vector balance rasterizes the whole group (it splits into too many regions).
     pub(super) whole: bool,
+    /// A gradient or mesh shows in it.
+    pub(super) gradients: bool,
 }
 
 impl Area {
@@ -83,10 +85,10 @@ impl Area {
     }
 }
 
-/// Flat-colour regions: their outlines and paints.
+/// Solid or gradient regions: their outlines and paints.
 pub(super) type Regions = Vec<(PathData, RegionFill)>;
 
-/// A flat-colour region's paint.
+/// A solid or gradient region's paint.
 pub(super) struct RegionFill {
     paint: Paint,
     alpha: f32,
@@ -487,14 +489,27 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
     let mut vector: Vec<(usize, RegionFill)> = vec![];
     let mut complex: Vec<usize> = vec![];
     let mut gradients_only = !all;
+    // Per region, whether a gradient or mesh shows in it.
+    let mut meets_gradient = vec![false; regions.len()];
     for (k, r) in regions.iter().enumerate() {
         // Art outside the clipping path of its clip group draws nothing there.
         let shown = |i: &&usize| b.kinds[**i] == Kind::Vector || !(clips_count() && b.hidden(**i, &r.sources));
-        if all || r.sources.iter().filter(shown).any(|&i| b.kinds[i] != Kind::Vector) {
-            gradients_only &= r.sources.iter().filter(shown).all(|&i| b.kinds[i] == Kind::Gradient);
-            complex.push(k);
-        } else if let Some(fill) = region_fill(&elems, &r.sources, o, cmyk) {
-            vector.push((k, fill));
+        let unflat: Vec<usize> = r.sources.iter().filter(shown).copied().filter(|&i| b.kinds[i] != Kind::Vector).collect();
+        meets_gradient[k] = unflat.iter().any(|&i| b.gradient_art[i]);
+        let fill = match unflat.as_slice() {
+            _ if all => Filled::Complex,
+            [] => region_fill(&elems, &r.sources, o, cmyk),
+            // The one gradient there composites with constant art: its colors make a gradient.
+            [i] if !b.kinks => b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(&elems, &r.sources, g, o, cmyk)),
+            _ => Filled::Complex,
+        };
+        match fill {
+            Filled::Paint(f) => vector.push((k, f)),
+            Filled::Nothing => {}
+            Filled::Complex => {
+                gradients_only &= r.sources.iter().filter(shown).all(|&i| b.kinds[i].is_gradient());
+                complex.push(k);
+            }
         }
     }
     let bounds = |ks: &[usize]| ks.iter().filter_map(|&k| regions[k].path.bounds()).reduce(|a, b| a.union(b));
@@ -519,10 +534,11 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
         }
     }
     let raster_rect = if all { plain.iter().filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
+    let gradients = if all { b.gradient_art.iter().any(|g| *g) } else { complex.iter().any(|&k| meets_gradient[k]) };
     let area = raster_rect.map(|rect| {
         let clip = o.clip_complex_regions.then(|| PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect()));
         let ppi = if gradients_only { o.gradient_ppi } else { o.line_art_ppi };
-        Area { rect, ppi, clip: clip.filter(|c| !c.is_empty()), whole: all }
+        Area { rect, ppi, clip: clip.filter(|c| !c.is_empty()), whole: all, gradients }
     });
     let vector = vector.into_iter().map(|(k, f)| (regions[k].path.clone(), f)).collect();
     Some((vector, area))
@@ -583,14 +599,33 @@ pub(crate) fn with_clips_ignored<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// The flat colour of a region covered by `sources` (CMYK in a `cmyk` document); `None` where
-/// nothing paints it.
-fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool) -> Option<RegionFill> {
-    let mut c = Composer { sources, top: None, plane: 0 };
+/// What a region becomes.
+enum Filled {
+    /// A region of this paint.
+    Paint(RegionFill),
+    /// Nothing paints it.
+    Nothing,
+    /// It is rasterized.
+    Complex,
+}
+
+/// What the region `c` composites.
+struct Composited {
+    /// Its color (CMYK in a CMYK document).
+    color: Color,
+    /// The composited pixel.
+    px: Px,
+    /// In a CMYK document, the composited K plane ([`Fill::planes`]).
+    k: Option<f32>,
+    /// Whether the art paints the region.
+    painted: bool,
+}
+
+/// What the region `c` composites (CMYK in a `cmyk` document). With Preserve Alpha it stays over
+/// nothing, else it goes over white.
+fn region_color<'a>(c: &mut Composer<'a>, elems: &'a [Elem], o: &FlattenOptions, cmyk: bool) -> Composited {
+    c.plane = 0;
     let alone = c.eval(elems, CLEAR);
-    if alone[3] < 0.5 / 255.0 {
-        return None;
-    }
     // The white goes under the finished art, as under the renderer's: blend modes read only the art.
     let on_page = |p: Px| if o.preserve_alpha { p } else { composite(BlendMode::Normal, WHITE, p) };
     let px = on_page(alone);
@@ -600,9 +635,6 @@ fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool
         c.plane = 1;
         on_page(c.eval(elems, CLEAR))[0]
     });
-    // A paint showing as it is keeps its colour (spot, process, swatch) and overprint.
-    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
-    let same = |f: &Fill| px[3] >= 1.0 - 1e-4 && near(&f.planes[0], &rgb) && k.is_none_or(|k| near(&f.planes[1][..1], &[k]));
     let color = match k {
         Some(k) => {
             let [c, m, y, k] = planes_cmyk(rgb, k);
@@ -610,11 +642,151 @@ fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool
         }
         None => Color::rgb(rgb[0], rgb[1], rgb[2]),
     };
+    Composited { color, px, k, painted: alone[3] >= 0.5 / 255.0 }
+}
+
+/// The flat color of a region covered by `sources` (CMYK in a `cmyk` document).
+fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool) -> Filled {
+    let mut c = Composer::new(sources);
+    let Composited { color, px, k, painted } = region_color(&mut c, elems, o, cmyk);
+    if c.unsampled {
+        return Filled::Complex;
+    }
+    if !painted {
+        return Filled::Nothing;
+    }
+    let rgb = [px[0], px[1], px[2]];
+    // A paint showing as it is keeps its colour (spot, process, swatch) and overprint.
+    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    let same = |f: &Fill| px[3] >= 1.0 - 1e-4 && near(&f.planes[0], &rgb) && k.is_none_or(|k| near(&f.planes[1][..1], &[k]));
     let (paint, overprint) = match c.top {
         Some(f) if o.preserve_overprints && same(f) => (f.paint.clone(), f.overprint),
         _ => (Paint::solid(color), false),
     };
-    Some(RegionFill { paint, alpha: px[3], overprint })
+    Filled::Paint(RegionFill { paint, alpha: px[3], overprint })
+}
+
+/// Most stops a region's gradient ([`ramp_fill`]) gets.
+const RAMP_STOPS: usize = 256;
+
+/// How far (in 0..1, per color channel and alpha) a region's gradient may stray from the colors
+/// the art composites.
+const RAMP_TOLERANCE: f32 = 1.0 / 255.0;
+
+/// Halvings of a span between two stops of a region's gradient, at most.
+const RAMP_DEPTH: u32 = 12;
+
+/// A color of a region's gradient: its channels (R, G, B and 0, or C, M, Y and K) and alpha.
+type RampColor = [f32; 5];
+
+/// The region covered by `sources` where `g` (placed in the document) is the only art without a
+/// flat color: `g`'s geometry with stops of the colors the art composites at each place along
+/// it (CMYK in a `cmyk` document), where the colors between those stops stay within
+/// [`RAMP_TOLERANCE`] of the art's with at most [`RAMP_STOPS`] stops. Rasterized where they don't.
+fn ramp_fill(elems: &[Elem], sources: &[usize], g: &vectorcraft_color::GradientPaint, o: &FlattenOptions, cmyk: bool) -> Filled {
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    let mut failed = false;
+    let mut painted = false;
+    let mut at = |t: f32| -> RampColor {
+        let mut c = Composer::new(sources);
+        c.along = Some(t);
+        let got = region_color(&mut c, elems, o, cmyk);
+        failed |= c.unsampled;
+        painted |= got.painted;
+        let [a, b, c, d] = match got.color {
+            Color::Cmyk { c, m, y, k } => [c, m, y, k],
+            other => {
+                let [r, g, b] = other.to_rgb();
+                [r, g, b, 0.0]
+            }
+        };
+        [a, b, c, d, got.px[3].min(1.0)]
+    };
+    // The places of its expanded stops (as the renderer mixes them) split the gradient into spans
+    // the colors change smoothly over; at a place two stops share, the color jumps, so each span
+    // starts just past its first place. A place that is not a number leaves the region rasterized.
+    if g.gradient.expanded().any(|(t, ..)| !t.is_finite()) {
+        return Filled::Complex;
+    }
+    let mut places: Vec<f32> = g.gradient.expanded().map(|(t, ..)| t.clamp(0.0, 1.0)).chain([0.0, 1.0]).collect();
+    places.sort_by(f32::total_cmp);
+    places.dedup();
+    // Before the first place the gradient shows its first stop, which stops sharing place 0 hide
+    // from the first span.
+    let mut stops: Vec<(f32, RampColor)> = vec![(0.0, at(0.0))];
+    for w in places.windows(2) {
+        let (t0, t1) = (w[0], w[1]);
+        let first = at(t0 + (t1 - t0) * 1e-5);
+        let last = at(t1);
+        match stops.last() {
+            Some((t, c)) if *t == t0 && near_ramp(c, &first) => {}
+            _ => stops.push((t0, first)),
+        }
+        if !split(&mut at, (t0, first), (t1, last), 0, &mut stops) {
+            return Filled::Complex;
+        }
+        stops.push((t1, last));
+        if stops.len() > RAMP_STOPS {
+            return Filled::Complex;
+        }
+    }
+    // Past the last place it shows its last stop, which stops sharing place 1 hide from the last
+    // span.
+    let after = at(2.0);
+    if stops.last().is_none_or(|(_, c)| !near_ramp(c, &after)) {
+        stops.push((1.0, after));
+    }
+    if stops.len() > RAMP_STOPS || failed {
+        return Filled::Complex;
+    }
+    if !painted || stops.iter().all(|(_, c)| c[4] < 0.5 / 255.0) {
+        return Filled::Nothing;
+    }
+    let color = |[a, b, c, d, _]: RampColor| if cmyk { Color::cmyk(a, b, c, d) } else { Color::rgb(a, b, c) };
+    // Art over the gradient that hides it leaves one color.
+    if let Some((_, first)) = stops.first().copied()
+        && stops.iter().all(|(_, c)| near_ramp(c, &first))
+    {
+        return Filled::Paint(RegionFill { paint: Paint::solid(color(first)), alpha: first[4], overprint: false });
+    }
+    let stops = stops.into_iter().map(|(t, c)| GradientStop { opacity: c[4], ..GradientStop::new(t, color(c)) }).collect();
+    let gradient = Gradient { stops, spread: g.gradient.spread, repeats: g.gradient.repeats, ..Gradient::new(g.gradient.kind, vec![]) };
+    let paint = GradientPaint { gradient, geom: g.geom, angle: g.angle, swatch: None, freeform: None };
+    Filled::Paint(RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint: false })
+}
+
+/// Whether colors `a` and `b` of a region's gradient look alike: their alphas, and their channels
+/// as much as each shows (times its alpha), within [`RAMP_TOLERANCE`].
+fn near_ramp(a: &RampColor, b: &RampColor) -> bool {
+    (a[4] - b[4]).abs() <= RAMP_TOLERANCE && (0..4).all(|i| (a[i] * a[4] - b[i] * b[4]).abs() <= RAMP_TOLERANCE)
+}
+
+/// Adds to `stops` (in order) the stops between `(t0, c0)` and `(t1, c1)` that keep the colors
+/// in between, which `at` gives, within [`RAMP_TOLERANCE`] of the straight mix of the two: none
+/// when the mix is close enough, else the halfway stop and those on either side of it. `false`
+/// when [`RAMP_DEPTH`] halvings or [`RAMP_STOPS`] stops don't get close enough.
+fn split(
+    at: &mut impl FnMut(f32) -> RampColor,
+    (t0, c0): (f32, RampColor),
+    (t1, c1): (f32, RampColor),
+    depth: u32,
+    stops: &mut Vec<(f32, RampColor)>,
+) -> bool {
+    // Mixed as the renderer mixes a gradient's stops: color and alpha each on its own.
+    let mix = |u: f32| -> RampColor { std::array::from_fn(|i| c0[i] + (c1[i] - c0[i]) * u) };
+    let off = |u: f32, c: &RampColor| !near_ramp(&mix(u), c);
+    let half = at((t0 + t1) / 2.0);
+    if !off(0.5, &half) && !off(0.25, &at(t0 + (t1 - t0) * 0.25)) && !off(0.75, &at(t0 + (t1 - t0) * 0.75)) {
+        return true;
+    }
+    if depth >= RAMP_DEPTH || stops.len() >= RAMP_STOPS {
+        return false;
+    }
+    let m = ((t0 + t1) / 2.0, half);
+    split(at, (t0, c0), m, depth + 1, stops) && {
+        stops.push(m);
+        split(at, m, (t1, c1), depth + 1, stops)
+    }
 }
 
 /// `art` rendered over `rect` at `ppi`: over white with the white the art doesn't cover taken out
@@ -764,8 +936,14 @@ pub(crate) fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions)
 /// `o` counts ([`FlattenOptions::counts_colorize`]) are expanded; see-through tile pixels are
 /// expanded when `o.no_transparency` counts them. `None` when nothing changes.
 pub(crate) fn flatten_document(doc: &Document, o: &FlattenOptions) -> Result<Option<Document>> {
+    flatten_document_noting(doc, o).map(|(d, _)| d)
+}
+
+/// [`flatten_document`], and whether a gradient or mesh went into an image.
+pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Result<(Option<Document>, bool)> {
     let expanded = expand_transparent_tile_images(doc, o)?;
-    Ok(flatten_expanded(expanded.as_ref().unwrap_or(doc), o)?.or(expanded))
+    let (flat, gradients) = flatten_expanded_noting(expanded.as_ref().unwrap_or(doc), o)?;
+    Ok((flat.or(expanded), gradients))
 }
 
 fn has_layer_container_transparency(n: &Node) -> bool {
@@ -774,7 +952,19 @@ fn has_layer_container_transparency(n: &Node) -> bool {
 
 /// [`flatten_document`] for `doc` whose pattern tile images were expanded already
 /// ([`expand_transparent_tile_images`]).
+#[cfg(test)]
 pub(crate) fn flatten_expanded(doc: &Document, o: &FlattenOptions) -> Result<Option<Document>> {
+    flatten_expanded_noting(doc, o).map(|(d, _)| d)
+}
+
+/// The flattened document, and whether a gradient or mesh went into an image.
+pub(crate) fn flatten_expanded_noting(doc: &Document, o: &FlattenOptions) -> Result<(Option<Document>, bool)> {
+    let mut gradients = false;
+    let flat = flatten_expanded_with(doc, o, &mut gradients)?;
+    Ok((flat, gradients))
+}
+
+fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut bool) -> Result<Option<Document>> {
     let outlining = o.text_to_outlines || o.strokes_to_outlines || !o.preserve_overprints;
     let needs_flatten = outlining
         || doc.layers.iter().any(|l| {
@@ -791,6 +981,7 @@ pub(crate) fn flatten_expanded(doc: &Document, o: &FlattenOptions) -> Result<Opt
         roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
     let plan = plan(&d, &roots, o, true)?;
+    *gradients = plan.flat.iter().any(|f| f.area.as_ref().is_some_and(|a| a.gradients));
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
         if changed {
             if o.no_transparency.is_some() {
