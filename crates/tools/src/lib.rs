@@ -71,6 +71,7 @@ mod readout;
 
 pub use context::{GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, nudge_step, ordinary_isolation};
 pub use cursor::Cursor;
+pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use readout::Readout;
 
@@ -134,6 +135,8 @@ pub enum SurroundingUnit {
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action>;
+    /// Cmd/Ctrl was released during the current press.
+    fn pointer_cmd_released(&mut self) {}
     fn key(&mut self, _cx: &ToolContext, _key: ToolKey, _mods: Mods) -> Vec<Action> {
         vec![]
     }
