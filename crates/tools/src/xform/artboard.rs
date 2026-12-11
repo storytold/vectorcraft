@@ -393,6 +393,24 @@ impl ArtboardTool {
         .map(|(handle, _, _)| (handle, true))
     }
 
+    /// The add buttons have priority over resize handles, including the larger edge hit area.
+    fn press_resize_or_add(&mut self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Vec<Action>> {
+        if let Some(side) = self.edge_button_at(cx, p) {
+            let index = self.active;
+            if mods.alt && cx.doc.artboards.get(index).is_some_and(|a| a.locked) {
+                // Alt-click doesn't duplicate a locked artboard or start a different gesture.
+                return Some(vec![]);
+            }
+            let (id, params) = if mods.alt {
+                ("artboard.duplicate", json!({ "index": index, "side": side.name(), "art": true }))
+            } else {
+                ("artboard.new", json!({ "beside": index, "side": side.name() }))
+            };
+            return Some(vec![Action::Exec(id.into(), params), Action::Notify("created".into())]);
+        }
+        self.begin_resize(cx, p, mods).then(Vec::new)
+    }
+
     fn begin_resize(&mut self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
         let Some(rect) = self.resizable_rect(cx) else { return false };
         let Some((handle, edge)) = self.resize_hit(cx, rect, p, mods) else { return false };
@@ -427,23 +445,8 @@ impl Tool for ArtboardTool {
         match (ev.kind, self.drag) {
             (PointerKind::Down, _) => {
                 self.click_art = None;
-                // An add button: an empty artboard of the same size on that side, or with Alt a
-                // copy of the artboard and its art there; the new one becomes active. An Alt-click
-                // on a locked artboard's button does nothing: the tool doesn't copy a locked artboard.
-                if let Some(side) = self.edge_button_at(cx, p) {
-                    let index = self.active;
-                    if m.alt && cx.doc.artboards.get(index).is_some_and(|a| a.locked) {
-                        return vec![];
-                    }
-                    let (id, v) = if m.alt {
-                        ("artboard.duplicate", json!({ "index": index, "side": side.name(), "art": true }))
-                    } else {
-                        ("artboard.new", json!({ "beside": index, "side": side.name() }))
-                    };
-                    return vec![Action::Exec(id.into(), v), Action::Notify("created".into())];
-                }
-                if self.begin_resize(cx, p, m) {
-                    return vec![];
+                if let Some(actions) = self.press_resize_or_add(cx, p, m) {
+                    return actions;
                 }
                 if m == Mods::default() {
                     // Match Fit to Selected Art, and do not stretch zero-sized art to the
