@@ -280,7 +280,8 @@ pub struct ExportOptions {
     /// Omit `width`/`height` so the SVG scales to its container.
     pub responsive: bool,
     /// Override the document's unit for `width` and `height` (ignored when `responsive`).
-    /// Absent follows the document; explicit `px` writes bare numbers. Null is invalid.
+    /// Absent follows the document: its SVG unit, `pt` for a document in points opened from an
+    /// SVG sized in points ([`Document::svg_size_in_points`]), else bare numbers. Explicit `px` writes bare numbers. Null is invalid.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "explicit_size_unit")]
     pub units: Option<SizeUnit>,
     /// Fonts → Convert to Outlines: text becomes paths (portable, no font needed to view it).

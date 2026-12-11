@@ -523,3 +523,33 @@ fn svg_round_trip_preserves_document_units() {
     s.execute("document.open", &json!({"name": "test.svg", "dataBase64": b64})).unwrap();
     assert_eq!(s.doc().unwrap().doc.units, vectorcraft_doc::Unit::Pixels);
 }
+
+/// #11605: an SVG opened with its size in points serializes and saves in points without `units`.
+#[test]
+fn a_point_sized_svg_saves_in_points_again() {
+    let src =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="216pt" height="172.8pt" viewBox="0 0 216 172.8"><rect width="10" height="10"/></svg>"#;
+    let mut s = Session::new();
+    let b64 = vectorcraft_format::base64_encode(src.as_bytes());
+    s.execute("document.open", &json!({"name": "figure.svg", "dataBase64": b64})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.units, vectorcraft_doc::Unit::Points);
+    let sized = r#"width="216pt" height="172.8pt""#;
+    assert!(svg(&mut s, json!({})).contains(sized), "{}", svg(&mut s, json!({})));
+    let dir = tmp_dir("pt-root");
+    let path = dir.join("figure.svg").to_string_lossy().to_string();
+    s.execute("document.save", &json!({"path": path})).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(sized), "{saved}");
+    // The document it carries keeps it: Preserve Editing without a root size, and a native save.
+    s.execute("document.save", &json!({"path": path, "svg": {"preserveEditing": true, "responsive": true}})).unwrap();
+    let mut t = Session::new();
+    let r = t.execute("document.open", &json!({"path": path})).unwrap();
+    assert_eq!(r["restored"], json!(true), "{r}");
+    assert!(svg(&mut t, json!({})).contains(sized), "{}", svg(&mut t, json!({})));
+    let native = dir.join("figure.vectorcraft").to_string_lossy().to_string();
+    s.execute("document.save", &json!({"path": native})).unwrap();
+    let mut n = Session::new();
+    n.execute("document.open", &json!({"path": native})).unwrap();
+    assert!(svg(&mut n, json!({})).contains(sized), "{}", svg(&mut n, json!({})));
+    let _ = std::fs::remove_dir_all(dir);
+}
