@@ -36,6 +36,8 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
 /// An image's coverage ([`ImageBlob::coverage`]): its width, its height and one byte a pixel.
 type Coverage = (u32, u32, Arc<Vec<u8>>);
 
+const EXPANSION_LEFT_OUT: &str = "Legacy .ai export omitted symbol instances or whole pattern fills that hold too many objects";
+
 pub(super) struct Writer<'a> {
     doc: &'a Document,
     /// The document → art space.
@@ -55,6 +57,8 @@ pub(super) struct Writer<'a> {
     locked: bool,
     /// Symbols and live objects being written inside one another.
     nest: u32,
+    /// The objects of the symbol and pattern art expanded so far, within [`vectorcraft_doc::MAX_SYMBOL_NODES`].
+    expanded: u64,
     /// What to do with hidden objects.
     hidden: HiddenObjects,
     /// Type as outlines.
@@ -109,6 +113,10 @@ impl<'a> Writer<'a> {
             setting_notes: vec![],
             locked: false,
             nest: 0,
+            #[cfg(test)]
+            expanded: crate::tests::initial_expansion_used(),
+            #[cfg(not(test))]
+            expanded: 0,
             hidden: o.hidden,
             outline_text: o.outline_text,
             hidden_art: vec![],
@@ -372,18 +380,7 @@ impl<'a> Writer<'a> {
                 };
                 self.image(blob, im.width, im.height, xf, colorize.map(|p| (p, n.colorize_overprints())));
             }
-            NodeKind::SymbolInstance { symbol, xf } => {
-                self.warn(LIVE);
-                if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
-                    && let Some(mut art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)
-                {
-                    art.visible = true;
-                    self.nest += 1;
-                    self.node(&art, locked);
-                    self.nest -= 1;
-                }
-            }
+            NodeKind::SymbolInstance { symbol, xf } => self.symbol_instance(n, symbol, *xf, locked),
             NodeKind::Blend { .. }
             | NodeKind::Envelope { .. }
             | NodeKind::Mesh(_)
@@ -439,6 +436,20 @@ impl<'a> Writer<'a> {
         self.lock(locked);
         self.line("U");
         self.line(crate::ai_graph::END);
+    }
+
+    fn symbol_instance(&mut self, n: &Node, symbol: &str, xf: Affine, locked: bool) {
+        self.warn(LIVE);
+        if self.nest >= MAX_NEST {
+            return;
+        }
+        let placed = self.doc.place_symbol_instance_within(symbol, n, xf, true, &mut self.expanded);
+        if let Some(mut art) = placed.into_art(|| self.warn(EXPANSION_LEFT_OUT)) {
+            art.visible = true;
+            self.nest += 1;
+            self.node(&art, locked);
+            self.nest -= 1;
+        }
     }
 
     /// A clipping group: its first member's outline clips the others (`h W n`). That member's fills
@@ -575,7 +586,10 @@ impl<'a> Writer<'a> {
             return self.path_object(path, rule, Some(&flat), None);
         };
         let area = path.to_bezpath().bounding_box();
-        let tiles = def.instances_in(*xf, area);
+        let Some(tiles) = def.instances_in_within(*xf, area, &mut self.expanded) else {
+            self.warn(EXPANSION_LEFT_OUT);
+            return;
+        };
         self.line("q");
         self.fill_rule(rule);
         let several = path.subpaths.len() > 1;
