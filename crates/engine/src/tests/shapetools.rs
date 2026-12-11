@@ -54,6 +54,56 @@ fn undo_steps(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
 }
 
+#[test]
+fn basic_shape_drags_select_new_art_by_default_and_keep_prior_selection_when_disabled() {
+    for real_time in [true, false] {
+        for tool in ["rectangle", "lineSegment"] {
+            for auto_select in [true, false] {
+                let mut s = new_doc();
+                s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+                if !auto_select {
+                    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnShapes", "value": false})).unwrap();
+                }
+                let seed = NodeId(s.execute("shape.rectangle", &json!({"x":20,"y":20,"width":30,"height":25})).unwrap()["id"].as_u64().unwrap());
+                assert_eq!(s.doc().unwrap().selection.objects, [seed], "programmatic creation always selects by default");
+                s.select_tool(tool, view()).unwrap();
+                let undo = undo_steps(&s);
+                gesture(&mut s, NONE, &[(PointerKind::Down, 100.0, 100.0), (PointerKind::Drag, 200.0, 180.0)]);
+                if !real_time && tool == "rectangle" {
+                    assert!(!s.overlays(view()).is_empty(), "the deferred drag still shows feedback");
+                }
+                gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+                let doc = s.doc().unwrap();
+                let art = doc.doc.layers[0].children().unwrap();
+                assert_eq!(art.len(), 2, "the {tool} gesture still draws");
+                let new_shape = art[1].id;
+                assert_ne!(new_shape, seed);
+                let picked = if auto_select { new_shape } else { seed };
+                assert_eq!(doc.selection.objects, [picked], "{tool}: real time {real_time}, auto-select {auto_select}");
+                assert_eq!(undo_steps(&s), undo + 1);
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(objects(&s), 1);
+                assert_eq!(s.doc().unwrap().selection.objects, [seed]);
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!(objects(&s), 2);
+                assert_eq!(s.doc().unwrap().selection.objects, [picked]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_backtick_shape_drag_with_auto_selection_off_leaves_every_copy_unselected() {
+    let mut s = new_doc();
+    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnShapes", "value": false})).unwrap();
+    s.select_tool("rectangle", view()).unwrap();
+    let steps = undo_steps(&s);
+    trail(&mut s, 0.0, true);
+    assert_eq!(objects(&s), 3);
+    assert!(s.doc().unwrap().selection.is_empty());
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
 /// With the Rectangle tool still active, a drag from the shape's centre point moves it, in one
 /// undo step; Alt-dragging it copies it; Escape turns a drag back.
 #[test]

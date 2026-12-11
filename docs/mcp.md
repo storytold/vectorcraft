@@ -11512,6 +11512,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   there, by its fill, stroke, path or bounds (a symbol instance, for example,
   is hit anywhere in its bounds), the topmost such path first, except in Outline view and on a layer whose Preview is
   off; guides and clipping paths are still picked by their path only (#9175).
+- `selectNewlyDrawnShapes` (on by default): off, Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment
+  drags and click-to-size dialogs keep the old selection rather than selecting the new shape. Direct `shape.*`
+  commands still select by default; pass `select: false` to the corresponding creation command to keep selection.
 - `ctrlClickSelectsBehind` (on by default): after a first Selection tool click with `mods: {cmd: true}` (Command on
   macOS, Ctrl elsewhere), which Direct Selection or Group Selection takes, each further such click with Cmd held
   selects the object under the selected one there, members of groups one by one, the next such click the one under

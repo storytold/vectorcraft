@@ -2059,8 +2059,7 @@ impl Session {
                 // The drag is over: the dabs of a Liquify stroke have no further use.
                 Action::Commit => {
                     self.liquify_stroke = None;
-                    let deferred = self.unapplied_interaction_preview();
-                    if let Some((cmd, p)) = deferred {
+                    if let Some((cmd, p)) = self.interaction_preview_for_commit() {
                         match self.preview(&cmd, &p) {
                             Ok(v) => {
                                 if let Some(w) = v.get("warning").and_then(Value::as_str)
@@ -2122,6 +2121,20 @@ impl Session {
             }
         }
         Ok(ui)
+    }
+
+    /// What still needs to run before a tool edit is kept. Shape previews select what they draw
+    /// so the canvas can outline it. On release with auto-selection off, apply the same edit once
+    /// more from the snapshot, with selection disabled. A deferred edit only needs one application at commit.
+    pub(crate) fn interaction_preview_for_commit(&self) -> Option<(String, Value)> {
+        if !self.prefs.select_newly_drawn_shapes
+            && let Some(it) = self.active().and_then(|d| d.interaction.as_ref()).filter(|it| it.tool)
+            && let Some((cmd, mut params)) = it.preview.clone()
+            && keep_selection_on_shape_draw(&cmd, &mut params)
+        {
+            return Some((cmd, params));
+        }
+        self.unapplied_interaction_preview()
     }
 
     /// Applies the tool's preview of `cmd` with `p`. Its warning goes to `ui` once; a failed preview
@@ -2209,6 +2222,34 @@ impl Session {
         }
         self.pending_paint = paint;
         Some(DeferredFeedback { cmd: cmd.to_string(), params: p.clone(), overlays, transform_box })
+    }
+}
+
+/// Preserve the pre-gesture selection in a shape draw or in the copies of one shape-tool drag.
+fn keep_selection_on_shape_draw(cmd: &str, params: &mut Value) -> bool {
+    fn preserve(params: &mut Value) -> bool {
+        let Some(fields) = params.as_object_mut() else { return false };
+        fields.insert("select".into(), Value::Bool(false)) != Some(Value::Bool(false))
+    }
+
+    fn is_shape(cmd: &str) -> bool {
+        crate::DRAWS_SHAPE.contains(&cmd)
+    }
+
+    fn step(params: &mut Value) -> bool {
+        params["command"].as_str().is_some_and(is_shape) && params.get_mut("params").is_some_and(preserve)
+    }
+
+    match cmd {
+        "perspective.draw" => step(params),
+        "command.batch" => {
+            let mut changed = false;
+            for p in params.get_mut("commands").and_then(Value::as_array_mut).into_iter().flatten() {
+                changed |= step(p);
+            }
+            changed
+        }
+        _ => is_shape(cmd) && preserve(params),
     }
 }
 

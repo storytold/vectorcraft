@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), radius?: pt, rotation?: deg clockwise about the centre (0: upright)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), radius?: pt, rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rectangle
         ),
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ellipse",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; any count but 4 draws a plain path, not a live ellipse)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; any count but 4 draws a plain path, not a live ellipse), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             ellipse
         ),
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polygon",
             [],
             None,
-            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), sides=6, rotation?: deg clockwise (0: a corner straight up)} → {id}",
+            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), sides=6, rotation?: deg clockwise (0: a corner straight up), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             polygon
         ),
@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Star",
             [],
             None,
-            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), points=5, rotation?: deg clockwise (0: a point straight up)} → {id}: a live star whose points and ratio object.setLiveShape changes",
+            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), points=5, rotation?: deg clockwise (0: a point straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live star whose points and ratio object.setLiveShape changes",
             has_doc,
             star
         ),
@@ -105,7 +105,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             curvature_circle
         ),
-        cmd!("shape.line", "Line Segment", [], None, "{x1, y1, x2, y2, fill?: bool (Fill Line: the current fill, else none)} → {id}", has_doc, line),
+        cmd!(
+            "shape.line",
+            "Line Segment",
+            [],
+            None,
+            "{x1, y1, x2, y2, fill?: bool (Fill Line: the current fill, else none), select?: bool = true (false keeps the prior selection)} → {id}",
+            has_doc,
+            line
+        ),
         cmd!(
             "shape.spiral",
             "Spiral",
@@ -193,18 +201,18 @@ pub(crate) fn insert_look(s: &mut Session, label: &str, kind: NodeKind, look: Ne
 }
 
 /// Insert a new object at the top of the insertion parent with the current paint and new-art
-/// template, made turned by a `rotation` param (degrees, clockwise on the page), and select it:
+/// template, made turned by a `rotation` param (degrees, clockwise on the page), selecting it when asked:
 /// its bounding box turns with it, as after the Rotate tool. With `align`, respect the document's
 /// Align New Objects to Pixel Grid setting.
-fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64, align: bool) -> Result<Value> {
+fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64, align: bool, select: bool) -> Result<Value> {
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    insert_look_turned(s, label, kind, look, None, true, bbox_turn(rotation), align)
+    insert_look_turned(s, label, kind, look, None, select, bbox_turn(rotation), align)
 }
 
 /// [`add_art`] for an object whose geometry must stay where it was computed: it is not
 /// pixel-aligned, even while the document's Align New Objects to Pixel Grid is on.
 fn add_art_unaligned(s: &mut Session, label: &str, kind: NodeKind) -> Result<Value> {
-    add_art_turned(s, label, kind, 0.0, false)
+    add_art_turned(s, label, kind, 0.0, false, true)
 }
 
 /// The bounding-box angle (counter-clockwise, as `Node::bbox_angle` and the Rotate tool keep it)
@@ -434,7 +442,8 @@ fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
         xf: rect_transform(r, p, "shape.rectangle")?,
     };
     let label = if radius > 0.0 { "Rounded Rectangle" } else { "Rectangle" };
-    add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), true)
+    let select = switch_or(p, "select", true, "shape.rectangle")?;
+    add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), true, select)
 }
 
 /// The most anchors `shape.ellipse` draws, as many as a polygon's sides.
@@ -450,15 +459,16 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("shape.ellipse", format!("`{key}` must be a whole number between {min} and {max} (got {n})")));
     }
     let x = n as u64;
+    let select = switch_or(p, "select", true, "shape.ellipse")?;
     let xf = rect_transform(r, p, "shape.ellipse")?;
     let rotation = f64_or(p, "rotation", 0.0);
     if x != 4 {
         // Another count is a plain path: a live ellipse always has 4 anchors.
         let path = shapes::ellipse_with_anchors(Rect::new(0.0, 0.0, r.width(), r.height()), x as u32).transformed(xf);
-        return add_art_turned(s, "Ellipse", path_kind(path, None), rotation, true);
+        return add_art_turned(s, "Ellipse", path_kind(path, None), rotation, true, select);
     }
     let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf };
-    add_art_turned(s, "Ellipse", path_kind(live.to_path(), Some(live)), rotation, true)
+    add_art_turned(s, "Ellipse", path_kind(live.to_path(), Some(live)), rotation, true, select)
 }
 
 /// A live ellipse whose edge passes through two or three points: `points`, or the two or three
@@ -667,7 +677,8 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
     let rot = f64_or(p, "rotation", 0.0);
     let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     let live = LiveShape::Polygon { radius: r, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
-    add_art_turned(s, "Polygon", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), edge.is_none())
+    let select = switch_or(p, "select", true, C)?;
+    add_art_turned(s, "Polygon", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), edge.is_none(), select)
 }
 
 fn star(s: &mut Session, p: &Value) -> Result<Value> {
@@ -697,7 +708,8 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     // The star stays live: its point count and ratio can change later (`object.setLiveShape`).
     let live = LiveShape::Star { r1, r2, points: n, xf, radii: vec![], kinds: vec![], radii_relative: false };
-    add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), edge.is_none())
+    let select = switch_or(p, "select", true, C)?;
+    add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), edge.is_none(), select)
 }
 
 fn line(s: &mut Session, p: &Value) -> Result<Value> {
@@ -711,7 +723,8 @@ fn line(s: &mut Session, p: &Value) -> Result<Value> {
         if s.paint.stroke.is_none() { vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK) } else { s.paint.stroke.clone() },
         s.paint.stroke_width.max(0.1),
     );
-    add_look(s, "Line", path_kind(live.to_path(), Some(live)), look, None)
+    let select = switch_or(p, "select", true, "shape.line")?;
+    insert_look(s, "Line", path_kind(live.to_path(), Some(live)), look, None, select)
 }
 
 fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
@@ -736,7 +749,7 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
         let c = c.to_vec2();
         path.transformed(Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c))
     };
-    add_art_turned(s, "Spiral", path_kind(path, None), constrained_turn(s, rotation), true)
+    add_art_turned(s, "Spiral", path_kind(path, None), constrained_turn(s, rotation), true, true)
 }
 
 fn arc(s: &mut Session, p: &Value) -> Result<Value> {

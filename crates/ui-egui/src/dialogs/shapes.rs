@@ -599,6 +599,9 @@ fn confirm(app: &mut VectorcraftApp, kind: &str, fields: &DialogFields) -> Resul
     if let Some(options) = &options {
         vectorcraft_tools::option_check::check_values(vectorcraft_tools::create(kind).as_ref(), options)?;
     }
+    if !app.session.prefs.select_newly_drawn_shapes && vectorcraft_engine::DRAWS_SHAPE.contains(&id) {
+        params["select"] = json!(false);
+    }
     // On the active plane while the perspective grid shows, sized in plane units from the click; else along
     // General › Constrain Angle, turned about the click (a grid's reference point, the other shapes' anchor).
     let (id, params) = vectorcraft_engine::perspective_click(&app.session, id, &params, click.at)
@@ -693,6 +696,23 @@ mod tests {
 
     fn drawn(app: &VectorcraftApp) -> usize {
         app.session.doc().unwrap().doc.layers[0].children().unwrap().len()
+    }
+
+    #[test]
+    fn rectangle_click_respects_the_new_shape_selection_preference() {
+        let (mut app, mut fx) = shown();
+        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 40.0, "y": 60.0}));
+        press_ok(&mut app, &mut fx, "rectangle");
+        assert_eq!(drawn(&app), 1);
+        let seed = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "selected by default");
+
+        app.run("prefs.set", json!({"key": "selectNewlyDrawnShapes", "value": false})).unwrap();
+        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 180.0, "y": 60.0}));
+        press_ok(&mut app, &mut fx, "rectangle");
+        assert!(!is_open(&app, "rectangle"));
+        assert_eq!(drawn(&app), 2);
+        assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "the dialog keeps the prior selection");
     }
 
     #[test]
