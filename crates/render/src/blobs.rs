@@ -10,8 +10,15 @@ pub(crate) fn lookup(key: &images::ImageKey, touch: bool) -> Option<Arc<Pixmap>>
 /// The key of `blob`'s decoded pixels in the shared store, the display table a CMYK image's inks
 /// show through (its generation is in the key), and the pixels' size once decoded.
 pub(crate) fn blob_key(blob: &vectorcraft_doc::ImageBlob) -> (images::ImageKey, Option<Arc<ink::InkLut>>, Option<(u16, u16)>) {
+    blob_key_with(blob, false)
+}
+
+/// [`blob_key`] of the image of an image object; with `embedded`
+/// ([`vectorcraft_doc::NodeExtras::embedded_profile`]) a CMYK image's inks show through the CMYK
+/// profile it embeds ([`ink::source_lut`]) when it has a usable one.
+pub(crate) fn blob_key_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool) -> (images::ImageKey, Option<Arc<ink::InkLut>>, Option<(u16, u16)>) {
     let id = images::blob_id(blob);
-    let lut = id.cmyk.then(ink::display_lut);
+    let lut = id.cmyk.then(|| embedded.then(|| ink::source_lut(blob, &id.content)).flatten().unwrap_or_else(ink::display_lut));
     let key = images::ImageKey {
         content: id.content,
         adjust: None,
@@ -32,7 +39,12 @@ pub(crate) fn blob_key(blob: &vectorcraft_doc::ImageBlob) -> (images::ImageKey, 
 /// pixels can't be decoded is noted in the store and not decoded again; each request for it counts
 /// a failure in [`decode_failures`].
 pub(crate) fn blob_pixmap(blob: &vectorcraft_doc::ImageBlob, touch: bool) -> Option<(images::ImageKey, Arc<Pixmap>)> {
-    let (key, lut, size) = blob_key(blob);
+    blob_pixmap_with(blob, false, touch)
+}
+
+/// [`blob_pixmap`] of the image of an image object, its inks shown as [`blob_key_with`] says.
+pub(crate) fn blob_pixmap_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool, touch: bool) -> Option<(images::ImageKey, Arc<Pixmap>)> {
+    let (key, lut, size) = blob_key_with(blob, embedded);
     let pm = match lookup(&key, touch) {
         Some(pm) => pm,
         None => {

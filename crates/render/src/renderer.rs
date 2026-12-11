@@ -1,4 +1,7 @@
-use super::blobs::{blob_key, blob_pixmap, image_mip, lookup, mask_value, mip_level, plain_image, shape_masked_image, white_shape_mask};
+use super::blobs::{
+    blob_key, blob_key_with, blob_pixmap, blob_pixmap_with, image_mip, lookup, mask_value, mip_level, plain_image, shape_masked_image,
+    white_shape_mask,
+};
 use super::clock::now;
 use super::frame::{
     ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PtrMap, SliceEntry,

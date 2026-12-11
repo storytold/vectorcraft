@@ -542,6 +542,80 @@ pub(crate) fn display_lut() -> (Arc<InkLut>, u64) {
     cached(&DISPLAY, InkLut::build)
 }
 
+/// An image's content key and the key of the CMYK profile it embeds
+/// ([`vectorcraft_doc::links::hash_bytes`] and length; none when it embeds none).
+type EmbeddedProfile = (Arc<str>, Option<Arc<str>>);
+
+/// What [`source_lut`] found in images, the newest last.
+static EMBEDDED: Mutex<Vec<EmbeddedProfile>> = Mutex::new(Vec::new());
+
+/// How many images [`EMBEDDED`] remembers.
+const KEPT_EMBEDDED: usize = 256;
+
+/// A display table [`source_lut`] made: the color settings and the key of the profile it was made
+/// with, and the table with its generation (none when the profile can't convert).
+type SourceLut = (Arc<Cms>, Arc<str>, Option<(Arc<InkLut>, u64)>);
+
+/// The tables [`source_lut`] made last, the newest last; [`KEPT_TABLES`] of them.
+static SOURCE: Mutex<Vec<SourceLut>> = Mutex::new(Vec::new());
+
+/// The display table of CMYK image `blob` (content key `content`) through the CMYK ICC profile it
+/// embeds: [`display_lut`] made from the active color settings with that profile in place of the
+/// working CMYK profile ([`Cms::with_cmyk_icc`]), and its generation; none when the image embeds no CMYK profile or one
+/// that can't convert, so its inks show through [`display_lut`]. A table is made once for the
+/// settings and the profile, whatever images embed it, with a generation of its own: pixels made
+/// with it are kept apart from the same image's pixels made with the working profile, and are made
+/// again when the settings change. The image's tags are read once per image.
+pub(crate) fn source_lut(blob: &ImageBlob, content: &Arc<str>) -> Option<(Arc<InkLut>, u64)> {
+    let known = EMBEDDED.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(c, _)| c == content).map(|(_, p)| p.clone());
+    let (profile, icc) = match known {
+        Some(profile) => (profile?, None),
+        None => {
+            // Read outside the lock.
+            let icc = blob.cmyk_icc_profile();
+            let profile: Option<Arc<str>> = icc.as_ref().map(|b| format!("{}:{}", vectorcraft_doc::links::hash_bytes(b), b.len()).into());
+            let mut kept = EMBEDDED.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() >= KEPT_EMBEDDED {
+                kept.remove(0);
+            }
+            kept.push((content.clone(), profile.clone()));
+            drop(kept);
+            (profile?, icc)
+        }
+    };
+    let active = cms::active();
+    let find = |kept: &[SourceLut]| kept.iter().rev().find(|(o, p, _)| Arc::ptr_eq(o, &active) && *p == profile).map(|(.., t)| t.clone());
+    if let Some(t) = find(&SOURCE.lock().unwrap_or_else(|e| e.into_inner())) {
+        return t;
+    }
+    // Made outside the lock: parsing the profile and sampling the table take a while.
+    let icc = icc.or_else(|| blob.cmyk_icc_profile())?;
+    let made = active.with_cmyk_icc(&icc).ok().map(|own| (Arc::new(InkLut::build(&own)), GENERATION.fetch_add(1, Ordering::Relaxed) + 1));
+    let mut kept = SOURCE.lock().unwrap_or_else(|e| e.into_inner());
+    // Another renderer may have made it meanwhile: its table is used, so one generation serves.
+    if let Some(t) = find(&kept) {
+        return t;
+    }
+    if kept.len() >= KEPT_TABLES {
+        kept.remove(0);
+    }
+    kept.push((active.clone(), profile, made.clone()));
+    made
+}
+
+/// The display table that the CMYK image pixels `key` were shown through: the [`source_lut`]
+/// table of their generation while it is kept, else [`display_lut`].
+fn shown_lut(key: &ImageKey) -> Arc<InkLut> {
+    let kept = SOURCE.lock().unwrap_or_else(|e| e.into_inner());
+    match kept.iter().filter_map(|(.., t)| t.as_ref()).find(|(_, g)| *g == key.luts.0) {
+        Some((t, _)) => t.clone(),
+        None => {
+            drop(kept);
+            display_lut().0
+        }
+    }
+}
+
 /// The pixels of CMYK image `blob`: its inks shown through `lut`. `None` for other images.
 pub(crate) fn cmyk_pixmap(blob: &ImageBlob, lut: &InkLut) -> Option<Pixmap> {
     inks_pixmap(&blob.cmyk()?, lut)
@@ -602,7 +676,8 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
     let display = matches!(base, Ink::Display | Ink::RichBlack | Ink::Proofed(_));
     let raw_cmyk = key_inks(key, blob).filter(|i| (i.width, i.height) == (u32::from(pm.width()), u32::from(pm.height())));
     let sep = (!display).then(separation);
-    let shown = (display && raw_cmyk.is_some()).then(display_lut);
+    // Through the table the pixels were shown with: the image's own profile's, or the working one.
+    let shown = (display && raw_cmyk.is_some()).then(|| shown_lut(key));
     let mut out = Pixmap::new(pm.width(), pm.height());
     for (i, (o, p)) in out.data_mut().iter_mut().zip(pm.data()).enumerate() {
         if p.a == 0 {
@@ -616,7 +691,7 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
             inks[3] = (inks[3] + amount).min(1.0);
             if base == Ink::RichBlack && is_pure_black(inks) {
                 [0.0; 3]
-            } else if let Some((lut, _)) = &shown {
+            } else if let Some(lut) = &shown {
                 lut.apply(inks)
             } else {
                 base.plane(inks)
