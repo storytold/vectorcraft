@@ -444,19 +444,77 @@ fn the_track_cube_is_off_while_a_rotation_is_mixed() {
 
 #[test]
 fn an_automated_bevel_choice_enables_its_controls() {
-    for (effect, page, bevel) in [(EXTRUDE, "object", "step"), (CLASSIC_EXTRUDE, "rotation", "classic")] {
-        let mut h = drawn(SQUARE, effect);
-        let enabled = |h: &ThreeD| !h.fixture.tree().is_disabled_key(h.target("Bevel Inside").node);
-        h.set("__page", json!("object"));
-        assert!(!enabled(&h));
-        h.set("__page", json!(page));
-        h.set("bevel", json!(bevel));
-        h.set("__page", json!("object"));
-        assert!(enabled(&h), "{effect} enables bevel controls after the field is set");
-        h.set("bevelHeight", json!(8.0));
-        assert_eq!(number(&h, "bevelHeight"), 8.0);
-        h.set("bevel", json!("none"));
-        assert!(!enabled(&h));
+    for effect in [EXTRUDE, CLASSIC_EXTRUDE] {
+        for page in ["object", "rotation"] {
+            let mut h = drawn(SQUARE, effect);
+            let enabled = |h: &ThreeD| !h.fixture.tree().is_disabled_key(h.target("Bevel Inside").node);
+            h.set("__page", json!("object"));
+            assert!(!enabled(&h));
+            h.set("__page", json!(page));
+            h.set("bevel", json!("step"));
+            h.set("__page", json!("object"));
+            assert!(enabled(&h), "{effect} enables bevel controls after the field is set on {page}");
+            h.set("bevelHeight", json!(8.0));
+            assert_eq!(number(&h, "bevelHeight"), 8.0);
+            h.set("bevel", json!("none"));
+            assert!(!enabled(&h));
+        }
+    }
+}
+
+#[test]
+fn automated_bevel_null_clears_the_choice_and_companions() {
+    for effect in [EXTRUDE, CLASSIC_EXTRUDE] {
+        for page in ["object", "rotation"] {
+            let mut h = drawn(SQUARE, effect);
+            h.set("__page", json!(page));
+            h.set("bevel", json!("step"));
+            h.set("bevel", Value::Null);
+            assert!(h.fields().get("bevel").is_none(), "null removes the choice on {effect}/{page}");
+            h.set("bevelName", json!("Draft"));
+            h.set("bevelProfile", json!([[0, 0], [1, 1]]));
+            assert_eq!(h.json("bevelName"), json!("Draft"));
+            assert_eq!(h.json("bevelProfile"), json!([[0, 0], [1, 1]]));
+            for key in ["bevelName", "bevelProfile"] {
+                h.set(key, Value::Null);
+                assert!(h.fields().get(key).is_none(), "null removes {key} on {effect}/{page}");
+            }
+            h.set("__page", json!("object"));
+            assert_eq!(h.shown("Bevel Shape").as_deref(), Some("None"));
+            assert!(h.fixture.tree().is_disabled_key(h.target("Bevel Inside").node));
+            h.ok();
+            assert!(h.app().three_d_dialog.is_none(), "the cleared draft applies");
+            assert_eq!(stored(&h, effect)["bevel"], json!("none"));
+        }
+    }
+}
+
+#[test]
+fn automated_bevel_objects_reach_engine_validation() {
+    let dir = vectorcraft_testkit::TempDir::new("dialog-bevel-objects");
+    for effect in [EXTRUDE, CLASSIC_EXTRUDE] {
+        for page in ["object", "rotation"] {
+            let mut app = app_with(SQUARE);
+            app.session.attach_bevels_file(dir.join("Bevels.vectorcraft").to_string_lossy().into_owned());
+            app.run("threeD.bevels.edit", json!({})).unwrap();
+            app.run("document.activate", json!({"index": 0})).unwrap();
+            let mut h = opened(app, json!({"effect": effect, "item": null}));
+            let before = source(&h);
+            h.set("__page", json!(page));
+            for bad in [json!({"custom": 3}), json!({"custom": "Missing"})] {
+                h.set("bevel", bad.clone());
+                assert_eq!(h.json("bevel"), bad, "the draft is preserved for engine validation");
+                h.ok();
+                assert!(h.app().three_d_dialog.is_some(), "invalid custom bevel cannot apply");
+                assert_eq!(doc(&h), before, "a refused draft leaves the drawing unchanged");
+            }
+            h.set("bevel", json!({"custom": "Example Bevel"}));
+            assert_eq!(stored(&h, effect)["bevel"], json!("custom"));
+            assert_eq!(stored(&h, effect)["bevelName"], json!("Example Bevel"));
+            h.ok();
+            assert!(h.app().three_d_dialog.is_none(), "a valid named bevel applies after refusal");
+            assert_eq!(stored(&h, effect)["bevel"], json!("custom"));
+        }
     }
 }
 

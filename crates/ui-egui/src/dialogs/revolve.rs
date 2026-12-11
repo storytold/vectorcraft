@@ -130,15 +130,16 @@ fn set_value(fields: &mut DialogFields, key: &str, value: &Value) {
 }
 
 /// Store Bevel Shape as the choice id its dependent fields compare against, including when
-/// automation sets it from a different page. Other custom row values keep their JSON form.
+/// automation sets it from a different page. Structured bevels and other custom row values keep
+/// their JSON form for engine validation; null clears a field so its default applies.
 fn set_dialog_field(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
-    let value = if key == "bevel" && !value.is_null() {
-        let Value::String(choice) = value else { return Err("`bevel` must be a string or null".into()) };
-        FieldValue::Text(choice)
-    } else {
-        FieldValue::Json(value)
-    };
-    fields.set(key, value);
+    match value {
+        Value::Null => {
+            fields.remove(key);
+        }
+        Value::String(choice) if key == "bevel" => fields.set(key, FieldValue::Text(choice)),
+        other => fields.set(key, FieldValue::Json(other)),
+    }
     Ok(())
 }
 
