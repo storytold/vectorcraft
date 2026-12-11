@@ -476,6 +476,7 @@ impl DocSettings {
                 guide_label: None,
             })
             .collect();
+        d.recenter_canvas();
         d
     }
 

@@ -609,6 +609,9 @@ fn ruler_origin(doc: &Document, to_art: Affine) -> (f64, f64) {
 /// spare on each side for the rounding of [`ruler_origin`], else [`LARGE_CANVAS_SCALE`]: then the
 /// art, boxes and artboards are written at 1/[`LARGE_CANVAS_SCALE`] of their size.
 fn canvas_scale(doc: &Document) -> f64 {
+    if doc.large_canvas {
+        return LARGE_CANVAS_SCALE;
+    }
     let all = doc.artboards.iter().map(|ab| ab.rect).filter(|r| r.is_finite()).reduce(|a, b| a.union(b));
     let room = f64::from(CANVAS_SIZE) - 2.0;
     if all.is_some_and(|r| r.width() > room || r.height() > room) { LARGE_CANVAS_SCALE } else { 1.0 }

@@ -151,8 +151,9 @@ pub(crate) fn share_views(app: &mut VectorcraftApp) -> Vec<((u64, u64), WindowVi
 
 /// Applies the zoom, center and screen mode a script assigned to the views from [`share_views`].
 pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), WindowView)]) {
-    let (min, max) = WindowView::ZOOM_RANGE;
     for (key, before) in shared {
+        let is_large = app.session.documents().iter().find(|d| d.uid == key.0).is_some_and(|d| d.doc.is_large_canvas());
+        let (min, max) = if is_large { WindowView::LARGE_CANVAS_ZOOM_RANGE } else { WindowView::ZOOM_RANGE };
         let Some(now) = app.session.window_views.iter().find(|(k, _)| k == key).map(|(_, v)| *v) else { continue };
         if now == *before {
             continue;

@@ -4553,7 +4553,7 @@ fn line_ends(s: &Session, id: NodeId) -> (Vec<(f64, f64)>, bool) {
 
 /// Release Guides turns ruler guides into paths with no fill or stroke, each in one undo step. An
 /// artboard guide becomes a line across its artboard, and a canvas guide becomes a line across the
-/// bounds of all the artboards.
+/// document's 16,383 pt drawing area.
 #[test]
 fn release_guides_turns_ruler_guides_into_paths() {
     let mut s = session();
@@ -4564,8 +4564,8 @@ fn release_guides_turns_ruler_guides_into_paths() {
     s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
     s.execute("guide.add", &json!({"vertical": false, "pos": 50, "artboard": 0})).unwrap();
     let d = &s.doc().unwrap().doc;
-    let (ab, all) = (d.artboards[0].rect, d.artboards[0].rect.union(d.artboards[1].rect));
-    assert!(all.x1 > ab.x1);
+    let (ab, da) = (d.artboards[0].rect, d.drawing_area());
+    assert!(da.x1 > ab.x1);
     let layer = s.doc().unwrap().current_layer();
     // The selected artboard guide goes, and a selected path across its artboard takes its place.
     s.execute("guide.select", &json!({"indexes": [1]})).unwrap();
@@ -4581,11 +4581,13 @@ fn release_guides_turns_ruler_guides_into_paths() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(guides(&s), vec![(false, 300.0), (false, 50.0)]);
     assert!(s.doc().unwrap().doc.node(line).is_none());
-    // index releases the canvas guide as a line across the artboards.
+    // index releases the canvas guide as a 16,383 pt line across the drawing area.
     assert_eq!(s.execute("view.guides.release", &json!({"index": 0})).unwrap()["count"], 1);
     assert_eq!(guides(&s), vec![(false, 50.0)]);
     let [line] = selected(&s)[..] else { panic!("one path selected") };
-    assert_eq!(line_ends(&s, line), (vec![(all.x0, 300.0), (all.x1, 300.0)], false));
+    let (ends, is_guide) = line_ends(&s, line);
+    assert_eq!((ends.clone(), is_guide), (vec![(da.x0, 300.0), (da.x1, 300.0)], false));
+    assert!((ends[1].0 - ends[0].0 - vectorcraft_doc::DRAWING_AREA_SIDE).abs() < 1e-6);
     // ids releases those guide paths.
     assert_eq!(s.execute("view.guides.release", &json!({"ids": [g.0]})).unwrap()["count"], 1);
     assert!(matches!(node(&s, g).kind, NodeKind::Path { guide: false, .. }));

@@ -713,7 +713,7 @@ impl Targets {
                 .ruler_guides()
                 .iter()
                 .filter(|g| cx.doc.guide_shown(g))
-                .map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: cx.doc.guide_span(g) })
+                .map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: Some(cx.doc.guide_effective_span(g)) })
                 .collect();
         }
         self

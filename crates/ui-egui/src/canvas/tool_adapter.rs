@@ -1094,7 +1094,13 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
             }
             crate::panels::actions::after_journaled_edit(app);
         }
-        Err(e) => app.status(e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+                crate::dialogs::confirm::tell(app, &msg, "");
+            }
+            app.status(msg);
+        }
     }
 }
 

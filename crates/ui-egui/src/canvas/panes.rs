@@ -513,7 +513,7 @@ fn fit_window(app: &mut VectorcraftApp, ui: &Ui, w: Win, cell: egui::Rect) {
     // The fit is made for the display the pane is on.
     app.settle_window_ppi(w, false);
     let ctx = ui.ctx();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(w)), ctx.pixels_per_point() / ctx.zoom_factor());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(w)), ctx.pixels_per_point() / ctx.zoom_factor(), doc.is_large_canvas());
     let scaling = (app.ui_scaling(), ctx.pixels_per_point());
     if let Some(v) = crate::doc_windows::view_mut(app, w) {
         fit_pane(v, &doc, area, scaling, &scheme);

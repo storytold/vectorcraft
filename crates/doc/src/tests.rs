@@ -1078,3 +1078,85 @@ fn mask_edit_naming_art_leaves_it() {
     assert!(d.node(a).is_some() && d.node(b).is_some());
     assert_eq!(d.mask_edit, None);
 }
+
+#[test]
+fn drawing_area_and_guide_bounds() {
+    let doc = Document::new(800.0, 600.0);
+    assert!(!doc.is_large_canvas());
+    let da = doc.drawing_area();
+    assert_eq!(da.width(), DRAWING_AREA_SIDE);
+    assert_eq!(da.height(), DRAWING_AREA_SIDE);
+    assert_eq!(da.center(), Point::new(400.0, 300.0));
+
+    // Moving or resizing artboard 1 does not shift the drawing area:
+    let mut moved_doc = Document::new(800.0, 600.0);
+    moved_doc.artboards[0].rect = Rect::new(1000.0, 1000.0, 1800.0, 1600.0);
+    assert_eq!(moved_doc.drawing_area(), da);
+
+    let v_guide = Guide::new(true, 100.0);
+    let h_guide = Guide::new(false, 200.0);
+    assert_eq!(doc.guide_bounds(&v_guide), Rect::new(100.0, da.y0, 100.0, da.y1));
+    assert_eq!(doc.guide_bounds(&h_guide), Rect::new(da.x0, 200.0, da.x1, 200.0));
+    assert_eq!(doc.guide_length(&v_guide), DRAWING_AREA_SIDE);
+    assert_eq!(doc.guide_length(&h_guide), DRAWING_AREA_SIDE);
+
+    assert!(doc.guide_passes(&v_guide, Point::new(100.0, 300.0), 1.0));
+    assert!(!doc.guide_passes(&v_guide, Point::new(100.0, da.y1 + 10.0), 1.0));
+
+    // An object beyond the 16,383 pt canvas falls off the drawing area:
+    assert!(!doc.falls_off_drawing_area(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    assert!(doc.falls_off_drawing_area(Rect::new(1_400_000.0, 0.0, 1_400_100.0, 100.0)));
+
+    // Large canvas document:
+    let large_doc = Document::new(30_000.0, 20_000.0);
+    assert!(large_doc.is_large_canvas());
+    let lda = large_doc.drawing_area();
+    assert_eq!(lda.width(), LARGE_CANVAS_SIDE);
+    assert_eq!(lda.height(), LARGE_CANVAS_SIDE);
+
+    // Large canvas document with small artboard preserves large canvas mode:
+    let mut small_art_large_doc = Document::new(800.0, 600.0);
+    small_art_large_doc.large_canvas = true;
+    assert!(small_art_large_doc.is_large_canvas());
+    assert_eq!(small_art_large_doc.drawing_area().width(), LARGE_CANVAS_SIDE);
+
+    // Artboard fits drawing area:
+    assert!(doc.artboard_fits_drawing_area(Rect::new(0.0, 0.0, 800.0, 600.0)));
+    assert!(!doc.artboard_fits_drawing_area(Rect::new(da.x1 + 10.0, 0.0, da.x1 + 500.0, 600.0)));
+    assert!(!doc.artboard_fits_drawing_area(Rect::new(da.x1 - 100.0, 0.0, da.x1 + 100.0, 600.0)));
+    assert!(!doc.artboard_fits_drawing_area(Rect::new(0.0, 0.0, DRAWING_AREA_SIDE + 100.0, 600.0)));
+}
+
+#[test]
+fn on_canvas_art_bounds_keeps_full_bounds_of_partially_outside_objects() {
+    let mut doc = Document::new(800.0, 600.0);
+    let da = doc.drawing_area();
+    let layer = doc.layers[0].id;
+    let look = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
+
+    // Object straddling the right edge of the drawing area: must NOT be clipped to da.x1.
+    let partial = Rect::new(da.x1 - 200.0, 0.0, da.x1 + 1500.0, 500.0);
+    let id1 = doc.alloc_id();
+    doc.insert(Some(layer), 0, Node::path(id1, shapes::rectangle(partial), look.clone())).unwrap();
+    assert_eq!(doc.on_canvas_art_bounds(), Some(partial));
+
+    // Object completely outside the drawing area: excluded.
+    let far = Rect::new(da.x1 + 50_000.0, 0.0, da.x1 + 50_100.0, 100.0);
+    let id2 = doc.alloc_id();
+    doc.insert(Some(layer), 1, Node::path(id2, shapes::rectangle(far), look.clone())).unwrap();
+    assert_eq!(doc.on_canvas_art_bounds(), Some(partial));
+
+    // Clipping layer: clipped-out artwork outside the clip path must not expand on_canvas_art_bounds.
+    let mut clipped_doc = Document::new(800.0, 600.0);
+    let clip_layer = clipped_doc.layers[0].id;
+    let clip_rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let clipped_out = Rect::new(5000.0, 0.0, 5100.0, 100.0);
+    let cid = clipped_doc.alloc_id();
+    let aid = clipped_doc.alloc_id();
+    clipped_doc.insert(Some(clip_layer), 0, Node::path(cid, shapes::rectangle(clip_rect), look.clone())).unwrap();
+    clipped_doc.insert(Some(clip_layer), 1, Node::path(aid, shapes::rectangle(clipped_out), look)).unwrap();
+    if let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut clipped_doc.layers[0]).kind {
+        *clip = true;
+    }
+    assert_eq!(clipped_doc.on_canvas_art_bounds(), Some(clip_rect));
+}

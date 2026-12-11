@@ -689,6 +689,7 @@ pub(super) fn build_weighing(
         let own_scales = crate::import::ate::linked_own_scales(kept);
         doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
+    doc.large_canvas |= canvas_scale != 1.0;
     Ok((doc, notes))
 }
 

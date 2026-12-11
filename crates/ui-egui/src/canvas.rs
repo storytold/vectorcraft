@@ -173,7 +173,8 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
         app.before_view_command(win, command);
     }
     let ppp = ui.ctx().pixels_per_point();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ui.ctx().zoom_factor());
+    let large = app.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ui.ctx().zoom_factor(), large);
     let target = view_target(app, win, &scheme);
     let Some(view) = doc_windows::view_mut(app, win) else { return false };
     let refit = refits(view);
@@ -197,8 +198,14 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
     // window: it runs here with that display's zoom stops, which the canvas's own may not be.
     let mut moved = moved;
-    if let Some(request) = queued.first().copied().filter(|r| crate::app::view::fits_window(r.command()) == Some(false)) {
-        let layers = move || bounds;
+    let layers = move || bounds;
+    let (handled_fit_all, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, ppp, &scheme, |cv| {
+        crate::app::view::fit_all_in_window(app, win, cv, ppp, &scheme)
+    });
+    if ease {
+        moved = Some(ViewMove::Ease(given));
+    }
+    if !handled_fit_all && let Some(request) = queued.first().copied().filter(|r| crate::app::view::fits_window(r.command()) == Some(false)) {
         if request.command().apply(&mut cv, &target, Some(&layers), ppp, &scheme) && matches!(request, ViewRequest::Command(_)) {
             moved = Some(ViewMove::Ease(given));
         }
@@ -609,6 +616,46 @@ pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomSchem
         Some(a) => target.artboard(a.rect),
         None => target,
     }
+}
+
+/// Applies queued `FitOnScreen` requests in exact queue order (running any earlier queued
+/// requests first so a later `FitOnScreen` wins over an earlier `FitArtboard`). Leaves a
+/// `FitOnScreen` request unconsumed when `fit_all` returns `false`.
+pub(crate) fn apply_queued_fit_on_screen(
+    queued: &mut Vec<ViewRequest>,
+    cv: &mut CanvasView,
+    target: &ViewTarget,
+    layers: &dyn Fn() -> Option<Rect>,
+    ppp: f32,
+    scheme: &craft::behavior::ZoomScheme,
+    mut fit_all: impl FnMut(&mut CanvasView) -> bool,
+) -> (bool, bool) {
+    let mut handled = false;
+    let mut ease = false;
+    let mut i = 0;
+    while i < queued.len() {
+        let request = queued[i];
+        if request.command() == ViewCommands::FitOnScreen {
+            for earlier in queued.drain(..i) {
+                if earlier.command().apply(cv, target, Some(&layers), ppp, scheme) && matches!(earlier, ViewRequest::Command(_)) {
+                    ease = true;
+                }
+            }
+            if fit_all(cv) {
+                queued.remove(0);
+                if matches!(request, ViewRequest::Command(_)) {
+                    ease = true;
+                }
+                handled = true;
+                i = 0;
+                continue;
+            }
+            i = 1;
+            continue;
+        }
+        i += 1;
+    }
+    (handled, ease)
 }
 
 /// The size the view fits and an autoscroll stops at: the art and the artboards together (`all`), at least 1 × 1.

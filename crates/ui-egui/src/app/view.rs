@@ -19,14 +19,16 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     options.touch_gestures = p.touch_gestures;
     options.overscroll = true;
     options.flick_panning = false;
+    options.zoom_at_pointer_off_document = true;
     options
 }
 
 /// The zoom rungs and range of the app, with 100 % at the device zoom that shows a document inch in
 /// `print` screen points ([`crate::state::print_ppi`]; one document point per screen point when
 /// `None`) on a display of `native_ppp` pixels per point.
-pub(crate) fn zoom_scheme(print: Option<f64>, native_ppp: f32) -> ZoomScheme {
-    ZoomScheme::ILLUSTRATOR.with_hundred(crate::state::zoom_baseline(print) * f64::from(native_ppp))
+pub(crate) fn zoom_scheme(print: Option<f64>, native_ppp: f32, large: bool) -> ZoomScheme {
+    let scheme = if large { crate::state::large_canvas_scheme() } else { ZoomScheme::ILLUSTRATOR };
+    scheme.with_hundred(crate::state::zoom_baseline(print) * f64::from(native_ppp))
 }
 
 /// Whether view command `command` fits the view to the window (`Some(true)`), sets a zoom
@@ -37,6 +39,45 @@ pub(crate) fn fits_window(command: ViewCommands) -> Option<bool> {
         ViewCommands::RotateClockwise | ViewCommands::RotateCounterclockwise | ViewCommands::ResetRotation => None,
         _ => Some(false),
     }
+}
+
+/// Fits `cv` to show all art and artboards in window `win`:
+/// - Uses the full document bounds (`art_bounds` union artboards) whenever they fit inside the
+///   viewport at `scheme`'s minimum zoom (so off-area art that can fit in the window, e.g. at
+///   `x = 9,000`, is included).
+/// - Otherwise falls back to [`VectorcraftApp::content_bounds_of`] (artboards + art intersecting
+///   the drawing area, in full), preventing far-away art (e.g. `x = 1,400,000`) from stranding the
+///   view in blank pasteboard.
+pub(crate) fn fit_all_in_window(app: &mut VectorcraftApp, win: crate::doc_windows::Win, cv: &mut CanvasView, ppp: f32, scheme: &ZoomScheme) -> bool {
+    let margin = craft_geom::Vec2::new(30.0, 30.0);
+    let full_rect = app.session.documents().get(win.0).and_then(|st| {
+        let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
+        craft_geom::union_opt(st.doc.art_bounds(), boards)
+    });
+    if let Some(full) = full_rect {
+        let mut trial = *cv;
+        craft::behavior::canvas::zoom::fit_rect(&mut trial, full, full.size(), ppp, margin, scheme);
+        let screen = trial.rect.expand(1.0);
+        let corners = [
+            craft_geom::Point::new(full.x0, full.y0),
+            craft_geom::Point::new(full.x1, full.y0),
+            craft_geom::Point::new(full.x1, full.y1),
+            craft_geom::Point::new(full.x0, full.y1),
+        ];
+        if corners.iter().all(|&p| screen.contains(trial.to_screen(p))) {
+            *cv = trial;
+            return true;
+        }
+    }
+    let bounded = app.session.documents().get(win.0).and_then(|st| {
+        let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
+        craft_geom::union_opt(st.doc.on_canvas_art_bounds(), boards).or_else(|| st.doc.artboards.first().map(|a| a.rect))
+    });
+    if let Some(rect) = bounded {
+        craft::behavior::canvas::zoom::fit_rect(cv, rect, rect.size(), ppp, margin, scheme);
+        return true;
+    }
+    false
 }
 
 impl VectorcraftApp {
@@ -229,6 +270,7 @@ impl VectorcraftApp {
     pub(crate) fn settle_window_ppi(&mut self, w: crate::doc_windows::Win, keep: bool) {
         let on = self.session.prefs.display_print_size;
         let now = self.window_ppi(w);
+        let is_large = self.session.documents().get(w.0).is_some_and(|d| d.doc.is_large_canvas());
         let reading = crate::doc_windows::screen_ppi(self, w).unwrap_or(self.services.screen_ppi);
         let Some(v) = crate::doc_windows::view_mut(self, w) else { return };
         // Off, a view counts from no reading, so the first one after the preference is turned on
@@ -273,7 +315,8 @@ impl VectorcraftApp {
             && before != after
             && let (Some(b), Some(a)) = (crate::state::print_ppi(on, before), crate::state::print_ppi(on, after))
         {
-            v.zoom = (v.zoom * a / b).clamp(0.0313, 640.0);
+            let min_zoom = if is_large { 0.00313 } else { 0.0313 };
+            v.zoom = (v.zoom * a / b).clamp(min_zoom, 640.0);
         }
         v.shown_ppi = Some(now);
     }
@@ -362,7 +405,20 @@ impl VectorcraftApp {
         };
         let (scaling, ppp) = (self.ui_scaling(), ctx.pixels_per_point());
         self.before_view_command(win, command);
-        let scheme = zoom_scheme(self.print_ppi_of(Some(win)), ppp / ctx.zoom_factor());
+        let large = self.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+        let scheme = zoom_scheme(self.print_ppi_of(Some(win)), ppp / ctx.zoom_factor(), large);
+        if command == ViewCommands::FitOnScreen {
+            let Some(before) = self.view().copied() else { return };
+            let mut cv = before.canvas(scaling, before.rect);
+            if fit_all_in_window(self, win, &mut cv, ppp, &scheme) {
+                if let Some(v) = self.view_mut() {
+                    v.set_canvas(&cv, scaling);
+                }
+                self.after_view_command(win, command);
+                self.ease_view(before);
+            }
+            return;
+        }
         let target = crate::canvas::view_target(self, win, &scheme);
         let Some(v) = self.view_mut() else { return };
         let before = *v;

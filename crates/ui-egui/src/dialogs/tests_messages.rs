@@ -81,3 +81,42 @@ fn a_question_closes_before_its_command_runs_and_cancel_runs_nothing() {
     close_top(&mut app, false);
     assert!(keys(&app).is_empty(), "Cancel runs nothing");
 }
+
+#[test]
+fn moving_completely_off_drawing_area_alerts_user_with_message_dialog() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+    pass(&mut app);
+
+    // 1. Via menu invocation:
+    crate::menus::invoke(&mut app, "object.move", json!({"dx": 30_000.0, "dy": 0.0}));
+    pass(&mut app);
+    assert_eq!(keys(&app), [Some(MESSAGE.to_string())]);
+    assert!(app.told.0.iter().any(|(m, _)| m.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR)));
+    close_top(&mut app, false);
+    assert!(keys(&app).is_empty());
+
+    // 2. Via tool drag:
+    let r = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [r]})).unwrap();
+    app.select_tool("selection");
+    let view = app.view_info();
+    crate::canvas::dispatch(&mut app, &vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Down, 125.0, 125.0), view);
+    crate::canvas::dispatch(&mut app, &vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Drag, 30_000.0, 125.0), view);
+    crate::canvas::dispatch(&mut app, &vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Up, 30_000.0, 125.0), view);
+    pass(&mut app);
+    assert_eq!(keys(&app), [Some(MESSAGE.to_string())]);
+    assert!(app.told.0.iter().any(|(m, _)| m.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR)));
+    close_top(&mut app, false);
+    assert!(keys(&app).is_empty());
+
+    // 3. Via panel live edit (`try_live_run` with `Live::Released`):
+    app.told.0.clear();
+    let res = crate::panels::try_live_run(&mut app, "Move", "object.move", json!({"dx": 30_000.0, "dy": 0.0}), crate::panels::Live::Released);
+    assert!(res.is_err());
+    pass(&mut app);
+    assert_eq!(keys(&app), [Some(MESSAGE.to_string())]);
+    assert!(app.told.0.iter().any(|(m, _)| m.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR)));
+    close_top(&mut app, false);
+    assert!(keys(&app).is_empty());
+}

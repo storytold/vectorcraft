@@ -1290,6 +1290,9 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
         }
         let commit = if phase == Live::Released { app.session.commit_interaction().map_err(|e| e.to_string()) } else { Ok(()) };
         if let Err(e) = &commit {
+            if e.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+                crate::dialogs::confirm::tell(app, e, "");
+            }
             app.ui.status.clone_from(e);
         }
         app.sync_views();

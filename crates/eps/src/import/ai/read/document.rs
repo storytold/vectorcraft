@@ -1323,6 +1323,7 @@ impl<'a> Reader<'a> {
                 guide_label: None,
             }];
         }
+        doc.recenter_canvas();
         doc.opened_artboard = active.and_then(|i| doc.artboards.get(i)).map(|a| a.id);
         if !self.ruler_guides.is_empty() {
             let ids: Vec<u32> = doc.artboards.iter().map(|a| a.id).collect();

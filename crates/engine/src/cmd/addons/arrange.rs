@@ -33,8 +33,9 @@ use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
 use super::super::object::{
-    aligned_symbol_transforms, aligned_symbols, choice, keep_aligned_in_with, keep_symbol_instances_aligned, object_bounds_transform,
-    object_bounds_transform_keeping, refit_drawn, scaling, snaps_after_edit, transform_node, transform_patterns,
+    aligned_symbol_transforms, aligned_symbols, choice, ensure_stayed_on_drawing_area, keep_aligned_in_with, keep_symbol_instances_aligned,
+    object_bounds_transform, object_bounds_transform_keeping, on_drawing_area, refit_drawn, scaling, snaps_after_edit, transform_node,
+    transform_patterns,
 };
 use super::super::objects_on_path;
 use super::super::typecmd::refresh_bounds_of;
@@ -201,11 +202,13 @@ fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corner
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &ids)?;
     s.edit(label, |d, _| {
+        let on_area_before = on_drawing_area(d, &ids);
         for (id, xf) in xfs {
             if let Some(n) = d.node_mut(*id) {
                 transform_node(n, *xf, sc, true);
             }
         }
+        ensure_stayed_on_drawing_area(d, &on_area_before)?;
         Ok(())
     })
 }
@@ -338,6 +341,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let last = items.len().saturating_sub(1);
     let natural = aligned_symbol_transforms(&s.doc()?.doc);
     edit_if_changed(s, "Offset Objects", |before, d| {
+        let on_area_before = on_drawing_area(d, &ids);
         // Each one is moved (a pixel-aligned object snaps as it moves) and measured again, so the
         // next one starts from where the one before it ends up.
         let mut end: Option<f64> = None;
@@ -376,6 +380,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
                 end = Some(now.unwrap_or(finish + shift));
             }
         }
+        ensure_stayed_on_drawing_area(d, &on_area_before)?;
         Ok(((), changed))
     })?;
     Ok(json!({ "count": items.len() }))
@@ -632,6 +637,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let measure = s.bounds_measure();
     let before = s.doc()?.doc.clone();
     s.edit("Match Objects", |d, _| {
+        let on_area_before = on_drawing_area(d, &ids);
         for (id, xf) in &xfs {
             if let Some(n) = d.node_mut(*id) {
                 transform_node(n, *xf, sc, true);
@@ -656,6 +662,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             // Targets moved out of an Intertwine group leave it as ordinary art.
             crate::cmd::intertwine::settle_members(d, &placed, &left)?;
         }
+        ensure_stayed_on_drawing_area(d, &on_area_before)?;
         if !checked.is_empty() {
             // Measured on a snapped copy: the edit itself snaps once, after Global Edit.
             let mut snapped = d.clone();

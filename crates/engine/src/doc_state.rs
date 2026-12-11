@@ -24,10 +24,17 @@ pub struct WindowView {
 impl WindowView {
     /// The physical camera scale stays within these limits.
     pub const ZOOM_RANGE: (f64, f64) = (0.0313, 640.0);
+    pub const LARGE_CANVAS_ZOOM_RANGE: (f64, f64) = (0.00313, 640.0);
 
     /// `zoom_range` returns this window's allowed displayed zoom ratios.
     pub fn zoom_range(&self) -> (f64, f64) {
         let (min, max) = Self::ZOOM_RANGE;
+        (min / self.zoom_baseline, max / self.zoom_baseline)
+    }
+
+    /// Allowed displayed zoom ratios accounting for whether the document is in Large Canvas mode.
+    pub fn zoom_range_for(&self, large: bool) -> (f64, f64) {
+        let (min, max) = if large { Self::LARGE_CANVAS_ZOOM_RANGE } else { Self::ZOOM_RANGE };
         (min / self.zoom_baseline, max / self.zoom_baseline)
     }
 
@@ -550,6 +557,7 @@ impl DocState {
     }
 
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
+        doc.ensure_canvas_center();
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();

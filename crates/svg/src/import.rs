@@ -246,6 +246,7 @@ pub(crate) fn import_finding(
     }
     if let Some(boards) = inkscape_pages(&xml, base) {
         im.doc.artboards = boards;
+        im.doc.recenter_canvas();
     }
 
     // Top-level `<g id>` elements become layers (as in the reference app), named from their
