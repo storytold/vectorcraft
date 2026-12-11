@@ -2581,6 +2581,11 @@ and `rotate` in `object.transformEach`; `ppi` in `object.rasterize`; `width`, `h
 four numbers, such as a string, with `rect must be [x, y, width, height]`; a null `rect` crops to the artboard, as a
 missing one does.
 
+`object.cropImage` on the image's pixel grid, and its `trim`, copy the pixels as the image's file stores them, gray or
+color at 8 or 16 bits a sample, into a PNG that keeps the file's ICC profile and resolution. A crop resampled to a
+`ppi` keeps the profile and gray at 8 bits a sample. Other crops (an image turned or skewed, or a `rect` between
+pixels) are drawn as 8-bit RGBA.
+
 `object.cropImage {ppi}` sets the cropped image's resolution in pixels per inch: the cut pixels are resampled to it,
 and the image keeps the size of the crop box. A `rect` over the whole image with a new `ppi` only resamples the image.
 An image scaled differently across and down is resampled on both sides, so its pixels come out square at `ppi`.
