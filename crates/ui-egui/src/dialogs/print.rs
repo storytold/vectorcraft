@@ -1185,8 +1185,8 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         length("overlap", tl!("Overlap:"), units).enabled_when_in("scaling", tiles.clone()),
         Param::new("tileRange", tl!("Tile Range:"), ParamKind::text("")).enabled_when_in("scaling", tiles.clone()),
         note("tilesNote", tl!("Tiles are numbered across, then down; leave the range empty for every tile.")).visible_when_in("scaling", tiles),
-        flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat),
-        length("gutter", tl!("Gutter:"), units).enabled_when("copiesPerSheet", true),
+        flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat.iter().copied()),
+        length("gutter", tl!("Gutter:"), units).enabled_when_in("scaling", flat).enabled_when("copiesPerSheet", true),
     ];
     let marks = marks_and_bleed(units);
     let output = vec![
