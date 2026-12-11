@@ -1279,6 +1279,7 @@ fn node_thumbnail_inner_glow_preserves_image_alpha_at_tiny_sizes() {
                 });
                 let glow = renderer.render_node_thumbnail(&doc, &effected, 32, None).unwrap();
                 let pixels = glow.pixels.as_chunks::<4>().0;
+                assert_eq!(pixels.len(), base.len(), "the glow preserves the thumbnail's pixel count");
                 for (before, after) in base.iter().zip(pixels) {
                     if before[3] == 0 {
                         assert_eq!(after, before, "{scale} {source}: no glow in transparent pixels or outside the image");
@@ -1307,6 +1308,7 @@ fn node_thumbnail_inner_glow_preserves_image_alpha_at_tiny_sizes() {
                 visible: true,
             });
             let multiplied = renderer.render_node_thumbnail(&doc, &multiplied, 32, None).unwrap();
+            assert_eq!(multiplied.pixels.len(), plain.pixels.len(), "the blended glow preserves the thumbnail's pixel count");
             for (before, after) in base.iter().zip(multiplied.pixels.as_chunks::<4>().0) {
                 if before[3] == 255 {
                     assert_eq!(after, before, "{scale} {source}: Multiply blends against the opaque black image below the clip");
