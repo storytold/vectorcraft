@@ -291,7 +291,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
 /// gets that artboard as its `index`. A Fit to Artwork Bounds step that still names neither gets
 /// `index` 0, the command's default. A Fit to Artwork Bounds step's journal entry records the
 /// `indices` or `index` it got.
-/// With `require_save_path`, a `document.save` step must write a file.
+/// With `require_save_path`, a save step must write a file ([`save_without_file`]).
 /// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them. `inside` is the
 /// first step with separate-command paint handling, and the step before which the new-art paints go
 /// into the slot it gives.
@@ -379,8 +379,8 @@ fn run_steps(
         let result = result.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
         let (v, noted) = result.map_err(|e| step_error(&e.to_string()))?;
-        if require_save_path && id == "document.save" && v.get("path").is_none() && v.get("dataBase64").is_some() {
-            return Err(step_error("the document has no file of its own to save to"));
+        if require_save_path && let Some(reason) = save_without_file(&id, &v) {
+            return Err(step_error(reason));
         }
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
@@ -417,6 +417,19 @@ fn run_steps(
         *preview_state = Some(PreviewState::capture(s));
     }
     Ok(results)
+}
+
+/// Why the save command `id` wrote no file, from its `reply`, which holds the bytes instead; none
+/// when it wrote one, or when `id` is another command.
+pub(crate) fn save_without_file(id: &str, reply: &Value) -> Option<&'static str> {
+    if reply.get("path").is_some() || reply.get("dataBase64").is_none() {
+        return None;
+    }
+    match id {
+        "document.save" => Some("the document has no file of its own to save to"),
+        "file.saveAs" | "file.saveCopy" | "file.saveAsTemplate" => Some("no file to save to was given"),
+        _ => None,
+    }
 }
 
 /// The undo groups a step belongs to, as [`Session::execute`] notes a command's journal entry in
