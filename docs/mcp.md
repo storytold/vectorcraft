@@ -7212,9 +7212,10 @@ already walks Image Trace. Short agent entry points:
   a built-in preset's name is an error) as a `.vctracepresets` file, VectorCraft's own JSON layout
   (`{"format": "vctracepresets", "version": 1, "presets": [{"name", "params"}]}`), to `path`, else returns its text as
   `data`; it refuses more than 1,000 presets or a file over 4 MiB, the limits of the import.
-  `imageTrace.presets.import {path? | data? | dataBase64?, replace?}` adds the presets of such a file (at most
+  `imageTrace.presets.import {path? | data? | dataBase64?, replace?, names?}` adds the presets of such a file (at most
   4 MiB and 1,000 presets) → `{imported, replaced, skipped}`: a preset with a saved preset's name is skipped unless
-  `replace` is true. Every preset in the file is checked first, and a file with a built-in preset's or `Custom`'s name,
+  `replace` is true. `names` imports only those presets of the file; a name the file does not hold, or an empty list,
+  is an error. Every preset in the file is checked first, and a file with a built-in preset's or `Custom`'s name,
   two presets of one name, a preset without a name or `params`, settings `imageTrace.presets.save` refuses, or a newer
   `version` changes nothing. In the app, opening a `.vctracepresets` file (File › Open, a drop, or the file picked
   for Import… on the web) imports it as Import… does. Also in the app, the Image Trace panel's Preset row has a Manage
@@ -7228,7 +7229,8 @@ already walks Image Trace. Short agent entry points:
   preset) open an editor with the Image Trace panel's settings; OK saves with `imageTrace.presets.save` and Cancel saves
   nothing, and a built-in preset's name, `Custom` or another saved preset's name keeps the editor open. Delete selects
   the saved preset below the deleted one, else the one above it, else Default. Import… asks whether to replace saved presets whose names the file holds (Cancel
-  keeps them), and Export… writes every saved preset.
+  keeps them); Replace imports only the presets the question lists, so a preset the import added and that changed or
+  was deleted while the question was open stays as it is. Export… writes every saved preset.
 - Concept to Vector: `conceptVector.providers` lists the providers that `conceptVector.generate` can call by id, with
   their styles. The built-in `offline.traceStyles` makes the styles `outline`, `inkLines`, `flatColor`, `detailedColor`
   and `grayTones` with Image Trace on this computer; it takes no prompt and makes vector art only. A provider is used
@@ -8735,7 +8737,8 @@ the panel shows) is meant.
 
 `library.add {library?, kind, ids?, name?, color?, swatch?, group?, before? | after?}` adds from the selection:
 `graphic` (a copy of the objects with the images, symbols, patterns, swatches, styles and brushes they use, as Copy
-takes them), `fillColor` / `strokeColor` (the first selected object's solid colour, else the default one, or `color`),
+takes them), `fillColor` / `strokeColor` (the first selected object's solid color, else the default one, or `color`;
+named after its swatch, else by its values: hex for RGB, `C=10 M=20 Y=30 K=0` for CMYK, `Gray K=40`, `L=52 a=70 b=-30`),
 `charStyle` / `paraStyle` (the selected text's attributes). The new item goes into `group` (by default into none) and,
 with `before` or `after` (another item of its kind), just before or after that item, as `library.moveItem` places one;
 art and swatches dropped among the panel's items are added this way (a swatch dragged before File › Revert of its

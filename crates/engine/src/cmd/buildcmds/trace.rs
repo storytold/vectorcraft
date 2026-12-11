@@ -336,6 +336,22 @@ pub(super) fn trace_presets_import(s: &mut Session, p: &Value) -> Result<Value> 
         };
         presets.push(TracePreset { name: name.to_string(), params });
     }
+    // `names` limits the import to those presets of the file, every one of which must be in it.
+    if let Some(names) = p.get("names").filter(|v| !v.is_null()) {
+        let names = names.as_array().ok_or_else(|| bad(C, "`names` must be an array of preset names"))?;
+        if names.is_empty() {
+            return Err(bad(C, "`names` is empty: give at least one preset name, or leave `names` out"));
+        }
+        let mut wanted: Vec<&str> = Vec::with_capacity(names.len());
+        for n in names {
+            let n = n.as_str().map(str::trim).ok_or_else(|| bad(C, "`names` must hold preset names"))?;
+            if !presets.iter().any(|q| q.name.eq_ignore_ascii_case(n)) {
+                return Err(bad(C, format!("the file holds no preset named `{n}`")));
+            }
+            wanted.push(n);
+        }
+        presets.retain(|q| wanted.iter().any(|n| q.name.eq_ignore_ascii_case(n)));
+    }
     let added = presets.iter().filter(|q| s.trace_preset_index(&q.name).is_none()).count();
     if s.prefs.trace_presets.len() + added > TRACE_PRESET_MAX_COUNT {
         return Err(bad(
