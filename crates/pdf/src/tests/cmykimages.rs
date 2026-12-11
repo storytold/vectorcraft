@@ -249,6 +249,110 @@ fn cmyk_images_with_odd_samples_open_in_rgb_with_a_warning() {
     assert!(r.warnings.iter().any(|w| w == crate::import_image::UNREAD), "{:?}", r.warnings);
 }
 
+/// An Indexed image whose palette is CMYK, or whose base is a DeviceN of process plates, opens in
+/// CMYK with each pixel's palette entry: the palette in a string or a compressed stream with a
+/// predictor, 8 bits a sample or packed in fewer, and a Decode array that runs the index
+/// backwards. An ICC-based base's profile is kept. An Indexed image with an RGB palette still
+/// opens in RGB.
+#[test]
+fn indexed_images_with_a_cmyk_or_process_palette_keep_their_inks() {
+    let entries = [[255, 0, 0, 0], [0, 255, 255, 0], [0, 0, 0, 128], [51, 102, 0, 26]];
+    let hex: String = entries.concat().iter().map(|v| format!("{v:02X}")).collect();
+    let indexed = |space: &str, bpc: u8, more: &str| format!("/Width 2 /Height 2 /ColorSpace {space} /BitsPerComponent {bpc} {more}");
+    // Objects 5 to 9 are the images; 10 the palette stream, 11 the profile, 12 the tint transform.
+    let images = [
+        (indexed(&format!("[/Indexed /DeviceCMYK 3 <{hex}>]"), 8, ""), vec![0, 1, 2, 3]),
+        // Two pixels of 2 bits in each row's byte.
+        (indexed("[/Indexed /DeviceCMYK 3 10 0 R]", 2, ""), vec![0b0001_0000, 0b1011_0000]),
+        (indexed(&format!("[/Indexed [/ICCBased 11 0 R] 3 <{hex}>]"), 8, "/Decode [255 0]"), vec![255, 254, 253, 252]),
+        // Cyan and Black; one bit a pixel: entries 1, 0, then 0, 1.
+        (indexed("[/Indexed [/DeviceN [/Cyan /Black] /DeviceCMYK 12 0 R] 1 <FF000080>]", 1, ""), vec![0b1000_0000, 0b0100_0000]),
+        (indexed("[/Indexed /DeviceRGB 1 <FF00000000FF>]", 8, ""), vec![0, 1, 1, 0]),
+    ];
+    let icc = cmyk_profile(|_| {});
+    let tint = "{ 0 0 3 -1 roll }";
+    // The palette stream compressed with a PNG predictor: a tag byte before each entry's four.
+    let tagged: Vec<u8> = entries.iter().flat_map(|e| [0].into_iter().chain(*e)).collect();
+    let lookup = stream("/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 4 >>", &crate::output::deflate(&tagged).unwrap());
+    let extra = [lookup, stream("/N 4", &icc), stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", tint.as_bytes())];
+    let r = import_with_report(&pdf_with_images(&images, &extra), &ImportOptions::default()).unwrap();
+    let b = blobs(&r.document);
+    assert_eq!(b.len(), 5, "{:?}", r.warnings);
+    let palette = entries.concat();
+    for (i, want) in [
+        (0, palette.clone()),
+        (1, palette.clone()),
+        (2, palette.clone()),
+        (3, [[0, 0, 0, 128], [255, 0, 0, 0], [255, 0, 0, 0], [0, 0, 0, 128]].concat()),
+    ] {
+        assert_eq!(b[i].mime, "image/tiff", "image {i}: {:?}", r.warnings);
+        assert_eq!(b[i].cmyk().unwrap().data, want, "image {i}");
+    }
+    assert_eq!(b[2].cmyk_icc_profile().as_deref(), Some(icc.as_slice()), "the ICC-based base's profile");
+    assert_eq!(b[0].cmyk_icc_profile(), None, "DeviceCMYK without an output intent");
+    assert_eq!(b[4].mime, "image/png", "an RGB palette");
+    assert!(!r.warnings.iter().any(|w| w == crate::import_image::UNREAD), "{:?}", r.warnings);
+    // Written as CMYK, they open with the same inks.
+    let back = import(&export_with_report(&r.document, &opts(json!({}))).unwrap().bytes).unwrap();
+    assert_eq!(blobs(&back)[0].cmyk().unwrap().data, palette);
+}
+
+/// An Indexed image over DeviceCMYK in a file with a PDF/X output intent of CMYK opens tagged with
+/// the intent's profile, as a DeviceCMYK image does.
+#[test]
+fn an_indexed_device_cmyk_image_takes_the_output_intent() {
+    let intent = cmyk_profile(|_| {});
+    let image = [("/Width 2 /Height 1 /ColorSpace [/Indexed /DeviceCMYK 1 <00FF000000000080>] /BitsPerComponent 8".to_string(), vec![1, 0])];
+    let pdfx = "/OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier (Test) /DestOutputProfile 6 0 R >>] ";
+    let d = import(&pdf_with(&image, &[stream("/N 4", &intent)], pdfx, "")).unwrap();
+    let b = blobs(&d);
+    assert_eq!(b[0].cmyk().unwrap().data, [0, 0, 0, 128, 0, 255, 0, 0]);
+    assert_eq!(b[0].cmyk_icc_profile().as_deref(), Some(intent.as_slice()));
+}
+
+/// An Indexed image's index past `hival` takes the last entry, a fractional one rounds to the
+/// nearest, and a lookup table longer than `hival` + 1 entries gives only its first ones.
+#[test]
+fn an_indexed_cmyk_image_clamps_and_rounds_its_indices() {
+    // Two bits a sample, 0 to 3, read through Decode [0 2.4] as 0, 0.8, 1.6 and 2.4; hival is 1.
+    let image = [(
+        "/Width 4 /Height 1 /ColorSpace [/Indexed /DeviceCMYK 1 <FF00000000FF00000000FF00>] /BitsPerComponent 2 /Decode [0 2.4]".to_string(),
+        vec![0b0001_1011],
+    )];
+    let r = import_with_report(&pdf_with_images(&image, &[]), &ImportOptions::default()).unwrap();
+    let b = blobs(&r.document);
+    assert_eq!(b[0].cmyk().unwrap().data, [[255, 0, 0, 0], [0, 255, 0, 0], [0, 255, 0, 0], [0, 255, 0, 0]].concat(), "{:?}", r.warnings);
+}
+
+/// An Indexed image over a CMYK base whose palette or samples can't be read as the format writes
+/// them (a table, string or stream, shorter than its entries, a `hival` that isn't a number or
+/// isn't an integer from 0 to 255, 16 bits a sample or a BitsPerComponent that isn't a small integer,
+/// fewer samples than its rows) opens without its inks and with a warning.
+#[test]
+fn indexed_cmyk_images_that_cant_be_read_open_in_rgb_with_a_warning() {
+    let palette = "<00FF000000000080>";
+    let cases = [
+        ("[/Indexed /DeviceCMYK 1 <00FF0000>]".to_string(), 8, 1, vec![1, 0]),
+        (format!("[/Indexed /DeviceCMYK 1.5 {palette}]"), 8, 1, vec![1, 0]),
+        ("[/Indexed /DeviceCMYK 300 <00FF0000>]".to_string(), 8, 1, vec![1, 0]),
+        ("[/Indexed /DeviceCMYK 1 6 0 R]".to_string(), 8, 1, vec![1, 0]),
+        (format!("[/Indexed /DeviceCMYK /One {palette}]"), 8, 1, vec![1, 0]),
+        (format!("[/Indexed /DeviceCMYK 1 {palette}]"), 16, 1, vec![0, 1, 0, 0]),
+        (format!("[/Indexed /DeviceCMYK 1 {palette}]"), 300, 1, vec![1, 0]),
+        (format!("[/Indexed /DeviceCMYK 1 {palette}]"), 8, 2, vec![1, 0]),
+        // Process plates whose palette is shorter than its two entries of two colorants.
+        ("[/Indexed [/DeviceN [/Cyan /Black] /DeviceCMYK 7 0 R] 1 <FF00>]".to_string(), 8, 1, vec![1, 0]),
+    ];
+    // Object 6: a lookup stream of one entry where two are needed; 7: the tint transform.
+    let extra = [stream("", &[0, 255, 0, 0]), stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 3 -1 roll }")];
+    for (space, bpc, height, data) in cases {
+        let image = [(format!("/Width 2 /Height {height} /ColorSpace {space} /BitsPerComponent {bpc}"), data)];
+        let r = import_with_report(&pdf_with_images(&image, &extra), &ImportOptions::default()).unwrap();
+        assert!(blobs(&r.document).iter().all(|b| b.mime != "image/tiff"), "{space} {bpc} {height}");
+        assert!(r.warnings.iter().any(|w| w == crate::import_image::UNREAD), "{space} {bpc} {height}: {:?}", r.warnings);
+    }
+}
+
 /// An opacity mask's image: its blob and pixel size.
 type MaskImage<'d> = (&'d ImageBlob, u32, u32);
 
