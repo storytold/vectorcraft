@@ -1384,25 +1384,22 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
 /// The colour and opacity gradient fill `g` paints at a document point of an object whose box is
 /// `bounds`, as the canvas draws it (the end colours continue past the ends). Colours stay in the
 /// color model their stops share; display RGB where models differ. Freeform points mix in the
-/// model they share ([`vectorcraft_color::Freeform::model_field`]); where their models differ, the
-/// RGB color they mix to is stored as the document `doc` stores it, the way `paint.setFill` stores
-/// an RGB color ([`super::paint::stored_color`]). In a CMYK document those points mix in display
-/// RGB through the document's own profiles, and the mixed color is taken into the document's RGB
-/// space before it is stored.
+/// model they share ([`vectorcraft_color::Freeform::model_field`]). In a CMYK document, where the
+/// canvas draws every color as its inks, points in different models are separated into the
+/// document's CMYK space through the document's own profiles and mix as inks, so the stored color
+/// is CMYK. In an RGB document they mix in display RGB.
 pub(crate) fn gradient_sampler<'a>(g: &'a GradientPaint, bounds: Rect, doc: &Document) -> Box<dyn Fn(Point) -> (Color, f32) + 'a> {
     if g.gradient.kind == GradientKind::Freeform {
         let b = bounds.abs();
-        let (freeform, scale) = (g.freeform_on(b), spread_scale(b));
+        let (mut freeform, scale) = (g.freeform_on(b), spread_scale(b));
         if freeform.shared_model().is_none()
             && let Some(to) = super::paint::StoreIn::document(doc)
         {
-            let cms = to.cms().clone();
-            let mixed = freeform.field_with(scale, &|c| cms.display_rgb(c));
-            return Box::new(move |p| {
-                let (srgb, a) = mixed.sample(p);
-                let [r, g, b] = cms.srgb_to_rgb(srgb);
-                (super::paint::stored_color(Some(&to), Color::rgb(r, g, b)), a)
-            });
+            let (cms, intent) = (to.cms(), to.cms().settings().intent);
+            for p in &mut freeform.to_mut().points {
+                let [c, m, y, k] = cms.to_cmyk(&p.color, intent);
+                p.color = Color::cmyk(c, m, y, k);
+            }
         }
         let field = freeform.model_field(scale);
         return Box::new(move |p| field.sample(p));
