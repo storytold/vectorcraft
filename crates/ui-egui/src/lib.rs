@@ -290,6 +290,8 @@ pub struct VectorcraftApp {
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
+    /// The set Keyboard Shortcuts last migrated its Zoom In primary for, so a repaint does not repeat it.
+    pub(crate) shortcuts_pinned: Option<String>,
     /// Messages waiting for the dialog that shows them.
     pub(crate) told: dialogs::host::Told,
     /// The Type tool's pending edit, kept even when the dialog closes without a prompt answer.
@@ -408,25 +410,32 @@ impl VectorcraftApp {
     /// modal dialog opened since: a command or a canvas gesture waits while one does. This includes
     /// job progress, which is a modal layer.
     pub(crate) fn any_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Modal)
+        self.dialog_open(OpenFilter::Modal, true)
     }
 
     /// Whether a question or popup is open. Applying a job's result can close its progress window. An icon column's
     /// flyout is not counted: it shows a panel, which asks nothing, and a job its panel started (the Image Trace panel's
     /// Trace) is applied while it stays open (#11147).
     pub(crate) fn asking_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Asks)
+        self.dialog_open(OpenFilter::Asks, false)
     }
 
-    /// Whether a layer matching the filter, a popup or a pending app modal is open. With `OpenFilter::Asks` a popup that
-    /// a panel body shows in (an icon column's flyout) is left out.
-    fn dialog_open(&self, filter: OpenFilter) -> bool {
-        let asks = filter == OpenFilter::Asks;
+    /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
+    /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
+    /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
+    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411).
+    pub(crate) fn dialog_has_keys(&self) -> bool {
+        self.dialog_open(OpenFilter::Modal, false)
+    }
+
+    /// Whether a layer matching the filter, a popup or a pending app modal is open. Without `flyouts`, a popup that a
+    /// panel body shows in (an icon column's flyout) is left out.
+    fn dialog_open(&self, filter: OpenFilter, flyouts: bool) -> bool {
         // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
         let popup = |ctx: &egui::Context| {
             overlay::top(ctx)
                 .and_then(|id| overlay::entry(ctx, id))
-                .is_some_and(|e| e.rank == overlay::Rank::Popup && !(asks && panel_docking::panel_layer(self, e.id)))
+                .is_some_and(|e| e.rank == overlay::Rank::Popup && (flyouts || !panel_docking::panel_layer(self, e.id)))
         };
         self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
             || self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))

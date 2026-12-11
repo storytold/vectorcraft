@@ -334,12 +334,12 @@ impl Renderer {
         if let Some((g, run)) = chars {
             let key = (self.stroke_owner(Arc::as_ptr(g) as usize), run, width.to_bits(), slot);
             if let Some((kept, outline)) = self.char_strokes.get(&key, self.stamp)
-                && Arc::ptr_eq(kept, g)
+                && std::ptr::eq(kept.as_ptr(), Arc::as_ptr(g))
             {
                 return Some(outline.clone());
             }
             let outline = expand();
-            self.char_strokes.insert(key, (g.clone(), outline.clone()), lru::path_bytes(&outline), self.stamp);
+            self.char_strokes.insert(key, (Arc::downgrade(g), outline.clone()), lru::path_bytes(&outline), self.stamp);
             return Some(outline);
         }
         let node = self.cur.clone().filter(|n| owns_stroke(n, st))?;

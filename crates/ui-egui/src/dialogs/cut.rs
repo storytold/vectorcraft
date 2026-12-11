@@ -45,6 +45,7 @@ use vectorcraft_engine::cmd::fileio;
 use super::dxf_options::{check_param, choice_param};
 use super::form;
 use super::host::open_held;
+use crate::panels::actions::WriteSnapshot;
 use crate::{VectorcraftApp, io};
 
 /// The dialog kind of Cut.
@@ -667,19 +668,28 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         // now are the ones written: the panel and the question can answer after another document,
         // or another selection, is active.
         let uid = app.session.active().map(|st| st.uid).ok_or("no document")?;
+        let at = app.session.journal.len();
         let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
+        // The cutter language comes from the job settings. The picked file's extension does not select it.
+        let recorded = io::export::take_back_step(app, at, "cut.export", None);
         let bytes = io::export::take_output(&mut reply)?;
         io::save::target_path(app, None, &ext, move |app, picked| {
-            let write = move |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value| {
+            let write = |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, WriteSnapshot)>| {
+                let step = io::export::written_step(app, recorded.as_ref(), &picked)?;
                 io::save::write_reporting(app, &picked, bytes)?;
-                exported(app, picked, reply)
+                let r = exported(app, picked, reply);
+                // After the status: a recording whose steps no longer fit names its limit there.
+                if let Some(step) = step {
+                    step.journal(app);
+                }
+                r
             };
-            let (later, path) = ((bytes.clone(), reply.clone()), picked.clone());
-            let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, &later.0, later.1));
+            let (later, path) = ((bytes.clone(), reply.clone(), recorded.clone()), picked.clone());
+            let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, &later.0, later.1, later.2));
             if let Some(asked) = io::save::ask_before_losing_then(app, uid, &picked, &p, then) {
                 return Ok(asked);
             }
-            write(app, picked, &bytes, reply)
+            write(app, picked, &bytes, reply, recorded)
         })?;
     }
     remember(app, catalog, fields);

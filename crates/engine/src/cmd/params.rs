@@ -538,7 +538,7 @@ pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value
     if effect != HALFTONE || v.as_str().and_then(style).is_some() {
         return Ok(());
     }
-    Err(bad(id, "`style` must be one of custom, grid, gridAngle, gridDots, gridDotsAngle"))
+    Err(bad(id, "`style` must be one of custom, grid, gridAngle, gridDots, gridDotsAngle, mergingDots, mergingDotsAngle"))
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
@@ -1054,7 +1054,7 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
             if let Some(Value::Object(o)) = given.get("options") {
                 inner = Some((o, options.clone()));
             }
-            keys.extend(["options", "modified"]);
+            keys.extend(["options", "modified", "useRememberedOptions", "rememberCompression"]);
             keys.extend(options);
             NO_SAVE_FORMAT
         }

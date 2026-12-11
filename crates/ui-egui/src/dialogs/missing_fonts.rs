@@ -12,8 +12,10 @@
 //! `search` (the search's `id`), `folder`, `found` (`text.findFontFiles`'s `fonts`, with the files
 //! found), `searched`, `skipped`, `unreadable`, `stopped`, `error`, `chosen` (the files to add; a
 //! font's first file is chosen when it is found), `searchFolder` (set it and confirm to search that
-//! folder) and `discard` (set it and confirm for Find Fonts; confirming without either adds the
-//! chosen files).
+//! folder), `discard` (set it and confirm for Find Fonts; confirming without either adds the
+//! chosen files) and `pdfOutlines` (read only: the document is a PDF whose text opened as type, and
+//! a line says that it can open with its text as outlines, which keep the shapes of the fonts it
+//! embeds, and where the PDF Text preference is).
 //!
 //! The dialog has no app, so what needs one (a search, Find Font, adding the files) is the answer
 //! it finishes with; [`open_next`] runs it, and opens the dialog again when it stays open.
@@ -73,6 +75,9 @@ struct State {
     search_folder: String,
     /// Automation asked for Find Fonts.
     discard: bool,
+    /// The document is a PDF read from its PDF content with its text as type, so it can open with
+    /// its text as outlines.
+    pdf_outlines: bool,
 }
 
 impl State {
@@ -82,6 +87,7 @@ impl State {
             fonts,
             next,
             can_pick,
+            pdf_outlines: false,
             search: None,
             found: Vec::new(),
             chosen: Vec::new(),
@@ -113,6 +119,7 @@ impl State {
             "fontsNextToDocument": self.next,
             "state": "",
             "chosen": self.chosen,
+            "pdfOutlines": self.pdf_outlines,
         });
         if let Some(id) = self.search {
             f["search"] = json!(id);
@@ -221,7 +228,7 @@ impl StackDialog for MissingFontsDialog {
         let any_found = self.state.found.iter().any(|f| f["files"].as_array().is_some_and(|files| !files.is_empty()));
         let mut act = None;
         let MissingFontsDialog { state, .. } = &mut *self;
-        let State { fonts, next, found, chosen, can_pick, search_folder, .. } = state;
+        let State { fonts, next, found, chosen, can_pick, search_folder, pdf_outlines, .. } = state;
         let shown = FormDialog::new(tl!("Missing Fonts"), Bind::bound(chosen))
             .ok_label(tl!("Add Fonts"))
             .cancel_label(tl!("Close"))
@@ -230,6 +237,13 @@ impl StackDialog for MissingFontsDialog {
             .show(ui, |ui, _, chosen| {
                 Stack::new().show(ui, |ui, _| {
                     Text::new(tl!("These fonts aren't available. Their text shows in another font.")).shade(Shade::Muted).show(ui);
+                    if *pdf_outlines {
+                        Text::new(tl!(
+                            "This PDF can also open with its text as outlines, which keep the shapes of the fonts it embeds (Preferences › File Handling › PDF Text)."
+                        ))
+                        .shade(Shade::Muted)
+                        .show(ui);
+                    }
                     for f in fonts.iter() {
                         let (note, tone) = crate::find_font::font_note(f);
                         let name = format!("{} {}{note}", f["family"].as_str().unwrap_or_default(), f["style"].as_str().unwrap_or_default());
@@ -338,7 +352,11 @@ fn dialog_for(app: &mut VectorcraftApp, uid: u64) -> Option<MissingFontsDialog> 
     let fonts = missing_rows(app, uid).filter(|f| !f.is_empty())?;
     let st = app.session.documents().iter().find(|d| d.uid == uid)?;
     let next = vectorcraft_engine::cmd::fontfiles::fonts_next_to_document(st, app.session.search_rules.as_ref()).unwrap_or_default();
-    Some(MissingFontsDialog::new(State::new(uid, fonts, next, file_asks::can(app, PickKind::Folder))))
+    // A PDF read from its PDF content with its text as type can open with its text as outlines.
+    let pdf_outlines = st.opened_from_pdf_content && st.opened_text_as == vectorcraft_pdf::TextAs::Text;
+    let mut state = State::new(uid, fonts, next, file_asks::can(app, PickKind::Folder));
+    state.pdf_outlines = pdf_outlines;
+    Some(MissingFontsDialog::new(state))
 }
 
 #[cfg(test)]
@@ -368,7 +386,8 @@ fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<Vec<Value>> {
 }
 
 /// Once per frame: run what the finished dialog left to do, follow a running search, stop the search
-/// of a dialog that is gone, and with no dialog open open the dialog of the first queued document
+/// of a dialog that is gone, and with no modal dialog or popup open ([`VectorcraftApp::dialog_has_keys`]:
+/// a panel in an icon column's flyout does not count) open the dialog of the first queued document
 /// that is still open and still misses fonts.
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
     let answered = app.dialogs().and_then(|d| d.with(|h| h.take::<MissingFontsDialog>()));
@@ -377,7 +396,7 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
     }
     follow_open(app);
     stop_when_closed(app);
-    while !app.any_dialog_open() && !app.ui.pending_fonts.is_empty() {
+    while !app.dialog_has_keys() && !app.ui.pending_fonts.is_empty() {
         let uid = app.ui.pending_fonts.remove(0);
         let Some(dialog) = dialog_for(app, uid) else { continue };
         let Some(dialogs) = app.dialogs() else { return };

@@ -278,7 +278,7 @@ impl DocumentSettings for VcNewDocument {
                 let from = cx.values.entry_units.unwrap_or(now.units);
                 let chosen = (s.name.as_str(), s.width, s.height, s.units) == (now.name.as_str(), now.width, now.height, from);
                 let shown = DocSettings { units: if chosen { now.units } else { s.units }, ..s.clone() };
-                DocumentCard::new(text(preset_name(&s.name)), shown.size_label(), recent.clone(), CardSource::Recent)
+                DocumentCard::new(text(card_name(&s.name)), card_line(&shown), recent.clone(), CardSource::Recent)
             })
             .collect()
     }
@@ -446,7 +446,29 @@ fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Opti
     }
     let line = s.size_label();
     let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None, entry_units: None };
-    DocumentCard::new(text(preset_name(&preset.name)), line, value, CardSource::preset(None))
+    DocumentCard::new(text(card_name(&preset.name)), line, value, CardSource::preset(None))
+}
+
+/// The longest size line, in characters, that a Recent card shows whole in a narrow dialog.
+const CARD_LINE_CHARS: usize = 14;
+
+/// The size line of a Recent card: [`DocSettings::size_label`], or the same size with fewer decimals when that line is
+/// longer than [`CARD_LINE_CHARS`], down to whole numbers. B4 (ISO) in points reads `709 × 1001 pt` instead of
+/// `708.661 × 1000.63 pt`. Preset Details still shows the exact size.
+fn card_line(s: &DocSettings) -> String {
+    let full = s.size_label();
+    if full.chars().count() <= CARD_LINE_CHARS {
+        return full;
+    }
+    let u = s.units;
+    let number = |pt: f64, places: usize| {
+        let v = format!("{:.*}", places, u.from_pt(pt));
+        let v = if places == 0 { v.as_str() } else { v.trim_end_matches('0').trim_end_matches('.') };
+        // A side too small for these decimals keeps all of its own: no side reads 0.
+        if matches!(v, "0" | "-0") { u.number(pt) } else { v.to_owned() }
+    };
+    let line = |places| format!("{} × {} {}", number(s.width, places), number(s.height, places), u.suffix());
+    (1..u.decimals()).rev().map(line).find(|l| l.chars().count() <= CARD_LINE_CHARS).unwrap_or_else(|| line(0))
 }
 
 /// The chip after Background Contents: the paper white, or No Color for transparent. It shows the choice and opens
@@ -1026,6 +1048,19 @@ pub(crate) fn preset_name(name: &str) -> &str {
     if is_builtin_preset(name) { tl!(name) } else { name }
 }
 
+/// A preset's name on its card: [`preset_name`] without the pixel size it ends with, which the card's size line shows.
+/// A built-in name that only its size tells from another of its category (Phone 390×844, Web 1920×1080) keeps it.
+fn card_name(name: &str) -> &str {
+    let whole = preset_name(name);
+    let size_only_repeats = newdoc::CATEGORIES.iter().any(|(_, _, _, presets)| {
+        let kind = presets.iter().find(|(n, ..)| *n == name).and_then(|&(n, w, h, _)| n.strip_suffix(format!(" {w}×{h}").as_str()));
+        kind.is_some_and(|kind| presets.iter().filter(|(n, ..)| n.starts_with(kind)).count() == 1)
+    });
+    // A translation may write the size in its own digits, or with spaces round the ×.
+    let kind = whole.trim_end_matches(|c: char| c.is_numeric() || c.is_whitespace() || c == '×');
+    if size_only_repeats && !kind.is_empty() && whole[kind.len()..].contains('×') { kind } else { whole }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::tests::panel_harness::Panel;
@@ -1110,6 +1145,17 @@ mod tests {
     fn click_shown_role(panel: &mut Panel, name: &str, role: Role) {
         panel.access_role(name, role, craft::ui::testing::focus::AccessActionKind::ScrollIntoView);
         panel.click_role(name, role);
+    }
+
+    /// The side and bleed fields show a length with the unit's decimals, four in millimeters.
+    #[test]
+    fn sides_and_bleed_show_the_units_decimals() {
+        let mut panel = actual_preset_dialog();
+        set(&panel.app(), "units", json!("Millimeters")).unwrap();
+        set(&panel.app(), "bleed", json!([10, 10, 10, 10])).unwrap();
+        panel.frame();
+        assert_eq!(panel.value("Height"), Some("35.2778 mm".to_owned()));
+        assert_eq!(panel.value("Top"), Some("3.5278 mm".to_owned()));
     }
 
     fn canceled_detail_choice(label: &str) {
@@ -1899,7 +1945,7 @@ mod tests {
     fn recent_entries_of_one_size_in_two_units_show_two_sizes() {
         let a4 = newdoc::find(&Session::new(), "A4").unwrap();
         let entry = |units| DocSettings { units, ..a4.clone() };
-        let label = |units| entry(units).size_label();
+        let label = |units| card_line(&entry(units));
         let count = |panel: &Panel, units| panel.painted(&label(units)).len();
         let opened = |newest, older| {
             let mut app = app();
@@ -1934,6 +1980,90 @@ mod tests {
         }
         let panel = opened(Unit::Pixels, Unit::Millimeters);
         assert!(set(&panel.app(), "basedOnUnits", json!("Furlongs")).is_err(), "unknown units are refused");
+    }
+
+    /// A size line longer than a Recent card shows drops decimals until it fits, so the card draws it whole instead of
+    /// cutting a number in the middle; a line that fits keeps every decimal.
+    #[test]
+    fn recent_size_lines_fit_without_cutting_a_number() {
+        let session = Session::new();
+        let in_points = |name: &str| DocSettings { units: Unit::Points, ..newdoc::find(&session, name).unwrap() };
+        let (iso, jis) = (in_points("B4 (ISO)"), in_points("B4 (JIS)"));
+        assert_eq!(iso.size_label(), "708.661 × 1000.63 pt");
+        let mm = |v: f64| Unit::Millimeters.to_pt(v);
+        let metric = DocSettings { width: mm(297.3861), height: mm(420.2517), units: Unit::Millimeters, ..DocSettings::default() };
+
+        let mut app = app();
+        general_units(&mut app, "Points");
+        app.session.prefs.recent_new_docs = vec![iso.clone(), jis.clone(), metric.clone()];
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        let cut = panel.cut_texts();
+        for line in [card_line(&iso), card_line(&jis), card_line(&metric)] {
+            assert_eq!(panel.painted(&line).len(), 1, "the card draws {line:?}");
+            assert!(!cut.contains(&line), "the card draws {line:?} whole");
+        }
+
+        assert_eq!(card_line(&iso), "709 × 1001 pt");
+        assert_eq!(card_line(&jis), "729 × 1032 pt");
+        assert_eq!(card_line(&metric), "297 × 420 mm");
+        let a3 = DocSettings { units: Unit::Inches, ..newdoc::find(&session, "A3").unwrap() };
+        assert_eq!(a3.size_label(), "11.6929 × 16.5354 in");
+        assert_eq!(card_line(&a3), "11.7 × 16.5 in", "as many decimals as fit");
+        let small = DocSettings { width: 225.0, height: 360.0, units: Unit::Inches, ..DocSettings::default() };
+        assert_eq!(card_line(&small), "3.125 × 5 in");
+        assert_eq!(card_line(&small), small.size_label(), "a line that fits keeps its decimals");
+        let huge = DocSettings { width: 16_383.4, height: 16_383.6, units: Unit::Points, ..DocSettings::default() };
+        assert_eq!(card_line(&huge), "16383 × 16384 pt", "whole numbers when no decimals fit");
+        let thin = DocSettings { width: 0.25, height: 1000.25, units: Unit::Points, ..DocSettings::default() };
+        assert_eq!(card_line(&thin), "0.25 × 1000 pt", "no side reads 0");
+    }
+
+    /// A Social card's name leaves its size to the card's size line, so a long translation is not cut. Presets that
+    /// only their sizes tell apart keep them in their names.
+    #[test]
+    fn social_cards_draw_their_names_whole_in_german() {
+        use crate::i18n::LangExt as _;
+        let lang = crate::i18n::Lang::from_code("de").unwrap();
+        let mut app = app();
+        app.session.prefs.interface_language = "de".into();
+        crate::i18n::set_current(lang);
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1440.0, 900.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        panel.click(crate::i18n::tr(lang, "Social"));
+        panel.frame();
+        let cut = panel.cut_texts();
+        let shown = panel.texts();
+        let post = crate::i18n::tr(lang, "Social Square Post 1080×1080").strip_suffix(" 1080×1080").unwrap();
+        assert_eq!(panel.painted(post).len(), 1, "the name without its size: {shown:?}");
+        assert!(!cut.iter().any(|t| t == post), "the name is whole: {cut:?}");
+        let size = |t: &str| t.starts_with("1080 × 1080 ");
+        assert_eq!(shown.iter().filter(|(t, _)| size(t)).count(), 1, "the size is on its own line: {shown:?}");
+        assert!(!cut.iter().any(|t| size(t)), "the size is whole: {cut:?}");
+        panel.click(crate::i18n::tr(lang, "Mobile"));
+        panel.frame();
+        let phone = crate::i18n::tr(lang, "Phone 390×844");
+        assert!(phone.ends_with("390×844"));
+        assert_eq!(panel.painted(phone).len(), 1, "one phone of several keeps its size: {:?}", panel.texts());
+    }
+
+    /// Every language's Social names drop the size they end with, whatever digits it is written in.
+    #[test]
+    fn social_card_names_drop_the_size_in_every_language() {
+        use crate::i18n::{Lang, LangExt as _};
+        let social = newdoc::CATEGORIES.iter().find(|c| c.0 == "Social").unwrap().3;
+        for lang in Lang::all() {
+            crate::i18n::set_current(lang);
+            for (name, ..) in social {
+                let shown = card_name(name);
+                assert!(!shown.is_empty() && !shown.contains('×'), "{name} in {}: {shown}", lang.code());
+            }
+        }
     }
 
     /// Edit opens a profile as a document and closes the dialog, Reset does not; the rows list every

@@ -851,6 +851,9 @@ pub struct UiState {
     /// Recording in progress: (set index, action name, journal length when recording started).
     #[serde(skip)]
     pub recording: Option<(usize, String, usize)>,
+    /// The identity assigned to the most recently started recording.
+    #[serde(skip)]
+    pub recording_id: u64,
     /// The name of the action the recording in progress records into, the one New Action made or
     /// the one selected when Begin Recording started it: Stop gives it the recorded steps. None
     /// when Stop adds a new action, as after Begin Recording with no action selected.
@@ -1338,8 +1341,9 @@ pub struct CustomToolbar {
     #[serde(default, skip_serializing)]
     pub floating: Vec<FloatingFlyout>,
     /// Its command buttons, after its tools: Command Palette result ids (a command's id, or
-    /// `plugin:`, `effect:` or `panel:` and an id). A command that is gone, such as an uninstalled
-    /// plug-in's, is kept and shows as unavailable until it comes back.
+    /// `plugin:`, `effect:` or `panel:` and an id) and ids of menu bar items
+    /// (`custom_toolbars::items`). A command that is gone, such as an uninstalled plug-in's, is kept
+    /// and shows as unavailable until it comes back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
     /// The labels given to its command buttons with Rename Button…, keyed by the command's id. A
@@ -1613,6 +1617,7 @@ impl Default for UiState {
             actions_panel: Default::default(),
             script_console_selection: Selection::default(),
             recording: None,
+            recording_id: 0,
             recording_into: None,
             recording_at: None,
             recording_base: None,

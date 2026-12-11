@@ -24,8 +24,7 @@ pub fn install(ctx: &egui::Context, app: &mut VectorcraftApp) -> Option<NativeMe
 
 /// Once per frame, before the UI: take what the native menu reported and run the clicks.
 pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let gate =
-        Gate::default().modal(app.file_dialog_open()).recording_shortcut(recording_shortcut(app)).text_editing(ctx.egui_wants_keyboard_input());
+    let gate = gate(app, ctx);
     let Some(menu) = app.services.native_menu.as_mut() else { return };
     menu.set_gate(gate);
     let clicks = menu.take_clicks(ctx);
@@ -37,6 +36,15 @@ pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     for command in clicks {
         crate::shortcuts::run_fired(app, ctx, &Fired::new(command, FireSource::Menu, FirePhase::Press, time));
     }
+}
+
+/// What the native menu may run this frame. File dialogs and app dialogs that take the keyboard block menu commands.
+/// A text field or the Type tool can take the keyboard. A focused document tab or button leaves it to the window.
+pub(crate) fn gate(app: &VectorcraftApp, ctx: &egui::Context) -> Gate {
+    Gate::default()
+        .modal(app.file_dialog_open() || app.dialog_has_keys())
+        .recording_shortcut(recording_shortcut(app))
+        .text_editing(crate::shortcuts::text_has_keys(app, ctx))
 }
 
 /// Once per frame, after the UI: bring the native menu up to date. A frame with a click away from

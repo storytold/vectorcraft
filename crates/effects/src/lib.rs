@@ -77,8 +77,8 @@ pub use bake::{
 pub use clip::{WarpSeams, clip_outline, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    compound_shape_area, compound_shape_art, evaluate_container, has_container_appearance, has_pathfinder, is_pathfinder, member_leaves,
-    member_shapes, paints, pathfinder_children, pinned_container_appearance, shape_art, takes_pathfinder_options,
+    compound_shape_area, compound_shape_art, draws_effects, evaluate_container, has_container_appearance, has_pathfinder, is_pathfinder,
+    member_leaves, member_shapes, paints, pathfinder_children, pinned_container_appearance, shape_art, takes_pathfinder_options,
 };
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{expand_live, expand_live_deep, expanded_live_group, outline_object, text_outliner};
@@ -134,7 +134,8 @@ pub use catalog::{
 };
 pub(crate) use geometry::{Budget, apply_one};
 pub use geometry::{
-    Carry, GeomContext, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_carrying, apply_geometry_with,
+    Carry, GeomContext, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing, apply_geometry_carrying,
+    apply_geometry_with,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};
@@ -142,3 +143,6 @@ pub use params::{
     any_plugin_paints_output, check_returned_effect, default_params, has_geometry, has_painted_plugin_effect, has_plugin_effect, is_geometry,
     is_raster, merged_params, new_effect, plugin_revision, scale_effect, upgrade_params,
 };
+/// What a live-effect plug-in shows besides its geometry: lines the canvas draws above the artwork
+/// and nothing else does ([`apply_geometry_bez_showing`]).
+pub use vectorcraft_plugins::effect::Overlay;

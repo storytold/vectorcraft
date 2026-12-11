@@ -414,6 +414,9 @@ impl VectorcraftApp {
             screen: self.screen_frame(),
             artboard: self.view().map_or(0, |v| v.artboard),
             precise: self.precise_cursors(),
+            // The handle side the canvas draws the bounding box's handles from, so that a press takes the whole drawn
+            // handle.
+            theme_handle_side: self.canvas.theme_handle_side.map_or(vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE, f64::from),
         }
     }
 

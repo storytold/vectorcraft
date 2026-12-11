@@ -91,9 +91,12 @@ pub fn scale_for_drag(r: Rect, handle: Handle, p: Point, proportional: bool, fro
     let mut sy = if ay && d0.y.abs() > 1e-9 { d1.y / d0.y } else { 1.0 };
     if proportional {
         if handle.is_corner() {
-            // Follow the axis the pointer moved further along (a drag along one axis must still
-            // resize), and mirror both axes together when it crosses the origin.
-            let s = if (sx - 1.0).abs() >= (sy - 1.0).abs() { sx } else { sy };
+            // The corner goes to the point of its diagonal nearest the pointer, as the Scale tool's
+            // uniform Shift-drag does: a drag along one axis still resizes, a small movement across
+            // a wide or tall box changes the size only a little, and both axes mirror together
+            // once the pointer crosses the origin.
+            let l2 = d0.hypot2();
+            let s = if l2 > 1e-18 { d1.dot(d0) / l2 } else { 1.0 };
             sx = s;
             sy = s;
         } else if ax {
@@ -161,7 +164,7 @@ mod tests {
     fn scale_corner_free_and_proportional() {
         let a = scale_for_drag(R, Handle::BottomRight, Point::new(200.0, 50.0), false, false);
         assert_eq!(a.transform_rect_bbox(R), Rect::new(0.0, 0.0, 200.0, 50.0));
-        let a = scale_for_drag(R, Handle::BottomRight, Point::new(200.0, 50.0), true, false);
+        let a = scale_for_drag(R, Handle::BottomRight, Point::new(200.0, 100.0), true, false);
         assert_eq!(a.transform_rect_bbox(R), Rect::new(0.0, 0.0, 200.0, 100.0));
     }
 
@@ -173,14 +176,43 @@ mod tests {
         };
         for from_center in [false, true] {
             let o = if from_center { R.center() } else { Point::new(0.0, 0.0) };
-            let (hx, hy) = (100.0 - o.x, 50.0 - o.y);
-            // Horizontal drag, then vertical drag: the size follows the pointer, uniformly.
-            for (t, want) in [(0.5, 0.5), (0.25, 0.25), (-0.5, -0.5), (-1.0, -1.0)] {
-                for p in [Point::new(o.x + hx * t, 50.0), Point::new(100.0, o.y + hy * t)] {
+            let d0 = Handle::BottomRight.pos(R) - o;
+            // Horizontal drag, then vertical drag: the size follows the pointer, uniformly, and
+            // keeps shrinking until both axes mirror together.
+            for horizontal in [true, false] {
+                let mut last = f64::INFINITY;
+                for t in [0.5, 0.25, -0.5, -1.0, -5.0] {
+                    let p = if horizontal { Point::new(o.x + d0.x * t, 50.0) } else { Point::new(100.0, o.y + d0.y * t) };
                     let (sx, sy) = scale(p, from_center);
-                    assert!((sx - want).abs() < 1e-9 && (sy - want).abs() < 1e-9, "{p:?} center={from_center}: got ({sx}, {sy}), want {want}");
+                    let at = format!("{p:?} center={from_center}");
+                    assert!((sx - sy).abs() < 1e-9, "{at}: not uniform ({sx}, {sy})");
+                    assert!(sx < last, "{at}: the size stopped following the pointer ({sx} after {last})");
+                    // The corner lands on the point of its diagonal nearest the pointer.
+                    let corner = o + d0 * sx;
+                    assert!((p - corner).dot(d0).abs() < 1e-6, "{at}: corner {corner:?} is not the nearest point");
+                    last = sx;
                 }
+                assert!(last < 0.0, "center={from_center} horizontal={horizontal}: a drag past the origin did not mirror");
             }
+        }
+    }
+
+    #[test]
+    fn proportional_corner_on_a_wide_or_tall_box_ignores_small_jitter() {
+        // A line of type: a 1 pt slip across it hardly changes the size, and a drag along it with
+        // that slip back and forth grows steadily instead of jumping.
+        let wide = Rect::new(0.0, 0.0, 300.0, 20.0);
+        let tall = Rect::new(0.0, 0.0, 20.0, 300.0);
+        let s = |r: Rect, h: Handle, p: Point| scale_for_drag(r, h, p, true, false).as_coeffs()[0];
+        assert!((s(wide, Handle::BottomRight, Point::new(300.0, 21.0)) - 1.0).abs() < 1e-3);
+        assert!((s(tall, Handle::TopLeft, Point::new(-1.0, 0.0)) - 1.0).abs() < 1e-3);
+        let mut last = (1.0, 1.0);
+        for i in 1..=10 {
+            let (step, slip) = (3.0 * f64::from(i), f64::from(i % 2));
+            let w = s(wide, Handle::BottomRight, Point::new(300.0 + step, 20.0 + slip));
+            let t = s(tall, Handle::TopLeft, Point::new(-slip, -step));
+            assert!(w > last.0 && t > last.1, "step {i}: wide {w} after {}, tall {t} after {}", last.0, last.1);
+            last = (w, t);
         }
     }
 
