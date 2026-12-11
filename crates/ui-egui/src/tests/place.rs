@@ -445,7 +445,21 @@ fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer(
                 canvas.intersects(rect).then_some((label, n.role(), rect))
             })
             .collect();
-        let thumbs = nodes.iter().filter(|(l, role, _)| l == name && *role == egui::accesskit::Role::Image).map(|n| n.2).collect();
+        let thumbs: Vec<_> = nodes.iter().filter(|(l, role, _)| l == name && *role == egui::accesskit::Role::Image).map(|n| n.2).collect();
+        for thumb in &thumbs {
+            assert!(
+                crate::tests_labels::painted_shapes(&out.shapes).into_iter().any(|(shape, transform, clip)| {
+                    let egui::Shape::Mesh(mesh) = shape else { return false };
+                    if mesh.texture_id == egui::TextureId::default() {
+                        return false;
+                    }
+                    let points: Vec<_> = mesh.vertices.iter().map(|vertex| transform * vertex.pos).collect();
+                    let painted = egui::Rect::from_points(&points);
+                    painted.is_positive() && thumb.contains_rect(painted) && clip.contains_rect(painted) && canvas.contains_rect(painted)
+                }),
+                "{name}: thumbnail {thumb:?} has a painted image inside its clip and canvas"
+            );
+        }
         let is_count =
             |l: &str| l.split_once('/').is_some_and(|(a, b)| [a, b].iter().all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())));
         let counts = nodes.into_iter().filter(|(l, ..)| is_count(l)).map(|(l, _, r)| (l, r)).collect();
@@ -453,7 +467,7 @@ fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer(
     };
     // Beside the pointer: below and to the right of it, inside the canvas, the count under the thumbnail.
     let beside = |thumbs: &[egui::Rect], counts: &[(String, egui::Rect)], want: Option<&str>| {
-        assert_eq!(thumbs.len(), 1, "one thumbnail: {thumbs:?}");
+        assert_eq!(thumbs.len(), 1, "one thumbnail for {want:?}: {thumbs:?}");
         let thumb = thumbs[0];
         assert!(thumb.min.x >= pointer.x && thumb.min.y >= pointer.y && canvas.contains_rect(thumb), "{thumb:?} beside {pointer:?} in {canvas:?}");
         match want {
@@ -494,6 +508,16 @@ fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer(
     let (thumbs, counts) = shown(&mut app, Some(pointer), "only.png");
     beside(&thumbs, &counts, None);
 
+    click(&mut app);
+    assert_ne!(app.session.tool_id(), "place");
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "only.png");
+    assert!(thumbs.is_empty() && counts.is_empty());
+    let undo = undo_steps(&app);
+    load(&mut app, &["only.png"]);
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "only.png");
+    beside(&thumbs, &counts, None);
+    assert_eq!(undo_steps(&app), undo, "loading and showing the cursor does not edit the document");
+
     // A press on the canvas dragged across it keeps the thumbnail, and dragged off the canvas shows nothing.
     let press = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
     crate::testing::app_frame(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pointer), press], vec![], vec![]));
@@ -503,6 +527,37 @@ fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer(
     assert!(outside.y > 0.0, "{canvas:?} leaves room above it");
     let (thumbs, counts) = shown(&mut app, Some(outside), "only.png");
     assert!(thumbs.is_empty() && counts.is_empty(), "dragged off the canvas: {thumbs:?} {counts:?}");
+    assert_eq!(undo_steps(&app), undo, "the held gesture does not add an undo step");
+    let release = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pointer), release], vec![], vec![]));
+    assert_ne!(app.session.tool_id(), "place", "one release finishes the one-file load");
+    assert_eq!(undo_steps(&app), undo + 1, "one normal gesture places once");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(undo_steps(&app), undo, "one undo removes the placement");
+
+    let _ = shown(&mut app, Some(pointer), "only.png");
+    load(&mut app, &["again-first.png", "again-second.png"]);
+    let presented = crate::testing::app_frame(&mut app, &ctx, raw_input(vec![], vec![], vec![]));
+    assert!(
+        presented
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("again-first.png") && node.role() == egui::accesskit::Role::Image }),
+        "the loaded cursor is displayed before the next press"
+    );
+    assert_eq!(app.session.tool_options()["count"], 2, "displaying the load does not place a file");
+    let press = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pointer), press], vec![], vec![]));
+    let release = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw_input(vec![release], vec![], vec![]));
+    assert_eq!(app.session.tool_options()["count"], 1, "the first press after displaying the load places only one queued file");
+    assert_eq!(undo_steps(&app), undo + 1, "the discarded pass does not duplicate the placement");
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "again-second.png");
+    beside(&thumbs, &counts, Some("1/2"));
 }
 
 /// A tiny SVG document.
