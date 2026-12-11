@@ -68,6 +68,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use craft_geom::PathData;
 use serde::{Deserialize, Serialize};
 
+pub use centerline::squared_distances;
 pub use contour::{Component, Loop, trace_mask};
 pub use gradient::TracedGradient;
 pub use mosaic::mosaic;
