@@ -6616,6 +6616,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             moved: 0,
             reused: false,
             view_sized: false,
+            deferred: false,
         })
         .unwrap();
     let out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
@@ -6666,6 +6667,7 @@ fn dismissing_a_trace_preview_shows_the_source_while_the_worker_renders() {
                 moved: 0,
                 reused: false,
                 view_sized: false,
+                deferred: false,
             };
             app.ui.image_trace_preview = true;
             done_tx.send(preview_done()).unwrap();
