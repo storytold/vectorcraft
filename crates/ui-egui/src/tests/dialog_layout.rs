@@ -127,6 +127,34 @@ fn drop_shadow_rows_stand_under_their_choice() {
     assert_eq!(labels, ["Color", "Color", "Darkness", "Darkness"], "each choice, then its row");
 }
 
+/// Tiling disables Gutter together with Copies per Sheet and preserves the grid setting.
+#[test]
+fn print_gutter_follows_copies_per_sheet_and_scaling() {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), "file.print", json!({}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let ctx = h.ctx.clone();
+    for (scaling, copies_per_sheet, enabled) in [("none", None, false), ("none", Some(true), true), ("tileFull", None, false), ("none", None, true)] {
+        let dialogs = h.state_mut().dialogs().expect("the Print dialog is open");
+        dialogs.with(|host| {
+            let id = craft::automation::dialogs::dialog_id(host, &json!({"dialog": "top"})).unwrap();
+            let mut settings = vec![("scaling".into(), json!(scaling))];
+            if let Some(copies_per_sheet) = copies_per_sheet {
+                settings.push(("copiesPerSheet".into(), json!(copies_per_sheet)));
+            }
+            host.set_json_fields(&ctx, id, &settings).unwrap();
+        });
+        step(&mut h);
+        let input = h
+            .query_all_by_role(egui::accesskit::Role::SpinButton)
+            .find(|node| node.accesskit_node().label().is_some_and(|label| label.trim_end_matches(':') == "Gutter"))
+            .expect("the Gutter input");
+        assert_eq!(!input.accesskit_node().is_disabled(), enabled, "Gutter availability with {scaling} scaling");
+    }
+}
+
 /// Print's Range field stands under the Range choice, before Ignore Artboards.
 #[test]
 fn print_range_stands_under_its_choice() {
@@ -171,15 +199,15 @@ fn seen(h: &Window, screen: Rect) -> Vec<(String, Rect)> {
     found
 }
 
-/// Scroll the wheel down over the middle of the screen in small steps, far enough to reach the end of a window;
-/// the texts [`seen`] on the way.
-fn scroll_down(h: &mut Window, screen: Rect) -> Vec<(String, Rect)> {
+/// Scroll the wheel down over `at` in small steps, far enough to reach the end of a window; the texts [`seen`] on
+/// the way.
+fn scroll_down(h: &mut Window, screen: Rect, at: Pos2) -> Vec<(String, Rect)> {
     let mut found = vec![];
-    h.input_mut().events.push(egui::Event::PointerMoved(screen.center()));
-    for _ in 0..80 {
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    for _ in 0..400 {
         h.input_mut().events.push(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -50.0),
+            delta: egui::vec2(0.0, -10.0),
             phase: egui::TouchPhase::Move,
             modifiers: egui::Modifiers::default(),
             source: egui::MouseWheelSource::Unknown,
@@ -200,9 +228,10 @@ fn scroll_down(h: &mut Window, screen: Rect) -> Vec<(String, Rect)> {
 fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
     const SET: &str = "/Menus {\n /Edit {\n  /Acme\\ Undo { /Context 0 /Modifiers 11 /Represent 0 /Key 902 }\n }\n}\n";
     type Open = fn(&mut VectorcraftApp);
-    // A dialog, how it opens, its buttons, text in its lists or rows, and screen heights with whether
-    // that text is then in reach.
-    type Case = (&'static str, Open, &'static [&'static str], &'static [&'static str], &'static [(f32, bool)]);
+    // A dialog, how it opens, its buttons, text in its lists or rows, screen heights with whether that
+    // text is then in reach, and the text the wheel turns over when the dialog shows it (else the middle of
+    // the screen).
+    type Case = (&'static str, Open, &'static [&'static str], &'static [&'static str], &'static [(f32, bool)], Option<&'static str>);
     let opens: [Case; 2] = [
         (
             "Import Shortcut Set",
@@ -213,13 +242,17 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
             &["Import as New Set", "Cancel Import"],
             &["Acme Undo"],
             &[(600.0, true), (400.0, true), (300.0, false)],
+            None,
         ),
         (
             "Transform Each",
             |app| crate::menus::invoke(app, "object.transformEach", json!({})),
             &["OK", "Cancel", "Copy"],
-            &["Horizontal:"],
+            // The last row, which shows only once the body has scrolled to its end.
+            &["Reference Point"],
             &[(200.0, true), (150.0, true), (120.0, true), (90.0, false)],
+            // On a 120 pt screen the body starts below the middle of the screen.
+            Some("Horizontal:"),
         ),
     ];
     // The Keyboard Shortcuts window behind Import Shortcut Set lists the language commands in their own
@@ -227,7 +260,7 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
     // CI pins) draws the Gujarati name as a box: this test checks where rows stand, not glyph coverage.
     let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
     let mut wrong = vec![];
-    for (name, open, labels, rows, heights) in opens {
+    for (name, open, labels, rows, heights, aim) in opens {
         if name == "Import Shortcut Set" && !has("Deva") {
             eprintln!("skipped Import Shortcut Set: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
             continue;
@@ -243,7 +276,8 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
                 step(&mut h);
             }
             let top = seen(&h, screen);
-            let scrolled = scroll_down(&mut h, screen);
+            let at = aim.and_then(|aim| top.iter().find(|(s, _)| s == aim)).map_or(screen.center(), |(_, r)| r.center());
+            let scrolled = scroll_down(&mut h, screen, at);
             let end = seen(&h, screen);
             let reached = |label: &str| top.iter().chain(&scrolled).any(|(s, _)| s == label);
             for label in labels {
