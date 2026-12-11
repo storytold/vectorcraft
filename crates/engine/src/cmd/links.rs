@@ -368,6 +368,9 @@ struct Found {
     path: String,
     size: u64,
     modified: Option<u64>,
+    /// `modified` when it had settled ([`settled`]) as the file was found, before any of its bytes
+    /// were read.
+    settled: Option<u64>,
     /// Read when telling whether it changed needed them.
     bytes: Option<Vec<u8>>,
     /// `path` relative to the folder of [`LinkBase::relative`], when [`locate`] had that file.
@@ -417,7 +420,7 @@ impl Found {
 
     /// [`Self::link`] with the bytes' hash already taken.
     fn link_hashed(&self, hash: String, base: &LinkInfo) -> LinkInfo {
-        LinkInfo { size: Some(self.size), modified: self.modified, hash: Some(hash), ..self.moved(base) }
+        LinkInfo { size: Some(self.size), modified: self.settled, hash: Some(hash), ..self.moved(base) }
     }
 
     /// `base` pointing at this file. A file found away from `base`'s path takes its relative path
@@ -431,21 +434,85 @@ impl Found {
     }
 }
 
-/// The link to the file at `path` whose bytes were just read.
+/// The link to the file at `path` whose bytes were just read. It keeps the file's modification time
+/// when that time has settled ([`settled`]) and the file still has the size of `bytes`.
 pub(crate) fn link_info(path: &str, bytes: &[u8]) -> LinkInfo {
     let path = absolute_path(path);
+    let size = bytes.len() as u64;
     LinkInfo {
-        size: Some(bytes.len() as u64),
-        modified: file_stamp(&path).and_then(|(_, m)| m),
+        size: Some(size),
+        modified: settled(file_stamp(&path).filter(|(now, _)| *now == size).and_then(|(_, m)| m)),
         hash: Some(hash_bytes(bytes)),
         ..LinkInfo::new(path)
     }
 }
 
+/// How long after a file's modification time (ms) a link keeps that time. File systems store
+/// modification times in coarse steps (2 s on FAT and exFAT, 1 s on HFS+, the clock tick on NTFS
+/// and ext4), and a write in the same step as the one before it can leave a file with the same size
+/// and time and different content.
+#[cfg(not(target_arch = "wasm32"))]
+const STAMP_SETTLE_MS: u64 = 2_000;
+
+/// `modified`, a file's modification time read just now, when at least [`STAMP_SETTLE_MS`] have
+/// passed since it; `None` for a newer time or one in the future. A link without a time has its
+/// file's content compared by [`probe`].
+#[cfg(not(target_arch = "wasm32"))]
+fn settled(modified: Option<u64>) -> Option<u64> {
+    #[cfg(test)]
+    let set = test_clock::NOW.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let set = None;
+    let now = match set {
+        Some(now) => now,
+        None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64,
+    };
+    modified.filter(|m| now >= m.saturating_add(STAMP_SETTLE_MS))
+}
+
+/// The time [`settled`] compares with on this thread (ms since the Unix epoch), set by tests.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    thread_local! {
+        pub(crate) static NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+}
+
+/// The web build has no file times.
+#[cfg(target_arch = "wasm32")]
+fn settled(modified: Option<u64>) -> Option<u64> {
+    modified
+}
+
+/// The files [`probe`] read whose modification time had settled ([`settled`]) when it read them:
+/// path → (size, modification time, hash of the bytes read). A link that keeps no time is found
+/// unchanged from these without reading its file again while the file keeps that size and time.
+static SETTLED_HASHES: std::sync::Mutex<BTreeMap<String, (u64, u64, String)>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// The most files [`SETTLED_HASHES`] keeps; it starts again empty past this.
+const SETTLED_HASHES_MAX: usize = 4_096;
+
+/// The hash [`SETTLED_HASHES`] keeps for the file at `path` when it still has `size` and `modified`.
+fn settled_hash(path: &str, size: u64, modified: u64) -> Option<String> {
+    let known = SETTLED_HASHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    known.get(path).filter(|(s, m, _)| *s == size && *m == modified).map(|(_, _, h)| h.clone())
+}
+
+/// Keep `hash` for the file at `path` read with `size` and `settled`, its modification time when
+/// that time had settled before the bytes were read ([`Found::settled`]).
+fn keep_settled_hash(path: &str, size: u64, settled: Option<u64>, hash: &str) {
+    let Some(modified) = settled else { return };
+    let mut known = SETTLED_HASHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if known.len() >= SETTLED_HASHES_MAX && !known.contains_key(path) {
+        known.clear();
+    }
+    known.insert(path.to_string(), (size, modified, hash.to_string()));
+}
+
 /// The file at `path` when there is one.
 fn found_at(path: String) -> Option<Found> {
     let (size, modified) = file_stamp(&path)?;
-    Some(Found { path, size, modified, bytes: None, relative: None })
+    Some(Found { path, size, modified, settled: settled(modified), bytes: None, relative: None })
 }
 
 /// Where the file of `link` (of a document looking from `base`) is: at its path, else at its
@@ -610,8 +677,10 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 }
 
 /// Where the file of group `g` (of a document looking from `base`) is and whether it still has
-/// the content shown. Its bytes are read only when its size or modification time changed. An image
-/// placed from a DCS file is modified when one of its plate files of their own changed.
+/// the content shown. Its bytes are read only when its size or modification time changed, or when
+/// the link keeps no time (it was read within [`STAMP_SETTLE_MS`] of the file's modification) and
+/// [`SETTLED_HASHES`] has no hash for the file's size and time. An image placed from a DCS file is
+/// modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
     #[cfg(test)]
     probe_gate::hold(&g.link.path);
@@ -623,9 +692,20 @@ fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
     if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
         return (Status::Ok, Some(f));
     }
+    if l.size == Some(f.size)
+        && l.modified.is_none()
+        && let (Some(h), Some(m)) = (&l.hash, f.modified)
+        && settled_hash(&f.path, f.size, m).is_some_and(|known| known == *h)
+    {
+        return (Status::Ok, Some(f));
+    }
     let Ok(bytes) = f.read() else { return (Status::Missing, None) };
     let same = match &l.hash {
-        Some(h) => *h == hash_bytes(&bytes),
+        Some(h) => {
+            let now = hash_bytes(&bytes);
+            keep_settled_hash(&f.path, f.size, f.settled, &now);
+            *h == now
+        }
         // Linked before links kept a hash: the image the file decodes to.
         None => g.document.is_none() && super::place::dcs::raster(&bytes, Some(&f.path)).is_ok_and(|img| img.key == g.key),
     };

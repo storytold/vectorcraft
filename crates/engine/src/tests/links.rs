@@ -83,6 +83,13 @@ pub(crate) fn write(path: &str, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
 
+/// Give the file at `path` a modification time older than the file system's time step, which a
+/// link to it keeps (a link read within that step of the file's time keeps none).
+pub(crate) fn settle(path: impl AsRef<Path>) {
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+}
+
 pub(crate) fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -178,6 +185,7 @@ fn a_placed_link_records_the_file_and_the_document_saves_only_a_preview() {
     let pic = dir.file("art/photo.png");
     let bytes = png(600, 300, RED);
     write(&pic, &bytes);
+    settle(&pic);
     let mut s = session();
     let id = place(&mut s, &pic);
     let im = image(&s, id);
@@ -2274,6 +2282,7 @@ fn links_of_an_imported_file_are_found_by_their_relative_folder() {
 
     let bytes = png(600, 300, RED);
     write(&pic, &bytes);
+    settle(&pic);
     let r = open(&mut s, &native);
     assert_eq!(&r["missingLinks"], &json!([]), "the native copy finds the file: {r}");
     let r = open(&mut s, &doc_path);
