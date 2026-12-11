@@ -49,7 +49,7 @@ pub const DESIGN: &str = "graphDesign";
 pub const COLUMN: &str = "graphColumn";
 pub const MARKER: &str = "graphMarker";
 
-/// The rows the design list shows before it scrolls.
+/// The rows the design list shows, empty or not, before it scrolls.
 const LIST_ROWS: u16 = 7;
 
 /// The side of the square a design's preview is drawn at, in pixels.
@@ -612,6 +612,7 @@ fn design_list(kind: Kind, selection: &mut Selection<RowKey>) -> List<'_, RowKey
         .id_salt(kind.key())
         .surface(SurfaceKind::Sunken)
         .pad(Pad::Control)
+        .min_rows(LIST_ROWS)
         .max_rows(LIST_ROWS)
         .selection(Bind::bound(selection));
     if kind == Kind::Design { list } else { list.select(SelectMode::Single).allow_empty(false) }
@@ -919,6 +920,45 @@ mod tests {
         let image = super::thumbnail(doc, &design.art);
         assert_eq!(image.size, [super::PREVIEW_PX as usize; 2], "the preview's size");
         crate::canvas::assert_handed_over(&image, "the design's preview");
+    }
+
+    /// The designs list is as tall with no designs as with one, and as with all the rows it shows.
+    #[test]
+    fn the_designs_list_keeps_its_height_however_few_designs_it_holds() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            super::pump(app, ui.ctx());
+        }
+
+        let list_height = |designs: u16| {
+            let (mut app, _) = app_with_design();
+            if designs == 0 {
+                app.run("graph.design", json!({"delete": "New Design"})).unwrap();
+            }
+            for _ in 1..designs {
+                app.run("graph.design", json!({"new": true})).unwrap();
+            }
+            assert_eq!(super::names(&app).unwrap().len(), usize::from(designs));
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(900.0, 700.0));
+            super::open_design(&mut panel.app()).unwrap();
+            panel.frame();
+            panel.frame();
+            let list = panel.rect_role(tl!("Designs"), Role::LIST);
+            let name = panel.rect_role(tl!("Name:"), Role::TEXT_INPUT);
+            assert!(name.top() >= list.bottom(), "the Name field is under the list: {list:?} over {name:?}");
+            list.height()
+        };
+        let full = list_height(super::LIST_ROWS);
+        for designs in [0, 1] {
+            assert_eq!(list_height(designs), full, "{designs} designs");
+        }
     }
 
     /// The open dialog's fields, as automation lists them.
