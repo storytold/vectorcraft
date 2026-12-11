@@ -6055,7 +6055,10 @@ A toolbar made with New Toolbar holds command buttons after its tools. `toolbar.
 (Add Command in the toolbar's Add Tool… menu, remote mode, `invoke_menu`) puts a button for `command` on the toolbar
 named `toolbar`, or moves the button when the toolbar has it already: at place `at` among its command buttons, 0 for
 the first, or at the end without `at`. `command` is a Command Palette result's id: a command's id, or
-`plugin:<id>`, `effect:<id>` or `panel:<id>`. `toolbar.removeCommand {command, toolbar}` takes a button off. Both
+`plugin:<id>`, `effect:<id>` or `panel:<id>`. It can also be a menu bar item's: a command's id, a space and the item's
+params as JSON with no spaces (`object.align {"horizontal":"left"}`), or, for an item that is not built yet, `menu:`
+and its English menu path (`menu:Object › Path › New Item…`), whose button is dimmed until the item is built. The Add Menu Item
+submenu of the Add Tool… menu lists the menu bar's items. `toolbar.removeCommand {command, toolbar}` takes a button off. Both
 answer with the toolbar's command buttons, and `window.toolbar.list` reports `commands` for each toolbar. A missing
 `toolbar` is an error for both and changes nothing. For `toolbar.addCommand`, an unknown command, a tool, a command
 that needs params a click does not give (`toolbar.addTool`) or an `at` past the end is also an error and changes
@@ -6063,8 +6066,9 @@ nothing. `toolbar.removeCommand` with a command the toolbar has no button for, a
 it answers with the toolbar's command buttons unchanged. A click on a button runs what the command's menu item runs, so a
 command whose item ends in … opens its dialog, and the button is dimmed while that item is. A command that is no
 longer installed, such as an uninstalled plug-in's, keeps its button, dimmed and labeled with its id, until it is
-installed again or removed. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept with
-the workspace, and toolbars saved before command buttons existed load without any. Command buttons are VectorCraft's
+installed again or removed. Buttons for unavailable commands and items that are not built yet show why they are dimmed
+when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
+with the workspace, and toolbars saved before command buttons existed load without any. Command buttons are VectorCraft's
 own.
 
 `toolbar.renameCommand {command, toolbar, label?}` (Rename Button… in the button's context menu) gives a button a
