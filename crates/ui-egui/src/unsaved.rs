@@ -170,8 +170,8 @@ fn save_then_close(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Re
 
 /// Closes document `i` after the save that replied `r`, once its file is written. `false` while the
 /// save waits on a dialog. A background save is waited for first. A document that is still
-/// modified afterwards stays open, with any existing recovery copy, and the reply is an error whatever the
-/// save answered: closing it would lose its changes.
+/// modified afterwards stays open, with any existing recovery copy, and the reply is an error
+/// whatever the save answered: closing it would lose its changes.
 fn close_if_saved(app: &mut VectorcraftApp, i: usize, front: Option<u64>, r: &Value) -> Result<bool, String> {
     if r.get("pending").is_some() {
         return Ok(false);
@@ -675,34 +675,41 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};
-        let store = Arc::new(MemoryStore::default());
-        let failing = Arc::new(AtomicBool::new(false));
-        let fail = failing.clone();
-        let write = move |_: &str, _: &[u8]| if fail.load(Ordering::SeqCst) { Err("disk full".to_string()) } else { Ok(()) };
-        let services = crate::Services {
-            recovery_store: Some(store.clone()),
-            write: Some(Box::new(write.clone())),
-            write_shared: Some(Arc::new(write)),
-            ..Default::default()
-        };
-        let mut app = VectorcraftApp::new(Session::new(), services);
-        for path in ["/docs/a.vectorcraft", "/docs/b.vectorcraft"] {
-            new_doc(&mut app, false);
-            app.run("file.save", json!({ "path": path })).unwrap();
-            crate::background::wait_all(&mut app);
-            app.run("shape.rectangle", json!({ "x": 0, "y": 0, "width": 10, "height": 10 })).unwrap();
+        for background in [false, true] {
+            let store = Arc::new(MemoryStore::default());
+            let failing = Arc::new(AtomicBool::new(false));
+            let fail = failing.clone();
+            let write = move |_: &str, _: &[u8]| if fail.load(Ordering::SeqCst) { Err("disk full".to_string()) } else { Ok(()) };
+            let services = crate::Services {
+                recovery_store: Some(store.clone()),
+                write: Some(Box::new(write.clone())),
+                write_shared: Some(Arc::new(write)),
+                ..Default::default()
+            };
+            let mut app = VectorcraftApp::new(Session::new(), services);
+            app.session.prefs.background_save = background;
+            for path in ["/docs/a.vectorcraft", "/docs/b.vectorcraft"] {
+                new_doc(&mut app, false);
+                app.run("file.save", json!({ "path": path })).unwrap();
+                crate::background::wait_all(&mut app);
+                app.run("shape.rectangle", json!({ "x": 0, "y": 0, "width": 10, "height": 10 })).unwrap();
+            }
+            app.run("file.recovery.save", json!({})).unwrap();
+            let copies = |store: &MemoryStore| store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count();
+            assert_eq!(copies(&store), 2);
+            let ctx = ready_for_test(&mut app);
+            failing.store(true, Ordering::SeqCst);
+            assert_eq!(app.run("app.quit", json!({})).unwrap(), json!({ "pending": KIND }));
+            answer(&mut app, &ctx, CloseAnswer::Save);
+            assert_eq!((docs(&app), copies(&store)), (2, 2));
+            let dirty: Vec<bool> = app.session.documents().iter().map(|d| d.is_dirty()).collect();
+            assert_eq!(dirty, vec![true, true]);
+            assert!(app.closing.is_none() && !question_open(&app));
+            if background {
+                assert!(app.ui.status.ends_with(": not saved, so not closed"), "{}", app.ui.status);
+            } else {
+                assert_eq!(app.ui.status, "disk full");
+            }
         }
-        app.run("file.recovery.save", json!({})).unwrap();
-        let copies = |store: &MemoryStore| store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count();
-        assert_eq!(copies(&store), 2);
-        let ctx = ready_for_test(&mut app);
-        failing.store(true, Ordering::SeqCst);
-        assert_eq!(app.run("app.quit", json!({})).unwrap(), json!({ "pending": KIND }));
-        answer(&mut app, &ctx, CloseAnswer::Save);
-        assert_eq!((docs(&app), copies(&store)), (2, 2));
-        let dirty: Vec<bool> = app.session.documents().iter().map(|d| d.is_dirty()).collect();
-        assert_eq!(dirty, vec![true, true]);
-        assert!(app.closing.is_none() && !question_open(&app));
-        assert!(app.ui.status.ends_with(": not saved, so not closed"), "{}", app.ui.status);
     }
 }
