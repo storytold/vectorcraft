@@ -583,8 +583,9 @@ selected toolbar and the groups torn off it (`window.toolbar.delete {name}`). Re
 the drawer and a group's flyout open on it; a new name that changes only the case leaves them open. Each change is
 kept with the current workspace.
 
-The Contextual Task Bar: its handle (the grip at its left end) drags it anywhere on the canvas, which always holds
-it whole, also when the window shrinks. Unpinned, the bar keeps that offset as it follows the selection, until
+The Contextual Task Bar's handle (the grip at its left end) lets you drag the bar within its placement area.
+The area leaves a gap at the canvas edges and excludes the scroll bar strips in modes that show them.
+These limits also apply when the window shrinks. Unpinned, the bar keeps that offset as it follows the selection, until
 another document becomes active. Its More Options (…) menu has Hide Bar (`window.taskBar`); Pin Bar Position
 (`window.taskBar.pin {pinned?}`, omitted toggles, checked while pinned), which holds the bar where it is across
 selection changes (the handle still moves it) and, turned off, lets it follow the selection again from there; Reset
@@ -604,8 +605,9 @@ compound shape (`object.compoundShape.make`) and Alt-click gives the permanent P
 shape always take the clicked mode (`object.compoundShape.setMode`). Its submenu, Object › Plug-ins › Compound Shapes, also lists
 Make, Release and Expand Compound Shape.
 
-The Free Transform widget: while the Free Transform tool (E) is active, a small box at the canvas's top left holds
-Constrain over the tool's three modes, Free Transform, Perspective Distort and Free Distort. The buttons set the tool's
+While the Free Transform tool (E) is active, a small widget appears near the canvas's top left. Its placement area
+excludes the scroll bar strips in modes that show them. The widget holds Constrain above the tool's three modes,
+Free Transform, Perspective Distort and Free Distort. The buttons set the tool's
 options, as `tool.setOption {key: "mode", value: "free"|"perspective"|"distort"}` and `{key: "constrain", value}` do:
 Constrain acts as Shift held (proportional scaling, moves and rotations by 45°) and does nothing in the distort modes,
 where it is greyed. The modifier keys still work while dragging (Cmd on a corner distorts it freely, Cmd+Alt+Shift in

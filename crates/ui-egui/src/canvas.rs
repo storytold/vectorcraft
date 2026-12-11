@@ -486,7 +486,10 @@ fn show_body(
             // After the task bar, which the row of character alternates keeps clear of.
             alternates_bar::alternates_bar(app, ui, space, task_bar);
             crate::free_transform::show(app, ui, space);
-            crate::dialogs::dimension::floating(app, ui, space.view.rect);
+            let area = clear_of_scroll_bars(app, ui, space.view.rect);
+            if area.is_positive() {
+                crate::dialogs::dimension::floating(app, ui, area);
+            }
         }
         let editing = app.session.tool_wants_text();
         let editor = crate::type_editing::show(app, ui);
@@ -576,11 +579,17 @@ fn compass(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<Can
 }
 
 /// `rect` without the strips the scroll bars take, in the screen modes that show them ([`scroll_bars`]).
-fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
+pub(crate) fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
     if app.ui.screen_mode >= 2 {
         return rect;
     }
     CanvasScrollbars::clear_of(ui, rect, false, ShownBars::Both)
+}
+
+/// Where the canvas's floating bars may go: `rect` clear of the scroll bars ([`clear_of_scroll_bars`]) and a section
+/// gap in from each edge.
+fn bar_area(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
+    clear_of_scroll_bars(app, ui, rect).shrink(Env::of(ui).tokens.space.gap.section)
 }
 
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view
