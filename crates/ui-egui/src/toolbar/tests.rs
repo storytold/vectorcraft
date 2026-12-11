@@ -472,6 +472,21 @@ fn a_located_tool_in_a_collapsed_group_opens_its_flyout_on_the_tools_panel() {
     assert_eq!(app.session.tool_id(), "selection", "the link chooses no tool");
 }
 
+/// A tool group's flyout shows a tool's label as written: the Mirror & Cut Tool's row keeps its "&".
+#[test]
+fn a_flyout_row_shows_the_ampersand_in_its_tools_label() {
+    let mut app = app_with(400, 400);
+    let ctx = reader();
+    let row = tool_info("mirrorCut").map(button_name).unwrap_or_default();
+    assert!(row.contains('&'), "the tool's label holds an ampersand: {row}");
+    settled(&mut app, &ctx, 0.0, 900.0);
+    assert_eq!(app.run("learn.locateTool", json!({"tool": "mirrorCut"})).unwrap()["location"], "flyout");
+    let nodes = settled(&mut app, &ctx, 1.0, 900.0);
+    let items = [Role::MenuItem, Role::MenuItemCheckBox, Role::MenuItemRadio];
+    let rows: Vec<&str> = nodes.iter().filter(|n| items.contains(&n.role())).filter_map(|n| n.label()).collect();
+    assert!(rows.contains(&row.as_str()), "the flyout's row is named {row}: {rows:?}");
+}
+
 /// How many columns of tool buttons `rects` make.
 fn columns(rects: &[egui::Rect]) -> usize {
     let mut lefts: Vec<i32> = rects.iter().map(|r| r.left().round() as i32).collect();
