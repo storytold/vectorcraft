@@ -628,11 +628,13 @@ impl Gradient {
         self.expanded().map(|(t, c, o, _)| (t, c, o)).collect()
     }
     /// Whether [`Self::sample_keep_model`] already mixes the stops as ink planes draw them,
-    /// linearly in their inks: a Classic gradient whose stops are all CMYK or all gray, and a
-    /// gradient without stops.
+    /// linearly in their inks: a Classic gradient whose expanded stops (including generated
+    /// midpoint colors) are all CMYK or all gray, and a gradient without stops.
     pub fn mixes_as_inks(&self) -> bool {
-        let shared = |m: crate::cms::Model| self.stops.iter().all(|s| s.color.model() == m);
-        self.stops.is_empty() || (self.method.is_classic() && (shared(crate::cms::Model::Cmyk) || shared(crate::cms::Model::Gray)))
+        use crate::cms::Model;
+        let Some(first) = self.stops.first() else { return true };
+        let model = first.color.model();
+        self.method.is_classic() && matches!(model, Model::Cmyk | Model::Gray) && self.expanded().all(|(_, color, _, _)| color.model() == model)
     }
     /// The gradient as ink planes draw it: [`Self::as_classic_curve`] with each stop separated
     /// into CMYK inks by `inks`, so [`Self::sample_keep_model`] mixes the inks linearly between

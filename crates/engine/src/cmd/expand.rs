@@ -1385,10 +1385,11 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
 /// The colour and opacity gradient fill `g` paints at a document point of an object whose box is
 /// `bounds`, as the canvas draws it (the end colours continue past the ends). Colours stay in the
 /// color model their stops share; display RGB where models differ. In a CMYK document, where the
-/// canvas draws every color as its inks, stops that are not all CMYK or all gray, or that a method
-/// other than Classic mixes, are separated into the document's CMYK space through the document's
-/// own profiles and mix as inks ([`as_drawn`]). Freeform points mix in the
-/// model they share ([`vectorcraft_color::Freeform::model_field`]). In a CMYK document, where the
+/// canvas draws every color as its inks, expanded stops (including generated midpoint colors)
+/// that are not all CMYK or all gray, or that a method other than Classic mixes, are separated
+/// into the document's CMYK space through its own profiles and mix as inks ([`as_drawn`]).
+/// Freeform points mix in the model they share ([`vectorcraft_color::Freeform::model_field`]).
+/// In a CMYK document, where the
 /// canvas draws every color as its inks, points in different models are separated into the
 /// document's CMYK space through the document's own profiles and mix as inks, so the stored color
 /// is CMYK. In an RGB document they mix in display RGB.

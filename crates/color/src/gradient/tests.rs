@@ -42,7 +42,7 @@ fn in_inks_separates_stops_that_do_not_mix_as_inks() {
     g.stops[1].opacity = 0.4;
     let inked = g.in_inks(sep).unwrap_or_else(|| panic!("cyan to RGB red separates"));
     assert_eq!(inked.method, GradientMethod::Classic);
-    assert_eq!(inked.stops.len(), 3, "the off-centre midpoint is a stop");
+    assert_eq!(inked.stops.len(), 3, "the off-center midpoint is a stop");
     assert!(inked.stops.iter().all(|s| s.color.model() == crate::cms::Model::Cmyk), "{:?}", inked.stops);
     assert_eq!(inked.stops[2].color.to_cmyk(), Color::rgb(1.0, 0.0, 0.0).to_cmyk());
     // The midpoint stop: at 0.3, with the inks of the color and the opacity halfway between the
@@ -58,6 +58,33 @@ fn in_inks_separates_stops_that_do_not_mix_as_inks() {
     let want: [f32; 4] = std::array::from_fn(|i| (a.color.to_cmyk()[i] + b.color.to_cmyk()[i]) / 2.0);
     assert!(mixed.to_cmyk().iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-5), "{mixed:?} vs {want:?}");
     assert!((opacity - (a.opacity + b.opacity) / 2.0).abs() < 1e-5 && opacity < 1.0, "opacity {opacity}");
+}
+
+/// A Classic midpoint can introduce display RGB even between native ink colors.
+#[test]
+fn in_inks_accounts_for_generated_midpoint_colors() {
+    for (a, b) in [(Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)), (Color::gray(0.0), Color::gray(1.0))] {
+        let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+        g.stops[0].midpoint = 0.3;
+        g.stops[1].opacity = 0.4;
+        let inked = g.in_inks(Color::to_cmyk).unwrap_or_else(|| panic!("a generated RGB midpoint needs separation"));
+        assert!(!g.mixes_as_inks());
+        assert!(inked.stops.len() > g.stops.len(), "the midpoint is represented");
+        let (mid, opacity) = inked.sample_keep_model(g.stops[0].midpoint);
+        assert_eq!(mid.model(), crate::cms::Model::Cmyk);
+        let want = Color::lerp(&a, &b, 0.5).to_cmyk();
+        for (actual, want) in mid.to_cmyk().into_iter().zip(want) {
+            assert!((actual - want).abs() < 1e-5, "the midpoint is separated after its display mix: {mid:?}");
+        }
+        assert!((opacity - (g.stops[0].opacity + g.stops[1].opacity) / 2.0).abs() < 1e-5);
+        // A centered midpoint adds no color; equal endpoint colors stay native even with an
+        // off-center opacity midpoint.
+        g.stops[0].midpoint = 0.5;
+        assert!(g.in_inks(Color::to_cmyk).is_none());
+        g.stops[0].midpoint = 0.3;
+        g.stops[1].color = a;
+        assert!(g.in_inks(Color::to_cmyk).is_none());
+    }
 }
 
 /// Sampling increasing positions in one pass gives what sampling each alone does, out-of-order
