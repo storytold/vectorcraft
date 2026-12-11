@@ -418,6 +418,48 @@ fn a_batch_without_file_access_writes_no_file_and_journals_it() {
     assert_eq!(s.journal_for_action(0).last().unwrap().1["fileAccess"], json!(false));
 }
 
+/// Step restrictions survive replay and cannot relax a batch restriction. Invalid flags roll back.
+#[test]
+fn batch_step_execution_restrictions_are_preserved() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-step-options");
+    let path = dir.join("saved.vectorcraft");
+    for option in ["fileAccess", "requireSavePath"] {
+        let restricted = option == "requireSavePath";
+        for outer_restricted in [false, true] {
+            for step_restricted in [false, true] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({})).unwrap();
+                let before = s.doc().unwrap().doc.clone();
+                let save_params = if option == "fileAccess" { json!({"path": path}) } else { json!({}) };
+                let mut batch = json!({"commands": [
+                    {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 50, "height": 40}},
+                    {"command": "document.save", "params": save_params, option: if step_restricted { restricted } else { !restricted }}
+                ], option: if outer_restricted { restricted } else { !restricted }});
+                let refused = outer_restricted || step_restricted;
+                assert_eq!(s.execute("command.batch", &batch).is_err(), refused, "{batch}");
+                if refused {
+                    assert_eq!(s.doc().unwrap().doc, before, "a refused save rolls back the artwork");
+                    assert!(!path.exists(), "a refused save writes no file");
+                } else {
+                    if path.exists() {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                    let replay = replayed(&s);
+                    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "step flags replay");
+                    assert_eq!(path.exists(), option == "fileAccess");
+                    if path.exists() {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                }
+                batch["commands"][1][option] = json!("invalid");
+                let before = s.doc().unwrap().doc.clone();
+                assert!(s.execute("command.batch", &batch).unwrap_err().to_string().contains(option));
+                assert_eq!(s.doc().unwrap().doc, before, "invalid flags roll back earlier steps");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_batch_step_records_what_it_took_from_the_preferences() {
     let mut s = Session::new();

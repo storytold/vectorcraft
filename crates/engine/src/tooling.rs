@@ -2046,6 +2046,7 @@ impl Session {
                         let st = self.doc_mut()?;
                         if let Some(it) = &mut st.interaction {
                             it.preview = Some((cmd, p));
+                            it.preview_commands.clear();
                         }
                         self.preview_count += 1;
                         continue;
@@ -2183,7 +2184,13 @@ impl Session {
             if !std::sync::Arc::ptr_eq(&it.doc, &st.doc) {
                 return None;
             }
-            let interaction_fields = (it.preview.clone(), it.copies.clone(), it.perspective_again.clone(), it.plane_placed);
+            let interaction_fields = (
+                it.preview.clone(),
+                it.copies.clone(),
+                it.perspective_again.clone(),
+                it.plane_placed,
+                it.preview_commands.clone(),
+            );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
         let preview_count = self.preview_count;
@@ -2209,6 +2216,7 @@ impl Session {
                 it.copies = interaction_fields.1;
                 it.perspective_again = interaction_fields.2;
                 it.plane_placed = interaction_fields.3;
+                it.preview_commands = interaction_fields.4;
             }
         }
         self.pending_paint = paint;

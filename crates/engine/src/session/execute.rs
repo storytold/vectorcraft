@@ -335,10 +335,21 @@ impl Session {
             }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
-        if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
+        if journaled && self.depth == 0 && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none())) {
+            // Session::preview takes the notes for previews itself, after execute returns.
             let p = self.noted(params);
-            self.note_shape_drawn(id, &p);
-            self.journal.push((id.to_string(), p));
+            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()) {
+                // Commands run directly in a panel's preview change its shown document. Keep them
+                // with the preview for replay; replacing or canceling the preview discards them too.
+                if it.preview.is_some() {
+                    it.preview_commands.push((id.to_string(), p));
+                } else {
+                    it.preview = Some((id.to_string(), p));
+                }
+            } else {
+                self.note_shape_drawn(id, &p);
+                self.journal.push((id.to_string(), p));
+            }
         }
         if self.depth == 0 {
             self.journal_in_undo_groups(doc, &grouped, journal);

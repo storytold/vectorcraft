@@ -15,6 +15,9 @@ pub struct Interaction {
     /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// Successful direct commands applied after the last preview, replayed with it on commit.
+    /// A replacement preview discards them along with the document they changed.
+    pub(crate) preview_commands: Vec<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.

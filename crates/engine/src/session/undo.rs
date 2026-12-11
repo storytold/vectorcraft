@@ -137,6 +137,9 @@ impl Session {
                     paints_restored = true;
                 }
                 let undone = std::mem::replace(&mut st.doc, e.doc);
+                // The restored document no longer belongs to the open preview's snapshot.
+                // Discard it so a later update, cancel or commit cannot resurrect the canceled group.
+                st.interaction = None;
                 st.selection = Arc::unwrap_or_clone(e.selection);
                 st.selections = st.selections.wrapping_add(1);
                 deselect_hidden(&self.menu, &st.doc, &mut st.selection);
@@ -305,6 +308,8 @@ impl Session {
             Some(_) => return,
         }
         let undone = std::mem::replace(&mut st.doc, doc);
+        // A joined scope restores its own baseline, just as a canceled group does.
+        st.interaction = None;
         st.selection = selection;
         st.selections = st.selections.wrapping_add(1);
         st.restore_isolation(scope.isolation, &undone);

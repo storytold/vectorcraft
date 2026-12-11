@@ -1205,6 +1205,10 @@ fn a_removed_ramp_gesture_preserves_a_newer_stop_selection() {
     assert_eq!(shown[2].color, before[1].color, "the dragged stop moves past its neighbor");
     let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection").id;
     app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    drop(app);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.6, 0.0))]);
+    let mut app = rig.app();
+    let shown = fill(&app).gradient.stops;
 
     crate::edits::end_removed(&mut app, &[id]);
 
@@ -1479,6 +1483,9 @@ fn a_removed_ramp_gesture_preserves_a_stop_restored_by_canceling_an_undo_scope()
         |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
     app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    let original = fill(&app);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let undo_target = app.session.doc().unwrap().history.undo.last().unwrap().doc.clone();
     let scope = app.session.begin_undo_scope().expect("the panel gesture opens an undo scope");
     app.run("paint.editGradient", json!({"angle": 20})).unwrap();
     app.run("gradient.selectStop", json!({"index": 0})).unwrap();
@@ -1500,14 +1507,18 @@ fn a_removed_ramp_gesture_preserves_a_stop_restored_by_canceling_an_undo_scope()
 
     app.session.end_undo_scope(scope, true);
 
-    assert!(app.session.in_interaction(), "canceling the scope leaves the ramp preview open");
+    assert!(!app.session.in_interaction(), "canceling the scope discards the stale ramp preview");
     assert_eq!(app.session.selected_stop(), Some(2), "canceling the scope restores the earlier stop selection");
     assert_eq!(app.session.gradient_stop_writes(), writes, "restoring the selection does not run a selection command");
     crate::edits::end_removed(&mut app, &[id]);
 
-    assert!(!app.session.in_interaction(), "removal commits the ramp preview after scope cancellation");
+    assert!(!app.session.in_interaction(), "removal leaves the canceled ramp preview closed");
     assert!(app.ui.gradient_panel.ramp.is_none(), "removal clears the ramp's pending selection");
     assert_eq!(app.session.selected_stop(), Some(2), "removal preserves the stop selection restored by cancellation");
+    assert_eq!(fill(&app), original, "cancellation restores the original gradient");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "removal adds no stale undo target after cancellation");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc, undo_target, "undo reaches the edit before the canceled scope");
 }
 
 /// Removing a color stop drag preserves a midpoint restored by canceling an undo scope during its preview.
@@ -1541,7 +1552,7 @@ fn a_removed_ramp_gesture_preserves_a_midpoint_restored_by_canceling_an_undo_sco
 
     app.session.end_undo_scope(scope, true);
 
-    assert!(app.session.in_interaction(), "canceling the scope leaves the ramp preview open");
+    assert!(!app.session.in_interaction(), "canceling the scope discards the stale ramp preview");
     assert_eq!(app.session.selected_stop(), None, "canceling the scope clears the stop selected inside it");
     assert_eq!(app.session.selected_gradient_midpoint(), Some(1), "canceling the scope restores the fill midpoint");
     assert_eq!(app.session.gradient_stop_writes(), writes, "restoring the midpoint does not write the stop slot through a command");
@@ -1553,7 +1564,7 @@ fn a_removed_ramp_gesture_preserves_a_midpoint_restored_by_canceling_an_undo_sco
     );
     crate::edits::end_removed(&mut app, &[id]);
 
-    assert!(!app.session.in_interaction(), "removal commits the ramp preview after scope cancellation");
+    assert!(!app.session.in_interaction(), "removal leaves the canceled ramp preview closed");
     assert!(app.ui.gradient_panel.ramp.is_none(), "removal clears the ramp's pending selection");
     assert_eq!(app.session.selected_gradient_midpoint(), Some(1), "removal preserves the fill midpoint restored by cancellation");
     assert_eq!(app.session.selected_stop(), None, "removal leaves the restored midpoint without a selected color stop");
@@ -1591,14 +1602,14 @@ fn a_removed_ramp_gesture_preserves_a_stop_restored_during_a_midpoint_drag() {
     let writes = app.session.gradient_stop_writes();
     let midpoint_writes = app.session.gradient_midpoint_writes();
     let selections = ramp.selection_watch.count();
-    assert_eq!(ramp.stop_mark, None, "the ramp refresh records the empty stop slot");
-    assert_eq!(ramp.mid_mark, None, "the ramp refresh records the empty midpoint slot");
+    assert_eq!(ramp.stop_mark, None, "the ramp retains its starting empty stop slot");
+    assert!(ramp.mid_mark.is_some(), "the ramp retains the midpoint selected when it began");
     assert_eq!(fill(&app).gradient.stops, before, "the midpoint returns to its original position");
     assert!(app.session.in_interaction(), "the midpoint preview stays open before cancellation");
 
     app.session.end_undo_scope(scope, true);
 
-    assert!(app.session.in_interaction(), "canceling the scope leaves the midpoint preview open");
+    assert!(!app.session.in_interaction(), "canceling the scope discards the stale midpoint preview");
     assert_eq!(app.session.selected_stop(), Some(2), "canceling the scope restores the fill stop");
     assert_eq!(app.session.selected_gradient_midpoint(), None, "canceling the scope leaves the midpoint slot empty");
     assert_eq!(app.session.gradient_stop_writes(), writes, "restoring the stop does not run a stop selection command");
@@ -1609,7 +1620,7 @@ fn a_removed_ramp_gesture_preserves_a_stop_restored_during_a_midpoint_drag() {
 
     crate::edits::end_removed(&mut app, &[id]);
 
-    assert!(!app.session.in_interaction(), "removal commits the midpoint preview after scope cancellation");
+    assert!(!app.session.in_interaction(), "removal leaves the canceled midpoint preview closed");
     assert!(app.ui.gradient_panel.ramp.is_none(), "removal clears the ramp's pending selection");
     assert_eq!(app.session.selected_stop(), Some(2), "removal preserves the restored fill stop");
     assert_eq!(app.session.selected_gradient_midpoint(), None, "removal leaves the midpoint slot empty");
@@ -1702,6 +1713,11 @@ fn a_removed_ramp_gesture_resolves_its_stop_after_a_direct_command() {
     assert!(!app.session.in_interaction(), "removal commits the ramp preview");
     assert_eq!(fill(&app).gradient.stops, reordered, "removal keeps the command's stop order");
     assert_eq!(app.session.selected_stop(), Some(3), "the dragged stop is selected at its current index");
+    let mut replay = VectorcraftApp::new(Session::new(), Default::default());
+    for (command, params) in app.session.journal.since(0) {
+        replay.session.replay(command, params).unwrap();
+    }
+    assert_eq!(fill(&replay).gradient.stops, reordered, "journal replay keeps the committed stop order");
 }
 
 /// Removing a Location gesture whose preview it opened commits that preview with the moved stop.

@@ -128,17 +128,17 @@ pub(crate) struct RampGesture {
     owner: StopOwner,
     /// The stop or midpoint the ramp shows selected, which lands when the gesture's preview commits.
     selected: Option<StopRef>,
-    /// The session's selected-stop write count when the ramp last refreshed.
+    /// The session's selected-stop write count when the ramp began.
     stop_writes: u64,
-    /// The selected stop and its gradient when the ramp last refreshed.
+    /// The selected stop and its gradient when the ramp began.
     stop_mark: Option<(usize, StopOwner)>,
-    /// The session's selected-midpoint write count when the ramp last refreshed.
+    /// The session's selected-midpoint write count when the ramp began.
     midpoint_writes: u64,
-    /// The selected midpoint and its gradient when the ramp last refreshed.
+    /// The selected midpoint and its gradient when the ramp began.
     mid_mark: Option<(usize, StopOwner)>,
     /// Stop and midpoint selection commands on the gesture's gradient.
     selection_watch: GradientSelections,
-    /// The watched selection count when the ramp last refreshed.
+    /// The watched selection count when the ramp began.
     selections: u64,
     /// The gradient's stops after the ramp's last preview.
     stops: Vec<GradientStop>,
@@ -1788,11 +1788,8 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         && let Some(ramp) = app.ui.gradient_panel.ramp.as_mut()
     {
         ramp.selected = out.selected;
-        ramp.stop_writes = app.session.gradient_stop_writes();
-        ramp.stop_mark = app.session.selected_stop_mark();
-        ramp.midpoint_writes = app.session.gradient_midpoint_writes();
-        ramp.mid_mark = app.session.selected_midpoint_mark();
-        ramp.selections = ramp.selection_watch.count();
+        // Selection baselines belong to Begin. Later pointer updates must not adopt a selection
+        // made by another caller, even when the ramp's stop snapshot changes again.
         ramp.stops = g.gradient.stops;
     }
     if let Some(request) = &out.color_requested {
