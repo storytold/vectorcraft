@@ -265,6 +265,10 @@ pub trait Tool: Send {
     fn ime_caret(&self, _cx: &ToolContext) -> Option<(Point, Point)> {
         None
     }
+    /// The area frame edge picked for fill and stroke, and the revision at which it was picked.
+    fn area_frame_paint_pick(&self) -> Option<(vectorcraft_doc::NodeId, (u64, u64))> {
+        None
+    }
     fn notify(&mut self, _cx: &ToolContext, _what: &str) {}
     /// The pointer stopped hovering for the tool while it holds no press: it left the canvas (for a
     /// panel or out of the window), went under a floating panel, menu, popup or dialog, or a press

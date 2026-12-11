@@ -1635,6 +1635,17 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.hover_object(cx, p, mods))
     }
 
+    /// The area type frame edge picked by Direct Selection for fill and stroke edits.
+    pub fn selected_area_frame_for_paint(&self) -> Option<NodeId> {
+        let st = self.active()?;
+        let (id, revision) = self.tool.area_frame_paint_pick()?;
+        (self.lender.is_none() && revision == (st.uid, st.revision) && st.selection.objects == [id]).then_some(id)
+    }
+
+    pub(crate) fn keep_area_frame_paint_pick(&mut self) {
+        self.with_tool_cx(self.last_view, |tool, cx| tool.notify(cx, "areaFramePaint"));
+    }
+
     pub fn tool_options(&self) -> Value {
         self.tool.options()
     }

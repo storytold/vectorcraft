@@ -207,6 +207,18 @@ impl Renderer {
     /// Draw type `n` (`t`, laid out in `g`). The outlines of its character strokes are cached
     /// when `g` is kept in `texts` (`kept`).
     pub(super) fn draw_text_geom(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &Arc<TextGeom>, kept: bool) {
+        // Frame paint is ordinary artwork, not part of the character antialiasing passes.
+        if !f.opts.outline
+            && n.extras().area_frame_appearance.is_some()
+            && let Some(frame) = n.area_frame_art()
+            && let Some(path) = frame.path_data()
+        {
+            self.draw_shape(ctx, f, &frame, &path.to_bezpath(), FillRule::NonZero);
+        }
+        self.draw_text_characters(ctx, f, n, t, g, kept);
+    }
+
+    fn draw_text_characters(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &Arc<TextGeom>, kept: bool) {
         let xf = f.view * t.xf;
         if f.opts.outline {
             // Live type draws its characters filled black, edged with the hairline so small type
@@ -470,7 +482,7 @@ impl Renderer {
         let draw = |r: &mut Self, frame: &Frame, n: &Node, t: &TextObject| {
             let mut off = single_threaded_context(w, h);
             off.set_aliasing_threshold(threshold);
-            r.inside_layer(|r| r.draw_text_geom(&mut off, frame, n, t, g, kept));
+            r.inside_layer(|r| r.draw_text_characters(&mut off, frame, n, t, g, kept));
             off.flush();
             let mut pm = Pixmap::new(w, h);
             off.render_with(&mut pm, &mut r.resources, r.raster);

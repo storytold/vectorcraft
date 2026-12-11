@@ -549,7 +549,7 @@ fn painting_a_direct_selected_area_frame_preserves_character_styles() {
     s.execute("select.none", &json!({})).unwrap();
     let preview = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 240, 180, Affine::IDENTITY, &Default::default());
     let fill = preview.pixel(120, 100);
-    let stroke = preview.pixel(120, 139);
+    let stroke = preview.pixel(120, 140);
     assert!(fill[0] > fill[2], "the frame interior shows its red fill: {fill:?}");
     assert!(stroke[2] > stroke[0], "the frame edge shows its blue stroke: {stroke:?}");
 }

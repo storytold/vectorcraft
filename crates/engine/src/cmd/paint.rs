@@ -232,6 +232,12 @@ impl Session {
         }
         let first = st.doc.node(*st.selection.subjects().first()?)?;
         let item = self.appearance_item();
+        if item.is_none()
+            && self.selected_area_frame_for_paint() == Some(first.id)
+            && let Some(frame) = first.area_frame_art()
+        {
+            return Some((Cow::Owned(frame), None));
+        }
         // Only an active Appearance row is shown here: it is a row of the first selected object.
         if first.appearance.item_of_kind(item, !stroke).is_some() {
             return Some((Cow::Borrowed(first), item));
@@ -1103,6 +1109,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     // Resolve the requested targets before mutating defaults or the active proxy.
     let item = item_target(s, p, cmd)?.of_kind(s, fill);
     let selected = item.targets_for(s, p, fill)?;
+    let frame_target = if names_no_target(p) && item == ItemTarget::Top { s.selected_area_frame_for_paint() } else { None };
     let ids = super::graph::paint_targets(&s.doc()?.doc, &selected);
     // An opacity has nothing to go to without targets; with a paint, the defaults then stay too.
     if opacity.is_some() && ids.is_empty() {
@@ -1254,11 +1261,16 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         label,
         fill,
         |n, index| {
+            let mut frame = if frame_target == Some(n.id) { n.area_frame_art() } else { None };
+            let target = frame.as_mut().unwrap_or(&mut *n);
             if let Some(paint) = &paint {
-                paint_one(n, index, paint)?;
+                paint_one(target, index, paint)?;
             }
             if let Some(o) = opacity {
-                opacity_one(n, index, o);
+                opacity_one(target, index, o);
+            }
+            if let Some(frame) = frame {
+                n.extras_mut().area_frame_appearance = Some(Box::new((*frame.appearance).clone()));
             }
             Ok(())
         },
@@ -1299,6 +1311,9 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     )?;
     if focus {
         s.fill_active = fill;
+    }
+    if frame_target.is_some() {
+        s.keep_area_frame_paint_pick();
     }
     // Rejected edits leave the next shape's appearance and active proxy untouched.
     if let Some(paint) = &paint {

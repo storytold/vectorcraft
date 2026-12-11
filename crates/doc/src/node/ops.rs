@@ -30,6 +30,14 @@ impl Node {
         n
     }
 
+    /// The area frame as a path that carries its own fill and stroke in document space.
+    pub fn area_frame_art(&self) -> Option<Self> {
+        let NodeKind::Text(text) = &self.kind else { return None };
+        let path = text.area_frame()?;
+        let appearance = self.extras().area_frame_appearance.as_deref().cloned().unwrap_or_default();
+        Some(Self::path(self.id, path, appearance))
+    }
+
     pub fn group(id: NodeId, children: Vec<Arc<Node>>) -> Self {
         Self::new(id, NodeKind::Group { children, clip: false })
     }
@@ -597,7 +605,8 @@ impl Node {
             }
             NodeKind::Text(t) => {
                 // The characters' strokes paint around the glyphs.
-                let o = self.appearance.outset().max(t.char_stroke_outset());
+                let frame = self.extras().area_frame_appearance.as_deref().map_or(0.0, Appearance::outset);
+                let o = self.appearance.outset().max(t.char_stroke_outset()).max(frame);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             // An image is measured by its frame, without its own fills and strokes.
