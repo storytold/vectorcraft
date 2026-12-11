@@ -804,13 +804,15 @@ fn a_floating_os_window_moves_by_the_room_past_its_tab() {
             let mut commands = std::mem::take(&mut host.borrow_mut().commands);
             commands.extend(out.viewport_output.values().flat_map(|v| v.commands.iter().cloned()));
             assert_eq!(commands.contains(&egui::ViewportCommand::StartDrag), starts_move, "{os:?}: press at {at:?}: {commands:?}");
-            for events in [vec![button(at, false)], vec![]] {
+            // Motion within a click's reach, release and idle must not send a window move request.
+            let near = at + vec2(1.0, 1.0);
+            for events in [vec![egui::Event::PointerMoved(near)], vec![button(near, false)], vec![]] {
                 host.borrow_mut().commands.clear();
                 host.borrow_mut().events = events;
                 let out = run_frame(&mut app, &ctx, vec![]);
                 let mut ended = std::mem::take(&mut host.borrow_mut().commands);
                 ended.extend(out.viewport_output.values().flat_map(|v| v.commands.iter().cloned()));
-                assert!(!ended.contains(&egui::ViewportCommand::StartDrag), "{os:?}: release or idle after {at:?}: {ended:?}");
+                assert!(!ended.contains(&egui::ViewportCommand::StartDrag), "{os:?}: small motion, release or idle after {at:?}: {ended:?}");
             }
         }
         let commands = drag_in_window(&mut app, &ctx, &host, room);

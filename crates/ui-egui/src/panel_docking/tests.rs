@@ -266,7 +266,6 @@ fn the_icon_column_scrolls_its_last_icon_into_a_short_window() {
     let mut h = Harness::new();
     h.screen = Rect::from_min_max(Pos2::ZERO, pos2(960.0, 600.0));
     h.frames(3);
-    let bottom = h.screen.bottom();
     // An icon clipped away keeps an accessibility node with an empty rectangle.
     let hidden = h.icon("variables");
     assert!(hidden.is_none_or(|icon| icon.height() <= 0.0), "the Variables icon starts out of sight: {hidden:?}");
@@ -285,7 +284,7 @@ fn the_icon_column_scrolls_its_last_icon_into_a_short_window() {
     h.frames(3);
     let variables = h.icon("variables").expect("the Variables icon is drawn after scrolling");
     assert!(
-        variables.height() >= first.height() - 1.0 && variables.bottom() <= bottom,
+        variables.height() >= first.height() - 1.0 && h.screen.contains_rect(variables),
         "scrolling brings the whole Variables icon into the window: {variables:?}"
     );
     h.click(variables.center());
