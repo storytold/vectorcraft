@@ -171,15 +171,15 @@ fn seen(h: &Window, screen: Rect) -> Vec<(String, Rect)> {
     found
 }
 
-/// Scroll the wheel down over the middle of the screen in small steps, far enough to reach the end of a window;
-/// the texts [`seen`] on the way.
-fn scroll_down(h: &mut Window, screen: Rect) -> Vec<(String, Rect)> {
+/// Scroll the wheel down over `at` in small steps, far enough to reach the end of a window; the texts [`seen`] on
+/// the way.
+fn scroll_down(h: &mut Window, screen: Rect, at: Pos2) -> Vec<(String, Rect)> {
     let mut found = vec![];
-    h.input_mut().events.push(egui::Event::PointerMoved(screen.center()));
-    for _ in 0..80 {
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    for _ in 0..400 {
         h.input_mut().events.push(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -50.0),
+            delta: egui::vec2(0.0, -10.0),
             phase: egui::TouchPhase::Move,
             modifiers: egui::Modifiers::default(),
             source: egui::MouseWheelSource::Unknown,
@@ -200,9 +200,10 @@ fn scroll_down(h: &mut Window, screen: Rect) -> Vec<(String, Rect)> {
 fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
     const SET: &str = "/Menus {\n /Edit {\n  /Acme\\ Undo { /Context 0 /Modifiers 11 /Represent 0 /Key 902 }\n }\n}\n";
     type Open = fn(&mut VectorcraftApp);
-    // A dialog, how it opens, its buttons, text in its lists or rows, and screen heights with whether
-    // that text is then in reach.
-    type Case = (&'static str, Open, &'static [&'static str], &'static [&'static str], &'static [(f32, bool)]);
+    // A dialog, how it opens, its buttons, text in its lists or rows, screen heights with whether that
+    // text is then in reach, and the text the wheel turns over when the dialog shows it (else the middle of
+    // the screen).
+    type Case = (&'static str, Open, &'static [&'static str], &'static [&'static str], &'static [(f32, bool)], Option<&'static str>);
     let opens: [Case; 2] = [
         (
             "Import Shortcut Set",
@@ -213,15 +214,19 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
             &["Import as New Set", "Cancel Import"],
             &["Acme Undo"],
             &[(600.0, true), (400.0, true), (300.0, false)],
+            None,
         ),
         (
             "Transform Each",
             |app| crate::menus::invoke(app, "object.transformEach", json!({})),
             &["OK", "Cancel", "Copy"],
-            &["Horizontal:"],
+            // The last row, which shows only once the body has scrolled to its end.
+            &["Reference Point"],
             // The two shortest screens leave room for the dialog's title row, the stack gap between it and the rule,
             // the rule and the buttons, and at 132 for a row of the body as well.
             &[(200.0, true), (150.0, true), (132.0, true), (96.0, false)],
+            // On a 132 pt screen the body starts below the middle of the screen.
+            Some("Horizontal:"),
         ),
     ];
     // The Keyboard Shortcuts window behind Import Shortcut Set lists the language commands in their own
@@ -229,7 +234,7 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
     // CI pins) draws the Gujarati name as a box: this test checks where rows stand, not glyph coverage.
     let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
     let mut wrong = vec![];
-    for (name, open, labels, rows, heights) in opens {
+    for (name, open, labels, rows, heights, aim) in opens {
         if name == "Import Shortcut Set" && !has("Deva") {
             eprintln!("skipped Import Shortcut Set: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
             continue;
@@ -245,7 +250,8 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
                 step(&mut h);
             }
             let top = seen(&h, screen);
-            let scrolled = scroll_down(&mut h, screen);
+            let at = aim.and_then(|aim| top.iter().find(|(s, _)| s == aim)).map_or(screen.center(), |(_, r)| r.center());
+            let scrolled = scroll_down(&mut h, screen, at);
             let end = seen(&h, screen);
             let reached = |label: &str| top.iter().chain(&scrolled).any(|(s, _)| s == label);
             for label in labels {
