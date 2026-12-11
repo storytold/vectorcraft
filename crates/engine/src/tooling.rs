@@ -207,6 +207,7 @@ impl Session {
         // The edit the tool computes on another thread and the input held for it come first.
         self.finish_tool_edit_later()?;
         self.give_back_tool(view)?;
+        self.clear_pen_selection_loan();
         if self.tool.id() == id {
             return Ok(());
         }
@@ -313,7 +314,41 @@ impl Session {
         if is_selection_tool(id) {
             return None;
         }
+        if id == "pen"
+            && mods.cmd
+            && let Some(arrow) = self.pen_selection_loan
+        {
+            return Some(arrow);
+        }
         Some(self.last_selection_tool.unwrap_or(if edits_anchors(id) { "directSelection" } else { "selection" }))
+    }
+
+    /// Switch the arrow borrowed during this Cmd/Ctrl hold between presses of an unfinished Pen path.
+    /// The active Pen and the tool remembered for later holds stay in place.
+    pub fn switch_pen_selection_loan(&mut self, mods: &Mods, view: ViewInfo) -> bool {
+        if self.tool.id() != "pen" || self.pointer_held || self.tool_busy() || !self.tool_ends_on_escape(view) {
+            return false;
+        }
+        let arrow = match self.hover_tool_id(mods) {
+            "directSelection" => "selection",
+            "selection" => "directSelection",
+            _ => return false,
+        };
+        self.pen_selection_loan = Some(arrow);
+        self.hover_lent = None;
+        true
+    }
+
+    /// Whether the Pen has an arrow choice for its current Cmd/Ctrl hold.
+    pub fn has_pen_selection_loan(&self) -> bool {
+        self.pen_selection_loan.is_some()
+    }
+
+    /// Ends the Pen's temporary arrow choice without changing any tool or gesture.
+    pub fn clear_pen_selection_loan(&mut self) {
+        if self.pen_selection_loan.take().is_some() {
+            self.hover_lent = None;
+        }
     }
 
     /// The selection tool a press with `mods` would borrow from the active tool
@@ -390,10 +425,11 @@ impl Session {
         self.behind_armed.is_some_and(|doc| doc == self.active().map(|d| d.uid))
     }
 
-    /// Cmd let go ends Select Behind's arming ([`Self::behind_armed`]).
+    /// Cmd let go ends Select Behind's arming and the Pen's temporary arrow choice.
     fn note_cmd_held(&mut self, mods: &Mods) {
         if !mods.cmd {
             self.behind_armed = None;
+            self.clear_pen_selection_loan();
         }
     }
 

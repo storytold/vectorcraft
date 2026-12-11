@@ -141,6 +141,8 @@ pub struct Session {
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection): the one Cmd
     /// lends the other tools. None until one is chosen.
     pub(crate) last_selection_tool: Option<&'static str>,
+    /// Which arrow the Pen lends for this Cmd/Ctrl hold after its switch shortcut.
+    pub(crate) pen_selection_loan: Option<&'static str>,
     /// Direct Selection or Group Selection, whichever was chosen last: the one Cmd lends the
     /// Selection tool. None until one is chosen.
     pub(crate) last_part_selection_tool: Option<&'static str>,

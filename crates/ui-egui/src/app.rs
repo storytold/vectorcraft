@@ -503,6 +503,9 @@ impl VectorcraftApp {
         if let Some(menu) = self.services.native_menu.as_mut() {
             menu.poll(ctx);
         }
+        if self.session.has_pen_selection_loan() && (!raw.focused || raw.events.iter().any(shortcuts::ends_pen_selection_loan)) {
+            self.session.clear_pen_selection_loan();
+        }
         crate::type_editing::keep_layout_text(self, ctx, raw);
     }
 

@@ -558,6 +558,73 @@ fn the_pen_shortcut_ends_the_path_being_drawn() {
     assert_eq!(anchors(&app, second), Some(vec![1]));
 }
 
+/// The configured switch only changes the borrowed arrow between Pen presses; a normal pick is persistent.
+#[test]
+fn the_switch_selection_shortcut_changes_the_pen_loan_until_cmd_is_released() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut app = new_app();
+    let ctx = ready(&mut app);
+    let (chord, key) = if crate::keymap::platform().is_mac() { ("Cmd+J", Key::J) } else { ("Ctrl+Tab", Key::Tab) };
+    let cmd = craft::keymap::Mods { cmd: true, ..Default::default() };
+    let held = cmd.to_egui(crate::keymap::platform());
+    bind(&mut app, "tool.switchSelectionTools", chord);
+    app.select_tool("directSelection");
+    app.select_tool("pen");
+    focus_canvas(&mut app, &ctx);
+
+    let pointer = |app: &mut VectorcraftApp, kind, x, mods| {
+        let view = app.view_info();
+        let mut event = PointerEvent::new(kind, x, 80.0);
+        event.mods = mods;
+        app.session.pointer(&event, view).unwrap();
+    };
+    let click = |app: &mut VectorcraftApp, x| {
+        pointer(app, PointerKind::Down, x, vectorcraft_tools::Mods::default());
+        pointer(app, PointerKind::Up, x, vectorcraft_tools::Mods::default());
+    };
+    click(&mut app, 45.0);
+    click(&mut app, 100.0);
+    let path = app.session.doc().unwrap().selection.objects[0];
+
+    let frame = |app: &mut VectorcraftApp, modifiers, events| {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            time: Some(ctx.input(|input| input.time) + 0.05),
+            modifiers,
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    let key_event = |pressed, repeat| egui::Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers: held };
+    let tool_cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    frame(&mut app, held, vec![egui::Event::ModifiersChanged(held)]);
+    assert_eq!(app.session.hover_tool_id(&tool_cmd), "directSelection", "the white arrow is borrowed first");
+    frame(&mut app, held, vec![key_event(true, false)]);
+    frame(&mut app, held, vec![key_event(true, true), key_event(false, false)]);
+    assert_eq!(app.session.tool_id(), "pen");
+    assert_eq!(app.session.hover_tool_id(&tool_cmd), "selection", "the same hold now borrows the black arrow");
+
+    pointer(&mut app, PointerKind::Down, 70.0, tool_cmd);
+    assert_eq!(app.session.tool_id(), "selection", "the next Ctrl-click uses the same arrow as hover");
+    pointer(&mut app, PointerKind::Up, 70.0, tool_cmd);
+    frame(&mut app, Modifiers::NONE, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!(app.session.tool_id(), "pen");
+    assert_eq!(app.session.lent_tool_id(&tool_cmd), Some("directSelection"), "a new hold would use the remembered arrow");
+
+    click(&mut app, 155.0);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects, [path]);
+    assert_eq!(st.doc.node(path).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 3, "the original path continued");
+
+    app.select_tool("directSelection");
+    frame(&mut app, held, vec![egui::Event::ModifiersChanged(held), key_event(true, false), key_event(false, false)]);
+    frame(&mut app, Modifiers::NONE, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!(app.session.tool_id(), "selection", "the same shortcut still makes a persistent choice outside the Pen loan");
+}
+
 /// A Blend chord that arrives only as text (no key press) also finishes the blend.
 #[test]
 fn a_text_only_blend_shortcut_finishes_the_blend() {
