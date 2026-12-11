@@ -11,6 +11,51 @@ use vectorcraft_doc::{AnchorRef, LiveCorners, LiveShape, NodeKind};
 
 use crate::*;
 
+#[test]
+fn an_edge_length_sizes_every_polygon_or_star_edge() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    for align in [false, true] {
+        s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": align})).unwrap();
+        for (command, params) in [
+            ("shape.polygon", json!({"cx": 100, "cy": 100, "sides": 5, "edgeLength": 24})),
+            ("shape.star", json!({"cx": 200, "cy": 200, "points": 6, "radius1": 30, "radius2": 10, "edgeLength": 24})),
+        ] {
+            let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+            let (path, live) = node_path(&s, id);
+            let anchors = &path.subpaths[0].anchors;
+            for (a, b) in anchors.iter().zip(anchors.iter().cycle().skip(1)) {
+                assert!((a.p.distance(b.p) - 24.0).abs() < 1e-9, "{command} with pixel alignment {align}: {a:?} to {b:?}");
+            }
+            if let Some(LiveShape::Star { r1, r2, .. }) = live {
+                assert!((r1 / r2 - 3.0).abs() < 1e-9);
+            }
+            assert!(!s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+            assert!(s.execute(command, &json!({"cx": 0, "cy": 0, "edgeLength": 0})).is_err());
+        }
+    }
+}
+
+#[test]
+fn optional_edge_length_parameters_accept_null_as_omitted() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    for (command, mut params) in [
+        ("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 30, "edgeLength": null})),
+        ("shape.star", json!({"cx": 100, "cy": 100, "radius1": 30, "edgeLength": null})),
+    ] {
+        let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+        assert!(s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+        params["edgeLength"] = json!("24");
+        assert!(s.execute(command, &params).is_err());
+    }
+
+    let id = NodeId(s.execute("shape.star", &json!({"cx": 100, "cy": 100, "edgeLength": 24, "radius1": null})).unwrap()["id"].as_u64().unwrap());
+    let (_, Some(LiveShape::Star { r1, r2, .. })) = node_path(&s, id) else { panic!("expected a live star") };
+    assert!((r1 / r2 - 2.0).abs() < 1e-9);
+}
+
 /// A 100 × 60 pt live rectangle at (10, 10), selected.
 fn session() -> (Session, NodeId) {
     let mut s = Session::new();
