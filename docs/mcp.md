@@ -18536,6 +18536,9 @@ the other key turns to match unless its end was picked too, and with no picked e
 chords (start to end) run against the other key's, summed over the paired contours, which pairs the ends with the
 smaller sum of squared distances. Automatic turning leaves the original direction unchanged when a key with both
 arrowheads has fewer contours and its heads cannot both remain at the ends of the flattened contour order.
+Automatic turning also keeps a key's original direction when its exact dashes need different offsets on its
+contours after reversal. Equal contour lengths and lengths that differ by whole dash periods allow turning;
+dashes fitted to corners allow turning too. An explicitly picked end still sets its key's direction.
 A turned key's contours all reverse. A step takes its arrowheads from the first key until
 halfway through the color transition and from the second after it, and lists its contours so that each head stays
 on the contour of that key it was drawn on when the contour order can place both heads: a turned key's in reverse

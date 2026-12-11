@@ -840,6 +840,29 @@ fn gradient_from(g: &Gradient, s: f32) -> Gradient {
     Gradient { stops, method: GradientMethod::Classic, spread: GradientSpread::Pad, repeats: 1, ..g.into_owned() }
 }
 
+fn dash_phases_agree(values: &[f64], period: f64) -> bool {
+    values.first().is_some_and(|&a| {
+        values.iter().all(|&b| {
+            let r = (b - a).rem_euclid(period);
+            r.is_finite() && r.min(period - r) <= 1e-6
+        })
+    })
+}
+
+fn exact_dashes_allow_turn(node: &Node, path: &PathData) -> bool {
+    let mut lengths: Option<Vec<f64>> = None;
+    node.appearance.items.iter().all(|item| {
+        let AppearanceItem::Stroke(stroke) = item else { return true };
+        let Some(dash) = stroke.dash.as_ref().filter(|d| d.is_dashed() && d.offset.is_finite() && !d.align_corners) else { return true };
+        let period = dash.pattern.iter().sum::<f64>() * if dash.pattern.len() % 2 == 1 { 2.0 } else { 1.0 };
+        if !period.is_finite() {
+            return true;
+        }
+        let lengths = lengths.get_or_insert_with(|| path.subpaths.iter().map(|sp| PathData::new(vec![sp.clone()]).length()).collect());
+        dash_phases_agree(lengths, period)
+    })
+}
+
 /// Dash pattern `d` read along subpaths of lengths `lens` turned as `o` says. Reversed, the
 /// pattern runs backwards: from the start of a dash, that is the dash and then the other entries
 /// in reverse order. Exact dashes also start where the turned subpaths now start. The pattern
@@ -868,12 +891,7 @@ fn reorient_dash(d: &mut Dash, o: Orient, lens: &[f64]) {
     let first = pat.first().copied().unwrap_or(0.0);
     let offset = |len: f64| if o.reversed { first - at * len - d.offset } else { d.offset + at * len };
     let offsets: Vec<f64> = lens.iter().map(|&len| offset(len)).collect();
-    let agree = offsets.first().is_some_and(|&a| {
-        offsets.iter().all(|&b| {
-            let r = (b - a).rem_euclid(period);
-            r.is_finite() && r.min(period - r) <= 1e-6
-        })
-    });
+    let agree = dash_phases_agree(&offsets, period);
     if o.reversed {
         if let Some(rest) = pat.get_mut(1..) {
             rest.reverse();
@@ -1490,7 +1508,11 @@ impl Lerp {
                     };
                     let picked_end = picked_open_end(&pa, starts.0.and_then(|s| locate(&pa, s))).is_some()
                         || picked_open_end(&pb, starts.1.and_then(|s| locate(&pb, s))).is_some();
-                    let turn_open = picked_end || (compatible(a, pa.subpaths.len()) && compatible(b, pb.subpaths.len()));
+                    let turn_open = picked_end
+                        || (compatible(a, pa.subpaths.len())
+                            && compatible(b, pb.subpaths.len())
+                            && open_key_turns(&pa, &pb, None, None)
+                                .is_none_or(|(ta, tb)| (!ta || exact_dashes_allow_turn(a, &pa)) && (!tb || exact_dashes_allow_turn(b, &pb))));
                     Shape::Path { pair: PathPair::with_open_turns(&pa, &pb, starts, turn_open), rules: (ra, rb), members: ma.zip(mb) }
                 }
                 _ => Shape::Other,
@@ -2858,6 +2880,47 @@ mod tests {
         let r = mid.bounds().unwrap();
         assert!((r.width() - 10.0).abs() < 1e-9, "the step halfway keeps its length: {r:?}");
         assert_eq!(mid.subpaths[0].anchors[0].p, Point::new(50.0, 0.0));
+    }
+
+    #[test]
+    fn automatic_turning_preserves_exact_dashes_on_unequal_contours() {
+        let keyed = |x: f64, reversed: bool, lengths: [f64; 2], fitted: bool| {
+            let subpaths = lengths
+                .into_iter()
+                .enumerate()
+                .map(|(i, length)| {
+                    let mut points = [Point::new(x, i as f64 * 20.0), Point::new(x + length, i as f64 * 20.0)];
+                    if reversed {
+                        points.reverse();
+                    }
+                    SubPath::polyline(&points, false)
+                })
+                .collect();
+            let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+            appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![2.0, 3.0], offset: 0.0, align_corners: fitted });
+            Node::path(NodeId(1), PathData::new(subpaths), appearance)
+        };
+        let covers = |node: &Node, contour: usize, x: f64| {
+            let path = node.path_data().unwrap();
+            let dash = node.appearance.stroke().unwrap().dash.as_ref().unwrap();
+            let distance = (x - path.subpaths[contour].anchors[0].p.x).abs();
+            (distance + dash.offset).rem_euclid(dash.pattern.iter().sum()) < dash.pattern[0]
+        };
+        let a = keyed(0.0, false, [10.0, 12.0], false);
+        let b = keyed(100.0, true, [10.0, 12.0], false);
+        let end = Lerp::new(&a, &b, (None, None)).at(1.0);
+        assert!(!covers(&end, 0, 100.5), "the first contour keeps its gap at the key's original position");
+        assert!(covers(&end, 1, 100.5), "the second contour keeps its dash at the key's original position");
+        for (lengths, fitted) in [([10.0, 10.0], false), ([10.0, 15.0], false), ([10.0, 12.0], true)] {
+            let a = keyed(0.0, false, lengths, fitted);
+            let b = keyed(100.0, true, lengths, fitted);
+            let end = Lerp::new(&a, &b, (None, None)).at(1.0);
+            let path = end.path_data().unwrap();
+            assert!(path.subpaths[0].anchors[0].p.x < path.subpaths[0].anchors.last().unwrap().p.x, "compatible dashes still turn the key");
+            if !fitted {
+                assert!(!covers(&end, 0, 100.5) && !covers(&end, 1, 100.5), "compatible exact dashes keep both gaps");
+            }
+        }
     }
 
     #[test]
