@@ -74,6 +74,8 @@ struct Typing {
     /// previewed span starts no later, so Return at a paragraph's end splits that paragraph (its
     /// style continues), not the next one.
     lo: usize,
+    /// A preview may omit at most this many trailing bytes after an edit inserts styled runs.
+    styled_suffix: usize,
     /// The other frames of the story whose text the session removed: it began by replacing the
     /// whole story that Select All selected ([`TypeTool::story`]).
     clear: Vec<NodeId>,
@@ -199,6 +201,7 @@ pub struct TypeTool {
     goal_x: Option<f64>,
     typing: Option<Typing>,
     preedit: Option<Preedit>,
+    insert_font: Option<(String, String)>,
 
     /// Where the button went down, and where new type goes from there (snapped to Smart Guides).
     press: Option<(Point, Point)>,
@@ -491,7 +494,13 @@ impl TypeTool {
         if fresh {
             out.push(Action::Begin("Typing".into()));
         }
-        let ty = self.typing.get_or_insert_with(|| Typing { base: t.runs.clone(), cur: t.runs.clone(), lo: usize::MAX, clear: others });
+        let ty = self.typing.get_or_insert_with(|| Typing {
+            base: t.runs.clone(),
+            cur: t.runs.clone(),
+            lo: usize::MAX,
+            styled_suffix: usize::MAX,
+            clear: others,
+        });
         let len = edit::runs_len(&ty.cur);
         let (a, b) = (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len));
         ty.lo = ty.lo.min(a);
@@ -499,6 +508,9 @@ impl TypeTool {
             Some(r) => edit::replace_range_styled(&mut ty.cur, a, b, r),
             None => edit::replace_range(&mut ty.cur, a, b, insert),
         };
+        if styled.is_some() || ty.styled_suffix != usize::MAX {
+            ty.styled_suffix = ty.styled_suffix.min(edit::runs_len(&ty.cur) - caret);
+        }
         self.caret = caret;
         self.anchor = caret;
         self.goal_x = None;
@@ -506,6 +518,7 @@ impl TypeTool {
         let base: String = ty.base.iter().map(|r| r.text.as_str()).collect();
         let cur: String = ty.cur.iter().map(|r| r.text.as_str()).collect();
         let (p, s) = common_affixes(&base, &cur, ty.lo);
+        let s = s.min(ty.styled_suffix);
         let runs = edit::slice_runs(&ty.cur, p, cur.len() - s);
         let runs = if runs.is_empty() { json!([]) } else { serde_json::to_value(&runs).unwrap_or(json!([])) };
         out.push(Action::Preview("text.editRange".into(), edit_range_params(id, p, base.len() - s, runs, &ty.clear)));
@@ -999,17 +1012,27 @@ impl TypeTool {
             p.range.end = shift(p.range.end.min(len));
         }
         self.goal_x = None;
-        let ty = self.typing.get_or_insert_with(|| Typing { base: t.runs.clone(), cur: t.runs.clone(), lo: usize::MAX, clear: vec![] });
+        let ty = self.typing.get_or_insert_with(|| Typing {
+            base: t.runs.clone(),
+            cur: t.runs.clone(),
+            lo: usize::MAX,
+            styled_suffix: usize::MAX,
+            clear: vec![],
+        });
         // Delete from the end so earlier offsets stay valid; each call floors to a char boundary
         // and the one Preview below still makes the whole session one undo step.
         for &(a, b) in sorted.iter().rev() {
             ty.lo = ty.lo.min(a);
-            edit::replace_range(&mut ty.cur, a, b, "");
+            let caret = edit::replace_range(&mut ty.cur, a, b, "");
+            if ty.styled_suffix != usize::MAX {
+                ty.styled_suffix = ty.styled_suffix.min(edit::runs_len(&ty.cur) - caret);
+            }
         }
         // One preview for the whole session, exactly as `replace` does.
         let base: String = ty.base.iter().map(|r| r.text.as_str()).collect();
         let cur: String = ty.cur.iter().map(|r| r.text.as_str()).collect();
         let (p, s) = common_affixes(&base, &cur, ty.lo);
+        let s = s.min(ty.styled_suffix);
         let runs = edit::slice_runs(&ty.cur, p, cur.len() - s);
         let runs = if runs.is_empty() { json!([]) } else { serde_json::to_value(&runs).unwrap_or(json!([])) };
         out.push(Action::Preview("text.editRange".into(), edit_range_params(id, p, base.len() - s, runs, &ty.clear)));

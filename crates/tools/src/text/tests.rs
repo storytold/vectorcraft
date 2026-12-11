@@ -800,6 +800,33 @@ fn select_all_and_styled_paste() {
 }
 
 #[test]
+fn insert_font_applies_only_to_the_next_text_input() {
+    let (mut d, id, mut tool) = editing("abc");
+    let snapshot = d.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let own = TypeTool::text(&cx(&d, &sel, &p), id).unwrap().runs[0].style.clone();
+    tool.set_option("select", &json!({"start": 0, "end": 1}));
+    tool.set_option("insertFont", &json!({"family": "Insertion Font", "style": "Bold"}));
+    let actions = tool.text_input(&cx(&d, &sel, &p), "a");
+    apply(&mut d, &snapshot, &actions);
+    let c = cx(&d, &sel, &p);
+    let runs = &TypeTool::text(&c, id).unwrap().runs;
+    assert_eq!(runs[0].text, "a");
+    assert_eq!(runs[0].style.font_family, "Insertion Font");
+    assert_eq!(runs[0].style.font_style, "Bold");
+    assert_eq!(runs[1].style, own);
+
+    tool.set_option("select", &json!({"start": 3, "end": 3}));
+    let actions = tool.text_input(&cx(&d, &sel, &p), "!");
+    apply(&mut d, &snapshot, &actions);
+    let c = cx(&d, &sel, &p);
+    let runs = &TypeTool::text(&c, id).unwrap().runs;
+    assert_eq!(runs[0].style.font_family, "Insertion Font");
+    assert_eq!(runs[1].text, "bc!");
+    assert_eq!(runs[1].style, own);
+}
+
+#[test]
 fn common_affixes_are_char_safe() {
     assert_eq!(common_affixes("hello", "help", usize::MAX), (3, 0));
     assert_eq!(common_affixes("aXb", "ab", usize::MAX), (1, 1));

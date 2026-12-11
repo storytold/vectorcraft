@@ -123,9 +123,8 @@ impl Tool for TypeTool {
         }
     }
     fn text_input(&mut self, cx: &ToolContext, s: &str) -> Vec<Action> {
-        if self.editing.is_none() {
-            return vec![];
-        }
+        let insert_font = self.insert_font.take();
+        let Some(id) = self.editing else { return vec![] };
         // An IME commit replaces its marked text (an empty commit just removes it).
         let committing = self.preedit.is_some();
         // A space typed on its own at a caret may start a list.
@@ -139,6 +138,14 @@ impl Tool for TypeTool {
         }
         let Some(s) = self.input_text(cx, s) else { return vec![] };
         self.clicks = (None, 0);
+        if let Some((family, style)) = insert_font
+            && let Some(t) = Self::text(cx, id)
+        {
+            let (start, end) = self.sel();
+            let own = edit::insertion_style(&t.runs, start, end);
+            let style = edit::with_insert_font(own, family, style);
+            return self.replace(cx, "", Some(vec![TextRun::new(s, style)]));
+        }
         // Pasting what we copied keeps its formatting (unless pasted text is kept plain).
         let clip: String = self.clipboard.iter().map(|r| r.text.as_str()).collect();
         if !committing && !s.is_empty() && s == clip && !cx.paste_plain_text {
@@ -479,6 +486,13 @@ impl Tool for TypeTool {
     /// (the answer to the question about type in missing fonts; never a saved setting).
     fn set_option(&mut self, key: &str, v: &Value) {
         match key {
+            "insertFont" => {
+                self.insert_font = v
+                    .get("family")
+                    .and_then(Value::as_str)
+                    .zip(v.get("style").and_then(Value::as_str))
+                    .map(|(family, style)| (family.to_owned(), style.to_owned()));
+            }
             "missingFontEdit" => {
                 if let (Some(token), Some(ok)) = (v.get("token").and_then(Value::as_u64), v.get("ok").and_then(Value::as_bool)) {
                     self.answer_edit(token, ok);

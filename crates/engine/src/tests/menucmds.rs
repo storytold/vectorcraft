@@ -4447,6 +4447,85 @@ fn insert_character_goes_to_the_type_tool_caret() {
     assert_eq!(plain(&s, t), "ab\u{2028}Xcd", "the replacement is one undo step");
 }
 
+/// `type.insert {font?, style?}` sets the inserted text alone in that font: the rest of its
+/// formatting, a glyph choice aside, is that of the text it goes into. Text in that font already
+/// keeps its Variable Font settings, and a font that isn't available comes with a warning.
+#[test]
+fn inserted_characters_take_the_given_font() {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, variable_font};
+    vectorcraft_text::FontDb::global().add_font(variable_font().expect("the test font builds"));
+    let own = vectorcraft_text::FALLBACK_FAMILY;
+    let runs = |s: &Session, id: NodeId| match &node(s, id).kind {
+        NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.font_family.clone(), r.style.font_style.clone(), r.style.size)).collect(),
+        _ => Vec::new(),
+    };
+    let run = |text: &str, font: &str, style: &str| (text.to_string(), font.to_string(), style.to_string(), 30.0);
+    let mut s = session();
+    let (a, b) = (text(&mut s, "ab"), text(&mut s, "cd"));
+    s.execute("text.setStyle", &json!({"ids": [a.0, b.0], "font": own, "style": "Regular", "size": 30})).unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": b.0, "start": 1, "end": 2, "font": VARIABLE_FAMILY, "fontAxes": {"wght": 650}})).unwrap();
+    let steps = undo_len(&s);
+    let r = s.execute("type.insert", &json!({"text": "l", "font": VARIABLE_FAMILY, "ids": [a.0, b.0]})).unwrap();
+    assert_eq!(r, json!({"ids": [a.0, b.0]}));
+    assert_eq!(undo_len(&s), steps + 1);
+    assert_eq!(runs(&s, a), [run("ab", own, "Regular"), run("l", VARIABLE_FAMILY, "Regular")]);
+    // The same font by its PostScript name is no other font.
+    s.execute("type.insert", &json!({"text": "n", "font": "VaritestSans-Regular", "ids": [b.0]})).unwrap();
+    assert_eq!(runs(&s, b), [run("c", own, "Regular"), run("dln", VARIABLE_FAMILY, "Regular")]);
+    let NodeKind::Text(t) = &node(&s, b).kind else { panic!("not text") };
+    assert_eq!(t.runs[1].style.font_axes.get("wght"), Some(&650.0), "its own font keeps the axes");
+
+    // A style alone, and empty text, which takes the font without an empty run left over.
+    s.execute("type.insert", &json!({"text": "n", "style": "Bold", "ids": [a.0]})).unwrap();
+    assert_eq!(runs(&s, a).last(), Some(&run("n", VARIABLE_FAMILY, "Bold")));
+    s.execute("text.setText", &json!({"ids": [a.0], "text": ""})).unwrap();
+    s.execute("type.insert", &json!({"text": "x", "font": own, "style": "Regular", "ids": [a.0]})).unwrap();
+    assert_eq!(runs(&s, a), [run("x", own, "Regular")]);
+
+    // A missing font, and then the text is in it already; and a value that is no font.
+    for _ in 0..2 {
+        let r = s.execute("type.insert", &json!({"text": "y", "font": "No Such Family 4711", "ids": [a.0]})).unwrap();
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains("No Such Family 4711")), "{r}");
+    }
+    let before = (undo_len(&s), runs(&s, a));
+    for p in [json!({"text": "z", "font": 5, "ids": [a.0]}), json!({"text": "z", "style": true, "ids": [a.0]})] {
+        assert!(s.execute("type.insert", &p).is_err(), "{p}");
+    }
+    assert_eq!((undo_len(&s), runs(&s, a)), before, "a refused value changes nothing");
+
+    // At the Type tool's caret: the text it replaces is gone, and with no text to insert its font
+    // stays for the next text typed.
+    sel(&mut s, &[b]);
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b.0, "anchor": 0, "caret": 4}));
+    s.execute("type.insert", &json!({"text": "", "font": VARIABLE_FAMILY})).unwrap();
+    assert_eq!(runs(&s, b), [run("", own, "Regular")]);
+    s.execute("type.insert", &json!({"text": "n", "font": VARIABLE_FAMILY})).unwrap();
+    assert_eq!(runs(&s, b), [run("n", VARIABLE_FAMILY, "Regular")]);
+}
+
+/// With Performance › Real-time Drawing and Editing off, the typing waits for its session to end: a
+/// character inserted while typing applies it first, as a step of its own, and goes in at the
+/// caret after it.
+#[test]
+fn inserting_a_character_while_deferred_typing_keeps_the_typing() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    s.prefs.placeholder_text = false;
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for k in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(k, 50.0, 300.0), v).unwrap();
+    }
+    let t = s.doc().unwrap().selection.objects[0];
+    s.tool_text("ab", v).unwrap();
+    s.execute("type.insert", &json!({"text": "c"})).unwrap();
+    assert_eq!(plain(&s, t), "abc");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plain(&s, t), "ab", "the insertion is a step of its own");
+}
+
 /// `type.insert` by code (#5108): `code` as a Windows Alt+0 code types (Windows-1252 for
 /// 128–159, the code point otherwise), `unicode` as a hex code point.
 #[test]
