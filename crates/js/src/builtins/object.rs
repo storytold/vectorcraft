@@ -235,7 +235,7 @@ fn assign(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Va
 /// reading each value with [[Get]] just before it is set. The caller keeps `from` and `to`
 /// rooted.
 fn copy_enumerable(interp: &mut Interp, from: ObjId, to: ObjId) -> JsResult<()> {
-    let (keys, _held) = own_prop_keys(interp, from)?;
+    let (keys, _held) = interp.own_keys_and_symbols_ordered(from, true)?.into_prop_keys();
     // A getter can delete a Symbol-keyed property not yet read, so the Symbols stay rooted.
     let roots = prop_key_roots(&keys);
     interp.rooted(&roots, |interp| {

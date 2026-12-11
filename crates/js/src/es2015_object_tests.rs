@@ -654,6 +654,24 @@ fn assign_reads_keys_in_own_key_order_names_before_symbols() {
 }
 
 #[test]
+fn assign_keeps_own_key_order_after_the_language_option_changes() {
+    for source in ["s", "new Proxy(s, {})"] {
+        let mut realm = es();
+        let setup = "var log = []; var k = Symbol('k'); var s = {}; \
+            function at(name) { return { enumerable: true, get: function () { log.push(name); return name; } }; } \
+            Object.defineProperty(s, k, at('sym')); Object.defineProperty(s, 'b', at('b')); \
+            Object.defineProperty(s, '1', at('1')); Object.defineProperty(s, 'a', at('a')); Object.defineProperty(s, '0', at('0')); true";
+        assert_eq!(realm.run(setup), Ok(JsValue::Bool(true)));
+        let check = format!("log = []; var t = Object.assign({{}}, {source}); log.join() === '0,1,b,a,sym' && t[k] === 'sym'");
+        assert_eq!(realm.run(&check), Ok(JsValue::Bool(true)));
+        realm.set_es2015(false);
+        assert_eq!(realm.run(&check), Ok(JsValue::Bool(true)), "installed assign keeps its key order for {source}");
+        realm.set_es2015(true);
+        assert_eq!(realm.run(&check), Ok(JsValue::Bool(true)));
+    }
+}
+
+#[test]
 fn assign_uses_set_on_the_target_and_get_on_the_source() {
     // The target's setter runs; no own property is defined in its place.
     truth(
