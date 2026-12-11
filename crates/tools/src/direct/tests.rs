@@ -3,6 +3,33 @@ use crate::testutil::*;
 use vectorcraft_doc::Selection;
 
 #[test]
+fn picked_frame_handle_takes_press_cursor_and_double_click_from_an_unpicked_widget() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "Frame", Default::default());
+    let mut frame = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 300.0));
+    let at = Point::new(290.0, 290.0);
+    frame.subpaths[0].anchors[0].h_out = at;
+    t.kind = vectorcraft_doc::TextKind::Area { frame };
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = ToolContext { handles_multiple: false, ..cx(&d, &s, &p) };
+    let mut tool = DirectSelectionTool::new(false);
+    tool.frame = BTreeMap::from([(id, [(0, 0)].into())]);
+    tool.frame_revision = c.revision;
+    let widgets = crate::corners::CornerWidgets::for_tool(&c, true).unwrap().with_frame_picks(&d, &tool.frame_anchors(&c));
+    assert!(widgets.visible().any(|p| p.distance(at) < 1e-6));
+    assert_ne!(tool.cursor(&c, at, Mods::default()), Cursor::CornerRadius);
+    let event = PointerEvent::new(PointerKind::Down, at.x, at.y);
+    assert!(!tool.double_click(&c, &event, at).iter().any(|a| matches!(a, Action::Dialog(name, _) if name == "corners")));
+    tool.pointer(&c, &event);
+    assert!(matches!(tool.state, State::Handle { id: picked, ai: 0, out: true, .. } if picked == id));
+}
+
+#[test]
 fn empty_corner_pick_replaces_stale_frame_picks_without_dropping_others() {
     let a = NodeId(1);
     let b = NodeId(2);

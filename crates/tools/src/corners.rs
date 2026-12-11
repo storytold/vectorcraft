@@ -481,19 +481,19 @@ impl CornerDrag {
             let mut picked = selected_frame_refs(cx, frames, path.id, &lc);
             let corner_refs = lc.anchors_of(&[corner].into());
             if ev.mods.shift && !widgets.every {
-                if corner_refs.is_subset(&picked) {
+                if !corner_refs.is_disjoint(&picked) {
                     picked.retain(|r| !corner_refs.contains(r));
                 } else {
                     picked.extend(corner_refs);
                 }
-            } else if widgets.every || path.whole || unpicked {
+            } else if widgets.every || unpicked {
                 picked = corner_refs;
             }
             Some((path.id, picked))
         });
         let frame_set = widgets.paths.get(widget.0).and_then(|path| {
             let is_area = cx.doc.node(path.id).is_some_and(crate::select::is_area_type);
-            (!ev.mods.shift && !ev.mods.alt && is_area && (path.whole || unpicked)).then_some(path.id)
+            (!ev.mods.shift && !ev.mods.alt && is_area && (widgets.every || unpicked)).then_some(path.id)
         });
         let click = (any_path && !cx.doc.node(widgets.paths.get(widget.0)?.id).is_some_and(crate::select::is_area_type))
             .then(|| {

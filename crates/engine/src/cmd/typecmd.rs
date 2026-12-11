@@ -1235,7 +1235,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`TextObject::move_area_anchors`]) and lay its text out again. False, changing nothing, when
 /// `f` fails or the frame would reach past [`crate::MAX_COORD`] (the text flows over its height).
 pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObject) -> bool) -> bool {
-    let before = (t.kind.clone(), t.frame_corners.clone());
+    let before = t.clone();
     let within = |t: &TextObject| match &t.kind {
         vectorcraft_doc::TextKind::Area { frame } => {
             frame.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
@@ -1245,7 +1245,7 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     let height = |t: &TextObject| auto_height_frame(t).map(|b| b.height());
     let was = height(t);
     if !(f(t) && within(t)) {
-        (t.kind, t.frame_corners) = before;
+        *t = before;
         return false;
     }
     // Setting the height by hand turns Auto Size off (as in Illustrator); a new width keeps it.
@@ -1255,6 +1255,14 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
         t.area.fit = vectorcraft_doc::AreaFit::None;
     }
     refresh_bounds(t);
+    if !t
+        .area_frame()
+        .and_then(|path| path.bounds())
+        .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
+    {
+        *t = before;
+        return false;
+    }
     true
 }
 

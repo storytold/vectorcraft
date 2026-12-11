@@ -521,7 +521,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         for id in &ids {
-            if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
+            if let Some(NodeKind::Text(t)) = d.node_mut(*id).filter(|n| n.extras().perspective.is_none()).map(|n| &mut n.kind) {
                 if let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind {
                     let radius_scale = t.xf.determinant().abs().sqrt();
                     if !radius_scale.is_finite() || radius_scale <= 1e-12 {
@@ -582,6 +582,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The snap to the pixel grid moves the patterns of a carried shape when the carry did.
         for id in &ids {
+            if d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)) && n.extras().perspective.is_some()) {
+                continue;
+            }
             let snap = Scaling { patterns: sc.patterns && carried.contains(id), ..Scaling::default() };
             super::pixelgrid::resnap_with(d, *id, snap);
         }

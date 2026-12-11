@@ -3,6 +3,62 @@ use crate::testutil::*;
 use craft_geom::{Anchor, ParamCurve};
 use vectorcraft_doc::Selection;
 
+#[test]
+fn resumed_handle_drag_keeps_space_translation_and_shift_uses_that_anchor() {
+    use vectorcraft_doc::{Appearance, Document, Node, NodeKind, TextKind, TextObject};
+    for area in [false, true] {
+        let mut results = vec![];
+        for live in [false, true] {
+            let mut d = Document::new(500.0, 500.0);
+            let id = d.alloc_id();
+            let mut path = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 300.0, 300.0, 450.0));
+            path.subpaths[0].anchors[0].h_out = Point::new(140.0, 300.0);
+            let node = if area {
+                let mut t = TextObject::point(Point::ZERO, "Frame", Default::default());
+                t.kind = TextKind::Area { frame: path.clone() };
+                Node::new(id, NodeKind::Text(Box::new(t)))
+            } else {
+                Node::path(id, path.clone(), Appearance::default_art())
+            };
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, node).unwrap();
+            let mut selected = Selection::default();
+            selected.set([id]);
+            selected.anchors.insert(id, [(0, 0)].into());
+            let paint = paint();
+            let c = cx(&d, &selected, &paint);
+            let mut tool = AnchorTool::lent_by_pen();
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 140.0, 300.0));
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 150.0, 310.0));
+            let space = Mods { space: true, ..Mods::default() };
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 150.0, 310.0).with_mods(space));
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 160.0, 320.0).with_mods(space));
+            let mut preview = d.clone();
+            if live {
+                let node = preview.node_mut(id).unwrap();
+                let path = match &mut node.kind {
+                    NodeKind::Path { path, .. } => path,
+                    NodeKind::Text(t) => match &mut t.kind {
+                        TextKind::Area { frame } => frame,
+                        _ => panic!("area fixture"),
+                    },
+                    _ => panic!("path fixture"),
+                };
+                path.subpaths[0].anchors[0].translate(craft_geom::Vec2::new(10.0, 10.0));
+            }
+            let c = ToolContext { interaction_doc: Some(&d), ..cx(&preview, &selected, &paint) };
+            let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 180.0, 350.0).with_mods(Mods { shift: true, ..Mods::default() }));
+            let Action::Preview(command, params) = &actions[0] else { panic!("resumed handle preview: {actions:?}") };
+            assert_eq!(command, "path.setHandle");
+            assert_eq!(params["at"], json!([110.0, 310.0]));
+            let delta = craft_geom::Vec2::new(params["x"].as_f64().unwrap() - 110.0, params["y"].as_f64().unwrap() - 310.0);
+            assert!((delta.x - delta.y).abs() < 1e-6 && delta.x > 0.0, "Shift constrains about the planned anchor: {params}");
+            results.push(params.clone());
+        }
+        assert_eq!(results[0], results[1], "a displayed preview cannot change snapping");
+    }
+}
+
 /// The Anchor Point tool has its own caret cursor, not the Pen's start-a-path one, and over a
 /// segment the Reshape Segment cursor, kept while the segment is dragged.
 #[test]
@@ -99,6 +155,25 @@ fn overlapping_path_and_blend_follow_selection_then_stacking() {
                     );
                     assert_eq!(cmd.starts_with("path."), path_wins);
                     assert_eq!(cmd.ends_with("reshapeSegment"), reshape);
+                    if path_selected {
+                        let mut pen = crate::create("pen");
+                        let alt = Mods { alt: true, ..Mods::default() };
+                        assert_eq!(
+                            pen.cursor(&c, at, alt),
+                            if reshape { Cursor::ReshapeSegment } else { Cursor::AnchorPoint },
+                            "Pen+Alt follows the same ranked target"
+                        );
+                        pen.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(alt));
+                        let actions = pen.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x + 10.0, at.y + 20.0).with_mods(alt));
+                        let (_, args) = actions
+                            .iter()
+                            .find_map(|a| match a {
+                                Action::Preview(cmd, args) => Some((cmd, args)),
+                                _ => None,
+                            })
+                            .unwrap();
+                        assert_eq!(args["id"], expected_id.0);
+                    }
                 }
             }
         }
@@ -1428,10 +1503,18 @@ fn an_area_frame_corner_over_a_handle_end_leaves_it_to_anchor_point() {
     s.set([id, text]);
     s.anchors.insert(id, [(0, 0)].into());
     let p = paint();
-    let c = cx(&d, &s, &p);
+    let c = ToolContext { handles_multiple: false, ..cx(&d, &s, &p) };
     let press = Point::new(150.6, 150.0);
     assert!(
         matches!(AnchorTool::press_target(&c, press, false), State::Handle { id: h, si: 0, ai: 0, out: true, .. } if h == id),
         "the Anchor Point tool takes the handle end"
     );
+    for name in ["anchorPoint", "addAnchor", "deleteAnchor"] {
+        let tool = AnchorTool::new(name);
+        assert!(
+            !tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Anchor { p, .. } if *p == Point::new(151.0, 150.0))),
+            "{name} must not advertise an ineligible area frame"
+        );
+    }
+    assert!(AnchorTool::lent_by_pen().overlays(&c).iter().any(|o| matches!(o, Overlay::Anchor { p, .. } if *p == Point::new(151.0, 150.0))));
 }

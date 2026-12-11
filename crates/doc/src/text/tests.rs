@@ -1027,6 +1027,57 @@ fn inconsistent_area_corner_mapping_rejects_edits_atomically() {
 }
 
 #[test]
+fn retracting_a_cut_endpoint_preserves_both_endpoints() {
+    for corner in 0..4 {
+        let shape = crate::LiveShape::Path {
+            base: craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 140.0)),
+            radii: (0..4).map(|i| if i == corner { 20.0 } else { 0.0 }).collect(),
+            kinds: vec![],
+            radii_relative: false,
+        };
+        let mut original = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+        original.kind = TextKind::Area { frame: shape.to_path() };
+        original.frame_corners = Some(Box::new(shape));
+        let frame = original.area_frame().unwrap();
+        let lc = crate::LiveCorners::new(&frame, original.frame_corners.as_deref()).unwrap();
+        for (ai, source) in lc.sources()[0].iter().enumerate().filter(|(_, k)| **k == corner) {
+            assert_eq!(*source, corner);
+            let mut expected = frame.clone();
+            expected.subpaths[0].anchors[ai].retract();
+            let mut t = original.clone();
+            assert!(t.set_anchor_path(&expected));
+            let actual = t.area_frame().unwrap();
+            assert_eq!(actual.anchor_count(), frame.anchor_count());
+            for (i, anchor) in expected.subpaths[0].anchors.iter().enumerate() {
+                let drawn = actual.subpaths[0].anchors[i];
+                assert!(drawn.p.distance(anchor.p) < 1e-6 && drawn.h_in.distance(anchor.h_in) < 1e-6 && drawn.h_out.distance(anchor.h_out) < 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_area_anchor_keeps_a_handle_target_at_its_old_coordinates() {
+    let shape = crate::LiveShape::Path {
+        base: craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 140.0)),
+        radii: vec![0.0, 0.0, 20.0, 0.0],
+        kinds: vec![],
+        radii_relative: false,
+    };
+    for out in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+        t.kind = TextKind::Area { frame: shape.to_path() };
+        t.frame_corners = Some(Box::new(shape.clone()));
+        let before = t.area_frame().unwrap().subpaths[0].anchors[0];
+        let at = before.p + craft_geom::Vec2::new(5.0, 0.0);
+        assert!(t.set_area_handle((0, 0), out, before.p, Some(at), true, false));
+        let after = t.area_frame().unwrap().subpaths[0].anchors[0];
+        assert!(after.p.distance(at) < 1e-6);
+        assert!((if out { after.h_out } else { after.h_in }).distance(before.p) < 1e-6);
+    }
+}
+
+#[test]
 fn rounded_area_segment_edits_keep_both_endpoints_and_other_live_corners() {
     let shape = crate::LiveShape::Path {
         base: craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 140.0)),
@@ -1057,24 +1108,30 @@ fn rounded_area_segment_edits_keep_both_endpoints_and_other_live_corners() {
 
 #[test]
 fn symmetric_area_handle_edits_preserve_both_targets_or_fail_atomically() {
-    let shape = crate::LiveShape::Path {
-        base: craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 140.0)),
-        radii: vec![20.0; 4],
-        kinds: vec![Default::default(); 4],
-        radii_relative: false,
-    };
-    let mut t = TextObject::point(Point::ZERO, "Text", CharStyle::default());
-    t.kind = TextKind::Area { frame: shape.to_path() };
-    t.frame_corners = Some(Box::new(shape));
-    let before = t.clone();
-    let a = t.area_frame().unwrap().subpaths[0].anchors[2];
-    let target = a.h_in + craft_geom::Vec2::new(3.0, 7.0);
-    if t.set_area_handle((0, 2), false, target, None, false, true) {
-        let path = t.area_frame().unwrap();
-        let actual = path.anchors().find(|(_, _, b)| b.p.distance(a.p) < 1e-6).unwrap().2;
-        assert!(actual.h_in.distance(target) < 1e-6);
-        assert!(actual.h_out.distance(a.p - (target - a.p)) < 1e-6);
-    } else {
-        assert_eq!(t, before, "a rejected edit is atomic");
+    for radii in [vec![20.0; 4], vec![0.0, 20.0, 0.0, 0.0]] {
+        let shape = crate::LiveShape::Path {
+            base: craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 140.0)),
+            radii: radii.clone(),
+            kinds: vec![Default::default(); 4],
+            radii_relative: false,
+        };
+        let mut t = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+        t.kind = TextKind::Area { frame: shape.to_path() };
+        t.frame_corners = Some(Box::new(shape));
+        let before = t.clone();
+        let a = t.area_frame().unwrap().subpaths[0].anchors[2];
+        let target = a.h_in + craft_geom::Vec2::new(3.0, 7.0);
+        let success = t.set_area_handle((0, 2), false, target, None, false, true);
+        if radii.iter().filter(|r| **r > 0.0).count() == 1 {
+            assert!(success, "a symmetric edit with sharp neighbors must succeed");
+        }
+        if success {
+            let path = t.area_frame().unwrap();
+            let actual = path.anchors().find(|(_, _, b)| b.p.distance(a.p) < 1e-6).unwrap().2;
+            assert!(actual.h_in.distance(target) < 1e-6);
+            assert!(actual.h_out.distance(a.p - (target - a.p)) < 1e-6);
+        } else {
+            assert_eq!(t, before, "a rejected edit is atomic");
+        }
     }
 }

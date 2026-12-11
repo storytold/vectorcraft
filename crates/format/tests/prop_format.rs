@@ -29,6 +29,41 @@ fn rich_doc() -> Document {
     (*fixtures::rich_session().doc().unwrap().doc).clone()
 }
 
+#[test]
+fn native_load_discards_inconsistent_corner_metadata_but_keeps_the_drawn_frame() {
+    use vectorcraft_doc::{LiveShape, TextKind, TextObject};
+    for scale in [1.0, 0.6] {
+        for relative in [false, true] {
+            let mut d = Document::new(1000.0, 1000.0);
+            let shape = LiveShape::Path {
+                base: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)),
+                radii: vec![if relative { 0.2 } else { 8.0 }; 4],
+                kinds: vec![],
+                radii_relative: relative,
+            };
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "Frame", Default::default());
+            t.xf = Affine::translate((40.0, 40.0)) * Affine::scale(2.0);
+            t.kind = TextKind::Area { frame: shape.to_path() };
+            let drawn = t.area_frame().unwrap();
+            let mut stored = shape.clone();
+            if let LiveShape::Path { base, .. } = &mut stored {
+                base.transform(Affine::scale(scale));
+            }
+            t.frame_corners = Some(Box::new(stored));
+            let id = d.alloc_id();
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+            let loaded = load(&save(&d, false)).unwrap();
+            let NodeKind::Text(t) = &loaded.node(id).unwrap().kind else { panic!("area fixture") };
+            assert_eq!(t.area_frame().unwrap(), drawn, "loading never replaces the authoritative contour");
+            assert_eq!(t.frame_corners.is_some(), scale == 1.0, "matching editable corners survive the load");
+            if scale == 1.0 {
+                assert_eq!(t.frame_corners.as_deref(), Some(&shape));
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 128, failure_persistence: None, ..ProptestConfig::default() })]
 

@@ -354,7 +354,9 @@ fn text_frame_bytes(t: &TextObject, other: Option<&TextObject>) -> usize {
             ALLOC
                 + size_of::<crate::LiveShape>()
                 + match live {
-                    crate::LiveShape::Path { radii, kinds, .. } => vec_bytes(radii) + vec_bytes(kinds),
+                    crate::LiveShape::Path { radii, kinds, .. }
+                    | crate::LiveShape::Polygon { radii, kinds, .. }
+                    | crate::LiveShape::Star { radii, kinds, .. } => vec_bytes(radii) + vec_bytes(kinds),
                     _ => 0,
                 }
         })
@@ -562,22 +564,35 @@ mod tests {
     #[test]
     fn live_area_corner_geometry_counts_toward_retained_memory() {
         let before = Document::new(1000.0, 1000.0);
-        let mut after = before.clone();
-        let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
-        let base = shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 100.0, 50.0));
-        let live = crate::LiveShape::Path {
-            base: base.clone(),
-            radii: vec![8.0; 1024],
-            kinds: vec![craft_geom::shapes::CornerKind::Chamfer; 1024],
-            radii_relative: false,
-        };
-        text.kind = crate::TextKind::Area { frame: live.to_path() };
-        text.frame_corners = Some(Box::new(live));
-        let id = after.alloc_id();
-        let layer = after.layers[0].id;
-        after.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
-        let bytes = after.retained_bytes(&before);
-        assert!(bytes >= 1024 * (size_of::<f64>() + size_of::<craft_geom::shapes::CornerKind>()), "{bytes} bytes for live area corners");
+        let radii = vec![8.0; 1024];
+        let kinds = vec![craft_geom::shapes::CornerKind::Chamfer; 1024];
+        for live in [
+            crate::LiveShape::Path {
+                base: shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 100.0, 50.0)),
+                radii: radii.clone(),
+                kinds: kinds.clone(),
+                radii_relative: false,
+            },
+            crate::LiveShape::Polygon {
+                radius: 100.0,
+                sides: 4,
+                xf: Affine::IDENTITY,
+                radii: radii.clone(),
+                kinds: kinds.clone(),
+                radii_relative: false,
+            },
+            crate::LiveShape::Star { r1: 100.0, r2: 50.0, points: 4, xf: Affine::IDENTITY, radii, kinds, radii_relative: false },
+        ] {
+            let mut after = before.clone();
+            let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
+            text.kind = crate::TextKind::Area { frame: live.to_path() };
+            text.frame_corners = Some(Box::new(live));
+            let id = after.alloc_id();
+            let layer = after.layers[0].id;
+            after.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+            let bytes = after.retained_bytes(&before);
+            assert!(bytes >= 1024 * (size_of::<f64>() + size_of::<craft_geom::shapes::CornerKind>()), "{bytes} bytes for live area corners");
+        }
     }
 
     #[test]

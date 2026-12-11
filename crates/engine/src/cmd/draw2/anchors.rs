@@ -141,22 +141,9 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 })
                 .is_some();
                 if did_remove {
-                    // Match the plain area-frame route for every contour, including when the
-                    // last styled corner disappeared. Generic path removal stays open-compatible.
-                    if let Some(shape @ vectorcraft_doc::LiveShape::Path { .. }) = live.as_deref_mut() {
-                        if let vectorcraft_doc::LiveShape::Path { base, .. } = shape {
-                            for sp in &mut base.subpaths {
-                                sp.closed = true;
-                            }
-                        }
-                        next = shape.to_path();
-                    } else {
-                        for sp in &mut next.subpaths {
-                            sp.closed = true;
-                        }
-                    }
                     *frame = next;
                     t.frame_corners = live;
+                    t.close_area_frame();
                     super::super::typecmd::refresh_bounds(t);
                     let within = t
                         .area_frame()

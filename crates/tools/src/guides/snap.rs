@@ -596,9 +596,22 @@ impl HandleSnap {
     /// Where the handle of anchor `ai` of subpath `si` of path `id` goes with the pointer at `p`,
     /// and the guides showing why.
     pub fn snap(&mut self, cx: &ToolContext, (id, si, ai): (NodeId, usize, usize), p: Point, shift: bool) -> (Point, Vec<Overlay>) {
-        let anchor = cx.doc.node(id).and_then(|n| n.anchor_path()?.subpaths.get(si)?.anchors.get(ai).copied());
+        self.snap_at(cx, (id, si, ai), p, shift, None)
+    }
+
+    /// Constrain around the anchor the next preview edits, including a planned translation.
+    pub fn snap_at(
+        &mut self,
+        cx: &ToolContext,
+        (id, si, ai): (NodeId, usize, usize),
+        p: Point,
+        shift: bool,
+        at: Option<Point>,
+    ) -> (Point, Vec<Overlay>) {
+        let anchor = at
+            .or_else(|| cx.interaction_doc.unwrap_or(cx.doc).node(id).and_then(|n| n.anchor_path()?.subpaths.get(si)?.anchors.get(ai).map(|a| a.p)));
         if shift && let Some(a) = anchor {
-            return (a.p + constrain_angle_from(p - a.p, 45.0, cx.constrain_angle), vec![]);
+            return (a + constrain_angle_from(p - a, 45.0, cx.constrain_angle), vec![]);
         }
         if self.0.targets.is_none() {
             self.0.hold(cx, || Targets::for_handle(cx.doc, id));

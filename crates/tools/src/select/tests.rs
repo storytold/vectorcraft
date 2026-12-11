@@ -2,6 +2,28 @@ use super::*;
 use crate::testutil::*;
 use vectorcraft_doc::{Document, NodeKind, Selection};
 
+#[test]
+fn text_anchor_snap_consumes_its_budget_in_document_space() {
+    for area in [false, true] {
+        let mut d = Document::new(1000.0, 1000.0);
+        let id = d.alloc_id();
+        let anchors = (0..8192).map(|i| Point::new(i as f64, i as f64)).collect::<Vec<_>>();
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&anchors, false));
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "Frame", Default::default());
+        t.kind =
+            if area { vectorcraft_doc::TextKind::Area { frame: path } } else { vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None } };
+        t.xf = craft_geom::Affine::translate((100.0, 200.0)) * craft_geom::Affine::scale(2.0);
+        let at = t.xf * anchors[2];
+        let n = vectorcraft_doc::Node::new(id, NodeKind::Text(Box::new(t)));
+        let mut budget = 2;
+        assert_eq!(anchor_near(&n, at, 0.1, &mut budget, None), None);
+        assert_eq!(budget, 0);
+        let mut budget = 3;
+        assert_eq!(anchor_near(&n, at, 0.1, &mut budget, None), Some(at));
+        assert_eq!(budget, 0);
+    }
+}
+
 /// While an opacity mask is edited, a press on a selected Shaper original shape moves it, over the
 /// art the group shows and over a part of the shape the group does not show. A press on an original
 /// shape that is not selected selects the Shaper Group or starts a marquee, as before.

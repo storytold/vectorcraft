@@ -893,8 +893,19 @@ fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
 }
 
 fn handle_anchors_frames(cx: &ToolContext, frames: &[(NodeId, Vec<AnchorRef>)]) -> Vec<(NodeId, usize, usize, Anchor)> {
+    handle_anchors_frames_if(cx, frames, |_| true)
+}
+
+fn handle_anchors_frames_if(
+    cx: &ToolContext,
+    frames: &[(NodeId, Vec<AnchorRef>)],
+    eligible: impl Fn(NodeId) -> bool,
+) -> Vec<(NodeId, usize, usize, Anchor)> {
     let mut v = vec![];
     for &id in &cx.selection.objects {
+        if !eligible(id) {
+            continue;
+        }
         let Some(pd) = cx.doc.node(id).and_then(Node::anchor_path) else { continue };
         let shown = cx.selection.partial(id);
         let frame = frames.iter().find(|(frame_id, _)| *frame_id == id).map(|(_, refs)| refs);
@@ -924,13 +935,13 @@ fn handle_anchors_frames(cx: &ToolContext, frames: &[(NodeId, Vec<AnchorRef>)]) 
 
 /// The direction handles of selected area text and type on a path ([`handle_anchors`]), drawn by the tool:
 /// the canvas draws only a path's own (#3565).
-fn type_path_handles(cx: &ToolContext) -> Vec<Overlay> {
-    type_path_handles_frames(cx, &[])
+fn type_path_handles_frames(cx: &ToolContext, frames: &[(NodeId, Vec<AnchorRef>)]) -> Vec<Overlay> {
+    type_path_handles_scoped(cx, frames, true)
 }
 
-fn type_path_handles_frames(cx: &ToolContext, frames: &[(NodeId, Vec<AnchorRef>)]) -> Vec<Overlay> {
+fn type_path_handles_scoped(cx: &ToolContext, frames: &[(NodeId, Vec<AnchorRef>)], area: bool) -> Vec<Overlay> {
     let mut out = vec![];
-    for (id, _, _, a) in handle_anchors_frames(cx, frames) {
+    for (id, _, _, a) in handle_anchors_frames_if(cx, frames, |id| area || !cx.doc.node(id).is_some_and(is_area_type)) {
         if !cx.doc.node(id).is_some_and(crate::select::is_threadable) {
             continue;
         }
@@ -945,17 +956,22 @@ fn type_path_handles_frames(cx: &ToolContext, frames: &[(NodeId, Vec<AnchorRef>)
 
 /// The anchors and direction handles of selected, editable text paths and frames, for the tools
 /// that edit them besides Direct Selection (the Anchor Point, Add and Delete Anchor Point tools and
-/// the Pen, #10862): the canvas draws only a path's own.
-pub(crate) fn type_path_overlays(cx: &ToolContext) -> Vec<Overlay> {
+/// the Pen, #10862): the canvas draws only a path's own. `area` includes frames for the Pen
+/// and its lent Anchor Point tool; standalone anchor tools include only type on a path.
+pub(crate) fn type_path_overlays(cx: &ToolContext, area: bool) -> Vec<Overlay> {
     let editable = cx.doc.editable();
     let mut out = vec![];
     for &id in &cx.selection.objects {
-        let Some(path) = cx.doc.node(id).filter(|n| crate::select::is_threadable(n) && editable(id)).and_then(editable_path) else { continue };
+        let Some(path) =
+            cx.doc.node(id).filter(|n| crate::select::is_threadable(n) && (area || !is_area_type(n)) && editable(id)).and_then(editable_path)
+        else {
+            continue;
+        };
         let color = cx.doc.layer_color(id);
         out.extend(path.anchors().map(|(_, _, a)| Overlay::Anchor { p: a.p, color, filled: false, size: 5.0 }));
     }
     if !out.is_empty() {
-        out.extend(type_path_handles(cx));
+        out.extend(type_path_handles_scoped(cx, &[], area));
     }
     out
 }
@@ -963,8 +979,8 @@ pub(crate) fn type_path_overlays(cx: &ToolContext) -> Vec<Overlay> {
 /// A press at `p` on a corner widget centered at `widget` whose corner is not picked goes to a
 /// direction handle end within point tolerance, or to an anchor no farther from `p` than the
 /// widget's center, instead; so do the cursor and a double-click (#1232).
-fn yields_to_point(cx: &ToolContext, p: Point, widget: Point) -> bool {
-    hit_handle(cx, p, cx.point_tol()).is_some() || hit_anchor(cx, p, cx.point_tol().min(widget.distance(p))).is_some()
+fn yields_to_point(cx: &ToolContext, p: Point, widget: Point, frames: &[(NodeId, Vec<AnchorRef>)]) -> bool {
+    hit_handle_frames(cx, p, cx.point_tol(), frames).is_some() || hit_anchor(cx, p, cx.point_tol().min(widget.distance(p))).is_some()
 }
 
 /// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and
@@ -988,7 +1004,8 @@ fn picked_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
 
 /// [`hit_handle`] for a tool whose anchor hit takes the anchors of the objects `owners` lists:
 /// only the anchors of those among the selected objects (members of a selected group included)
-/// leave a handle end to the anchor. `owners` runs only when a handle end is within reach.
+/// leave a handle end to the anchor. Owners are gathered lazily to scope area-frame candidates
+/// or compare a nearby handle with the anchors eligible for this tool.
 pub(crate) fn hit_handle_over(cx: &ToolContext, p: Point, tol: f64, owners: impl FnOnce() -> Vec<NodeId>) -> Option<(NodeId, usize, usize, bool)> {
     hit_handle_over_frames(cx, p, tol, &[], owners)
 }
@@ -1000,8 +1017,9 @@ fn hit_handle_over_frames(
     frames: &[(NodeId, Vec<AnchorRef>)],
     owners: impl FnOnce() -> Vec<NodeId>,
 ) -> Option<(NodeId, usize, usize, bool)> {
+    let owners = std::cell::LazyCell::new(owners);
     let mut best: Option<((NodeId, usize, usize, bool), f64)> = None;
-    for (id, si, ai, a) in handle_anchors_frames(cx, frames) {
+    for (id, si, ai, a) in handle_anchors_frames_if(cx, frames, |id| !cx.doc.node(id).is_some_and(is_area_type) || owners.contains(&id)) {
         for (out, has, h) in [(true, a.has_out(), a.h_out), (false, a.has_in(), a.h_in)] {
             let d = h.distance(p);
             if has && d <= tol && d < a.p.distance(p) && best.is_none_or(|b| d < b.1) {
@@ -1010,15 +1028,16 @@ fn hit_handle_over_frames(
         }
     }
     let (handle, d) = best?;
-    (!selected_anchor_within(cx, p, d, owners())).then_some(handle)
+    (!selected_anchor_within(cx, p, d, &owners)).then_some(handle)
 }
 
 /// Whether an anchor of one of `owners` that is selected (a member of a selected group included)
 /// lies no farther than `d` from `p`.
-fn selected_anchor_within(cx: &ToolContext, p: Point, d: f64, owners: Vec<NodeId>) -> bool {
+fn selected_anchor_within(cx: &ToolContext, p: Point, d: f64, owners: &[NodeId]) -> bool {
     let selected = in_selection_all(cx);
     owners
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|id| selected.contains(id))
         .any(|id| cx.doc.node(id).and_then(editable_path).is_some_and(|pd| pd.anchors().any(|(.., a)| a.p.distance(p) <= d)))
 }
@@ -1228,7 +1247,7 @@ impl Tool for DirectSelectionTool {
         // The order of the checks is the order `pointer` tries them in on a press.
         let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
         if CornerDrag::hit_frames(cx, &ev, true, &self.frame_anchors(cx))
-            .is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w))))
+            .is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w, &self.frame_anchors(cx)))))
         {
             return false;
         }
@@ -1258,6 +1277,7 @@ impl Tool for DirectSelectionTool {
             return out;
         }
         if let Some((items, d)) = self.frame_nudge(cx, key, mods) {
+            self.remember_frame_layouts(cx);
             self.pending_frame_sources = frame_source_ids(cx, &items);
             return vec![Action::Exec("text.reshapeArea".into(), reshape_params(&items, d)), Action::Notify(FRAME_PICKED.into())];
         }
@@ -1325,6 +1345,12 @@ impl Tool for DirectSelectionTool {
                     {
                         continue;
                     }
+                    if !handle_layout.as_ref().is_some_and(|(active, _)| *active == id)
+                        && self.frame.contains_key(&id)
+                        && self.frame_layouts.get(&id).is_some_and(|before| before == live.sources())
+                    {
+                        continue;
+                    }
                     let mapped = live
                         .sources()
                         .iter()
@@ -1377,7 +1403,7 @@ impl Tool for DirectSelectionTool {
                 self.corner_frame_before = None;
                 let frame_picks = self.frame_anchors(cx);
                 if let Some(c) = CornerDrag::hit_frames(cx, ev, true, &frame_picks)
-                    && !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w)))
+                    && !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w, &self.frame_anchors(cx))))
                 {
                     self.corner_frame_before = Some(frame_picks.into_iter().map(|(id, refs)| (id, refs.into_iter().collect())).collect());
                     self.state = State::Corner(c);
@@ -1639,7 +1665,8 @@ impl Tool for DirectSelectionTool {
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
         if !self.group
             && (matches!(self.state, State::Corner(_))
-                || corners::widget_at_frames(cx, p, true, &self.frame_anchors(cx)).is_some_and(|(picked, w)| picked || !yields_to_point(cx, p, w)))
+                || corners::widget_at_frames(cx, p, true, &self.frame_anchors(cx))
+                    .is_some_and(|(picked, w)| picked || !yields_to_point(cx, p, w, &self.frame_anchors(cx))))
         {
             return Cursor::CornerRadius;
         }
@@ -1917,7 +1944,9 @@ impl DirectSelectionTool {
         self.state = State::Idle;
         // As with a press, a handle end or a nearer anchor takes the double-click from a widget that
         // is not picked.
-        if let Some(a) = corners::double_click_unless_frames(cx, p, true, &self.frame_anchors(cx), |w| yields_to_point(cx, p, w)) {
+        if let Some(a) =
+            corners::double_click_unless_frames(cx, p, true, &self.frame_anchors(cx), |w| yields_to_point(cx, p, w, &self.frame_anchors(cx)))
+        {
             return vec![a];
         }
         if let Some(a) = release_guide_at(cx, p, ev.mods) {
@@ -2125,7 +2154,7 @@ impl DirectSelectionTool {
             // Releasing Space without moving must not reshape the translated handles.
             if !drag.space || delta != Vec2::ZERO {
                 let input = p + drag.offset;
-                let (q, guides) = self.handle_snap.snap(cx, (id, si, ai), input, ev.mods.shift);
+                let (q, guides) = self.handle_snap.snap_at(cx, (id, si, ai), input, ev.mods.shift, Some(drag.at));
                 self.snapped = snapped(q.to_vec2(), input.to_vec2(), ev.mods.shift, &guides);
                 self.guides = guides;
                 drag.handle = q;

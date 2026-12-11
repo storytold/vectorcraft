@@ -238,13 +238,7 @@ fn alt_converts(cx: &ToolContext, p: Point, m: Mods) -> bool {
 /// The cursor where [`alt_converts`]: Alt lends the Anchor Point tool, so its caret over a handle
 /// end or an anchor, the Reshape Segment cursor over a segment.
 fn alt_cursor(cx: &ToolContext, p: Point) -> Cursor {
-    let point = cx.point_tol();
-    if hit_handle_over(cx, p, point, || shown_anchor_owners(cx)).is_some() || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some()
-    {
-        Cursor::AnchorPoint
-    } else {
-        Cursor::ReshapeSegment
-    }
+    crate::draw2::AnchorTool::lent_cursor(cx, p)
 }
 
 /// Preview the outgoing handle of anchor `ai` of subpath `si` at `h`, the incoming one left alone.
@@ -528,7 +522,7 @@ impl Tool for PenTool {
             return t.overlays(cx);
         }
         // Pen + Alt and Auto Add/Delete edit selected text paths and area frames.
-        let mut o = crate::direct::type_path_overlays(cx);
+        let mut o = crate::direct::type_path_overlays(cx, true);
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.drag.is_none()
             && self.handle.is_none()

@@ -474,7 +474,7 @@ pub(crate) fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId
     anchor_in(cx, candidate_paths(cx), p, tol)
 }
 
-/// [`hit_anchor`] on the [`anchor_owners`], selected text frames and text paths included.
+/// [`hit_anchor`] on the [`anchor_owners`], selected text on a path outside perspective included.
 pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     anchor_in(cx, anchor_owners(cx), p, tol)
 }
@@ -503,7 +503,7 @@ pub(crate) fn hit_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeI
     segment_in(cx, candidate_paths(cx), p, tol)
 }
 
-/// [`hit_segment`] on the [`anchor_owners`], selected text frames and text paths included.
+/// [`hit_segment`] on the [`anchor_owners`], selected text on a path outside perspective included.
 pub(crate) fn hit_owner_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
     segment_in(cx, anchor_owners(cx), p, tol)
 }

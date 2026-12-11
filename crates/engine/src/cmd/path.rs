@@ -1027,6 +1027,7 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 if !t.move_area_anchors(&[(si, ai)], pos - anchor.p) {
                     return Err(EngineError::Other("the area text frame could not be reshaped".into()));
                 }
+                super::typecmd::refresh_bounds(t);
                 let within = t
                     .area_frame()
                     .and_then(|path| path.bounds())
@@ -1034,7 +1035,6 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 if !within {
                     return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
                 }
-                super::typecmd::refresh_bounds(t);
                 if let Some(sources) = &selected_sources {
                     let refs = vectorcraft_doc::LiveCorners::of(n)
                         .map(|live| {
@@ -2807,15 +2807,28 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 if let vectorcraft_doc::TextKind::Area { frame } = &text.kind {
                     let (mut frame, mut corners) = (frame.clone(), text.frame_corners.clone());
                     let idx = vectorcraft_doc::insert_corner_anchor(&mut frame, &mut corners, si, seg, t);
-                    if idx.is_some() {
-                        let transformed = frame.transformed(text.xf);
-                        let within = transformed.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
+                    let mut idx = idx;
+                    if let Some(inserted) = idx {
+                        let source =
+                            vectorcraft_doc::LiveCorners::new(&frame, corners.as_deref()).and_then(|lc| lc.sources().get(si)?.get(inserted).copied());
+                        text.kind = vectorcraft_doc::TextKind::Area { frame };
+                        text.frame_corners = corners;
+                        text.close_area_frame();
+                        if let (Some(source), vectorcraft_doc::TextKind::Area { frame }) = (source, &text.kind) {
+                            idx = vectorcraft_doc::LiveCorners::new(frame, text.frame_corners.as_deref())
+                                .and_then(|lc| lc.sources().get(si)?.iter().position(|k| *k == source));
+                        }
+                        if idx.is_none() {
+                            return Err(EngineError::Other("the inserted text frame anchor could not be retained".into()));
+                        }
+                        super::typecmd::refresh_bounds(text);
+                        let within = text
+                            .area_frame()
+                            .and_then(|frame| frame.bounds())
+                            .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD));
                         if !within {
                             return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
                         }
-                        text.kind = vectorcraft_doc::TextKind::Area { frame };
-                        text.frame_corners = corners;
-                        super::typecmd::refresh_bounds(text);
                     }
                     idx
                 } else {

@@ -159,6 +159,7 @@ pub struct AnchorTool {
     measure: Option<(Point, f64, f64)>,
     /// While Space is held during a convert/handle drag, the shape gesture to return to.
     space_resume: Option<SpaceResume>,
+    translated_anchor: Option<Point>,
     /// Lent by the Pen for its Alt gestures: Alt-dragging a handle moves it independently, as
     /// without Alt, instead of linking it with the opposite handle.
     lent: bool,
@@ -181,6 +182,7 @@ impl AnchorTool {
             scissors_hover: None,
             measure: None,
             space_resume: None,
+            translated_anchor: None,
             lent: false,
         }
     }
@@ -268,6 +270,10 @@ impl AnchorTool {
     /// that handle.
     pub(crate) fn lent_by_pen() -> Self {
         Self { lent: true, ..Self::new("anchorPoint") }
+    }
+
+    pub(crate) fn lent_cursor(cx: &ToolContext, p: Point) -> Cursor {
+        press_cursor_for(cx, p, true)
     }
 
     /// The handle-drag params: Alt held on the chosen Anchor Point tool links the handle with the
@@ -423,13 +429,13 @@ impl AnchorTool {
         }
     }
 
-    fn space_move_from(cx: &ToolContext, st: State, p: Point, began: bool) -> (State, Option<SpaceResume>) {
+    fn space_move_from(cx: &ToolContext, st: State, p: Point, began: bool, at: Option<Point>) -> (State, Option<SpaceResume>) {
         match st {
             State::Convert { id, si, ai, .. } => match Self::anchor_pos(cx, id, si, ai) {
                 Some(from) => (State::Move { id, si, ai, from, start: p, began }, Some(SpaceResume::Convert { id, si, ai })),
                 None => (st, None),
             },
-            State::Handle { id, si, ai, out, .. } => match Self::anchor_pos(cx, id, si, ai) {
+            State::Handle { id, si, ai, out, .. } => match at.or_else(|| Self::anchor_pos(cx, id, si, ai)) {
                 Some(from) => (State::Move { id, si, ai, from, start: p, began }, Some(SpaceResume::Handle { id, si, ai, out })),
                 None => (st, None),
             },
@@ -463,6 +469,34 @@ impl AnchorTool {
             SpaceResume::Handle { id, si, ai, out } => State::Handle { id, si, ai, out, start: p, began },
             SpaceResume::SpineConvert { id, ai } => State::SpineConvert { id, ai, start: p, began },
             SpaceResume::SpineHandle { id, ai, out } => State::SpineHandle { id, ai, out, start: p, began },
+        }
+    }
+
+    /// Switch between shaping a handle and translating its anchor while Space is held.
+    fn follow_space(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point) {
+        if ev.mods.space {
+            if self.space_resume.is_none()
+                && matches!(self.state, State::Convert { .. } | State::Handle { .. } | State::SpineConvert { .. } | State::SpineHandle { .. })
+            {
+                let was_began = match self.state {
+                    State::Convert { began, .. }
+                    | State::Handle { began, .. }
+                    | State::SpineConvert { began, .. }
+                    | State::SpineHandle { began, .. } => began,
+                    _ => false,
+                };
+                let (st, resume) = Self::space_move_from(cx, self.state, p, was_began, self.translated_anchor);
+                if let Some(r) = resume {
+                    self.state = st;
+                    self.space_resume = Some(r);
+                }
+            }
+        } else if let Some(resume) = self.space_resume.take() {
+            let was_began = matches!(self.state, State::Move { began: true, .. } | State::SpineMove { began: true, .. });
+            if matches!(resume, SpaceResume::Handle { .. }) {
+                self.snap = HandleSnap::default();
+            }
+            self.state = Self::resume_shape(p, resume, was_began);
         }
     }
 
@@ -512,6 +546,7 @@ impl Tool for AnchorTool {
         self.guides.clear();
         self.measure = None;
         self.space_resume = None;
+        self.translated_anchor = None;
         if began { vec![Action::Cancel] } else { vec![] }
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -548,6 +583,7 @@ impl Tool for AnchorTool {
             ("scissors", PointerKind::Down) => self.scissors_press(cx, ev),
             ("anchorPoint", PointerKind::Down) => {
                 self.space_resume = None;
+                self.translated_anchor = None;
                 self.state = Self::press_target(cx, p, self.lent);
                 if ev.mods.shift {
                     self.state = Self::moving(cx, self.state);
@@ -592,27 +628,7 @@ impl Tool for AnchorTool {
                         *began = true;
                     }
                 }
-                if ev.mods.space {
-                    if self.space_resume.is_none()
-                        && matches!(self.state, State::Convert { .. } | State::Handle { .. } | State::SpineConvert { .. } | State::SpineHandle { .. })
-                    {
-                        let was_began = match self.state {
-                            State::Convert { began, .. }
-                            | State::Handle { began, .. }
-                            | State::SpineConvert { began, .. }
-                            | State::SpineHandle { began, .. } => began,
-                            _ => false,
-                        };
-                        let (st, resume) = Self::space_move_from(cx, self.state, p, was_began);
-                        if let Some(r) = resume {
-                            self.state = st;
-                            self.space_resume = Some(r);
-                        }
-                    }
-                } else if let Some(resume) = self.space_resume.take() {
-                    let was_began = matches!(self.state, State::Move { began: true, .. } | State::SpineMove { began: true, .. });
-                    self.state = Self::resume_shape(p, resume, was_began);
-                }
+                self.follow_space(cx, ev, p);
                 let preview = match self.state {
                     State::Idle => return out,
                     State::Convert { id, si, ai, .. } => {
@@ -628,6 +644,9 @@ impl Tool for AnchorTool {
                         let d = Self::move_delta(cx, start, p, ev.mods.shift);
                         self.measure = Some((p, d.x, d.y));
                         let q = from + d;
+                        if matches!(self.space_resume, Some(SpaceResume::Handle { .. })) {
+                            self.translated_anchor = Some(q);
+                        }
                         Action::Preview("path.moveAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai, "x": q.x, "y": q.y}))
                     }
                     State::SpineMove { id, ai, from, start, .. } => {
@@ -668,15 +687,14 @@ impl Tool for AnchorTool {
                         )
                     }
                     State::Handle { id, si, ai, out, .. } => {
-                        let (q, guides) = self.snap.snap(cx, (id, si, ai), p, ev.mods.shift);
+                        let (q, guides) = self.snap.snap_at(cx, (id, si, ai), p, ev.mods.shift, self.translated_anchor);
                         self.guides = guides;
-                        Action::Preview(
-                            "path.setHandle".into(),
-                            self.handle_mode(
-                                json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" }, "x": q.x, "y": q.y}),
-                                ev.mods.alt,
-                            ),
-                        )
+                        let mut params =
+                            json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" }, "x": q.x, "y": q.y});
+                        if let Some(at) = self.translated_anchor {
+                            params["at"] = json!([at.x, at.y]);
+                        }
+                        Action::Preview("path.setHandle".into(), self.handle_mode(params, ev.mods.alt))
                     }
                     State::Reshape { id, seg, t, start, spine: true, .. } => Action::Preview(
                         "object.blend.spine.reshapeSegment".into(),
@@ -694,6 +712,7 @@ impl Tool for AnchorTool {
                 self.guides.clear();
                 self.measure = None;
                 self.space_resume = None;
+                self.translated_anchor = None;
                 let st = std::mem::replace(&mut self.state, State::Idle);
                 match st {
                     State::Convert { began: true, .. }
@@ -784,7 +803,7 @@ impl Tool for AnchorTool {
         let mut out = if self.id == "anchorPoint" { Self::spine_overlays(cx) } else { vec![] };
         if self.id != "scissors" {
             // These tools edit selected type on a path's path, whose anchors the canvas leaves out.
-            out.extend(crate::direct::type_path_overlays(cx));
+            out.extend(crate::direct::type_path_overlays(cx, self.lent));
         }
         if matches!(self.state, State::Handle { .. }) {
             out.extend(self.guides.iter().cloned());
@@ -835,7 +854,11 @@ impl Tool for AnchorTool {
 /// segment (a path's or a selected blend's spine's), else its caret. Handles and anchors win
 /// over the segments through them, as the press has it.
 pub(crate) fn press_cursor(cx: &ToolContext, p: Point) -> Cursor {
-    if matches!(AnchorTool::press_target(cx, p, false), State::Reshape { .. }) { Cursor::ReshapeSegment } else { Cursor::AnchorPoint }
+    press_cursor_for(cx, p, false)
+}
+
+pub(crate) fn press_cursor_for(cx: &ToolContext, p: Point, lent: bool) -> Cursor {
+    if matches!(AnchorTool::press_target(cx, p, lent), State::Reshape { .. }) { Cursor::ReshapeSegment } else { Cursor::AnchorPoint }
 }
 
 #[cfg(test)]

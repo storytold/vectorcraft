@@ -2,7 +2,7 @@
 //! and the text reflows at its size; Direct Selection reshapes the frame by a corner or an edge.
 //! Point type still scales. The type widget converts point type to area type and back.
 
-use craft_geom::{Affine, Point, Rect};
+use craft_geom::{Affine, ParamCurve, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextKind, TextObject};
 use vectorcraft_text::TextLayout;
@@ -651,6 +651,10 @@ fn text_frame_radius_can_target_one_corner_and_be_removed() {
     s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 25})).unwrap();
     let rounded = text(&s, id);
     assert!(rounded.frame_corners.is_some());
+    let frame = rounded.area_frame().unwrap();
+    let lc = vectorcraft_doc::LiveCorners::new(&frame, rounded.frame_corners.as_deref()).unwrap();
+    assert_eq!(lc.radius(0), 25.0);
+    assert!((1..4).all(|corner| lc.radius(corner) == 0.0));
     s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 0})).unwrap();
     assert_eq!(text(&s, id).area_frame().unwrap().anchor_count(), 4);
 }
@@ -782,7 +786,7 @@ fn setting_rounded_area_handle_keeps_requested_anchor_kind_and_other_corners() {
     assert!(drawn.subpaths[0].anchors[ai].has_in() && drawn.subpaths[0].anchors[ai].has_out());
     assert_eq!(drawn.subpaths[0].anchors[ai].kind, craft_geom::AnchorKind::Smooth);
     let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
-    assert_eq!(live.base.anchor_count(), 4);
+    assert_eq!(live.base.anchor_count(), 5);
     assert!((1..4).all(|i| live.radius(i) > 0.0));
 }
 
@@ -1246,11 +1250,14 @@ fn generic_frame_conversion_remaps_selected_sources() {
     let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
     s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 4]], "mode": "set"})).unwrap();
+    let old_live = vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    let vertex = old_live.base.anchors().nth(old_live.sources()[0][4]).unwrap().2.p;
     s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 1, "to": "corner"})).unwrap();
     let st = s.doc().unwrap();
     let lc = vectorcraft_doc::LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
     let sources: std::collections::BTreeSet<_> = st.selection.partial(id).unwrap().iter().map(|(si, ai)| lc.sources()[*si][*ai]).collect();
-    assert_eq!(sources, [2].into_iter().collect());
+    let source = lc.base.anchors().position(|(_, _, a)| near(a.p, vertex)).unwrap();
+    assert_eq!(sources, [source].into_iter().collect());
 }
 
 #[test]
@@ -1275,28 +1282,45 @@ fn relative_frame_width_resize_keeps_height_and_fractions() {
 
 #[test]
 fn generic_frame_edit_checks_autoheight_after_fitting_in_document_space() {
-    for (y, removal) in [(40.0, false), (crate::MAX_COORD - 15.0, false), (40.0, true), (crate::MAX_COORD - 15.0, true)] {
+    for (y, mode) in [
+        (40.0, 0),
+        (crate::MAX_COORD - 15.0, 0),
+        (40.0, 1),
+        (crate::MAX_COORD - 15.0, 1),
+        (40.0, 2),
+        (crate::MAX_COORD - 15.0, 2),
+        (40.0, 3),
+        (crate::MAX_COORD - 15.0, 3),
+    ] {
         let mut s = session();
-        let d = if removal { "M0 0 L30 5 L60 0 L60 10 L0 10" } else { "M0 0 C0 5 60 0 60 0 L60 10 L0 10 Z" };
+        let d = match mode {
+            1 => "M0 0 L30 5 L60 0 L60 10 L0 10",
+            2 | 3 => "M0 0 L100 0 L90 5 L100 10 L0 10 Z",
+            _ => "M0 0 C0 5 60 0 60 0 L60 10 L0 10 Z",
+        };
         let path = s.execute("path.create", &json!({"d": d})).unwrap();
         let made =
             s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "size": 12, "fit": "autoHeight"})).unwrap();
         let id = id_of(&made);
-        if removal {
+        if mode == 1 {
             s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [1], "radius": 0, "kind": "chamfer"})).unwrap();
         }
         s.execute("object.transform", &json!({"ids": [id.0], "matrix": [1, 0, 0, 1, 40, y]})).unwrap();
         sel(&mut s, &[]);
         let before = s.doc().unwrap().doc.clone();
         let history = undo_len(&s);
-        let result = if removal {
+        let result = if mode == 1 {
             s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 1}))
+        } else if mode == 2 {
+            s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 2, "x": 140, "y": y + 5.0}))
+        } else if mode == 3 {
+            s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 2]], "dx": 10, "dy": 0}))
         } else {
             s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 0, "to": "corner"}))
         };
         if y > crate::MAX_COORD / 2.0 {
             let error = result.unwrap_err();
-            assert!(error.to_string().contains("within the canvas"), "{error}");
+            assert!(error.to_string().contains("canvas"), "{error}");
             assert_eq!(s.doc().unwrap().doc, before);
             assert_eq!(undo_len(&s), history);
         } else {
@@ -1311,7 +1335,7 @@ fn generic_frame_edit_checks_autoheight_after_fitting_in_document_space() {
 }
 
 #[test]
-fn generic_frame_conversion_checks_rebuilt_unselected_bounds() {
+fn generic_frame_conversion_keeps_the_drawn_endpoint_inside_the_canvas() {
     let mut s = session();
     let path = s.execute("path.create", &json!({"d": "M3999900 0 L3999700 100 L3999700 -100 Z"})).unwrap();
     let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": "Text"})).unwrap();
@@ -1323,10 +1347,16 @@ fn generic_frame_conversion_checks_rebuilt_unselected_bounds() {
     s.execute("select.set", &json!({"ids": []})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let history = undo_len(&s);
-    let error = s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 0, "to": "corner"})).unwrap_err();
-    assert!(error.to_string().contains("within the canvas"), "{error}");
+    let expected = text(&s, id).area_frame().unwrap();
+    s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 0, "to": "corner"})).unwrap();
+    let actual = text(&s, id).area_frame().unwrap();
+    assert_eq!(actual.anchor_count(), expected.anchor_count());
+    assert!(actual.anchors().zip(expected.anchors()).all(|((_, _, a), (_, _, b))| near(a.p, b.p)));
+    let bounds = actual.bounds().unwrap();
+    assert!([bounds.x0, bounds.y0, bounds.x1, bounds.y1].into_iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD));
+    assert_eq!(undo_len(&s), history + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc, before);
-    assert_eq!(undo_len(&s), history);
 }
 
 fn tool_frame_sources(s: &Session, id: NodeId) -> std::collections::BTreeSet<usize> {
@@ -1334,6 +1364,79 @@ fn tool_frame_sources(s: &Session, id: NodeId) -> std::collections::BTreeSet<usi
     let picks = s.frame_corner_picks();
     let refs = &picks.iter().find(|(picked_id, _)| *picked_id == id).unwrap().1;
     refs.iter().map(|(si, ai)| lc.sources()[*si][*ai]).collect()
+}
+
+#[test]
+fn a_single_cut_endpoint_stays_picked_through_nudges_drags_and_cancellation() {
+    for real_time in [false, true] {
+        let mut s = session();
+        s.prefs.real_time_drawing = real_time;
+        s.prefs.show_handles_multiple_anchors = false;
+        let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+        s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+        let at = text(&s, id).area_frame().unwrap().subpaths[0].anchors[2].p;
+        drag(&mut s, "directSelection", at, at);
+        let picked = s.frame_corner_picks();
+        assert_eq!(picked, vec![(id, vec![(0, 2)])]);
+        s.tool_key(ToolKey::Right, Mods::default(), ViewInfo::default()).unwrap();
+        assert_eq!(s.frame_corner_picks(), picked);
+        let at = text(&s, id).area_frame().unwrap().subpaths[0].anchors[2].p;
+        drag(&mut s, "directSelection", at, at + craft_geom::Vec2::new(8.0, 5.0));
+        assert_eq!(s.frame_corner_picks(), picked);
+        let before = text(&s, id);
+        let at = before.area_frame().unwrap().subpaths[0].anchors[2].p;
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), ViewInfo::default()).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, at.x + 8.0, at.y + 5.0), ViewInfo::default()).unwrap();
+        s.tool_key(ToolKey::Escape, Mods::default(), ViewInfo::default()).unwrap();
+        assert_eq!(s.frame_corner_picks(), picked);
+        assert_eq!(text(&s, id), before);
+    }
+}
+
+#[test]
+fn insertion_closes_live_area_contours_and_retains_the_inserted_anchor() {
+    for radius in [0.0, 10.0] {
+        let mut s = session();
+        let path = s.execute("path.create", &json!({"d": "M40 40 L200 40 L200 140 L40 140"})).unwrap();
+        let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "fit": "none"})).unwrap();
+        let id = id_of(&made);
+        s.execute("object.setLiveShape", &json!({"id": id.0, "radius": radius, "kind": "chamfer"})).unwrap();
+        let before = text(&s, id);
+        let old_path = before.area_frame().unwrap();
+        assert!(!old_path.subpaths[0].closed);
+        let at = old_path.subpaths[0].segment(0).eval(0.5);
+        let response = s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0, "t": 0.5})).unwrap();
+        let after = text(&s, id);
+        let path = after.area_frame().unwrap();
+        assert!(path.subpaths.iter().all(|sp| sp.closed));
+        let index = response["anchor"].as_u64().unwrap() as usize;
+        assert!(near(path.subpaths[0].anchors[index].p, at));
+        let lc = vectorcraft_doc::LiveCorners::new(&path, after.frame_corners.as_deref()).unwrap();
+        assert!((0..lc.base.anchor_count()).any(|i| lc.kind(i) == craft_geom::shapes::CornerKind::Chamfer));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s, id), before);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(text(&s, id), after);
+    }
+}
+
+#[test]
+fn corner_edits_skip_perspective_text_frames_even_in_a_mixed_selection() {
+    let mut s = session();
+    let projected = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    let plain = area(&mut s, 300.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("perspective.attach", &json!({"ids": [projected.0], "plane": "right"})).unwrap();
+    let before = s.doc().unwrap().doc.node(projected).unwrap().clone();
+    let history = undo_len(&s);
+    s.execute("object.setLiveShape", &json!({"id": projected.0, "radius": 20})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(projected), Some(&before));
+    assert_eq!(undo_len(&s), history);
+    s.execute("object.setLiveShape", &json!({"ids": [projected.0, plain.0], "radius": 20})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(projected), Some(&before));
+    assert!(text(&s, plain).frame_corners.is_some());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(projected), Some(&before));
+    assert!(text(&s, plain).frame_corners.is_none());
 }
 
 #[test]

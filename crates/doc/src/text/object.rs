@@ -609,7 +609,7 @@ impl TextObject {
                 let opposite = anchor.p - (pos - anchor.p);
                 if out { anchor.h_in = opposite } else { anchor.h_out = opposite }
             }
-            return self.replace_anchor_path(&next, mapping, true);
+            return self.replace_anchor_path(&next, mapping);
         }
         false
     }
@@ -664,10 +664,10 @@ impl TextObject {
     /// Replace an anchor path, also returning each new drawn anchor's original live-corner
     /// source when the edit materializes or recuts corners. Callers use this to preserve picks.
     pub fn set_anchor_path_with_mapping(&mut self, path: &PathData, mapping: &mut Option<Vec<Vec<usize>>>) -> bool {
-        self.replace_anchor_path(path, mapping, false)
+        self.replace_anchor_path(path, mapping)
     }
 
-    fn replace_anchor_path(&mut self, path: &PathData, mapping: &mut Option<Vec<Vec<usize>>>, materialize_retracted: bool) -> bool {
+    fn replace_anchor_path(&mut self, path: &PathData, mapping: &mut Option<Vec<Vec<usize>>>) -> bool {
         *mapping = None;
         if let TextKind::Area { frame } = &self.kind
             && let Some(live) = &self.frame_corners
@@ -699,18 +699,10 @@ impl TextObject {
                 }
                 let mut origins: Vec<_> = (0..base.anchor_count()).collect();
                 let mut expand = std::collections::BTreeSet::new();
-                let mut changed_sources = std::collections::BTreeSet::new();
                 for (si, (old, new)) in before_in_document.subpaths.iter().zip(&path.subpaths).enumerate() {
                     for (ai, (a, b)) in old.anchors.iter().zip(&new.anchors).enumerate() {
                         if a != b {
-                            let source = sources[si][ai];
-                            let retracts = b.kind == craft_geom::AnchorKind::Corner && b.h_in == b.p && b.h_out == b.p;
-                            if !changed_sources.insert(source)
-                                || a.p != b.p
-                                || ((materialize_retracted || !retracts) && (a.h_in != b.h_in || a.h_out != b.h_out))
-                            {
-                                expand.insert(source);
-                            }
+                            expand.insert(sources[si][ai]);
                         }
                     }
                 }
@@ -802,18 +794,15 @@ impl TextObject {
                             && new.h_in == new.p
                             && new.h_out == new.p
                             && (new.h_in != old.h_in || new.h_out != old.h_out);
-                        // A handle or position edit targets the drawn anchor, not its original
-                        // uncut vertex. A kind-only conversion still targets that original vertex.
-                        if new.p != old.p || ((!retracts_handles) && (new.h_in != old.h_in || new.h_out != old.h_out)) {
-                            moved.p = new.p;
-                        }
+                        // Every edit targets the drawn endpoint, including a retraction.
+                        moved.p = new.p;
                         if retracts_handles {
                             moved.retract();
-                        } else if new.h_in != old.h_in {
+                        } else if new.h_in != old.h_in || new.p != old.p {
                             moved.h_in = new.h_in;
                             edited_handles.push(((bsi, bai), false, new.h_in));
                         }
-                        if !retracts_handles && new.h_out != old.h_out {
+                        if !retracts_handles && (new.h_out != old.h_out || new.p != old.p) {
                             moved.h_out = new.h_out;
                             edited_handles.push(((bsi, bai), true, new.h_out));
                         }
@@ -908,6 +897,51 @@ impl TextObject {
             p.keep_spacing_in_range();
         }
     }
+
+    /// Close every area contour, recutting its live base when present. Path text stays open.
+    pub fn close_area_frame(&mut self) {
+        let TextKind::Area { frame } = &mut self.kind else { return };
+        if let Some(live) = self.frame_corners.as_deref_mut() {
+            if let crate::LiveShape::Path { base, .. } = live {
+                for sp in &mut base.subpaths {
+                    sp.closed = true;
+                }
+            }
+            *frame = live.to_path();
+        } else {
+            for sp in &mut frame.subpaths {
+                sp.closed = true;
+            }
+        }
+    }
+
+    /// A file's drawn frame is authoritative. Keep editable metadata only when it draws that frame.
+    pub fn discard_inconsistent_frame_corners(&mut self) {
+        let Some(live) = self.frame_corners.as_deref() else { return };
+        let matching = if let TextKind::Area { frame } = &self.kind {
+            let generated = live.to_path();
+            let near = |a: Point, b: Point| {
+                [a.x, a.y]
+                    .into_iter()
+                    .zip([b.x, b.y])
+                    .all(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0))
+            };
+            frame.subpaths.len() == generated.subpaths.len()
+                && frame.subpaths.iter().zip(&generated.subpaths).all(|(a, b)| {
+                    a.closed == b.closed
+                        && a.anchors.len() == b.anchors.len()
+                        && a.anchors
+                            .iter()
+                            .zip(&b.anchors)
+                            .all(|(a, b)| a.kind == b.kind && near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out))
+                })
+        } else {
+            false
+        };
+        if !matching {
+            self.frame_corners = None;
+        }
+    }
 }
 
 /// Keep a handle edit on a formerly cut anchor at the same drawn position when a neighboring
@@ -998,6 +1032,7 @@ impl crate::Document {
     pub fn keep_type_values_in_range(&mut self) {
         let mut fix = |n: &mut crate::Node| {
             if let crate::NodeKind::Text(t) = &mut n.kind {
+                t.discard_inconsistent_frame_corners();
                 t.keep_type_values_in_range();
             }
         };

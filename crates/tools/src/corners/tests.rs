@@ -56,6 +56,48 @@ fn selected(id: NodeId) -> Selection {
     s
 }
 
+#[test]
+fn shift_clicking_a_partly_picked_cut_toggles_the_whole_corner_off() {
+    let (d, id) = live_area_with_relative_corners();
+    let s = selected(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let frames = vec![(id, vec![(0, 2)])];
+    let widgets = CornerWidgets::for_tool(&c, true).unwrap().with_frame_picks(&d, &frames);
+    let at = widgets.paths[0].widgets.iter().find(|w| w.corner.index == 1).unwrap().at;
+    let drag = CornerDrag::hit_frames(
+        &c,
+        &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(Mods { shift: true, ..Mods::default() }),
+        true,
+        &frames,
+    )
+    .unwrap();
+    assert!(drag.participating_frame_anchors(&d).iter().find(|(picked, _)| *picked == id).unwrap().1.is_empty());
+}
+
+#[test]
+fn clicking_a_picked_frame_corner_keeps_a_partial_multi_frame_selection() {
+    let (mut d, a) = live_area_with_relative_corners();
+    let b = d.alloc_id();
+    let mut other = d.node(a).unwrap().clone();
+    other.id = b;
+    if let NodeKind::Text(t) = &mut other.kind {
+        t.xf = Affine::translate((250.0, 0.0)) * t.xf;
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, other).unwrap();
+    let mut s = selected(a);
+    s.add(b);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let frames = vec![(a, (0..8).map(|i| (0, i)).collect()), (b, vec![(0, 0)])];
+    let widgets = CornerWidgets::for_tool(&c, true).unwrap().with_frame_picks(&d, &frames);
+    let at = widgets.paths.iter().find(|path| path.id == a).unwrap().widgets[0].at;
+    let drag = CornerDrag::hit_frames(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y), true, &frames).unwrap();
+    assert!(drag.frame_set_selection().is_none());
+    assert_eq!(drag.participating_frame_anchors(&d), frames);
+}
+
 fn pts(w: &CornerWidgets) -> Vec<Point> {
     w.visible().collect()
 }

@@ -842,13 +842,22 @@ fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usi
             }
             NodeKind::Path { guide: true, .. } => {}
             _ => {
-                let Some(path) = n.anchor_path() else { continue };
+                let (path, xf) = match &n.kind {
+                    NodeKind::Path { path, .. } => (path, craft_geom::Affine::IDENTITY),
+                    NodeKind::Text(t) if n.extras().perspective.is_none() => match &t.kind {
+                        vectorcraft_doc::TextKind::Area { frame } => (frame, t.xf),
+                        vectorcraft_doc::TextKind::OnPath { path, .. } => (path, t.xf),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
                 for sp in &path.subpaths {
                     for a in sp.anchors.iter().take(*budget) {
                         *budget -= 1;
-                        let d = a.p.distance(p);
+                        let at = xf * a.p;
+                        let d = at.distance(p);
                         if d <= reach && best.is_none_or(|b| d < b.distance(p)) {
-                            best = Some(a.p);
+                            best = Some(at);
                         }
                     }
                 }
