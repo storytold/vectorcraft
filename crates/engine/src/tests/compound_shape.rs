@@ -18,7 +18,7 @@ fn node(s: &Session, id: NodeId) -> Node {
 }
 
 fn area(path: &craft_geom::PathData) -> f64 {
-    vectorcraft_pathops::area(path, craft_geom::FillRule::NonZero).abs()
+    craft_pathops::area(path, craft_geom::FillRule::NonZero).abs()
 }
 
 /// The area a path or compound path fills.

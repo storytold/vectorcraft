@@ -299,6 +299,12 @@ was the last release with both an x86 MSI and portable ZIP.
 
 Installers and executables are code-signed.
 
+The installer registers a thumbnail handler, so Explorer shows a preview of `.vectorcraft`,
+`.drawcraft` and `.vctemplate` files. In the portable folder, run
+`regsvr32 vectorcraft_thumbnail_handler.dll` to register it for your account (no administrator
+rights needed) and `regsvr32 /u vectorcraft_thumbnail_handler.dll` to remove it. Both use the same
+registration, so register the portable copy only when the installer's copy is not installed.
+
 ### macOS
 
 | Build | File | Notes |
