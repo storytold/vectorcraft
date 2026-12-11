@@ -12340,6 +12340,12 @@ starts with one empty layer. The grid comes from Preferences › Guides & Grid, 
 preset's color mode differs from the profile's, the profile's colors are converted as `file.documentColorMode`
 converts them.
 
+The shipped Film & Video profile starts its documents with View › Show Transparency Grid on
+(`view.transparencyGrid`), as the profile that has transparency grid options
+([reference guide, page 68](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=68)).
+The other shipped profiles, and a document made with `profile: null`, start with it off. An edited profile's own
+setting applies to its documents.
+
 A profile also sets the default fill and stroke of its documents (VectorCraft's own rule). When the profile's Default
 Graphic Style differs from the shipped one (white fill, 1 pt black stroke, with the shipped colors converted to the
 document's color mode), `file.new` resets new art to that style's fills, strokes and effects, at full opacity and not
