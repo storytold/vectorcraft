@@ -10391,6 +10391,37 @@ fn image_trace_presets_import_checks_the_whole_file_first() {
     assert_eq!(s.trace_presets_revision(), revision);
 }
 
+/// `names` imports only those presets of the file: with `replace`, the other saved presets of the
+/// file's names keep their settings, and the file's other presets are not added. A name the file
+/// does not hold, an empty list or a name that is not text changes nothing.
+#[test]
+fn image_trace_presets_import_names_limits_the_import() {
+    let mut s = session();
+    s.execute("imageTrace.presets.save", &json!({"name": "Poster", "params": {"noise": 40}})).unwrap();
+    s.execute("imageTrace.presets.save", &json!({"name": "Ink", "params": {"noise": 30}})).unwrap();
+    let rows = json!([{"name": "Poster", "params": {"noise": 7}}, {"name": "Ink", "params": {"noise": 8}}, {"name": "Fresh", "params": {}}]);
+    let data = json!({"format": "vctracepresets", "version": 1, "presets": rows}).to_string();
+    let r = s.execute("imageTrace.presets.import", &json!({"data": data, "replace": true, "names": [" poster "]})).unwrap();
+    assert_eq!(r, json!({"imported": [], "replaced": ["Poster"], "skipped": []}));
+    assert_eq!((s.trace_preset("Poster").unwrap().params.noise, s.trace_preset("Ink").unwrap().params.noise), (7, 30));
+    assert!(s.trace_preset("Fresh").is_none(), "a preset not named is not added");
+    let saved = s.prefs.trace_presets.clone();
+    let revision = s.trace_presets_revision();
+    for (names, why) in [
+        (json!(["Poster", "Missing"]), "no preset named `Missing`"),
+        (json!([]), "`names` is empty"),
+        (json!([3]), "must hold preset names"),
+        (json!("Poster"), "must be an array"),
+    ] {
+        let e = s.execute("imageTrace.presets.import", &json!({"data": data, "replace": true, "names": names})).unwrap_err().to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    assert_eq!(s.prefs.trace_presets, saved, "nothing changed");
+    assert_eq!(s.trace_presets_revision(), revision);
+    let r = s.execute("imageTrace.presets.import", &json!({"data": data, "names": ["Fresh", "fresh"]})).unwrap();
+    assert_eq!(r, json!({"imported": ["Fresh"], "replaced": [], "skipped": []}));
+}
+
 /// Saved tracing presets are kept with the preferences, are not a preference key, and survive
 /// resetting the preferences.
 #[test]
