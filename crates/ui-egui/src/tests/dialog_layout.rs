@@ -127,6 +127,34 @@ fn drop_shadow_rows_stand_under_their_choice() {
     assert_eq!(labels, ["Color", "Color", "Darkness", "Darkness"], "each choice, then its row");
 }
 
+/// Tiling disables Gutter together with Copies per Sheet and preserves the grid setting.
+#[test]
+fn print_gutter_follows_copies_per_sheet_and_scaling() {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), "file.print", json!({}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let ctx = h.ctx.clone();
+    for (scaling, copies_per_sheet, enabled) in [("none", None, false), ("none", Some(true), true), ("tileFull", None, false), ("none", None, true)] {
+        let dialogs = h.state_mut().dialogs().expect("the Print dialog is open");
+        dialogs.with(|host| {
+            let id = craft::automation::dialogs::dialog_id(host, &json!({"dialog": "top"})).unwrap();
+            let mut settings = vec![("scaling".into(), json!(scaling))];
+            if let Some(copies_per_sheet) = copies_per_sheet {
+                settings.push(("copiesPerSheet".into(), json!(copies_per_sheet)));
+            }
+            host.set_json_fields(&ctx, id, &settings).unwrap();
+        });
+        step(&mut h);
+        let input = h
+            .query_all_by_role(egui::accesskit::Role::SpinButton)
+            .find(|node| node.accesskit_node().label().is_some_and(|label| label.trim_end_matches(':') == "Gutter"))
+            .expect("the Gutter input");
+        assert_eq!(!input.accesskit_node().is_disabled(), enabled, "Gutter availability with {scaling} scaling");
+    }
+}
+
 /// Print's Range field stands under the Range choice, before Ignore Artboards.
 #[test]
 fn print_range_stands_under_its_choice() {

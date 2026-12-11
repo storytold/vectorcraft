@@ -296,7 +296,7 @@ the work list made from it. Deep areas have their own checklists: [UI and intera
 | 2026-10-22 | minor | PDF import: a gap between glyphs of two sizes reads as a space measured against the smaller size (#3623); mixed-size regression. Scores and hours unchanged. |
 | 2026-10-21 | minor | PDF import: letter-spaced type keeps its word spaces and gains none between letters; synthetic Tc and glyph-by-glyph regressions. Scores and hours unchanged. |
 | 2026-10-15 | minor | Image Trace retains nonzero positioned boundaries when a fixed-end returning piece has fewer than two fitted cubics. Source-generated tests check survival, winding, shared-edge reversal and Noise controls; see `image-trace-quality.md`. Scores and hours unchanged. |
-| **Feature breadth** (does each Illustrator menu item, tool, effect and format exist?) | **~96%** | measured in part: menu tree 815 of 816 items wired (99.9%; only Effect › 3D and Materials › Materials… is a stub), tools 91 of 92 (99%), vector effects 50 of 50 (100%), Photoshop-style effects 57 of 57 (100%), 3D 4 of 4 (Extrude & Bevel, Revolve, Inflate, Rotate) plus 3 of 3 Classic, no base materials or Turntable; blended by the area weights below (presence per area × weight / 105) |
+| **Feature breadth** (does each Illustrator menu item, tool, effect and format exist?) | **~96%** | measured in part: menu tree 816 of 816 items wired, including Effect › 3D and Materials › Materials…; tools 91 of 92 (99%), vector effects 50 of 50 (100%), Photoshop-style effects 57 of 57 (100%), 3D 4 of 4 (Extrude & Bevel, Revolve, Inflate, Rotate) plus 3 of 3 Classic, no base materials or Turntable; blended by the area weights below (presence per area × weight / 105) |
 | **Feature depth** (each area scored by behaviour, weighted) | **~79%** | estimated, area table below |
 | **Ready for real work, mainstream illustrator** | **~65%** (60–70%) | estimated, see [Ready for real work](#ready-for-real-work) |
 | **Ready for real work, full Illustrator** (decides the stage) | **~67%** (62–72%) | estimated: additive weighted sum over the dimensions, see [Ready for real work](#ready-for-real-work) |
@@ -3107,11 +3107,13 @@ Appearance matches the outline and the pixels, saves keep it, a file's junk para
 
 The add-on's Parametric Shape Tool (2026-10-30) draws ten kinds of shape that stay editable as numbers (rectangle,
 ellipse, polygon and star with 3 to 1,000 sides or points, ring, arrow, cross, heart, gear, speech bubble; corner radius
-limited to the middle of a side; the rectangle, ellipse, polygon, star and ring cut as a slice between a start and an
-end angle, through the center): a drag from the centre sizes and turns one, the arrow keys change its count and values
-while dragging, handles edit a selected one, a double-click places one with the last settings, and its panel edits the
-numbers (its W and H keep the point chosen in the shared reference point locator in place, and the center when anchors
-are direct-selected). A shape is a plain path
+limited to the middle of a side; the rectangle, ellipse, polygon and star cut as a slice between a start and an end
+angle that returns through the center, and the ring as a slice that returns along its hole): a drag from the centre
+sizes and turns one, the arrow keys change its count and values while dragging, handles edit a selected one, a
+double-click places one with the last settings, and its panel edits the numbers other than the slice angles (its W and
+H keep the point chosen in the shared reference point locator in place, and the center when anchors are
+direct-selected). The slice angles are set with `sliceStart` and `sliceEnd` on `addon.pathtools.shape.create` and
+`addon.pathtools.shape.set`. A shape is a plain path
 whose numbers and outline fingerprint sit in one object-data entry that SVG export
 leaves out; moving, rotating or scaling it keeps it editable, editing its anchors makes it a plain path. Convert to
 Parametric Shape recognises plain rectangles, ellipses and regular polygons. Geometry in
