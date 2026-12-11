@@ -572,10 +572,10 @@ impl Tool for WidthTool {
             },
         }
     }
-    /// Delete/Backspace remove the selected width points and Escape deselects them; with none
-    /// selected the keys do what they do with other tools (Clear deletes the selected objects, and
-    /// Escape leaves isolation mode, for one). Width points of a brushed stroke, which show no
-    /// handles, count as none selected.
+    /// Escape cancels a drag. Between drags Delete/Backspace remove the selected width points and
+    /// Escape deselects them; with none selected the keys do what they do with other tools (Clear
+    /// deletes the selected objects, and Escape leaves isolation mode, for one). Width points of a
+    /// brushed stroke, which show no handles, count as none selected.
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         matches!(key, ToolKey::Delete | ToolKey::Backspace | ToolKey::Escape)
             && self.drag.is_none()
@@ -589,7 +589,12 @@ impl Tool for WidthTool {
         vec![]
     }
     fn key(&mut self, cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
-        if key == ToolKey::Escape && self.drag.is_none() {
+        if key == ToolKey::Escape {
+            // During a drag: the stroke and the selected width points go back.
+            if self.drag.take().is_some() {
+                self.selected = self.before_press.take();
+                return vec![Action::Cancel];
+            }
             self.selected = None;
             return vec![];
         }
@@ -1040,12 +1045,29 @@ mod tests {
         // Delete then removes nothing, and Escape is the app's again.
         assert!(!t.claims_key(&c, ToolKey::Delete) && !t.claims_key(&c, ToolKey::Escape));
         assert!(t.key(&c, ToolKey::Delete, none).is_empty());
-        // During a drag the dragged point stays selected.
-        t.pointer(&c, &ev(PointerKind::Down, 200.0, 200.0, none));
-        t.pointer(&c, &ev(PointerKind::Drag, 210.0, 200.0, none));
-        assert!(!t.claims_key(&c, ToolKey::Escape));
-        t.key(&c, ToolKey::Escape, none);
-        assert!(t.selected.is_some());
+    }
+
+    /// Escape during a drag cancels it: the release keeps nothing, and the width points selected
+    /// before the press are selected again.
+    #[test]
+    fn escape_cancels_a_drag() {
+        let (d, id) = doc_three_points();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut t = WidthTool::default();
+        let none = Mods::default();
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, none));
+        t.pointer(&c, &ev(PointerKind::Up, 150.0, 200.0, none));
+        // Drags that move a point along the path and that widen the stroke.
+        for (from, to) in [((200.0, 200.0), (210.0, 200.0)), ((120.0, 201.0), (120.0, 230.0))] {
+            t.pointer(&c, &ev(PointerKind::Down, from.0, from.1, none));
+            t.pointer(&c, &ev(PointerKind::Drag, to.0, to.1, none));
+            assert!(t.busy());
+            assert_eq!(t.key(&c, ToolKey::Escape, none), vec![Action::Cancel]);
+            assert!(!t.busy());
+            assert!(t.pointer(&c, &ev(PointerKind::Up, to.0, to.1, none)).is_empty());
+            assert_eq!(t.selected_indices(&c, id), vec![1]);
+        }
     }
 
     /// A dropped press keeps the width points earlier clicks selected: a press away from the
