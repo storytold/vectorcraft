@@ -1105,8 +1105,9 @@ fn open_loaded(
     as_template: bool,
     policy_changed: bool,
 ) -> Result<Value> {
-    let Loaded { mut doc, format, warnings, restored, converted, native_pdf_compatible, svg_physical_size, editing_data, editor_copy, text_as, .. } =
-        loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let Loaded {
+        mut doc, format, warnings, restored, converted, native_pdf_compatible, svg_physical_size, editing_data, editor_copy, text_as, ..
+    } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
     // fallbacks must ask before overwriting the richer source they could not fully read. Every
     // warning of a `.cdr` drawing or a `.cmx` file names content the import left out or changed.

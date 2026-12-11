@@ -1,5 +1,5 @@
-//! SVG import units: physical lengths keep their printed size, pixels and user units map 1:1 to
-//! points, and the document's units follow the file's.
+//! SVG units: physical lengths keep their printed size. Legacy maps pixels and user units to
+//! points 1:1 for nonphysical roots; Standard uses 0.75 points per pixel. Ruler units follow the file.
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
@@ -291,5 +291,26 @@ fn every_physical_document_unit_exports_its_printed_size() {
         assert!((width - 7200.0).abs() < 0.01, "{unit:?}: {width} pt in {s}");
         let back = import(&s).unwrap();
         assert!(close_rect(back.artboards[0].rect, d.artboards[0].rect), "{unit:?}: {:?}", back.artboards[0].rect);
+    }
+}
+
+/// Explicit Document uses the same native dimensions as omission, including pixel rulers.
+#[test]
+fn explicit_document_export_units_follow_native_units() {
+    for unit in [Unit::Pixels, Unit::Points, Unit::Millimeters, Unit::Picas] {
+        let mut doc = Document::new(72.0, 36.0);
+        doc.units = unit;
+        let opts: ExportOptions = serde_json::from_value(serde_json::json!({"units": "document"})).unwrap();
+        let svg = export(&doc, &opts);
+        assert_eq!(svg, export(&doc, &ExportOptions::default()));
+        let back = import(&svg).unwrap();
+        assert!(close_rect(back.artboards[0].rect, doc.artboards[0].rect), "{unit:?}: {svg}");
+        let opts: ExportOptions = serde_json::from_value(serde_json::json!({"units": "document", "responsive": true})).unwrap();
+        let svg = export(&doc, &opts);
+        let root = svg.split_once("<svg ").unwrap().1.split_once('>').unwrap().0;
+        assert!(!root.contains("width=") && !root.contains("height="), "{root}");
+    }
+    for invalid in [serde_json::Value::Null, serde_json::json!(false), serde_json::json!("invalid")] {
+        assert!(serde_json::from_value::<ExportOptions>(serde_json::json!({"units": invalid})).is_err());
     }
 }

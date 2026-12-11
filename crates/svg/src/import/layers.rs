@@ -60,8 +60,9 @@ pub(crate) const DEFAULT_FONT_SIZE: f64 = 12.0;
 
 /// How lengths become points, from the root `<svg>`'s `width` / `height`.
 ///
-/// A pixel (and a unitless user unit) is a point, as we export, and absolute lengths keep their
-/// physical size at 72 pt per inch: `font-size="12pt"` is 12 pt, `1in` is 72 pt. A root size in
+/// With no physical root dimension, Legacy treats a pixel (and a unitless user unit) as a point.
+/// Absolute lengths keep their physical size at 72 pt per inch: `font-size="12pt"` is 12 pt,
+/// `1in` is 72 pt. A root size in
 /// absolute units (`width="210mm"`) is that physical size, and its user units are CSS pixels of it
 /// (96 per inch, 0.75 pt each), so a drawing without a `viewBox` keeps its proportions. With one
 /// side absolute and the other not (`width="96pt" height="96"`), both are: the unitless side is

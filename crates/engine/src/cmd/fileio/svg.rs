@@ -59,7 +59,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "units",
         ty: "string",
         default: "null",
-        description: "override the document unit for width and height: px (bare numbers, one per point) | pt | mm | cm | in; omit to follow the document unit, not null (the viewBox stays in points; not with responsive)",
+        description: "override the document unit for width and height: document (follow the document unit) | px (bare numbers, one per point) | pt | mm | cm | in; omit to follow the document on export or use the save default, not null (the viewBox stays in points; not with responsive)",
     },
     FormatOption {
         name: "preserveEditing",

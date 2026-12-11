@@ -31,6 +31,18 @@ fn svg_open_sizing_prefers_the_command_then_the_file_handling_setting() {
     session.execute("prefs.set", &json!({"key": "svgImportStandardSizing", "value": true})).unwrap();
     assert_eq!(open(&mut session, None), 72.0);
     assert_eq!(open(&mut session, Some("legacy")), 96.0);
+    let tabs = session.docs.len();
+    for invalid in [json!("invalid"), json!(true)] {
+        let mut params = options(None);
+        params["svgSizing"] = invalid;
+        assert!(session.execute("document.open", &params).is_err());
+        assert_eq!(session.docs.len(), tabs);
+        assert_eq!(session.doc().unwrap().doc.artboards[0].rect.width(), 96.0);
+    }
+    for params in [json!(null), json!({"svgSizing": null})] {
+        super::open_bytes_with(&mut session, "sizing.svg", source, None, &params).unwrap();
+        assert_eq!(session.doc().unwrap().doc.artboards[0].rect.width(), 72.0);
+    }
 }
 
 #[test]
@@ -260,6 +272,7 @@ fn restored_svg_root_sizing_survives_reopen_save_and_revert() {
                             .unwrap();
                             assert_eq!(external.artboards[0].rect, rect, "physical={physical}, {command}, pathless={pathless}");
                             if !pathless && command != "file.saveCopy" {
+                                session.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
                                 session.execute("file.revert", &json!({})).unwrap();
                             }
                         }
@@ -291,6 +304,48 @@ fn damaged_svg_editing_data_does_not_set_restored_root_sizing() {
     assert!(!st.svg_open_restored && !st.svg_open_physical);
     assert_eq!(st.doc.units, vectorcraft_doc::Unit::Pixels);
     assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("editing"))));
+}
+
+/// Explicit Document sizing must survive remembered point defaults and all option forms.
+#[test]
+fn standard_svg_explicit_document_units_override_physical_defaults() {
+    let folder = Folder::new("explicit-document-sizing");
+    let source = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+    for command in ["document.save", "file.saveAs", "file.saveCopy"] {
+        for option_form in ["svg", "options", "flat"] {
+            let mut session = Session::new();
+            session
+                .execute(
+                    "document.open",
+                    &json!({"name": "source.svg", "dataBase64": vectorcraft_format::base64_encode(source), "svgSizing": "standard"}),
+                )
+                .unwrap();
+            let rect = session.doc().unwrap().doc.artboards[0].rect;
+            let path = folder.file("saved.svg");
+            // Seed physical output so Document must override both the default and memory.
+            session.execute(command, &json!({"path": path, "svg": {"units": "pt"}})).unwrap();
+            for units in ["invalid", "document", "pt"] {
+                let opts = json!({"units": units, "preserveEditing": true});
+                let mut params = json!({"path": path});
+                if option_form == "flat" {
+                    params.as_object_mut().unwrap().extend(opts.as_object().unwrap().clone());
+                } else {
+                    params[option_form] = opts;
+                }
+                if units == "invalid" {
+                    let previous = std::fs::read(&path).unwrap();
+                    assert!(session.execute(command, &params).is_err());
+                    assert_eq!(std::fs::read(&path).unwrap(), previous);
+                } else {
+                    session.execute(command, &params).unwrap();
+                    let svg = std::fs::read_to_string(&path).unwrap();
+                    let external = vectorcraft_svg::import(&svg).unwrap();
+                    assert_eq!(external.artboards[0].rect, rect, "{command}, {option_form}: {svg}");
+                    assert_eq!(vectorcraft_svg::editing(&svg).unwrap().physical_size, units == "pt");
+                }
+            }
+        }
+    }
 }
 
 /// A fresh folder for one test (removed when dropped).
