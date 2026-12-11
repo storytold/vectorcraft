@@ -224,6 +224,32 @@ const CLIPPING_PATH_NAME: u16 = 2999;
 /// The saved paths' resource ids.
 const SAVED_PATHS: std::ops::RangeInclusive<u16> = 2000..=2997;
 
+/// Whether a TIFF resource tag names a clip. Borrow the tag instead of converting its byte order.
+/// Unreadable blocks leave this unknown, so recovery keeps the stored composite.
+fn tiff_named_clip(blocks: &[u8]) -> Option<bool> {
+    let mut r = Reader::new(blocks);
+    while !r.rest().is_empty() {
+        let little = match r.take(4).ok()? {
+            b"8BIM" => false,
+            b"MIB8" => true,
+            _ => return None,
+        };
+        let id = r.array().ok()?;
+        let id = if little { u16::from_le_bytes(id) } else { u16::from_be_bytes(id) };
+        let name_len = usize::from(r.u8().ok()?);
+        r.take(name_len + (name_len + 1) % 2).ok()?;
+        let size = r.array().ok()?;
+        let size = if little { u32::from_le_bytes(size) } else { u32::from_be_bytes(size) };
+        let size = usize::try_from(size).ok()?;
+        r.take(size).ok()?;
+        r.take(size % 2).ok()?;
+        if id == CLIPPING_PATH_NAME {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Recovers the straight alpha of a plain Photoshop raster layer. Use it only if the stored
 /// RGB composite exactly describes the same layer over white.
 pub(super) fn tiff_layer_transparency(
@@ -235,15 +261,13 @@ pub(super) fn tiff_layer_transparency(
     use craft_psd::{BlendMode, ColorMode, Compression, Header, ImageData, MaskData, tiff::ImageSourceData};
 
     // Named clips have their own meaning. Limit the optional tag parse before allocation,
-    // including copies, parsed block records and byte-order conversion.
+    // including layer copies, parsed block records and layer byte-order conversion.
+    // Resource scanning borrows its tag and accepts either byte order.
     let (width, height) = flat.dimensions();
     let canvas_bytes = (u64::from(width) * u64::from(height)).saturating_mul(7);
     let resources_bytes = image_resources.map_or(0, |blocks| blocks.len() as u64);
     let used = canvas_bytes.saturating_add(resources_bytes).saturating_add((layers.len() as u64).saturating_mul(32));
-    if layers.len() > 16 << 20
-        || used > allowance
-        || image_resources.is_some_and(|blocks| resources(blocks, true).any(|(id, _, _)| id == CLIPPING_PATH_NAME))
-    {
+    if layers.len() > 16 << 20 || used > allowance || image_resources.is_some_and(|blocks| tiff_named_clip(blocks) != Some(false)) {
         return None;
     }
     let (source, _) = ImageSourceData::from_bytes(layers).ok()?;
