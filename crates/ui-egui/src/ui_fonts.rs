@@ -1,5 +1,6 @@
 //! The app's interface font stack: the craft faces it embeds (Japanese, Georgian, Devanagari,
-//! Gujarati), JetBrains Mono for monospace, and the framework's loader for every other script.
+//! Gujarati), JetBrains Mono for monospace, the bundled Inter for the letters and symbols the
+//! framework's Inter subset leaves out, and the framework's loader for every other script.
 //! The shell installs the stack at startup and refreshes it when the interface language changes.
 
 use std::sync::Arc;
@@ -11,8 +12,11 @@ use crate::i18n::{Lang, LangExt};
 /// The interface fonts configuration. Characters no face covers are looked up in the installed
 /// system fonts on native; the web build has the faces its server offers instead.
 pub fn ui_fonts() -> UiFonts<'static> {
-    let fonts =
-        UiFonts::new(&I18nScripts).craft_faces(vectorcraft_text::CRAFT_FONTS).family(Family::monospace()).family(Family::named(SEMIBOLD).weight(600));
+    let fonts = UiFonts::new(&I18nScripts)
+        .craft_faces(vectorcraft_text::INTERFACE_FACES)
+        .craft_faces(vectorcraft_text::CRAFT_FONTS)
+        .family(Family::monospace())
+        .family(Family::named(SEMIBOLD).weight(600));
     #[cfg(not(target_arch = "wasm32"))]
     {
         fonts.on_demand(Arc::new(craft::ui::fonts::SystemCandidates))
@@ -67,6 +71,16 @@ pub(crate) fn follow_language(ctx: &egui::Context, language: Lang) {
     }
 }
 
+/// The interface's font stack as a build without craft-fonts has it.
+#[cfg(test)]
+pub(crate) fn stack_without_craft_fonts() -> craft::ui::fonts::Stack {
+    let mut stack = ui_fonts().stack();
+    for face in vectorcraft_text::CRAFT_FONTS {
+        stack.remove(&face.name());
+    }
+    stack
+}
+
 #[cfg(test)]
 mod tests {
     use craft::ui::fonts::{FontRef, Sample, UiFonts, assert_covers, missing_glyphs};
@@ -81,6 +95,21 @@ mod tests {
 
     fn embeds(script: &str) -> bool {
         vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script))
+    }
+
+    /// The names that the bundled Source Sans 3 gives its stylistic sets, which the Glyphs and OpenType
+    /// panels list as the font gives them ("Serifed I (▲ i)"), draw in every weight of the interface
+    /// without installed fonts, in a build without craft-fonts too.
+    #[test]
+    fn the_ui_draws_the_bundled_fonts_stylistic_set_names() {
+        let face = vectorcraft_text::FontDb::global().face("Source Sans 3", "Regular").expect("the bundled Source Sans 3");
+        let names: Vec<String> = face.stylistic_sets().into_iter().filter_map(|set| set.name).collect();
+        assert!(names.iter().any(|name| name.contains('▲')) && names.iter().any(|name| name.contains('▼')), "{names:?}");
+        let stack = stack_without_craft_fonts();
+        for family in [FontRef::proportional(), FontRef::named(SEMIBOLD)] {
+            let missing = missing_glyphs(&stack, &family, names.iter().map(|name| Sample::new("en", "stylistic set", name)), false);
+            assert!(missing.is_empty(), "{family:?}: {missing:?}");
+        }
     }
 
     #[test]
