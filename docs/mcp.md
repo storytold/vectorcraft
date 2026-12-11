@@ -13011,10 +13011,23 @@ export or Expand Appearance renders them: `resolution` (1 to 2,400 ppi, also New
 file's value outside that range opens as the nearer end), `colorModel`
 (the document's `rgb`/`cmyk`, `grayscale` or `bitmap`), `background` (`white` makes the images opaque), `antiAlias`
 (off: hard edges), `clippingMask` (the white stays under the art only), `addAround` (0 to 1,000 points of room
-around the art; a file's value outside that range opens as the nearer end) and `preserveSpotColors` (stored). They are
+around the art; a file's value outside that range opens as the nearer end) and `preserveSpotColors` (below). They are
 also the defaults of `object.rasterize`, whose params override them (its
-`clippingMask` puts the image in a clip group with the art's outline). No params reports them; any of them changes them
-in one undo step. PDF export renders the raster effects of every kind of object this way (paths, groups, layers, type,
+`clippingMask` puts the image in a clip group with the art's outline; it makes process colors only). No params reports
+them; any of them changes them
+in one undo step.
+
+With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
+inks of objects that shadows, glows, Feather, Gaussian Blur, Radial Blur or Effect › Rasterize turn into images
+([Spot colors and transparency](https://helpx.adobe.com/illustrator/using/effects.html)). Each ink becomes an image
+colorized with its swatch, multiplied over an image of the process colors, in one group, with an opacity mask where the
+object is see-through. An object in one solid spot ink
+is that ink's image alone in the group. VectorCraft makes one process-color image instead when the object has another
+raster effect, a 3D effect, a color adjustment, a brush stroke, a color mask or a placed document, or a Difference,
+Exclusion, Hue, Saturation, Color or Luminosity blending mode inside it. Shadows and outer glows under vector art, and
+the images in SVG, are in process colors. With it off, every image is in process colors.
+
+PDF export renders the raster effects of every kind of object this way (paths, groups, layers, type,
 images, symbol instances, live objects, and those in opacity masks, symbols and pattern tiles): shadows and outer glows
 go in an image under the untouched vector art, other effects replace the object with its image, and a path whose
 fills or strokes carry effects is written as one piece per fill and stroke, so only the affected ones become images.

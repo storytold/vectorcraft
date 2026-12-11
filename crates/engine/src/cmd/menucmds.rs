@@ -810,11 +810,12 @@ fn cmyk_raster(
 
 /// The image Object › Rasterize makes of some art, before it goes in a document
 /// ([`rasterize_art`]).
+#[derive(Clone)]
 pub(crate) struct Rasterized {
     /// A PNG (greyscale for the Grayscale colour model), a 1-bit TIFF or greyscale PNG for Bitmap
     /// ([`vectorcraft_render::Rendered::to_bilevel`]), or a CMYK image of the art's inks
     /// ([`cmyk_raster`]).
-    blob: vectorcraft_doc::ImageBlob,
+    pub(super) blob: vectorcraft_doc::ImageBlob,
     /// A CMYK image's transparency, a greyscale PNG: it becomes the image's opacity mask.
     alpha: Option<Vec<u8>>,
     width: u32,

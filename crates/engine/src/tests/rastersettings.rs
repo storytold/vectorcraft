@@ -661,6 +661,213 @@ fn rasterize_to_cmyk_makes_a_cmyk_image() {
     assert!(mask.clip);
 }
 
+/// A document in `mode` with spot swatches "Ink" and "Gold" and, at (50, 50), a 100 pt square
+/// filled with "Ink" at `tint` percent, with no stroke.
+fn inked(mode: &str, tint: u32) -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300, "colorMode": mode})).unwrap();
+    for (name, color) in [("Ink", "#cc0066"), ("Gold", "#b08d2e")] {
+        s.execute("swatch.new", &json!({"name": name, "color": color, "spot": true})).unwrap();
+    }
+    let r = id(&s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+    s.execute("select.set", &json!({"ids": [r.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": tint})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    (s, r)
+}
+
+/// The images in `n`, the lowest first: the spot ink each is colorized with, its blending mode,
+/// and the gray level and alpha (or the red, green, blue and alpha) of its pixel at `at`.
+fn images_at(d: &Document, n: &vectorcraft_doc::Node, at: craft_geom::Point) -> Vec<(Option<String>, vectorcraft_doc::color::BlendMode, [u8; 4])> {
+    let mut found = vec![];
+    n.walk(&mut |n| {
+        let NodeKind::Image(im) = &n.kind else { return };
+        let ink = n.extras().colorize.as_deref().map(|p| match p {
+            vectorcraft_color::Paint::Solid { swatch: Some(name), tint: 1.0, .. } => name.clone(),
+            p => panic!("{p:?}"),
+        });
+        let blob = &d.images[&im.key];
+        assert_eq!(ink.is_some(), blob.gray_source().is_some(), "an ink's image is grayscale");
+        let (w, _, rgba) = blob.rgba().unwrap();
+        let p = im.xf.inverse() * at;
+        let i = (p.y as usize * w as usize + p.x as usize) * 4;
+        found.push((ink, n.blend, rgba[i..i + 4].try_into().unwrap()));
+    });
+    found
+}
+
+const CENTER: craft_geom::Point = craft_geom::Point::new(100.0, 100.0);
+
+/// `doc` as an uncompressed PDF.
+fn pdf_text(doc: &Document) -> String {
+    let opts = vectorcraft_pdf::PdfOptions { created: Some(0), ..vectorcraft_pdf::PdfOptions::uncompressed() };
+    String::from_utf8_lossy(&crate::export_pdf(doc, &opts).unwrap()).into_owned()
+}
+
+/// With Preserve Spot Colors, a blurred object in one spot ink is an image in that ink, in PDF and
+/// after Expand Appearance; without it, an image in process colors.
+#[test]
+fn preserve_spot_colors_keeps_a_blurred_objects_ink() {
+    use vectorcraft_doc::color::BlendMode;
+    for mode in ["rgb", "cmyk"] {
+        for (effect, params) in [
+            ("blur.gaussian", json!({"radius": 10})),
+            ("blur.radial", json!({"amount": 10})),
+            ("stylize.feather", json!({"radius": 10})),
+            ("rasterize", json!({})),
+        ] {
+            let (mut s, r) = inked(mode, 100);
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [r.0]})).unwrap();
+            assert!(pdf_text(&s.doc().unwrap().doc).contains("/Separation/Ink"), "{mode} {effect}");
+            s.execute("effect.expandAppearance", &json!({})).unwrap();
+            let d = &s.doc().unwrap().doc;
+            assert_eq!(images_at(d, d.node(r).unwrap(), CENTER), [(Some("Ink".into()), BlendMode::Normal, [0, 0, 0, 255])], "{mode} {effect}");
+            assert!(pdf_text(d).contains("/Separation/Ink"), "{mode} {effect}: expanded");
+
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute(C, &json!({"preserveSpotColors": false})).unwrap();
+            assert!(!pdf_text(&s.doc().unwrap().doc).contains("/Separation/Ink"), "{mode} {effect}: process");
+            s.execute("effect.expandAppearance", &json!({})).unwrap();
+            let d = &s.doc().unwrap().doc;
+            let images = images_at(d, d.node(r).unwrap(), CENTER);
+            assert!(images.len() == 1 && images[0].0.is_none(), "{mode} {effect}: {images:?}");
+        }
+    }
+}
+
+/// Several spot inks and process colors in one object are kept apart: the image in process colors
+/// is white where the spot inks are, and each ink's image, multiplied over it, holds its tint.
+#[test]
+fn preserve_spot_colors_keeps_inks_and_process_colors_apart() {
+    use vectorcraft_doc::color::BlendMode::{Multiply, Normal};
+    for effect in ["blur.gaussian", "rasterize"] {
+        let (mut s, r) = inked("rgb", 40);
+        let gold = id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 50, "width": 60, "height": 60})).unwrap());
+        let black = id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 150, "width": 60, "height": 60})).unwrap());
+        s.execute("paint.setStroke", &json!({"none": true, "ids": [gold.0, black.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"swatch": "Gold", "ids": [gold.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000", "ids": [black.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [r.0, gold.0, black.0]})).unwrap();
+        let g = id(&s.execute("object.group", &json!({})).unwrap());
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [g.0]})).unwrap();
+        let pdf = pdf_text(&s.doc().unwrap().doc);
+        assert!(pdf.contains("/Separation/Ink") && pdf.contains("/Separation/Gold"), "{effect}");
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let at = |x: f64, y: f64| images_at(d, d.node(g).unwrap(), craft_geom::Point::new(x, y));
+        let none = [0; 4];
+        let looks = |process: [u8; 4], gold: u8, ink: u8| {
+            let plate = |name: &str, cover: u8| (Some(name.to_string()), Multiply, if cover == 0 { none } else { [0, 0, 0, cover] });
+            vec![(None, Normal, process), plate("Gold", gold), plate("Ink", ink)]
+        };
+        assert_eq!(at(100.0, 100.0), looks([255; 4], 0, 102), "{effect}: 40% of Ink");
+        assert_eq!(at(230.0, 80.0), looks([255; 4], 255, 0), "{effect}: Gold");
+        assert_eq!(at(230.0, 180.0), looks([0, 0, 0, 255], 0, 0), "{effect}: black");
+    }
+}
+
+/// A shadow in an image with the object leaves no ink on the object's spot plate, and an image in
+/// the art knocks the ink below it out.
+#[test]
+fn only_a_spot_inks_own_art_prints_on_its_plate() {
+    let (mut s, r) = inked("rgb", 100);
+    let shadow = json!({"x": 40, "y": 0, "blur": 0, "opacity": 100});
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": shadow, "ids": [r.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.feather", "params": {"radius": 2}, "ids": [r.0]})).unwrap();
+    let ink_at = |d: &Document, id: NodeId, x: f64| {
+        let images = images_at(d, d.node(id).unwrap(), craft_geom::Point::new(x, 100.0));
+        assert_eq!(images.len(), 2, "{images:?}");
+        assert_eq!(images[1].0.as_deref(), Some("Ink"));
+        (images[0].2, images[1].2[3])
+    };
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(ink_at(d, r, 100.0), ([255; 4], 255), "the object");
+    let (process, ink) = ink_at(d, r, 170.0);
+    assert!(process[0] < 20 && process[3] > 200 && ink == 0, "its shadow: {process:?} {ink}");
+
+    // A blue image over half of the square.
+    let (mut s, r) = inked("rgb", 100);
+    let blue = id(&s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 50, "height": 100})).unwrap());
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [blue.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [blue.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [blue.0]})).unwrap();
+    let blue = id(&s.execute("object.rasterize", &json!({"ppi": 72})).unwrap());
+    s.execute("select.set", &json!({"ids": [r.0, blue.0]})).unwrap();
+    let g = id(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("effect.apply", &json!({"effect": "stylize.feather", "params": {"radius": 2}, "ids": [g.0]})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(ink_at(d, g, 75.0), ([255; 4], 255), "the square");
+    assert_eq!(ink_at(d, g, 125.0), ([0, 0, 255, 255], 0), "the image over it");
+}
+
+/// Art in a tint of a spot ink, feathered over black, looks the same once its images keep
+/// the ink: they cover what is below as much as the art does.
+#[test]
+fn the_images_of_spot_inks_look_like_the_art() {
+    let (mut s, r) = inked("rgb", 40);
+    s.execute("effect.apply", &json!({"effect": "stylize.feather", "params": {"radius": 40}, "ids": [r.0]})).unwrap();
+    let below = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000", "ids": [below.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [below.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [below.0]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    let look = |s: &Session| {
+        let area = craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0);
+        vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, area, 1.0, true).pixels
+    };
+    let art = look(&s);
+    s.execute("select.set", &json!({"ids": [r.0]})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(images_at(d, d.node(r).unwrap(), CENTER).len(), 2, "the process colors and the ink");
+    let off = look(&s).iter().zip(&art).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(off.is_some_and(|v| v <= 10),"at most {off:?} of 255 off");
+}
+
+/// A colorized image that raster effects turn into new pixels is not colorized again: its color is
+/// in them, on its spot plate or in process colors.
+#[test]
+fn a_blurred_colorized_image_keeps_its_color_once() {
+    for keep in [true, false] {
+        let (mut s, r) = inked("rgb", 100);
+        s.execute(C, &json!({"preserveSpotColors": keep})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000", "ids": [r.0]})).unwrap();
+        let gray = id(&s.execute("object.rasterize", &json!({"ppi": 72, "colorModel": "grayscale"})).unwrap());
+        s.execute("paint.setFill", &json!({"swatch": "Ink", "ids": [gray.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [gray.0]})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(gray).unwrap();
+        assert!(n.extras().colorize.is_none());
+        let images = images_at(d, n, CENTER);
+        assert_eq!(images.iter().map(|i| i.0.is_some()).collect::<Vec<_>>(), [keep], "{images:?}");
+        assert_eq!(images[0].2[3], 255);
+    }
+}
+
+/// The images of effects that work on the mixed colors, of the Grayscale color model and for SVG
+/// are in process colors, one image to an object.
+#[test]
+fn some_raster_effects_make_spot_inks_process_colors() {
+    let one_process_image = |d: &Document, n: &vectorcraft_doc::Node, what: &str| {
+        let images = images_at(d, n, CENTER);
+        assert!(images.len() == 1 && images[0].0.is_none(), "{what}: {images:?}");
+    };
+    let (mut s, r) = inked("rgb", 100);
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [r.0]})).unwrap();
+    let svg = crate::cmd::rasterfx::flatten_pixel_effects(&s.doc().unwrap().doc).unwrap();
+    one_process_image(&svg, svg.node(r).unwrap(), "SVG");
+    s.execute(C, &json!({"colorModel": "grayscale"})).unwrap();
+    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+    one_process_image(&flat, flat.node(r).unwrap(), "grayscale");
+    s.execute(C, &json!({"colorModel": "rgb"})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "artistic.filmGrain", "ids": [r.0]})).unwrap();
+    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+    one_process_image(&flat, flat.node(r).unwrap(), "Film Grain");
+}
+
 /// Rasterize with the Grayscale or Bitmap colour model makes a grayscale image (#6969): the
 /// image says Grayscale, its file holds one gray channel (one bit a pixel for an opaque Bitmap,
 /// gray and alpha over a transparent background), in a CMYK document too, and a fill color

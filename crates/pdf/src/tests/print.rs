@@ -1179,6 +1179,74 @@ fn overprinting_type_in_an_opacity_mask_does_not_darken_on_separations() {
     assert!(!String::from_utf8_lossy(&bytes).contains("/Darken"), "the mask's character is drawn as it is");
 }
 
+#[test]
+fn an_image_in_an_opacity_mask_masks_alike_on_every_plate() {
+    check_image_in_opacity_mask(false);
+    check_image_in_opacity_mask(true);
+}
+
+fn check_image_in_opacity_mask(color_masked: bool) {
+    use vectorcraft_doc::color_mask::{ColorMask, MaskBackground, MaskMatch};
+
+    let image = vectorcraft_doc::ImageObject {
+        key: "mask".into(),
+        width: 2,
+        height: 1,
+        xf: craft_geom::Affine::translate((0.0, 0.0)) * craft_geom::Affine::scale_non_uniform(50.0, 100.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut mask = Node::new(vectorcraft_doc::NodeId(0), NodeKind::Image(Box::new(image)));
+    mask.extras_mut().pixelated = true;
+    let left = if color_masked { 128 } else { 0 };
+    if color_masked {
+        mask.extras_mut().color_mask = Some(Box::new(ColorMask {
+            key: "shown".into(),
+            from: "mask".into(),
+            background: MaskBackground::Colors,
+            colors: vec![[left; 3]],
+            contiguous: false,
+            measure: MaskMatch::Distance,
+            tolerance: 0.0,
+            softness: 0.0,
+        }));
+    }
+    let square = Node::path(
+        vectorcraft_doc::NodeId(0),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), Paint::None, 0.0),
+    )
+    .with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+    let mut d = over_cyan(vec![square]);
+    let mut png = Vec::new();
+    image::GrayImage::from_raw(2, 1, vec![left, 255]).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    d.images.insert("mask".into(), vectorcraft_doc::ImageBlob::png(png));
+    if color_masked {
+        let mut png = Vec::new();
+        image::GrayAlphaImage::from_raw(2, 1, vec![left, 0, 255, 255])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        d.images.insert("shown".into(), vectorcraft_doc::ImageBlob::png(png));
+    }
+    let plan = plan(&d, &PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), ..Default::default() }).unwrap();
+    let drawn: Vec<[u8; 2]> = plan
+        .plates
+        .iter()
+        .map(|p| {
+            let img = render_region(p, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+            [10, 90].map(|x| img.over_white(x, 50)[0])
+        })
+        .collect();
+    let (ink, none) = (0, 255);
+    assert_eq!(
+        drawn[..4],
+        [[ink, none], [none, ink], [none, ink], [none, none]],
+        "the square is hidden on the left and knocks out cyan on the right (color mask: {color_masked})"
+    );
+}
+
 /// A 100 pt CMYK document with spot swatch `Gold` and a square filled with gradient `g`.
 fn gold_gradient_doc(g: GradientPaint) -> Document {
     let mut d = doc(100.0, 100.0, &[(Rect::new(0.0, 0.0, 50.0, 50.0), Paint::Gradient(Box::new(g)))]);

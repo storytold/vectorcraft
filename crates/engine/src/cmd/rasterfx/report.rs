@@ -24,9 +24,14 @@ impl FlattenReport {
         Self { which, requested_ppi: super::effects_scale(doc) * 72.0, reductions: vec![], first_new_id: doc.peek_next_id() }
     }
 
-    /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution.
+    /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution:
+    /// an image, or a group of images of one resolution.
     pub fn record(&mut self, original: &Node, image: &Node) {
-        if let NodeKind::Image(image) = &image.kind {
+        if let NodeKind::Group { children, clip: false } = &image.kind {
+            if let Some(first) = children.first() {
+                self.record(original, first);
+            }
+        } else if let NodeKind::Image(image) = &image.kind {
             let [pixel_size, ..] = image.xf.as_coeffs();
             let achieved_ppi = 72.0 / pixel_size;
             if achieved_ppi + 1e-6 < self.requested_ppi {
