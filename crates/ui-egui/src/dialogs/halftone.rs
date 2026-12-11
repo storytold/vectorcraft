@@ -129,10 +129,11 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         }
         done.map(|_| ())
     };
+    // A failed preview leaves no previewed command on the interaction, but the interaction is still
+    // the dialog's: `LivePreview::cancel` ends it whenever it is the one the preview ran in.
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(|app| {
         if let Some(open) = app.effect_dialogs.halftone.take()
             && open.in_source(app)
-            && owns_preview(app)
         {
             open.preview.cancel(app);
         }
@@ -387,6 +388,32 @@ mod tests {
                 assert_eq!(sent.get(key), if shown { values.get(key) } else { None }, "{style:?}, {key}");
             }
         }
+    }
+
+    /// Cancel after a failed preview ends the dialog's interaction, so a later edit is an undo step
+    /// of its own instead of joining the canceled dialog's interaction.
+    #[test]
+    fn vector_halftone_cancel_after_a_failed_preview_ends_its_interaction() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("shape.ellipse", json!({"x": 50, "y": 50, "width": 120, "height": 100})).unwrap();
+        app.run("paint.setFill", json!({"color": "#ffffff"})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        let (before, undo) = (doc(&panel), undo_steps(&panel));
+        open_dialog(&mut panel);
+        assert!(panel.app().session.in_interaction(), "the dialog's preview began an interaction");
+        assert!(!previewing(&panel.app()), "the preview of art too light for any dots fails");
+
+        panel.click("Cancel");
+        panel.frame();
+        assert!(panel.app().effect_dialogs.halftone.is_none(), "Cancel closes the dialog");
+        assert!(!panel.app().session.in_interaction(), "Cancel ends the dialog's interaction");
+        assert_eq!(doc(&panel), before, "Cancel leaves the drawing unchanged");
+
+        panel.app().run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+        assert!(!panel.app().session.in_interaction(), "the later edit does not run inside an interaction");
+        assert_eq!(undo_steps(&panel), undo + 1, "the later edit is one undo step of its own");
     }
 
     /// With Preview off, OK after File > Revert is refused and leaves the restored drawing as it is.
