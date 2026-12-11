@@ -34,22 +34,28 @@ fn help_links_open_through_the_main_windows_link_opener() {
     assert!(frames.opened().is_empty(), "the integration is not asked to open it too");
 }
 
-/// winit converts the position a window moves to at the scale of the display the window opened on. A window saved on a
-/// scale 1 display beside a scale 2 primary, where a new window opens on macOS, lands at its saved desktop position on
-/// macOS and at its saved desktop pixels elsewhere. A window with no saved position does not move.
+/// winit converts the position a window moves to at the scale of the display the window opened on. A main window saved
+/// on a scale 1 display beside a scale 2 primary, where a new window opens on macOS, lands at its saved desktop position
+/// on macOS and at its saved desktop pixels elsewhere, with its saved size and maximized state. A window with no saved
+/// position does not move.
 #[test]
 fn a_saved_window_moves_to_its_desktop_position_whatever_the_scale_of_the_display_it_opened_on() {
     use craft::behavior::placement::Placement;
     use craft::host::target::Os;
     let opened_on = 2.0;
-    // On the scale 1 display right of the primary, and on the primary itself.
-    for (at, scale, points) in [([2200, 100], 1.0, [2200.0, 100.0]), ([400, 200], 2.0, [200.0, 100.0])] {
+    // On the scale 1 display right of the primary, maximized there, and on the primary itself.
+    for (at, scale, maximized, points) in [([2200, 100], 1.0, true, [2200.0, 100.0]), ([400, 200], 2.0, false, [200.0, 100.0])] {
         let mut saved = Placement::new([1200.0, 800.0], scale);
         saved.position_px = Some(at);
-        let mac = outer_position(&saved, Os::Mac).map(|p| p.to_logical::<f64>(opened_on));
-        assert_eq!(mac.map(|p| [p.x, p.y]), Some(points), "macOS, saved at {at:?} at scale {scale}");
+        saved.maximized = maximized;
+        let mut store = Store::in_memory();
+        store.set(craft::window::restore::MAIN, &saved);
+        let plan = |os| restore_plan(opened_on as f32, &[], None, &store, None, false, os);
+        let mac = plan(Os::Mac);
+        assert_eq!(mac.position.map(|p| p.to_logical::<f64>(opened_on)).map(|p| [p.x, p.y]), Some(points), "macOS, saved at {at:?}");
+        assert_eq!((mac.size, mac.maximized), ([1200.0, 800.0], maximized), "macOS, saved at {at:?}");
         for os in [Os::Windows, Os::Linux] {
-            let pixels = outer_position(&saved, os).map(|p| p.to_physical::<i32>(opened_on));
+            let pixels = plan(os).position.map(|p| p.to_physical::<i32>(opened_on));
             assert_eq!(pixels.map(|p| [p.x, p.y]), Some(at), "{os:?}, saved at {at:?} at scale {scale}");
         }
     }
