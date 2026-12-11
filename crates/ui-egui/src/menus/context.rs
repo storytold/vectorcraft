@@ -118,6 +118,8 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if any(|k| matches!(k, NodeKind::Compound { .. })) {
             v.push(c("Release Compound Path", "object.compoundPath.release"));
         }
+        // Pruning uses the same graph selection check as Object › Graph › Data….
+        v.push(c("Data…", "graph.setData"));
         if vectorcraft_engine::can_create_outlines(&app.session) {
             v.push(c("Create Outlines", "type.createOutlines"));
         }

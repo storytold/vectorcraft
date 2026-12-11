@@ -10,9 +10,9 @@
 
 use std::f64::consts::PI;
 
+use craft_pathops::fit_cubics_through;
 use kurbo::{BezPath, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Vec2};
 use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
-use vectorcraft_pathops::fit_cubics_through;
 
 use super::{kink, segments, subpaths, tangent, unit};
 

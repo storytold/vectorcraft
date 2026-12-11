@@ -743,4 +743,25 @@ mod tests {
         assert_eq!(app.ui.status, "Imported export presets: Fleet");
         assert_eq!(app.session.active().unwrap().uid, document);
     }
+
+    /// With the framework's comfortable gaps between items on a line and between stacked rows, the options column keeps
+    /// the room its rows need: the Save Preset name field stands above the dialog's file count, and a click in it
+    /// takes the typed name.
+    #[test]
+    fn the_preset_name_field_stays_reachable_with_the_comfortable_gaps() {
+        crate::theme::with_comfortable_gaps(|| {
+            let mut panel = export_panel();
+            set(&panel, "__savePreset", json!(""));
+            panel.frame();
+            let name = panel.rect_role("Name:", Role::TEXT_INPUT);
+            let count = panel.rect("Selected: 1, Total number of files to export: 1");
+            assert!(name.bottom() <= count.top(), "the name field {name:?} stands above the file count {count:?}");
+            panel.click_role("Name:", Role::TEXT_INPUT);
+            panel.type_text("Fleet");
+            assert!(panel.enabled("Save"), "a click in the name field takes the typed name");
+            panel.click("Save");
+            panel.frame();
+            assert_eq!(fields(&panel)["exportPreset"], "Fleet");
+        });
+    }
 }

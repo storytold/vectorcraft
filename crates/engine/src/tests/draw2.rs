@@ -205,7 +205,7 @@ fn ends_at(sp: &craft_geom::SubPath, a: Point, b: Point, tol: f64) -> bool {
 }
 
 fn area(pd: &PathData) -> f64 {
-    vectorcraft_pathops::area(pd, FillRule::NonZero)
+    craft_pathops::area(pd, FillRule::NonZero)
 }
 
 #[test]
@@ -4775,7 +4775,7 @@ fn remove_anchor_points_on_many_paths_and_subpaths_matches_removing_one_at_a_tim
         let mut order = picks[k].to_vec();
         order.sort_unstable_by(|a, b| b.cmp(a));
         for (si, ai) in order {
-            vectorcraft_pathops::remove_anchor(&mut want.subpaths[si], ai);
+            craft_pathops::remove_anchor(&mut want.subpaths[si], ai);
         }
         want.subpaths.retain(|sp| sp.anchors.len() >= 2);
         if want.subpaths.is_empty() {

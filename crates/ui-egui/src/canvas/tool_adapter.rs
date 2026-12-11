@@ -128,7 +128,7 @@ pub(crate) fn tool_enter(app: &mut VectorcraftApp, mods: Mods, view: ViewInfo) -
     let r = app.session.tool_key(EngineKey::Enter, mods, view);
     apply_requests(app, r);
     let tool = app.session.tool_id().to_owned();
-    if open(app) == before && vectorcraft_tools::catalog::is_selection_tool(&tool) {
+    if open(app) == before && (vectorcraft_tools::catalog::is_selection_tool(&tool) || tool == vectorcraft_tools::select_by_path::ID) {
         // Nothing selected: it fails and nothing opens (the menu item is disabled then too).
         let _ = crate::toolbar::open_options(app, &tool);
     }
@@ -902,6 +902,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
 
 fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {
     let mut app = tool.app();
+    if ToolHost::in_gesture(ui.ctx(), pass.id) && cmd_released_during_press(ui, pass) {
+        app.session.pointer_cmd_released();
+    }
     // The host borrows the tool and the app both through the cell, one call at a time.
     let options = crate::app::view::navigation(&app.session.prefs);
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
@@ -911,6 +914,21 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
     tool.app().canvas.momentary = Some(momentary);
     response
+}
+
+/// Detects Cmd/Ctrl releases during the running primary press, including a release and re-press in the same pass.
+fn cmd_released_during_press(ui: &Ui, pass: &ToolPass) -> bool {
+    if pass.press.phase.button_down() && !pass.press.mods.cmd {
+        return true;
+    }
+    let platform = craft::keymap::egui::platform(ui.ctx());
+    ui.input(|input| {
+        input
+            .events
+            .iter()
+            .take_while(|event| !matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))
+            .any(|event| matches!(event, egui::Event::ModifiersChanged(mods) if !craft::keymap::Mods::from_egui(mods, platform).cmd))
+    })
 }
 
 /// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture, and the
@@ -974,12 +992,52 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
     if ev.kind == PointerKind::Down && !app.session.press_lends_tool(ev, view) {
         crate::shortcuts::note_tool_use(app);
     }
+    let before = (ev.kind == PointerKind::Down).then(|| app.session.active().map(|d| (d.uid, d.selection.objects.clone()))).flatten();
     let r = app.session.pointer(ev, view);
     sync_artboard(app);
-    if ev.kind == PointerKind::Down {
-        pressed_with(app, app.session.active_index(), ev.pos, app.session.tool_id());
+    match ev.kind {
+        PointerKind::Down => {
+            pressed_with(app, app.session.active_index(), ev.pos, app.session.tool_id());
+            app.canvas.press_selection = before.filter(|_| vectorcraft_tools::catalog::is_selection_tool(app.session.tool_id()));
+        }
+        PointerKind::Up => released_with(app),
+        _ => {}
     }
     apply_requests(app, r);
+}
+
+/// The release of a selection tool's gesture that changed the selection, a marquee from off the artboards included,
+/// makes the artboard of the selected art the active one, as a press on the art does: Copy then measures Paste in
+/// Place from the art's artboard, not the one active before (#10842). The active artboard stays when any selected
+/// object lies on it (a click on art that spans artboards keeps the one clicked); otherwise the artboard of the
+/// topmost selected object that has one becomes active. A selection cleared, unchanged, in another document, or whose
+/// art lies wholly on the pasteboard leaves the active artboard.
+fn released_with(app: &mut VectorcraftApp) {
+    let Some((uid, before)) = app.canvas.press_selection.take() else { return };
+    app.sync_views();
+    let active = app.view().map(|v| v.artboard);
+    let Some(d) = app.session.active() else { return };
+    if d.uid != uid || d.selection.objects.is_empty() || d.selection.objects == before {
+        return;
+    }
+    let symbols = d.doc.symbol_boxes();
+    let bounds: Vec<_> = d
+        .doc
+        .paint_order(d.selection.objects.iter().copied())
+        .into_iter()
+        .filter_map(|id| d.doc.node(id).and_then(|n| n.geometric_bounds_with(&symbols)))
+        .collect();
+    let lies_on_active = active.and_then(|i| d.doc.artboards.get(i)).is_some_and(|a| {
+        let r = a.rect;
+        bounds.iter().any(|b| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1)
+    });
+    if lies_on_active {
+        return;
+    }
+    let Some(board) = bounds.iter().rev().find_map(|b| d.doc.artboard_for_bounds(*b)) else { return };
+    if let Some(v) = app.view_mut() {
+        v.artboard = board;
+    }
 }
 
 /// A press at `pos` in document `index` with tool `tool` (a selection tool) inside an artboard makes it that

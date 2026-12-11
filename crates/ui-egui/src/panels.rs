@@ -1034,16 +1034,25 @@ pub(crate) fn active_paint(app: &VectorcraftApp) -> Paint {
     if app.session.fill_active { f } else { s }
 }
 
-/// The Fill/Stroke proxy: fill and stroke wells (the stroke a ring), the active one in front, with
+/// The Fill and Stroke wells of a proxy, for this proxy and the Color panel's pair: a color, a
+/// gradient or None drawn as itself, a pattern as the well's plain fill (no texture is supplied), "?"
+/// when the selected objects' paints differ, and the stroke as a ring.
+pub(crate) fn proxy_wells(app: &VectorcraftApp, ctx: &egui::Context) -> [PairWell; 2] {
+    let (fill, stroke) = current_paints(app);
+    let mixed = mixed_paints(app, ctx);
+    let well = |label: &'static str, paint: &Paint, mixed: bool| {
+        PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
+    };
+    [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)]
+}
+
+/// The Fill/Stroke proxy: fill and stroke wells ([`proxy_wells`]), the active one in front, with
 /// the Swap and Default buttons. Its clicks run commands ([`proxy_events`]); a paint dropped on a
 /// well that is not "?" paints that proxy.
 pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (fill, stroke) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
-    let well = |label: &'static str, paint: &Paint, mixed: bool| {
-        PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
-    };
-    let wells = [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)];
+    let wells = proxy_wells(app, ui.ctx());
     let active = if app.session.fill_active { Well::Primary } else { Well::Secondary };
     let current = app.session.active().map(|st| (st.uid, st.reverts));
     let out = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
@@ -1245,18 +1254,24 @@ pub(crate) fn command_warning(answer: &Value) -> Option<&str> {
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
 /// it as one undo step. Falls back to a plain run when no document is open.
 pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) {
+    let _ = try_live_run(app, label, cmd, params, phase);
+}
+
+pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) -> Result<(), String> {
     // The canvas press that took the field's focus committed this gesture already (`committed_preview`).
     if phase == Live::Released && std::mem::take(&mut app.canvas.committed_preview) {
-        return;
+        return Ok(());
     }
-    if app.begin_interaction(label).is_ok() {
+    let setup = app.begin_interaction(label);
+    if setup.is_ok() {
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
         }
-        match app.session.preview(cmd, &params) {
+        let edit = app.session.preview(cmd, &params).map_err(|e| e.to_string());
+        match &edit {
             Ok(answer) => {
-                let warning = command_warning(&answer);
+                let warning = command_warning(answer);
                 let shown = app.ui.live_warning.take();
                 if let Some(warning) = warning {
                     app.status(warning.to_string());
@@ -1271,16 +1286,18 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
                     }
                 }
             }
-            Err(e) => app.ui.status = e.to_string(),
+            Err(e) => app.ui.status.clone_from(e),
         }
-        if phase == Live::Released
-            && let Err(e) = app.session.commit_interaction()
-        {
-            app.ui.status = e.to_string();
+        let commit = if phase == Live::Released { app.session.commit_interaction().map_err(|e| e.to_string()) } else { Ok(()) };
+        if let Err(e) = &commit {
+            app.ui.status.clone_from(e);
         }
         app.sync_views();
+        edit.map(drop).and(commit)
     } else if phase == Live::Released {
-        app.run(cmd, params).ok();
+        app.run(cmd, params).map(drop)
+    } else {
+        setup
     }
 }
 

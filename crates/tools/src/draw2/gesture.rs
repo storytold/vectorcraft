@@ -38,10 +38,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, Vec2, shapes};
+use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_brush::{BristleShape, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_pathops as po;
 
 use super::{ERASER_MAX_FIT_TOLERANCE, FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;

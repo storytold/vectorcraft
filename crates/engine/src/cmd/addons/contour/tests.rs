@@ -214,7 +214,7 @@ fn border_with_a_gap_from_two_contours_and_minus_front() {
     let ring = ids_of(&s.execute("object.pathfinder.minusFront", &json!({})).unwrap(), "ids");
     assert_eq!(ring.len(), 1);
     // 90 x 80 outer minus 66 x 56 inner, with sharp corners.
-    let area = vectorcraft_pathops::area(&ring_path(&s, ring[0]).0, ring_path(&s, ring[0]).1);
+    let area = craft_pathops::area(&ring_path(&s, ring[0]).0, ring_path(&s, ring[0]).1);
     assert!((area - (90.0 * 80.0 - 66.0 * 56.0)).abs() < 1.0, "{area}");
 }
 
