@@ -62,6 +62,108 @@ fn open(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() {
+    let (mut app, log) = app(2, true);
+    for (index, name) in ["Cover", "Inside"].into_iter().enumerate() {
+        app.run("artboard.rename", json!({"index": index, "name": name})).unwrap();
+    }
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "");
+    set(&mut app, "prefix", json!("proof-"));
+    set(&mut app, "name", json!("<name>-####"));
+    set(&mut app, "subfolders", json!(false));
+    try_confirm(&mut app).unwrap();
+    {
+        let log = log.borrow();
+        let [(_, bytes)] = log.as_slice() else { panic!("one download with both artboards") };
+        assert_eq!(zip_names(bytes), ["proof-Cover-0001.png", "proof-Inside-0002.png"]);
+    }
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "<name>-####");
+    set(&mut app, "name", json!(""));
+    try_confirm(&mut app).unwrap();
+    let log = log.borrow();
+    assert_eq!(zip_names(&log.last().unwrap().1), ["proof-Cover.png", "proof-Inside.png"]);
+}
+
+#[test]
+fn filename_pattern_reuses_the_documents_saved_date() {
+    let (mut app, log) = app(1, true);
+    let active = app.session.active_mut().unwrap();
+    Arc::make_mut(&mut active.doc).export_settings =
+        Map::from_iter([("name".into(), json!("<date>-<name>")), ("date".into(), json!("2022-04-09")), ("folders".into(), json!("none"))]);
+    open(&mut app);
+    try_confirm(&mut app).unwrap();
+    assert_eq!(log.borrow().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["20220409-Artboard 1.png"]);
+    assert_eq!(app.run("document.exportSettings", json!({})).unwrap()["settings"]["date"], "2022-04-09");
+}
+
+#[test]
+fn export_presets_keep_explicit_dates_and_ignore_an_old_invalid_document_counter() {
+    let (mut app, log) = app(1, true);
+    let saved = app
+        .run(
+            "document.exportPresets.save",
+            json!({
+                "name": "Dated",
+                "settings": {"name": "<date>-<name>-#", "date": "2022-04-09", "counterStart": 50, "counterPer": "file"},
+            }),
+        )
+        .unwrap();
+    assert_eq!(saved["settings"]["date"], "2022-04-09");
+    let active = app.session.active_mut().unwrap();
+    Arc::make_mut(&mut active.doc).export_settings =
+        Map::from_iter([("name".into(), json!("<name>-#")), ("counterPer".into(), json!("future")), ("folders".into(), json!("none"))]);
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "<name>-#");
+    try_confirm(&mut app).unwrap();
+    assert_eq!(log.borrow().last().unwrap().0, "Artboard 1-1.png");
+
+    open(&mut app);
+    let mut dialog = values(&app);
+    let saved = preset(&mut app, "Dated");
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(saved));
+    assert_eq!(dialog["date"], "2022-04-09");
+    assert_eq!(dialog["counterStart"], 50);
+
+    let defaults = json!({"name": "Default numbering", "settings": {"name": "<date>-<name>-#"}});
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(defaults));
+    assert_eq!(dialog["name"], "<date>-<name>-#");
+    for field in ["date", "counterStart", "counterPer"] {
+        assert!(!dialog.contains_key(field), "{field} should use the new preset's default");
+    }
+
+    let clears_pattern = json!({"name": "Original filenames", "settings": {"name": null}});
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(clears_pattern));
+    assert_eq!(dialog["name"], "");
+}
+
+#[test]
+fn invalid_preset_counter_is_rejected_by_the_menu_and_dialog_set() {
+    use craft::automation::{ControlRequest, Reply};
+    let (mut app, _) = app(1, false);
+    let invalid = json!({"name": "Old counter", "settings": {"counterPer": "row", "name": "<name>-#"}});
+    assert!(app.run("document.exportPresets.save", invalid.clone()).unwrap_err().contains("counterPer"));
+    // An older copy may still exist in preferences.
+    app.session
+        .prefs
+        .screen_export_presets
+        .push(fileio::ScreenExportPreset { name: "Old counter".into(), settings: invalid["settings"].as_object().unwrap().clone() });
+    open(&mut app);
+    let initial = values(&app);
+    let mut menu_fields = initial.clone();
+    screen_formats::preset_pick(&mut app, &mut menu_fields, PresetPick::Apply(invalid));
+    assert_eq!(menu_fields, initial);
+    assert!(app.ui.status.contains("counterPer"));
+
+    let ctx = crate::testing::ui_context();
+    let (req, _rx) = ControlRequest::new("ui.dialog.set", json!({"field": "exportPreset", "value": "Old counter"}));
+    let Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &req) else { panic!("not done") };
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(values(&app), initial);
+}
+
+#[test]
 fn the_first_artboard_is_clickable_on_open_in_a_short_web_viewport() {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
@@ -1246,7 +1348,7 @@ fn sub_folders_and_single_file_pdfs() {
     // A format preset sets the rows, their settings and the sub-folders, not a prefix it lacks.
     let mut f = values(&app);
     f.insert("prefix".into(), json!("x-"));
-    screen_formats::apply_preset(&mut f, &preset(&mut app, "Logo Package"));
+    screen_formats::apply_preset(&mut f, &preset(&mut app, "Logo Package")).unwrap();
     assert_eq!(f["formats"].as_array().unwrap().len(), 5);
     assert_eq!(
         (&f["subfolders"], &f["subfolderBy"], &f["exportPreset"], &f["prefix"]),
@@ -1255,8 +1357,7 @@ fn sub_folders_and_single_file_pdfs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Save Preset… on an applied preset saves the dialog's rows, settings, prefix and sub-folders and
-/// keeps the preset's keys the dialog does not show (a file name pattern, other export settings).
+/// Save Preset… updates the visible naming pattern and keeps the preset's script-only settings.
 #[test]
 fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     let (mut app, _) = app(2, false);
@@ -1270,6 +1371,8 @@ fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     .unwrap();
     open(&mut app);
     set(&mut app, "exportPreset", json!("Repeat"));
+    assert_eq!(field(&app, "name"), "<name>-###");
+    set(&mut app, "name", json!("<name>-####"));
     set(&mut app, "prefix", json!("b-"));
     set(&mut app, "subfolders", json!(true));
     set(&mut app, "subfolderBy", json!("format"));
@@ -1277,7 +1380,7 @@ fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     screen_formats::preset_pick(&mut app, &mut f, PresetPick::Save("Repeat".into()));
     let saved = app.session.prefs.screen_export_presets.iter().find(|p| p.name == "Repeat").unwrap_or_else(|| panic!("{}", app.ui.status));
     let s = &saved.settings;
-    assert_eq!((s.get("counterPer"), s.get("antiAlias"), s.get("name")), (Some(&json!("file")), Some(&json!("none")), Some(&json!("<name>-###"))));
+    assert_eq!((s.get("counterPer"), s.get("antiAlias"), s.get("name")), (Some(&json!("file")), Some(&json!("none")), Some(&json!("<name>-####"))));
     assert_eq!((s.get("prefix"), s.get("folders")), (Some(&json!("b-")), Some(&json!("format"))));
     assert_eq!(f["exportPreset"], "Repeat");
 }
@@ -1321,7 +1424,7 @@ fn saved_keys_no_longer_read_are_left_out_of_the_dialog_s_export() {
     let p = check(&app, &f);
     assert_eq!(p["formats"][0]["scale"], json!("2x"));
     assert_eq!(p["formats"][1]["marks"]["trim"], json!(true));
-    screen_formats::apply_preset(&mut f, &json!({"name": "Old", "settings": stale}));
+    screen_formats::apply_preset(&mut f, &json!({"name": "Old", "settings": stale})).unwrap();
     check(&app, &f);
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -1337,7 +1440,7 @@ fn an_applied_preset_keeps_its_item_folders() {
         app.run("document.exportPresets.save", json!({"name": "Items", "settings": {"formats": [{"format": "png"}], "folders": mode}})).unwrap();
         open(&mut app);
         let mut f = values(&app);
-        screen_formats::apply_preset(&mut f, &preset(&mut app, "Items"));
+        screen_formats::apply_preset(&mut f, &preset(&mut app, "Items")).unwrap();
         f.insert("folder".into(), json!("out"));
         let p = export_for_screens::params(&app, &f).unwrap();
         assert_eq!(p["folders"], json!(mode), "exported");
@@ -1371,7 +1474,8 @@ fn a_preset_with_empty_folders_exports_into_the_folder() {
     let (mut app, _) = app(2, false);
     open(&mut app);
     let mut f = values(&app);
-    let apply = |f: &mut Map<String, Value>, settings: Value| screen_formats::apply_preset(f, &json!({"name": "Empty", "settings": settings}));
+    let apply =
+        |f: &mut Map<String, Value>, settings: Value| screen_formats::apply_preset(f, &json!({"name": "Empty", "settings": settings})).unwrap();
     for settings in [json!({"folders": ""}), json!({"folders": "", "subfolders": true})] {
         f.insert("subfolders".into(), json!(true));
         apply(&mut f, settings.clone());

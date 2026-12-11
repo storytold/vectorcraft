@@ -1496,6 +1496,47 @@ fn a_missing_link_renders_its_preview_and_relinks() {
     assert!(s.execute("links.relink", &json!({"ids": [id.0]})).is_err(), "path or folder");
 }
 
+/// Crop Image and its trim refuse a linked image that shows its preview: the image, its pixels,
+/// its link and the history stay as they were, and it can be cropped again once its file is back.
+#[test]
+fn crop_and_trim_refuse_a_linked_image_that_shows_its_preview() {
+    let dir = Folder::new("crop-missing");
+    let pic = dir.file("photo.png");
+    // Clear but for a block in the middle, so the trim has something to cut.
+    let full = image::RgbaImage::from_fn(600, 300, |x, y| {
+        let [r, g, b] = RED;
+        if (200..400).contains(&x) && (100..200).contains(&y) { image::Rgba([r, g, b, 255]) } else { image::Rgba([0; 4]) }
+    });
+    let mut bytes = vec![];
+    full.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    write(&pic, &bytes);
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    let doc_path = dir.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    std::fs::remove_file(&pic).unwrap();
+    open(&mut s, &doc_path);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let before = image(&s, id);
+    assert!(s.doc().unwrap().doc.images[&before.key].is_proxy(), "the preview stands in");
+    let pixels = s.doc().unwrap().doc.images.clone();
+    let b = bounds(&s, id);
+    let half = json!([b.x0, b.y0, b.width() / 2.0, b.height()]);
+    for p in [json!({"rect": half}), json!({"rect": [b.x0 + 0.3, b.y0 + 0.3, 50, 50], "ppi": 36}), json!({"trim": true})] {
+        let e = s.execute("object.cropImage", &p).unwrap_err().to_string();
+        assert!(e.contains("the linked image shows its preview"), "{p}: {e}");
+        assert_eq!((image(&s, id), bounds(&s, id)), (before.clone(), b), "{p}");
+        assert!(s.doc().unwrap().doc.images == pixels, "{p}: the pixels");
+        assert!(s.doc().unwrap().history.undo.is_empty(), "{p}: no undo step");
+    }
+    // The file is back: opened again, the image is trimmed to the block it holds.
+    write(&pic, &bytes);
+    open(&mut s, &doc_path);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("object.cropImage", &json!({"trim": true})).unwrap();
+    assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(200), Some(100)), "{r}");
+}
+
 /// The path of the file image `id` links to.
 fn link_path(s: &Session, id: NodeId) -> String {
     image(s, id).link.map(|l| l.path).unwrap_or_default()
