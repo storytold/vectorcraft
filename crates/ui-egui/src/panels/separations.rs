@@ -587,6 +587,34 @@ mod tests {
         assert!(czech && !english, "the menu shows {shown:?}");
     }
 
+    /// In a narrow panel the CMYK working space is cut short in its menu, and a rest on the menu shows the
+    /// profile's whole name.
+    #[test]
+    fn a_cut_cmyk_working_space_shows_its_whole_name_on_hover() {
+        use craft::ui::contract::Role;
+        // The working spaces are process-wide.
+        if !crate::testing::in_own_process("panels::separations::tests::a_cut_cmyk_working_space_shows_its_whole_name_on_hover") {
+            return;
+        }
+        let name = cms::working_settings().cmyk;
+        assert_eq!(name, cms::GENERIC_CMYK);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let mut panel = Panel::new(app, settings_rows);
+        panel.room(egui::vec2(240.0, 600.0));
+        panel.frame();
+        let at = panel.rect_role("CMYK:", Role::COMBO_BOX);
+        assert!(at.width() < 240.0, "the CMYK menu fits the panel: {at:?}");
+        let before = panel.painted(&name).len();
+        panel.frame_with(vec![egui::Event::PointerMoved(at.center())]);
+        panel.advance(craft::ui::contract::tooltip::DELAY);
+        panel.frame();
+        panel.frame();
+        let shown = panel.painted(&name);
+        assert_eq!(shown.len(), before + 1, "a rest on the cut CMYK menu shows {name:?} whole: {shown:?}");
+        assert!(shown.iter().any(|rect| !at.contains_rect(*rect)), "the whole name shows outside the menu: {shown:?} {at:?}");
+    }
+
     #[test]
     fn load_profile_only_offers_a_picker_that_returns_a_path() {
         use craft::host::ScriptedFiles;
