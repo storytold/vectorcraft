@@ -240,16 +240,27 @@ pub(crate) fn import_finding(
     // usvg wraps everything in an id-less group carrying the viewBox transform when needed.
     let mut top = tree.root();
     let mut base = Affine::scale(k) * aff(top.transform());
+    // The root's user space → document points. Without a `viewBox` that maps to other units,
+    // usvg adds no group of its own, so a wrapper group is the file's art and its transform
+    // moves the art only.
+    let mut user = base;
+    let view_box_moves = xml.root_element().attribute("viewBox").and_then(|v| svgtypes::ViewBox::from_str(v).ok()).is_some_and(|vb| {
+        let (w, h) = (f64::from(size.width()), f64::from(size.height()));
+        vb.x != 0.0 || vb.y != 0.0 || (vb.w - w).abs() > 1e-9 * w.max(1.0) || (vb.h - h).abs() > 1e-9 * h.max(1.0)
+    });
     if let Some(g) = im.wrapper(top) {
         base *= aff(g.transform());
+        if view_box_moves {
+            user = base;
+        }
         top = g;
     }
-    if let Some(boards) = inkscape_pages(&xml, base) {
+    if let Some(boards) = inkscape_pages(&xml, user) {
         im.doc.artboards = boards;
     }
     // The units and guides Preserve Editing kept, in the root's user space (applied once layers
     // exist).
-    let settings = saved_settings(&xml, base, &mut im.warnings);
+    let settings = saved_settings(&xml, user, &mut im.warnings);
 
     // Top-level `<g id>` elements become layers (as in the reference app), named from their
     // labels (`data-name`…) else their ids; otherwise all art goes into "Layer 1". A clip path on

@@ -410,16 +410,23 @@ impl Writer<'_> {
     /// The `<vectorcraft:settings>` lines (depth, markup) that [`ExportOptions::preserve_editing`]
     /// writes beside the native document: the document's units and its ruler guides in SVG user
     /// units, which an import of the SVG as plain art restores when the native document is not
-    /// used. A guide of another artboard than the one written is left out, as is its art. None
-    /// without Preserve Editing, and when there is nothing to keep (pixels with root dimensions
-    /// that reopen in pixels, and no guides).
+    /// used. With one artboard written, a guide of another artboard is left out, as is its art.
+    /// With the bounds of all art written, every guide is kept, and artboard guides stay artboard
+    /// guides only when the document has one artboard (the file holds one). None without Preserve
+    /// Editing, and when there is nothing to keep (pixels with root dimensions that reopen in
+    /// pixels, and no guides).
     fn settings(&self) -> Vec<(usize, String)> {
         let doc = self.doc;
         if !self.opts.preserve_editing {
             return vec![];
         }
         let board = self.opts.artboard.and_then(|i| doc.artboards.get(i)).map(|a| a.id);
-        let guides: Vec<_> = doc.ruler_guides().into_iter().filter(|g| g.pos.is_finite() && g.artboard.is_none_or(|a| Some(a) == board)).collect();
+        let keep_artboard = board.is_some() || doc.artboards.len() == 1;
+        let guides: Vec<_> = doc
+            .ruler_guides()
+            .into_iter()
+            .filter(|g| g.pos.is_finite() && (board.is_none() || g.artboard.is_none_or(|a| Some(a) == board)))
+            .collect();
         let root_reopens_in_pixels = self.opts.responsive || self.opts.units.is_none_or(|u| u == crate::SizeUnit::Px);
         if doc.units == vectorcraft_doc::Unit::Pixels && root_reopens_in_pixels && guides.is_empty() {
             return vec![];
@@ -434,7 +441,7 @@ impl Writer<'_> {
             let at = self.xf * Point::new(g.pos, g.pos);
             let pos = self.num(if g.vertical { at.x } else { at.y });
             let mut s = format!("<vectorcraft:guide orientation=\"{}\" position=\"{pos}\"", if g.vertical { "vertical" } else { "horizontal" });
-            if g.artboard.is_some() {
+            if g.artboard.is_some() && keep_artboard {
                 s.push_str(" artboard=\"true\"");
             }
             if let Some(name) = g.name.as_deref().filter(|name| valid_xml_value(name)) {

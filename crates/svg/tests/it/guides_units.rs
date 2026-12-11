@@ -47,6 +47,51 @@ fn units_and_guides_reopen_where_the_art_is() {
     );
 }
 
+/// Written at the bounds of all art (no artboard), the file keeps every guide where it was
+/// relative to the art; with two artboards the artboard guides come back as canvas guides, and
+/// with one they stay artboard guides.
+#[test]
+fn units_and_guides_of_the_art_bounds_keep_every_guide() {
+    let opts = ExportOptions { artboard: None, ..on() };
+    let back = import(&export(&doc(), &opts)).unwrap();
+    let guides = back.ruler_guides();
+    let at = |vertical: bool| -> Vec<f64> { guides.iter().filter(|g| g.vertical == vertical).map(|g| g.pos).collect() };
+    let (v, h) = (at(true), at(false));
+    assert_eq!((v.len(), h.len()), (2, 2), "{guides:?}");
+    // The root's size in millimeters is written at the export's precision, as for the art.
+    assert!((v[1] - v[0] - 320.0).abs() < 0.05 && (h[1] - h[0] - 50.0).abs() < 0.05, "{guides:?}");
+    assert!(guides.iter().all(|g| g.artboard.is_none()), "two artboards: no artboard of the file is theirs: {guides:?}");
+
+    let mut one = doc();
+    one.artboards.truncate(1);
+    let back = import(&export(&one, &opts)).unwrap();
+    let guides = back.ruler_guides();
+    assert_eq!(guides.len(), 4, "{guides:?}");
+    let board = Some(back.artboards[0].id);
+    assert_eq!(guides.iter().filter(|g| g.artboard == board).count(), 2, "{guides:?}");
+}
+
+/// The settings are in the root's user space: a transform on a group that holds the art moves
+/// the art, not the guides, with and without a `viewBox` that scales.
+#[test]
+fn a_transformed_art_group_leaves_the_guides_in_place() {
+    for (root, scale) in [
+        (r#"width="100" height="100""#, 1.0),
+        (r#"width="100" height="100" viewBox="0 0 100 100""#, 1.0),
+        (r#"width="200" height="200" viewBox="0 0 100 100""#, 2.0),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" {root}>
+  <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12"/></vc:settings></metadata>
+  <g transform="translate(20 0)"><rect width="10" height="10"/></g>
+</svg>"#
+        );
+        let d = import(&svg).unwrap();
+        let guides: Vec<_> = d.ruler_guides().iter().map(|g| (g.vertical, (g.pos * 1000.0).round() / 1000.0)).collect();
+        assert_eq!(guides, vec![(true, 12.0 * scale)], "{root}");
+    }
+}
+
 #[test]
 fn written_beside_the_native_document_only_with_preserve_editing() {
     let d = doc();
