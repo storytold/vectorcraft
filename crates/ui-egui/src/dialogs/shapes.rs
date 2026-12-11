@@ -130,8 +130,8 @@ fn start_values(app: &VectorcraftApp, kind: &str) -> Map<String, Value> {
         "ellipse" => json!({"width": 100.0, "height": 100.0, "anchors": kept("anchors", Value::Null)}),
         // The radius starts at General › Corner Radius, which OK sets to the radius typed.
         "roundedRectangle" => json!({"width": 100.0, "height": 100.0, "radius": app.session.prefs.corner_radius}),
-        "polygon" => json!({"radius": 50.0, "sides": kept("sides", Value::Null)}),
-        "star" => json!({"radius1": 50.0, "radius2": 25.0, "points": kept("points", Value::Null)}),
+        "polygon" => json!({"radius": 50.0, "sides": kept("sides", Value::Null), "sizeByEdge": false, "edgeLength": 50.0}),
+        "star" => json!({"radius1": 50.0, "radius2": 25.0, "points": kept("points", Value::Null), "sizeByEdge": false, "edgeLength": 50.0}),
         "lineSegment" => json!({"length": size("length", 100.0), "angle": size("angle", 0.0), "fillLine": flag("fillLine", false)}),
         "spiral" => json!({
             "radius": 50.0,
@@ -181,7 +181,16 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, i
             if matches!(kind, "rectangularGrid" | "polarGrid") {
                 params.push(reference_param("reference", ""));
             }
-            params.extend(form::grid_params(kind, values, lengths));
+            let shape = form::grid_params(kind, values, lengths);
+            if matches!(kind, "polygon" | "star") {
+                params.push(Param::new("sizeByEdge", tl!("Size by Edge Length"), ParamKind::bool(false)));
+                params.push(Param::number("edgeLength", tl!("Edge Length:"), 50.0, 1.0, 3).length(lengths).visible_when("sizeByEdge", true));
+                params.extend(
+                    shape.into_iter().map(|row| if kind == "polygon" && row.key == "radius" { row.visible_when("sizeByEdge", false) } else { row }),
+                );
+            } else {
+                params.extend(shape);
+            }
             let switches = match kind {
                 "spiral" => vec![("clockwise", tl!("Clockwise"), true)],
                 "lineSegment" => vec![("fillLine", tl!("Fill Line"), false)],
@@ -509,7 +518,7 @@ fn confirm(app: &mut VectorcraftApp, kind: &str, fields: &DialogFields) -> Resul
     let corner_radius = if kind == "roundedRectangle" { Some(rounded_radius(app, fields)?) } else { None };
     let (width, height) = (length_of(fields, "width", 100.0), length_of(fields, "height", 100.0));
     let (bx, by) = box_origin(click, width, height);
-    let (id, params) = match kind {
+    let (id, mut params) = match kind {
         "ellipse" => ("shape.ellipse", json!({"x": bx, "y": by, "width": width, "height": height, "anchors": ellipse_anchors(fields)})),
         "polygon" => (
             "shape.polygon",
@@ -578,6 +587,9 @@ fn confirm(app: &mut VectorcraftApp, kind: &str, fields: &DialogFields) -> Resul
         ),
         _ => return Err(format!("the {kind} tool has no size dialog")),
     };
+    if matches!(kind, "polygon" | "star") && fields.bool("sizeByEdge").unwrap_or(false) {
+        params["edgeLength"] = json!(length_of(fields, "edgeLength", f64::NAN));
+    }
     let options = options.or_else(|| {
         (kind == "spiral")
             .then(|| object(json!({"decay": params["decay"], "segments": params["segments"], "clockwise": params["clockwise"]})))

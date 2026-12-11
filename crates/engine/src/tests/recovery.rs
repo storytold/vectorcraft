@@ -355,6 +355,23 @@ fn a_restored_copy_still_refuses_to_replace_the_file_an_import_left_things_out_o
     assert_eq!(st.import_losses, ["hidden layers have art this can't read"]);
 }
 
+/// A restored copy of a PDF opened with its text as outlines reverts to the PDF that way.
+#[test]
+fn a_restored_copy_keeps_the_text_choice_its_pdf_opened_with() {
+    let (mut s, store) = session();
+    s.doc_mut().unwrap().path = Some("/art/Flyer.pdf".into());
+    s.doc_mut().unwrap().format = "pdf";
+    s.doc_mut().unwrap().opened_text_as = vectorcraft_pdf::TextAs::Outlines;
+    s.doc_mut().unwrap().opened_from_pdf_content = true;
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+
+    let mut s = relaunch(&store);
+    s.execute("file.recovery.restore", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!((st.opened_text_as, st.opened_from_pdf_content), (vectorcraft_pdf::TextAs::Outlines, true));
+}
+
 #[test]
 fn another_running_apps_copies_are_never_offered() {
     let store = Arc::new(MemoryStore::default());

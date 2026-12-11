@@ -33,6 +33,10 @@ pub struct LoadOptions {
     pub grays: Grays,
     /// What a PDF's text becomes.
     pub text_as: TextAs,
+    /// What a PDF's text becomes when the params give no `textAs` (`textAsDefault`): it applies to a
+    /// PDF the reader opens that carries neither an editor's copy of its art nor a VectorCraft
+    /// document and whose pages don't open as links ([`Self::text_as_for`]).
+    pub text_as_default: Option<TextAs>,
     /// A PDF's optional content groups become layers (else one layer per page, without the art
     /// that is off), and a PSD or PSB file's layers become layers (else its merged image opens).
     pub layers: bool,
@@ -79,6 +83,7 @@ impl Default for LoadOptions {
             color_mode: None,
             grays: Grays::default(),
             text_as: TextAs::default(),
+            text_as_default: None,
             layers: true,
             hidden_layers: false,
             import_slices: true,
@@ -98,7 +103,8 @@ impl Default for LoadOptions {
 impl LoadOptions {
     /// From command params: `pages` (`"2-3, 5"`, a page number or `"all"`), `page` (one page, when
     /// `pages` isn't given), `cropTo` (or `crop`), `password`, `colorMode` (`rgb` | `cmyk`) with `grays`,
-    /// `textAs` (`text` | `outlines`), `layers` (true | false), `hiddenLayers` (true | false),
+    /// `textAs` (`text` | `outlines`), `textAsDefault` (`text` | `outlines`; set aside when `textAs`
+    /// is given), `layers` (true | false), `hiddenLayers` (true | false),
     /// `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
     /// `legacyNameEncoding` (one of [`vectorcraft_eps::NameEncoding::LABELS`]), `linkPages` (true |
     /// false), `dxf` (the DXF import options) and `svgSizing` (`legacy` | `standard`).
@@ -120,7 +126,16 @@ impl LoadOptions {
             Some(m) => return Err(bad(cmd, format!("colorMode must be rgb or cmyk, not `{m}`"))),
         };
         let grays = Grays::param(cmd, p)?;
-        let text_as = choice(cmd, "textAs", text_param(p, "textAs", cmd)?)?;
+        let given_text_as = text_param(p, "textAs", cmd)?;
+        let text_as = choice(cmd, "textAs", given_text_as)?;
+        // Checked even when `textAs` sets it aside.
+        let text_as_default = match text_param(p, "textAsDefault", cmd)? {
+            Some(id) => {
+                let t: TextAs = choice(cmd, "textAsDefault", Some(id))?;
+                given_text_as.is_none().then_some(t)
+            }
+            None => None,
+        };
         let layers = match p.get("layers").filter(|v| !v.is_null()) {
             None => true,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "layers must be true or false"))?,
@@ -168,6 +183,7 @@ impl LoadOptions {
             color_mode,
             grays,
             text_as,
+            text_as_default,
             layers,
             hidden_layers,
             import_slices,
@@ -182,6 +198,18 @@ impl LoadOptions {
             link_pages,
             path: None,
         })
+    }
+
+    /// What the text of a file of format `format` (a [`super::Format`] id) becomes: `textAs`, or,
+    /// when the params gave none, `textAsDefault` for a PDF that carries neither an editor's copy of
+    /// its art nor a VectorCraft document (`editor_copy`: Outlines would open it from its PDF content
+    /// instead) and whose pages don't open as links (a linked page shows the file's own text). A `.ai`
+    /// or `.ait` file reads `textAs` only.
+    pub fn text_as_for(&self, format: &str, editor_copy: bool) -> TextAs {
+        match self.text_as_default {
+            Some(t) if format == "pdf" && !editor_copy && !self.link_pages => t,
+            _ => self.text_as,
+        }
     }
 
     /// Does the document read only part of the file, or read it differently (a page range, another
@@ -217,6 +245,12 @@ impl LoadOptions {
             ..Default::default()
         })
     }
+}
+
+/// Does the PDF `opened` carry an editor's copy of its art or a VectorCraft document? Its text then
+/// follows `textAs` only, not `textAsDefault` ([`LoadOptions::text_as_for`]).
+pub fn carries_copy(opened: &vectorcraft_pdf::Opened) -> bool {
+    opened.has_illustrator_data() || opened.has_editing_file()
 }
 
 /// The option of `T` named `id` (any case), for param `key`; not given: the default.

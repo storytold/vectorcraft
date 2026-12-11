@@ -201,6 +201,13 @@ pub struct DocState {
     /// writes the saved file's relative paths and leaves the open document's links as they are.
     /// `None`: the document's own file. Not saved ([`crate::cmd::links::LinkBase`]).
     pub links_from: Option<String>,
+    /// The `textAs` the document's file was opened with (`document.open`): File › Revert reads the
+    /// file again with it. Not saved.
+    pub opened_text_as: vectorcraft_pdf::TextAs,
+    /// The document was read from the PDF content of a PDF file that carries neither an editor's
+    /// copy of its art nor a VectorCraft document, without linking its pages:
+    /// opened again, it follows the PDF Text preference. Not saved.
+    pub opened_from_pdf_content: bool,
     /// Transform Again after a perspective move or scale (Perspective Selection tool): the
     /// `perspective.transform` params it repeats. `None` once an ordinary transform follows.
     pub last_perspective: Option<Value>,
@@ -621,6 +628,8 @@ impl DocState {
             imported_from: None,
             import_losses: vec![],
             links_from: None,
+            opened_text_as: Default::default(),
+            opened_from_pdf_content: false,
             last_perspective: None,
             opened_by: file_access::current(),
             by_script: None,

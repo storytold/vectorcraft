@@ -208,8 +208,12 @@ fn artboard_rows(count: usize) -> Vec<Param> {
     vec![
         // `__hasArtboards` is the dialog's own mirror of the document's artboard count.
         check("useArtboards", tl!("Use Artboards"), true).enabled_when("__hasArtboards", true).tooltip(reason),
-        Param::new("allArtboards", tl!("Artboards:"), range).enabled_when("useArtboards", true),
-        Param::new("range", tl!("Range:"), ParamKind::text("")).enabled_when("allArtboards", "false").hint(format!("1-{count}")),
+        Param::new("allArtboards", tl!("Artboards:"), range).enabled_when("__hasArtboards", true).enabled_when("useArtboards", true),
+        Param::new("range", tl!("Range:"), ParamKind::text(""))
+            .enabled_when("__hasArtboards", true)
+            .enabled_when("useArtboards", true)
+            .enabled_when("allArtboards", "false")
+            .hint(format!("1-{count}")),
     ]
 }
 
