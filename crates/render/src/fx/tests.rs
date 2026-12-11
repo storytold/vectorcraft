@@ -4840,3 +4840,59 @@ fn a_three_d_draft_draws_low_quality_until_it_ends() {
         assert!(r.render(&high, 200, 200, view, &still).pixels == high_frame, "the frame after the draft draws High again (blur {blur})");
     }
 }
+
+/// A retry after one ink raster is reduced must still draw every fitting symbol and carry
+/// vector black eligibility at the new sampling phase, beside native CMYK image black.
+#[test]
+fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
+    use crate::ink::Ink;
+    use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, NodeKind, Symbol};
+
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), vec![("sketch.tornEdges", json!({}))]);
+    d.color_mode = ColorMode::Cmyk;
+    let inks = vectorcraft_doc::cmyk::Inks::new(20, 20, [0, 0, 0, 255].repeat(400)).unwrap();
+    d.images.insert("black".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    let image = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "black".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::translate((285.0, 160.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    d.insert(Some(d.layers[0].id), usize::MAX, image).unwrap();
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(292.0, 172.0, 296.0, 176.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    d.symbols.push(Symbol { dynamic: false, name: "Black".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Black".into(), xf: Affine::IDENTITY });
+    d.insert(Some(d.layers[0].id), usize::MAX, instance).unwrap();
+    let opts = RenderOptions { rich_black: true, image_mips: true, ..Default::default() };
+    let view = Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    r.render(&d, 640, 400, view, &opts);
+    let e = r.pixel_fx.iter_mut().find(|((_, _, ink), _)| *ink == Ink::K).unwrap().1;
+    let (crop, copy, rel) = e.shown.take().unwrap();
+    e.image = copy;
+    e.k = 1.0;
+    e.rel = rel;
+    e.view = Some(crop);
+    e.pan = None;
+    let view = Affine::translate((0.5, 0.5)) * view;
+    let retries = crate::renderer::ink_retries();
+    crate::renderer::SYMBOL_START.set(vectorcraft_doc::MAX_SYMBOL_NODES - 1);
+    let got = r.render(&d, 640, 400, view, &opts);
+    let fresh = Renderer::new().render(&d, 640, 400, view, &opts);
+    crate::renderer::SYMBOL_START.set(0);
+    assert!(crate::renderer::ink_retries() > retries, "asymmetric trimming retries the planes");
+    assert!(got.pixels == fresh.pixels, "retry and fresh frame agree on image and vector black");
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0).to_rgba8(1.0);
+    assert!(got.pixel(300, 190).iter().zip(cyan).all(|(a, b)| a.abs_diff(b) <= 1), "the fitting symbol draws on every pass");
+    assert!(got.pixel(500, 190)[0] > 0, "native image black stays profile-colored");
+}
