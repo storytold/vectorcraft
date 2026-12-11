@@ -629,12 +629,20 @@ pub(crate) fn draw_radios(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Do the panel, the stop popover and swatch drops edit the points of `g`, the gradient behind
-/// the active proxy? Only for a freeform gradient on art: the one the active tool paints with, and
-/// the default for new art shown with nothing selected, lie on no object, so their stops stand for
-/// their colors, as in the Color panel.
+/// the active proxy ([`proxy_edits_points`])?
 pub(crate) fn edits_points(app: &VectorcraftApp, g: &GradientPaint) -> bool {
-    let on_art = app.session.active().is_some_and(|st| !st.selection.subjects().is_empty());
-    g.gradient.kind == GradientKind::Freeform && on_art && !app.session.tool_paints(!app.session.fill_active)
+    proxy_edits_points(app, g, !app.session.fill_active)
+}
+
+/// Does a color picked for `g`, the gradient behind the Fill (`stroke` false) or Stroke proxy, go
+/// to one of its points? Only for a freeform gradient on art: the one the active tool paints with,
+/// and the default for new art, shown with no art selected (a targeted empty layer has none), lie
+/// on no object, so their stops stand for their colors, as in the Color panel.
+pub(crate) fn proxy_edits_points(app: &VectorcraftApp, g: &GradientPaint, stroke: bool) -> bool {
+    let s = &app.session;
+    // With no objects, a targeted layer's own appearance row can still be the proxy's source.
+    let on_art = || s.active().is_some_and(|st| !st.selection.objects.is_empty()) || s.proxy_source_id(stroke).is_some();
+    g.gradient.kind == GradientKind::Freeform && !s.tool_paints(stroke) && on_art()
 }
 
 /// The gradient behind the active proxy.
