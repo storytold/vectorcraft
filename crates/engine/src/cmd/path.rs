@@ -214,7 +214,7 @@ fn corner_sources(d: &Document, id: NodeId) -> Option<Vec<Vec<usize>>> {
 /// corners they come from, as [`corner_sources`] gives them), point the selected anchors and the
 /// key anchor of `sel` on that path at the anchors of the same corners, and drop the path's
 /// selected segments. An unchanged layout leaves `sel` as it is.
-fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Vec<usize>], after: &[Vec<usize>]) {
+pub(super) fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Vec<usize>], after: &[Vec<usize>]) {
     if before == after {
         return;
     }
@@ -759,7 +759,7 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok(());
         }
-        super::draw2::with_anchor_path(d, id, |path| {
+        super::draw2::with_anchor_path(d, sel, id, |path| {
             let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             let old_point = a.p;
             let old_handle = if out { a.h_out } else { a.h_in };
@@ -907,8 +907,8 @@ fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out
     if unchanged {
         return ok();
     }
-    s.edit("Reshape", |d, _| {
-        super::draw2::with_anchor_path(d, id, |path| {
+    s.edit("Reshape", |d, sel| {
+        super::draw2::with_anchor_path(d, sel, id, |path| {
             let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             let pull_out = sp.has_segment(ai, !out);
             let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
@@ -1052,7 +1052,7 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 return Ok(());
             }
-            return super::draw2::with_anchor_path(d, id, |path| {
+            return super::draw2::with_anchor_path(d, sel, id, |path| {
                 let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
                 *a = a.transform(craft_geom::Affine::translate(pos - a.p));
                 Ok(())
@@ -2824,7 +2824,7 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             let idx = if let Some(idx) = kept {
                 idx
             } else {
-                super::draw2::with_anchor_path(d, id, |path| {
+                super::draw2::with_anchor_path(d, sel, id, |path| {
                     let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
                     if seg >= sp.segment_count() {
                         return Err(EngineError::Other("no such segment".into()));

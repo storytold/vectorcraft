@@ -1145,3 +1145,55 @@ fn recutting_text_corners_keeps_a_selected_straight_anchor() {
     let selected = st.selection.anchors.get(&id).unwrap();
     assert!(selected.iter().any(|(si, ai)| frame.subpaths.get(*si).and_then(|sp| sp.anchors.get(*ai)).is_some_and(|a| near(a.p, midpoint))));
 }
+
+#[test]
+fn generic_frame_conversion_remaps_selected_sources() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 4]], "mode": "set"})).unwrap();
+    s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 1, "to": "corner"})).unwrap();
+    let st = s.doc().unwrap();
+    let lc = vectorcraft_doc::LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    let sources: std::collections::BTreeSet<_> = st.selection.partial(id).unwrap().iter().map(|(si, ai)| lc.sources()[*si][*ai]).collect();
+    assert_eq!(sources, [2].into_iter().collect());
+}
+
+#[test]
+fn relative_frame_width_resize_keeps_height_and_fractions() {
+    let mut s = session();
+    let path = s.execute("path.create", &json!({"d": "M0 100 L100 0 L200 100 Z"})).unwrap();
+    let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("text.areaOptions", &json!({"id": id.0, "fit": "none"})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [1], "radius": 20, "relativeRadii": true})).unwrap();
+    let before = text(&s, id).area_frame().unwrap().bounds().unwrap();
+    let fraction = vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().radius(1);
+    s.execute("text.areaOptions", &json!({"id": id.0, "width": 400})).unwrap();
+    let after = text(&s, id).area_frame().unwrap().bounds().unwrap();
+    assert!((after.width() - 400.0).abs() < 1e-6);
+    assert!((after.height() - before.height()).abs() < 1e-6);
+    assert!(near(after.origin(), before.origin()));
+    let lc = vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert!(lc.radii_relative());
+    assert_eq!(lc.radius(1), fraction);
+}
+
+#[test]
+fn generic_frame_conversion_checks_rebuilt_unselected_bounds() {
+    let mut s = session();
+    let path = s.execute("path.create", &json!({"d": "M3999900 0 L3999700 100 L3999700 -100 Z"})).unwrap();
+    let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": "Text"})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("text.areaOptions", &json!({"id": id.0, "fit": "none"})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 100})).unwrap();
+    let anchor = text(&s, id).area_frame().unwrap().subpaths[0].anchors[0].p;
+    s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 0, "x": anchor.x + 120.0, "y": anchor.y})).unwrap();
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let history = undo_len(&s);
+    let error = s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 0, "to": "corner"})).unwrap_err();
+    assert!(error.to_string().contains("within the canvas"), "{error}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), history);
+}

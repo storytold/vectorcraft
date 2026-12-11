@@ -342,6 +342,7 @@ pub struct DirectSelectionTool {
     pending_frame_sources: BTreeMap<NodeId, BTreeSet<usize>>,
     /// Drawn-to-source layout at the press, preserving exact picks until topology changes.
     frame_layouts: BTreeMap<NodeId, Vec<Vec<usize>>>,
+    pending_handle_layout: Option<(NodeId, Vec<Vec<usize>>)>,
     /// Valid frame picks at the start of a corner interaction, restored if Escape cancels it.
     corner_frame_before: Option<BTreeMap<NodeId, BTreeSet<AnchorRef>>>,
     /// The already selected frame anchor the press landed on without Shift: a click (no drag)
@@ -398,6 +399,7 @@ impl DirectSelectionTool {
             frame_revision: (0, 0),
             pending_frame_sources: BTreeMap::new(),
             frame_layouts: BTreeMap::new(),
+            pending_handle_layout: None,
             corner_frame_before: None,
             frame_click: None,
             handles: BTreeMap::new(),
@@ -1271,6 +1273,7 @@ impl Tool for DirectSelectionTool {
             || matches!(self.state, State::Handle { id, .. } if cx.doc.node(id).is_some_and(is_area_type)))
             && !self.frame.is_empty();
         self.pending_frame_sources.clear();
+        self.pending_handle_layout = None;
         let kept = self.handle_press.take().filter(|press| press.keeps_picks && matches!(self.state, State::Handle { .. }));
         let handles = matches!(self.state, State::Handles { .. }) || kept.is_some();
         if let Some(press) = kept {
@@ -1297,8 +1300,12 @@ impl Tool for DirectSelectionTool {
     }
     fn notify(&mut self, cx: &ToolContext, what: &str) {
         if what == FRAME_PICKED {
+            let handle_layout = self.pending_handle_layout.take();
             for (id, selected) in std::mem::take(&mut self.pending_frame_sources) {
                 if let Some(live) = cx.doc.node(id).and_then(vectorcraft_doc::LiveCorners::of) {
+                    if handle_layout.as_ref().is_some_and(|(active, before)| *active == id && before == live.sources()) {
+                        continue;
+                    }
                     let mapped = live
                         .sources()
                         .iter()
@@ -1339,6 +1346,7 @@ impl Tool for DirectSelectionTool {
             }
             (PointerKind::Down, _) => {
                 self.pending_frame_sources.clear();
+                self.pending_handle_layout = None;
                 // A press anywhere but on a handle lets the picked handles go.
                 let picks = self.picked_handles(cx);
                 self.handles.clear();
@@ -1750,6 +1758,7 @@ impl DirectSelectionTool {
     /// one when the press is released without a drag. A drag moves them all.
     fn press_frame_anchor(&mut self, cx: &ToolContext, id: NodeId, anchor: AnchorRef, p: Point, shift: bool) -> Vec<Action> {
         self.pending_frame_sources.clear();
+        self.pending_handle_layout = None;
         let mut picked: BTreeMap<NodeId, BTreeSet<AnchorRef>> =
             self.frame_anchors(cx).into_iter().map(|(id, v)| (id, v.into_iter().collect())).collect();
         let on = picked.get(&id).is_some_and(|set| set.contains(&anchor));
@@ -1793,6 +1802,7 @@ impl DirectSelectionTool {
     /// on a path's path, of `id`: select the text and get ready to drag `items`.
     fn press_type_area(&mut self, cx: &ToolContext, id: NodeId, items: FrameAnchors, p: Point, shift: bool) -> Vec<Action> {
         self.pending_frame_sources.clear();
+        self.pending_handle_layout = None;
         self.remember_frame_layouts(cx);
         let corners = frame_source_ids(cx, &items);
         self.state = State::TypeArea { items, corners, start: p, began: false };
@@ -2130,6 +2140,7 @@ impl DirectSelectionTool {
         if cx.doc.node(id).is_some_and(is_area_type) {
             self.remember_frame_layouts(cx);
             self.pending_frame_sources = frame_source_ids(cx, &self.frame_anchors(cx));
+            self.pending_handle_layout = self.frame_layouts.get(&id).cloned().map(|layout| (id, layout));
         }
         let drag = cx.doc.node(id).and_then(|n| match &n.kind {
             NodeKind::Path { path, .. } => {

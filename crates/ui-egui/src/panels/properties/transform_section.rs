@@ -95,9 +95,10 @@ pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let own_rows = matches!(st.selection.objects[..], [id]
         if st.doc.node(id).is_some_and(|n| matches!(n.live_shape(), Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. }))));
     // A corner of a path is Direct-Selected.
-    let corner_selected = st.selection.objects.iter().any(|id| {
-        st.doc.node(*id).and_then(LiveCorners::of).is_some_and(|lc| st.selection.partial(*id).is_some_and(|a| !lc.corners_of(a).is_empty()))
-    });
+    let corner_selected = !app.session.frame_corner_picks().is_empty()
+        || st.selection.objects.iter().any(|id| {
+            st.doc.node(*id).and_then(LiveCorners::of).is_some_and(|lc| st.selection.partial(*id).is_some_and(|a| !lc.corners_of(a).is_empty()))
+        });
     if !own_rows && !corner_selected {
         return;
     }

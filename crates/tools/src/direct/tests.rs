@@ -3063,6 +3063,10 @@ fn a_frame_handle_edit_remaps_local_picks_after_the_corner_is_uncut() {
     tool.press_handle(&context, &PointerEvent::new(PointerKind::Down, 0.0, 0.0), Point::ZERO, (id, 0, 2, false), BTreeMap::new());
 
     assert_eq!(tool.frame_anchors(&context), vec![(id, vec![(0, 2)])], "a handle press keeps the exact drawn anchor");
+    tool.release_single_handle(&context, id);
+    tool.notify(&context, FRAME_PICKED);
+    assert_eq!(tool.frame.get(&id), Some(&BTreeSet::from([(0, 2)])), "an undragged handle release keeps the exact pick");
+    tool.press_handle(&context, &PointerEvent::new(PointerKind::Down, 0.0, 0.0), Point::ZERO, (id, 0, 2, false), BTreeMap::new());
     let corners = tool.pending_frame_sources.clone();
     tool.state = State::TypeArea { items: vec![(id, vec![(0, 2)])], corners, start: Point::ZERO, began: true };
     assert_eq!(tool.frame_anchors(&context), vec![(id, vec![(0, 2)])], "unchanged anchor previews keep exact picks");

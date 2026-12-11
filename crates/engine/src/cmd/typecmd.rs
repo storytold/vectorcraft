@@ -1290,7 +1290,7 @@ fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>) -> bool {
     let o = Affine::translate(b.origin().to_vec2());
     let xf = t.xf;
     let resize = |sx, sy, offset: Vec2| xf * Affine::translate(offset) * o * Affine::scale_non_uniform(sx, sy) * o.inverse() * xf.inverse();
-    if t.frame_corners.as_deref().is_some_and(|shape| matches!(shape, vectorcraft_doc::LiveShape::Path { radii_relative: false, .. })) {
+    if t.frame_corners.as_deref().is_some_and(|shape| matches!(shape, vectorcraft_doc::LiveShape::Path { .. })) {
         let original = t.clone();
         let (mut sx, mut sy) = (sx, sy);
         let mut offset = Vec2::ZERO;

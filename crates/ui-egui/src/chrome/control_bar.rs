@@ -576,6 +576,8 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if anchors != AnchorControls::None && group_on(app, "anchors") {
         group(ui, rank::GROUP, |ui| anchor_buttons(app, ui, anchors));
+    }
+    if (anchors != AnchorControls::None || !app.session.frame_corner_picks().is_empty()) && group_on(app, "anchors") {
         corner_radius(app, ui);
     }
     let object_options = group_on(app, "objectOptions");

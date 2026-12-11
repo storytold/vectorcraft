@@ -653,6 +653,12 @@ impl TextObject {
     /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
     /// that would not be finite.
     pub fn set_anchor_path(&mut self, path: &PathData) -> bool {
+        self.set_anchor_path_with_mapping(path, &mut None)
+    }
+    /// Replace an anchor path, also returning each new drawn anchor's original live-corner
+    /// source when the edit materializes or recuts corners. Callers use this to preserve picks.
+    pub fn set_anchor_path_with_mapping(&mut self, path: &PathData, mapping: &mut Option<Vec<Vec<usize>>>) -> bool {
+        *mapping = None;
         if let TextKind::Area { frame } = &self.kind
             && let Some(live) = &self.frame_corners
             && self.xf.determinant().is_finite()
@@ -669,7 +675,56 @@ impl TextObject {
             if same_shape && let Some(lc) = crate::LiveCorners::new(&before, Some(live.as_ref())) {
                 let mut base = lc.base.transformed(lc.xf);
                 let mut radii: Vec<_> = (0..base.anchor_count()).map(|i| lc.radius(i)).collect();
-                let kinds: Vec<_> = (0..base.anchor_count()).map(|i| lc.kind(i)).collect();
+                let mut kinds: Vec<_> = (0..base.anchor_count()).map(|i| lc.kind(i)).collect();
+                let mut sources = lc.sources().to_vec();
+                let mut origins: Vec<_> = (0..base.anchor_count()).collect();
+                let mut expand = std::collections::BTreeSet::new();
+                let mut changed_sources = std::collections::BTreeSet::new();
+                for (si, (old, new)) in before_in_document.subpaths.iter().zip(&path.subpaths).enumerate() {
+                    for (ai, (a, b)) in old.anchors.iter().zip(&new.anchors).enumerate() {
+                        if a != b {
+                            let source = sources[si][ai];
+                            if !changed_sources.insert(source) {
+                                expand.insert(source);
+                            }
+                        }
+                    }
+                }
+                for source in expand.into_iter().rev() {
+                    let mut first = 0;
+                    for (si, sp) in base.subpaths.iter_mut().enumerate() {
+                        if source < first + sp.anchors.len() {
+                            let refs: Vec<_> = sources[si].iter().enumerate().filter_map(|(ai, k)| (*k == source).then_some(ai)).collect();
+                            if refs.len() > 1 {
+                                let local = source - first;
+                                // Keep every drawn endpoint of this cut, in contour order. A cut at
+                                // the first vertex wraps around the contour's start.
+                                let mut refs = refs;
+                                if refs.first() == Some(&0) && refs.last() == Some(&(before.subpaths[si].anchors.len() - 1)) {
+                                    refs.rotate_right(1);
+                                }
+                                let anchors: Vec<_> = refs.iter().map(|ai| before.subpaths[si].anchors[*ai]).collect();
+                                let extra = anchors.len() - 1;
+                                sp.anchors.splice(local..=local, anchors);
+                                origins.splice(source..=source, vec![origins[source]; extra + 1]);
+                                radii.splice(source..=source, vec![0.0; extra + 1]);
+                                kinds.splice(source..=source, vec![lc.kind(source); extra + 1]);
+                                for from in &mut sources {
+                                    for k in from {
+                                        if *k > source {
+                                            *k += extra;
+                                        }
+                                    }
+                                }
+                                for (offset, ai) in refs.into_iter().enumerate() {
+                                    sources[si][ai] = source + offset;
+                                }
+                            }
+                            break;
+                        }
+                        first += sp.anchors.len();
+                    }
+                }
                 let mut edited_handles = Vec::new();
                 let mut changed = false;
                 for (si, (old_sp, new_sp)) in before.subpaths.iter().zip(&after.subpaths).enumerate() {
@@ -689,7 +744,7 @@ impl TextObject {
                         if old_doc == new_doc {
                             continue;
                         }
-                        let Some(source) = lc.sources().get(si).and_then(|s| s.get(ai)).copied() else { continue };
+                        let Some(source) = sources.get(si).and_then(|s| s.get(ai)).copied() else { continue };
                         let mut offset = 0;
                         let source_ref = base.subpaths.iter().enumerate().find_map(|(bsi, sp)| {
                             let r = (offset..offset + sp.anchors.len()).contains(&source).then_some((bsi, source - offset));
@@ -733,16 +788,17 @@ impl TextObject {
                 }
                 if changed {
                     let mut next = crate::LiveShape::Path { base, radii: std::mem::take(&mut radii), kinds, radii_relative: lc.radii_relative() };
-                    for (anchor, out, handle) in edited_handles {
-                        if !preserve_live_handle(&mut next, anchor, out, handle) {
-                            return false;
-                        }
+                    if !preserve_live_handles(&mut next, &edited_handles) {
+                        return false;
                     }
                     let path = next.to_path();
                     if !path.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()) {
                         return false;
                     }
+                    let Some(corners) = crate::LiveCorners::new(&path, Some(&next)) else { return false };
+                    let mapped = corners.sources().iter().map(|refs| refs.iter().map(|k| origins[*k]).collect()).collect();
                     if let TextKind::Area { frame } = &mut self.kind {
+                        *mapping = Some(mapped);
                         *frame = path;
                         self.frame_corners = Some(Box::new(next));
                         return true;
@@ -819,6 +875,29 @@ impl TextObject {
 /// live corner trims the segment. `cut_corners` shortens that cubic segment, scaling the selected
 /// control handle toward the anchor; invert that scaling on the uncut base until the regenerated
 /// frame retains the requested handle.
+fn preserve_live_handles(live: &mut crate::LiveShape, edited_handles: &[((usize, usize), bool, Point)]) -> bool {
+    let mut handles_fit = edited_handles.is_empty();
+    for _ in 0..12 {
+        for &(anchor, out, handle) in edited_handles {
+            if !preserve_live_handle(live, anchor, out, handle) {
+                return false;
+            }
+        }
+        let drawn = live.to_path();
+        let Some(corners) = crate::LiveCorners::new(&drawn, Some(live)) else { return false };
+        handles_fit = edited_handles.iter().all(|&(anchor, out, target)| {
+            corners
+                .drawn_anchor(anchor)
+                .and_then(|(si, ai)| drawn.subpaths.get(si)?.anchors.get(ai))
+                .is_some_and(|a| (if out { a.h_out } else { a.h_in }).distance(target) <= 1e-6)
+        });
+        if handles_fit {
+            break;
+        }
+    }
+    handles_fit
+}
+
 fn preserve_live_handle(live: &mut crate::LiveShape, (si, ai): (usize, usize), out: bool, target: Point) -> bool {
     let source = match live {
         crate::LiveShape::Path { base, .. } => {

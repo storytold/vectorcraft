@@ -458,7 +458,13 @@ pub(crate) fn picked_corners(app: &VectorcraftApp) -> Option<PickedCorners> {
     for &id in &st.selection.objects {
         let Some(n) = st.doc.node(id) else { continue };
         let Some(lc) = LiveCorners::of(n) else { continue };
-        let corners = st.selection.partial(id).map_or_else(|| lc.all(), |anchors| lc.corners_of(anchors));
+        let corners = app
+            .session
+            .frame_corner_picks()
+            .into_iter()
+            .find(|(picked_id, _)| *picked_id == id)
+            .map(|(_, refs)| lc.corners_of(&refs.into_iter().collect()))
+            .unwrap_or_else(|| st.selection.partial(id).map_or_else(|| lc.all(), |anchors| lc.corners_of(anchors)));
         if corners.is_empty() {
             continue;
         }
