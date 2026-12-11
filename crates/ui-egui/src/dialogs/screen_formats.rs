@@ -623,11 +623,22 @@ mod tests {
     fn asset_export_offers_the_same_explanation_in_its_format_picker() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        app.run("assets.add", json!({"ids": [rect["id"]]})).unwrap();
+        // A populated panel places settings above the footer. The picker reveals the current PDF
+        // row on open, where plain PDF and PDF Print are next to each other.
+        app.run("assets.settings.set", json!({"formats": [{"format": "pdf", "scale": "1x", "suffix": ""}]})).unwrap();
         let mut panel = Panel::new(app, crate::panels::asset_export::show);
-        panel.room(egui::vec2(420.0, 650.0));
+        panel.room(egui::vec2(420.0, 1000.0));
+        panel.frame();
+        assert_eq!(panel.value_role("Format", Role::COMBO_BOX).as_deref(), Some("PDF"));
+
+        let print = "PDF Print (adds printer's marks when chosen)";
         panel.click_role("Format", Role::COMBO_BOX);
-        assert!(panel.shows_role("PDF Print (adds printer's marks when chosen)", Role::LIST_BOX_OPTION));
-        assert!(panel.shows_role("PDF", Role::LIST_BOX_OPTION));
+        assert!(panel.shows_role("PDF", Role::LIST_BOX_OPTION), "the format picker opens on the plain PDF row");
+        panel.click_role(print, Role::LIST_BOX_OPTION);
+        let settings = panel.app().run("document.exportSettings", json!({})).unwrap();
+        assert_eq!(settings["settings"]["formats"][0]["marks"], print_marks());
     }
 
     #[test]
