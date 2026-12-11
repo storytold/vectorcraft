@@ -642,3 +642,56 @@ fn pattern_caches_keep_vector_and_image_black_coverage_separate() {
         assert_ne!(missing, warm.pixel(10, 10), "a missing pattern cannot reuse the cached tile");
     }
 }
+
+/// Ink-plane thumbnails keep both effect rasters between draws and retire art no longer drawn.
+/// Includes the first ink render's display conversion table setup.
+#[test]
+fn thumbnail_ink_passes_share_the_effect_cache_lifetime() {
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut d = doc(mode, None, Color::gray(0.9), Blend::Normal, 0.5);
+        let mut child = (**d.layers[0].children().unwrap().first().unwrap()).clone();
+        child.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "blur.gaussian".into(),
+            params: serde_json::json!({"radius": 1}),
+            visible: true,
+        });
+        let group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        let mut r = Renderer::new();
+        let draw = |r: &mut Renderer| r.render_node_thumbnail(&d, &group, 32, Some([255; 4])).unwrap().pixels;
+        let cold = draw(&mut r);
+        let images: Vec<_> = r.pixel_fx.values().map(|e| e.image.clone()).collect();
+        assert!(!images.is_empty(), "the child has a cached effect");
+        let before = crate::fx::RASTERIZED.get();
+        assert_eq!(draw(&mut r), cold, "a warm thumbnail keeps its appearance");
+        assert_eq!(crate::fx::RASTERIZED.get(), before, "neither plane rebuilds the child's effect");
+        assert!(images.iter().all(|image| r.pixel_fx.values().any(|e| Arc::ptr_eq(image, &e.image))));
+        let empty = Node::group(d.alloc_id(), Vec::new());
+        let blank = r.render_node(&d, &Arc::new(empty), 32, 32, Affine::IDENTITY).unwrap();
+        assert!(!blank.pixels.is_empty(), "an empty scene still returns its pixel buffer");
+        assert!(blank.pixels.iter().all(|b| *b == 0), "missing art cannot reuse cached pixels");
+        assert!(r.pixel_fx.is_empty(), "unused planes leave together");
+    }
+}
+
+/// Empty margins preserve the requested paper in premultiplied screen bytes, at every alpha.
+/// Includes the first ink render's display conversion table setup.
+#[test]
+fn thumbnail_margins_preserve_translucent_paper() {
+    let d = doc(ColorMode::Cmyk, None, Color::gray(0.9), Blend::Normal, 0.5);
+    let n = &d.layers[0].children().unwrap()[0];
+    for alpha in [0, 128, 255] {
+        let bg = [255, 17, 31, alpha];
+        let mut expected = [0; 4];
+        crate::renderer::over_background(&mut expected, bg);
+        for supersample in [false, true] {
+            let opts = RenderOptions { supersample, ..Default::default() };
+            let mut r = Renderer::new();
+            let thumb = r.render_node_thumbnail_with(&d, n, 32, Some(bg), &opts).unwrap();
+            let pixels = thumb.pixels.as_chunks::<4>().0;
+            assert_eq!(pixels[0], expected, "alpha={alpha}, supersample={supersample}");
+            assert_ne!(pixels[16 * thumb.width as usize + 16], expected, "art still paints over the paper");
+            let words = r.render_node_thumbnail_words_with(&d, n, 32, Some(bg), &opts).unwrap();
+            assert_eq!(bytemuck::cast_slice::<u32, u8>(&words.pixels), thumb.pixels);
+        }
+    }
+}

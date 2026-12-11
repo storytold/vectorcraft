@@ -672,27 +672,19 @@ impl Renderer {
             group::FINISHED.with(|p| p.set(pixels.bytes_mut().as_ptr() as usize));
             return pixels;
         }
+        // All ink and coverage passes share one frame lifetime in `node_pass`.
+        let mut pixels: P = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, if inks { background } else { None });
         if inks {
-            // As the page draws it ([`Self::render_as`]): one pass per ink plane, then the inks
-            // shown on screen.
-            let mut cmy: Vec<u8> = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, Ink::Cmy);
-            let mut k: Vec<u8> = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, Ink::K);
-            let Some(bg) = background else { return P::from_bytes(ink::compose(&cmy, &k, opts, 0).0) };
-            over_background(&mut cmy, Ink::Cmy.fixed8(bg));
-            over_background(&mut k, Ink::K.fixed8(bg));
-            // Where only the background shows, it keeps its exact screen color.
-            let shown = RenderOptions { background: Some(bg), ..opts.clone() };
-            return P::from_bytes(ink::compose(&cmy, &k, &shown, 0).0);
+            return pixels;
         }
-        let mut pixels: P = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, Ink::Display);
         if let Some(bg) = background {
             over_background(pixels.bytes_mut(), bg);
         }
         pixels
     }
 
-    /// One pass of [`Self::node_pixels`]: node `n` drawn with `ink` ([`Ink::Display`] for screen
-    /// colors, [`Ink::Cmy`] or [`Ink::K`] for an ink plane).
+    /// Draw the node in one frame, resetting drawing state for each ink or coverage pass.
+    /// The optional background goes beneath each ink plane before composition.
     #[allow(clippy::too_many_arguments)]
     fn node_pass<P: FramePixels>(
         &mut self,
@@ -704,7 +696,7 @@ impl Renderer {
         opts: &RenderOptions,
         forced: bool,
         cell: u32,
-        ink: Ink,
+        background: Option<[u8; 4]>,
     ) -> P {
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
         let mut ctx = single_threaded_context(w, h);
@@ -723,7 +715,7 @@ impl Renderer {
             px,
             opts,
             hidden_inputs,
-            ink,
+            ink: Ink::Display,
             output,
             plates: None,
         };
@@ -748,13 +740,16 @@ impl Renderer {
             Vec::<u8>::finish(r, &mut ctx)
         };
         let pixels = if Self::blends_in_cmyk(doc, opts) {
-            let cmy = draw(self, Ink::Cmy);
+            let mut cmy = draw(self, Ink::Cmy);
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-            let k = draw(self, Ink::K);
+            let mut k = draw(self, Ink::K);
             let rich = if ink::needs_black_coverage(opts) { self.black_coverage(budgets, &mut draw) } else { Vec::new() };
-            // Node renders are transparent; their optional thumbnail background is applied later.
-            let transparent = RenderOptions { background: None, ..opts.clone() };
-            P::from_bytes(ink::compose(&cmy, &k, &rich, &transparent, 0).0)
+            if let Some(bg) = background {
+                over_background(&mut cmy, Ink::Cmy.fixed8(bg));
+                over_background(&mut k, Ink::K.fixed8(bg));
+            }
+            let shown = RenderOptions { background, ..opts.clone() };
+            P::from_bytes(ink::compose(&cmy, &k, &rich, &shown, 0).0)
         } else {
             let frame = Frame { ink: if opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
             if forced {

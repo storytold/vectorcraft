@@ -12,10 +12,10 @@ fn symbols(app: &mut VectorcraftApp) -> Vec<String> {
     list["symbols"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap_or_default().to_string()).collect()
 }
 
-/// Pixels of `img` that something paints opaquely, and those of them that are red.
+/// Opaque art pixels of `img` apart from its white paper, and those of them that are red.
 fn painted(img: &vectorcraft_render::Rendered<Vec<u32>>) -> (usize, usize) {
     let bytes: &[u8] = bytemuck::cast_slice(&img.pixels);
-    let painted: Vec<&[u8; 4]> = bytes.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).collect();
+    let painted: Vec<&[u8; 4]> = bytes.as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[..3] != [255; 3]).collect();
     let red = painted.iter().filter(|p| p[0] > 150 && p[1] < 80 && p[2] < 80).count();
     (painted.len(), red)
 }
@@ -1850,4 +1850,50 @@ fn an_alt_art_drop_that_cannot_redefine_changes_nothing() {
         assert!(Arc::ptr_eq(&leaf, &symbol_art(&app, "Leaf")), "{case}: Leaf is unchanged");
         assert_eq!(undo_len(&app), undo, "{case}: no undo step");
     }
+}
+
+/// Both symbol previews put white beneath translucent inks, as the page does.
+/// Includes the first CMYK render's display conversion table setup.
+#[test]
+fn symbol_previews_put_paper_beneath_translucent_inks() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Symbol};
+    let mut mismatches = Vec::new();
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for opacity in [1.0, 0.5] {
+            let mut page = Document::new_with_mode(20.0, 20.0, mode);
+            let bounds = craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0);
+            let mut art = Node::path(
+                page.alloc_id(),
+                craft_geom::shapes::rectangle(bounds),
+                Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0),
+            );
+            art.opacity = opacity;
+            page.symbols.push(Symbol { name: "Plain".into(), art: Arc::new(art.clone()), dynamic: false });
+            page.insert(Some(page.layers[0].id), 0, art).unwrap();
+            let want = vectorcraft_render::Renderer::new().render_region(&page, bounds, 1.0, true).pixel(10, 10);
+            let mut r = vectorcraft_render::Renderer::new();
+            let thumb = render_thumb(&mut r, &page, "Plain", 20).unwrap();
+            let mapped = render_art(&mut r, &page, "Plain", bounds, (20, 20)).unwrap();
+            if thumb.pixels[0].to_ne_bytes() != [255; 4] {
+                mismatches.push(format!("thumbnail margin, {mode:?}, opacity={opacity}: missing white paper"));
+            }
+            for (name, img) in [("thumbnail", thumb), ("mapped", mapped)] {
+                let got = img.pixels[10 * 20 + 10].to_ne_bytes();
+                if !got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1) {
+                    mismatches.push(format!("{name}, {mode:?}, opacity={opacity}: {got:?} vs {want:?}"));
+                }
+            }
+            for (name, missing) in [
+                ("missing thumbnail", render_thumb(&mut r, &page, "Missing", 20).unwrap()),
+                ("missing mapped art", render_art(&mut r, &page, "Missing", bounds, (20, 20)).unwrap()),
+            ] {
+                if missing.pixels[10 * 20 + 10].to_ne_bytes() != [255; 4] {
+                    mismatches.push(format!("{name}, {mode:?}: missing art should leave only paper"));
+                }
+            }
+            assert!(render_art(&mut r, &page, "Plain", craft_geom::Rect::ZERO, (20, 20)).is_none(), "empty bounds have no preview");
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
