@@ -347,7 +347,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let reach = pressure.as_ref().map_or(r, |(_, v)| (size + v) / 2.0);
     let mut target_area = poly_bounds(&pts, reach);
     let fitted = fidelity
-        .filter(|_| vary.iter().all(|(mode, _)| *mode == Variation::Fixed))
+        .filter(|_| vary.iter().all(|(mode, variation)| *mode == Variation::Fixed || *variation == 0.0))
         .and_then(|tol| fit_eraser_spine(&pts, tol.min(short / 64.0), squash))
         .map(|spine| po::outline_stroke(&spine, size, Cap::Round, Join::Round, 4.0))
         .filter(|cutter| !cutter.is_empty())

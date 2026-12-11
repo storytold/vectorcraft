@@ -1761,7 +1761,7 @@ fn eraser_splits_shapes_and_lines() {
 
 #[test]
 fn a_fixed_eraser_drag_keeps_its_cut_shape_with_fewer_anchors() {
-    use vectorcraft_pathops::{BoolOp, boolean};
+    use craft_pathops::{BoolOp, boolean};
 
     let points: Vec<_> = (0..=210)
         .map(|i| {
@@ -1800,6 +1800,53 @@ fn a_fixed_eraser_drag_keeps_its_cut_shape_with_fewer_anchors() {
     assert!(area(&changed) < 12.0, "the cut changed {} square points", area(&changed));
     fitted.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(paths(&fitted), vec![(source, original), (source_line, original_line)], "undo restores the drawing");
+}
+
+#[test]
+fn eraser_fidelity_fits_zero_variation_modes_as_fixed() {
+    let points: Vec<_> = (0..=210)
+        .map(|i| {
+            let y = f64::from(i);
+            json!([140.0 + 24.0 * (y / 33.0).sin(), 35.0 + y, y / 210.0, 30, 20, y, y / 210.0])
+        })
+        .collect();
+    let cut = |request: &serde_json::Value| {
+        let mut s = session();
+        rect(&mut s, 45.0, 55.0, 195.0, 165.0);
+        s.execute("path.eraseRegion", request).unwrap();
+        paths(&s).into_iter().map(|(_, p)| p).collect::<Vec<_>>()
+    };
+    let mut request = json!({"points": points, "size": 10, "angle": 25, "roundness": 65});
+    let sampled = cut(&request);
+    request["fidelity"] = json!(0.03125);
+    let fixed = cut(&request);
+    assert_eq!(fixed.len(), 2, "the fixed tip splits the filled rectangle");
+    let anchors = |pieces: &[PathData]| pieces.iter().map(PathData::anchor_count).sum::<usize>();
+    assert!(anchors(&fixed) < anchors(&sampled) / 4, "the baseline fixed tip uses a fitted cutter");
+    for (mode_key, variation_key) in [("angleMode", "angleVariation"), ("roundnessMode", "roundnessVariation"), ("sizeMode", "sizeVariation")] {
+        let mut inactive = request.clone();
+        inactive[mode_key] = json!("fixed");
+        inactive[variation_key] = json!(1);
+        assert_eq!(cut(&inactive), fixed, "{mode_key}: Fixed ignores a stored variation amount");
+        for mode in ["random", "pressure", "tilt", "bearing", "rotation", "stylusWheel"] {
+            let mut varied = request.clone();
+            varied[mode_key] = json!(mode);
+            varied[variation_key] = json!(0);
+            assert_eq!(cut(&varied), fixed, "{mode_key}: {mode} with zero variation keeps the fitted fixed-tip cut");
+            varied[variation_key] = json!(1);
+            let active = cut(&varied);
+            assert!(anchors(&active) > anchors(&fixed), "{mode_key}: active {mode} variation keeps its sampled sweep");
+        }
+        let mut invalid = request.clone();
+        invalid[mode_key] = json!("pressure");
+        invalid[variation_key] = json!(-1);
+        let mut s = session();
+        let id = rect(&mut s, 45.0, 55.0, 195.0, 165.0);
+        let original = path(&s, id);
+        let error = s.execute("path.eraseRegion", &invalid).unwrap_err();
+        assert!(error.to_string().contains(variation_key), "{error}");
+        assert_eq!(paths(&s), vec![(id, original)], "invalid {variation_key} leaves the drawing unchanged");
+    }
 }
 
 #[test]
