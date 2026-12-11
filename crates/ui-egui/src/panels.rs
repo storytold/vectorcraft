@@ -1245,18 +1245,24 @@ pub(crate) fn command_warning(answer: &Value) -> Option<&str> {
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
 /// it as one undo step. Falls back to a plain run when no document is open.
 pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) {
+    let _ = try_live_run(app, label, cmd, params, phase);
+}
+
+pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) -> Result<(), String> {
     // The canvas press that took the field's focus committed this gesture already (`committed_preview`).
     if phase == Live::Released && std::mem::take(&mut app.canvas.committed_preview) {
-        return;
+        return Ok(());
     }
-    if app.begin_interaction(label).is_ok() {
+    let setup = app.begin_interaction(label);
+    if setup.is_ok() {
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
         }
-        match app.session.preview(cmd, &params) {
+        let edit = app.session.preview(cmd, &params).map_err(|e| e.to_string());
+        match &edit {
             Ok(answer) => {
-                let warning = command_warning(&answer);
+                let warning = command_warning(answer);
                 let shown = app.ui.live_warning.take();
                 if let Some(warning) = warning {
                     app.status(warning.to_string());
@@ -1271,16 +1277,18 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
                     }
                 }
             }
-            Err(e) => app.ui.status = e.to_string(),
+            Err(e) => app.ui.status.clone_from(e),
         }
-        if phase == Live::Released
-            && let Err(e) = app.session.commit_interaction()
-        {
-            app.ui.status = e.to_string();
+        let commit = if phase == Live::Released { app.session.commit_interaction().map_err(|e| e.to_string()) } else { Ok(()) };
+        if let Err(e) = &commit {
+            app.ui.status.clone_from(e);
         }
         app.sync_views();
+        edit.map(drop).and(commit)
     } else if phase == Live::Released {
-        app.run(cmd, params).ok();
+        app.run(cmd, params).map(drop)
+    } else {
+        setup
     }
 }
 
