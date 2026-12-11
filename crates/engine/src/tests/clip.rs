@@ -307,6 +307,35 @@ fn a_new_group_mask_of_members_that_do_not_overlap_clips_everything_away() {
 }
 
 #[test]
+fn a_new_group_mask_of_round_members_whose_boxes_overlap_has_no_bounds_when_they_do_not() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    // Circles of radius 10 at (30, 30) and (45, 45): their boxes share (35, 35)–(40, 40), the
+    // circles themselves nothing.
+    let circle =
+        |s: &mut Session, c: f64| id_of(&s.execute("shape.ellipse", &json!({"x": c - 10.0, "y": c - 10.0, "width": 20, "height": 20})).unwrap());
+    let members = [circle(&mut s, 30.0), circle(&mut s, 45.0)];
+    let mask = group_of(&mut s, &members);
+    select(&mut s, &[art, mask]);
+    let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    assert!(!opaque(&render(&s), 37, 37), "nothing shows");
+    assert_eq!(s.doc().unwrap().doc.node(g).unwrap().geometric_bounds(), None, "the bounds follow the empty overlap, not the boxes");
+    assert_eq!(s.doc().unwrap().doc.node(g).unwrap().visual_bounds(), None);
+}
+
+#[test]
+fn a_transform_effect_on_a_new_group_mask_copies_the_overlap() {
+    let mut s = session();
+    // The overlap runs from x 40 to 60; one copy moved 30 pt right runs from 70 to 90.
+    let (_, mask, _, _) = group_mask(&mut s, 40.0);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 30, "copies": 1}, "ids": [mask.0], "item": null})).unwrap();
+    let r = render(&s);
+    assert!(opaque(&r, 50, 50) && opaque(&r, 80, 50), "the overlap and its copy show");
+    assert!(!opaque(&r, 20, 50) && !opaque(&r, 65, 50), "outside both");
+    assert_outputs_agree(&mut s, &[(50, 50), (80, 50), (20, 50), (65, 50)]);
+}
+
+#[test]
 fn a_new_group_mask_with_a_hole_and_a_scaled_member_clips_by_their_overlap() {
     let mut s = session();
     // A donut (ring 10..90 with a hole 35..65) and a band across its middle, scaled to twice its
@@ -387,6 +416,17 @@ fn release_keeps_clip_groups_it_did_not_make_as_plain_groups() {
     assert!(matches!(n.kind, NodeKind::Group { clip: false, .. }) && (n.opacity - 0.5).abs() < 1e-6);
     assert_eq!(child_ids(&s, g)[0], mask, "the clipping group stays its bottom member");
     assert!(!d.node(mask).unwrap().extras().clip_intersect);
+
+    // So does one given a text wrap of its own.
+    let mut s = session();
+    let (_, _, _, g) = group_mask(&mut s, 40.0);
+    select(&mut s, &[g]);
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(g).unwrap().extras().wrap.is_some());
+    select(&mut s, &[g]);
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+    let n = s.doc().unwrap().doc.node(g).expect("the clip group with a text wrap stays");
+    assert!(matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.extras().wrap.is_some());
 }
 
 #[test]

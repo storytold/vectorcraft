@@ -128,14 +128,13 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     }
     let cur = m.as_ref().unwrap_or(n);
     // A group's or layer's effects reshape each of its members (a clip group's its clipping
-    // path), as an export evaluates them; otherwise they reshape its region, below.
+    // path), as an export evaluates them; otherwise they reshape its region, below. A group that
+    // clips by its members' overlap has its effects reshape that overlap, below, so copies an
+    // effect makes of its members are not intersected with each other.
     if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-        && let Some(mut e) = crate::group::evaluate_container(None, cur)
+        && !cur.clips_by_overlap()
+        && let Some(e) = crate::group::evaluate_container(None, cur)
     {
-        // A group that clips by its members' overlap still does once they are reshaped.
-        if cur.extras().clip_intersect && matches!(e.kind, NodeKind::Group { clip: false, .. }) {
-            e.extras_mut().clip_intersect = true;
-        }
         return Some(e);
     }
     // A path or compound path, as an export bakes it.

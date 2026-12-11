@@ -546,11 +546,15 @@ impl Node {
 
     /// The geometric box of the art this object clips as the clipping path of a clip group: its
     /// geometric box, or for a group that clips by its members' overlap
-    /// ([`crate::NodeExtras::clip_intersect`]) the box all of its visible members' boxes share,
-    /// `None` when they share none.
+    /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
+    /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
+    /// the box all of its visible members' boxes share; `None` when they share none.
     fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         if !matches!(self.kind, NodeKind::Group { clip: false, .. }) || !self.extras().clip_intersect {
             return self.geometric(symbols);
+        }
+        if let Some(measured) = crate::hit::overlap_clip_box(self) {
+            return measured;
         }
         let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.geometric(symbols));
         let first = boxes.next()??;

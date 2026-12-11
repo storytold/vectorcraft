@@ -496,16 +496,22 @@ impl<'a> Theme<'a> {
             None => None,
         };
         // A clip group shows its art where its clipping path's regions and the clip groups around
-        // it all show.
+        // it all show. A group that clips by its members' overlap gives one part per member, and
+        // the art shows where every part does.
         let outer = self.clip.clone();
         if n.clips()
             && let Some(first) = n.children().and_then(|c| c.first())
         {
-            let regions: Vec<Region> = vectorcraft_doc::hit::clip_regions(first);
-            self.clip = Some(match &outer {
-                None => regions,
-                Some(o) => intersect_regions(o, &regions),
-            });
+            let parts = vectorcraft_doc::hit::clip_plain_parts(first);
+            let mut clip = match (&outer, parts.is_empty()) {
+                (_, true) => vec![],
+                (Some(o), false) => o.clone(),
+                (None, false) => parts[0].clone(),
+            };
+            for part in parts.iter().skip(usize::from(outer.is_none())) {
+                clip = intersect_regions(&clip, part);
+            }
+            self.clip = Some(clip);
         }
         // A Shaper Group's original shapes, which the group keeps but does not show, are left out.
         for (i, c) in n.children().into_iter().flatten().enumerate().skip(usize::from(clip_child.is_some())) {

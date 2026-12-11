@@ -231,7 +231,8 @@ fn is_painted(a: &Appearance) -> bool {
 }
 
 /// A container with nothing of its own to show: full opacity, normal blending, no fill, stroke,
-/// effect, mask, knockout or anything else attached.
+/// effect, mask, knockout or anything else attached. The mark Make Clipping Mask sets on the clip
+/// group it makes ([`NodeExtras::clip_wrapper`]) shows nothing.
 fn is_plain(n: &Node) -> bool {
     n.opacity >= 1.0
         && n.blend == BlendMode::Normal
@@ -239,7 +240,7 @@ fn is_plain(n: &Node) -> bool {
         && n.appearance.effects.is_empty()
         && !n.isolate
         && n.knockout == Knockout::Neutral
-        && *n.extras() == NodeExtras::default()
+        && (*n.extras() == NodeExtras::default() || *n.extras() == NodeExtras { clip_wrapper: true, ..NodeExtras::default() })
 }
 
 /// Is `n` a plain path or type object (full opacity, normal blending) that doubles the object just

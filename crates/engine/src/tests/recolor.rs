@@ -2088,6 +2088,27 @@ fn theme_picker_leaves_out_art_a_curved_clipping_path_hides() {
     assert_eq!(pick_theme(&mut s, all), ["rgb 255 0 0"], "the corner square is hidden");
 }
 
+/// A group made a clipping mask clips to where its members overlap, so art inside one member
+/// only gives no color.
+#[test]
+fn theme_picker_leaves_out_art_outside_a_group_masks_overlap() {
+    let mut s = session();
+    // Blue in the overlap (x 40 to 60), red inside the left member only.
+    let blue = filled(&mut s, [45.0, 45.0, 10.0, 10.0], "#0000ff");
+    let red = filled(&mut s, [15.0, 45.0, 10.0, 10.0], "#ff0000");
+    let (a, b) = (filled(&mut s, [10.0, 40.0, 50.0, 20.0], "#000000"), filled(&mut s, [40.0, 40.0, 50.0, 20.0], "#000000"));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let mask = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [blue.0, red.0, mask.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    // A click on the blue square takes the whole clip group, and a marquee over all of it.
+    for pick in [json!({"at": [50, 50]}), json!({"rect": [0, 0, 100, 100]})] {
+        let mut got = pick_theme(&mut s, json!({"picks": [pick]}));
+        got.retain(|k| k == "rgb 255 0 0" || k == "rgb 0 0 255");
+        assert_eq!(got, ["rgb 0 0 255"], "the red square lies outside the overlap");
+    }
+}
+
 /// A filled rectangle without a stroke.
 fn filled(s: &mut Session, [x, y, w, h]: [f64; 4], fill: &str) -> NodeId {
     let id = NodeId(run(s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h}))["id"].as_u64().unwrap());

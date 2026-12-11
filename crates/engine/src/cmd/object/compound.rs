@@ -333,11 +333,14 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
     ok()
 }
 
-/// Does clip group `n` carry a look of its own that its members would lose if Release took it
-/// apart: it is hidden, or has an opacity, blend mode, isolation, knockout, appearance or opacity
-/// mask of its own? Release then leaves it as a plain group.
+/// Does clip group `n` carry something of its own that its members would lose if Release took it
+/// apart: it is hidden, or has an opacity, blend mode, isolation, knockout, appearance, or any
+/// other setting of its own (an opacity mask, a text wrap, a slice, attributes and the like)?
+/// Release then leaves it as a plain group.
 fn carries_own_look(n: &Node) -> bool {
     let fresh = Node::new(n.id, NodeKind::Group { children: Vec::new(), clip: true });
+    let mut extras = n.extras().clone();
+    extras.clip_wrapper = false;
     !n.visible
         || n.opacity != fresh.opacity
         || n.blend != fresh.blend
@@ -345,7 +348,7 @@ fn carries_own_look(n: &Node) -> bool {
         || n.knockout != fresh.knockout
         || n.knockout_shape != fresh.knockout_shape
         || n.appearance != fresh.appearance
-        || n.extras().mask.is_some()
+        || extras != *fresh.extras()
 }
 
 /// Whether `id` is a path marked as a clipping path that clips nothing: not the bottom child of a

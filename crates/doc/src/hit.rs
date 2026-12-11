@@ -1361,6 +1361,18 @@ pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
     rect
 }
 
+/// The box of the overlap of the visible members of `clip`, a group that clips by that overlap
+/// ([`Node::clips_by_overlap`]), measured with the registered [`ClipRegion`]: `Some(None)` when the
+/// members do not overlap. `None` when no region is registered or `clip` has a live effect, whose
+/// region is not its plain geometry.
+pub(crate) fn overlap_clip_box(clip: &Node) -> Option<Option<Rect>> {
+    CLIP_REGION.get()?;
+    if !clip.clips_by_overlap() || has_effects(clip) {
+        return None;
+    }
+    Some(reshaped_clip_box(clip))
+}
+
 /// The regions `clip` clips to by its plain shapes ([`Node::clip_shapes`]), without its live
 /// effects. Text counts by its frame: glyph outlines need the font engine, above this crate. A
 /// group that clips by its members' overlap ([`Node::clips_by_overlap`]) clips to only the part of

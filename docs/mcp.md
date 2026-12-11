@@ -5551,8 +5551,8 @@ hit testing, in raster export and in SVG and PDF.
 take its place and become the selection, and the clipping path goes back on top of the art it clipped, with whatever
 paint it has, as one undo step. A clip group made another way (opened from a file saved before this behavior, or
 imported), or one that is hidden or has transparency settings (opacity, blend mode, Isolate Blending, Knockout Group),
-an appearance or an opacity mask of its own, becomes a plain
-group instead, with the clipping path kept as its bottom member.
+an appearance, an opacity mask or another setting of its own (a text wrap, for example), becomes a plain group
+instead, with the clipping path kept as its bottom member.
 
 A clipping path can be painted after Make (`paint.setFill`, `paint.setStroke`, `stroke.set` with its `ids`): its fill
 paints behind the clipped art and its stroke over it, not clipped, on screen and in SVG and PDF.
