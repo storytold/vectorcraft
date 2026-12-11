@@ -2,7 +2,7 @@
 //! items as the framework palette's entries, with their search index.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
@@ -648,16 +648,24 @@ pub(crate) struct Built {
     tool_homes: Vec<String>,
     /// Where each result id is in `entries`.
     by_id: Arc<HashMap<String, usize>>,
+    /// The menu bar's items that a toolbar can hold and the palette does not list
+    /// ([`crate::custom_toolbars::items`]), with their index, made by the first [`command_matches`].
+    menu_items: Arc<OnceLock<(Vec<HelpEntry>, SearchIndex)>>,
 }
 
 /// The entries in the UI language and their index, which `ui`'s words fold and expand.
 fn build(app: &VectorcraftApp, ui: &egui::Ui) -> Built {
     let entries = entries(app, crate::i18n::current());
+    let index = index_of(ui, &entries);
+    let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
+    Built { entries, index: Arc::new(index), tool_homes: tool_homes(app), by_id: Arc::new(by_id), menu_items: Arc::default() }
+}
+
+/// The index of `entries`, which `ui`'s words fold and expand.
+fn index_of(ui: &egui::Ui, entries: &[HelpEntry]) -> SearchIndex {
     let env = Env::of(ui);
     let view = env.view();
-    let index = SearchIndex::new(&view, &entries, &Synonyms::of(&view.words::<SearchWords>()));
-    let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
-    Built { entries, index: Arc::new(index), tool_homes: tool_homes(app), by_id: Arc::new(by_id) }
+    SearchIndex::new(&view, entries, &Synonyms::of(&view.words::<SearchWords>()))
 }
 
 /// What a command button on a toolbar made with New Toolbar shows for the result `id`
@@ -697,8 +705,7 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, ids: &[Strin
 /// [`ButtonText`] of the entry `e`.
 fn button_text_of(e: &HelpEntry) -> ButtonText {
     let label = e.label().as_str().trim_end();
-    let label = label.rsplit(" › ").next().unwrap_or(label);
-    let label = label.strip_suffix('…').or_else(|| label.strip_suffix("...")).unwrap_or(label).trim_end();
+    let label = without_ellipsis(label.rsplit(" › ").next().unwrap_or(label));
     let path: Vec<&str> = e.path().iter().map(|p| p.as_str()).collect();
     // A label that already starts with its menu path (a plug-in command's) is the full name.
     let joined = path.join(" › ");
@@ -707,23 +714,40 @@ fn button_text_of(e: &HelpEntry) -> ButtonText {
     ButtonText { label: label.to_string(), name, command: e.command().clone() }
 }
 
-/// The results a toolbar made with New Toolbar can hold as command buttons that the query `q`
-/// matches, best first, at most `most`: the results [`is_command`] allows. Each is its id and its
-/// name in the interface language ([`ButtonText::name`]).
+/// `label` without the … or ... at its end.
+pub(crate) fn without_ellipsis(label: &str) -> &str {
+    label.strip_suffix('…').or_else(|| label.strip_suffix("...")).unwrap_or(label).trim_end()
+}
+
+/// What a toolbar made with New Toolbar can hold as command buttons that the query `q` matches, at
+/// most `most`: the results [`is_command`] allows, best first, then the menu bar's items that are
+/// no results of the palette, best first, which take up to half of the list. Each is its id and
+/// its name in the interface language ([`ButtonText::name`]).
 pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, most: usize) -> Vec<(String, String)> {
     if q.trim().is_empty() {
         return Vec::new();
     }
     let built = kept_build(app, ui);
-    let mut seen = std::collections::HashSet::new();
-    craft::ui::menu::rank(&built.index, q, &[], &|_| 0)
-        .into_iter()
-        .filter_map(|at| built.entries.get(at))
-        .filter_map(|e| Some((e.ids().first()?.clone(), e)))
-        .filter(|(id, _)| is_command(id) && seen.insert(id.clone()))
-        .take(most)
-        .map(|(id, e)| (id, button_text_of(e).name))
-        .collect()
+    let found = |entries: &[HelpEntry], index: &SearchIndex, allowed: fn(&str) -> bool, most: usize| -> Vec<(String, String)> {
+        let mut seen = std::collections::HashSet::new();
+        craft::ui::menu::rank(index, q, &[], &|_| 0)
+            .into_iter()
+            .filter_map(|at| entries.get(at))
+            .filter_map(|e| Some((e.ids().first()?.clone(), e)))
+            .filter(|(id, _)| allowed(id) && seen.insert(id.clone()))
+            .take(most)
+            .map(|(id, e)| (id, button_text_of(e).name))
+            .collect()
+    };
+    let (items, items_index) = built.menu_items.get_or_init(|| {
+        let items = crate::custom_toolbars::items::search_entries(crate::i18n::current());
+        let index = index_of(ui, &items);
+        (items, index)
+    });
+    let items = found(items, items_index, |_| true, most / 2);
+    let mut out = found(&built.entries, &built.index, is_command, most - items.len());
+    out.extend(items);
+    out
 }
 
 /// Can a toolbar made with New Toolbar hold the result `id` as a command button now: is it a
