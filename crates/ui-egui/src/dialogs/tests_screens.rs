@@ -1983,18 +1983,20 @@ fn the_artboards_sit_in_a_framed_view_as_tall_as_the_pane_and_the_checked_ones_a
             .unwrap_or_else(|| panic!("{boards} {view}: no items view"));
         let clear = find("Clear Selection", Role::Button);
         let tile = find("1  Artboard 1", Role::ListItem);
-        // The frame: a filled or outlined rectangle that holds the items view.
-        fn rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        // The frame: a filled or outlined rectangle that holds the items view, where it shows inside its clip. With many
+        // artboards the dialog's body scrolls, and the items view's bounds end where the body's viewport cuts it.
+        fn rects(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(egui::epaint::RectShape, egui::Rect)>) {
             match shape {
-                egui::Shape::Rect(r) => out.push(r.clone()),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+                egui::Shape::Rect(r) => out.push((r.clone(), r.rect.intersect(clip))),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, clip, out)),
                 _ => {}
             }
         }
         let mut painted = Vec::new();
-        shapes.iter().for_each(|c| rects(&c.shape, &mut painted));
-        let near: Vec<_> = painted.iter().filter(|r| r.rect.expand(4.0).contains_rect(pane) && pane.expand(4.0).contains_rect(r.rect)).collect();
-        let framed = near.iter().any(|r| r.stroke.width > 0.0 || r.fill.a() > 0);
+        shapes.iter().for_each(|c| rects(&c.shape, c.clip_rect, &mut painted));
+        let near: Vec<_> =
+            painted.iter().filter(|(_, shown)| shown.expand(4.0).contains_rect(pane) && pane.expand(4.0).contains_rect(*shown)).collect();
+        let framed = near.iter().any(|(r, _)| r.stroke.width > 0.0 || r.fill.a() > 0);
         assert!(framed, "{boards} {view}: the items view at {pane:?} has a frame: {near:?}");
         assert!(clear.top() >= pane.bottom(), "{boards} {view}: Clear Selection {clear:?} is under the items {pane:?}");
         // One and a half tiles tall in the grid, five rows in the list, whatever the count of artboards.

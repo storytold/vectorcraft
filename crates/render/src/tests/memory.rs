@@ -2942,7 +2942,7 @@ fn a_reduced_image_on_the_ink_planes_shows_its_average() {
     }
     .unwrap();
     let mut d = cmyk_doc_with("lines", ImageBlob::new("image/png", bytes), 64, 64);
-    // Transparency beside the image: the document blends in CMYK, drawing on its ink planes.
+    // A CMYK document draws on its ink planes; a translucent shape lies beside the image.
     let shape = craft_geom::shapes::rectangle(Rect::new(100.0, 0.0, 110.0, 10.0));
     let mut veil = Node::path(d.alloc_id(), shape, vectorcraft_doc::Appearance::basic(Paint::solid(Color::gray(0.5)), Paint::None, 0.0));
     veil.opacity = 0.5;
