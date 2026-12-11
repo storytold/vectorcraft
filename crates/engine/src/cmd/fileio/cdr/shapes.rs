@@ -1,5 +1,5 @@
 //! A drawing's objects as VectorCraft art: paths, live rectangles and ellipses, groups, solid
-//! fills and strokes, and the spot colors they use as swatches.
+//! fills and strokes, and the spot colors they and the text use as swatches.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,8 +47,16 @@ pub(super) struct Builder {
     /// How many bitmaps were left out because they lay past the document's range or could not be
     /// stored.
     pub(super) bitmaps_left_out: usize,
-    /// A container was left clipping nothing because the bitmaps it clips were left out.
+    /// How many text objects were left out because their matrices placed them nowhere or past the
+    /// document's range.
+    pub(super) text_left_out: usize,
+    /// A container was left clipping nothing because its bitmaps or text were left out.
     pub(super) frames_emptied: bool,
+    /// Text stretched or skewed by its matrix carries an outline that keeps its width on the page,
+    /// which the type's stroke only approximates.
+    pub(super) text_strokes_approximated: bool,
+    /// Text with a damaged frame or size was kept as point type or at the default size.
+    pub(super) text_repaired: bool,
 }
 
 impl Builder {
@@ -68,7 +76,10 @@ impl Builder {
             spot_index: HashMap::new(),
             bitmaps: HashMap::new(),
             bitmaps_left_out: 0,
+            text_left_out: 0,
             frames_emptied: false,
+            text_strokes_approximated: false,
+            text_repaired: false,
         }
     }
 
@@ -86,8 +97,13 @@ impl Builder {
                 }
                 // A bitmap's colors become its pixels, so they add no swatch.
                 cd::Object::Image(_) => {}
-                // Text is not placed, so its colors add no swatch.
-                cd::Object::Text(_) => {}
+                cd::Object::Text(t) => {
+                    for r in t.paragraphs.iter().flat_map(|p| &p.runs) {
+                        for c in r.fill.iter().chain(r.outline.iter().map(|o| &o.color)) {
+                            self.learn_spot(c);
+                        }
+                    }
+                }
                 cd::Object::Group { objects: kids, .. } => stack.extend(kids),
                 cd::Object::Clip { container, objects } => {
                     for c in container.fill.iter().chain(container.outline.iter().map(|o| &o.color)) {
@@ -117,7 +133,8 @@ impl Builder {
         Some(slot.1)
     }
 
-    fn note(&mut self, w: Warning) {
+    /// Adds warning `w` once.
+    pub(super) fn note(&mut self, w: Warning) {
         if !self.notes.contains(&w) {
             self.notes.push(w);
         }
@@ -138,8 +155,7 @@ impl Builder {
             match o {
                 cd::Object::Shape(s) => out.extend(self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags))),
                 cd::Object::Image(img) => out.extend(self.image(img, to_doc).map(|n| with_flags(n, img.flags))),
-                // Text is left out, and the warnings name it with the other objects not read.
-                cd::Object::Text(_) => self.note(Warning::UnsupportedObjects),
+                cd::Object::Text(t) => out.extend(self.text(t, to_doc).map(|n| with_flags(n, t.flags))),
                 cd::Object::Group { objects: kids, flags } => {
                     let children = self.objects_at(kids, to_doc, depth + 1);
                     if !children.is_empty() {
@@ -163,8 +179,9 @@ impl Builder {
                     let Some(clip) = clip else { continue };
                     let mut children = vec![clip];
                     let dropped = self.bitmaps_left_out;
+                    let text_dropped = self.text_left_out;
                     children.extend(self.objects_at(objects, to_doc, depth + 1));
-                    if children.len() == 1 && self.bitmaps_left_out > dropped {
+                    if children.len() == 1 && (self.bitmaps_left_out > dropped || self.text_left_out > text_dropped) {
                         self.frames_emptied = true;
                     }
                     let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
@@ -232,8 +249,10 @@ impl Builder {
         Some(Arc::new(n))
     }
 
-    /// The stroke of outline `o` on a shape placed by `matrix`.
-    fn stroke(&mut self, o: &cd::Outline, matrix: &cd::Matrix) -> StrokeLayer {
+    /// The stroke of outline `o`, with width and dash lengths in the drawing's points on the
+    /// page, scaled by `matrix` when the outline scales with the object. Callers drawing in
+    /// another space rescale those lengths.
+    pub(super) fn stroke(&mut self, o: &cd::Outline, matrix: &cd::Matrix) -> StrokeLayer {
         // The width of an outline scaled with the shape is multiplied by the square root of the
         // matrix's area factor (R50). For a matrix that scales x and y differently, that width is
         // VectorCraft's own value.
@@ -264,7 +283,8 @@ impl Builder {
         l
     }
 
-    fn paint(&mut self, c: &cd::Color) -> Paint {
+    /// Converts color `c` to paint, counts RGB and CMYK uses and records spot colors.
+    pub(super) fn paint(&mut self, c: &cd::Color) -> Paint {
         match c {
             cd::Color::Rgb([r, g, b]) => {
                 self.rgb += 1;

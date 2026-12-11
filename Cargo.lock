@@ -8572,6 +8572,7 @@ dependencies = [
  "craft-jxl",
  "craft-pathops",
  "craft-proof",
+ "craft-psd",
  "craft-stream-codecs",
  "craft-xml",
  "crc32fast",

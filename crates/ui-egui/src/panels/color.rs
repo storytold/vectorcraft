@@ -668,10 +668,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
-    // A CMYK or RGB chip names its model, so the CMYK sliders don't turn an RGB recent colour into inks (#11407); a
-    // gray or Lab chip sets its sRGB, as before.
-    let recent_models: Vec<_> =
-        stored.iter().map(|color| matches!(color, Color::Cmyk { .. } | Color::Rgb { .. }).then(|| model_values(color))).collect();
+    // A chip names its model, so the CMYK sliders don't turn an RGB recent color into inks (#11407) and a Lab color
+    // outside sRGB isn't clipped; a gray chip sets its sRGB, so it keeps the RGB sliders.
+    let recent_models: Vec<_> = stored.iter().map(|color| (!matches!(color, Color::Gray { .. })).then(|| model_values(color))).collect();
     let before = app.ui.color_panel;
     let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), [fill_color, stroke_color])
         .layout(LAYOUT)
