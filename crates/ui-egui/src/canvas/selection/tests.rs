@@ -1292,7 +1292,10 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     app.select_tool("directSelection");
     pick_segment(&mut app);
-    compare(&mut app, "a selected segment with a thickness", 2, &options);
+    for (style, extra_marks) in [("hollow", 0), ("solid", 2)] {
+        app.session.prefs.handle_style = style.into();
+        compare(&mut app, &format!("a selected segment with {style} markers and a thickness"), extra_marks, &options);
+    }
     compare(&mut app, "paths without a color", 0, &|anchors| {
         for path in anchors.paths.iter_mut().chain(&mut anchors.plain) {
             path.color = None;
