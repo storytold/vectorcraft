@@ -116,13 +116,8 @@ impl RootUnits {
         let view_box = root
             .attribute("viewBox")
             .and_then(|v| svgtypes::ViewBox::from_str(v).ok())
-            // usvg keeps a viewBox only when it is a finite rectangle with some width and height
-            // in single precision.
-            .filter(|b| {
-                let (x, y, w, h) = (b.x as f32, b.y as f32, b.w as f32, b.h as f32);
-                let (right, bottom) = (x + w, y + h);
-                [x, y, w, h, right, bottom].iter().all(|v| v.is_finite()) && w > 0.0 && h > 0.0 && right > x && bottom > y
-            });
+            // Use the same rectangle validation as usvg, including reconstructed size overflow.
+            .filter(|b| usvg::NonZeroRect::from_xywh(b.x as f32, b.y as f32, b.w as f32, b.h as f32).is_some());
         let (w_attr, h_attr) = (length("width"), length("height"));
         let (w, h) = match view_box {
             Some(b) => {

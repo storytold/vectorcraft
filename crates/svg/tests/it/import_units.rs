@@ -280,6 +280,27 @@ fn root_sizes_keep_their_written_digits_through_an_explicit_unit_export() {
 }
 
 #[test]
+fn root_viewbox_validation_preserves_art_derived_sizes() {
+    // Valid rectangles keep their written precision. Rejected or malformed viewBoxes leave
+    // both dimensions sized from the art, even when one attribute is close to that size.
+    let cases = [
+        ("0 0 100.00001 100.00001", 100.00001, 100.00001),
+        ("0 0 3.4028234663852886e38 100.00001", 100.0, 100.0),
+        ("0 0 100.00001 3.4028234663852886e38", 100.0, 100.0),
+        ("-1.7014117331926443e38 0 3.4028234663852886e38 100.00001", 100.0, 100.0),
+        ("0 -1.7014117331926443e38 100.00001 3.4028234663852886e38", 100.0, 100.0),
+        ("0 0 0 100.00001", 100.0, 100.0),
+        ("0 0 100.00001 -1", 100.0, 100.0),
+        ("invalid", 100.0, 100.0),
+    ];
+    for (view_box, width, height) in cases {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{view_box}"><rect width="100" height="100"/></svg>"#);
+        let d = import(&svg).unwrap();
+        assert_eq!(d.artboards[0].rect, Rect::new(0.0, 0.0, width, height), "{view_box}");
+    }
+}
+
+#[test]
 fn every_physical_document_unit_exports_its_printed_size() {
     // 100 inches by 50: feet, yards, meters, Q and Ha have no SVG unit of their own.
     for unit in [Unit::Feet, Unit::FeetInches, Unit::Yards, Unit::Meters, Unit::Q, Unit::Ha, Unit::Inches, Unit::Millimeters] {
