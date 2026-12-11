@@ -1919,6 +1919,9 @@ and Separation and DeviceN inks become spot swatches the art links to at its tin
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
+DeviceGray and DeviceRGB JPEGs retain embedded profiles with or without a mask. Export keeps valid profiles
+by default. Don't Include Profiles removes the profile and its JPEG segments; PDF/X-1a omits the profile
+from the image's color space while retaining its JPEG segments when the image is embedded without conversion.
 The importer stores their decoded masks as opacity masks and skips the JPEG when the decoder rejects it.
 Repeated placements reuse the stored image data and position each opacity mask separately.
 Gray and RGB JPEGs with an in-scope `/DefaultRGB` or `/DefaultGray` replacement are decoded.

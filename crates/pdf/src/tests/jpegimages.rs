@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
-use craft::pdf::syntax::object::{Name, Object, Stream};
+use craft::pdf::syntax::object::{Array, Name, Object, Stream};
 use vectorcraft_color::cms;
 use vectorcraft_doc::{Document, ImageBlob, NodeKind};
 
@@ -371,6 +371,59 @@ fn a_masked_jpeg_stays_a_jpeg_with_its_mask_as_an_opacity_mask() {
     assert_eq!(alpha, [255, 128, 255, 128], "the mask's values");
     // Colors premultiplied by a Matte are decoded: the image opens with its alpha.
     assert_eq!(got[1].0.mime, "image/png");
+}
+
+#[test]
+fn retained_device_jpeg_profiles_follow_export_settings_with_and_without_masks() {
+    use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc};
+
+    for (space, channels, profile_name) in [("DeviceRGB", 3, cms::WIDE_GAMUT_RGB), ("DeviceGray", 1, cms::GRAY)] {
+        let profile = cms::icc_bytes(profile_name).unwrap().to_vec();
+        let mut malformed = profile.clone();
+        malformed[36..40].fill(0);
+        let plain = jpeg(2, 2, channels);
+        for (name, icc, valid) in [("tagged", Some(&profile), true), ("untagged", None, false), ("malformed", Some(&malformed), false)] {
+            let bytes = icc.map_or_else(|| plain.clone(), |p| jpeg_with_icc(&plain, p).unwrap());
+            let dict = format!("/Width 2 /Height 2 /ColorSpace /{space}");
+            let source = pdf_with_images(
+                &[(dict.clone(), bytes.clone()), (format!("{dict} /SMask 7 0 R"), bytes.clone())],
+                &[stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", &[255, 128, 255, 128])],
+            );
+            let d = import(&source).unwrap();
+            let got = images(&d);
+            assert_eq!(got.len(), 2);
+            assert!(got.iter().all(|(blob, _)| blob.mime == "image/jpeg" && blob.bytes.as_slice() == bytes.as_slice()));
+            assert!(got[0].1.is_none() && got[1].1.is_some());
+            for remove in [false, true] {
+                let settings = if remove { serde_json::json!({"output": {"profiles": "none"}}) } else { serde_json::json!({}) };
+                let options = PdfOptions { settings: serde_json::from_value(settings).unwrap(), ..Default::default() };
+                let out = export_with_report(&d, &options).unwrap();
+                assert!(out.warnings.is_empty(), "{space}, {name}, remove={remove}: {:?}", out.warnings);
+                let pdf = Pdf::new(Arc::new(out.bytes)).unwrap();
+                let jpegs: Vec<_> = pdf
+                    .objects()
+                    .into_iter()
+                    .filter_map(|o| match o {
+                        Object::Stream(s) if s.dict().get::<Name<'_>>(b"Filter").is_some_and(|n| n.as_ref() == b"DCTDecode") => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!jpegs.is_empty(), "{space}, {name}: JPEG data survives export");
+                let expected = if remove { jpeg_without_icc(&bytes).unwrap() } else { bytes.clone() };
+                for s in jpegs {
+                    assert_eq!(s.raw_data().as_ref(), expected.as_slice(), "{space}, {name}, remove={remove}");
+                    if valid && !remove {
+                        let cs = s.dict().get::<Array<'_>>(b"ColorSpace").unwrap();
+                        let mut it = cs.flex_iter();
+                        assert_eq!(it.next::<Name<'_>>().unwrap().as_ref(), b"ICCBased");
+                        assert_eq!(it.next::<Stream<'_>>().unwrap().decoded().unwrap().as_ref(), profile.as_slice());
+                    } else {
+                        assert_eq!(s.dict().get::<Name<'_>>(b"ColorSpace").unwrap().as_ref(), space.as_bytes());
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
