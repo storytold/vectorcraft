@@ -1892,6 +1892,20 @@ fn a_spirals_divergence_keeps_the_key_anchor_but_its_turns_clear_it() {
 }
 
 #[test]
+fn configuring_a_reversed_spirals_divergence_clears_the_key_anchor() {
+    let mut s = session();
+    let r = s.execute("addon.shapes.spiral", &json!({"cx": 300, "cy": 200, "radius": 60, "turns": 3, "divergence": 1})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("path.reverse", &json!({"ids": [id.0]})).unwrap();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 3]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 3]})).unwrap();
+    assert_eq!(key_anchor(&s), Some((id, (0, 3))));
+    s.execute("addon.shapes.configure", &json!({"ids": [id.0], "divergence": 2})).unwrap();
+    assert_eq!(key_anchor(&s), None);
+    assert!(selected(&s, id).is_empty());
+}
+
+#[test]
 fn configuring_a_polylines_divergence_clears_the_key_anchor() {
     let mut s = session();
     let id = path(&mut s, "M0 0 L20 10 L30 40 L10 60 L-20 30");

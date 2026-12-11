@@ -414,7 +414,8 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether an edit changes the anchor layout. Equal outlines keep it. Otherwise, only stored
-/// shapes with matching anchor counts keep it: rectangles with the same drawn corner cuts and
+/// shapes whose current anchors match the stored outline in order, within a size-relative 1e-6,
+/// and with matching new anchor counts keep it: rectangles with the same drawn corner cuts and
 /// effective arc cut; polygons with the same side count, star status and effective arc cut;
 /// ellipses with the same mode and whole-ellipse status; spirals with the same turns and direction.
 fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bool {
@@ -429,6 +430,13 @@ fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bo
         return true;
     }
     let counts = |path: &craft_geom::PathData| path.subpaths.iter().map(|sp| sp.anchors.len()).collect::<Vec<_>>();
+    let stored_path = old.to_path();
+    let tolerance = stored_path.bounds().map_or(0.0, |b| b.width().hypot(b.height()) * 1e-6);
+    if counts(old_path) != counts(&stored_path)
+        || !old_path.anchors().zip(stored_path.anchors()).all(|((_, _, a), (_, _, b))| a.p.distance(b.p) <= tolerance)
+    {
+        return true;
+    }
     let cut = |w: f64, h: f64, radii: &[f64; 4], relative: bool| {
         let base = shapes::rectangle(Rect::new(0.0, 0.0, w, h));
         let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, relative);
