@@ -107,6 +107,9 @@ pub(crate) struct Saves {
     flows: HashMap<u64, SaveFlow<u64>>,
     /// The version of each document's file the app last read or wrote, with the digest of its bytes.
     pub(crate) watch: FileWatch<u64>,
+    /// The documents whose file has a version recorded with `watch`.
+    #[cfg(not(target_arch = "wasm32"))]
+    recorded: std::collections::HashSet<u64>,
     /// What the watcher wakes when a save's comparison answers.
     #[cfg(not(target_arch = "wasm32"))]
     waker: Arc<Waker>,
@@ -149,7 +152,6 @@ impl Saves {
     /// No save in progress; `wake` runs a frame when the watcher has news.
     pub(crate) fn new(wake: Wake) -> Self {
         let waker = Arc::new(Waker { ui: Mutex::new(None), then: wake, wakes: Mutex::new(0), woke: Condvar::new() });
-        let watched = Arc::clone(&waker);
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             flows: HashMap::new(),
@@ -165,7 +167,9 @@ impl Saves {
             held_from_thread: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             answers: 0,
-            watch: FileWatch::new(Wake::new(move || watched.wake())),
+            watch: Self::watcher(&waker),
+            #[cfg(not(target_arch = "wasm32"))]
+            recorded: std::collections::HashSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
             waker,
             written_beside: HashMap::new(),
@@ -176,15 +180,42 @@ impl Saves {
         }
     }
 
+    /// The documents' watcher, which wakes `waker`. On the desktop it reads a changed file whole,
+    /// for [`crate::doc_watch`]; the web has no files to watch.
+    fn watcher(waker: &Arc<Waker>) -> FileWatch<u64> {
+        let waker = Arc::clone(waker);
+        let watch = FileWatch::new(Wake::new(move || waker.wake()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let watch = watch.read(crate::doc_watch::read_policy());
+        watch
+    }
+
+    /// Tests: the watcher looks at the files on the caller's thread, once each `tick`, and its
+    /// digests and comparisons run there too.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn watch_inline(&mut self) {
+        self.watch = Self::watcher(&self.waker).inline();
+    }
+
     /// The app just read document `uid`'s file at `path`: that version is not a change on disk.
     pub(crate) fn known_now(&mut self, uid: u64, path: &Path) {
         self.watch.known_now(uid, path);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.recorded.insert(uid);
+    }
+
+    /// Whether a version of document `uid`'s file is recorded: without one the watcher has nothing
+    /// to compare a change with, and counts none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_version(&self, uid: u64) -> bool {
+        self.recorded.contains(&uid)
     }
 
     /// Stops tracking document `uid`'s file (the document closed).
     #[cfg(not(target_arch = "wasm32"))]
     fn forget(&mut self, uid: u64) {
         self.watch.forget(&uid);
+        self.recorded.remove(&uid);
         self.drop_check(uid);
     }
 
@@ -218,6 +249,12 @@ impl Saves {
         *self.waker.ui.lock().unwrap_or_else(PoisonError::into_inner) = ui;
         let Self { flows, watch, .. } = self;
         flows.entry(document.key).or_default().start_comparing(files, watch, document, target, compare)
+    }
+
+    /// Whether a save is between its start and its end (asking where, or writing).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn writing(&self) -> bool {
+        self.flows.values().any(SaveFlow::is_busy)
     }
 
     /// Document `uid`'s flow compares its file at `path` before it writes or asks.
@@ -371,6 +408,9 @@ fn finish(
                 },
                 None => app.saves.watch.known_stamp_only_as(uid, path, stamp),
             }
+            app.saves.recorded.insert(uid);
+            // A version of the file found before this one is older than the document.
+            app.doc_watch.saved(uid);
         }
         _ => {
             // A save the flow did not run has no write in it to report.

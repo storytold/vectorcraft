@@ -1377,25 +1377,35 @@ fn can_revert(s: &Session) -> std::result::Result<(), String> {
     }
 }
 
-/// File → Revert: read and decode the saved file first (on any failure the document is left as it
-/// is), then replace the document in its tab.
+/// File → Revert: read the saved file again, see [`reload_with`].
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let index = s.active_index().ok_or(crate::EngineError::NoDocument)?;
     let path = s.doc()?.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
     let bytes = read_file(&path).map_err(|e| super::access::naming_in_error(e, &path))?;
-    let Loaded { mut doc, native_pdf_compatible, .. } = load(&path, &bytes)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    reload_with(s, index, &bytes)
+}
+
+/// Replaces the document at `index` with `bytes`, its own file as it is now (read again by
+/// Revert, or by the desktop's watcher when another app changed it): decode them first (on any
+/// failure the document is left as it is), then replace the document in its tab, which keeps its
+/// place and view; the history is cleared → {path, warnings?}.
+pub fn reload_with(s: &mut Session, index: usize, bytes: &[u8]) -> Result<Value> {
+    let st = s.documents().get(index).ok_or(crate::EngineError::NoDocument)?;
+    let (path, uid) = (st.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?, st.uid);
+    let Loaded { mut doc, native_pdf_compatible, .. } = load(&path, bytes)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     doc.template = false;
     // The color management policies apply as when the file is opened.
     let (notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
     // Back to the saved file: its recovery copy has nothing left to recover.
-    let uid = s.doc()?.uid;
     crate::cmd::recovery::forget(s, uid);
     s.replace_document(index, doc);
-    if policy_changed {
-        s.doc_mut()?.mark_unsaved();
-    }
-    if let Some(pdf) = native_pdf_compatible {
-        s.doc_mut()?.save_options.insert("pdfCompatible".into(), json!(pdf));
+    if let Some(st) = s.document_mut(uid) {
+        if policy_changed {
+            st.mark_unsaved();
+        }
+        if let Some(pdf) = native_pdf_compatible {
+            st.save_options.insert("pdfCompatible".into(), json!(pdf));
+        }
     }
     let mut reply = json!({ "path": path });
     if !notes.is_empty() {

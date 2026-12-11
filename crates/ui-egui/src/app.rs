@@ -115,6 +115,12 @@ impl VectorcraftApp {
         };
         // PLAN: the hosts (hub-w3) replace `host` with the one they build (files, settings, jobs); every frame installs it through `frame_input`.
         let host = Arc::new(Host::builder(app_info()).i18n(i18n::shared()).build());
+        #[cfg(not(target_arch = "wasm32"))]
+        let doc_watch = crate::doc_watch::DocWatch::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let saves = io::save::Saves::new(doc_watch.wake());
+        #[cfg(target_arch = "wasm32")]
+        let saves = io::save::Saves::new(Wake::none());
         Self {
             session,
             ui: UiState::default(),
@@ -246,7 +252,9 @@ impl VectorcraftApp {
             system_paste: false,
             system_paste_at: f64::NEG_INFINITY,
             file_asks: Default::default(),
-            saves: io::save::Saves::new(Wake::none()),
+            saves,
+            #[cfg(not(target_arch = "wasm32"))]
+            doc_watch,
             original_editor: Default::default(),
             screen_pick: craft::color_ui::ui::ScreenPick::new(),
             font_watch: None,
@@ -678,6 +686,8 @@ impl VectorcraftApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.tick_link_updates(ctx, now);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tick_doc_watch(ctx);
         // The web app has no link watch worker and no files to read: View › Show Missing Links
         // marks again here whenever the art changed, so artwork shown or restored is marked too.
         #[cfg(target_arch = "wasm32")]

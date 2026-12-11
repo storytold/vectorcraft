@@ -39,6 +39,8 @@ pub mod cursors;
 mod custom_toolbars;
 pub mod dialogs;
 pub mod display_profile;
+#[cfg(not(target_arch = "wasm32"))]
+mod doc_watch;
 pub mod doc_windows;
 pub mod dock;
 mod edit_toolbar;
@@ -248,6 +250,9 @@ pub struct VectorcraftApp {
     pub(crate) file_asks: file_asks::FileAsks,
     /// The saves in progress, one flow per document.
     pub(crate) saves: io::save::Saves,
+    /// Open documents whose own file another app changes ([`doc_watch`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) doc_watch: doc_watch::DocWatch,
     pub(crate) original_editor: original_editor::Draft,
     /// The screen colour picker: the pick in progress and where its colour goes.
     pub(crate) screen_pick: craft::color_ui::ui::ScreenPick,

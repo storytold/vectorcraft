@@ -235,6 +235,12 @@ impl Background {
         self.jobs.iter().any(|j| j.kind == kind && j.progress.is_some() && !j.cancelled())
     }
 
+    /// Is a job of `kind` still to end: one that runs, or a canceled one whose result is still on
+    /// its way (past its last check, it may still write its file)?
+    pub fn pending(&self, kind: Kind) -> bool {
+        self.jobs.iter().any(|j| j.kind == kind)
+    }
+
     fn cancel(&mut self, kind: Kind) -> usize {
         let mut n = 0;
         for p in self.jobs.iter().filter(|j| j.kind == kind && !j.cancelled()).filter_map(|j| j.progress.as_ref()) {

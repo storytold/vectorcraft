@@ -8,6 +8,8 @@ mod contextmenu;
 mod cut;
 mod dialog_layout;
 mod distortkeys;
+#[cfg(not(target_arch = "wasm32"))]
+mod doc_watch;
 mod document_drag;
 mod drag_commands;
 mod escape_deselects;
