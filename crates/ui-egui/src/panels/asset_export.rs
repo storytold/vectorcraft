@@ -65,6 +65,10 @@ pub const ID: &str = "assetExport";
 /// The id prefix of the panel menu's commands.
 const PREFIX: &str = "ui.assetExport.";
 
+/// The command that writes the picture assets, and the one that writes the 3D assets.
+const EXPORT: &str = "assets.export";
+const EXPORT_3D: &str = "assets.export3D";
+
 /// The Asset Export panel's own state, kept while the app runs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AssetExportPanel {
@@ -331,18 +335,39 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, files_each: usize, folder
         meshes["folder"] = p["folder"].clone();
         meshes["openLocation"] = p["openLocation"].clone();
     }
-    // The meshes are written at once, before the pictures start on the background thread. When
-    // they fail, the pictures are not exported and the status bar shows the error.
-    if !three_d.is_empty()
-        && let Err(e) = io::export_files(app, "assets.export3D", meshes)
-    {
-        return app.status(e);
-    }
-    if !ids.is_empty()
-        && let Err(e) = io::export_files(app, "assets.export", p)
-    {
+    if let Err(e) = write_assets(app, (!three_d.is_empty()).then_some(meshes), (!ids.is_empty()).then_some(p)) {
         app.status(e);
     }
+}
+
+/// Runs `assets.export3D` with `meshes`, then `assets.export` with `pictures`. With both, the
+/// files there that either would replace are asked about at once, before the first is written.
+fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
+    if let (Some(m), Some(p), false) = (&meshes, &pictures, io::is_web(app)) {
+        // The files of the exports and saves started before are there by then.
+        crate::background::wait_all(app);
+        let asking = io::ReplaceAsk::new(app, "");
+        let mut files = io::would_replace(app, &asking, EXPORT_3D, m.clone());
+        files.extend(io::would_replace(app, &asking, EXPORT, p.clone()));
+        if !files.is_empty() {
+            let named = files.clone();
+            asking.ask(app, &files, Box::new(move |app| write_both(app, meshes, pictures, &named).map(|()| Value::Null)));
+            return Ok(());
+        }
+    }
+    write_both(app, meshes, pictures, &[])
+}
+
+/// Writes the `meshes` at once, before the `pictures` start on the background thread; each may
+/// replace the files in `allowed`. When the meshes fail, the pictures are not exported.
+fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>, allowed: &[String]) -> Result<(), String> {
+    for (id, p) in [(EXPORT_3D, meshes), (EXPORT, pictures)] {
+        if let Some(p) = p {
+            io::save::allow_replacing(app, allowed);
+            io::export_files(app, id, p)?;
+        }
+    }
+    Ok(())
 }
 
 /// Create Sub-folders for the remembered settings `saved`, as Export for Screens opens on it: off

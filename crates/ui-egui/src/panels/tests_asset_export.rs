@@ -890,6 +890,49 @@ fn a_failed_3d_export_stops_the_picture_export() {
     assert!(p.app().ui.status.contains("Box"), "{}", p.app().ui.status);
 }
 
+/// Export asks before it replaces files that are in the folder, about the 3D assets' files and the
+/// pictures' at once: Cancel writes neither, and OK writes both.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_asks_before_replacing_files_that_are_there() {
+    use crate::dialogs::confirm::open_replace_files;
+    use crate::tests::picks::answer_replace;
+
+    let dir = vectorcraft_testkit::TempDir::new("asset-panel-replace");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let (mut app, _, [a, b]) = app(false);
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.services.exists = Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+    let ids: Vec<u64> = assets(&mut app).iter().map(|a| a["id"].as_u64().unwrap()).collect();
+    let (mesh, picture) = (dir.join("Box.usda"), dir.join("1x").join("Flat.png"));
+    std::fs::create_dir(dir.join("1x")).unwrap();
+    let named = |app: &VectorcraftApp| open_replace_files(app).map(|f| f.iter().map(|f| f.replace(&folder, "")).collect::<Vec<_>>());
+    for (proceed, there) in [(false, &["/1x/Flat.png"][..]), (true, &["/Box.usda", "/1x/Flat.png"])] {
+        std::fs::write(&picture, b"other art").unwrap();
+        if there.len() > 1 {
+            std::fs::write(&mesh, b"other mesh").unwrap();
+        }
+        super::asset_export::export(&mut app, ids.clone(), 1);
+        picker.answer(&[&folder]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        assert_eq!(named(&app).unwrap_or_default(), there, "{}", app.ui.status);
+        answer_replace(&mut app, proceed);
+        assert_eq!(named(&app), None);
+        if !proceed {
+            assert!(!mesh.exists(), "Cancel writes nothing");
+            assert_eq!(std::fs::read(&picture).unwrap(), b"other art");
+        }
+    }
+    assert!(std::fs::read(&mesh).unwrap().starts_with(b"#usda"), "OK replaces the mesh");
+    assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"), "OK replaces the picture");
+}
+
 /// The panel over `app`'s assets, with the tiles `picked` picked by clicks (Cmd adding after the first).
 fn picking(app: VectorcraftApp, picked: &[&str]) -> Panel {
     let mut p = panel(app);

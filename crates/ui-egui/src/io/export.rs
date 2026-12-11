@@ -1,5 +1,9 @@
+use std::sync::{Arc, Mutex, PoisonError};
+
+use vectorcraft_engine::cmd::fileio::ScreenExport;
+
 use super::save::{
-    ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
+    ReplaceAsk, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
     report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded, write_named,
     write_reporting,
 };
@@ -627,9 +631,19 @@ pub fn export_for_screens(app: &mut VectorcraftApp, params: Value) -> Result<Val
 /// one its `exportPreset` keeps) is checked, journaled and prepared from the document as it is now,
 /// and the files are encoded and written on the background thread ([`background`]): this returns
 /// `{background: true, status}` at once, with the progress dialog's Cancel, and the status bar
-/// reports the files once they are written.
-pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
+/// reports the files once they are written. Before any file is written, it asks whether to replace
+/// those that are there, as a save asks ([`ReplaceAsk`]): the reply is `{pending: "replaceFiles"}`,
+/// or comes once the background thread gets to the export.
+pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, mut params: Value) -> Result<Value, String> {
+    let asking = ReplaceAsk::new(app, "");
+    let (again, p) = (id.to_string(), params.clone());
     let open_location = params.get("openLocation").and_then(Value::as_bool).unwrap_or(false);
+    // `assets.export3D` takes no `openLocation`.
+    if id == "assets.export3D"
+        && let Some(o) = params.as_object_mut()
+    {
+        o.remove("openLocation");
+    }
     // The folder written into, and its name when the reply leaves it out.
     let (folder, hidden) = if id == "assets.export3D" {
         (params.get("folder").and_then(Value::as_str).unwrap_or_default().to_string(), None)
@@ -646,29 +660,110 @@ pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) ->
     if !in_background {
         // Made at once, after the exports and saves started before it.
         background::wait_all(app);
-        let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { app.run(id, params) }?;
+        let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { run_asking(app, &asking, id, params) }?;
+        let replaces = ReplaceAsk::replaces(&r);
+        if !replaces.is_empty() {
+            return Ok(asking.ask(app, &replaces, Box::new(move |app| export_files(app, &again, p))));
+        }
         return report_exported(app, r, &folder, hidden.as_deref(), open_location);
     }
-    let export = app.session.prepare_screen_export(id, &params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
-    let label = format!("Exporting {}", fileio::file_name(&folder));
+    let at = app.session.journal.len();
+    let export = asking
+        .checking(app, |app| app.session.prepare_screen_export(id, &params))
+        .map_err(|e| e.to_string())
+        .inspect_err(|e| app.ui.status = e.clone())?;
+    let replaces = export.replaced(asking.check().as_ref());
+    if !replaces.is_empty() {
+        // Asked before the export starts: it is journaled, and its settings remembered, when it
+        // runs again.
+        app.session.take_back_journaled(at, id);
+        return Ok(asking.ask(app, &replaces, Box::new(move |app| export_files(app, &again, p))));
+    }
+    write_prepared(app, Arc::new(Mutex::new(Some(export))), ExportTo { folder, hidden, open_location }, asking)
+}
+
+/// Where a prepared export goes.
+struct ExportTo {
+    folder: String,
+    /// The folder's name when the reply leaves it out.
+    hidden: Option<String>,
+    open_location: bool,
+}
+
+/// Encodes and writes `export` on the background thread. When it would replace files that are
+/// there, it writes nothing and asks first: OK writes this same export.
+fn write_prepared(app: &mut VectorcraftApp, export: Arc<Mutex<Option<ScreenExport>>>, to: ExportTo, asking: ReplaceAsk) -> Result<Value, String> {
+    let label = format!("Exporting {}", fileio::file_name(&to.folder));
+    let started = format!("{label}…");
     // The progress dialog counts the files, and its Cancel stops the export before the next one.
     let progress = Progress::of_files();
     let (reporting, asked) = (progress.clone(), progress.clone());
+    let (prepared, check) = (export.clone(), asking.check());
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
+            let mut prepared = prepared.lock().unwrap_or_else(PoisonError::into_inner);
+            let replaced = prepared.as_ref().map(|export| export.replaced(check.as_ref())).unwrap_or_default();
+            if !replaced.is_empty() {
+                return Ok(json!({ "replaces": replaced }));
+            }
+            let export = prepared.take().ok_or("nothing to export")?;
             let mut write = |path: &str, bytes: &[u8]| write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")));
             export.write(&mut write).map_err(|e| e.to_string())
         })
     };
     background::run_with_progress(app, true, label, None, Some(progress), work, move |app, r| {
+        let replaces = r.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
         // Files written before the Cancel arrived stay in the folder.
-        if r.is_err() && asked.cancelled() {
+        if (r.is_err() || !replaces.is_empty()) && asked.cancelled() {
             app.status(EXPORT_CANCELLED);
             return Ok(json!({ "cancelled": true }));
         }
-        let r = r.inspect_err(|e| report_write_error(app, true, &folder, e))?;
-        report_exported(app, r, &folder, hidden.as_deref(), open_location)
+        if !replaces.is_empty() {
+            // It does not go on until the question is answered.
+            if app.ui.status == started {
+                app.status("");
+            }
+            let again = move |app: &mut VectorcraftApp| {
+                let asking = ReplaceAsk::new(app, "");
+                write_prepared(app, export, to, asking)
+            };
+            return Ok(asking.ask(app, &replaces, Box::new(again)));
+        }
+        let r = r.inspect_err(|e| report_write_error(app, true, &to.folder, e))?;
+        report_exported(app, r, &to.folder, to.hidden.as_deref(), to.open_location)
     })
+}
+
+/// The files the engine's export command `id` would replace that `asking` asks about. It writes
+/// nothing, and makes nothing for a folder that isn't there yet.
+pub(crate) fn would_replace(app: &mut VectorcraftApp, asking: &ReplaceAsk, id: &str, mut params: Value) -> Vec<String> {
+    let folder = params.get("folder").and_then(Value::as_str).unwrap_or_default();
+    if asking.check().is_none_or(|there| !there(folder)) {
+        return Vec::new();
+    }
+    if let Some(o) = params.as_object_mut() {
+        o.remove("openLocation");
+    }
+    let at = app.session.journal.len();
+    // Every file counts as one to ask about, so the export names them all instead of writing them.
+    let outer = app.session.replace_check.replace(Arc::new(|_: &str| true));
+    let r = app.session.execute(id, &params);
+    app.session.replace_check = outer;
+    app.session.take_back_journaled(at, id);
+    // An error is the export's own to report, when it runs.
+    r.map(|r| asking.files(&ReplaceAsk::replaces(&r))).unwrap_or_default()
+}
+
+/// Runs the engine's export command `id`; its reply names the files it would replace when
+/// `asking` asks about any ([`ReplaceAsk::replaces`]). It wrote nothing then, and its journal
+/// entry is taken back: the export is journaled when it runs again.
+pub(crate) fn run_asking(app: &mut VectorcraftApp, asking: &ReplaceAsk, id: &str, params: Value) -> Result<Value, String> {
+    let at = app.session.journal.len();
+    let r = asking.checking(app, |app| app.run(id, params))?;
+    if !ReplaceAsk::replaces(&r).is_empty() {
+        app.session.take_back_journaled(at, id);
+    }
+    Ok(r)
 }
 
 /// Report the files `r` (the reply of `document.exportForScreens`) in the status bar: the count

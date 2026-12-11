@@ -103,6 +103,24 @@ fn copy_and_export_go_through_the_ui_commands() {
     assert!(log[1].1.starts_with(b"\x89PNG"));
 }
 
+/// A picture that is there already beside the style sheet is asked about before anything is written.
+#[test]
+fn export_asks_before_replacing_a_picture_that_is_there() {
+    let (app, log) = app();
+    let mut app = crate::testing::windowed(app);
+    let png = std::path::Path::new("/tmp/site").join("star.png").to_string_lossy().into_owned();
+    let there = ["/tmp/site/site.css".to_string(), png.clone()];
+    app.services.exists = Some(std::sync::Arc::new(move |p: &str| there.iter().any(|t| t == p)));
+    app.run("shape.star", json!({"cx": 100, "cy": 50, "radius1": 30, "radius2": 15})).unwrap();
+    for proceed in [false, true] {
+        let r = app.run("css.exportFile", json!({"path": "/tmp/site/site.css", "scope": "all", "rasterize": true})).unwrap();
+        assert_eq!(r["pending"], crate::dialogs::confirm::REPLACE_FILES, "{r}");
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![png.clone()]));
+        crate::tests::picks::answer_replace(&mut app, proceed);
+        assert_eq!(log.borrow().len(), if proceed { 2 } else { 0 });
+    }
+}
+
 #[test]
 fn export_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     const WARNING: &str = "an image couldn't be decoded and is missing from the picture";

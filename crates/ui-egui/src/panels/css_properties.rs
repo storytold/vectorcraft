@@ -221,25 +221,33 @@ pub(crate) fn export_file(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     let path = q.as_object_mut().and_then(|o| o.remove("path")).and_then(|v| v.as_str().map(str::to_string));
     let r = app.session.execute("css.export", &q).map_err(|e| e.to_string())?;
     // PLAN: assumed `io::target_path(app, path, ext, then)` as files-w9 (decide files-2) gives it.
-    io::target_path(app, path, "css", move |app, path| write_export(app, &r, &path))
+    io::target_path(app, path, "css", move |app, path| write_export(app, r, path))
 }
 
-/// The sheet and the pictures of `css.export`'s reply `r`, written at `path` and beside it.
-fn write_export(app: &mut VectorcraftApp, r: &Value, path: &str) -> Result<Value, String> {
-    io::write_to(&mut app.services, path, r["data"].as_str().unwrap_or_default().as_bytes())?;
-    let folder = std::path::Path::new(path).parent().map(std::path::Path::to_path_buf);
+/// The sheet and the pictures of `css.export`'s reply `r`, written at `path` and beside it, after
+/// asking whether to replace the files beside it that are there ([`io::ReplaceAsk`]).
+fn write_export(app: &mut VectorcraftApp, r: Value, path: String) -> Result<Value, String> {
+    let folder = std::path::Path::new(&path).parent();
+    let beside = |name: &str| folder.map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
+    let asking = io::ReplaceAsk::new(app, &path);
+    let pictures: Vec<String> = r["images"].as_array().into_iter().flatten().filter_map(|im| im["name"].as_str()).map(beside).collect();
+    let there = asking.files(&pictures);
+    if !there.is_empty() {
+        return Ok(asking.ask(app, &there, Box::new(move |app| write_export(app, r, path))));
+    }
+    io::write_to(&mut app.services, &path, r["data"].as_str().unwrap_or_default().as_bytes())?;
     let mut images = Vec::new();
     for im in r["images"].as_array().into_iter().flatten() {
         let (Some(name), Some(data)) = (im["name"].as_str(), im["dataBase64"].as_str()) else { continue };
         let bytes = vectorcraft_format::base64_decode(data).ok_or("the export returned unreadable data")?;
-        let at = folder.as_ref().map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
+        let at = beside(name);
         io::write_to(&mut app.services, &at, &bytes)?;
         images.push(at);
     }
     // The status bar shows the warnings as Export As shows them.
-    let warnings = io::notes_of(r);
+    let warnings = io::notes_of(&r);
     let status = match warnings.first() {
-        Some(first) => io::exported_with_notes(path, warnings.len(), first),
+        Some(first) => io::exported_with_notes(&path, warnings.len(), first),
         None => format!("Exported {path}"),
     };
     io::show_with_notes(app, status, warnings);

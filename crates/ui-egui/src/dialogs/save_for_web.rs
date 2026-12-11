@@ -303,15 +303,27 @@ pub(crate) fn save(app: &mut VectorcraftApp, mut p: Value) -> Result<Value, Stri
         if let Some(o) = p.as_object_mut() {
             o.insert("path".into(), json!(path));
         }
-        let r = app.run("document.exportForWeb", p)?;
-        let n = r["files"].as_array().map_or(0, Vec::len);
-        if n > 1 && !has_warnings(&r) {
-            app.status(format!("Saved {n} files beside {path}"));
-        } else {
-            io::report_saved(app, &path, &r);
-        }
-        Ok(r)
+        write(app, p, path)
     })
+}
+
+/// Writes the export `p` to its `path` and beside it, asking first whether to replace the files
+/// beside it that are there ([`io::ReplaceAsk`]).
+fn write(app: &mut VectorcraftApp, p: Value, path: String) -> Result<Value, String> {
+    let asking = io::ReplaceAsk::new(app, &path);
+    let again = p.clone();
+    let r = io::run_asking(app, &asking, "document.exportForWeb", p)?;
+    let replaces = io::ReplaceAsk::replaces(&r);
+    if !replaces.is_empty() {
+        return Ok(asking.ask(app, &replaces, Box::new(move |app| write(app, again, path))));
+    }
+    let n = r["files"].as_array().map_or(0, Vec::len);
+    if n > 1 && !has_warnings(&r) {
+        app.status(format!("Saved {n} files beside {path}"));
+    } else {
+        io::report_saved(app, &path, &r);
+    }
+    Ok(r)
 }
 
 /// Whether an export's reply `r` has warnings (an image that couldn't be decoded):

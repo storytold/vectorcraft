@@ -191,6 +191,23 @@ pub fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a st
     )))
 }
 
+/// Whether a file an export is about to write may not be replaced without asking
+/// ([`Session::replace_check`]); callable from any thread.
+pub type ReplaceCheck = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The files among `paths`, those an export is about to write, that `check` says to ask about. A
+/// path outside the automation roots in force is not one of them: writing it is refused.
+pub fn replaced<'a>(check: Option<&ReplaceCheck>, paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let Some(check) = check else { return Vec::new() };
+    let may_write = |p: &str| crate::file_access::check_write_unrecorded(p).is_ok();
+    paths.into_iter().filter(|p| may_write(p) && check(p)).map(str::to_string).collect()
+}
+
+/// The reply of an export that writes nothing because it would replace `files`.
+pub(crate) fn replaces_reply(files: &[String]) -> Value {
+    json!({ "replaces": files })
+}
+
 /// The file a write to `path` creates when `path` is a link (or a chain of at most 40 links) that
 /// leads to a file that does not exist yet.
 #[cfg(not(target_arch = "wasm32"))]

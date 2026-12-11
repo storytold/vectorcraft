@@ -1358,6 +1358,78 @@ pub(super) fn ask_to_replace_files(
     json!({ "pending": dialogs::confirm::REPLACE_FILES })
 }
 
+/// How an export of the active document asks before it replaces files that are there: the question
+/// a save or Export As asks, about every file it writes but the one a save panel asked about.
+pub(crate) struct ReplaceAsk {
+    /// Whether to ask about a file.
+    check: Option<fileio::ReplaceCheck>,
+    /// The files an earlier OK allowed.
+    allowed: Vec<String>,
+    /// The document's uid and revert count.
+    doc: Option<(u64, u64)>,
+    /// The file-access scope of the request that started the export.
+    scope: ScopeHandle,
+    /// Automation started the export.
+    automated: bool,
+}
+
+impl ReplaceAsk {
+    /// For an export to `path`, the file a save panel picked (empty for an export into a folder).
+    pub(crate) fn new(app: &mut VectorcraftApp, path: &str) -> Self {
+        let (exists, allowed) = checks_replaced(app);
+        let (path, known) = (path.to_string(), allowed.clone());
+        let check =
+            exists.map(|exists| -> fileio::ReplaceCheck { Arc::new(move |p: &str| !replaced_files(Some(&exists), &path, &known, [p]).is_empty()) });
+        let doc = app.session.active().map(|st| (st.uid, st.reverts));
+        Self { check, allowed, doc, scope: ScopeHandle::capture(), automated: app.automation_asked() }
+    }
+
+    /// Whether to ask about a file, for an export that checks its files itself.
+    pub(crate) fn check(&self) -> Option<fileio::ReplaceCheck> {
+        self.check.clone()
+    }
+
+    /// The files among `paths` to ask about.
+    pub(crate) fn files(&self, paths: &[String]) -> Vec<String> {
+        fileio::replaced(self.check.as_ref(), paths.iter().map(String::as_str))
+    }
+
+    /// Runs `export` on the app with the engine's exports checking the files they write
+    /// ([`vectorcraft_engine::Session::replace_check`]).
+    pub(crate) fn checking<T>(&self, app: &mut VectorcraftApp, export: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+        let outer = std::mem::replace(&mut app.session.replace_check, self.check.clone());
+        let r = export(app);
+        app.session.replace_check = outer;
+        r
+    }
+
+    /// The files reply `r` of an engine export says it would replace.
+    pub(crate) fn replaces(r: &Value) -> Vec<String> {
+        r.get("replaces").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+    }
+
+    /// Asks whether `files` may be replaced: OK runs `again` on the document, unless it has been
+    /// reverted since, and Cancel writes nothing → `{pending}`.
+    pub(crate) fn ask(self, app: &mut VectorcraftApp, files: &[String], again: dialogs::confirm::Then) -> Value {
+        let Self { allowed, doc, scope, automated, .. } = self;
+        let (uid, reverts) = doc.unwrap_or_default();
+        let again: dialogs::confirm::Then = Box::new(move |app| {
+            if app.session.active().is_some_and(|st| st.reverts != reverts) {
+                app.saves.replace_files_ok.clear();
+                app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+                return Ok(Value::Null);
+            }
+            again(app)
+        });
+        scope.run(|| {
+            file_asks::as_automated(app, automated, |app| {
+                dialogs::confirm::ask_replace_files_then(app, uid, files, &allowed, again);
+            });
+        });
+        json!({ "pending": dialogs::confirm::REPLACE_FILES })
+    }
+}
+
 /// The UI command that runs a save in `mode`.
 fn save_command(mode: SaveMode) -> &'static str {
     match mode {

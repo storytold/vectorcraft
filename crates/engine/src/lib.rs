@@ -390,6 +390,12 @@ pub struct Session {
     /// `assets.export`: the export the command prepared, which it leaves here instead of writing
     /// it; `None` otherwise.
     pub(crate) screens_hand_off: Option<Option<cmd::fileio::ScreenExport>>,
+    /// The check the app makes of the files an export it runs is about to write: when it holds for
+    /// any of them, `document.exportForWeb`, `document.exportForScreens`, `assets.export` and
+    /// `assets.export3D` write nothing and reply `{replaces: [path…]}` with those, for the app to
+    /// ask about. The app sets it for the one command; `None` otherwise, and the files are
+    /// replaced.
+    pub replace_check: Option<cmd::fileio::ReplaceCheck>,
     /// Where Data Recovery keeps its copies ([`cmd::recovery`]).
     pub recovery: cmd::recovery::Recovery,
     /// The running script's job, while there is one: the mutation lease ([`script`]).

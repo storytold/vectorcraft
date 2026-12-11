@@ -776,6 +776,109 @@ fn an_export_without_a_folder_replies_with_its_files() {
     assert!(app.background.jobs.is_empty() && written(&files).is_empty());
 }
 
+/// OK asks before it replaces files that are in the folder, with Background Export off and on:
+/// nothing is written while it asks, Cancel writes nothing, and OK writes every file.
+#[test]
+fn export_asks_before_replacing_files_that_are_there() {
+    for background in [false, true] {
+        let gate = Gate::default();
+        gate.open();
+        let (mut app, _, files) = app_with_worker(2, &gate);
+        background_export(&mut app, background);
+        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        let dir = vectorcraft_testkit::TempDir::new("screens-replace");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let there = format!("{folder}/Artboard-1.png");
+        std::fs::write(&there, b"other art").unwrap();
+        let export = |app: &mut VectorcraftApp| {
+            open(app);
+            for (key, value) in
+                [("folder", json!(folder)), ("subfolders", json!(false)), ("formats", json!([{"format": "png", "scale": "1x", "suffix": ""}]))]
+            {
+                set(app, key, value);
+            }
+            confirm_export(app);
+            background::wait_all(app);
+            assert_eq!(super::confirm::open_replace_files(app), Some(vec![there.clone()]), "in the background: {background}");
+            assert_eq!(files_under(&dir), ["Artboard-1.png"], "nothing is written while it asks");
+            assert!(written(&files).is_empty());
+        };
+        export(&mut app);
+        crate::tests::picks::answer_replace(&mut app, false);
+        background::wait_all(&mut app);
+        assert_eq!(files_under(&dir), ["Artboard-1.png"], "Cancel writes nothing");
+        assert_eq!(std::fs::read(&there).unwrap(), b"other art");
+        assert!(written(&files).is_empty());
+        export(&mut app);
+        crate::tests::picks::answer_replace(&mut app, true);
+        background::wait_all(&mut app);
+        if background {
+            assert_eq!(written(&files), [there.clone(), format!("{folder}/Artboard-2.png")]);
+        } else {
+            assert_eq!(files_under(&dir), ["Artboard-1.png", "Artboard-2.png"]);
+            assert!(std::fs::read(&there).unwrap().starts_with(b"\x89PNG"), "OK replaces the file");
+        }
+    }
+}
+
+/// An export waiting on the background thread behind another one into the same folder asks about
+/// the files that one writes, and OK writes it as the document was when it started.
+#[test]
+fn an_export_queued_behind_another_asks_about_its_files() {
+    let gate = Gate::default();
+    let (mut app, _) = app(1, false);
+    let dir = vectorcraft_testkit::TempDir::new("screens-replace-queued");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let g = gate.clone();
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        g.wait();
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
+    let file = format!("{folder}/Artboard-1.svg");
+    for fill in ["#ff0000", "#00ff00"] {
+        app.run("select.all", json!({})).unwrap();
+        app.run("paint.setFill", json!({"color": fill})).unwrap();
+        assert_eq!(app.run("file.exportForScreens", p.clone()).unwrap()["background"], true);
+    }
+    app.run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+    gate.open();
+    background::wait_all(&mut app);
+    let svg = || std::fs::read_to_string(&file).unwrap();
+    assert_eq!(super::confirm::open_replace_files(&app), Some(vec![file.clone()]));
+    assert!(svg().contains("#ff0000") || svg().contains("red"), "{}", svg());
+    crate::tests::picks::answer_replace(&mut app, true);
+    background::wait_all(&mut app);
+    assert!(svg().contains("#00ff00") || svg().contains("lime"), "{}", svg());
+}
+
+/// Presses OK on Export for Screens, with the frames that close it and open what follows.
+fn confirm_export(app: &mut VectorcraftApp) {
+    try_confirm(app).unwrap();
+    frame(app);
+    frame(app);
+}
+
+/// The ZIP of an export is asked about under its own name, and an export to files that are not
+/// there asks nothing.
+#[test]
+fn export_asks_about_the_zip_it_writes() {
+    let (mut app, _) = app(1, false);
+    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    let dir = vectorcraft_testkit::TempDir::new("screens-replace-zip");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let p = json!({"folder": folder, "zip": true, "formats": [{"format": "svg"}]});
+    let zip = app.run("file.exportForScreens", p.clone()).unwrap()["path"].as_str().unwrap().to_string();
+    std::fs::write(&zip, b"other files").unwrap();
+    let r = app.run("file.exportForScreens", p).unwrap();
+    assert_eq!(r["pending"], super::confirm::REPLACE_FILES, "{r}");
+    assert_eq!(super::confirm::open_replace_files(&app), Some(vec![zip.clone()]));
+    assert_eq!(std::fs::read(&zip).unwrap(), b"other files");
+    crate::tests::picks::answer_replace(&mut app, true);
+    assert!(std::fs::read(&zip).unwrap().starts_with(b"PK"), "OK replaces the ZIP");
+}
+
 /// The command's refusal keeps the dialog open and starts nothing, as at once.
 #[test]
 fn a_refused_export_keeps_the_dialog_open_with_background_export_on() {

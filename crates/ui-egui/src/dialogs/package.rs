@@ -19,6 +19,7 @@ use craft::ui::runtime::env::Label;
 use craft::ui::runtime::requests::PathKind;
 use serde_json::{Value, json};
 use vectorcraft_engine::EngineError;
+use vectorcraft_engine::cmd::package::Package;
 
 use super::confirm::{ask, ask_in_document};
 use crate::background::{self, Writer};
@@ -133,6 +134,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     } else if text("folder").trim().is_empty() {
         return Err("choose a location for the package".into());
     }
+    let asking = io::ReplaceAsk::new(app, "");
     // The package holds the document as saved: when the save fails, or asks a question and writes
     // nothing yet, no package is written.
     let mut saving = None;
@@ -169,14 +171,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     let label = format!("Packaging {}", text("name"));
     let later = Rc::new(Cell::new(false));
     let in_background = later.clone();
-    let work = move |write: Writer| {
-        // A writer error that already names the file (an automation root's refusal) is kept as it is.
-        let mut write =
-            |path: &str, bytes: &[u8]| write(path, bytes).map_err(|e| EngineError::Other(if e.contains(path) { e } else { format!("{path}: {e}") }));
-        package.write(&mut write).map_err(|e| e.to_string())
-    };
-    let start =
-        move |app: &mut VectorcraftApp| background::run(app, enabled, label, None, work, move |app, r| packaged(app, r, web, in_background.get()));
+    let start = move |app: &mut VectorcraftApp| write_package(app, package, label, enabled, in_background, asking);
     // Both in the background: the package, collected from the document as it is now, starts once
     // the save is written, with the automation roots in force at OK.
     if let Some(id) = saving.filter(|_| enabled) {
@@ -196,6 +191,41 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
         later.set(true);
     }
     Ok(r)
+}
+
+/// Writes `package` (on the worker when `enabled`), reported as [`packaged`] does, `later` as it is then. When files it
+/// writes are there, it writes nothing and asks first: OK writes this same package.
+fn write_package(
+    app: &mut VectorcraftApp,
+    package: Package,
+    label: String,
+    enabled: bool,
+    later: Rc<Cell<bool>>,
+    asking: io::ReplaceAsk,
+) -> Result<Value, String> {
+    let web = downloads(app);
+    let checked = package.clone().asking(asking.check());
+    let work = move |write: Writer| {
+        // A writer error that already names the file (an automation root's refusal) is kept as it is.
+        let mut write =
+            |path: &str, bytes: &[u8]| write(path, bytes).map_err(|e| EngineError::Other(if e.contains(path) { e } else { format!("{path}: {e}") }));
+        checked.write(&mut write).map_err(|e| e.to_string())
+    };
+    background::run(app, enabled, label.clone(), None, work, move |app, r| {
+        let replaces = r.as_ref().map(io::ReplaceAsk::replaces).unwrap_or_default();
+        if replaces.is_empty() {
+            return packaged(app, r, web, later.get());
+        }
+        // It does not go on until the question is answered.
+        if app.ui.status == format!("{label}…") {
+            app.status("");
+        }
+        let again = move |app: &mut VectorcraftApp| {
+            let asking = io::ReplaceAsk::new(app, "");
+            write_package(app, package, label, enabled, Rc::new(Cell::new(enabled)), asking)
+        };
+        Ok(asking.ask(app, &replaces, Box::new(again)))
+    })
 }
 
 /// Did a save whose applied result is `r` write the document (no error, no question asked before
