@@ -1286,6 +1286,249 @@ fn a_secondary_click_on_a_recent_color_chip_paints_its_color() {
     assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "the chip's CMYK color");
 }
 
+/// A secondary release picks a recent color only when its press began on that same cell.
+#[test]
+fn recent_colors_reject_secondary_releases_from_elsewhere() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Event, Modifiers, PointerButton};
+
+    for same_frame in [false, true] {
+        for from_other_cell in [false, true] {
+            let mut app = app();
+            let (id, cmyk) = art_with_two_recent_colors(&mut app);
+            app.run("select.set", json!({"ids": [id.0]})).unwrap();
+            let mut panel = Panel::new(app, show);
+            let before = fill_of(&panel.app(), id);
+            let chip = panel.rect(&cmyk.to_hex());
+            let to = egui::pos2(chip.left() + 0.5, chip.center().y);
+            let from = if from_other_cell {
+                let other = panel.rect(&panel.app().session.recent_colors[0].to_hex());
+                egui::pos2(other.right() - 0.5, other.center().y)
+            } else {
+                egui::pos2(chip.left() - 0.5, chip.center().y)
+            };
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            let press = vec![Event::PointerMoved(from), button(from, true)];
+            let release = vec![Event::PointerMoved(to), button(to, false)];
+            if same_frame {
+                panel.frame_with(press.into_iter().chain(release).collect());
+            } else {
+                panel.frame_with(press);
+                panel.frame_with(release);
+            }
+            panel.frame();
+            assert_eq!(fill_of(&panel.app(), id), before, "same frame: {same_frame}, other cell: {from_other_cell}");
+            panel.secondary_click(&cmyk.to_hex());
+            assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a later click still picks");
+        }
+    }
+}
+
+/// Losing the pointer or window focus cancels a recent-color press; a later release cannot revive it.
+#[test]
+fn recent_colors_cancel_interrupted_secondary_presses() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Event, Modifiers, PointerButton};
+
+    for cancel in [Event::PointerGone, Event::WindowFocused(false)] {
+        let mut app = app();
+        let (id, cmyk) = art_with_two_recent_colors(&mut app);
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        let mut panel = Panel::new(app, show);
+        let before = fill_of(&panel.app(), id);
+        let at = panel.rect(&cmyk.to_hex()).center();
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
+        panel.frame_with(vec![cancel.clone()]);
+        panel.frame_with(vec![Event::WindowFocused(true), Event::PointerMoved(at), button(false)]);
+        panel.frame();
+        assert_eq!(fill_of(&panel.app(), id), before, "{cancel:?}");
+        panel.secondary_click(&cmyk.to_hex());
+        assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a new click works after {cancel:?}");
+    }
+}
+
+/// The index remembered on press does not identify a different color after the list changes.
+#[test]
+fn recent_colors_do_not_pick_a_replacement_cell_on_secondary_release() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Event, Modifiers, PointerButton};
+
+    let mut app = app();
+    let (id, cmyk) = art_with_two_recent_colors(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let before = fill_of(&panel.app(), id);
+    let at = panel.rect(&cmyk.to_hex()).center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
+    let replacement = Color::rgb(0.0, 1.0, 0.0);
+    panel.app().session.recent_colors[1] = replacement;
+    panel.frame_with(vec![button(false)]);
+    panel.frame();
+    assert_eq!(fill_of(&panel.app(), id), before, "the release does not pick the replacement color");
+    panel.secondary_click(&replacement.to_hex());
+    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(replacement)), "a new click picks the replacement color");
+}
+
+/// Recent Colors is shared across documents, but a press in one document cannot paint another on release.
+#[test]
+fn recent_colors_do_not_carry_a_secondary_press_into_another_document() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Event, Modifiers, PointerButton};
+
+    let mut app = app();
+    let (first, cmyk) = art_with_two_recent_colors(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let (second, _) = art_with_two_recent_colors(&mut app);
+    app.run("select.set", json!({"ids": [second.0]})).unwrap();
+    assert!(app.session.set_active(0));
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let at = panel.rect(&cmyk.to_hex()).center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
+    assert!(panel.app().session.set_active(1));
+    panel.frame();
+    let before = fill_of(&panel.app(), second);
+    panel.frame_with(vec![button(false)]);
+    panel.frame();
+    assert_eq!(fill_of(&panel.app(), second), before, "a release in another document changes no paint");
+    panel.secondary_click(&cmyk.to_hex());
+    assert_eq!(fill_of(&panel.app(), second), Some(Paint::solid(cmyk)), "a new click in that document picks");
+}
+
+/// A press on another layer cannot pick the cell underneath, even if that layer closes before release.
+#[test]
+fn recent_colors_do_not_pick_through_another_layer() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Event, Modifiers, PointerButton};
+
+    const OVERLAY: &str = "recent-color-test-overlay";
+
+    let mut app = app();
+    let (id, cmyk) = art_with_two_recent_colors(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        show(app, ui);
+        if ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(OVERLAY))).unwrap_or(true) {
+            egui::Area::new(egui::Id::unique(OVERLAY)).order(egui::Order::Foreground).fixed_pos(egui::Pos2::ZERO).show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(egui::vec2(500.0, 500.0), egui::Sense::click());
+            });
+        }
+    });
+    let before = fill_of(&panel.app(), id);
+    let at = panel.rect(&cmyk.to_hex()).center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
+    panel.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(OVERLAY), false));
+    panel.frame();
+    panel.frame_with(vec![button(false)]);
+    panel.frame();
+    assert_eq!(fill_of(&panel.app(), id), before, "closing the overlay does not transfer its press to the cell");
+    panel.secondary_click(&cmyk.to_hex());
+    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a new click after the overlay closes picks");
+}
+
+/// Enabling a row while a button is held does not give it the press made while it was disabled.
+#[test]
+fn recent_colors_do_not_pick_when_disabled() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Event, Modifiers, PointerButton};
+
+    const ENABLED: &str = "recent-color-test-enabled";
+
+    let mut app = app();
+    let (id, cmyk) = art_with_two_recent_colors(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        let enabled = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(ENABLED))).unwrap_or(false);
+        ui.add_enabled_ui(enabled, |ui| show(app, ui));
+    });
+    let before = fill_of(&panel.app(), id);
+    let at = panel.rect(&cmyk.to_hex()).center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
+    panel.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(ENABLED), true));
+    panel.frame();
+    panel.frame_with(vec![button(false)]);
+    panel.frame();
+    assert_eq!(fill_of(&panel.app(), id), before, "enabling the row does not adopt a disabled press");
+    panel.secondary_click(&cmyk.to_hex());
+    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a new click on the enabled row picks");
+}
+
+/// Releasing outside consumes the remembered press, so a stray release on the cell cannot complete it later.
+#[test]
+fn recent_colors_consume_secondary_presses_released_outside() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Event, Modifiers, PointerButton};
+
+    let mut app = app();
+    let (id, cmyk) = art_with_two_recent_colors(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let before = fill_of(&panel.app(), id);
+    let at = panel.rect(&cmyk.to_hex()).center();
+    let outside = egui::pos2(700.0, 700.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    panel.frame_with(vec![Event::PointerMoved(at), button(at, true)]);
+    assert_eq!(fill_of(&panel.app(), id), before, "pressing alone does not pick");
+    panel.frame_with(vec![Event::PointerMoved(outside), button(outside, false)]);
+    panel.frame_with(vec![Event::PointerMoved(at), button(at, false)]);
+    panel.frame();
+    assert_eq!(fill_of(&panel.app(), id), before, "the canceled gesture stays canceled");
+    panel.frame_with(vec![button(at, true), button(at, false)]);
+    panel.frame();
+    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a complete click within one frame picks");
+}
+
+/// A measuring pass shares the row's ID and input, but must leave its press for the drawing pass.
+#[test]
+fn recent_colors_keep_a_secondary_press_through_a_measuring_pass() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let (id, cmyk) = art_with_two_recent_colors(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        let id = ui.scope_id().with("measured-recent-colors");
+        for sizing in [true, false] {
+            let builder = egui::UiBuilder::new().scope_id(id);
+            let builder = if sizing { builder.sizing_pass().invisible() } else { builder };
+            let mut row = ui.new_child(builder);
+            if let Some(color) = super::super::recent_colors(app, &mut row, None)
+                && !sizing
+            {
+                super::super::color_guide::choose_base(app, color);
+                apply_click(app, &row, json!({"color": color_json(&color)}));
+            }
+        }
+    });
+    panel.secondary_click(&cmyk.to_hex());
+    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "measuring does not consume the drawing pass's click");
+}
+
+/// Returning to the pressed cell after a drag still does not count as a click.
+#[test]
+fn recent_colors_do_not_pick_after_a_secondary_drag_returns_to_the_cell() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Event, Modifiers, PointerButton};
+
+    let mut app = app();
+    let (id, cmyk) = art_with_two_recent_colors(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let before = fill_of(&panel.app(), id);
+    let at = panel.rect(&cmyk.to_hex()).center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
+    panel.frame_with(vec![Event::PointerMoved(at + egui::vec2(100.0, 0.0))]);
+    panel.frame_with(vec![Event::PointerMoved(at), button(false)]);
+    panel.frame();
+    assert_eq!(fill_of(&panel.app(), id), before, "a drag is not a click even if it returns to the cell");
+}
+
 /// Recent Colors draws its cells no larger than the panel's swatch tiles, at one size in a wide panel and a narrow one,
 /// and a full list wraps inside the panel instead of stretching or growing its cells.
 #[test]
