@@ -529,6 +529,9 @@ fn answer(app: &mut VectorcraftApp, mut open: Open) {
             let stored = applied.get(k).map(params_of).unwrap_or_default();
             open.item = Some(open.target.clone());
             open.cx.editing = true;
+            // The effect found is the first selected object's: each other object edits its equal one, wherever it
+            // is in its list, and not whatever it has at that index.
+            open.aligned = true;
             launch(app, open, stored, Map::new())
         }
         (PromptChoice::Alternate, _) => {
@@ -844,6 +847,34 @@ mod tests {
         let (pa, pb) = (params(&app, a), params(&app, b));
         assert_eq!((pa["size"].as_f64(), pb["size"].as_f64()), (Some(20.0), Some(20.0)));
         assert_eq!((pa["detail"].as_f64(), pb["detail"].as_f64()), (Some(3.0), Some(8.0)), "each keeps its untouched value");
+    }
+
+    /// Edit, answered to an effect chosen again from the Effect menu with several objects selected, changes the effect
+    /// the dialog shows, the first object's, in each object that has it. An object that has another effect at that
+    /// index keeps it, and the status bar names the effect that not every object had.
+    #[test]
+    fn edit_from_the_effect_menu_leaves_another_objects_other_effect_alone() {
+        let mut app = app();
+        let [a, b, c] = [10, 80, 140].map(|x| rect(&mut app, x));
+        app.run("effect.apply", json!({"ids": [a, c], "effect": "blur.gaussian", "item": null})).unwrap();
+        app.run("effect.apply", json!({"ids": [b], "effect": "stylize.feather", "item": null, "params": {"radius": 3}})).unwrap();
+        app.run("select.set", json!({"ids": [a, b, c]})).unwrap();
+        let feather = params(&app, b);
+        let blur = vectorcraft_effects::effect_info("blur.gaussian").unwrap().label.trim_end_matches('…');
+        assert!(!app.ui.status.contains(blur));
+        // What Effect › Blur › Gaussian Blur… runs.
+        assert_eq!(app.run("effect.dialog", json!({"effect": "blur.gaussian"})).unwrap(), json!({"pending": "effectExists"}));
+        let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(&app));
+        app.dialogs().unwrap().with(|h| {
+            h.set_json_field(&ctx, question, "choice", json!("proceed")).unwrap();
+            assert!(h.confirm_by_id(&ctx, question));
+        });
+        effect_frame(&mut app);
+        set(&mut app, "radius", json!(12));
+        ok(&mut app);
+        assert_eq!((params(&app, a)["radius"].as_f64(), params(&app, c)["radius"].as_f64()), (Some(12.0), Some(12.0)));
+        assert_eq!(params(&app, b), feather, "a Feather is not the Gaussian Blur the dialog showed");
+        assert!(app.ui.status.contains(blur), "the status bar says the edit left an object out: {:?}", app.ui.status);
     }
 
     /// Zig Zag's Ridges per segment is a plain count and Roughen's Detail a count per inch: neither row shows a

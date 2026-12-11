@@ -296,7 +296,7 @@ fn apply_as_given(s: &mut Session, p: &Value, q: &Value, replaces: bool, copy: O
         super::appearance::index_param(p, "index", C)?;
         // Only an applied SVG filter gives its place: another effect would take the filter's
         // parameters as its own.
-        let edited = super::effectcmd::set_params_effects(s, q);
+        let edited = super::effectcmd::set_params_named_effects(s, q);
         if edited.is_empty() || edited.iter().any(|e| e != effects::SVG_FILTER) {
             return Err(bad(C, "`index` must be the index of an applied SVG filter"));
         }

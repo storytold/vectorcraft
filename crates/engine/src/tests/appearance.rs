@@ -793,6 +793,131 @@ fn removing_an_effect_reaches_each_object_that_has_it() {
     assert!(ids(c).is_empty());
 }
 
+/// An aligned `effect.setParams` edits the first target's effect and, in each other target, the
+/// effect equal to it wherever it sits, else the same effect at other settings at that index. A
+/// target with another effect there keeps it, whether or not it takes the parameter, and the
+/// reply says it was left out.
+#[test]
+fn an_aligned_effect_edit_leaves_another_effect_at_its_index_alone() {
+    let mut s = session();
+    let [a, b, c, d, e, f, g] = [0.0, 40.0, 80.0, 120.0, 160.0, 200.0, 240.0].map(|x| rect(&mut s, x));
+    let mut apply = |ids: &[NodeId], effect: &str, params: Value| {
+        let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        run(&mut s, "effect.apply", json!({"ids": ids, "effect": effect, "item": null, "params": params}));
+    };
+    apply(&[b, c], "stylize.feather", json!({"radius": 3}));
+    apply(&[d, f], "blur.gaussian", json!({"radius": 7}));
+    apply(&[e], "distort.twist", json!({}));
+    apply(&[a, c, e, f], "blur.gaussian", json!({"radius": 4}));
+    apply(&[a], "distort.twist", json!({}));
+    apply(&[g], "distort.roughen", json!({}));
+    // a [blur 4, twist], b [feather], c [feather, blur 4], d [blur 7], e [twist, blur 4], f [blur 7, blur 4], g [roughen].
+    let effects = |s: &Session, id: NodeId| node(s, id).appearance.effects.clone();
+    let before = [b, c, e, f, g].map(|id| effects(&s, id));
+    let edit = |ids: &[NodeId]| json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "index": 0, "item": null, "aligned": true, "params": {"radius": 12}});
+    let reply = run(&mut s, "effect.setParams", edit(&[a, b, c, d, e, f, g]));
+    let radius = |s: &Session, id: NodeId, k: usize| effects(s, id)[k].params["radius"].as_f64();
+    assert_eq!(radius(&s, a, 0), Some(12.0));
+    assert_eq!((radius(&s, c, 1), &effects(&s, c)[0]), (Some(12.0), &before[1][0]), "c's equal blur sits after its feather");
+    assert_eq!(radius(&s, d, 0), Some(12.0), "d's blur had another radius");
+    assert_eq!((radius(&s, e, 1), &effects(&s, e)[0]), (Some(12.0), &before[2][0]), "e has the two effects the other way round");
+    assert_eq!((radius(&s, f, 1), &effects(&s, f)[0]), (Some(12.0), &before[3][0]), "f's equal blur, not the other one before it");
+    assert_eq!(effects(&s, b), before[0], "b has a feather, which takes a radius too");
+    assert_eq!(effects(&s, g), before[4], "g has a roughen, which takes none");
+    assert_eq!((&reply["ids"], &reply["skipped"]), (&json!([a.0, c.0, d.0, e.0, f.0]), &json!([b.0, g.0])), "{reply}");
+    assert!(reply["warning"].as_str().is_some_and(|w| !w.is_empty()), "{reply}");
+    // Nothing left out, nothing to say.
+    run(&mut s, "edit.undo", json!({}));
+    let reply = run(&mut s, "effect.setParams", edit(&[a, c, d]));
+    assert!(reply.get("warning").is_none() && reply.get("skipped").is_none(), "{reply}");
+}
+
+/// The same for an effect of a fill: an object whose fill is not equal to the first object's row
+/// stands in with the fill at that index, which is edited where it has the effect and keeps
+/// another effect.
+#[test]
+fn an_aligned_edit_of_a_fills_effect_leaves_another_effect_on_another_fill_alone() {
+    let mut s = session();
+    let [a, b, c, d] = [rect(&mut s, 50.0), rect(&mut s, 150.0), rect(&mut s, 250.0), rect(&mut s, 300.0)];
+    let mut apply = |ids: &[NodeId], effect: &str, params: Value| {
+        let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        run(&mut s, "effect.apply", json!({"ids": ids, "effect": effect, "item": 0, "params": params}));
+    };
+    apply(&[b, d], "distort.zigZag", json!({}));
+    apply(&[a, d], "distort.roughen", json!({}));
+    apply(&[c], "distort.roughen", json!({"detail": 3}));
+    // The fills' effects: a [roughen], b [zig zag], c [roughen, another detail], d [zig zag, roughen].
+    let effects = |s: &Session, id: NodeId| node(s, id).appearance.items[0].effects().to_vec();
+    let zig_zag = effects(&s, b);
+    let reply = run(&mut s, "effect.setParams", json!({"ids": [a.0, b.0, c.0, d.0], "index": 0, "item": 0, "aligned": true, "params": {"size": 33}}));
+    let size = |s: &Session, id: NodeId, k: usize| effects(s, id)[k].params["size"].as_f64();
+    assert_eq!((size(&s, a, 0), size(&s, c, 0), size(&s, d, 1)), (Some(33.0), Some(33.0), Some(33.0)));
+    assert_eq!((effects(&s, b), &effects(&s, d)[0]), (zig_zag.clone(), &zig_zag[0]), "a Zig Zag also takes a size");
+    assert_eq!(reply["skipped"], json!([b.0]), "{reply}");
+}
+
+/// An object without the fill or stroke row at all has no effect of it to edit: it is left out
+/// like one with another effect there, and the edit of the others goes through.
+#[test]
+fn an_aligned_edit_of_a_rows_effect_leaves_out_an_object_without_the_row() {
+    let mut s = session();
+    let [a, b] = [rect(&mut s, 50.0), rect(&mut s, 200.0)];
+    run(&mut s, "appearance.addFill", json!({"ids": [a.0]}));
+    run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": "blur.gaussian", "item": 2}));
+    assert!(node(&s, a).appearance.items.len() > node(&s, b).appearance.items.len());
+    let before = node(&s, b);
+    let reply = run(&mut s, "effect.setParams", json!({"ids": [a.0, b.0], "index": 0, "item": 2, "aligned": true, "params": {"radius": 12}}));
+    assert_eq!(node(&s, a).appearance.items[2].effects()[0].params["radius"].as_f64(), Some(12.0));
+    assert_eq!(node(&s, b), before);
+    assert_eq!((&reply["ids"], &reply["skipped"]), (&json!([a.0]), &json!([b.0])), "{reply}");
+}
+
+/// Aligned `effect.remove` and `effect.duplicate` reach the first target's effect and, in each
+/// other target, the one `effect.setParams` would edit: the equal effect wherever it sits. A
+/// target with another effect at that index keeps it as it is and is listed as left out.
+#[test]
+fn an_aligned_remove_or_duplicate_leaves_another_effect_at_its_index_alone() {
+    for command in ["effect.remove", "effect.duplicate"] {
+        let mut s = session();
+        let [a, b, c] = [rect(&mut s, 50.0), rect(&mut s, 200.0), rect(&mut s, 300.0)];
+        run(&mut s, "effect.apply", json!({"ids": [b.0, c.0], "effect": "stylize.feather", "item": null}));
+        run(&mut s, "effect.apply", json!({"ids": [a.0, c.0], "effect": "blur.gaussian", "item": null}));
+        // a has [blur], b [feather], c [feather, blur].
+        let effects = |s: &Session, id: NodeId| node(s, id).appearance.effects.clone();
+        let (blur, feather) = (effects(&s, a), effects(&s, b));
+        assert_eq!(effects(&s, c), [feather.clone(), blur.clone()].concat());
+        let reply = run(&mut s, command, json!({"ids": [a.0, b.0, c.0], "index": 0, "item": null, "aligned": true}));
+        // The blur is gone, or has one copy right after it; every feather is as it was.
+        let blurs = if command == "effect.remove" { vec![] } else { [blur.clone(), blur].concat() };
+        assert_eq!(effects(&s, a), blurs, "{command}: a's blur");
+        assert_eq!(effects(&s, c), [feather.clone(), blurs].concat(), "{command}: c's equal blur, after its feather");
+        assert_eq!(effects(&s, b), feather, "{command}: b has a feather and no blur");
+        assert_eq!((&reply["ids"], &reply["skipped"]), (&json!([a.0, c.0]), &json!([b.0])), "{command}: {reply}");
+        assert!(reply["warning"].as_str().is_some_and(|w| !w.is_empty()), "{command}: {reply}");
+    }
+}
+
+/// Several indices at once: every one of them is removed where the object has them, and a target
+/// left out of each of them is as it was, listed once, and counted once in the warning.
+#[test]
+fn an_aligned_remove_of_several_effects_lists_each_object_left_out_once() {
+    let mut s = session();
+    let [a, b, c] = [rect(&mut s, 50.0), rect(&mut s, 200.0), rect(&mut s, 300.0)];
+    for effect in ["blur.gaussian", "distort.twist"] {
+        run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": effect, "item": null}));
+    }
+    run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "stylize.feather", "item": null}));
+    run(&mut s, "effect.apply", json!({"ids": [c.0], "effect": "distort.roughen", "item": null}));
+    let effects = |s: &Session, id: NodeId| node(s, id).appearance.effects.clone();
+    let before = [b, c].map(|id| effects(&s, id));
+    let reply = run(&mut s, "effect.remove", json!({"ids": [a.0, b.0, c.0], "indices": [0, 1], "item": null, "aligned": true}));
+    assert!(effects(&s, a).is_empty(), "a loses its blur and its twist: {:?}", effects(&s, a));
+    assert_eq!([b, c].map(|id| effects(&s, id)), before, "a feather and a roughen are neither");
+    assert_eq!((&reply["ids"], &reply["skipped"]), (&json!([a.0]), &json!([b.0, c.0])), "{reply}");
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("of 3 ") && !warning.contains('5'), "three objects were given: {warning}");
+}
+
 /// b `[Fill red, Fill white, Stroke]` above a `[Fill white, Stroke]`, selected b first: b's rows 1
 /// and 2 equal a's rows 0 and 1.
 fn reversed_pair(s: &mut Session) -> (NodeId, NodeId) {

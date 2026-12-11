@@ -7655,6 +7655,21 @@ visible again. In remote mode, `effect.dialog {effect, index, item}` opens an ap
 `effect.move` rejects a `copy` value that is not a boolean, and every command that takes `aligned` rejects an `aligned`
 value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within an
 identical object effect list or within a shared fill or stroke. Copies and moves between lists require equal appearances.
+`effect.setParams` with `aligned: true` edits the effect `index` names in the first target and, in each other target,
+its equal effect wherever it is in the list (of a fill or stroke that is not equal to the first target's row: in the
+list of the one at that index). A target without an equal one is edited at the same index when it has the
+same effect at other settings there (two Warp styles, or two 3D effects, count as the same effect), and is left out
+when it has another effect or none there: a Feather does not take a Gaussian Blur's radius. (When the first target
+has no effect at `index`, the others are edited at that index as without `aligned`.) When an edit that changed
+something left a target out, the answer also has `skipped: [ids]` and a `warning`, which the status bar shows. A new `warpStyle` or
+`threeDType` is refused when a target left out has an effect of another kind at the index, and
+`effect.lightingPreset` when a target is left out. With a graph design's art given first, a target without the art's
+row or effect is left out and listed in `skipped` too; the art, which is not edited, is not listed, and what such a
+target has at the index refuses nothing, also for `effect.lightingPreset`. A target is listed and counted once, also
+when its id is given twice.
+`effect.remove` and `effect.duplicate` with `aligned: true` find each index's effect the same way, leave out a target
+that has another effect or none in its place, and answer with `skipped` and a `warning` when one was left out of every
+index.
 
 Effect dialogs use the targeted object, group, or layer shown in Appearance. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply

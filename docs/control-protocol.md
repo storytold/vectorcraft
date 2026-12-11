@@ -247,7 +247,11 @@ effects) prefilled with its values, and `ui.dialog.confirm` runs `effect.setPara
 `effect.apply`. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and opens a
 question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add New):
 `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
-confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it.
+confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. With several objects
+selected, the applied effect is the first selected object's, and its dialog edits it as `effect.setParams` with
+`aligned: true` does (see `docs/mcp.md`, Editing appearance stacks): each other object's equal effect wherever it is in
+its list, or the same effect at other settings at the same place, and not another effect that is there. The status bar
+says when an object was left out.
 The Transform effect's dialog (`effect.dialog {effect: "distort.transform"}`) has Transform Each's controls: sliders
 for `scaleH`, `scaleV` (%) and `moveH`, `moveV` (pt), an angle dial for `rotate`, then `copies`, `reflectX`,
 `reflectY`, `reference` (0–8, the 9-point grid) and `random` (each object varies its own way, the same on every redraw).
