@@ -295,6 +295,9 @@ fn insert_look_turned(
         place_after_wrap(d, pre, id, &look);
         if select {
             sel.set([id]);
+        } else if !crate::objects_in_range(d, &[id]) {
+            // Session::edit checks the selected geometry. Explicitly check new art that stayed unselected.
+            return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
         }
         Ok((id, into))
     })?;

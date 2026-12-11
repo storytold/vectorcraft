@@ -93,6 +93,28 @@ fn basic_shape_drags_select_new_art_by_default_and_keep_prior_selection_when_dis
 }
 
 #[test]
+fn shape_creation_checks_canvas_bounds_even_when_the_new_shape_stays_unselected() {
+    let mut s = new_doc();
+    let prior = drawn_rect(&mut s);
+    let count = objects(&s);
+    let steps = undo_steps(&s);
+    let boundary = vectorcraft_doc::MAX_COORD;
+    for select in [true, false] {
+        let params = json!({"x": boundary - 10.0, "y": 0, "width": 20, "height": 20, "select": select});
+        let error = s.execute("shape.rectangle", &params).unwrap_err();
+        assert!(error.to_string().contains("coordinates out of range"), "{error}");
+        assert_eq!(objects(&s), count);
+        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(s.doc().unwrap().selection.objects, [prior]);
+    }
+
+    let valid = json!({"x": boundary - 30.0, "y": 0, "width": 20, "height": 20, "select": false});
+    s.execute("shape.rectangle", &valid).unwrap();
+    assert_eq!(objects(&s), count + 1);
+    assert_eq!(s.doc().unwrap().selection.objects, [prior]);
+}
+
+#[test]
 fn a_backtick_shape_drag_keeps_draw_behind_order_and_the_old_selection() {
     for real_time in [true, false] {
         for with_selection in [true, false] {
