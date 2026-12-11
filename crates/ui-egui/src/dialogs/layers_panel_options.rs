@@ -174,6 +174,10 @@ mod tests {
             let ctx = app.ui_ctx.clone().unwrap();
             let prefs = vectorcraft_engine::Prefs { ui_scaling: scale, ..Default::default() };
             set_input(&ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, None)));
+            // Apply the pending root before measuring; without a frame, root styles use fallback tokens.
+            let mut out = ctx.run_ui(Default::default(), |_| {});
+            out.textures_delta.clear();
+            assert_eq!(ctx.pixels_per_point(), scale as f32, "fixture applies the requested interface scale");
             let height = |size| StyleCx::with_root(&ctx, |cx| ListRow::row_height(cx, size, false));
             let minimum = height(craft::ui::list::ThumbSize::Custom(ThumbPoints::new(12))).ceil() as u16;
             assert!(minimum > 12 && minimum < 50, "fixture exercises a label minimum below a larger custom height");
