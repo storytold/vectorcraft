@@ -3038,6 +3038,45 @@ fn a_frame_corner_set_click_keeps_only_its_picks_and_alt_does_not_set_selection(
 }
 
 #[test]
+fn materializing_a_frame_cut_keeps_exact_handle_picks_in_preview_and_on_release() {
+    use vectorcraft_doc::{LiveShape, TextKind, TextObject};
+    for picked in [2, 4] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        let live = LiveShape::Path {
+            base: craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 260.0, 200.0)),
+            radii: vec![20.0; 4],
+            kinds: vec![Default::default(); 4],
+            radii_relative: false,
+        };
+        let mut text = TextObject::point(Point::ZERO, "Area", Default::default());
+        text.kind = TextKind::Area { frame: live.to_path() };
+        text.frame_corners = Some(Box::new(live));
+        let before = text.area_frame().unwrap();
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let mut selection = Selection::default();
+        selection.set([id]);
+        let p = paint();
+        let context = cx(&d, &selection, &p);
+        let mut tool = DirectSelectionTool::new(false);
+        tool.frame = BTreeMap::from([(id, BTreeSet::from([(0, picked)]))]);
+        tool.frame_revision = context.revision;
+        tool.press_handle(&context, &PointerEvent::new(PointerKind::Down, 0.0, 0.0), Point::ZERO, (id, 0, 2, false), BTreeMap::new());
+        let mut preview = d.clone();
+        let NodeKind::Text(t) = &mut preview.node_mut(id).unwrap().kind else { panic!("area fixture") };
+        let target = before.subpaths[0].anchors[2].h_in + Vec2::new(3.0, 7.0);
+        assert!(t.set_area_handle((0, 2), false, target, None, true, false));
+        let context = cx(&preview, &selection, &p);
+        assert_eq!(tool.frame_anchors(&context), vec![(id, vec![(0, picked)])]);
+        assert_eq!(tool.frame_corner_picks(&preview, &selection, context.revision), vec![(id, vec![(0, picked)])]);
+        tool.release_single_handle(&context, id);
+        tool.notify(&context, FRAME_PICKED);
+        assert_eq!(tool.frame.get(&id), Some(&BTreeSet::from([(0, picked)])));
+    }
+}
+
+#[test]
 fn a_frame_handle_edit_remaps_local_picks_after_the_corner_is_uncut() {
     use vectorcraft_doc::{LiveCorners, LiveShape, TextKind, TextObject};
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);

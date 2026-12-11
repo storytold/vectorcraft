@@ -725,12 +725,14 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
         Some(refs.iter().filter_map(|(si, ai)| live.sources().get(*si)?.get(*ai).copied()).collect::<BTreeSet<_>>())
     });
     s.edit("Reshape", |d, sel| {
+        let mut mapped_sources = None;
         if let Some(n) = d.node_mut(id)
             && n.extras().perspective.is_none()
             && let NodeKind::Text(t) = &mut n.kind
             && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
-            && t.set_area_handle((si, ai), out, pos, at, independent, symmetric)
+            && t.set_area_handle_with_mapping((si, ai), (out, pos), at, independent, symmetric, &mut mapped_sources)
         {
+            super::typecmd::refresh_bounds(t);
             let within = t
                 .area_frame()
                 .and_then(|path| path.bounds())
@@ -738,11 +740,12 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
             if !within {
                 return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
             }
-            super::typecmd::refresh_bounds(t);
             if let Some(sources) = &selected_sources {
                 let refs = vectorcraft_doc::LiveCorners::of(n)
                     .map(|live| {
-                        live.sources()
+                        mapped_sources
+                            .as_deref()
+                            .unwrap_or_else(|| live.sources())
                             .iter()
                             .enumerate()
                             .flat_map(|(si, anchors)| {

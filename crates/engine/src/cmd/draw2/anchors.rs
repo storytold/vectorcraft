@@ -141,16 +141,30 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 })
                 .is_some();
                 if did_remove {
-                    let within = next
-                        .transformed(t.xf)
-                        .bounds()
-                        .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD));
-                    if !within {
-                        return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
+                    // Match the plain area-frame route for every contour, including when the
+                    // last styled corner disappeared. Generic path removal stays open-compatible.
+                    if let Some(shape @ vectorcraft_doc::LiveShape::Path { .. }) = live.as_deref_mut() {
+                        if let vectorcraft_doc::LiveShape::Path { base, .. } = shape {
+                            for sp in &mut base.subpaths {
+                                sp.closed = true;
+                            }
+                        }
+                        next = shape.to_path();
+                    } else {
+                        for sp in &mut next.subpaths {
+                            sp.closed = true;
+                        }
                     }
                     *frame = next;
                     t.frame_corners = live;
                     super::super::typecmd::refresh_bounds(t);
+                    let within = t
+                        .area_frame()
+                        .and_then(|frame| frame.bounds())
+                        .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD));
+                    if !within {
+                        return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
+                    }
                     sel.anchors.remove(&id);
                     sel.segments.remove(&id);
                     return Ok(false);

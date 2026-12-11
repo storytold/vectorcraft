@@ -54,6 +54,30 @@ fn probe_and_compare(fx: Fixture, id: &str, params: &Value, compare: bool) -> (O
 }
 
 #[test]
+fn inconsistent_text_frame_corner_metadata_rejects_anchor_edits_without_panicking() {
+    use vectorcraft_doc::{LiveShape, NodeKind, TextKind};
+    for count in [0, 3, 5] {
+        let mut s = Fixture::Empty.session();
+        let made = s.execute("text.create", &json!({"x": 40, "y": 40, "area": {"width": 160, "height": 100}, "text": "Text"})).unwrap();
+        let id = vectorcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        let state = s.doc_mut().unwrap();
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("area fixture") };
+        let TextKind::Area { frame } = &t.kind else { panic!("area fixture") };
+        let mut base = frame.clone();
+        base.subpaths[0].anchors = (0..count).map(|i| craft_geom::Anchor::corner(craft_geom::Point::new(i as f64, 0.0))).collect();
+        t.frame_corners = Some(Box::new(LiveShape::Path { base, radii: vec![0.0; count], kinds: vec![], radii_relative: false }));
+        let before = s.doc().unwrap().doc.clone();
+        let history = s.doc().unwrap().history.undo.len();
+        let result = catch_quiet(|| no_panic(s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 3, "to": "smooth", "x": 45, "y": 45}))));
+        assert!(matches!(result, Ok(Err(_))), "inconsistent metadata must be rejected without a panic: {result:?}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), history);
+        assert!(!s.in_interaction());
+    }
+}
+
+#[test]
 fn registry_is_well_formed() {
     let specs = command_specs();
     assert!(specs.len() > 150, "only {} commands", specs.len());

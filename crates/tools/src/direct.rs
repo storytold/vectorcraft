@@ -224,6 +224,14 @@ enum State {
 /// anchors.
 type FrameAnchors = Vec<(NodeId, Vec<AnchorRef>)>;
 
+fn frame_layout_keeps_drawn_picks(before: &[Vec<usize>], after: &[Vec<usize>]) -> bool {
+    // Materializing a cut splits its source into two. It preserves drawn order; a new cut
+    // spanning different old sources does not, even if the total anchor count stayed equal.
+    let mut sources = BTreeMap::new();
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(old, new)| *sources.entry(*new).or_insert(*old) == *old))
+}
+
 fn replace_participating_frame_picks(
     mut frames: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
     updated: impl IntoIterator<Item = (NodeId, Vec<AnchorRef>)>,
@@ -485,7 +493,11 @@ impl DirectSelectionTool {
         };
         let live = vectorcraft_doc::LiveCorners::of(n);
         let layout_changed = live.as_ref().is_some_and(|lc| self.frame_layouts.get(&id).is_some_and(|before| before != lc.sources()));
-        if let Some(sources) = sources.filter(|_| layout_changed) {
+        // A handle edit can bake a cut's endpoints into the base without changing drawn
+        // anchor order. Its source IDs change, but the exact drawn picks still apply.
+        let same_handle_anchors = matches!(self.state, State::Handle { id: active, .. } if active == id)
+            && live.as_ref().is_some_and(|lc| self.frame_layouts.get(&id).is_some_and(|before| frame_layout_keeps_drawn_picks(before, lc.sources())));
+        if let Some(sources) = sources.filter(|_| layout_changed && !same_handle_anchors) {
             doc.node(id)
                 .and_then(vectorcraft_doc::LiveCorners::of)
                 .map(|live| {
@@ -1309,7 +1321,8 @@ impl Tool for DirectSelectionTool {
             let handle_layout = self.pending_handle_layout.take();
             for (id, selected) in std::mem::take(&mut self.pending_frame_sources) {
                 if let Some(live) = cx.doc.node(id).and_then(vectorcraft_doc::LiveCorners::of) {
-                    if handle_layout.as_ref().is_some_and(|(active, before)| *active == id && before == live.sources()) {
+                    if handle_layout.as_ref().is_some_and(|(active, before)| *active == id && frame_layout_keeps_drawn_picks(before, live.sources()))
+                    {
                         continue;
                     }
                     let mapped = live
@@ -2411,7 +2424,8 @@ impl DirectSelectionTool {
         let mut out = vec![];
         if corner.adjusting() {
             self.pending_frame_sources = corner.frame_sources();
-            self.frame = before.into_iter().filter(|(id, _)| !self.pending_frame_sources.contains_key(id)).collect();
+            let (frames, _) = replace_participating_frame_picks(before, corner.participating_frame_anchors(cx.doc));
+            self.frame = frames.into_iter().filter(|(id, _)| !self.pending_frame_sources.contains_key(id)).collect();
         } else {
             let set_frame = corner.frame_set_selection();
             if let Some(id) = set_frame

@@ -974,6 +974,59 @@ fn file_fonts_draw_type_only_while_its_text_is_the_files() {
 }
 
 #[test]
+fn independent_rounded_handle_edits_keep_both_drawn_endpoints() {
+    for corner in 0..4 {
+        for endpoint in 0..2 {
+            for out in [false, true] {
+                let shape = crate::LiveShape::Path {
+                    base: craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 140.0)),
+                    radii: (0..4).map(|i| if i == corner { 20.0 } else { 0.0 }).collect(),
+                    kinds: vec![Default::default(); 4],
+                    radii_relative: false,
+                };
+                let mut t = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+                t.kind = TextKind::Area { frame: shape.to_path() };
+                t.frame_corners = Some(Box::new(shape));
+                let before = t.area_frame().unwrap();
+                let lc = crate::LiveCorners::new(&before, t.frame_corners.as_deref()).unwrap();
+                let refs: Vec<_> = lc.sources()[0].iter().enumerate().filter_map(|(ai, k)| (*k == corner).then_some(ai)).collect();
+                assert_eq!(refs.len(), 2);
+                let ai = refs[endpoint];
+                let anchor = before.subpaths[0].anchors[ai];
+                let target = if out { anchor.h_out } else { anchor.h_in } + craft_geom::Vec2::new(3.0, 7.0);
+                assert!(t.set_area_handle((0, ai), out, target, None, true, false));
+                let after = t.area_frame().unwrap();
+                assert_eq!(after.anchor_count(), before.anchor_count());
+                for (old_ai, old) in before.subpaths[0].anchors.iter().enumerate() {
+                    let actual = after.anchors().find(|(_, _, a)| a.p.distance(old.p) < 1e-6).unwrap().2;
+                    let mut expected = *old;
+                    if old_ai == ai {
+                        expected.set_handle(out, target, true);
+                    }
+                    assert!(actual.h_in.distance(expected.h_in) < 1e-6 && actual.h_out.distance(expected.h_out) < 1e-6);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inconsistent_area_corner_mapping_rejects_edits_atomically() {
+    for count in [0, 3, 5] {
+        let mut base = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
+        base.subpaths[0].anchors = (0..count).map(|i| craft_geom::Anchor::corner(Point::new(i as f64, 0.0))).collect();
+        let mut t = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)) };
+        t.frame_corners = Some(Box::new(crate::LiveShape::Path { base, radii: vec![0.0; count], kinds: vec![], radii_relative: false }));
+        let original = t.clone();
+        let mut replacement = t.area_frame().unwrap();
+        replacement.subpaths[0].anchors[3].p.x += 1.0;
+        assert!(!t.set_anchor_path(&replacement));
+        assert_eq!(t, original);
+    }
+}
+
+#[test]
 fn rounded_area_segment_edits_keep_both_endpoints_and_other_live_corners() {
     let shape = crate::LiveShape::Path {
         base: craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 140.0)),

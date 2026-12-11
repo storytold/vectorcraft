@@ -576,15 +576,21 @@ impl TextObject {
         self.reshape_area(|frame, to_text| move_anchors(frame, to_text, refs, d))
     }
     /// Set a drawn handle of an area frame in document space, retaining the other live corners.
-    pub fn set_area_handle(
+    pub fn set_area_handle(&mut self, anchor: (usize, usize), out: bool, pos: Point, at: Option<Point>, independent: bool, symmetric: bool) -> bool {
+        self.set_area_handle_with_mapping(anchor, (out, pos), at, independent, symmetric, &mut None)
+    }
+
+    /// [`Self::set_area_handle`] with original corner identities for selection remapping.
+    pub fn set_area_handle_with_mapping(
         &mut self,
         (si, ai): (usize, usize),
-        out: bool,
-        pos: Point,
+        (out, pos): (bool, Point),
         at: Option<Point>,
         independent: bool,
         symmetric: bool,
+        mapping: &mut Option<Vec<Vec<usize>>>,
     ) -> bool {
+        *mapping = None;
         let xf = self.xf;
         if let TextKind::Area { frame } = &self.kind
             && let Some(live) = &self.frame_corners
@@ -603,7 +609,7 @@ impl TextObject {
                 let opposite = anchor.p - (pos - anchor.p);
                 if out { anchor.h_in = opposite } else { anchor.h_out = opposite }
             }
-            return self.set_anchor_path(&next);
+            return self.replace_anchor_path(&next, mapping, true);
         }
         false
     }
@@ -658,6 +664,10 @@ impl TextObject {
     /// Replace an anchor path, also returning each new drawn anchor's original live-corner
     /// source when the edit materializes or recuts corners. Callers use this to preserve picks.
     pub fn set_anchor_path_with_mapping(&mut self, path: &PathData, mapping: &mut Option<Vec<Vec<usize>>>) -> bool {
+        self.replace_anchor_path(path, mapping, false)
+    }
+
+    fn replace_anchor_path(&mut self, path: &PathData, mapping: &mut Option<Vec<Vec<usize>>>, materialize_retracted: bool) -> bool {
         *mapping = None;
         if let TextKind::Area { frame } = &self.kind
             && let Some(live) = &self.frame_corners
@@ -677,6 +687,16 @@ impl TextObject {
                 let mut radii: Vec<_> = (0..base.anchor_count()).map(|i| lc.radius(i)).collect();
                 let mut kinds: Vec<_> = (0..base.anchor_count()).map(|i| lc.kind(i)).collect();
                 let mut sources = lc.sources().to_vec();
+                // Saved live metadata and the drawn contour can come from inconsistent input.
+                // Reject it before using drawn indices to address the source outline.
+                if sources.len() != before.subpaths.len()
+                    || sources
+                        .iter()
+                        .zip(&before.subpaths)
+                        .any(|(refs, sp)| refs.len() != sp.anchors.len() || refs.iter().any(|source| *source >= base.anchor_count()))
+                {
+                    return false;
+                }
                 let mut origins: Vec<_> = (0..base.anchor_count()).collect();
                 let mut expand = std::collections::BTreeSet::new();
                 let mut changed_sources = std::collections::BTreeSet::new();
@@ -684,12 +704,18 @@ impl TextObject {
                     for (ai, (a, b)) in old.anchors.iter().zip(&new.anchors).enumerate() {
                         if a != b {
                             let source = sources[si][ai];
-                            if !changed_sources.insert(source) {
+                            let retracts = b.kind == craft_geom::AnchorKind::Corner && b.h_in == b.p && b.h_out == b.p;
+                            if !changed_sources.insert(source)
+                                || a.p != b.p
+                                || ((materialize_retracted || !retracts) && (a.h_in != b.h_in || a.h_out != b.h_out))
+                            {
                                 expand.insert(source);
                             }
                         }
                     }
                 }
+                // Clearing a cut's radius materializes the whole cut, even if just one of its
+                // endpoints changed. Otherwise the unedited endpoint would disappear.
                 for source in expand.into_iter().rev() {
                     let mut first = 0;
                     for (si, sp) in base.subpaths.iter_mut().enumerate() {
@@ -700,7 +726,8 @@ impl TextObject {
                                 // Keep every drawn endpoint of this cut, in contour order. A cut at
                                 // the first vertex wraps around the contour's start.
                                 let mut refs = refs;
-                                if refs.first() == Some(&0) && refs.last() == Some(&(before.subpaths[si].anchors.len() - 1)) {
+                                let wraps = refs.first() == Some(&0) && refs.last() == Some(&(before.subpaths[si].anchors.len() - 1));
+                                if wraps {
                                     refs.rotate_right(1);
                                 }
                                 let anchors: Vec<_> = refs.iter().map(|ai| before.subpaths[si].anchors[*ai]).collect();
@@ -718,6 +745,18 @@ impl TextObject {
                                 }
                                 for (offset, ai) in refs.into_iter().enumerate() {
                                     sources[si][ai] = source + offset;
+                                }
+                                if wraps {
+                                    // Keep the drawn contour's start at its original endpoint.
+                                    // The other endpoint belongs at the end of this subpath.
+                                    let len = sp.anchors.len();
+                                    sp.anchors.rotate_left(1);
+                                    origins[first..first + len].rotate_left(1);
+                                    radii[first..first + len].rotate_left(1);
+                                    kinds[first..first + len].rotate_left(1);
+                                    for k in &mut sources[si] {
+                                        *k = first + (*k - first + len - 1) % len;
+                                    }
                                 }
                             }
                             break;

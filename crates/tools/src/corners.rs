@@ -480,13 +480,13 @@ impl CornerDrag {
             let corner = path.widgets.get(widget.1)?.corner.index;
             let mut picked = selected_frame_refs(cx, frames, path.id, &lc);
             let corner_refs = lc.anchors_of(&[corner].into());
-            if ev.mods.shift {
+            if ev.mods.shift && !widgets.every {
                 if corner_refs.is_subset(&picked) {
                     picked.retain(|r| !corner_refs.contains(r));
                 } else {
                     picked.extend(corner_refs);
                 }
-            } else if path.whole || unpicked {
+            } else if widgets.every || path.whole || unpicked {
                 picked = corner_refs;
             }
             Some((path.id, picked))

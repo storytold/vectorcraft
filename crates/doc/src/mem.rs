@@ -316,10 +316,10 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         NodeKind::Repeat(r) => vec_bytes(&r.source) + OTHER_KIND,
         NodeKind::Text(t) => {
             let was = other.and_then(|o| match &o.kind {
-                NodeKind::Text(t) => t.frame_corners.as_deref(),
+                NodeKind::Text(t) => Some(t.as_ref()),
                 _ => None,
             });
-            ALLOC + text_bytes(t) + t.frame_corners.as_deref().map_or(0, |live| live_shape_bytes(live, was))
+            ALLOC + text_bytes(t) + text_frame_bytes(t, was)
         }
         NodeKind::Image(im) => ALLOC + size_of::<ImageObject>() + im.key.capacity(),
         NodeKind::SymbolInstance { symbol, .. } => symbol.capacity(),
@@ -332,36 +332,51 @@ fn path_bytes(p: &PathData) -> usize {
     path_bytes_besides(p, None)
 }
 
-fn live_shape_bytes(live: &crate::LiveShape, other: Option<&crate::LiveShape>) -> usize {
-    if let crate::LiveShape::Path { base, radii, kinds, .. } = live {
-        let other_base = other.and_then(|shape| match shape {
-            crate::LiveShape::Path { base, .. } => Some(base),
+fn text_frame_bytes(t: &TextObject, other: Option<&TextObject>) -> usize {
+    fn paths(t: &TextObject) -> impl Iterator<Item = &PathData> {
+        let frame = match &t.kind {
+            crate::TextKind::Area { frame } => Some(frame),
             _ => None,
-        });
-        ALLOC + size_of::<crate::LiveShape>() + path_bytes_besides(base, other_base) + vec_bytes(radii) + vec_bytes(kinds)
-    } else {
-        ALLOC + size_of::<crate::LiveShape>()
+        };
+        let base = match t.frame_corners.as_deref() {
+            Some(crate::LiveShape::Path { base, .. }) => Some(base),
+            _ => None,
+        };
+        frame.into_iter().chain(base)
     }
+    // A drawn contour may share anchor chunks with its live base or either path of the
+    // other history version. Count those allocations only once, and only if retained here.
+    let mut chunks: HashSet<_> =
+        other.into_iter().flat_map(paths).flat_map(|p| p.subpaths.iter()).flat_map(|sp| sp.anchors.chunk_allocations().map(|(id, _)| id)).collect();
+    let geometry: usize = paths(t).map(|p| path_bytes_counted(p, &mut chunks)).sum();
+    geometry
+        + t.frame_corners.as_deref().map_or(0, |live| {
+            ALLOC
+                + size_of::<crate::LiveShape>()
+                + match live {
+                    crate::LiveShape::Path { radii, kinds, .. } => vec_bytes(radii) + vec_bytes(kinds),
+                    _ => 0,
+                }
+        })
 }
 
 /// [`path_bytes`] without the anchor chunks that `other` (another version of the path) holds too:
 /// a version made by changing one anchor shares every chunk but the one it changed.
 fn path_bytes_besides(p: &PathData, other: Option<&PathData>) -> usize {
-    let mut shared: Vec<usize> =
+    let mut shared: HashSet<usize> =
         other.map(|o| o.subpaths.iter().flat_map(|s| s.anchors.chunk_allocations()).map(|(id, _)| id).collect()).unwrap_or_default();
-    shared.sort_unstable();
+    path_bytes_counted(p, &mut shared)
+}
+
+fn path_bytes_counted(p: &PathData, counted: &mut HashSet<usize>) -> usize {
     let chunk = ALLOC + ARC + size_of::<Vec<Anchor>>() + ALLOC;
     let anchors: usize = p
         .subpaths
         .iter()
         .map(|s| {
             let table = s.anchors.table_bytes();
-            let own: usize = s
-                .anchors
-                .chunk_allocations()
-                .filter(|(id, _)| shared.binary_search(id).is_err())
-                .map(|(_, capacity)| chunk + capacity * size_of::<Anchor>())
-                .sum();
+            let own: usize =
+                s.anchors.chunk_allocations().filter(|(id, _)| counted.insert(*id)).map(|(_, capacity)| chunk + capacity * size_of::<Anchor>()).sum();
             if table == 0 { own } else { ALLOC + table + own }
         })
         .sum();
@@ -563,6 +578,32 @@ mod tests {
         after.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
         let bytes = after.retained_bytes(&before);
         assert!(bytes >= 1024 * (size_of::<f64>() + size_of::<craft_geom::shapes::CornerKind>()), "{bytes} bytes for live area corners");
+    }
+
+    #[test]
+    fn drawn_area_frame_allocations_are_counted_once_across_history() {
+        let empty = Document::new(1000.0, 1000.0);
+        let mut before = empty.clone();
+        let mut base = shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 100.0, 50.0));
+        base.subpaths[0].anchors = (0..4096).map(|i| Anchor::corner(craft_geom::Point::new(i as f64, 0.0))).collect();
+        let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
+        text.kind = crate::TextKind::Area { frame: base.clone() };
+        text.frame_corners = Some(Box::new(crate::LiveShape::Path { base: base.clone(), radii: vec![], kinds: vec![], radii_relative: false }));
+        let id = before.alloc_id();
+        let layer = before.layers[0].id;
+        before.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let shared = before.retained_bytes(&empty);
+        let mut after = before.clone();
+        let NodeKind::Text(t) = &mut after.node_mut(id).unwrap().kind else { panic!("area fixture") };
+        // Identical geometry, but independently owned anchor chunks in the drawn contour.
+        let mut drawn = base.clone();
+        drawn.subpaths[0].anchors = base.subpaths[0].anchors.iter().copied().collect();
+        t.kind = crate::TextKind::Area { frame: drawn };
+        let separate = after.retained_bytes(&empty);
+        assert!(separate >= shared + 4096 * size_of::<Anchor>(), "drawn geometry counts independently of live vectors");
+        assert!(shared > 4096 * size_of::<Anchor>() && shared < 2 * 4096 * size_of::<Anchor>(), "shared base/frame chunks count once");
+        assert!(before.retained_bytes(&after) < 8192, "the other version still owns all the old chunks through its base");
+        assert!(after.retained_bytes(&before) >= 4096 * size_of::<Anchor>(), "the newly allocated contour is retained");
     }
 
     #[test]

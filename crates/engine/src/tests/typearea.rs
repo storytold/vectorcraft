@@ -691,6 +691,25 @@ fn removing_rounded_area_anchor_keeps_other_corners_live() {
 }
 
 #[test]
+fn materializing_one_frame_corner_preserves_selection_of_another_corner() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+    let before = text(&s, id).area_frame().unwrap();
+    let selected = before.subpaths[0].anchors[4].p;
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 4]], "mode": "set"})).unwrap();
+    let target = before.subpaths[0].anchors[2].h_in + craft_geom::Vec2::new(3.0, 7.0);
+    s.execute("path.setHandle", &json!({"id": id.0, "anchor": 2, "which": "in", "x": target.x, "y": target.y, "independent": true})).unwrap();
+    let after = text(&s, id).area_frame().unwrap();
+    let refs = s.doc().unwrap().selection.partial(id).unwrap();
+    assert!(
+        refs.iter().any(|(si, ai)| near(after.subpaths[*si].anchors[*ai].p, selected)),
+        "selection follows the unaffected corner, not its renumbered source"
+    );
+    assert!(!refs.iter().any(|(si, ai)| near(after.subpaths[*si].anchors[*ai].p, before.subpaths[0].anchors[2].p)));
+}
+
+#[test]
 fn changing_rounded_area_handle_keeps_other_corners_live() {
     use vectorcraft_doc::LiveCorners;
     let mut s = session();
@@ -924,6 +943,74 @@ fn corner_drag_replaces_stale_picks_from_another_frame() {
 }
 
 #[test]
+fn whole_frame_shift_click_selects_one_corner_then_toggles_others() {
+    use vectorcraft_tools::corners::CornerWidgets;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[id]);
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    for expected in [1, 2, 1] {
+        let st = s.doc().unwrap();
+        let widgets: Vec<_> = CornerWidgets::of(&st.doc, &st.selection, 1.0, true).unwrap().visible().collect();
+        let at = widgets[usize::from(expected != 1 || !s.frame_corner_picks().is_empty())];
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, at.x, at.y).with_mods(Mods { shift: true, ..Mods::default() }), view).unwrap();
+        }
+        assert_eq!(tool_frame_sources(&s, id).len(), expected);
+    }
+}
+
+#[test]
+fn corner_drag_initializes_whole_hidden_frames_and_keeps_them_unchanged() {
+    use vectorcraft_tools::corners::CornerWidgets;
+    for live in [true, false] {
+        let mut s = session();
+        s.prefs.real_time_drawing = live;
+        let a = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+        let b = area(&mut s, 300.0, 40.0, 4.0, 4.0, STORY);
+        sel(&mut s, &[a, b]);
+        let before = text(&s, b);
+        let st = s.doc().unwrap();
+        let at = CornerWidgets::of(&st.doc, &st.selection, 1.0, true).unwrap().visible().next().unwrap();
+        drag(&mut s, "directSelection", at, at + craft_geom::Vec2::new(20.0, 20.0));
+        assert_eq!(text(&s, b), before, "hidden widgets must not become radius targets");
+        let picks = s.frame_corner_picks();
+        assert_eq!(picks.len(), 2);
+        assert_eq!(picks.iter().find(|(id, _)| *id == b).unwrap().1.len(), 4);
+        let before = text(&s, b).area_frame().unwrap();
+        s.tool_key(ToolKey::Right, Mods::default(), ViewInfo::default()).unwrap();
+        let after = text(&s, b).area_frame().unwrap();
+        assert!(after.bounds().unwrap().x0 > before.bounds().unwrap().x0, "the next anchor nudge remains available");
+    }
+}
+
+#[test]
+fn live_anchor_removal_closes_open_area_frames_and_undo_restores_them() {
+    for curvature in [false, true] {
+        let mut s = session();
+        let path = s.execute("path.create", &json!({"d": "M40 40 L200 40 L200 140 L40 140"})).unwrap();
+        let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY})).unwrap();
+        let id = id_of(&made);
+        s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [1], "radius": 0, "kind": "chamfer"})).unwrap();
+        let original = text(&s, id);
+        assert!(!original.area_frame().unwrap().subpaths[0].closed);
+        let history = undo_len(&s);
+        s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 1, "curvature": curvature})).unwrap();
+        let after = text(&s, id);
+        assert_eq!(after.area_frame().unwrap().anchor_count(), 3);
+        assert!(after.area_frame().unwrap().subpaths[0].closed);
+        assert!(s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 1})).is_err());
+        assert_eq!(text(&s, id), after);
+        assert_eq!(undo_len(&s), history + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s, id), original);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(text(&s, id), after);
+    }
+}
+
+#[test]
 fn corner_drag_keeps_picks_on_a_frame_without_widgets() {
     use vectorcraft_tools::corners::CornerWidgets;
     let mut s = session();
@@ -1020,11 +1107,18 @@ fn selected_frame_anchors_follow_their_source_after_a_handle_recut() {
     s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 4]], "mode": "set"})).unwrap();
     let before = s.doc().unwrap();
-    let selected_source = vectorcraft_doc::LiveCorners::of(before.doc.node(id).unwrap()).unwrap().sources()[0][4];
+    let live = vectorcraft_doc::LiveCorners::of(before.doc.node(id).unwrap()).unwrap();
+    let selected_source = live.sources()[0][4];
+    let selected_vertex = live.base.anchors().nth(selected_source).unwrap().2.p;
+    let selected_radius = live.radius(selected_source);
     let handle = text(&s, id).area_frame().unwrap().subpaths[0].anchors[1].h_out + craft_geom::Vec2::new(3.0, 7.0);
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": 1, "which": "out", "x": handle.x, "y": handle.y, "independent": true})).unwrap();
     let after = s.doc().unwrap();
     let live = vectorcraft_doc::LiveCorners::of(after.doc.node(id).unwrap()).unwrap();
+    // Baking a different cut inserts a base anchor, renumbering this source. Follow the
+    // original uncut vertex, rather than assuming its numeric source index is permanent.
+    let selected_source = live.base.anchors().position(|(_, _, a)| near(a.p, selected_vertex)).unwrap();
+    assert_eq!(live.radius(selected_source), selected_radius);
     let expected: std::collections::BTreeSet<_> =
         live.sources()[0].iter().enumerate().filter_map(|(ai, source)| (*source == selected_source).then_some((0, ai))).collect();
     assert_eq!(after.selection.partial(id), Some(&expected));
@@ -1177,6 +1271,43 @@ fn relative_frame_width_resize_keeps_height_and_fractions() {
     let lc = vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
     assert!(lc.radii_relative());
     assert_eq!(lc.radius(1), fraction);
+}
+
+#[test]
+fn generic_frame_edit_checks_autoheight_after_fitting_in_document_space() {
+    for (y, removal) in [(40.0, false), (crate::MAX_COORD - 15.0, false), (40.0, true), (crate::MAX_COORD - 15.0, true)] {
+        let mut s = session();
+        let d = if removal { "M0 0 L30 5 L60 0 L60 10 L0 10" } else { "M0 0 C0 5 60 0 60 0 L60 10 L0 10 Z" };
+        let path = s.execute("path.create", &json!({"d": d})).unwrap();
+        let made =
+            s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "size": 12, "fit": "autoHeight"})).unwrap();
+        let id = id_of(&made);
+        if removal {
+            s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [1], "radius": 0, "kind": "chamfer"})).unwrap();
+        }
+        s.execute("object.transform", &json!({"ids": [id.0], "matrix": [1, 0, 0, 1, 40, y]})).unwrap();
+        sel(&mut s, &[]);
+        let before = s.doc().unwrap().doc.clone();
+        let history = undo_len(&s);
+        let result = if removal {
+            s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 1}))
+        } else {
+            s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 0, "to": "corner"}))
+        };
+        if y > crate::MAX_COORD / 2.0 {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("within the canvas"), "{error}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_len(&s), history);
+        } else {
+            result.unwrap();
+            assert!(text(&s, id).area_frame().unwrap().bounds().unwrap().height() > 15.0, "the rectangular result must actually AutoHeight-fit");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before);
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert!(text(&s, id).area_frame().unwrap().bounds().unwrap().height() > 15.0);
+        }
+    }
 }
 
 #[test]

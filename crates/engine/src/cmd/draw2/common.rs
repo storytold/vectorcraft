@@ -352,6 +352,7 @@ pub(in super::super) fn with_anchor_path<R>(
     if !t.set_anchor_path_with_mapping(&path, &mut mapped_sources) {
         return Err(EngineError::Other(format!("the path of object {id} would not be finite")));
     }
+    crate::cmd::typecmd::refresh_bounds(t);
     if is_area
         && !t
             .area_frame()
@@ -360,7 +361,6 @@ pub(in super::super) fn with_anchor_path<R>(
     {
         return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
     }
-    crate::cmd::typecmd::refresh_bounds(t);
     if let Some(before) = before_corners
         && let Some(lc) = vectorcraft_doc::LiveCorners::of(n)
     {
