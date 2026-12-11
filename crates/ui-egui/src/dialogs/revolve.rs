@@ -47,7 +47,7 @@ pub(crate) fn pages(effect: &str, place: Place) -> Vec<(&'static str, &'static s
         pages.push(("object", tl!("Object")));
     }
     pages.push(("rotation", tl!("Rotation")));
-    if place == Place::Panel && effect != CLASSIC_EXTRUDE {
+    if place == Place::Panel {
         pages.push(("materials", tl!("Materials")));
     }
     pages.push(("lighting", tl!("Lighting")));
