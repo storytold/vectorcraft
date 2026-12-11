@@ -284,11 +284,13 @@ impl Renderer {
         } else {
             // The foreground of a COLR glyph comes from the original run so its ink is
             // separated once along with the glyph's font palette.
-            f.unseparated.and_then(|doc| doc.node(n.id)).and_then(|source| match &source.kind {
-                NodeKind::Text(original) if original.xf == t.xf && original.runs.len() == t.runs.len() => {
-                    Some(text_geom_snapped(original, f.text_snap(t)).colours)
+            f.unseparated.and_then(|doc| unseparated_text(doc, n.id)).filter(|original| original.runs.len() == t.runs.len()).map(|original| {
+                let mut source = t.clone();
+                for (run, raw) in source.runs.iter_mut().zip(&original.runs) {
+                    run.style.fill.clone_from(&raw.style.fill);
+                    run.style.stroke.clone_from(&raw.style.stroke);
                 }
-                _ => None,
+                text_geom_snapped(&source, f.text_snap(t)).colours
             })
         };
         let colours = original_colours.as_ref().unwrap_or(&g.colours);
@@ -761,4 +763,28 @@ fn edge_pixel(p: vello_cpu::color::PremulRgba8, c: u8, m: TypeAntiAlias) -> vell
     let scale = |v: u8| ((u32::from(v) * to + c / 2) / c).min(255) as u8;
     let a = scale(p.a);
     vello_cpu::color::PremulRgba8 { r: scale(p.r).min(a), g: scale(p.g).min(a), b: scale(p.b).min(a), a }
+}
+
+/// Resolve the source text's paints before a symbol instance or pattern tile is prepared.
+fn unseparated_text(doc: &crate::Document, id: crate::NodeId) -> Option<&TextObject> {
+    use std::ops::ControlFlow;
+
+    if let Some(NodeKind::Text(text)) = doc.node(id).map(|node| &node.kind) {
+        return Some(text);
+    }
+    let art = doc.symbols.iter().map(|symbol| &symbol.art).chain(doc.patterns.iter().flat_map(|pattern| &pattern.art));
+    for root in art {
+        let found = root.try_walk(&mut |node| {
+            if node.id == id
+                && let NodeKind::Text(text) = &node.kind
+            {
+                return ControlFlow::Break(&**text);
+            }
+            ControlFlow::Continue(())
+        });
+        if let ControlFlow::Break(text) = found {
+            return Some(text);
+        }
+    }
+    None
 }

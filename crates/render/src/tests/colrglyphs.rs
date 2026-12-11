@@ -61,6 +61,26 @@ fn separations_preview_converts_colr_palette_colors() {
 }
 
 #[test]
+fn separations_preview_keeps_the_spot_foreground_in_a_color_glyph_symbol() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut doc = Document::new(160.0, 160.0);
+    let color = Color::cmyk(0.0, 0.6, 1.0, 0.0);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: Paint::solid(color), global: true, spot: true });
+    let foreground = Paint::Solid { color, swatch: Some("Gold".into()), tint: 1.0 };
+    let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: foreground, ..Default::default() };
+    let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Gold glyph".into(), art: Arc::new(text), dynamic: false });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Gold glyph".into(), xf: Affine::IDENTITY });
+    doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Gold".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), color_single_plate: true, background: Some([255; 4]), ..Default::default() };
+    let image = Renderer::new().render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    assert!(ink(&image, |[r, _, b, _]| r.saturating_sub(b) > 30).is_some(), "the symbol's foreground prints on Gold");
+}
+
+#[test]
 fn the_foreground_layer_takes_the_fill() {
     let img = render(false, COLOUR_CHAR, 0.0, RenderOptions::default());
     assert!(ink(&img, magenta).is_some(), "the `I` layer is in the foreground colour");

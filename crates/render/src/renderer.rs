@@ -266,12 +266,13 @@ impl Renderer {
         self.proof_plates.clone_from(&plates);
         let hidden_inputs = Frame::hidden_inputs(opts);
         let editor_marks = std::cell::Cell::new(false);
-        let blended_guides = std::cell::RefCell::new(Vec::new());
+        let blended_editor_marks = std::cell::Cell::new(false);
         let frame = Frame {
             mt: threads > 0,
             neutral_editor_marks: false,
             editor_marks: (!inks && proof::colored_plate(opts).is_some()).then_some(&editor_marks),
-            blended_guides: (!inks && proof::colored_plate(opts).is_some()).then_some(&blended_guides),
+            blended_editor_marks: (!inks && proof::colored_plate(opts).is_some()).then_some(&blended_editor_marks),
+            editor_probe: None,
             blending_editor_marks: false,
             unseparated,
             exact_pans: inks || exact_pans,
@@ -360,19 +361,20 @@ impl Renderer {
                 self.stats = stats;
                 drawn
             });
-            let guides = blended_guides.take();
-            let blended = (!guides.is_empty()).then(|| {
-                let mut mask = single_threaded_context(w, h);
-                mask.set_aliasing_threshold(opts.anti_alias.threshold());
-                mask.set_paint(peniko::Color::WHITE);
-                for guide in guides {
-                    mask.set_transform(Affine::scale(f64::from(cell.max(1))) * guide.output_from_view);
-                    mask.set_stroke(guide.stroke);
-                    mask.stroke_path(&guide.path);
-                }
-                self.finish(&mut mask, self.raster)
+            let visibility = blended_editor_marks.get().then(|| {
+                [0, 255].map(|value| {
+                    // In these two passes the ordinary artwork is identical. The difference
+                    // follows a mark through group transparency, clipping, and later paint.
+                    let probe = Frame { editor_probe: Some(value), editor_marks: None, blended_editor_marks: None, ..frame };
+                    let mut renderer = Renderer::new();
+                    renderer.hairline = self.hairline;
+                    renderer.draft_three_d(opts.three_d_draft);
+                    let _crossed = renderer.cross_placed(&probe);
+                    renderer.begin_frame();
+                    renderer.draw_frame::<Vec<u8>>(&probe, w, h)
+                })
             });
-            proof::post(bytes, opts, doc, reference.as_deref(), blended.as_ref());
+            proof::post(bytes, opts, doc, reference.as_deref(), visibility.as_ref());
             if frame.editor_marks.is_some()
                 && let Some(bg) = opts.background
             {
@@ -694,7 +696,8 @@ impl Renderer {
             neutral_editor_marks: false,
             editor_marks: None,
             unseparated: None,
-            blended_guides: None,
+            blended_editor_marks: None,
+            editor_probe: None,
             blending_editor_marks: false,
             doc,
             symbols: &symbols,

@@ -57,16 +57,29 @@ pub(crate) fn has_colour_glyph(font: &skrifa::FontRef<'_>, gid: u32) -> bool {
     ColorGlyphCollection::new(font).get(GlyphId::new(gid)).is_some()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Foreground<'a> {
+    pub(crate) color: Color,
+    pub(crate) link: Option<(&'a str, f32)>,
+}
+
+impl From<Color> for Foreground<'_> {
+    fn from(color: Color) -> Self {
+        Self { color, link: None }
+    }
+}
+
 /// Glyph `gid`'s colour content in `font` at `location`, palette 0's colours and `foreground` for
 /// palette index 0xFFFF, and whether it used `foreground`; `None` when it isn't a colour glyph, or
 /// its graph doesn't read (a cycle, too deep, too many layers).
-pub(crate) fn colour_glyph(
+pub(crate) fn colour_glyph<'a>(
     font: &skrifa::FontRef<'_>,
     location: LocationRef<'_>,
     upem: f64,
     gid: u32,
-    foreground: Color,
+    foreground: impl Into<Foreground<'a>>,
 ) -> (Option<ColourContent>, bool) {
+    let foreground = foreground.into();
     let Some(glyph) = ColorGlyphCollection::new(font).get(GlyphId::new(gid)) else { return (None, false) };
     let mut tree = Tree::new(font, location, foreground);
     if glyph.paint(location, &mut tree).is_err() {
@@ -80,7 +93,7 @@ pub(crate) fn colour_glyph(
     if tree.unsupported.is_some() {
         // What it paints, y up, for a glyph without a clip box.
         let painted = tree.painted.map(|b| FLIP.transform_rect_bbox(b));
-        return (raster(&glyph, font, location, upem, foreground, painted).map(|i| ColourContent::Image(Arc::new(i))), used);
+        return (raster(&glyph, font, location, upem, foreground.color, painted).map(|i| ColourContent::Image(Arc::new(i))), used);
     }
     (tree.finish().map(ColourContent::Art), used)
 }
@@ -137,7 +150,7 @@ struct Tree<'a> {
     font: &'a skrifa::FontRef<'a>,
     location: LocationRef<'a>,
     palette: Vec<(Color, f32)>,
-    foreground: Color,
+    foreground: Foreground<'a>,
     /// Font units y up → the tree's space (y down), with the paint graph's transforms.
     transforms: Vec<Affine>,
     groups: Vec<Open>,
@@ -158,7 +171,7 @@ struct Tree<'a> {
 }
 
 impl<'a> Tree<'a> {
-    fn new(font: &'a skrifa::FontRef<'a>, location: LocationRef<'a>, foreground: Color) -> Self {
+    fn new(font: &'a skrifa::FontRef<'a>, location: LocationRef<'a>, foreground: Foreground<'a>) -> Self {
         let root = Open { clip: None, blend: Some(BlendMode::Normal), children: vec![], flooded: false };
         Tree {
             font,
@@ -282,8 +295,14 @@ impl<'a> Tree<'a> {
             stops
                 .iter()
                 .filter_map(|s| {
-                    let (color, opacity) = colour(&tree.palette, tree.foreground, s.palette_index, s.alpha)?;
-                    Some(GradientStop { opacity, ..GradientStop::new(s.offset, color) })
+                    let (color, opacity) = colour(&tree.palette, tree.foreground.color, s.palette_index, s.alpha)?;
+                    let mut stop = GradientStop { opacity, ..GradientStop::new(s.offset, color) };
+                    if s.palette_index == 0xFFFF
+                        && let Some((name, tint)) = tree.foreground.link
+                    {
+                        stop.set_color(color, Some((name.to_owned(), tint)));
+                    }
+                    Some(stop)
                 })
                 .collect()
         };
@@ -296,8 +315,15 @@ impl<'a> Tree<'a> {
         };
         match brush {
             Brush::Solid { palette_index, alpha } => {
-                let (c, a) = colour(&self.palette, self.foreground, *palette_index, *alpha)?;
-                Some((Paint::solid(c), a))
+                let (color, a) = colour(&self.palette, self.foreground.color, *palette_index, *alpha)?;
+                let paint = if *palette_index == 0xFFFF
+                    && let Some((name, tint)) = self.foreground.link
+                {
+                    Paint::Solid { color, swatch: Some(name.to_owned()), tint }
+                } else {
+                    Paint::solid(color)
+                };
+                Some((paint, a))
             }
             Brush::LinearGradient { p0, p1, color_stops, extend } => {
                 let spread = spread(*extend);

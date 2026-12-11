@@ -58,8 +58,11 @@ impl Renderer {
     /// offscreen: over a copy of the backdrop when the group isn't isolated (possible only with
     /// no layer open around it, else it is drawn isolated), from transparency when it is (so
     /// non-isolated groups inside can copy their backdrop).
-    pub(crate) fn group(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, draw: &mut Content) {
+    pub(crate) fn group(&mut self, ctx: &mut RenderContext, f: &Frame, mut c: Composite, draw: &mut Content) {
         let frame = Frame { blending_editor_marks: f.blending_editor_marks || c.blend != Blend::Normal, ..*f };
+        if f.editor_probe.is_some() {
+            c.blend = Blend::Normal;
+        }
         let f = &frame;
         if c.blends
             && !c.isolated

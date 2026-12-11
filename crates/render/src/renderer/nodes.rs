@@ -408,7 +408,8 @@ impl Renderer {
             unseparated: None,
             neutral_editor_marks: false,
             editor_marks: None,
-            blended_guides: None,
+            blended_editor_marks: None,
+            editor_probe: None,
             ..*f
         };
         self.draw_kept_node(&mut mctx, &frame, &m.art);
@@ -708,19 +709,6 @@ impl Renderer {
                     } else {
                         kurbo::Stroke::new(h)
                     };
-                    // Blend modes such as Multiply can turn white into a no-op. Retain
-                    // the guide's footprint where a white mark wouldn't remove ink.
-                    if f.blending_editor_marks
-                        && [r, g, b] != [255; 3]
-                        && !f.neutral_editor_marks
-                        && let Some(guides) = f.blended_guides
-                    {
-                        guides.borrow_mut().push(crate::frame::BlendedGuide {
-                            path: screen.clone(),
-                            stroke: stroke.clone(),
-                            output_from_view: f.output * f.view.inverse(),
-                        });
-                    }
                     ctx.set_transform(Affine::IDENTITY);
                     ctx.set_stroke(stroke);
                     ctx.set_paint(f.editor_paint([r, g, b, 255]));

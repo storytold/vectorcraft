@@ -702,14 +702,17 @@ fn ink_rgb(doc: &Document, c: &Cms, plate: &str) -> [f32; 3] {
 }
 
 /// Color a solo plate after its objects and images have composited in neutral grayscale.
-fn tint_plate(pixels: &mut [u8], rgb: [f32; 3], reference: Option<&[u8]>, blended_guides: Option<&Pixmap>) {
+fn tint_plate(pixels: &mut [u8], rgb: [f32; 3], reference: Option<&[u8]>, visibility: Option<&[Vec<u8>; 2]>) {
     let rgb = rgb.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u16);
     let reference = reference.filter(|reference| reference.len() == pixels.len()).map(|reference| reference.as_chunks::<4>().0);
     for (at, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         // A saturated editing highlight carries its chroma on top of neutral ink. Its brightest
         // channel still gives the neutral ink coverage, attenuated by the highlight's opacity.
         let [r, g, b, alpha] = reference.map_or(*px, |sample| sample[at]);
-        let preserved = blended_guides.map_or(0, |guides| guides.data()[at].a);
+        let preserved = visibility.map_or(0, |[dark, light]| {
+            let offset = at * 4;
+            dark[offset].abs_diff(light[offset]).max(dark[offset + 1].abs_diff(light[offset + 1])).max(dark[offset + 2].abs_diff(light[offset + 2]))
+        });
         let coverage = (u16::from(alpha.saturating_sub(r.max(g).max(b))) * u16::from(255 - preserved) + 127) / 255;
         let alpha = px[3];
         for (out, &ink) in px[..3].iter_mut().zip(&rgb) {
@@ -719,11 +722,11 @@ fn tint_plate(pixels: &mut [u8], rgb: [f32; 3], reference: Option<&[u8]>, blende
 }
 
 /// Soft-proof the rendered (premultiplied RGBA8) pixels in place.
-pub(crate) fn post(pixels: &mut [u8], opts: &RenderOptions, doc: &Document, guide_reference: Option<&[u8]>, blended_guides: Option<&Pixmap>) {
+pub(crate) fn post(pixels: &mut [u8], opts: &RenderOptions, doc: &Document, guide_reference: Option<&[u8]>, visibility: Option<&[Vec<u8>; 2]>) {
     let Some(proof) = opts.proof.as_ref() else { return };
     if proof.separations.is_some() {
         if let Some(plate) = colored_plate(opts) {
-            tint_plate(pixels, ink_rgb(doc, &cms::active(), plate), guide_reference, blended_guides);
+            tint_plate(pixels, ink_rgb(doc, &cms::active(), plate), guide_reference, visibility);
         }
         return;
     }

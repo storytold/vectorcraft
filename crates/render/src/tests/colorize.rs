@@ -623,7 +623,7 @@ fn separations_preview_tints_only_the_composited_cyan_coverage() {
     let mono = draw(&grey);
     let tint = draw(&colored);
     let paper = mono.pixel(15, 10);
-    assert!(paper[..3].iter().all(|channel| *channel >= 250), "Difference leaves paper in the cyan plate: {paper:?}");
+    assert!(paper[0].min(paper[1]).min(paper[2]) >= 250, "Difference leaves paper in the cyan plate: {paper:?}");
     assert!(near(tint.pixel(15, 10), paper, 2), "ink color preserves the composited paper: {:?}", tint.pixel(15, 10));
     let cyan = tint.pixel(5, 10);
     assert!(cyan[0] < cyan[1] && cyan[0] < cyan[2], "uncovered cyan still shows its ink color: {cyan:?}");
@@ -754,7 +754,7 @@ fn separations_preview_keeps_a_multiply_groups_black_guide_visible() {
     let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
     let layer = doc.layers[0].id;
     let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
-    let ink = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(cyan, Paint::None, 0.0));
+    let ink = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(cyan.clone(), Paint::None, 0.0));
     doc.insert(Some(layer), 0, ink).unwrap();
     let mut guide = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(5.5, 4.5, 23.5, 15.5)), Appearance::default());
     if let NodeKind::Path { guide: flag, .. } = &mut guide.kind {
@@ -763,12 +763,15 @@ fn separations_preview_keeps_a_multiply_groups_black_guide_visible() {
     let mut group = Node::group(doc.alloc_id(), vec![Arc::new(guide)]);
     group.blend = vectorcraft_color::BlendMode::Multiply;
     doc.insert(Some(layer), 1, group).unwrap();
+    let cover = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(13.0, 0.0, 23.0, 10.0)), Appearance::basic(cyan, Paint::None, 0.0));
+    doc.insert(Some(layer), 2, cover).unwrap();
     let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
     let preview = Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, &opts);
     let [r, g, b, _] = preview.pixel(12, 4);
     assert!(r < 30 && g < 30 && b < 30, "the guide remains black: {r}, {g}, {b}");
     let [r, g, b, _] = preview.pixel(12, 8);
     assert!(g > r + 20 && b > r + 20, "adjacent artwork still shows Cyan: {r}, {g}, {b}");
+    assert_eq!(preview.pixel(19, 4), preview.pixel(19, 8), "artwork covers the guide without leaving an untinted line");
 }
 
 /// A CMYK image shows its own inks on the plates, not inks separated again from its display

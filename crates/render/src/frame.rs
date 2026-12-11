@@ -255,26 +255,25 @@ pub(crate) struct Frame<'a> {
     pub(crate) neutral_editor_marks: bool,
     /// Set when an editor mark draws while tinting a solo plate.
     pub(crate) editor_marks: Option<&'a std::cell::Cell<bool>>,
-    /// The transform and stroke of a guide inside a non-normal blend group, in output pixels.
-    pub(crate) blended_guides: Option<&'a std::cell::RefCell<Vec<BlendedGuide>>>,
+    /// Track marks that need a visibility probe because white is not neutral in their group.
+    pub(crate) blended_editor_marks: Option<&'a std::cell::Cell<bool>>,
     pub(crate) blending_editor_marks: bool,
-}
-
-pub(crate) struct BlendedGuide {
-    pub(crate) path: BezPath,
-    pub(crate) stroke: kurbo::Stroke,
-    pub(crate) output_from_view: Affine,
+    /// Paint complex editor marks white or black in a visibility probe.
+    pub(crate) editor_probe: Option<u8>,
 }
 
 impl Frame<'_> {
     /// A cached raster can carry editor marks without calling their paint routines again.
     pub(crate) fn raster_neutral_marks(&self, node: &Node) -> bool {
-        if !(self.neutral_editor_marks || self.editor_marks.is_some_and(|marks| !marks.get())) {
+        let missing_editor_marks = self.editor_marks.is_some_and(|marks| !marks.get());
+        let missing_blended_marks = self.blending_editor_marks && self.blended_editor_marks.is_some_and(|marks| !marks.get());
+        if !(self.neutral_editor_marks || missing_editor_marks || missing_blended_marks) {
             return false;
         }
         let holds_marks = crate::proof::raster_can_hold_editor_marks(self, node);
         if let Some(marks) = self.editor_marks {
-            marks.set(holds_marks);
+            marks.set(marks.get() || holds_marks);
+            self.track_blended_editor_mark(holds_marks);
         }
         self.neutral_editor_marks && holds_marks
     }
@@ -284,8 +283,20 @@ impl Frame<'_> {
             && rgba[..3] != [255; 3]
         {
             marks.set(true);
+            self.track_blended_editor_mark(true);
         }
-        self.ink.fixed(if self.neutral_editor_marks { [255, 255, 255, rgba[3]] } else { rgba })
+        let probe = self.editor_probe.filter(|_| self.blending_editor_marks && rgba[..3] != [255; 3]);
+        let neutral = if self.neutral_editor_marks { Some(255) } else { probe };
+        self.ink.fixed(neutral.map_or(rgba, |value| [value, value, value, rgba[3]]))
+    }
+
+    fn track_blended_editor_mark(&self, drawn: bool) {
+        if drawn
+            && self.blending_editor_marks
+            && let Some(marks) = self.blended_editor_marks
+        {
+            marks.set(true);
+        }
     }
 
     /// Hash the hidden objects once for the options a frame draws with.
