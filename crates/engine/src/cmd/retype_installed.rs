@@ -639,8 +639,16 @@ impl RetypeRun {
         if !wanted(command, p)? {
             return Ok(None);
         }
-        let (pieces, _) = super::selected_pieces(s)?;
         let st = s.doc()?;
+        // Retype also reads selected placed images, whose letters no installed font is searched
+        // for: their outlined shapes alone are compared here, and the images are traced when the
+        // command runs.
+        let pieces = if fonts.is_some() {
+            super::image::threshold_param(command, p)?;
+            super::retype_pieces(&st.doc, &super::selected_roots(s)?, None)?.0
+        } else {
+            super::selected_pieces(s)?.0
+        };
         // Retype compares the shapes that may become type, split as it splits them; the list
         // compares every shape whole.
         let shapes: Vec<Shape> = if fonts.is_some() {

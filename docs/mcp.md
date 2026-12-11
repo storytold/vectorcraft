@@ -15696,6 +15696,48 @@ found, and the limits start again for that match.
 {"name":"run_command","arguments":{"command":"type.retype","params":{"tolerance":0.02}}}
 ```
 
+`type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
+applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
+255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves. The ink parts are
+then grouped into letters:
+
+- A part at most 0.4 times as tall as another part, overlapping it across by half the narrower width and at most 0.35
+  of the taller part's height above or below it, joins the nearest such part: the dot of an i or a j, an accent, the
+  dots of an umlaut.
+- A part whose bottom is within half its height of the bottom of a part beside it that is more than twice as tall (a
+  period, a comma, the dot of a ! or a ?) joins only a part above it, never a letter of the row below.
+- A small mark beside a letter more than twice its height joins a part of about its size under it when the two span
+  at most 1.2 of that letter's height (the dots of a colon, the dot and comma of a semicolon, the bars of an equals
+  sign), or a mark of about its size just right of it and level with it, above the middle of that letter (the strokes
+  of a double quotation mark).
+- A letter less than 0.3 of the median height both ways is a speck of ink and is dropped, unless a larger letter, or
+  two other letters as small (a row of small print), lie within two median heights of it. The median is taken over the
+  letters at least 0.3 as tall as the tallest.
+
+Letters are read in rows from the top, each row from the left. A letter joins the current row when it shares at least
+half the height of the lower of it and the row, so an apostrophe or a quotation mark stays in its row. Each letter is
+matched whole with `tolerance` (default 0.03 for an image's letters, while outlines selected with the image keep the
+exact default), the same up to uniform scale, rotation and move, as outlines are. It takes every glyph within the
+tolerance, closest first, even when one glyph fits exactly, and the glyphs around it decide which it is. A glyph must
+also paint the area the letter's ink paints under the even-odd rule, checked at twice the letter's leftover distance
+from the glyph (at most the tolerance), so a glyph that would fill a white counter is not taken. The installed fonts
+that are not loaded yet are searched for outlined shapes only; an image's letters are also compared with the fonts such a search loads.
+
+The image stays. The matched letters become point type just above it, one object per line, filled with the mean color
+of the image's solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
+is not grayscale, which draws without it), with the image's opacity and blend mode. The image leaves the selection
+when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
+on a dark background. `imageLettersUnmatched` in the result counts the letters that matched no glyph. Only images
+selected themselves are read, not images inside a selected group. A hidden, locked or distorted image, and an image
+with its own opacity mask or effects, is not read: `imagesNotRead` lists them, and when nothing else is selected the command stops
+with an error that says so. At most 4,096 ink parts of one image are grouped; past that, whole rows from the bottom
+are left out and `truncated` is set. Setting an image's text as new type, the trace settings, the grouping rules and
+the default tolerance are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"type.retype","params":{"threshold":140}}}
+```
+
 `type.createOutlines` (Type › Create Outlines) and `effect.expandAppearance` (when it outlines type, as Expand
 Appearance describes) take an outlined frame of threaded text out of its thread with the text it shows, and the other
 frames keep the text they hold. When the thread's last frame is outlined, the text it has no room for, which its

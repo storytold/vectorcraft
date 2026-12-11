@@ -443,7 +443,7 @@ fn retype_fills_the_shapes_no_loaded_font_matches_from_the_installed_fonts() {
     let groups = vec![vec![]; pieces.len()];
     // The first shape is taken as matched already: the others are looked for.
     let keep = super::super::RetypeIndex::build(&db, db.face("Source Sans 3", "Regular"), &keys(&[pieces[0].path.clone()]));
-    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0);
+    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0, 0.0);
     assert!(!found[0].is_empty() && found[1].is_empty() && found[2].is_empty());
     let left = super::super::left_shapes(&pieces, &groups, &found);
     assert_eq!(left.len(), 2);
@@ -452,7 +452,7 @@ fn retype_fills_the_shapes_no_loaded_font_matches_from_the_installed_fonts() {
     // The faces found join the index, and every shape is matched again.
     let all_keys = keys(&pieces.iter().map(|pc| pc.path.clone()).collect::<Vec<_>>());
     let extra = super::super::RetypeIndex::build(&db, installed.faces.iter().cloned(), &all_keys);
-    let found = super::super::match_pieces(&pieces, &groups, &[&keep, &extra], 0.0);
+    let found = super::super::match_pieces(&pieces, &groups, &[&keep, &extra], 0.0, 0.0);
     let whole = |k: usize| found[k].first().expect("one part").clone();
     assert_eq!(whole(0).first().map(|m| m.face.family.as_str()), Some("Source Sans 3"), "a matched shape keeps its match");
     // and gets the face found too, so its line can be set in the face the others match.
@@ -673,7 +673,7 @@ fn retype_reads_no_installed_font_for_plain_shapes_alone() {
     let pieces = pieces("W-");
     let groups = vec![vec![]; pieces.len()];
     let keep = super::super::RetypeIndex::build(&db, db.face("Source Sans 3", "Regular"), &keys(&[pieces[0].path.clone()]));
-    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0);
+    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0, 0.0);
     let left = super::super::left_shapes(&pieces, &groups, &found);
     assert_eq!(left.len(), 1, "the hyphen is left");
     let installed = super::search_for(&db, &left, 0.0, false).unwrap();

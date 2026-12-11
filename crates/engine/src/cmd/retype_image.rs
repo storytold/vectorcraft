@@ -1,0 +1,358 @@
+//! Retype on a placed image (`type.retype` with an image selected). The image is traced in black
+//! and white by Image Trace's own steps ([`vectorcraft_trace`]: a threshold, regions with small
+//! specks merged away, and outlines fitted as curves). Its ink parts are grouped into letters, and
+//! each letter becomes a shape for Retype's matcher, with a tolerance, as an outlined glyph does. A
+//! letter matches only a glyph of a font the app has; no model is used and nothing is learned.
+//! Setting an image's text as new type above it, the trace settings, the grouping rules and the
+//! default tolerance are VectorCraft's own.
+
+use kurbo::{Affine, BezPath, Rect, Shape};
+use serde_json::Value;
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, Document, ImageObject, Node, NodeId};
+use vectorcraft_trace as tr;
+
+use super::super::{EngineError, Result, bad};
+use super::Piece;
+
+/// The tolerance letters traced from an image are matched with when `tolerance` is left out: a
+/// traced outline is never exactly a glyph's.
+pub(super) const DEFAULT_TOLERANCE: f64 = 0.03;
+
+/// Pixels darker than this are ink when `threshold` is left out (Image Trace's default).
+const DEFAULT_THRESHOLD: u8 = 128;
+
+/// Specks of ink smaller than this many pixels are merged into the paper: noise, not letters.
+const NOISE: u32 = 2;
+
+/// At most this many anchors are traced from one image; a busier image is an error.
+const MAX_ANCHORS: usize = 500_000;
+
+/// At most this many ink parts of one image are grouped into letters (grouping compares each with
+/// each); the rows past them are left out ([`kept_parts`]).
+const MAX_PARTS: usize = 4096;
+
+/// Command `c`'s `threshold` param: a whole number from 0 to 255 (`128.0` is one too).
+pub(super) fn threshold_param(c: &str, p: &Value) -> Result<u8> {
+    match p.get("threshold") {
+        None => Ok(DEFAULT_THRESHOLD),
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_f64().filter(|t| t.fract() == 0.0 && (0.0..=255.0).contains(t)).map(|t| t as u64))
+            .and_then(|t| u8::try_from(t).ok())
+            .ok_or_else(|| bad(c, "threshold must be a whole number from 0 to 255")),
+    }
+}
+
+/// The letters of image `img` (object `n` of `d`) in reading order, as shapes in document space:
+/// rows from the top, each from the left. At most `room` letters; `truncated` is set when more
+/// were left out. Each letter takes the next id from `next`, and the first one ends any line
+/// before it.
+pub(super) fn letters(
+    d: &Document,
+    n: &Node,
+    img: &ImageObject,
+    threshold: u8,
+    room: usize,
+    next: &mut u64,
+    truncated: &mut bool,
+) -> Result<Vec<Piece>> {
+    // The pixels the image shows: with its color mask applied, when it has one.
+    let img = d.shown_image(n, img);
+    let blob = d.image_blob(&img).ok_or_else(|| EngineError::Other(format!("image data `{}` is missing", img.key)))?;
+    // An image over the tracer's size is traced scaled down; the shapes are scaled back.
+    let raster = tr::Raster::decode_to_fit(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+    let params = tr::TraceParams {
+        mode: tr::Mode::BlackAndWhite,
+        threshold,
+        paths: 90.0,
+        corners: 75.0,
+        noise: NOISE,
+        ignore_white: true,
+        ..tr::TraceParams::default()
+    };
+    let res = tr::trace_within(&raster, &params, MAX_ANCHORS).map_err(|e| EngineError::Other(e.to_string()))?;
+    let (parts, cut) = kept_parts(res.paths.iter().filter(|tp| tp.stroke.is_none()).map(|tp| tp.path.to_bezpath()).collect(), MAX_PARTS);
+    *truncated |= cut;
+    // Pixel space of the decoded raster → the image's pixel space → the document.
+    let sx = f64::from(img.width.max(1)) / f64::from(raster.width.max(1));
+    let sy = f64::from(img.height.max(1)) / f64::from(raster.height.max(1));
+    let xf = img.xf * Affine::scale_non_uniform(sx, sy);
+    let mut appearance = Appearance::default();
+    // A colorized image shows its ink in the colorize color, unless its pixels do not take it (a
+    // linked image showing a preview that is not grayscale), as the renderer draws it.
+    let colorize = n.extras().colorize.as_deref().filter(|paint| paint.color().is_some() && blob.takes_colorize());
+    appearance.set_fill(match colorize {
+        Some(paint) => paint.clone(),
+        None => Paint::solid(ink_color(&raster, threshold)),
+    });
+    let parent = d.parent_of(n.id);
+    let mut out = vec![];
+    for (k, path) in reading_order(without_specks(grouped(parts))).into_iter().enumerate() {
+        if out.len() >= room {
+            *truncated = true;
+            break;
+        }
+        out.push(Piece {
+            id: NodeId(*next),
+            parent,
+            after_barrier: k == 0,
+            path: xf * path,
+            // Traced ink: outer contours with their holes, filled by the even-odd rule.
+            nonzero: false,
+            filled: true,
+            appearance: appearance.clone(),
+            // The image's own transparency, which its letters' type takes.
+            opacity: n.opacity,
+            blend: n.blend,
+            keeps_outline: false,
+            image: Some(n.id),
+        });
+        *next = next.saturating_add(1);
+    }
+    Ok(out)
+}
+
+/// The mean color of `raster`'s solid ink: its opaque pixels darker than half `threshold`, or, when
+/// none is, darker than `threshold`, as the trace reads them (the pixels along a letter's edge
+/// are part paper). Black when it has no ink.
+fn ink_color(raster: &tr::Raster, threshold: u8) -> Color {
+    // Sums of red, green and blue, and the count: of the solid ink, then of all the ink.
+    let mut solid = [0u64; 4];
+    let mut all = [0u64; 4];
+    for &[r, g, b, a] in raster.rgba.as_chunks::<4>().0 {
+        let luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 + 500) / 1000;
+        if a < 128 || luma >= u32::from(threshold) {
+            continue;
+        }
+        let add = |s: &mut [u64; 4]| {
+            s[0] += u64::from(r);
+            s[1] += u64::from(g);
+            s[2] += u64::from(b);
+            s[3] += 1;
+        };
+        add(&mut all);
+        if luma < u32::from(threshold) / 2 {
+            add(&mut solid);
+        }
+    }
+    let [r, g, b, count] = if solid[3] > 0 { solid } else { all };
+    if count == 0 {
+        return Color::rgb8(0, 0, 0);
+    }
+    let mean = |s: u64| u8::try_from((s + count / 2) / count).unwrap_or(u8::MAX);
+    Color::rgb8(mean(r), mean(g), mean(b))
+}
+
+/// Whether part `small`'s box lies just above or below part `large`'s, over it: the dot of an i or
+/// a j, an accent, the dots of an umlaut. `Some(gap)` between them when it does.
+fn stacked(small: Rect, large: Rect) -> Option<f64> {
+    let (hs, hl) = (small.height(), large.height());
+    let overlap = small.x1.min(large.x1) - small.x0.max(large.x0);
+    let gap = small.y0.max(large.y0) - small.y1.min(large.y1);
+    (hs <= 0.4 * hl && overlap >= 0.5 * small.width().min(large.width()) && gap >= 0.0 && gap <= 0.35 * hl).then_some(gap)
+}
+
+/// Whether part `small` sits on a line of text: a part beside it, more than twice as tall and at
+/// most two of its own heights away, ends level with it (a period or a comma after a letter, not
+/// the dot of an i).
+fn on_baseline(small: Rect, boxes: &[Rect]) -> bool {
+    let h = small.height();
+    boxes.iter().any(|o| {
+        let apart = (o.x0 - small.x1).max(small.x0 - o.x1);
+        o.height() > 2.0 * h && (o.y1 - small.y1).abs() <= 0.5 * h && apart <= 2.0 * o.height()
+    })
+}
+
+/// The tallest part beside part `small` (clear of it across, at most two of its own heights away,
+/// level with it in part) when it is more than twice as tall: `small` is then a mark among
+/// letters, not a letter.
+fn letter_beside(small: Rect, boxes: &[Rect]) -> Option<Rect> {
+    boxes
+        .iter()
+        .filter(|o| {
+            let apart = (o.x0 - small.x1).max(small.x0 - o.x1);
+            (0.0..=2.0 * o.height()).contains(&apart) && o.y0 < small.y1 && small.y0 < o.y1 && o.height() > 2.0 * small.height()
+        })
+        .max_by(|a, b| a.height().total_cmp(&b.height()))
+        .copied()
+}
+
+/// Whether part `upper` lies over part `lower`, a mark beside `letter` with a part of about its
+/// size under it, the two at most 1.2 of the letter's height from top to bottom: the dots of a
+/// colon, the dot and comma of a semicolon, the bars of an equals sign. `Some(gap)` between them
+/// when it does.
+fn paired(upper: Rect, lower: Rect, letter: Rect) -> Option<f64> {
+    let (hu, hl) = (upper.height(), lower.height());
+    let overlap = upper.x1.min(lower.x1) - upper.x0.max(lower.x0);
+    let gap = lower.y0 - upper.y1;
+    (hu <= 3.0 * hl
+        && hl <= 3.0 * hu
+        && overlap >= 0.5 * upper.width().min(lower.width())
+        && gap >= 0.0
+        && lower.y1 - upper.y0 <= 1.2 * letter.height())
+    .then_some(gap)
+}
+
+/// Whether part `right` lies just right of part `left`, a mark of about its size and level with
+/// it, both above the middle of `letter` beside them: the strokes of a double quotation mark.
+/// `Some(gap)` between them when it does.
+fn side_by_side(left: Rect, right: Rect, letter: Rect) -> Option<f64> {
+    let (hl, hr) = (left.height(), right.height());
+    let gap = right.x0 - left.x1;
+    let level = left.y1.min(right.y1) - left.y0.max(right.y0);
+    (hl <= 1.5 * hr
+        && hr <= 1.5 * hl
+        && level >= 0.8 * hl.min(hr)
+        && gap >= 0.0
+        && gap <= 1.5 * left.width().max(right.width())
+        && left.y1.max(right.y1) < letter.center().y)
+        .then_some(gap)
+}
+
+/// The part part `i` of `boxes` joins, if any: the nearest part it is [`stacked`] on, or else, for
+/// a mark beside a letter, the nearest part it is [`paired`] with or [`side_by_side`] with. A part
+/// [`on_baseline`] (a period, a comma, the dot of a ! or a ?) joins only a part above it, never a
+/// letter of the row below.
+fn join_of(i: usize, boxes: &[Rect], letters: &[Option<Rect>]) -> Option<usize> {
+    let b = *boxes.get(i)?;
+    let low = on_baseline(b, boxes);
+    let nearest = |f: &dyn Fn(Rect) -> Option<f64>| {
+        boxes.iter().enumerate().filter(|&(j, _)| j != i).filter_map(|(j, &o)| Some((j, f(o)?))).min_by(|a, c| a.1.total_cmp(&c.1)).map(|(j, _)| j)
+    };
+    let stack = nearest(&|o| if low && o.y1 > b.y0 { None } else { stacked(b, o) });
+    let letter = letters.get(i).copied().flatten();
+    stack.or_else(|| nearest(&|o| if low { None } else { paired(b, o, letter?) })).or_else(|| nearest(&|o| side_by_side(b, o, letter?)))
+}
+
+/// `parts`, or when there are more than `max`, the parts of the rows from the top that fit in
+/// `max`: rows of parts that reach each other (with the room a part's dot or accent takes above
+/// or below it) are kept or left out whole, so no letter is read in part. `true` when parts were
+/// left out.
+pub(super) fn kept_parts(parts: Vec<BezPath>, max: usize) -> (Vec<BezPath>, bool) {
+    if parts.len() <= max {
+        return (parts, false);
+    }
+    let reach = |b: &Rect| (b.y0 - 0.35 * b.height(), b.y1 + 0.35 * b.height());
+    let mut boxed: Vec<(Rect, BezPath)> = parts.into_iter().map(|p| (p.bounding_box(), p)).collect();
+    boxed.sort_by(|a, b| reach(&a.0).0.total_cmp(&reach(&b.0).0));
+    // How many parts the whole rows so far hold, and the bottom of the row being read.
+    let (mut keep, mut bottom) = (0, f64::NEG_INFINITY);
+    for (i, (b, _)) in boxed.iter().enumerate() {
+        let (top, end) = reach(b);
+        if top > bottom {
+            // A new row starts: the rows before it are whole.
+            if i > max {
+                break;
+            }
+            keep = i;
+        }
+        bottom = bottom.max(end);
+    }
+    boxed.truncate(keep);
+    (boxed.into_iter().map(|(_, p)| p).collect(), true)
+}
+
+/// `letters` without the specks: letters whose box is less than 0.3 of the median height both
+/// ways, unless a larger letter, or two other small ones (a row of small print), lie within two
+/// median heights of them. The median is taken over the letters at least 0.3 as tall as the
+/// tallest, so many specks do not pull it down.
+pub(super) fn without_specks(letters: Vec<BezPath>) -> Vec<BezPath> {
+    let boxes: Vec<Rect> = letters.iter().map(Shape::bounding_box).collect();
+    let tallest = boxes.iter().map(Rect::height).fold(0.0, f64::max);
+    let mut heights: Vec<f64> = boxes.iter().map(Rect::height).filter(|h| *h >= 0.3 * tallest).collect();
+    heights.sort_by(f64::total_cmp);
+    let Some(&median) = heights.get(heights.len() / 2) else { return letters };
+    let small = |b: &Rect| b.width().max(b.height()) < 0.3 * median;
+    let near = |a: &Rect, b: &Rect| (b.x0 - a.x1).max(a.x0 - b.x1) <= 2.0 * median && (b.y0 - a.y1).max(a.y0 - b.y1) <= 2.0 * median;
+    letters
+        .into_iter()
+        .zip(&boxes)
+        .enumerate()
+        .filter(|(i, (_, b))| {
+            if !small(b) {
+                return true;
+            }
+            let others = boxes.iter().enumerate().filter(|(j, o)| j != i && near(b, o));
+            let (mut large, mut tiny) = (false, 0);
+            for (_, o) in others {
+                if small(o) {
+                    tiny += 1;
+                } else {
+                    large = true;
+                }
+            }
+            large || tiny >= 2
+        })
+        .map(|(_, (l, _))| l)
+        .collect()
+}
+
+/// The root of part `i`'s set in `set` (each entry the part it is joined to, a root itself),
+/// shortening the path on the way.
+fn root_of(set: &mut [usize], mut i: usize) -> usize {
+    while let Some(&p) = set.get(i) {
+        if p == i {
+            break;
+        }
+        let up = set.get(p).copied().unwrap_or(p);
+        if let Some(s) = set.get_mut(i) {
+            *s = up;
+        }
+        i = p;
+    }
+    i
+}
+
+/// `parts` (ink parts, each an outer contour with its holes) grouped into letters ([`join_of`]).
+pub(super) fn grouped(parts: Vec<BezPath>) -> Vec<BezPath> {
+    let boxes: Vec<Rect> = parts.iter().map(Shape::bounding_box).collect();
+    let letters: Vec<Option<Rect>> = boxes.iter().map(|&b| letter_beside(b, &boxes)).collect();
+    // The part each part joins, if any.
+    let joins: Vec<Option<usize>> = (0..boxes.len()).map(|i| join_of(i, &boxes, &letters)).collect();
+    // A part and the part it joins are one letter, whichever way the joins run (two parts may
+    // each join the other): sets of parts, each known by its root.
+    let mut set: Vec<usize> = (0..parts.len()).collect();
+    for (i, j) in joins.iter().enumerate() {
+        let Some(j) = *j else { continue };
+        let (a, b) = (root_of(&mut set, i), root_of(&mut set, j));
+        if a != b
+            && let Some(s) = set.get_mut(a)
+        {
+            *s = b;
+        }
+    }
+    let mut letters: Vec<(usize, BezPath)> = vec![];
+    for (i, p) in parts.into_iter().enumerate() {
+        let r = root_of(&mut set, i);
+        match letters.iter_mut().find(|(k, _)| *k == r) {
+            Some((_, l)) => l.extend(p.iter()),
+            None => letters.push((r, p)),
+        }
+    }
+    letters.into_iter().map(|(_, l)| l).collect()
+}
+
+/// `letters` in reading order: rows from the top (a letter that shares at least half the height of
+/// the lower of it and the row so far is on it, so a mark hanging from the top of a row, such as an
+/// apostrophe, is on the row), each row from the left.
+pub(super) fn reading_order(letters: Vec<BezPath>) -> Vec<BezPath> {
+    let mut boxed: Vec<(Rect, BezPath)> = letters.into_iter().map(|l| (l.bounding_box(), l)).collect();
+    boxed.sort_by(|a, b| a.0.center().y.total_cmp(&b.0.center().y));
+    let mut rows: Vec<(Rect, Vec<(Rect, BezPath)>)> = vec![];
+    for (b, l) in boxed {
+        match rows.last_mut() {
+            Some((span, row)) if b.y1.min(span.y1) - b.y0.max(span.y0) >= 0.5 * b.height().min(span.height()) => {
+                *span = span.union(b);
+                row.push((b, l));
+            }
+            _ => rows.push((b, vec![(b, l)])),
+        }
+    }
+    rows.into_iter()
+        .flat_map(|(_, mut row)| {
+            row.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
+            row.into_iter().map(|(_, l)| l)
+        })
+        .collect()
+}
