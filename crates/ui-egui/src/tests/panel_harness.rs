@@ -494,6 +494,11 @@ impl Panel {
         self.fixture.texts().iter().map(|t| (t.text.clone(), t.rect)).collect()
     }
 
+    /// The runs of text the latest frame painted cut short to fit, by their full text.
+    pub(crate) fn elided_texts(&self) -> Vec<String> {
+        self.fixture.texts().iter().filter(|t| t.elided).map(|t| t.text.clone()).collect()
+    }
+
     /// Where the latest frame painted `text` as a whole run.
     pub(crate) fn painted(&self, text: &str) -> Vec<Rect> {
         self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
