@@ -3751,6 +3751,41 @@ fn control_bar_panel_links_open_anchored_popovers() {
     assert!(bar.find("Break Link to Graphic Style").is_none(), "a second click closes Graphic Styles");
 }
 
+/// The Transparency panel the Control bar's Opacity: link opens lays out across the popover's body: its two dividers
+/// run the width of the Blend Mode and Opacity row, and the Opacity field shows whole, with nothing cut off.
+#[test]
+fn the_control_bar_transparency_popover_lays_its_panel_out_across_the_body() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, super::control_bar);
+    bar.room(egui::vec2(2400.0, 700.0));
+    bar.frame();
+    bar.click_role("Opacity:", Role::LINK);
+    bar.frame();
+    let blend = bar.rect_role("Blend Mode", Role::COMBO_BOX);
+    let field = bar.rect_role("Opacity", Role::SPIN_BUTTON);
+    let isolate = bar.rect("Isolate Blending");
+    let seen = bar.seen_rect_role("Opacity", Role::SPIN_BUTTON).expect("the Opacity field has bounds");
+    assert!((seen.right() - field.right()).abs() < 0.5, "the Opacity field {field:?} shows whole, not cut at {seen:?}");
+
+    let row = field.right() - blend.left();
+    let (shapes, _) = bar.paint_at(1.0);
+    let dividers: Vec<egui::Rect> = shapes
+        .iter()
+        .map(egui::Shape::visual_bounding_rect)
+        .filter(|r| r.height() <= 2.0 && r.width() >= 8.0)
+        .filter(|r| r.top() >= blend.bottom() && r.bottom() <= isolate.top())
+        .filter(|r| r.left() >= blend.left() - 40.0 && r.left() <= field.right())
+        .collect();
+    assert_eq!(dividers.len(), 2, "two dividers between the Blend Mode row and Isolate Blending: {dividers:?}");
+    for divider in dividers {
+        assert!(divider.width() >= row - 1.0, "the divider {divider:?} runs the {row} pt of the Blend Mode and Opacity row");
+    }
+}
+
 /// The Control bar's Fill and Stroke chips open a swatches popover as tall as its swatches and footer: in a window
 /// with room to spare it ends above the window's bottom, and a taller window does not make it taller.
 #[test]
