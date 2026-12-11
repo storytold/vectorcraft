@@ -7844,6 +7844,10 @@ a Redo or a canceled edit that put back an earlier state, if one of those object
 
 ## 3D material
 
+`ui.threeDMaterials {}` (**Effect › 3D and Materials › Materials…**) opens the 3D and Materials
+panel on its Materials page or brings that page forward if the panel is already open. Opening the
+panel makes no document edit. The command is unavailable during Presentation Mode.
+
 Revolve, Extrude & Bevel, Inflate and Rotate take `material`, an object with `roughness` (0..1, default 1) and
 `metallic` (0..1, default 0), the Roughness and Metallic of **Window › 3D and Materials** › Materials › Properties,
 set with `effect.apply` or `effect.setParams` in one undo step. A key left out takes its default. The default

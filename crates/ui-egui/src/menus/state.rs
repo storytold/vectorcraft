@@ -349,7 +349,7 @@ fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
 fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
     match id {
         // Presentation Mode shows no panel.
-        "window.panel" => app.ui.screen_mode < 3,
+        "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.
         "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || d.is_dirty()),
         "type.bold"
