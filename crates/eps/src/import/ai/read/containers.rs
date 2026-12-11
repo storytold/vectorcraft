@@ -323,8 +323,8 @@ impl<'a> Reader<'a> {
     }
 
     /// Clipping paths `clip` as one clipping path, the area they all cover, first, then the art `rest` they clip → the
-    /// children and whether they clip. `None` when one of them isn't a path or a compound path of paths, or paints, or
-    /// a fill is read apart from one, or when an effect can reshape a path.
+    /// children and whether they clip. `None` for guide clips, painted clips, unsupported shapes or compound members,
+    /// separately read fills, geometry effects, or refused checked geometry.
     fn clip_intersection(&self, clip: Vec<Indexed>, rest: Vec<Indexed>) -> Option<(Vec<Arc<Node>>, bool)> {
         if rest.iter().any(|(_, n)| self.clip_fills.contains(&n.id)) {
             return None;
@@ -359,15 +359,9 @@ impl<'a> Reader<'a> {
         for (path, next_rule) in outlines {
             let count = segments(&area).checked_add(segments(&path))?;
             possible_pairs_left = possible_pairs_left.checked_sub(count.checked_mul(count)?)?;
-            area = vectorcraft_pathops::try_boolean_checked(
-                &area,
-                rule,
-                &path,
-                next_rule,
-                vectorcraft_pathops::BoolOp::Intersect,
-                vectorcraft_pathops::DEFAULT_PRECISION,
-            )
-            .ok()?;
+            area =
+                craft_pathops::try_boolean_checked(&area, rule, &path, next_rule, craft_pathops::BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION)
+                    .ok()?;
             rule = FillRule::NonZero;
             if area.subpaths.is_empty() {
                 break;
@@ -1236,7 +1230,6 @@ fn depth(n: &Node) -> usize {
     deepest
 }
 
-/// The fill rule of a path or compound node.
 /// `kids` with the members of each plain group among them in the group's place, at any depth.
 fn ungrouped(kids: Vec<Node>) -> Vec<Node> {
     let mut out = Vec::with_capacity(kids.len());
@@ -1277,10 +1270,51 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_clip_recovery_requires_plain_clipping_geometry() {
+        let plain = Node::path(NodeId(1), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+        let mut other = plain.clone();
+        other.id = NodeId(2);
+        let compound = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(other.clone())], rule: FillRule::NonZero });
+        let mut painted = other.clone();
+        painted.appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+        let mut guide = other.clone();
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        let group = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(other.clone())], clip: false });
+        let invalid_compound = Node::new(NodeId(5), NodeKind::Compound { children: vec![Arc::new(group.clone())], rule: FillRule::NonZero });
+        for (label, candidate, split_fill, fits) in [
+            ("plain", other.clone(), false, true),
+            ("compound", compound, false, true),
+            ("painted", painted, false, false),
+            ("guide", guide, false, false),
+            ("group", group, false, false),
+            ("compound group member", invalid_compound, false, false),
+            ("separate fill", other, true, false),
+        ] {
+            let mut reader = Reader::new(&[]);
+            let mut art = plain.clone();
+            art.id = NodeId(99);
+            if split_fill {
+                reader.clip_fills.insert(art.id);
+            }
+            let result = reader.clip_first(vec![plain.clone(), candidate, art], &[0, 1], false, vectorcraft_doc::MAX_DEPTH - 1);
+            if fits {
+                let (children, clipping) = result.unwrap();
+                assert!(clipping, "{label}");
+                let [clip, art] = children.as_slice() else { panic!("{label}: expected a clip and artwork") };
+                assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{label}");
+                assert_eq!(art.id, NodeId(99), "{label}");
+            } else {
+                assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply", "{label}");
+            }
+            assert_eq!(reader.warnings.iter().any(|w| w.contains("read as one clipping path")), fits, "{label}");
+        }
+    }
+
+    #[test]
     fn overflowing_clip_recovery_distinguishes_disjoint_and_discarded_areas() {
-        let rect = |id, x0, x1| {
-            Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, 0.0, x1, 10.0)), Default::default())
-        };
+        let rect = |id, x0, x1| Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, 0.0, x1, 10.0)), Default::default());
         for (x, expected_width) in [(9.0, Some(1.0)), (10.0, Some(0.0)), (11.0, Some(0.0)), (9.99609375, None)] {
             let mut reader = Reader::new(&[]);
             let result = reader.clip_first(vec![rect(1, 0.0, 10.0), rect(2, x, 20.0)], &[0, 1], false, vectorcraft_doc::MAX_DEPTH - 1);
@@ -1295,6 +1329,33 @@ mod tests {
                     assert!((clip.geometric_bounds().unwrap().width() - width).abs() < 1e-6);
                 }
                 assert!(reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
+            } else {
+                assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply");
+                assert!(!reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_clip_recovery_refuses_partial_contour_loss() {
+        let rect = |x0, x1| craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, 0.0, x1, 10.0));
+        let left = rect(0.0, 10.0);
+        let mut both = left.clone();
+        both.subpaths.extend(rect(20.0, 30.0).subpaths);
+        for (right, fits) in [(21.0, true), (20.00390625, false)] {
+            let mut cut = left.clone();
+            cut.subpaths.extend(rect(20.0, right).subpaths);
+            let mut reader = Reader::new(&[]);
+            let result = reader.clip_first(
+                vec![Node::path(NodeId(1), both.clone(), Default::default()), Node::path(NodeId(2), cut, Default::default())],
+                &[0, 1],
+                false,
+                vectorcraft_doc::MAX_DEPTH - 1,
+            );
+            if fits {
+                let (children, clipping) = result.unwrap();
+                assert!(clipping);
+                assert_eq!(children[0].path_data().unwrap().subpaths.len(), 2);
             } else {
                 assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply");
                 assert!(!reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
@@ -1360,6 +1421,32 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_clip_recovery_bounds_accumulated_intersections() {
+        let points: Vec<_> = (0..128)
+            .map(|i| {
+                let angle = f64::from(i) * std::f64::consts::TAU / 128.0;
+                craft_geom::Point::new(100.0 * angle.cos(), 100.0 * angle.sin())
+            })
+            .collect();
+        let path = PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let node = Node::path(NodeId(1), path, Default::default());
+        // Each pair fits the budget on its own. A long stack must spend the same budget across pairs.
+        for (copies, fits) in [(2, true), (300, false)] {
+            let mut reader = Reader::new(&[]);
+            let clips: Vec<_> = (0..copies).collect();
+            let result = reader.clip_first(vec![node.clone(); copies], &clips, false, vectorcraft_doc::MAX_DEPTH - 1);
+            if fits {
+                let (children, clipping) = result.unwrap();
+                assert!(clipping);
+                assert!(!children[0].path_data().unwrap().subpaths.is_empty());
+            } else {
+                assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply");
+                assert!(!reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
+            }
+        }
+    }
+
+    #[test]
     fn a_self_crossing_clip_keeps_its_exact_intersection_past_the_depth_limit() {
         // The shared boolean #5478 winding-recovery fixture.
         let polygon = |id, points: &[(f64, f64)]| {
@@ -1371,7 +1458,7 @@ mod tests {
         let (combined, clipping) = Reader::new(&[]).clip_first(vec![a, b], &[0, 1], false, vectorcraft_doc::MAX_DEPTH - 1).unwrap();
         assert!(clipping);
         let [clip] = combined.as_slice() else { panic!("expected one combined clip") };
-        let area = vectorcraft_pathops::area(clip.path_data().unwrap(), FillRule::NonZero);
+        let area = craft_pathops::area(clip.path_data().unwrap(), FillRule::NonZero);
         assert!((area - 1.125).abs() < 1e-6, "expected exact shared area, got {area}");
     }
 }

@@ -1692,8 +1692,8 @@ fn several_clipping_paths_clip_to_their_intersection() {
 }
 
 /// Clipping paths are nested as far as the document's depth limit allows, in a clipping group, a layer and an opacity
-/// mask's art. Past it they are read as one clipping path, the area they all cover, with a note, rather than refused,
-/// which dropped the whole of the editing data for the file's PDF part (#8150).
+/// mask's art. Past it, eligible plain clipping paths are read as one path for their common area, with a note.
+/// Unsupported clips and output that still exceeds the limit keep the refusal path.
 #[test]
 fn clipping_paths_too_many_to_nest_are_read_as_one() {
     let square = rect_path(0.0, 0.0, 80.0, 80.0);
