@@ -67,7 +67,7 @@ mod invoke;
 mod labels;
 pub(crate) mod model;
 pub mod native;
-mod run;
+pub(crate) mod run;
 pub(crate) use run::TRIM_VIEW_HIDES;
 mod slots;
 mod state;

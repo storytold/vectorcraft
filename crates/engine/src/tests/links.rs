@@ -20,8 +20,10 @@ impl Folder {
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
+    /// The path of `name` (a relative path written with `/`) in this folder, with the system's own
+    /// separators, as the engine writes the paths it builds.
     pub(crate) fn file(&self, name: &str) -> String {
-        self.0.join(name).to_string_lossy().into_owned()
+        name.split('/').fold(self.0.clone(), |path, part| path.join(part)).to_string_lossy().into_owned()
     }
 }
 

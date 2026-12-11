@@ -19,10 +19,10 @@
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect};
+use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
-use vectorcraft_pathops::{self as po, PathfinderOp};
 
 use crate::reshape::SymbolNodes;
 

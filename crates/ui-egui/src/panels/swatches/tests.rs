@@ -289,6 +289,92 @@ fn the_footer_acts_on_the_panels_selection() {
     }
 }
 
+/// A click on a color group's header selects the group and leaves the group open. Delete Swatch in the footer then
+/// asks first, and OK deletes the group with its swatches in one undo step that Undo takes back.
+#[test]
+fn a_click_on_a_color_group_header_selects_it_for_delete_swatch() {
+    use crate::tests::panel_harness::Panel;
+
+    let key = crate::dialogs::confirm::KIND;
+    let mut panel = Panel::new(app(), show);
+    panel.click("Brights, 5 presets");
+    assert_eq!(selected(&panel.app()), ["Brights"], "the header selects its group");
+    assert!(panel.shows("Bright Red, #ff1d25"), "the group stays open");
+    assert!(panel.enabled("Delete Swatch"));
+    let before = doc(&panel.app());
+    let undo = undo_steps(&panel.app());
+    panel.click("Delete Swatch");
+    assert!(dialog_open(&panel.app(), key), "Delete Swatch asks first");
+    assert_eq!(doc(&panel.app()).swatch_groups, before.swatch_groups, "nothing is deleted before OK");
+    confirm(&mut panel.app(), key);
+    let d = doc(&panel.app());
+    assert!(d.swatch_groups.iter().all(|g| g.name != "Brights"), "the group is deleted");
+    assert!(d.swatch("Bright Red").is_none(), "with its swatches");
+    assert_eq!(undo_steps(&panel.app()), undo + 1, "in one undo step");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    let d = doc(&panel.app());
+    assert_eq!((d.swatch_groups, d.swatches), (before.swatch_groups, before.swatches), "Undo restores the group and its swatches");
+}
+
+/// Delete and Backspace on the keyboard delete what the panel selects after asking, each delete in one undo step: an
+/// empty color group picked by its header, then a group with one of its own swatches and an ungrouped swatch. With
+/// only None selected, the keys ask nothing.
+#[test]
+fn the_delete_keys_delete_selected_color_groups_and_swatches_after_asking() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Key, Modifiers};
+
+    let key = crate::dialogs::confirm::KIND;
+    let mut app = app();
+    app.run("swatch.newGroup", json!({"name": "Empty"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click("[None]");
+    panel.key(Key::Delete, Modifiers::NONE);
+    assert!(!dialog_open(&panel.app(), key), "None alone has nothing to delete");
+
+    let undo = undo_steps(&panel.app());
+    panel.click("Empty, 0 presets");
+    assert_eq!(selected(&panel.app()), ["Empty"], "an empty group's header selects it");
+    assert!(panel.enabled("Delete Swatch"));
+    panel.key(Key::Delete, Modifiers::NONE);
+    assert!(dialog_open(&panel.app(), key), "Delete asks first");
+    assert!(doc(&panel.app()).swatch_groups.iter().any(|g| g.name == "Empty"), "nothing is deleted before OK");
+    confirm(&mut panel.app(), key);
+    assert!(doc(&panel.app()).swatch_groups.iter().all(|g| g.name != "Empty"));
+    assert_eq!(undo_steps(&panel.app()), undo + 1, "in one undo step");
+
+    let undo = undo_steps(&panel.app());
+    panel.click("Brights, 5 presets");
+    panel.click_with("Bright Red, #ff1d25", Modifiers::COMMAND);
+    panel.click_with("Red, #ed1c24", Modifiers::COMMAND);
+    assert_eq!(selected(&panel.app()), ["Brights", "Bright Red", "Red"]);
+    panel.key(Key::Backspace, Modifiers::NONE);
+    assert!(dialog_open(&panel.app(), key), "Backspace asks first");
+    confirm(&mut panel.app(), key);
+    let d = doc(&panel.app());
+    assert!(d.swatch_groups.iter().all(|g| g.name != "Brights") && d.swatch("Bright Red").is_none() && d.swatch("Red").is_none());
+    assert!(d.swatch("Orange").is_some() && d.swatch_groups.iter().any(|g| g.name == "Grays"), "other rows stay");
+    assert_eq!(undo_steps(&panel.app()), undo + 1, "in one undo step");
+}
+
+/// The panel menu's Delete Swatch asks before deleting a color group picked by its header, and asks nothing while
+/// the selection holds nothing it can delete.
+#[test]
+fn the_panel_menus_delete_swatch_asks_only_with_rows_to_delete() {
+    use crate::tests::panel_harness::Panel;
+
+    let key = crate::dialogs::confirm::KIND;
+    let mut panel = Panel::new(app(), show);
+    panel.click("[None]");
+    panel.app().run("ui.swatches.delete", json!({})).unwrap();
+    assert!(!dialog_open(&panel.app(), key), "None alone has nothing to delete");
+    panel.click("Brights, 5 presets");
+    panel.app().run("ui.swatches.delete", json!({})).unwrap();
+    assert!(dialog_open(&panel.app(), key), "a selected color group is deleted after asking");
+    confirm(&mut panel.app(), key);
+    assert!(doc(&panel.app()).swatch_groups.iter().all(|g| g.name != "Brights"));
+}
+
 /// Art `ids` dragged off the canvas.
 fn art_drag(app: &VectorcraftApp, ids: Vec<vectorcraft_doc::NodeId>) -> PanelDrag {
     let (document, reverts) = app.session.active().map_or((0, 0), |st| (st.uid, st.reverts));

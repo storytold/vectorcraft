@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use craft::behavior::{EditEvent, IconId, Selection};
 use craft::color_ui::palette::{SwatchColor, SwatchEntry, SwatchGroup, SwatchKind, SwatchPaint};
-use craft::color_ui::ui::{SwatchKey, SwatchesPanel, SwatchesState};
+use craft::color_ui::ui::{SwatchEdit, SwatchKey, SwatchesPanel, SwatchesState};
 use craft::theme::Srgba;
 use craft::ui::choice::SwatchFace;
 use craft::ui::contract::{Bind, DropPlace, ListDrag, MemoProps, PopupKind, SelectMode};
@@ -530,6 +530,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                 .takes_drop::<PanelDrag>(DropPlace::Onto, |drag, _| dnd::accepts(drag, document, reverts))
                 .host_version(host)
                 .select(SelectMode::Multi)
+                .select_groups(true)
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
                 .columns(columns)
@@ -553,10 +554,27 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
         for event in out.events {
             on_event(app, &shown, event);
         }
+        let doomed = actions::deletable(app, &deleted_rows(&out.edits));
+        if !doomed.is_empty() {
+            actions::delete(app, doomed, false);
+        }
     }
     if let Some(out) = footed {
         on_footer(app, ui, foot, out);
     }
+}
+
+/// The names of the swatches and color groups in the browser's delete `edits` (Delete or Backspace on its selection),
+/// in the order the browser reports them. The browser leaves out a swatch whose color group it also deletes.
+fn deleted_rows(edits: &[SwatchEdit]) -> Vec<String> {
+    edits
+        .iter()
+        .filter_map(|edit| match edit {
+            SwatchEdit::Delete { swatch, .. } => Some(swatch.clone()),
+            SwatchEdit::DeleteGroup { group, .. } => Some(group.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The rows `drag` moves: the dragged rows of the grabbed row's kind (colour groups or swatches), in panel order.
