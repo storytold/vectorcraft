@@ -31,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Color",
             [],
             None,
-            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the active fill/stroke (and the selection; `ids: []` changes only the paint default, and so does a sample without ids while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool or with `defaultsOnly: true` (refused with ids), `stop` included); `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill; with `stop`, recolor that stop of the gradient behind the proxy instead (paint.editGradient); with `stop` and objects in `ids`, whatever tool is active, the stops come from the topmost fill (or stroke) of the first object that paint.editGradient edits for those ids (a compound path for its member); in a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
+            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the active fill/stroke (and the selection; `ids: []` changes only the paint default, and so does a sample without ids while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool or with `defaultsOnly: true` (refused with ids), `stop` included); `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill; with `stop`, recolor that stop of the gradient behind the proxy instead (paint.editGradient); with `stop` and `ids: []` or `defaultsOnly`, the stops come from the default paint's gradient, whatever is selected; with `stop` and objects in `ids`, whatever tool is active, the stops come from the topmost fill (or stroke) of the first object that paint.editGradient edits for those ids (a compound path for its member); in a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
             has_doc,
             sample_color
         ),
@@ -625,9 +625,10 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
             let (paint, source) = match given_stop_paint(s, p, stroke)? {
                 Some(paint) => (paint, "the paint of the first object in `ids`"),
                 None => {
-                    // The default's gradient with `defaultsOnly`, as the proxies show it while the Live
-                    // Paint Bucket paints.
-                    let (fill, stroke_paint) = if only { (s.paint.fill.clone(), s.paint.stroke.clone()) } else { s.proxy_paints() };
+                    // The default's gradient with `defaultsOnly` or `ids: []`, which edit only the
+                    // default, as the proxies show it while the Live Paint Bucket paints.
+                    let defaults = only || p.get("ids").and_then(Value::as_array).is_some_and(Vec::is_empty);
+                    let (fill, stroke_paint) = if defaults { (s.paint.fill.clone(), s.paint.stroke.clone()) } else { s.proxy_paints() };
                     (if stroke { stroke_paint } else { fill }, "the paint behind the proxy")
                 }
             };
@@ -655,8 +656,8 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
 /// The paint whose gradient `paint.sampleColor` recolors a stop of when `p` gives `stop` and
 /// objects in `ids`: the fill (or stroke, `stroke`) of the first object `paint.editGradient` edits
 /// for those ids (a compound path for its member, a group's painted objects, not the art of a graph
-/// design in a series). None without `stop` or without objects in `ids`: the gradient behind the
-/// proxy is used.
+/// design in a series). None without `stop` or without objects in `ids`: the default paint's
+/// gradient is used with `ids: []` or `defaultsOnly`, else the gradient behind the proxy.
 fn given_stop_paint(s: &Session, p: &Value, stroke: bool) -> Result<Option<Paint>> {
     const C: &str = "paint.sampleColor";
     if p.get("stop").is_none_or(Value::is_null) || p.get("ids").and_then(Value::as_array).is_none_or(Vec::is_empty) {

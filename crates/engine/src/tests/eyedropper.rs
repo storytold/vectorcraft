@@ -175,6 +175,37 @@ fn image_color_sample_sets_only_fill_default_and_clears_stroke() {
     }
 }
 
+/// A color sampled into a stop with `ids: []` recolors that stop of the default paint's gradient,
+/// which keeps its other stops, and leaves the selected object's gradient alone; with a solid
+/// default the sample is refused instead of taking the selection's stops.
+#[test]
+fn a_stop_sampled_with_empty_ids_recolors_the_default_gradient() {
+    let three = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]);
+    let two = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    let cyan = Color::from_hex("#00ffff").unwrap();
+    for stroke in [false, true] {
+        let default = |s: &Session| (if stroke { &s.paint.stroke } else { &s.paint.fill }).clone();
+        let mut s = session();
+        let art = rect(&mut s, 10.0);
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "stops": three, "ids": [art.0]})).unwrap();
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "stops": two, "ids": []})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        let (art_before, Paint::Gradient(before)) = (node(&s, art), default(&s)) else { panic!("{stroke}: a default gradient") };
+        s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 1, "stroke": stroke, "ids": []})).unwrap();
+        let Paint::Gradient(after) = default(&s) else { panic!("{stroke}: the default is still a gradient") };
+        assert_eq!(after.gradient.stops.len(), before.gradient.stops.len(), "{stroke}: the default keeps its stops");
+        assert_eq!(after.gradient.stops[1].color, cyan, "{stroke}: the sampled stop");
+        assert_eq!(after.gradient.stops[0], before.gradient.stops[0], "{stroke}: the other stop");
+        assert_eq!(node(&s, art), art_before, "{stroke}: the selected object");
+        // A solid default has no stop to recolor, whatever the selection's paint.
+        let solid = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        s.execute(solid, &json!({"color": "#808080", "ids": []})).unwrap();
+        let state = (s.paint.clone(), node(&s, art));
+        assert!(s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke, "ids": []})).is_err(), "{stroke}");
+        assert_eq!((s.paint.clone(), node(&s, art)), state, "{stroke}: nothing changes");
+    }
+}
+
 #[test]
 fn every_appearance_attribute_copies_the_whole_stack() {
     let mut s = session();
