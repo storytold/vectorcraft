@@ -782,9 +782,8 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         {
             crate::opening::start_then(app, path, s.file.bytes.clone(), p, then);
             return Ok(());
-        } else {
-            return io::open_document_then(app, &s.name, &s.file.bytes, s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
         }
+        return io::open_document_then(app, &s.name, &s.file.bytes, s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
     };
     if r.is_ok() && keeps {
         keep_text_as(app, s.text_as);

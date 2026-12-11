@@ -622,6 +622,11 @@ fn import_pdf_text_choice_waits_for_profile_approval_and_installation() {
         (true, false, "cancel"),
         (true, false, "fail"),
         (true, false, "cancelRead"),
+        (true, true, "open"),
+        (true, true, "cancel"),
+        (true, true, "gone"),
+        (true, true, "fail"),
+        (true, true, "cancelRead"),
     ] {
         let run = || pdf_profile_completion(background, queued, outcome);
         if background {
@@ -652,16 +657,25 @@ fn pdf_profile_completion(background: bool, queued: bool, outcome: &str) {
     assert_eq!(app.session.documents().len(), 1);
     let dialogs = app.dialogs().unwrap();
     if queued {
-        assert_eq!(app.queued_profile_opens.len(), 1);
+        if background {
+            // A modal holds delivery of a background result, before its profile question can queue.
+            assert_eq!(app.opening.pending.len(), 1, "the read waits behind the message");
+            assert!(app.queued_profile_opens.is_empty(), "the result has not reached the profile queue");
+        } else {
+            assert_eq!(app.queued_profile_opens.len(), 1);
+        }
         let id = dialogs.with(|h| h.get::<super::confirm::Message>().unwrap().id());
         dialogs.with(|h| h.cancel_by_id(&context, id));
         super::confirm::pump(&mut app, &context);
+        if background {
+            crate::opening::tests::open_ready(&mut app);
+        }
         if outcome == "gone" {
             app.run("edit.colorSettings", json!({"askMissingOpen": false})).unwrap();
         }
         super::profile_mismatch::pump(&mut app, &context);
     }
-    if !(queued && outcome == "gone") {
+    if !(queued && outcome == "gone" && !background) {
         let id = dialogs.with(|h| h.get::<ProfileMismatchDialog>().unwrap().id());
         if outcome == "cancel" {
             dialogs.with(|h| h.cancel_by_id(&context, id));

@@ -142,7 +142,6 @@ pub(crate) fn with_threads<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Wait until every file being opened has been read, then open the files that may open now.
 /// Whether the missing-fonts question is open once a frame has drawn the dialogs.
 fn asks_fonts(app: &mut VectorcraftApp) -> bool {
     let ctx = app.ui_ctx.clone().expect("a window context");
@@ -150,6 +149,7 @@ fn asks_fonts(app: &mut VectorcraftApp) -> bool {
     open_dialogs(app).iter().any(|d| d.key.as_deref() == Some(crate::dialogs::missing_fonts::KIND))
 }
 
+/// Wait until every file being opened has been read, then open the files that may open now.
 pub(crate) fn open_ready(app: &mut VectorcraftApp) {
     wait_read(app);
     poll(app);
