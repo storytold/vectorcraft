@@ -63,6 +63,24 @@ fn generate_css_shows_the_document_while_nothing_is_selected() {
     assert!(text.contains(".rectangle {") && text.contains(".ellipse {") && text.contains("border-radius: 50%;"), "{text}");
 }
 
+/// In a panel as narrow as a docked one, the empty state's hint wraps inside the code well, and its
+/// title is centered on the well.
+#[test]
+fn the_empty_state_wraps_inside_the_well() {
+    let hint = "Select objects to see their CSS, or Generate CSS for the whole document.";
+    let (mut app, _) = app();
+    app.run("select.none", json!({})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let well = panel.rect("CSS Properties");
+    let runs = panel.painted(hint);
+    assert_eq!(runs.len(), 1, "the empty state paints its hint once");
+    assert!(runs[0].max.x <= well.max.x, "the hint {:?} ends inside the well {well:?}", runs[0]);
+    let title = panel.painted("No selection");
+    assert_eq!(title.len(), 1, "the empty state paints its title once");
+    assert!((title[0].center().x - well.center().x).abs() < 1.0, "the title {:?} is centered on the well {well:?}", title[0]);
+}
+
 #[test]
 fn copy_and_export_go_through_the_ui_commands() {
     let (mut app, log) = app();
