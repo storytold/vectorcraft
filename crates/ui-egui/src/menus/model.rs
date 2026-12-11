@@ -660,11 +660,12 @@ impl Build<'_> {
             Node::Heading(text) => Node::Heading(self.title(&text, true)),
             // A plug-in's submenu shows its name as it is, as its items do, and so does a subfolder of
             // the Scripts folder.
-            Node::Submenu { label, children, role, platforms, .. } => {
+            Node::Submenu { label, children, role, platforms, open_with_disabled_children, .. } => {
                 let named = holds_plugin_commands(&children) || crate::scripts_menu::is_folder(&children);
                 let shown = self.title(&label, !named);
                 let translated = shown != label;
-                let mut submenu = Node::submenu(shown, self.nodes(children)).platforms(platforms);
+                let mut submenu =
+                    Node::submenu(shown, self.nodes(children)).platforms(platforms).open_with_disabled_children(open_with_disabled_children);
                 if translated {
                     submenu = submenu.english(label);
                 }

@@ -1628,6 +1628,46 @@ fn number_of_recent_fonts_sets_how_many_are_listed() {
     assert!(app.run("type.recentFont3", json!({})).is_err(), "past the count");
 }
 
+/// Type › Recent Fonts shows one row per font used, however many Preferences › Type › Number of Recent Fonts allows,
+/// and a disabled "No Recent Fonts" row while no font has been used. With no document open, the fonts stay listed,
+/// dimmed.
+#[test]
+fn recent_fonts_lists_only_the_fonts_used() {
+    use crate::tests::panel_harness::Panel;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    fn open(menu: &mut Panel) {
+        menu.click("Type");
+        menu.click("Recent Fonts");
+    }
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    open(&mut menu);
+    assert_eq!(menu.count_named("—"), 0, "no empty slots");
+    assert!(!menu.menu_item_enabled(slots::NO_RECENT_FONTS));
+    menu.click("Type");
+
+    menu.app().ui.recent_fonts = vec!["Font A".into(), "Font B".into()];
+    menu.app().run("prefs.set", json!({"key": "recentFontsCount", "value": 10})).unwrap();
+    open(&mut menu);
+    assert_eq!(menu.count_named("—"), 0, "no empty slots past the fonts used");
+    assert!(!menu.shows(slots::NO_RECENT_FONTS));
+    assert!(menu.menu_item_enabled("Font A") && menu.menu_item_enabled("Font B"));
+    menu.click("Type");
+
+    menu.app().run("file.close", json!({})).unwrap();
+    open(&mut menu);
+    assert!(!menu.menu_item_enabled("Font A") && !menu.menu_item_enabled("Font B"), "listed, dimmed");
+    assert_eq!(menu.count_named("—"), 0);
+    assert!(!menu.shows(slots::NO_RECENT_FONTS));
+}
+
 #[test]
 fn recent_files_track_opens_and_saves() {
     let dir = std::env::temp_dir().join(format!("dc-recent-{}", std::process::id()));

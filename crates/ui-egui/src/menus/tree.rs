@@ -1,6 +1,6 @@
-use super::slots::{PERSPECTIVE_SLOTS, RECENT_FONT_IDS, RECENT_IDS, SAVED_SELECTION_IDS, SAVED_VIEW_IDS};
+use super::slots::{NO_RECENT_FONTS, PERSPECTIVE_SLOTS, RECENT_FONT_IDS, RECENT_IDS, SAVED_SELECTION_IDS, SAVED_VIEW_IDS};
 use super::submenus::{INSERT_BREAK, INSERT_SPECIAL, INSERT_WHITESPACE, PATH_EFFECTS, TYPE_SIZES, effect_menu, font_items, insert_items};
-use super::{Node, Sep, c, cp, json, sub};
+use super::{Node, Sep, c, cp, json, placeholder, sub};
 use craft::keymap::CommandRef;
 use craft::menu::{Item, ItemRole, Platforms};
 
@@ -31,6 +31,8 @@ pub struct Listed {
     pub toolbars: Vec<String>,
     /// Effect › SVG Filters: the active document's filters that are not a default's.
     pub svg_filters: Vec<String>,
+    /// Type › Recent Fonts: whether it lists a font. While it lists none, a disabled "No Recent Fonts" row shows.
+    pub recent_fonts: bool,
 }
 
 impl Listed {
@@ -40,6 +42,7 @@ impl Listed {
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
+            recent_fonts: !app.recent_fonts().is_empty(),
         }
     }
 }
@@ -467,7 +470,15 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             "Type",
             vec![
                 sub("Font", font_items(english_names)),
-                sub("Recent Fonts", RECENT_FONT_IDS.iter().map(|id| c("Recent Font", id)).collect()),
+                // With no font used yet, the submenu still opens, to its disabled "No Recent Fonts" row.
+                sub("Recent Fonts", {
+                    let mut v: Vec<Node> = RECENT_FONT_IDS.iter().map(|id| c("Recent Font", id)).collect();
+                    if !listed.recent_fonts {
+                        v.push(placeholder(NO_RECENT_FONTS));
+                    }
+                    v
+                })
+                .open_with_disabled_children(true),
                 sub(
                     "Size",
                     TYPE_SIZES
