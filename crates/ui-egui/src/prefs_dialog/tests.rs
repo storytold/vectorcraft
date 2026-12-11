@@ -218,7 +218,7 @@ fn artboard_shadows_are_on_for_old_preferences_and_the_dialog_persists_off() {
 #[test]
 fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
     let mut app = app();
-    for (key, value) in [("uiColorScheme", "classic"), ("uiAccent", "pink"), ("canvasColor", "white")] {
+    for (key, value) in [("uiColorScheme", "modern"), ("uiAccent", "pink"), ("canvasColor", "white")] {
         app.run("prefs.set", json!({"key": key, "value": value})).unwrap();
     }
     let ctx = crate::testing::ui_context();
@@ -227,12 +227,34 @@ fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
         out.textures_delta.clear();
         let shown = crate::theme::root_theme(&app.session.prefs);
         assert_ne!(shown.0, crate::theme::root_theme(&Prefs::default()).0, "the saved scheme");
-        // Classic keeps its own accent whatever accent is saved, as production's Classic tokens did.
-        let classic = Prefs { ui_color_scheme: "classic".into(), ui_brightness: app.session.prefs.ui_brightness.clone(), ..Prefs::default() };
-        let want = crate::theme::root_theme(&classic);
-        assert!(shown.0 == want.0 && shown.2 == want.2, "the saved accent");
+        // Modern seeds the theme with the saved accent; its default accent, Coral, is in its theme files.
+        let coral = Prefs { ui_color_scheme: "modern".into(), ui_brightness: app.session.prefs.ui_brightness.clone(), ..Prefs::default() };
+        let modern = crate::theme::root_theme(&coral);
+        assert!(shown.0 == modern.0 && shown.2.is_some() && shown.2 != modern.2, "the saved accent");
         assert_eq!(canvas_color(&app.session.prefs.canvas_color), Some(egui::Color32::WHITE));
     }
+}
+
+/// #11351: a new install and a preferences file without a Color Scheme start with Classic, a file
+/// that saved Modern keeps it, and a value this version does not know draws Classic.
+#[test]
+fn classic_is_the_default_scheme_and_a_saved_modern_is_kept() {
+    use crate::theme::{Scheme, root_theme};
+    let scheme = |a: &VectorcraftApp| Scheme::parse(&a.session.prefs.ui_color_scheme);
+    let fresh = app();
+    assert_eq!(scheme(&fresh), Some(Scheme::Classic), "a new install");
+    let restored = |saved: Value| {
+        let mut a = app();
+        a.ui.engine_prefs = saved;
+        restore(&mut a);
+        a
+    };
+    assert_eq!(scheme(&restored(json!({"gridlineEvery": 50}))), Some(Scheme::Classic), "a file without a Color Scheme");
+    let modern = restored(json!({"uiColorScheme": "modern"}));
+    assert_eq!(scheme(&modern), Some(Scheme::Modern), "a saved Modern");
+    assert_ne!(root_theme(&modern.session.prefs).0, root_theme(&fresh.session.prefs).0, "Modern draws its own theme");
+    let unknown = restored(json!({"uiColorScheme": "sepia"}));
+    assert_eq!(root_theme(&unknown.session.prefs).0, root_theme(&fresh.session.prefs).0, "an unknown scheme");
 }
 
 /// A Render Threads change made after the preferences were applied restarts the canvas renderer at
@@ -822,6 +844,22 @@ fn the_documented_title_bar_state_is_not_a_preferences_field() {
         let r = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": field, "value": false}));
         assert_eq!(r["ok"], false, "Preferences takes {field}: {r}");
         assert_eq!(r["error"], format!("unknown preference `{field}`"), "{r}");
+    }
+}
+
+#[test]
+fn preferences_explains_unavailable_scratch_disk_and_legacy_clipboard_controls() {
+    let mut a = app();
+    open(&mut a, None);
+    for (key, explanation) in [
+        ("scratchPrimary", "does not use scratch disks yet"),
+        ("scratchSecondary", "does not use scratch disks yet"),
+        ("copyAicb", "do not use a legacy vector clipboard format yet"),
+        ("aicbMode", "does not use it yet"),
+    ] {
+        let (enabled, help) = row_state(&mut a, key).unwrap_or_else(|| panic!("missing row {key}"));
+        assert!(!enabled, "{key} is disabled until its feature is available");
+        assert!(help.is_some_and(|h| h.contains(explanation)), "{key} explains why it is unavailable");
     }
 }
 

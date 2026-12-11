@@ -1200,6 +1200,8 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
             path_given: false,
             format: native,
             options: serde_json::Map::from_iter([("pdfCompatible".into(), json!(false))]),
+            use_remembered_options: true,
+            remember_compression: true,
             name: format!("{file}{DOC_EXT}"),
             folder: None,
             modified: None,

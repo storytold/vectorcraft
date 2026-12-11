@@ -481,10 +481,9 @@ impl Session {
             let points = self.tool.options().get("meshPoints").cloned().unwrap_or_else(|| Value::Array(vec![]));
             lent.set_option("meshPoints", &points);
         }
-        // The Cmd/Ctrl held for the loan is not the Cmd/Ctrl that mirrors a dragged handle (#7842).
-        if id == "directSelection" {
-            lent.set_option("lentByCmd", &Value::Bool(true));
-        }
+        // The Cmd/Ctrl held for the loan is not the Cmd/Ctrl that mirrors a dragged handle (#7842),
+        // nor one pressed during the drag that suspends snapping.
+        lent.set_option("lentByCmd", &Value::Bool(true));
         self.selection_at_lend = self.active().map(|d| (d.uid, d.selection.clone()));
         self.lender = Some(std::mem::replace(&mut self.tool, lent));
         let cmd = follow_up && ev.mods.cmd;
@@ -1472,6 +1471,13 @@ impl Session {
         self.pointer_held
     }
 
+    /// Records the Cmd/Ctrl release during a held pointer gesture without moving the tool.
+    pub fn pointer_cmd_released(&mut self) {
+        if self.pointer_held {
+            self.tool.pointer_cmd_released();
+        }
+    }
+
     /// What the Info panel shows for the active tool as it is now
     /// ([`vectorcraft_tools::Tool::readout`]), in the view of the last pointer event.
     pub fn tool_readout(&mut self) -> Option<vectorcraft_tools::Readout> {
@@ -2012,10 +2018,13 @@ impl Session {
                 Action::Begin(label) => {
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
+                    // Beginning settles typing in progress and opens a new interaction, even when the
+                    // typing left the document as it was.
+                    let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
                     self.begin_interaction(&label)?;
                     if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
                         it.tool_joined = true;
-                        if open != Some(std::sync::Arc::as_ptr(&it.doc)) {
+                        if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
                             it.tool = true;
                         }
                     }

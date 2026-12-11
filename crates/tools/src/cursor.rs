@@ -15,6 +15,8 @@ pub enum Cursor {
     ReshapeSegment,
     /// The Group Selection tool, and Direct Selection with Alt held: the white arrow with a plus.
     GroupSelection,
+    /// The Select by Path tool: a hollow arrow with a curved selection path.
+    SelectByPath,
     /// Alt-dragging a copy with the Selection or Direct Selection tool: a double arrowhead.
     SelectionCopy,
     /// The Selection arrow over movable artwork.
