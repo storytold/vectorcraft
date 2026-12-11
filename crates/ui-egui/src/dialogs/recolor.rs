@@ -1755,6 +1755,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 app.status(super::color_picker::rows_changed());
                 return;
             }
+            // OK on the colour the picker opened with (as Reset gives it back), with no swatch picked for the row,
+            // leaves the row as it was: its swatch, tint and colour model stay.
+            let swatch_picked = d.picked_swatch.as_ref().is_some_and(|(r, _)| *r == row);
+            if !swatch_picked && rows(&d.fields).get(row).and_then(to_color).is_some_and(|was| srgba(&was) == c) {
+                d.picked_swatch = None;
+                return;
+            }
             // The picker answers display sRGB: the same colour in the working RGB space. A colour picked as RGB
             // keeps the model of the row's new colour (CMYK in a CMYK document).
             let picked = crate::screen_color::sampled(&vectorcraft_color::cms::active(), [c.r, c.g, c.b]);
@@ -4834,6 +4841,28 @@ mod tests {
         rc.frame();
         let r = rc.rows()[0].clone();
         assert_eq!(r[SWATCH], json!({"name": "Ink", "library": "document"}), "an unchanged row takes the answer: {r}");
+    }
+
+    /// A Color Picker reopened over a row picked from a spot swatch answers the color it opened with
+    /// and no swatch after Reset: the row keeps its swatch, tint and CMYK color. Another color still
+    /// drops the swatch.
+    #[test]
+    fn reset_in_a_reopened_picker_keeps_the_rows_spot_swatch() {
+        let rows = json!([{"from": ["rgb 128 128 128"], "to": "cmyk 0 100 0 0", "swatch": {"name": "Ink", "library": "document"}, "tint": 40.0}]);
+        let mut rc = gray_with_ink(rows);
+        let was = rc.rows()[0].clone();
+        let opened = srgba(&to_color(&was).unwrap());
+        rc.with_dialog(|_, d| {
+            d.answer_color("0", opened);
+            d.picked_row = Some(was.clone());
+        })
+        .unwrap();
+        rc.frame();
+        assert_eq!(rc.rows()[0], was, "the row is unchanged");
+        rc.with_dialog(|_, d| d.answer_color("0", Srgba { r: 0.0, g: 1.0, b: 0.0, a: 1.0 })).unwrap();
+        rc.frame();
+        let r = rc.rows()[0].clone();
+        assert!(r.get(SWATCH).is_none(), "another color drops the swatch: {r}");
     }
 
     /// The Color Picker answers a row with a display color: in a wide working RGB space the row's new color is that
