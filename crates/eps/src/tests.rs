@@ -493,6 +493,23 @@ fn transparency_is_written_opaque_with_a_warning() {
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
 }
 
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let d = doc_with(|d| {
+            let mut n = red_rect(d);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            fill.visible = visible;
+            vec![n]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+    }
+}
+
 /// Fills, strokes, objects and layers at opacity 0 draw nothing, and EPS has no opacity: none of
 /// them is painted (a path's own fill and stroke, a type object's own fill and stroke, a whole
 /// object, the opaque art of a group and of a layer at opacity 0), while the opaque art beside
