@@ -178,6 +178,7 @@ impl VectorcraftApp {
                 pressed_at: None,
                 keys_at: None,
                 host_caps_lock: None,
+                theme_handle_side: None,
                 committed_preview: false,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),

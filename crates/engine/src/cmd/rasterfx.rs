@@ -198,7 +198,8 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
     // What it paints (its members' effects included), and how far its fills' and strokes' raster
     // effects reach beyond that.
     let b = vectorcraft_render::painted_bounds(d, whole)?;
-    let reach = whole.appearance.items.iter().map(|i| effects::outset(i.effects(), b)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
+    let rows = whole.appearance.items.iter().filter(|i| effects::draws_effects(whole, i));
+    let reach = rows.map(|i| effects::outset(i.effects(), b)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
     let b = b.inflate(reach, reach);
     // An area too large for f64 gives a zero scale and an image transform that is not finite.
     let area = b.width() * b.height();
@@ -265,13 +266,15 @@ pub(crate) fn effect_image(out: &mut Document, whole: &Node, knockout: Option<&N
     Some(image)
 }
 
-/// The visible raster effects of `n`: its own and its fills' and strokes' (none on guides and
-/// clipping paths, which paint nothing).
+/// The raster effects `n` draws with: its own visible ones and those of its fills and strokes
+/// ([`effects::draws_effects`]: not a hidden one's). None on guides and clipping paths, which
+/// paint nothing.
 pub(crate) fn raster_fx(n: &Node) -> Vec<RasterFx> {
     if matches!(n.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. }) {
         return vec![];
     }
-    std::iter::once(&n.appearance.effects).chain(n.appearance.items.iter().map(|i| i.effects())).flat_map(|e| effects::raster_effects(e)).collect()
+    let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects);
+    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects(e)).collect()
 }
 
 /// Remove the raster effects of `n` (its own and its fills' and strokes') and, with `members`, of
@@ -523,6 +526,9 @@ fn below_only(n: &Node) -> bool {
     let mut covered = false;
     for (i, item) in n.appearance.items.iter().enumerate() {
         covered |= contents == Some(i);
+        if !effects::draws_effects(n, item) {
+            continue;
+        }
         let fx = effects::raster_effects(item.effects());
         if !fx.iter().all(RasterFx::is_below) || (covered && !fx.is_empty()) {
             return false;
@@ -539,7 +545,7 @@ fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
     let items = &n.appearance.items;
     if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         || items.iter().filter(|i| effects::paints(i)).count() < 2
-        || items.iter().all(|i| effects::raster_effects(i.effects()).is_empty())
+        || items.iter().filter(|i| effects::paints(i)).all(|i| effects::raster_effects(i.effects()).is_empty())
     {
         return None;
     }
@@ -604,7 +610,7 @@ fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {
     }
     // Other effects can generate varying source colors even from a single plain paint.
     let only_shadow = std::iter::once(&n.appearance.effects)
-        .chain(n.appearance.items.iter().map(AppearanceItem::effects))
+        .chain(n.appearance.items.iter().filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects))
         .flatten()
         .all(|e| !e.visible || e.id == "stylize.dropShadow");
     if !only_shadow || n.extras().mask.is_some() {
