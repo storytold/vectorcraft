@@ -1808,7 +1808,7 @@ given in `flattener` are not used). Layers the file leaves out (non-printing one
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
 export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. Linear and radial gradients that transparency reaches stay smooth
 shadings where the flattener keeps them as gradients. Colors are checked at sample points along each span, and stops
-are added until the sampled colors are within 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when the group of overlapping art has art
+are added until the sampled colors are within 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
 in a blend mode other than Normal, Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where
 two gradients, a dithered, conic, diamond or freeform gradient or a mesh meet. A region whose composited colors do not
 change along the gradient becomes a flat color. When a gradient or mesh still goes into an image, a second warning
@@ -8852,7 +8852,7 @@ opacity masks or raster effects reach (clipped to those regions with `clipComple
 A region where one linear or radial gradient fill (not dithered) is the only such art is a path filled with that
 gradient instead: same geometry, with stops of the colors the art shows along it. Colors are checked at sample points
 along each span, and stops are added until the sampled colors are within 1/255 of the art's, color weighted by alpha.
-Gradient regions stay in the image when the group of overlapping art has art in a blend mode other than Normal,
+Gradient regions stay in the image when visible art in the region contributes in a blend mode other than Normal,
 Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where two gradients, a dithered, conic,
 diamond or freeform gradient or a mesh meet. A region whose composited colors do not change along the gradient
 becomes a flat color.
@@ -13735,7 +13735,7 @@ saved preset, see `flattener.presets.list`) and `flattener: {…}` options over 
 `object.flattenTransparency`); a warning says so. EPS flattens over white and does not use `preserveAlpha`.
 Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
 Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
-1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when the group of overlapping art has art
+1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
 in a blend mode other than Normal, Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where
 two gradients, a dithered, conic, diamond or freeform gradient or a mesh meet. A region whose composited colors do not
 change along the gradient becomes a flat color. When a gradient or mesh still goes into an image, a second warning

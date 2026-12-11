@@ -454,6 +454,65 @@ fn gradients_under_sharp_blend_modes_are_rasterized_and_under_multiply_stay_grad
     }
 }
 
+#[test]
+fn flattened_nearly_constant_gradients_keep_their_interior_color() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#ffffff");
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#fbffff", "opacity": 20}]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let paints = region_gradients(&s, ids[0]);
+    assert!(!paints.is_empty(), "the interior differs from the first stop by more than the flattening tolerance");
+    let ramp = vectorcraft_color::gradient::Ramp::new(&paints[0].gradient, &Color::to_rgb);
+    let got = ramp.at(0.5)[0];
+    let want = 1.0 - (1.0 - (1.0 + 251.0 / 255.0) / 2.0) * 0.6;
+    assert!((got - want).abs() <= 1.0 / 255.0, "red {got}, expected {want}");
+}
+
+#[test]
+fn flattened_knockout_gradients_match_the_rendered_backdrop() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let blue = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#0000ff");
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#ff0000");
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ff0000", "opacity": 0}]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    run(&mut s, "transparency.set", json!({"ids": [g], "blend": "Multiply"}));
+    let group = run(&mut s, "object.group", json!({"ids": [g]}))["id"].as_u64().unwrap();
+    run(&mut s, "transparency.set", json!({"ids": [group], "knockout": "on"}));
+    let before = picture(&s);
+    let (_, _, rasterized) = flatten(&mut s, json!({"ids": [blue, group], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let after = picture(&s);
+    for x in [55.0, 100.0, 145.0] {
+        let p = Point::new(x, 60.0);
+        let (want, got) = (pixel(&before, p), pixel(&after, p));
+        let error = want.into_iter().zip(got).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(error <= 3, "{p:?}: {got:?}, expected {want:?}");
+    }
+}
+
+#[test]
+fn flattened_gradients_ignore_disjoint_and_covered_sharp_blends() {
+    let _settings = settings_lock();
+    for covered in [false, true] {
+        let mut s = session();
+        let sharp = rect(&mut s, if covered { 10.0 } else { 130.0 }, 10.0, 60.0, 100.0, "#202020");
+        run(&mut s, "transparency.set", json!({"ids": [sharp], "blend": "Difference"}));
+        let g = rect(&mut s, 10.0, 10.0, 60.0, 100.0, "#ff0000");
+        red_to_blue(&mut s, g, "linear");
+        let group = run(&mut s, "object.group", json!({"ids": [sharp, g]}))["id"].as_u64().unwrap();
+        run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 50}));
+        let before = picture(&s);
+        let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [group], "preset": "high"}));
+        assert_eq!(rasterized, 0, "covered {covered}");
+        assert!(!region_gradients(&s, ids[0]).is_empty(), "covered {covered}");
+        assert!(changed(&before, &picture(&s)) < 0.005, "covered {covered}");
+    }
+}
+
 /// Two linear gradient fills on a half-transparent object stay rasterized.
 #[test]
 fn two_gradient_fills_on_a_transparent_object_stay_rasterized() {

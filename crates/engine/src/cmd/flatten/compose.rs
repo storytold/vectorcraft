@@ -106,9 +106,6 @@ pub(super) struct Builder {
     pub(super) ramps: Vec<Option<Arc<GradientPaint>>>,
     /// Per shape, whether a gradient or mesh paints in it, in art drawn as pixels too.
     pub(super) gradient_art: Vec<bool>,
-    /// Some art has a blend mode whose result jumps or bends sharply as the colors under or over
-    /// it change ([`smooth`]): a [`Kind::Ramp`] shape's regions are rasterized.
-    pub(super) kinks: bool,
     /// Per shape, the clipping path of the innermost clip group it is in (a clipping path's own
     /// entry is the clip group around its group).
     pub(super) clip_of: Vec<Option<usize>>,
@@ -152,11 +149,27 @@ impl Builder {
         false
     }
 
+    /// Whether shape `shape` has area inside all of its enclosing clipping paths.
+    pub(super) fn has_clipped_area(&self, shape: usize) -> bool {
+        let mut clip = self.clip_of[shape];
+        let mut path = self.shapes[shape].path.clone();
+        let mut rule = self.shapes[shape].rule;
+        while let Some(c) = clip {
+            let mask = &self.shapes[c];
+            path = po::boolean(&path, rule, &mask.path, mask.rule, po::BoolOp::Intersect);
+            if po::area(&path, FillRule::NonZero) <= 1e-6 {
+                return false;
+            }
+            rule = FillRule::NonZero;
+            clip = self.clip_of[c];
+        }
+        true
+    }
+
     pub(super) fn elem(&mut self, n: &Node) -> Option<Elem> {
         if !n.visible {
             return None;
         }
-        self.kinks |= !smooth(n.blend);
         let body = if masked(n) || has_effects(n) {
             let shape = self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Other)?;
             self.gradient_art[shape] = paints_gradient(n);
@@ -188,7 +201,6 @@ impl Builder {
                     let mut ramp = None;
                     let mut fills = vec![];
                     for item in shown() {
-                        self.kinks |= !smooth(item.blend());
                         let fill = |planes, ramp| Fill {
                             planes,
                             opacity: item.opacity(),
@@ -255,6 +267,43 @@ pub(super) type Px = [f32; 4];
 pub(super) const CLEAR: Px = [0.0; 4];
 
 pub(super) const WHITE: Px = [1.0; 4];
+
+/// Whether the visible paints in a region composite smoothly along a gradient.
+pub(super) fn smooth_region(elems: &[Elem], sources: &[usize]) -> bool {
+    fn stack(elems: &[Elem], sources: &[usize]) -> Option<(bool, bool)> {
+        let inside = |shape| sources.binary_search(&shape).is_ok();
+        let mut result: Option<(bool, bool)> = None;
+        for e in elems.iter().filter(|e| e.opacity > 0.0) {
+            let (safe, opaque) = match &e.body {
+                Body::Fills { shape, fills } if inside(*shape) => {
+                    fills.iter().filter(|f| f.opacity > 0.0).fold((true, false), |(safe, opaque), f| {
+                        let covers = f.opacity >= 1.0
+                            && f.blend == BlendMode::Normal
+                            && match &f.paint {
+                                Paint::Solid { .. } => true,
+                                Paint::Gradient(g) => !g.gradient.stops.is_empty() && g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
+                                _ => false,
+                            };
+                        (smooth(f.blend) && (covers || safe), opaque || covers)
+                    })
+                }
+                Body::Group { clip, children } if clip.is_none_or(inside) => {
+                    let Some(got) = stack(children, sources) else { continue };
+                    got
+                }
+                _ => continue,
+            };
+            let safe = safe && smooth(e.blend);
+            let covers = opaque && e.opacity >= 1.0 && e.blend == BlendMode::Normal;
+            result = Some(match result {
+                Some((prior_safe, prior_opaque)) => (safe && (covers || prior_safe), covers || prior_opaque),
+                None => (safe, covers),
+            });
+        }
+        result
+    }
+    stack(elems, sources).is_none_or(|(safe, _)| safe)
+}
 
 fn premul(p: Px) -> Px {
     [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]
@@ -374,7 +423,12 @@ impl<'a> Composer<'a> {
         for c in els {
             let s = self.draw(c, CLEAR, true, !c.knockout_shape, true)[3];
             let own = match backdrop {
-                Some(b0) => premul(self.draw(c, b0, true, false, true)).map(|v| v * s),
+                Some(b0) => {
+                    let (over, back) = (premul(self.draw(c, b0, true, false, true)), premul(b0));
+                    let alpha = (over[3] - (1.0 - s) * back[3]).max(0.0);
+                    let rgb = [0, 1, 2].map(|i| (over[i] - (1.0 - s) * back[i]).clamp(0.0, alpha));
+                    [rgb[0], rgb[1], rgb[2], alpha]
+                }
                 None => premul(self.draw(c, CLEAR, true, false, true)),
             };
             acc = [0, 1, 2, 3].map(|i| acc[i] * (1.0 - s) + own[i]);

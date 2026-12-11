@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::analysis::{Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach};
-use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, Px, WHITE};
+use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob, ImageObject, Inks,
@@ -500,7 +500,7 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
             _ if all => Filled::Complex,
             [] => region_fill(&elems, &r.sources, o, cmyk),
             // The one gradient there composites with constant art: its colors make a gradient.
-            [i] if !b.kinks => b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(&elems, &r.sources, g, o, cmyk)),
+            [i] if smooth_region(&elems, &r.sources) => b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(&elems, &r.sources, g, o, cmyk)),
             _ => Filled::Complex,
         };
         match fill {
@@ -534,7 +534,11 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
         }
     }
     let raster_rect = if all { plain.iter().filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
-    let gradients = if all { b.gradient_art.iter().any(|g| *g) } else { complex.iter().any(|&k| meets_gradient[k]) };
+    let gradients = if all {
+        b.gradient_art.iter().enumerate().any(|(i, g)| *g && (!clips_count() || b.has_clipped_area(i)))
+    } else {
+        complex.iter().any(|&k| meets_gradient[k])
+    };
     let area = raster_rect.map(|rect| {
         let clip = o.clip_complex_regions.then(|| PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect()));
         let ppi = if gradients_only { o.gradient_ppi } else { o.line_art_ppi };
@@ -687,6 +691,8 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], g: &vectorcraft_color::GradientP
     use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
     let mut failed = false;
     let mut painted = false;
+    let mut first_sample = None;
+    let mut constant = true;
     let mut at = |t: f32| -> RampColor {
         let mut c = Composer::new(sources);
         c.along = Some(t);
@@ -700,7 +706,9 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], g: &vectorcraft_color::GradientP
                 [r, g, b, 0.0]
             }
         };
-        [a, b, c, d, got.px[3].min(1.0)]
+        let sample = [a, b, c, d, got.px[3].min(1.0)];
+        constant &= near_ramp(first_sample.get_or_insert(sample), &sample);
+        sample
     };
     // The places of its expanded stops (as the renderer mixes them) split the gradient into spans
     // the colors change smoothly over; at a place two stops share, the color jumps, so each span
@@ -745,7 +753,7 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], g: &vectorcraft_color::GradientP
     let color = |[a, b, c, d, _]: RampColor| if cmyk { Color::cmyk(a, b, c, d) } else { Color::rgb(a, b, c) };
     // Art over the gradient that hides it leaves one color.
     if let Some((_, first)) = stops.first().copied()
-        && stops.iter().all(|(_, c)| near_ramp(c, &first))
+        && constant
     {
         return Filled::Paint(RegionFill { paint: Paint::solid(color(first)), alpha: first[4], overprint: false });
     }

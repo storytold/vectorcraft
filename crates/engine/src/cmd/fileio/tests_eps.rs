@@ -324,6 +324,23 @@ fn hidden_gradients_in_a_shadowed_group_give_no_gradient_warning() {
     assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
 }
 
+#[test]
+fn wholly_clipped_gradients_give_no_warning_when_everything_is_rasterized() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let gradient = gradient_rect(&mut s, 100);
+    s.execute("object.move", &json!({"ids": [gradient], "dx": 100, "dy": 0})).unwrap();
+    let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [solid], "color": "#ff0000"})).unwrap();
+    let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.clippingMask.make", &json!({"ids": [gradient, solid, clip]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "opacity": 50})).unwrap();
+    let out = s.execute("document.exportEps", &json!({"previewFormat": "none", "flattener": {"balance": 0, "clipComplexRegions": false}})).unwrap();
+    let w = warnings(&out);
+    assert!(postscript(&b64(&out)).contains("/ImageType"));
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
 /// A picture cropped by a clipping path, in a clip group at 80%, over a square that only the
 /// hidden part of the picture covers: the file prints the square, and its image is as large as
 /// the crop, with the default preset (a rectangle of image) and with High Resolution (an image
