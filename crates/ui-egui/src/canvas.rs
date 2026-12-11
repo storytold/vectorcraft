@@ -500,7 +500,9 @@ fn show_body(
             data.insert_temp(bar_visibility, task_bar_visible);
             previous
         });
-        if was_visible && !task_bar_visible {
+        // Only the loaded Place cursor needs the old bar's hit area cleared in this frame. An extra pass during
+        // selection gestures can interrupt the held-back presses that complete a double-click.
+        if was_visible && !task_bar_visible && app.session.tool_id() == "place" {
             ui.ctx().request_discard("canvas task bar hidden");
         }
         let editing = app.session.tool_wants_text();
