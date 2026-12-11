@@ -70,6 +70,7 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
         ("line", "Line"),
         ("euclidean", "Euclidean"),
         ("elliptical", "Elliptical"),
+        ("merging", "Merging"),
     ];
     let styles = styles();
     let custom = !named_style(fields);
