@@ -34,7 +34,11 @@
 //! ([`vectorcraft_ui_egui::stylus`]).
 //!
 //! The reader starts only for a window on X11. On native Wayland, `DISPLAY` names an XWayland
-//! that receives none of the window's input.
+//! that receives none of the window's input, so a native Wayland window gets the framework's
+//! tablet v2 reader instead (`start_wayland`): it reads the pen's pressure, tilt, barrel
+//! rotation, airbrush wheel and eraser end, and its moves and presses, on the window's own
+//! connection, when a pen is attached as the app starts and the compositor offers the protocol
+//! ([`wayland_reader_wanted`]). [`reader_for`] chooses between the two.
 //!
 //! The mapping and the reader come from PhotoCraft's `crates/tablet` (`xi.rs` and `x11.rs`).
 //! PhotoCraft maps the rotation to 0..360° and reads an axis a pen lacks as 0; here the middle of
@@ -45,6 +49,7 @@ use std::collections::{HashMap, HashSet};
 
 use craft::behavior::PointerSample;
 use craft::ui::runtime::pen::PenSource;
+use winit::raw_window_handle::RawWindowHandle;
 
 /// The tilt of a valuator whose range does not fit in ±90 (so does not give degrees), at the ends
 /// of its range.
@@ -296,6 +301,115 @@ pub fn start() -> Option<PenSource> {
             None
         }
     }
+}
+
+/// Which pen reader a window gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reader {
+    /// The XInput2 reader (`start`): an X11 window, XWayland included.
+    X11,
+    /// The framework's tablet v2 reader (`start_wayland`): a native Wayland window.
+    Wayland,
+    /// No reader: no window, or another window system.
+    None,
+}
+
+/// The reader for the window whose handle is `window` (`None` without a window).
+pub(crate) fn reader_for(window: Option<RawWindowHandle>) -> Reader {
+    match window {
+        Some(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)) => Reader::X11,
+        Some(RawWindowHandle::Wayland(_)) => Reader::Wayland,
+        _ => Reader::None,
+    }
+}
+
+/// Whether a native Wayland window starts the tablet v2 reader: a pen is attached as the app starts
+/// (`pen`, [`crate::xwayland::pen_attached`]) and the compositor offers the protocol (`offers`,
+/// asked only when a pen is attached). Otherwise the pen, if any, reaches the window only where the
+/// compositor turns it into pointer input, and the app's other windows stay windows of their own.
+/// An error listing the devices and a compositor without the protocol are logged.
+pub(crate) fn wayland_reader_wanted(pen: impl FnOnce() -> crate::xwayland::PenProbe, offers: impl FnOnce() -> bool) -> bool {
+    match pen() {
+        Ok(Some(_)) => {
+            let offered = offers();
+            if !offered {
+                log::info!("tablet: the compositor offers no tablet protocol (zwp_tablet_manager_v2), so the pen is not read");
+            }
+            offered
+        }
+        Ok(None) => false,
+        Err(e) => {
+            log::warn!("tablet: can't look for a pen ({e}): the pen is not read through the compositor's tablet protocol");
+            false
+        }
+    }
+}
+
+/// The pen of a native Wayland window ([`WaylandPenStart::start`]): the framework's reader, which
+/// adds the pen's moves and presses to the main window's input ([`Self::raw_input_hook`]). Dropping
+/// it stops the reader.
+pub(crate) struct WaylandPen {
+    #[cfg(target_os = "linux")]
+    tablet: craft::tablet::egui::Tablet,
+}
+
+impl WaylandPen {
+    /// Adds the pen's moves and presses since the last frame to `raw`, each move's reading written
+    /// into the pen source before it. `eframe::App::raw_input_hook` calls it before the frame reads
+    /// its input.
+    pub(crate) fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os = "linux")]
+        self.tablet.raw_input_hook(ctx, raw);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (ctx, raw);
+    }
+}
+
+/// The tablet v2 reader of a native Wayland window, made with its pen source before the runtime is
+/// installed (`start_wayland`) and started after it ([`Self::start`]).
+pub(crate) struct WaylandPenStart {
+    #[cfg(target_os = "linux")]
+    window: std::sync::Arc<winit::window::Window>,
+    #[cfg(target_os = "linux")]
+    pen: PenSource,
+}
+
+impl WaylandPenStart {
+    /// Starts the framework's tablet v2 reader, writing each reading into the pen source
+    /// `start_wayland` returned. Call it after the runtime is installed on `ctx`: the reader adds
+    /// a plugin that reads the cursor of each frame, and it reads the cursor the runtime sets only
+    /// when it runs after the runtime's plugin. When the reader cannot start, it logs why and
+    /// writes nothing, the pen reaches the window only where the compositor turns it into pointer
+    /// input, and the other windows stay drawn inside the main window, since the framework's
+    /// `Tablet` does not report whether its reader started.
+    ///
+    /// While the reader runs, the compositor moves no pointer for the pen over any of the app's
+    /// windows, and the reader gives the pen's moves and presses to the main window only. So the
+    /// app draws its other windows (floating panels and document windows, dialogs) inside the main
+    /// window, where the pen reaches them.
+    pub(crate) fn start(self, ctx: &egui::Context) -> WaylandPen {
+        #[cfg(target_os = "linux")]
+        {
+            ctx.set_embed_viewports(true);
+            // The canvas reads the pressure from the pen source, not from the frame.
+            let options = craft::tablet::egui::Options::new("vectorcraft").frame_force(false).sink(vectorcraft_ui_egui::stylus::pen_feed(self.pen));
+            WaylandPen { tablet: craft::tablet::egui::Tablet::start(ctx, Some(self.window), options) }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = ctx;
+            WaylandPen {}
+        }
+    }
+}
+
+/// The pen source of the native Wayland `window`, which the host shares with the runtime, and the
+/// reader that writes into it, which the host starts once the runtime is installed
+/// ([`WaylandPenStart::start`]).
+#[cfg(target_os = "linux")]
+pub fn start_wayland(window: std::sync::Arc<winit::window::Window>) -> (PenSource, WaylandPenStart) {
+    let pen = PenSource::default();
+    (pen.clone(), WaylandPenStart { window, pen })
 }
 
 #[cfg(target_os = "linux")]
@@ -692,5 +806,36 @@ mod tests {
     fn fixed_point_values() {
         assert_eq!(fp3232(3, 1 << 31), 3.5);
         assert_eq!(fp3232(-2, 0), -2.0);
+    }
+
+    /// An X11 window (XWayland included) gets the XInput2 reader and a native Wayland window gets
+    /// the tablet v2 reader: the window opened through XWayland (Linux Display Server's X11 choice,
+    /// or a pen attached) is an X11 window, and the one that stays on Wayland (no X display,
+    /// `VECTORCRAFT_NATIVE_WAYLAND`) is a Wayland window. No window, or another window system, gets
+    /// none.
+    #[test]
+    fn each_window_system_gets_its_own_pen_reader() {
+        use std::num::NonZeroU32;
+        use std::ptr::NonNull;
+        use winit::raw_window_handle::{WaylandWindowHandle, WebWindowHandle, XcbWindowHandle, XlibWindowHandle};
+        let xcb = NonZeroU32::new(7).map(|w| RawWindowHandle::Xcb(XcbWindowHandle::new(w)));
+        assert_eq!(reader_for(Some(RawWindowHandle::Xlib(XlibWindowHandle::new(7)))), Reader::X11);
+        assert_eq!(reader_for(xcb), Reader::X11);
+        let surface = NonNull::<std::ffi::c_void>::dangling();
+        assert_eq!(reader_for(Some(RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)))), Reader::Wayland);
+        assert_eq!(reader_for(Some(RawWindowHandle::Web(WebWindowHandle::new(1)))), Reader::None);
+        assert_eq!(reader_for(None), Reader::None);
+    }
+
+    /// The tablet v2 reader starts on native Wayland only with a pen attached and a compositor that
+    /// offers the protocol; the compositor is not asked when no pen is attached.
+    #[test]
+    fn the_wayland_reader_starts_only_for_an_attached_pen_and_a_tablet_compositor() {
+        let pen = || Ok(Some("Wacom Intuos Pro M Pen".to_string()));
+        assert!(wayland_reader_wanted(pen, || true));
+        assert!(!wayland_reader_wanted(pen, || false), "the compositor offers no tablet protocol");
+        let not_asked = || -> bool { panic!("the compositor is asked only for an attached pen") };
+        assert!(!wayland_reader_wanted(|| Ok(None), not_asked), "no pen attached");
+        assert!(!wayland_reader_wanted(|| Err("/proc/bus/input/devices: denied".to_string()), not_asked), "the devices can't be listed");
     }
 }

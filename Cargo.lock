@@ -1220,6 +1220,7 @@ dependencies = [
  "craft-review",
  "craft-settings",
  "craft-table",
+ "craft-tablet",
  "craft-text",
  "craft-theme",
  "craft-theme-editor",
@@ -2181,6 +2182,20 @@ dependencies = [
  "craft-theme",
  "craft-ui",
  "egui",
+]
+
+[[package]]
+name = "craft-tablet"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=183b5e2a48ea64c87d5f146ce637cf9cfc07a815#183b5e2a48ea64c87d5f146ce637cf9cfc07a815"
+dependencies = [
+ "craft-appkit",
+ "craft-wayland",
+ "craft-win32",
+ "egui",
+ "log",
+ "raw-window-handle",
+ "x11rb",
 ]
 
 [[package]]

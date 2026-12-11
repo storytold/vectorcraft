@@ -12,6 +12,7 @@ use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON, Beacon};
 use super::mac_tablet;
 #[cfg(target_os = "linux")]
 use super::tablet;
+use super::tablet::WaylandPenStart;
 #[cfg(all(windows, not(target_vendor = "win7")))]
 use super::windows_stylus;
 use super::{Services, clipboard, fileio, printing};
@@ -37,32 +38,42 @@ fn marking_dialogs(beacon: &'static Beacon) -> ShowHook {
 }
 
 /// Starts the host's tablet reader for `window`: the pen source it writes the pen's pressure and end
-/// into. XInput2 under X11 and XWayland, AppKit's events on macOS, the pen's pointer messages on
-/// Windows; other windows read the pen from touch events only (`None`).
-pub(crate) fn start_pen(window: &Parent) -> Option<PenSource> {
+/// into. XInput2 under X11 and XWayland, the compositor's tablet v2 protocol on native Wayland
+/// with a pen attached ([`crate::tablet::wayland_reader_wanted`]), AppKit's events on macOS, the
+/// pen's pointer messages on Windows; other windows read the pen from touch events only (`None`).
+/// For a native Wayland window it also returns the reader, which the host starts once the runtime
+/// is installed ([`WaylandPenStart::start`]).
+pub(crate) fn start_pen(window: &Parent) -> (Option<PenSource>, Option<WaylandPenStart>) {
     #[cfg(target_os = "linux")]
     {
-        use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-        let x11 = window
-            .as_ref()
-            .and_then(|w| w.window_handle().ok())
-            .is_some_and(|h| matches!(h.as_raw(), RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)));
-        x11.then(tablet::start).flatten()
+        use tablet::Reader;
+        use winit::raw_window_handle::HasWindowHandle as _;
+        let handle = window.as_ref().and_then(|w| w.window_handle().ok()).map(|h| h.as_raw());
+        match (tablet::reader_for(handle), window) {
+            (Reader::X11, _) => (tablet::start(), None),
+            (Reader::Wayland, Some(window))
+                if tablet::wayland_reader_wanted(super::xwayland::pen_attached, craft::tablet::compositor_offers_tablet) =>
+            {
+                let (pen, reader) = tablet::start_wayland(window.clone());
+                (Some(pen), Some(reader))
+            }
+            _ => (None, None),
+        }
     }
     #[cfg(target_os = "macos")]
     {
         let _ = window;
-        mac_tablet::start()
+        (mac_tablet::start(), None)
     }
     #[cfg(all(windows, not(target_vendor = "win7")))]
     {
         let _ = window;
-        Some(windows_stylus::start())
+        (Some(windows_stylus::start()), None)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", all(windows, not(target_vendor = "win7")))))]
     {
         let _ = window;
-        None
+        (None, None)
     }
 }
 

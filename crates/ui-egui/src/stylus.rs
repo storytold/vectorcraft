@@ -1,9 +1,10 @@
 //! Which end of the pen is down (#764).
 //!
 //! The hosts read a pen's pressure, tilt, rotation and end from the system and write them into the
-//! framework's [`PenSource`]: from XInput2 on X11 (XWayland included), from AppKit on macOS, from
-//! each pointer message of a pen on Windows, and from Pointer Events in the web build. The tool
-//! host reads the pressure, tilt and rotation from the same source.
+//! framework's [`PenSource`]: from XInput2 on X11 (XWayland included), from the compositor's tablet
+//! v2 protocol on native Wayland ([`pen_feed`]), from AppKit on macOS, from each pointer message of
+//! a pen on Windows, and from Pointer Events in the web build. The tool host reads the pressure,
+//! tilt and rotation from the same source.
 //!
 //! The source also says which end of the pen moved. Turning the pen to its eraser end selects the
 //! Eraser tool, and turning it back to the tip selects the tool used before
@@ -15,6 +16,7 @@
 //! in a browser the end changes when the pen presses: a press of the eraser end selects the Eraser
 //! before that press, and a press of the tip selects the tool used before.
 
+use craft::behavior::PointerSample;
 use craft::ui::InstallSpec;
 use craft::ui::runtime::pen::PenSource;
 
@@ -30,6 +32,25 @@ pub fn share_pen(mut spec: InstallSpec, services: &mut Services, pen: Option<Pen
     services.pen = pen.clone();
     spec.pen = pen;
     spec
+}
+
+/// A reading of the framework's tablet readers (the native Wayland reader) as the pointer sample
+/// the canvas reads: the pressure, the tilt and barrel rotation in radians, the eraser end and an
+/// airbrush pen's finger wheel.
+pub fn reading(sample: craft::tablet::Sample) -> PointerSample {
+    let mut reading = PointerSample::new(sample.pressure);
+    reading.tilt = sample.tilt;
+    reading.rotation = sample.rotation;
+    reading.eraser = sample.eraser;
+    reading.wheel = sample.wheel;
+    reading
+}
+
+/// Writes each reading of the framework's tablet readers into `pen`, in order: `None` (another
+/// pointer, or the pen left) clears the pen. The native Wayland reader calls it for each move of
+/// the pen and for each lift.
+pub fn pen_feed(pen: PenSource) -> impl Fn(Option<craft::tablet::Sample>) + Send + Sync + 'static {
+    move |sample| pen.set(sample.map(reading))
 }
 
 /// What decides whether the active tool reads an airbrush pen's finger wheel ([`sync_wheel_use`]):
@@ -168,6 +189,23 @@ mod tests {
         pen.set(reading(false));
         assert!(!sync_eraser_tool(&mut app));
         assert_eq!(app.session.tool_id(), "rectangle");
+    }
+
+    /// The native Wayland reader's samples reach the pen source with every channel, in order, and
+    /// `None` clears the pen.
+    #[test]
+    fn a_tablet_readers_samples_reach_the_pen_with_every_channel() {
+        let pen = PenSource::default();
+        let feed = pen_feed(pen.clone());
+        let sample = craft::tablet::Sample { pressure: 0.4, tilt: [0.3, -0.2], rotation: 1.25, eraser: true, wheel: Some(0.75) };
+        feed(Some(sample));
+        let Some(read) = pen.current() else { panic!("the sample reaches the pen") };
+        assert_eq!((read.pressure, read.tilt, read.rotation, read.eraser, read.wheel), (0.4, [0.3, -0.2], 1.25, true, Some(0.75)));
+        feed(Some(craft::tablet::Sample { pressure: 0.9, ..Default::default() }));
+        let read = pen.current().map(|s| (s.pressure, s.eraser, s.wheel));
+        assert_eq!(read, Some((0.9, false, None)), "the tip without a wheel");
+        feed(None);
+        assert!(pen.current().is_none(), "the pen left");
     }
 
     #[test]

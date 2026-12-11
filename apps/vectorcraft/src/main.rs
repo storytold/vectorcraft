@@ -264,6 +264,9 @@ struct App {
     min_frame: Option<std::time::Duration>,
     /// When the last frame started, after its wait for [`Self::min_frame`].
     last_frame_began: Option<std::time::Instant>,
+    /// The pen of a native Wayland main window, whose moves and presses the input hook adds to the
+    /// frame ([`tablet::WaylandPen`]); `None` for any other window.
+    wayland_pen: Option<tablet::WaylandPen>,
     /// wgpu draws the window on Metal layers, which [`mac_color_space::tag`] tags; the OpenGL
     /// renderer of a start with no Metal adapter has none (#11042).
     #[cfg(all(target_os = "macos", feature = "wgpu"))]
@@ -409,16 +412,20 @@ fn read_command_line(
 fn opens_through_xwayland(pref: Option<&str>) -> bool {
     use xwayland::Choice;
     let choice = xwayland::choose(pref, |name| std::env::var_os(name), xwayland::pen_attached);
-    // On native Wayland winit 0.30 receives no pen input, so the log says why the window stays there.
+    // On native Wayland a pen reaches the window only through the compositor's tablet protocol,
+    // when a pen is attached and the compositor offers it (`tablet::wayland_reader_wanted`), so the
+    // log says why the window stays there. The tablet reader logs whether it started.
     match &choice {
         Choice::NotWayland | Choice::Chosen | Choice::Pen(_) => {}
         Choice::NoXDisplay { x11: true } => {
             log::warn!("Linux Display Server is X11, but there is no X display (DISPLAY is unset): opening the window on Wayland")
         }
         Choice::NoXDisplay { x11: false } => log::info!(
-            "opening the window on Wayland, where a pen does not reach it: there is no X display (DISPLAY is unset) to open it through XWayland"
+            "opening the window on Wayland, where an attached pen is read through the compositor's tablet protocol if the compositor offers it: there is no X display (DISPLAY is unset) to open it through XWayland"
         ),
-        Choice::NativeWayland => log::info!("VECTORCRAFT_NATIVE_WAYLAND is set: opening the window on Wayland, where a pen does not reach it"),
+        Choice::NativeWayland => log::info!(
+            "VECTORCRAFT_NATIVE_WAYLAND is set: opening the window on Wayland, where an attached pen is read through the compositor's tablet protocol if the compositor offers it"
+        ),
         Choice::NoPen => log::info!("no pen in /proc/bus/input/devices: opening the window on Wayland"),
         Choice::NoDeviceList(e) => log::warn!("can't look for a pen ({e}): opening the window on Wayland, where a pen does not reach it"),
     }
@@ -428,7 +435,7 @@ fn opens_through_xwayland(pref: Option<&str>) -> bool {
     if !xwayland::x11_libraries_found() {
         if let Choice::Pen(name) = &choice {
             log::warn!(
-                "pen found ({name}), but the X11 libraries aren't all installed: opening the window on Wayland, where the pen does not reach it"
+                "pen found ({name}), but the X11 libraries aren't all installed: opening the window on Wayland, where the pen is read through the compositor's tablet protocol if the compositor offers it"
             );
         } else {
             log::warn!("Linux Display Server is X11, but the X11 libraries aren't all installed: opening the window on Wayland");
@@ -938,7 +945,8 @@ fn main() -> std::process::ExitCode {
                 }
                 let spec = main_window_spec(shell_info, windows, host_services::open_link).placement(Arc::new(Mutex::new(placement))).frame(decision);
                 let mut services = services(winit_window.clone());
-                let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, start_pen(&winit_window));
+                let (pen, wayland_reader) = start_pen(&winit_window);
+                let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, pen);
                 let folders = settings.lock().get().ui.last_folders.clone();
                 let wake = {
                     let ctx = ctx.clone();
@@ -986,6 +994,8 @@ fn main() -> std::process::ExitCode {
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
                 egui_extras::install_image_loaders(ctx);
                 host.clone().install(ctx);
+                // After the runtime's plugins, so the reader reads the cursor they set for each frame.
+                let wayland_pen = wayland_reader.map(|reader| reader.start(ctx));
                 app.host = Arc::new(host);
                 app.adopt_context(&cc.egui_ctx);
                 // A nightly is updated by the Launcher: it never checks for a stable release, which
@@ -1201,6 +1211,7 @@ fn main() -> std::process::ExitCode {
                     frame_start: None,
                     min_frame,
                     last_frame_began: None,
+                    wayland_pen,
                     #[cfg(all(target_os = "macos", feature = "wgpu"))]
                     metal_layers: cc.wgpu_render_state.is_some(),
                 }))

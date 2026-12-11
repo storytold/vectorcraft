@@ -41,6 +41,7 @@ craft = { workspace = true, features = [
     "quit",
     "settings",
     "table",
+    "tablet",
     "text",
     "text-find",
     "text-font-picker",
