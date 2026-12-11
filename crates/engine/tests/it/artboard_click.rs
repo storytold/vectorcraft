@@ -2,7 +2,7 @@
 //! The second click of a double-click on an object does not fit another artboard, and that
 //! double-click does not open Artboard Options. Empty artboard space still does.
 
-use craft_geom::Rect;
+use craft_geom::{Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
@@ -219,6 +219,45 @@ fn clicking_art_across_an_off_center_edge_still_fits_once() {
     let requests = double_click(&mut s, 502.0, 130.0, true);
     assert_eq!(s.doc().unwrap().doc.artboards.len(), 2);
     assert!(!requests.iter().any(is_dialog));
+}
+
+#[test]
+fn exterior_edge_click_distinguishes_unfittable_art_from_a_suppressed_fit() {
+    for (width, suppress_fit) in [(0.5, false), (20.0, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+        s.execute("artboard.new", &json!({"x": 600, "y": 0, "width": 100, "height": 100})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 502.0 - width / 2.0, "y": 60, "width": width, "height": 20})).unwrap();
+        let id = NodeId(id["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.select_tool("artboard", ViewInfo::default()).unwrap();
+        s.set_tool_option("selected", &json!([0, 1]));
+        s.set_tool_option("moveArt", &json!(false));
+
+        let before = s.doc().unwrap();
+        let pos = Point::new(502.0, 70.0);
+        assert!(before.doc.artboard_at(pos).is_none());
+        let hit = vectorcraft_doc::hit::hit_test(&before.doc, pos, Default::default()).expect("the exterior click hits the filled rectangle");
+        assert_eq!(hit.top_object(None), id);
+        assert_eq!(before.doc.bounds_of(&[id], true).unwrap().width(), width, "stroke must not enlarge the fit bounds");
+        let original = [before.doc.artboards[0].rect, before.doc.artboards[1].rect];
+        let undo = before.history.undo.len();
+
+        pointer(&mut s, PointerKind::Down, pos.x, pos.y);
+        s.set_tool_option("suppressFitClick", &json!(suppress_fit));
+        pointer(&mut s, PointerKind::Up, pos.x, pos.y);
+        let after_click = s.doc().unwrap();
+        assert_eq!(after_click.doc.artboards.len(), 2, "the click fits no new artboard");
+        assert_eq!(after_click.history.undo.len(), undo, "the click is not a document edit");
+
+        s.tool_key(ToolKey::Right, Mods::default(), ViewInfo::default()).unwrap();
+        let moved = &s.doc().unwrap().doc.artboards;
+        let dx = moved[0].rect.x0 - original[0].x0;
+        assert!(dx > 0.0, "Right Arrow moves the active artboard");
+        let expected = if suppress_fit { dx } else { 0.0 };
+        assert_eq!(moved[1].rect.x0 - original[1].x0, expected, "Right Arrow only includes the other board after a suppressed fit");
+    }
 }
 
 #[test]

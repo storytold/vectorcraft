@@ -421,13 +421,13 @@ impl ArtboardTool {
         true
     }
 
-    /// An empty pasteboard press in the edge band drops the secondary selection if it ends as a click.
+    /// A pasteboard press in the edge band drops the secondary selection if it ends as a click without fittable artwork.
     fn finish_edge_click(&mut self, cx: &ToolContext, start: Point, end: Point, mods: Mods) {
         if !self.others.is_empty()
             && mods == Mods::default()
             && start.distance(end) < cx.tol(3.0)
             && cx.doc.artboard_at(start).is_none()
-            && vectorcraft_doc::hit::hit_test(cx.doc, start, cx.hit_options()).is_none()
+            && fittable_bounds(cx, start).is_none()
         {
             self.others.clear();
         }
