@@ -161,13 +161,31 @@ fn the_classic_cap_stays_a_boolean_on_every_page() {
                 reopen(&mut h, json!({"effect": effect, "item": null}));
                 if !solid {
                     h.choose("Cap", "Solid", "Hollow");
-                    let ctx = h.fixture.ctx().clone();
+                }
+                let ctx = h.fixture.ctx().clone();
+                for at in ["object", page] {
+                    h.set("__page", json!(at));
                     for wrong in [json!("hollow"), json!("true"), json!(1), Value::Null] {
                         let set = three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, "cap", wrong.clone()));
-                        assert!(matches!(set, Some(Err(_))), "{name}: cap refuses {wrong}");
+                        assert!(matches!(set, Some(Err(_))), "{name}: cap refuses {wrong} on {at}");
                     }
                 }
-                h.set("__page", json!(page));
+                // Map Art has no tabs, so it takes none of the other pages' settings.
+                if page != "mapArt" {
+                    // The other settings take null to clear one, and the bevel takes a custom bevel's name.
+                    if effect == CLASSIC_EXTRUDE {
+                        for (key, value) in [("bevel", json!({"custom": "Steps"})), ("bevelInside", json!(true))] {
+                            h.set(key, value.clone());
+                            assert_eq!(h.json(key), value, "{name}: {key} takes {value}");
+                            h.set(key, Value::Null);
+                            assert!(h.fields().get(key).is_none(), "{name}: null clears {key}");
+                        }
+                    }
+                    for cap in [!solid, solid] {
+                        h.set("cap", json!(cap));
+                        assert_eq!(h.json("cap"), json!(cap), "{name}: cap takes {cap}");
+                    }
+                }
                 for preview in [false, true] {
                     h.set("preview", json!(preview));
                     let refusal = three_d::with_fields(&mut h.app(), |d| d.held_state()).flatten();

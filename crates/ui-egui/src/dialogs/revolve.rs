@@ -167,6 +167,22 @@ pub(super) fn cap_row() -> Param {
     )
 }
 
+/// Automation's write of `key` on a page that has no row for it: an on/off setting takes a Boolean, as its own
+/// row does. `null` clears a setting, except Cap, whose row refuses it.
+fn set_from_tabs(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let default = fields.text("__effect").and_then(vectorcraft_effects::default_params).and_then(|p| p.get(key).cloned());
+    let clears = value.is_null() && key != "cap";
+    if default.is_some_and(|d| d.is_boolean()) && !value.is_boolean() && !clears {
+        return Err(FieldRefusal::Rejects(&value).message(key));
+    }
+    if value.is_null() {
+        fields.remove(key);
+    } else {
+        fields.set(key, FieldValue::Json(value));
+    }
+    Ok(())
+}
+
 /// The built-in choices of `effect`'s `key`, as a choice row's options.
 fn choices(effect: &str, key: &str) -> Vec<(String, craft::ui::runtime::env::Label)> {
     super::effect_params::own_choices(effect, key, false)
@@ -258,7 +274,7 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
                 .filter(|(k, v)| !out.iter().any(|row| row.key == *k || field_value(v).is_some_and(|v| row.accepts(k, &v))))
                 .map(|(k, _)| k)
                 .collect();
-            page_row(pages).companions(free)
+            page_row(pages).companions(free).on_set(set_from_tabs)
         }
         Place::Panel => page_row(pages),
     };
