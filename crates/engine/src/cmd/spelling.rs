@@ -517,7 +517,14 @@ fn import_dictionary(s: &mut Session, p: &Value) -> Result<Value> {
     let value = p.get(*key).and_then(Value::as_str).ok_or_else(|| bad(C, format!("`{key}` must be a string")))?;
     let bytes = match *key {
         "path" => super::fileio::read_file_head(value, limit + 1)?,
-        "dataBase64" => super::scripts::decode_head(value, limit + 1).ok_or_else(|| bad(C, "bad dataBase64"))?,
+        "dataBase64" => {
+            // A padded prefix may decode to exactly the limit. Reject any encoded
+            // content beyond the window instead of silently importing that prefix.
+            if value.bytes().filter(|b| !b.is_ascii_whitespace()).nth(limit.div_ceil(3) * 4).is_some() {
+                return Err(bad(C, "the dictionary text is too large"));
+            }
+            vectorcraft_format::base64_decode(value).ok_or_else(|| bad(C, "bad dataBase64"))?
+        }
         _ => {
             if value.len() > limit {
                 return Err(bad(C, "the dictionary text is too large"));

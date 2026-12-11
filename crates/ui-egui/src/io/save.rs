@@ -828,6 +828,7 @@ fn report_write_error_over(app: &mut VectorcraftApp, over: Option<DialogId>, exp
     let name = fileio::file_name(path);
     let message = if export { tl!("Can't export “{name}”.") } else { tl!("Can't save “{name}”.") };
     let (message, detail) = (crate::i18n::fmt(message, &[("name", &name)]), crate::i18n::message(crate::i18n::current(), e));
+    let over = over.filter(|parent| app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.stack().contains(*parent))));
     match over {
         Some(parent) => dialogs::confirm::tell_over(app, parent, &message, &detail),
         None => dialogs::confirm::tell(app, &message, &detail),
@@ -869,17 +870,16 @@ pub(crate) fn write_named(
     write_named_as(app, path, name, file_types(&fileio::extension(name)), bytes, then)
 }
 
-/// [`write_named`] with an explicit picker owner, for output that belongs to the
-/// application rather than to the active drawing.
+/// [`write_named`] with an explicit picker lifetime and error parent.
 pub(crate) fn write_named_for(
     app: &mut VectorcraftApp,
-    owner: Owner,
+    context: WriteContext,
     path: Option<String>,
     name: &str,
     bytes: Vec<u8>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    write_named_in(app, WriteContext { owner, over: None }, path, name, file_types(&fileio::extension(name)), bytes, then)
+    write_named_in(app, context, path, name, file_types(&fileio::extension(name)), bytes, then)
 }
 
 /// [`write_named`] asked from the open dialog `parent`: a failed write is told over it.
@@ -908,9 +908,9 @@ pub(crate) fn write_named_as(
 }
 
 /// The picker lifetime and the dialog over which a failed write is reported.
-struct WriteContext {
-    owner: Owner,
-    over: Option<DialogId>,
+pub(crate) struct WriteContext {
+    pub(crate) owner: Owner,
+    pub(crate) over: Option<DialogId>,
 }
 
 /// [`write_named_as`], a failed write told over the dialog `over` when there is one.

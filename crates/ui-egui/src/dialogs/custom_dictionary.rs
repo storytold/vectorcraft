@@ -103,7 +103,7 @@ fn apply(app: &mut VectorcraftApp, ctx: &egui::Context, choice: &ListManagerChoi
     if choice.action == EXPORT {
         let result = crate::io::export::save_command_output_named_for(
             app,
-            Owner::Free,
+            crate::io::save::WriteContext { owner: Owner::Free, over: Some(id()) },
             "text.spelling.exportDictionary",
             "Custom Dictionary.txt",
             json!({ "words": draft.words }),
@@ -310,6 +310,30 @@ mod tests {
     }
 
     #[test]
+    fn rejected_dictionary_imports_preserve_the_unsaved_draft() {
+        let _dictionary = crate::testing::custom_dictionary();
+        let mut app = app();
+        let word = "zqvdictkeptdraft";
+        forget(&mut app, &[word]);
+        let mut panel = Panel::new(app, draw);
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        crate::tests_picks::install_files(&mut panel.app(), files.clone());
+        super::open(&mut panel.app()).unwrap();
+        enter(&mut panel, word);
+        panel.click("Add");
+        let oversized = vec![b' '; usize::try_from(vectorcraft_engine::cmd::spelling::MAX_DICTIONARY_FILE_BYTES).unwrap() + 1];
+        for bytes in [vec![0xff], b"zqvvalidimport\nnot one word\n".to_vec(), oversized] {
+            panel.click("Import…");
+            files.answer(Picked::Contents(vec![("words.txt".into(), bytes)]));
+            crate::file_asks::poll(&mut panel.app());
+            assert_eq!(words(&panel.app(), &[word, "zqvvalidimport"]), [word], "a rejected file leaves the whole draft intact");
+            assert!(!has(&mut panel.app(), word), "a failed import cannot accept prior unsaved edits");
+        }
+        panel.click("Cancel");
+        assert!(!has(&mut panel.app(), word), "Cancel still discards the original draft");
+    }
+
+    #[test]
     fn a_late_dictionary_import_does_not_change_a_reopened_editor() {
         let _dictionary = crate::testing::custom_dictionary();
         let word = "zqvdictlateimport";
@@ -367,6 +391,51 @@ mod tests {
         let text = std::str::from_utf8(&written[0].1).unwrap();
         assert!(text.lines().any(|line| line == word), "the exported file keeps the unsaved dictionary entry");
         assert!(!has(&mut panel.app(), word), "exporting the draft does not accept its edits");
+    }
+
+    #[test]
+    fn a_dictionary_export_error_appears_above_the_open_draft() {
+        let _dictionary = crate::testing::custom_dictionary();
+        let mut app = app();
+        app.services.write = Some(Box::new(|_, _| Err("dictionary write refused".into())));
+        let mut panel = Panel::new(app, draw);
+        let files = Arc::new(ScriptedFiles::held());
+        crate::tests_picks::install_files(&mut panel.app(), files.clone());
+        super::open(&mut panel.app()).unwrap();
+        panel.click("Export…");
+        files.answer(Picked::Saved { path: "dictionary-output.txt".into(), file_type: None });
+        crate::file_asks::poll(&mut panel.app());
+        assert!(is_open(&panel.app()), "a failed export preserves the draft");
+        assert!(
+            !panel.app().dialogs().unwrap().with(|host| host.stack().is_top(super::id())),
+            "the write error must be visible before the dictionary closes"
+        );
+        panel.click("Close");
+        assert!(panel.app().dialogs().unwrap().with(|host| host.stack().is_top(super::id())), "closing the error returns to the draft");
+    }
+
+    #[test]
+    fn a_late_dictionary_export_error_waits_for_an_unrelated_dialog() {
+        let _dictionary = crate::testing::custom_dictionary();
+        let mut app = app();
+        app.services.write = Some(Box::new(|_, _| Err("dictionary write refused".into())));
+        let mut panel = Panel::new(app, draw);
+        let files = Arc::new(ScriptedFiles::held());
+        crate::tests_picks::install_files(&mut panel.app(), files.clone());
+        super::open(&mut panel.app()).unwrap();
+        panel.click("Export…");
+        let ctx = panel.app().ui_ctx.clone().unwrap();
+        panel.app().dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, super::id()));
+        super::pump(&mut panel.app(), &ctx);
+        crate::dialogs::confirm::tell(&mut panel.app(), "Another message", "Finish this first");
+        let other = panel.app().dialogs().unwrap().with(|host| host.stack().top().unwrap());
+        files.answer(Picked::Saved { path: "dictionary-output.txt".into(), file_type: None });
+        crate::file_asks::poll(&mut panel.app());
+        assert!(panel.app().dialogs().unwrap().with(|host| host.stack().is_top(other)), "a closed parent uses the ordinary message queue");
+        panel.click("Close");
+        assert!(panel.app().told.0.iter().any(|(_, detail)| detail.contains("dictionary write refused")), "the late error is retained");
+        panel.click("Close");
+        assert!(panel.app().dialogs().unwrap().with(|host| host.is_empty()), "the queued error closes normally");
     }
 
     /// Add and Delete change only the dialog's list; Cancel leaves the dictionary as it was; Done

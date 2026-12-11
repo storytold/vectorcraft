@@ -15,6 +15,56 @@ fn dictionary_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[test]
+fn dictionary_base64_import_rejects_content_beyond_a_padded_limit() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let before = craft_proof::user_dictionary();
+    let mut text = String::from("zqvbase64limit\n");
+    text.push_str(&" ".repeat(usize::try_from(MAX_DICTIONARY_FILE_BYTES).unwrap() - text.len()));
+    let encoded = vectorcraft_format::base64_encode(text.as_bytes());
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "dataBase64": format!(" \n{encoded}\r\n"), "preview": true }));
+    assert_eq!(preview["words"], json!(["zqvbase64limit"]), "a complete encoding at the byte limit remains readable");
+    for oversized in [format!("{encoded}bm90IG9uZSB3b3JkCg=="), vectorcraft_format::base64_encode(format!("{text} ").as_bytes())] {
+        let error = s.execute("text.spelling.importDictionary", &json!({ "dataBase64": oversized })).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+    let error = s.execute("text.spelling.importDictionary", &json!({ "dataBase64": "!!!!" })).unwrap_err();
+    assert!(error.to_string().contains("bad dataBase64"), "{error}");
+    assert_eq!(craft_proof::user_dictionary(), before, "rejected encodings and previews must not save a partial dictionary");
+}
+
+#[test]
+fn dictionary_import_validates_each_source_before_changing_saved_words() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let before = craft_proof::user_dictionary();
+    let dir = vectorcraft_testkit::TempDir::new("dictionary-transfer-sources");
+    let path = dir.join("words.txt");
+    std::fs::write(&path, "zqvsourceword\n").unwrap();
+    let from_path = run(&mut s, "text.spelling.importDictionary", json!({ "path": path, "preview": true }));
+    let from_text = run(&mut s, "text.spelling.importDictionary", json!({ "data": "zqvsourceword\n", "preview": true }));
+    assert_eq!(from_path, from_text, "file and inline imports normalize the same complete input");
+    for params in [
+        json!({}),
+        json!({ "data": "word", "path": path }),
+        json!({ "data": null }),
+        json!({ "dataBase64": 3 }),
+        json!({ "path": false }),
+        json!({ "path": dir.join("missing.txt") }),
+        json!({ "data": "word", "preview": "yes" }),
+        json!({ "data": "word\n".repeat(10_001) }),
+        json!({ "data": " ".repeat(usize::try_from(MAX_DICTIONARY_FILE_BYTES).unwrap() + 1) }),
+    ] {
+        assert!(s.execute("text.spelling.importDictionary", &params).is_err(), "refused import: {params}");
+    }
+    for bytes in [vec![0xff], vec![b' '; usize::try_from(MAX_DICTIONARY_FILE_BYTES).unwrap() + 1]] {
+        std::fs::write(&path, bytes).unwrap();
+        assert!(s.execute("text.spelling.importDictionary", &json!({ "path": path })).is_err(), "a file must be readable in full as bounded UTF-8");
+    }
+    assert_eq!(craft_proof::user_dictionary(), before, "source errors and previews leave the saved dictionary untouched");
+}
+
+#[test]
 fn importing_a_dictionary_merges_words_only_after_a_validated_preview() {
     let _guard = dictionary_lock();
     let mut s = Session::new();
