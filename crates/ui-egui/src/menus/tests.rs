@@ -817,6 +817,40 @@ fn names_in_menus_are_not_interface_labels() {
     }
 }
 
+/// Effect menu rows follow the same target as effect application, including layer targeting.
+#[test]
+fn effect_menu_follows_the_appearance_target() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.last_effect = Some(("blur.gaussian".into(), json!({})));
+
+    let states = |app: &VectorcraftApp| {
+        let rows = menu_entries(app);
+        let is_on = |command, effect: Option<&str>| {
+            rows.iter()
+                .find(|row| row.command.as_deref() == Some(command) && effect.is_none_or(|id| row.params["effect"] == id))
+                .expect("a top-level Effect menu entry")
+                .enabled
+        };
+        [
+            is_on("effect.apply", Some("addon.color.invert")),
+            is_on("effect.dialog", Some("blur.gaussian")),
+            is_on("effect.applyLast", None),
+            is_on("effect.last", None),
+        ]
+    };
+    assert_eq!(states(&app), [false; 4], "an empty selection has no effect target");
+
+    let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
+    app.run("layer.target", json!({"id": layer})).unwrap();
+    assert!(app.session.doc().unwrap().selection.objects.is_empty(), "the target is a layer without selected objects");
+    assert_eq!(states(&app), [true; 4], "targeting a layer makes the effects available");
+
+    let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [art]})).unwrap();
+    assert_eq!(states(&app), [true; 4], "ordinary artwork can take effects");
+}
+
 #[test]
 fn last_effect_dialog_and_view_toggles() {
     let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
