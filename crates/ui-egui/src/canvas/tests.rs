@@ -318,6 +318,37 @@ fn a_selection_drag_draws_its_bounding_box_in_the_frame_the_pointer_moves() {
     selection_drag_marks_follow(app);
 }
 
+/// Selection & Anchor Display › Size sets the side of the bounding box's handles, as it sets the anchors': the handle
+/// at the middle of the box's top edge, where a rectangle has no anchor, is drawn smaller at Size 1 and bigger at
+/// Size 7 than at the default Size 3.
+#[test]
+fn the_bounding_box_handles_follow_the_anchor_display_size() {
+    let mut app = drag_app();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let top = app.canvas_view().unwrap().to_screen(Point::new(180.0, 100.0));
+    let mut side_at = |size: u32| {
+        app.session.execute("prefs.set", &json!({"key": "anchorSize", "value": size})).unwrap();
+        let (shapes, mut delta) = frame_output(&mut app, &ctx);
+        delta.clear();
+        // The squares centered on the top edge's middle; the edge's own line there is not square.
+        let squares: Vec<f32> = shapes
+            .iter()
+            .map(Shape::visual_bounding_rect)
+            .filter(|r| r.is_finite() && r.center().distance(top) < 1.0 && (r.width() - r.height()).abs() < 0.5)
+            .map(|r| r.width())
+            .collect();
+        assert!(!squares.is_empty(), "Size {size}: a handle is drawn at the top edge's middle, {top:?}");
+        squares.into_iter().fold(0.0_f32, f32::max)
+    };
+    let (small, default, large) = (side_at(1), side_at(3), side_at(7));
+    assert!(small < default, "Size 1 draws a smaller handle than Size 3: {small} against {default}");
+    assert!(default < large, "Size 7 draws a bigger handle than Size 3: {large} against {default}");
+}
+
 /// Drags a selected rectangle with the Selection tool in six frames and checks each frame that moved it: a mark at
 /// its corner after the frame's event, none at its corner before.
 fn selection_drag_marks_follow(mut app: VectorcraftApp) {

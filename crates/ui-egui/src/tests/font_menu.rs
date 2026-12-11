@@ -75,6 +75,64 @@ fn samples_show_the_text_in_the_family_or_a_generic_sample() {
     assert_eq!(texts.iter().filter(|t| t.text == "Sample").count(), 2, "both runs are the generic sample: {texts:?}");
 }
 
+/// A face whose line box sits far from its glyphs (an ascent of 0.8 em over a descent of 3.2 em, so the baseline is near
+/// the top of a line box four times its glyphs' height) draws its sample with the glyphs in the middle of its row, on
+/// the interface's background and on white paper, and clips the sample to the row.
+#[test]
+fn a_sample_is_centered_in_its_row_whatever_its_faces_metrics() {
+    use craft::ui::primitives::ContentPainterCx;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::SurfaceKind;
+    use craft::ui::testing::Fixture;
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    const FAMILY: &str = "Deepdescent Sample";
+    if !crate::testing::in_own_process("tests::font_menu::a_sample_is_centered_in_its_row_whatever_its_faces_metrics") {
+        return;
+    }
+    // Each letter of the generic sample is a box from the baseline to 0.7 em.
+    let glyphs: Vec<FileGlyph> = "Sample"
+        .chars()
+        .map(|ch| {
+            let mut glyph = FileGlyph { ch, outline: Default::default(), advance: 500.0 };
+            glyph.outline.move_to((50.0, 0.0));
+            glyph.outline.line_to((50.0, 700.0));
+            glyph.outline.line_to((450.0, 700.0));
+            glyph.outline.line_to((450.0, 0.0));
+            glyph.outline.close_path();
+            glyph
+        })
+        .collect();
+    let info = FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ascent: 800.0, descent: -3200.0, ..Default::default() };
+    assert_eq!(FontDb::global().add_font(build_file_font(&info, &glyphs).expect("the test font builds")), 1);
+    let rows = [
+        egui::Rect::from_min_size(egui::pos2(10.0, 60.0), egui::vec2(160.0, 24.0)),
+        egui::Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(160.0, 24.0)),
+    ];
+    let mut fixture = Fixture::new(move |ui| {
+        let env = Env::of(ui);
+        let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
+        crate::font_menu::paint_family_sample(&cx, rows[0], FAMILY, "Regular", None, false);
+        crate::font_menu::paint_family_sample(&cx, rows[1], FAMILY, "Regular", None, true);
+    });
+    fixture.settle();
+    let samples: Vec<(egui::Rect, egui::Rect)> = fixture
+        .frame_clipped_shapes()
+        .into_iter()
+        .filter_map(|(clip, shape)| match shape {
+            egui::Shape::Text(text) if text.galley.text() == "Sample" => Some((clip, text.galley.mesh_bounds.translate(text.pos.to_vec2()))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(samples.len(), 2, "both rows draw the sample: {samples:?}");
+    for (row, (clip, ink)) in rows.iter().zip(&samples) {
+        assert!(ink.is_positive(), "the sample has glyphs: {ink:?}");
+        assert!((ink.center().y - row.center().y).abs() <= 1.0, "the glyphs {ink:?} are in the middle of the row {row:?}");
+        assert!(row.expand(0.5).contains_rect(*ink), "the glyphs {ink:?} stay in the row {row:?}");
+        assert!(row.expand(0.5).contains_rect(*clip), "the sample is clipped to the row {row:?}: {clip:?}");
+    }
+}
+
 /// A face with no hinting instructions draws a sample in a context the app has adopted, as the font list and the
 /// font picker draw each family's sample in its own face (a document face of the context): a Hebrew letter that is a
 /// bar 20 by 700 thousandths of an em. The context hints text in both themes, so the sample goes through skrifa's
