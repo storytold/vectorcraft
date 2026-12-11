@@ -128,7 +128,10 @@ pub(crate) fn strips_follow(app: &mut VectorcraftApp, owner: &Owner, shown: bool
 
 /// The Basic toolbar: (category, slots); each slot is a flyout group (first = default).
 pub const BASIC: &[(&str, &[&[&str]])] = &[
-    ("Select", &[&["selection"], &["directSelection", "groupSelection"], &["lasso", "enclosingLasso", "polygonalLasso", "magicWand"]]),
+    (
+        "Select",
+        &[&["selection"], &["directSelection", "groupSelection", "selectByPath"], &["lasso", "enclosingLasso", "polygonalLasso", "magicWand"]],
+    ),
     (
         "Shapes",
         &[
@@ -607,6 +610,7 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
             crate::menus::invoke(app, &id, json!({}));
             Ok(json!({ "dialog": dialog }))
         }
+        vectorcraft_tools::select_by_path::ID => crate::dialogs::select_by_path_options::open(app),
         // The Gradient and Magic Wand tools: their panels.
         "gradient" | "magicWand" => crate::panel_docking::reveal_panel(app, tool),
         "artboard" => crate::dialogs::artboard_options::open(app),
@@ -681,10 +685,10 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
 }
 
 /// The active tool's options in the Control bar: Mirror & Cut's axis and the side it keeps, Puppet
-/// Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join (set
-/// through `tool.setOption`). The Artboard
-/// tool's options are drawn by [`crate::panels::artboards::control_bar`]. The bar's rows drop the
-/// controls that do not fit.
+/// Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join, and
+/// Select by Path's Ignore Fill Areas (set through `tool.setOption`). The Artboard tool's options
+/// are drawn by [`crate::panels::artboards::control_bar`]. The bar's rows drop the controls that
+/// do not fit.
 pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     // PLAN: assumed `addons::shapes::control_bar(app, ui)` and `dimension::controls(app, ui)` lose their `reserve` (chrome-w16 ranks).
     if crate::addons::shapes::control_bar(app, ui) {
@@ -708,6 +712,9 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if app.session.tool_id() == vectorcraft_tools::circle::ID {
         return circle_options(app, ui);
+    }
+    if app.session.tool_id() == vectorcraft_tools::select_by_path::ID {
+        return select_by_path_options(app, ui);
     }
     if app.session.tool_id() == vectorcraft_tools::addons::trim::ID {
         return trim_options(app, ui);
@@ -748,6 +755,16 @@ fn circle_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let picked = Checkbox::new(Bind::given(on)).label(tl!("From Center")).id_salt("fromCenter").show(ui).value().copied();
     if let Some(value) = picked.filter(|value| *value != on) {
         app.run("tool.setOption", json!({ "key": "fromCenter", "value": value })).ok();
+    }
+}
+
+/// The Select by Path tool's Control bar: Ignore Fill Areas, set through `tool.setOption`.
+fn select_by_path_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let key = vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS;
+    let on = app.session.tool_options()[key].as_bool().unwrap_or(false);
+    let picked = Checkbox::new(Bind::given(on)).label(tl!("Ignore Fill Areas")).id_salt(key).show(ui).value().copied();
+    if let Some(value) = picked.filter(|value| *value != on) {
+        app.run("tool.setOption", json!({ "key": key, "value": value })).ok();
     }
 }
 
@@ -797,6 +814,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let out = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked))
         .rulers(rulers)
         .size_unit(SizeUnit::length(rulers.x, rulers.y))
+        .length_decimals(crate::canvas::rulers::length_decimals)
         .reference_look(ReferencePointLook::Squares)
         .groups(groups)
         .bar()

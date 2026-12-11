@@ -200,6 +200,63 @@ fn tools_open_their_options() {
     }
 }
 
+#[test]
+fn select_by_path_opens_options_dialog_on_options_and_enter_and_has_help_bar_hint() {
+    let mut app = app_with(600, 400);
+    let ctx = crate::testing::ui_context();
+    settled(&mut app, &ctx, 0.1, 400.0);
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+    assert_eq!(
+        app.session.tool_options_of(vectorcraft_tools::select_by_path::ID)[vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS],
+        json!(false)
+    );
+
+    let opened = open_options(&mut app, vectorcraft_tools::select_by_path::ID).unwrap();
+    assert_eq!(opened["dialog"], json!(crate::dialogs::select_by_path_options::KIND));
+    assert_eq!(
+        app.dialogs().unwrap().with(|h| h.open_dialogs().last().and_then(|d| d.key.clone())),
+        Some(crate::dialogs::select_by_path_options::KIND.to_string())
+    );
+
+    // Closing the dialog and pressing Enter while Select by Path Tool is active opens it again.
+    let id = app.dialogs().unwrap().with(|h| h.open_dialogs().last().map(|d| d.id)).unwrap();
+    app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, id));
+    settled(&mut app, &ctx, 0.3, 400.0);
+    assert!(app.dialogs().unwrap().with(|h| h.open_dialogs().is_empty()), "closing the dialog clears it");
+    let view = app.view_info();
+    assert!(crate::canvas::tool_enter(&mut app, Mods::default(), view));
+    assert_eq!(
+        app.dialogs().unwrap().with(|h| h.open_dialogs().last().and_then(|d| d.key.clone())),
+        Some(crate::dialogs::select_by_path_options::KIND.to_string()),
+        "Enter while Select by Path Tool is active opens its options dialog"
+    );
+
+    // Toggling the option via tool.setOption updates the tool's option and persists across tool switches.
+    app.run(
+        "tool.setOption",
+        json!({ "tool": vectorcraft_tools::select_by_path::ID, "key": vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS, "value": true }),
+    )
+    .unwrap();
+    app.select_tool("selection");
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+    assert_eq!(
+        app.session.tool_options_of(vectorcraft_tools::select_by_path::ID)[vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS],
+        json!(true),
+        "ignoreFillAreas persists across tool switches"
+    );
+
+    let hint: String = crate::chrome::tool_hint(vectorcraft_tools::select_by_path::ID, false).unwrap().into_iter().map(|(s, _)| s).collect();
+    assert!(
+        hint.starts_with("Drag across objects to select")
+            && hint.contains("Click to select one")
+            && hint.contains("Shift+Drag to toggle")
+            && hint.contains("Alt+Drag to remove")
+            && hint.contains("Alt+Shift+Drag to add")
+            && hint.ends_with("Escape cancels"),
+        "{hint}"
+    );
+}
+
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.
 #[test]
 fn type_on_a_path_tools_open_options_for_the_selected_type_on_a_path() {

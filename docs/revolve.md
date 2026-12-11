@@ -118,7 +118,7 @@ with the standard command.
 
 ## Architecture
 
-Revolve geometry in `vectorcraft-three-d` uses `craft-geom`; the crate also uses `vectorcraft-pathops`
+Revolve geometry in `vectorcraft-three-d` uses `craft-geom`; the crate also uses `craft-pathops`
 for the other 3D types. It creates a surface of revolution,
 applies Euler view rotation, projects it, shades faces and sorts their depth. It has no UI or GPU dependency.
 `vectorcraft-effects` turns those faces into document art. The renderer, export baking and

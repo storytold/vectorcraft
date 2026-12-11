@@ -99,6 +99,38 @@ fn the_thumbnailer_entry_covers_the_native_types() {
     );
 }
 
+/// `path`'s document saved again with a `width`×`height` preview of opaque red embedded.
+fn with_red_preview(path: &Path, width: u32, height: u32) {
+    let doc = vectorcraft_format::load(&std::fs::read(path).unwrap()).unwrap();
+    let preview = vectorcraft_render::Rendered { width, height, pixels: [255, 0, 0, 255].repeat((width * height) as usize) };
+    let options = vectorcraft_format::SaveOptions { preview: Some(preview.to_png().unwrap()), ..Default::default() };
+    std::fs::write(path, vectorcraft_format::save_with(&doc, &options).unwrap()).unwrap();
+}
+
+/// A native file whose embedded preview is at least the asked size gets that preview scaled down,
+/// not a new rendering of the document; a smaller preview is not scaled up, and the document is
+/// rendered instead.
+#[test]
+fn thumbnail_scales_a_large_enough_embedded_preview_down() {
+    let dir = tmp();
+    let doc = document(dir.path(), "previewed.vectorcraft", 200, 100);
+    let saved = vectorcraft_format::load(&std::fs::read(&doc).unwrap()).unwrap();
+    let rendered = vectorcraft_render::encode::first_artboard_png(&saved, 128).unwrap();
+    with_red_preview(&doc, 1024, 512);
+    let out = dir.path().join("previewed.png");
+    let run = cli(&["thumbnail", "--size", "128", doc.to_str().unwrap(), out.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let png = std::fs::read(&out).unwrap();
+    assert_eq!(png_size(&png), (128, 64));
+    let red = vectorcraft_quicklook::Picture { width: 128, height: 64, rgba: [255, 0, 0, 255].repeat(128 * 64) };
+    assert_eq!(png, red.to_png().unwrap(), "the preview, scaled");
+    // A 64-pixel preview is smaller than the 128 pixels asked for.
+    with_red_preview(&doc, 64, 32);
+    let run = cli(&["thumbnail", "--size", "128", doc.to_str().unwrap(), out.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(Some(std::fs::read(&out).unwrap()), rendered, "the renderer's picture");
+}
+
 /// The size defaults to 256 pixels on the longer side, and a tall artboard is fitted by its height.
 #[test]
 fn thumbnail_fits_the_longer_side() {

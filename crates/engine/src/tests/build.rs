@@ -45,7 +45,7 @@ fn outline(n: &Node) -> (PathData, FillRule) {
 
 fn area(s: &Session, id: NodeId) -> f64 {
     let (p, r) = outline(&node(s, id));
-    vectorcraft_pathops::area(&p, r)
+    craft_pathops::area(&p, r)
 }
 
 /// Rect A (0..100) and rect B (50..150), both 100 tall, selected. A red, B blue.
@@ -505,7 +505,7 @@ fn shape_builder_rect_past_the_segment_limit_merges_whole_regions_as_a_drag_does
         let r = s.execute("shapeBuilder.merge", &params).unwrap();
         area(&s, NodeId(r["merged"].as_u64().unwrap()))
     };
-    let past = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+    let past = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
     let marquee = json!({"rect": [20, 120, 260, 20]});
     let drag = json!({"points": [[50, 130], [250, 130]]});
     for (segments, want) in [(2, 15000.0), (past, 30000.0)] {
@@ -7480,7 +7480,7 @@ fn live_paint_gap_detection_stops_paint_at_a_gap() {
     assert_eq!(gaps_of(&r), [[0.0, 0.0, 0.0, 2.0]]);
     let f = s.execute("livePaint.fill", &json!({"group": g.0, "point": [50, 50], "color": "#00ff00"})).unwrap();
     let face = node(&s, NodeId(f["face"].as_u64().unwrap()));
-    assert!((vectorcraft_pathops::area(face.path_data().unwrap(), FillRule::NonZero).abs() - 10000.0).abs() < 1e-6);
+    assert!((craft_pathops::area(face.path_data().unwrap(), FillRule::NonZero).abs() - 10000.0).abs() < 1e-6);
     assert_eq!(vectorcraft_tools::builder::edges(&node(&s, g)).len(), 1, "the gap is no edge");
     // A color change keeps the face and its paint.
     s.execute("livePaint.gapOptions", &json!({"id": g.0, "color": "Green"})).unwrap();
@@ -8297,7 +8297,7 @@ fn live_paint_bucket_fills_an_area_enclosed_by_lines() {
     assert_eq!(vectorcraft_tools::builder::faces(&gn).len(), 1);
     let f = vectorcraft_tools::builder::face_at(&gn, craft_geom::Point::new(50.0, 70.0)).unwrap();
     assert_eq!(f.appearance.fill_paint(), s.paint.fill);
-    assert!((vectorcraft_pathops::area(f.path_data().unwrap(), FillRule::NonZero).abs() - 900.0).abs() < 1e-6);
+    assert!((craft_pathops::area(f.path_data().unwrap(), FillRule::NonZero).abs() - 900.0).abs() < 1e-6);
     // The lines are edges, cut where they cross, and keep their stroke.
     let edges = vectorcraft_tools::builder::edges(&gn);
     assert_eq!(edges.len(), 9);
@@ -8697,7 +8697,7 @@ fn image_trace_make_places_paths_over_the_image() {
     assert_eq!(paths.len(), 1);
     let (p, rule) = outline(&paths[0]);
     let want = std::f64::consts::PI * 60.0 * 60.0; // r = 30 px × 2
-    let got = vectorcraft_pathops::area(&p, rule);
+    let got = craft_pathops::area(&p, rule);
     assert!((got - want).abs() / want < 0.03, "{got} vs {want}");
     let bb = p.bounds().unwrap();
     assert!((bb.center().x - 150.0).abs() < 1.5 && (bb.center().y - 150.0).abs() < 1.5, "{bb:?}");
@@ -10391,6 +10391,37 @@ fn image_trace_presets_import_checks_the_whole_file_first() {
     assert_eq!(s.trace_presets_revision(), revision);
 }
 
+/// `names` imports only those presets of the file: with `replace`, the other saved presets of the
+/// file's names keep their settings, and the file's other presets are not added. A name the file
+/// does not hold, an empty list or a name that is not text changes nothing.
+#[test]
+fn image_trace_presets_import_names_limits_the_import() {
+    let mut s = session();
+    s.execute("imageTrace.presets.save", &json!({"name": "Poster", "params": {"noise": 40}})).unwrap();
+    s.execute("imageTrace.presets.save", &json!({"name": "Ink", "params": {"noise": 30}})).unwrap();
+    let rows = json!([{"name": "Poster", "params": {"noise": 7}}, {"name": "Ink", "params": {"noise": 8}}, {"name": "Fresh", "params": {}}]);
+    let data = json!({"format": "vctracepresets", "version": 1, "presets": rows}).to_string();
+    let r = s.execute("imageTrace.presets.import", &json!({"data": data, "replace": true, "names": [" poster "]})).unwrap();
+    assert_eq!(r, json!({"imported": [], "replaced": ["Poster"], "skipped": []}));
+    assert_eq!((s.trace_preset("Poster").unwrap().params.noise, s.trace_preset("Ink").unwrap().params.noise), (7, 30));
+    assert!(s.trace_preset("Fresh").is_none(), "a preset not named is not added");
+    let saved = s.prefs.trace_presets.clone();
+    let revision = s.trace_presets_revision();
+    for (names, why) in [
+        (json!(["Poster", "Missing"]), "no preset named `Missing`"),
+        (json!([]), "`names` is empty"),
+        (json!([3]), "must hold preset names"),
+        (json!("Poster"), "must be an array"),
+    ] {
+        let e = s.execute("imageTrace.presets.import", &json!({"data": data, "replace": true, "names": names})).unwrap_err().to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    assert_eq!(s.prefs.trace_presets, saved, "nothing changed");
+    assert_eq!(s.trace_presets_revision(), revision);
+    let r = s.execute("imageTrace.presets.import", &json!({"data": data, "names": ["Fresh", "fresh"]})).unwrap();
+    assert_eq!(r, json!({"imported": ["Fresh"], "replaced": [], "skipped": []}));
+}
+
 /// Saved tracing presets are kept with the preferences, are not a preference key, and survive
 /// resetting the preferences.
 #[test]
@@ -10494,7 +10525,7 @@ fn image_trace_flat_logo_preset_makes_a_true_circle() {
     let paths = traced_paths(&n);
     let (p, rule) = outline(&paths[0]);
     let want = std::f64::consts::PI * 60.0 * 60.0;
-    let got = vectorcraft_pathops::area(&p, rule);
+    let got = craft_pathops::area(&p, rule);
     assert!((got - want).abs() / want < 0.01, "area {got} vs {want}");
     let bb = p.bounds().unwrap();
     // The disc is at (50.3, 49.6) in a x2 image placed at (50, 50): centre (150.6, 149.2).
@@ -10798,8 +10829,8 @@ fn rosette_rings_merge_cleanly(turns: &[(u32, &[f64])]) {
     let merged = merged.unwrap();
     for id in s.doc().unwrap().selection.objects.clone().into_iter().filter(|id| *id != merged) {
         let (p, r) = outline(&node(&s, id));
-        let over = vectorcraft_pathops::boolean(&p, r, &ring, rule, vectorcraft_pathops::BoolOp::Intersect);
-        let a = vectorcraft_pathops::area(&over, FillRule::NonZero);
+        let over = craft_pathops::boolean(&p, r, &ring, rule, craft_pathops::BoolOp::Intersect);
+        let a = craft_pathops::area(&over, FillRule::NonZero);
         assert!(a < 1.0, "{id:?} overlaps the merged shape by {a} pt²");
     }
     // No outline is a sliver or carries a spur (2 × area / length: its mean width).
@@ -10807,16 +10838,16 @@ fn rosette_rings_merge_cleanly(turns: &[(u32, &[f64])]) {
         let (p, r) = outline(&node(&s, id));
         for sp in &p.subpaths {
             let one = PathData::new(vec![sp.clone()]);
-            let width = 2.0 * vectorcraft_pathops::area(&one, r) / one.length();
+            let width = 2.0 * craft_pathops::area(&one, r) / one.length();
             assert!(width > 1.0, "{id:?} has an outline {width:.3} pt wide on average, {:.1} pt long", one.length());
         }
     }
     // The ring is one outline around the centre (the regions the drags missed aside): the
     // petals' tips are no outlines of their own beside it, apart by a hairline.
-    let big = ring.subpaths.iter().filter(|sp| vectorcraft_pathops::area(&PathData::new(vec![(*sp).clone()]), rule) > 100.0).count();
-    assert_eq!(big, 2, "{:?}", ring.subpaths.iter().map(|sp| vectorcraft_pathops::area(&PathData::new(vec![sp.clone()]), rule)).collect::<Vec<_>>());
+    let big = ring.subpaths.iter().filter(|sp| craft_pathops::area(&PathData::new(vec![(*sp).clone()]), rule) > 100.0).count();
+    assert_eq!(big, 2, "{:?}", ring.subpaths.iter().map(|sp| craft_pathops::area(&PathData::new(vec![sp.clone()]), rule)).collect::<Vec<_>>());
     // An inner edge would be a second outline over the merged area: normalising would drop it.
-    let clean = vectorcraft_pathops::normalize(&ring, rule);
+    let clean = craft_pathops::normalize(&ring, rule);
     assert!((ring.length() - clean.length()).abs() < 1.0, "{} pt of outline, {} without inner edges", ring.length(), clean.length());
 }
 

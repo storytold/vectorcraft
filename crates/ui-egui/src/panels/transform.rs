@@ -339,6 +339,7 @@ fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups
     let fields = TransformFields::new(tl!("Transform"), row, start, Bind::given(app.session.prefs.constrain_proportions))
         .rulers(rulers)
         .size_unit(size)
+        .length_decimals(crate::canvas::rulers::length_decimals)
         .reference_look(ReferencePointLook::Squares)
         .groups(groups)
         .enabled(has);
@@ -389,6 +390,9 @@ fn set_object_bounds(app: &mut VectorcraftApp, source: TransformSource, row: &Tr
     let (w, h) = sides(row);
     let p = row.state.pivot;
     let (key, value, sized) = match source {
+        // While a symbol instance's registration point decides the reference, the locator shows it and
+        // takes no pick: one would not move the instance and would wait for the next ordinary selection.
+        TransformSource::Reference if symbol_registration(app).is_some() => return,
         TransformSource::Reference => return pick_reference(app, row),
         // `object.setBounds`'s x and y put the reference (the registration point) at the typed place.
         TransformSource::Field(TransformField::X) => ("x", reference.bounds_xy(p.x, 0.0).0, false),
