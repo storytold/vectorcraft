@@ -71,6 +71,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
@@ -78,7 +79,6 @@ use vectorcraft_doc::{
     ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject,
 };
 use vectorcraft_effects::stroke;
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2};
 
 use crate::{ai_ops, latin, ps};
 

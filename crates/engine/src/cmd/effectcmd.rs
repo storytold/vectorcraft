@@ -8,10 +8,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData};
 use serde_json::{Value, json};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::{Document, Effect, Node, NodeKind, StrokeLayer};
-use vectorcraft_geom::{FillRule, PathData};
 use vectorcraft_render::effects;
 
 use super::appearance::{
@@ -237,7 +237,7 @@ fn deferred_status(s: &mut Session, _: &Value) -> Result<Value> {
 fn draw_small(renderer: &mut vectorcraft_render::Renderer, doc: &Document, n: &Arc<Node>) -> bool {
     let Some(b) = n.geometric_bounds() else { return false };
     let scale = 64.0 / b.width().max(b.height()).max(1.0);
-    let view = vectorcraft_geom::Affine::scale(scale) * vectorcraft_geom::Affine::translate((1.0 - b.x0, 1.0 - b.y0));
+    let view = craft_geom::Affine::scale(scale) * craft_geom::Affine::translate((1.0 - b.x0, 1.0 - b.y0));
     renderer.stats = Default::default();
     renderer.render_node(doc, n, 66, 66, view);
     renderer.stats.culled == 0

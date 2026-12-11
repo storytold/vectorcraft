@@ -35,6 +35,22 @@ pub(crate) fn preset_of(params: &mut Map<String, Value>) {
     params.insert("resolutionPreset".into(), Value::String(id));
 }
 
+/// Shows `values` (after [`preset_of`]) with Other as the preset, unless they use the document's
+/// resolution, and says whether it did: the Appearance panel's inline editor keeps Other picked
+/// this way, since the effect stores no preset.
+pub(crate) fn keep_other(values: &mut Map<String, Value>) -> bool {
+    let own = values.get("useDocumentResolution").and_then(Value::as_bool) != Some(true);
+    if own {
+        values.insert("resolutionPreset".into(), Value::String("other".into()));
+    }
+    own
+}
+
+/// Whether `fields` have Other as the resolution preset.
+pub(crate) fn is_other(fields: &craft::ui::patterns::form_dialogs::DialogFields) -> bool {
+    fields.text("resolutionPreset") == Some("other")
+}
+
 /// Turns `resolutionPreset` back into `resolution` and `useDocumentResolution`, and removes it.
 /// `useDocumentResolution` is written only for the Rasterize effect, whose values carry it.
 // PLAN: effects-w4's `effect::command` calls this when the Rasterize effect's params are built.

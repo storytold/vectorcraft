@@ -22,9 +22,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use super::target_overlays;
 use crate::bbox::rotate_for_drag;
@@ -204,13 +204,20 @@ impl TransformTool {
 
     /// The effective reference point: the custom one if it belongs to the current selection,
     /// otherwise the centre of its bounding box (rotated with rotated objects). With ruler guides
-    /// selected, it is the center of the objects' box and the guides' lines together.
+    /// selected, it is the center of the objects' box and the guides' lines together. The Rotate
+    /// tool turns a single selected live shape about the center it was drawn about
+    /// ([`crate::select::single_shape_center`]).
     pub fn reference_point(&self, cx: &ToolContext) -> Option<Point> {
         if let Some((p, ids)) = &self.origin
             && *ids == selected_ids(cx)
             && !ids.is_empty()
         {
             return Some(*p);
+        }
+        if self.kind == TransformKind::Rotate
+            && let Some(c) = crate::select::single_shape_center(cx.doc, cx.selection)
+        {
+            return Some(c);
         }
         // Anchors selected with Direct Selection transform alone, about their own centre.
         vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure())
@@ -295,10 +302,10 @@ impl TransformTool {
                 if v.hypot() < 1e-9 {
                     v = (frame.to_doc() * Point::new(0.0, 1.0)).to_vec2();
                 } else if shift {
-                    v = (frame.to_doc() * vectorcraft_geom::constrain_angle(local(v).to_vec2(), 45.0).to_point()).to_vec2();
+                    v = (frame.to_doc() * craft_geom::constrain_angle(local(v).to_vec2(), 45.0).to_point()).to_vec2();
                 }
                 let theta = v.y.atan2(v.x);
-                (reflect_matrix(o, theta), vectorcraft_geom::normalize_deg(-theta.to_degrees()), 0.0)
+                (reflect_matrix(o, theta), craft_geom::normalize_deg(-theta.to_degrees()), 0.0)
             }
             TransformKind::Scale => {
                 let d0 = local(start - o).to_vec2();
@@ -814,6 +821,27 @@ mod tests {
         assert!(scale.pointer(&cx, &ev(PointerKind::Drag, 100.0, 350.0)).is_empty());
     }
 
+    /// #11385: the Rotate tool turns a single live triangle about the point it was drawn about,
+    /// where its centre point is, not about the middle of its bounding box (15 pt higher). The
+    /// Scale tool keeps the box's middle.
+    #[test]
+    fn the_rotate_tool_turns_a_live_triangle_about_its_centre_point() {
+        let (d, id) = doc_with_live_triangle();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let drawn_about = Point::new(200.0, 200.0);
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        assert!(t.reference_point(&cx).is_some_and(|r| r.distance(drawn_about) < 1e-9), "{:?}", t.reference_point(&cx));
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 300.0, 200.0)).is_empty());
+        let a = t.pointer(&cx, &ev(PointerKind::Drag, 200.0, 300.0));
+        let m = matrix(&a[1]);
+        assert!((m * drawn_about).distance(drawn_about) < 1e-9, "{m:?}");
+        let scale = TransformTool::new(TransformKind::Scale);
+        assert!(scale.reference_point(&cx).is_some_and(|r| r.distance(Point::new(200.0, 185.0)) < 1e-9));
+    }
+
     #[test]
     fn click_sets_reference_point_then_drag_uses_it() {
         let (d, id) = doc_with_rect();
@@ -1057,12 +1085,8 @@ mod tests {
         let (mut d, id) = doc_with_rect();
         let l = d.layers[0].id;
         let other = d.alloc_id();
-        d.insert(
-            Some(l),
-            1,
-            Node::path(other, vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 260.0, 340.0, 300.0)), Appearance::default_art()),
-        )
-        .unwrap();
+        d.insert(Some(l), 1, Node::path(other, craft_geom::shapes::rectangle(Rect::new(300.0, 260.0, 340.0, 300.0)), Appearance::default_art()))
+            .unwrap();
         let mut s = Selection::default();
         s.add(id);
         let p = paint();
@@ -1186,7 +1210,7 @@ mod tests {
             1,
             vectorcraft_doc::Node::path(
                 other,
-                vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 340.0, 340.0)),
+                craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 340.0, 340.0)),
                 vectorcraft_doc::Appearance::default_art(),
             ),
         )

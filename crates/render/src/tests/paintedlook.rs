@@ -2,10 +2,10 @@
 //! blending mode and effects, and the canvas draws the piece with them. A refused look (an unknown
 //! blending mode, a plug-in effect) leaves the source as it is.
 
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 
 use crate::{RenderOptions, Renderer};
 

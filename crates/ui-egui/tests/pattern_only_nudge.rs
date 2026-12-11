@@ -195,7 +195,7 @@ fn pattern_nudge_partial_anchors_and_idle_shape_tool_preserve_owner_geometry() {
             let a: Vec<_> = before.path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect();
             let b: Vec<_> = ordinary.path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect();
             assert_eq!(a.len(), b.len());
-            assert_eq!(b[0], a[0] + vectorcraft_geom::Vec2::new(0.0, 2.0));
+            assert_eq!(b[0], a[0] + craft_geom::Vec2::new(0.0, 2.0));
             assert_eq!(&b[1..], &a[1..], "ordinary Direct Selection nudges only the selected anchor");
         } else {
             let (a, b) = (before.geometric_bounds().unwrap(), ordinary.geometric_bounds().unwrap());

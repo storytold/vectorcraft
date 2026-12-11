@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, FillLayer, ImageBlob, ImageObject, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Affine, Rect};
 
 use crate::*;
 
@@ -262,14 +262,14 @@ fn an_image_under_a_clipping_mask_or_with_an_opacity_mask_exports_with_its_outli
     let (mut d, n) = image_doc(encoded(disc(), craft_image_codecs::Format::Png), vec![stroke(vec![fx("path.outlineObject")])], 1);
     let l = d.layers[0].id;
     d.remove(n.id).unwrap();
-    let clip = Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Default::default());
+    let clip = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Default::default());
     let g = d.alloc_id();
     d.insert(Some(l), 0, Node::new(g, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true })).unwrap();
     let paths = baked_strokes(&d);
     assert!(disc_outline(&paths), "{paths:?}");
     // With an opacity mask.
     let (mut d, mut n) = image_doc(encoded(disc(), craft_image_codecs::Format::Png), vec![stroke(vec![fx("path.outlineObject")])], 1);
-    let mut white = Node::path(NodeId(999), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Default::default());
+    let mut white = Node::path(NodeId(999), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Default::default());
     white.appearance.set_fill(Paint::solid(Color::WHITE));
     n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::group(NodeId(998), vec![Arc::new(white)]), true)));
     let id = n.id;

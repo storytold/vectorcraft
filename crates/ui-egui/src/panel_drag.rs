@@ -134,15 +134,31 @@ impl PanelDrag {
         }
         Some(params.clone())
     }
+
+    /// The paint a drop in document `destination` (its uid) takes: in a document other than `source`, the colors
+    /// the paint shows without the links to the source document's swatches (see [`unlinked_paint`]).
+    pub(crate) fn paint_in(&self, destination: u64) -> Option<Paint> {
+        let Self::Paint { paint, source, .. } = self else { return None };
+        let unlinked = source.filter(|s| *s != destination).and_then(|_| unlinked_paint(paint));
+        Some(unlinked.unwrap_or_else(|| paint.clone()))
+    }
 }
 
 /// The params of `paint` without the swatch links that name the source document's swatches, keeping the colors
-/// they show: a linked solid becomes its color, and a gradient's stops and the gradient itself lose their swatch
-/// names. Registration, which every document has, stays linked. None when nothing needs unlinking.
+/// they show (see [`unlinked_paint`]). None when nothing needs unlinking.
 fn unlinked_params(paint: &Paint) -> Option<Value> {
+    let mut v = crate::panels::paint_params(&unlinked_paint(paint)?);
+    v["keepModel"] = json!(true);
+    Some(v)
+}
+
+/// `paint` without the swatch links that name the source document's swatches, keeping the colors they show: a
+/// linked solid becomes its color, and a gradient's stops and the gradient itself lose their swatch names.
+/// Registration, which every document has, stays linked. None when nothing needs unlinking.
+fn unlinked_paint(paint: &Paint) -> Option<Paint> {
     let local = |s: &Option<String>| s.as_deref().is_some_and(|n| n != vectorcraft_color::swatch::REGISTRATION);
     match paint {
-        Paint::Solid { swatch, color, .. } if local(swatch) => Some(json!({"color": crate::panels::color_json(color), "keepModel": true})),
+        Paint::Solid { swatch, color, .. } if local(swatch) => Some(Paint::solid(*color)),
         Paint::Gradient(g) if g.swatch.is_some() || g.gradient.stops.iter().any(|s| local(&s.swatch)) => {
             let mut g = g.clone();
             g.swatch = None;
@@ -151,9 +167,7 @@ fn unlinked_params(paint: &Paint) -> Option<Value> {
                 s.tint = 1.0;
                 s.plates = None;
             }
-            let mut v = crate::panels::paint_params(&Paint::Gradient(g));
-            v["keepModel"] = json!(true);
-            Some(v)
+            Some(Paint::Gradient(g))
         }
         _ => None,
     }

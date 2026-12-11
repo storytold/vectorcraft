@@ -159,6 +159,75 @@ fn align_to_shares_the_distribute_spacing_line_inside_the_align_panel() {
     assert!(to.right() <= ROOM.x, "Align To at {to:?} runs past the panel");
 }
 
+/// The upright lines painted in `panel`, each as its two ends.
+fn upright_lines(panel: &mut Panel) -> Vec<[egui::Pos2; 2]> {
+    let (shapes, _) = panel.paint_at(1.0);
+    shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::LineSegment { points, .. } if (points[0].x - points[1].x).abs() < 0.5 && (points[0].y - points[1].y).abs() > 1.0 => {
+                Some(*points)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_rule_parts_distribute_spacing_and_align_to_in_a_wide_align_panel() {
+    let mut panel = Panel::new(app_with_rect(), align::show);
+    let (field, to) = (panel.rect("Distribute Spacing"), panel.rect("Align to Selection"));
+    let between = upright_lines(&mut panel).into_iter().filter(|[a, _]| a.x > field.right() && a.x < to.left()).count();
+    assert_eq!(between, 1, "no single rule between the spacing field {field:?} and Align To {to:?}");
+}
+
+/// The last control of each Align panel row.
+const ALIGN_ROW_ENDS: [&str; 4] = ["Vertical Align Bottom", "Horizontal Distribute Right", "Distribute Spacing", "Align to Artboard"];
+
+/// The controls of [`ALIGN_ROW_ENDS`] that the Align panel at `place` cuts off: past its body, or clipped narrower than
+/// a 600 pt floating panel shows them, each with its rect.
+fn align_controls_cut_off(place: Place) -> Vec<String> {
+    let wide = floated(app_with_rect(), "align", "en", Place::Floating(600.0), &ALIGN_ROW_ENDS);
+    let shown = floated(app_with_rect(), "align", "en", place, &ALIGN_ROW_ENDS);
+    let mut cut = shown.past_named(&ALIGN_ROW_ENDS);
+    for name in ALIGN_ROW_ENDS {
+        let full = wide.rects(name).first().map_or(0.0, |r| r.width());
+        cut.extend(
+            shown.rects(name).into_iter().filter(|r| r.width() < full - 0.5).map(|r| format!("{name} at {r:?}, {full} pt wide in a wide panel")),
+        );
+    }
+    cut
+}
+
+#[test]
+fn the_align_panel_rows_wrap_in_a_narrow_panel() {
+    let cut = align_controls_cut_off(Place::Floating(PANEL_MIN_WIDTH));
+    assert!(cut.is_empty(), "cut off: {cut:?}");
+}
+
+#[test]
+fn the_align_panel_shows_align_to_docked() {
+    let cut = align_controls_cut_off(Place::Docked);
+    assert!(cut.is_empty(), "cut off: {cut:?}");
+}
+
+#[test]
+fn align_to_goes_below_the_distribute_spacing_line_without_its_rule_in_a_narrow_panel() {
+    let mut panel = Panel::new(app_with_rect(), align::show);
+    panel.room(egui::vec2(PANEL_MIN_WIDTH, ROOM.y)).frame();
+    let (field, to) = (panel.rect("Distribute Spacing"), panel.rect("Align to Selection"));
+    assert!(to.top() >= field.bottom(), "Align To at {to:?} is not below the spacing field {field:?}");
+    // The rule between the two groups belongs to the shared line: none is left after the field or before Align To.
+    let dangling: Vec<[egui::Pos2; 2]> = upright_lines(&mut panel)
+        .into_iter()
+        .filter(|[a, b]| {
+            let y = (a.y + b.y) / 2.0;
+            (a.x >= field.right() && (field.top()..=field.bottom()).contains(&y)) || (a.x <= to.left() && (to.top()..=to.bottom()).contains(&y))
+        })
+        .collect();
+    assert!(dangling.is_empty(), "a rule at {dangling:?} is left beside the spacing field {field:?} or Align To {to:?}");
+}
+
 #[test]
 fn the_swatches_footer_stays_inside_a_short_panel() {
     let height = 400.0;

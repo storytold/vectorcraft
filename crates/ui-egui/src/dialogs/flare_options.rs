@@ -21,8 +21,8 @@ use std::sync::Arc;
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamResult};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft_geom::Point;
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::extra::{FLARE_OPTIONS, flare_params};
 
 use super::form;

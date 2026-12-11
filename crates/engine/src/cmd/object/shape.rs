@@ -1,5 +1,5 @@
+use craft_geom::PathData;
 use vectorcraft_doc::AnchorRef;
-use vectorcraft_geom::PathData;
 
 use super::spans::Span;
 use super::transform::{scaling_options, transform_patterns};

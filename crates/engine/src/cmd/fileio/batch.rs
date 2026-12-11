@@ -20,9 +20,15 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(false)) => Some(crate::file_access::AutomationRoots::none()),
         Some(_) => return Err(bad("command.batch", "`fileAccess` must be true or false")),
     };
+    let require_save_path = match p.get("requireSavePath") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad("command.batch", "`requireSavePath` must be true or false")),
+    };
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
-    // Concept to Vector jobs).
+    // Concept to Vector jobs, the selected gradient stop, midpoint and freeform point, the
+    // Appearance panel's active row).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -32,6 +38,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let saved = (s.paint.clone(), s.fill_active, s.draw_mode, s.draw_inside, s.clipboard.clone(), s.untitled_counter, s.explicit_undo_group.clone());
     let (clipboard_copied, copies) = (s.clipboard_copied, s.copies);
+    let gradient_marks = s.gradient_marks();
+    let appearance_item = s.active_appearance_item.clone();
     let concept_jobs = s.concept_jobs_snapshot();
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
@@ -45,7 +53,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
-    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, artboard, &mut cmds, &mut grouped));
+    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, artboard, require_save_path, &mut cmds, &mut grouped));
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
@@ -68,6 +76,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies) = (clipboard_copied, copies);
+            s.put_gradient_marks(gradient_marks);
+            s.active_appearance_item = appearance_item;
             s.pending_paint = None;
             s.restore_concept_jobs(concept_jobs);
             return Err(e);
@@ -113,11 +123,13 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
 /// gets that artboard as its `index`. A Fit to Artwork Bounds step that still names neither gets
 /// `index` 0, the command's default. A Fit to Artwork Bounds step's journal entry records the
 /// `indices` or `index` it got.
+/// With `require_save_path`, a `document.save` step must write a file.
 /// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them.
 fn run_steps(
     s: &mut Session,
     label: &str,
     artboard: Option<u64>,
+    require_save_path: bool,
     cmds: &mut [Value],
     grouped: &mut Vec<(Vec<u64>, Option<usize>)>,
 ) -> Result<Vec<Value>> {
@@ -175,8 +187,11 @@ fn run_steps(
         // The documents with an undo group open, held so that the step's first edit in one copies it.
         let start = s.active().map(|d| d.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
-        let (v, noted) =
-            s.execute_step(&id, &params).map_err(|e| EngineError::Other(format!("batch step {} (`{id}`) failed: {e}", results.len())))?;
+        let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
+        let (v, noted) = s.execute_step(&id, &params).map_err(|e| step_error(&e.to_string()))?;
+        if require_save_path && id == "document.save" && v.get("path").is_none() && v.get("dataBase64").is_some() {
+            return Err(step_error("the document has no file of its own to save to"));
+        }
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }

@@ -42,6 +42,7 @@ pub mod repeat_grid;
 pub mod repeat_radial;
 pub mod rulerguide;
 pub mod select;
+pub mod select_by_path;
 pub mod settings;
 pub mod shape;
 pub mod shaperwidget;
@@ -55,11 +56,11 @@ pub mod trace_split;
 pub mod typewidget;
 pub mod xform;
 
+use craft_geom::{BezPath, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, NodeId, Selection, Unit};
-use vectorcraft_geom::{BezPath, Point, Rect, Vec2};
 
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
@@ -70,6 +71,7 @@ mod readout;
 
 pub use context::{GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, nudge_step, ordinary_isolation};
 pub use cursor::Cursor;
+pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use readout::Readout;
 
@@ -133,6 +135,8 @@ pub enum SurroundingUnit {
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action>;
+    /// Cmd/Ctrl was released during the current press.
+    fn pointer_cmd_released(&mut self) {}
     fn key(&mut self, _cx: &ToolContext, _key: ToolKey, _mods: Mods) -> Vec<Action> {
         vec![]
     }
@@ -379,6 +383,7 @@ pub trait Tool: Send {
 pub fn create(id: &str) -> Box<dyn Tool> {
     match id {
         "selection" => Box::new(select::SelectionTool::default()),
+        select_by_path::ID => Box::new(select_by_path::SelectByPathTool::default()),
         "directSelection" => Box::new(direct::DirectSelectionTool::new(false)),
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
         "pen" => Box::new(pen::PenTool::default()),
@@ -443,8 +448,8 @@ pub(crate) fn json_ids(ids: &[NodeId]) -> Value {
 #[cfg(test)]
 pub(crate) mod testutil {
     use super::*;
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::shapes;
 
     pub fn doc_with_rect() -> (Document, NodeId) {
         let mut d = Document::new(500.0, 500.0);
@@ -479,11 +484,34 @@ pub(crate) mod testutil {
             radii: [0.0; 4],
             kinds: Default::default(),
             radii_relative: false,
-            xf: vectorcraft_geom::Affine::translate((100.0, 100.0)),
+            xf: craft_geom::Affine::translate((100.0, 100.0)),
         };
         let mut d = Document::new(500.0, 500.0);
         let (l, id) = (d.layers[0].id, d.alloc_id());
         let mut n = Node::path(id, shape.to_path(), Appearance::default());
+        if let NodeKind::Path { live: slot, .. } = &mut n.kind {
+            *slot = Some(Box::new(shape));
+        }
+        d.insert(Some(l), 0, n).unwrap();
+        (d, id)
+    }
+
+    /// A live three-sided polygon drawn about (200, 200) with radius 60, first vertex straight up:
+    /// its vertices are at (200, 140) and (200 ± 51.96, 230), so its bounding box's centre is
+    /// (200, 185), 15 pt above the point the polygon was drawn about.
+    pub fn doc_with_live_triangle() -> (Document, NodeId) {
+        use vectorcraft_doc::{LiveShape, NodeKind};
+        let shape = LiveShape::Polygon {
+            radius: 60.0,
+            sides: 3,
+            xf: craft_geom::Affine::translate((200.0, 200.0)),
+            radii: vec![],
+            kinds: vec![],
+            radii_relative: false,
+        };
+        let mut d = Document::new(500.0, 500.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut n = Node::path(id, shape.to_path(), Appearance::default_art());
         if let NodeKind::Path { live: slot, .. } = &mut n.kind {
             *slot = Some(Box::new(shape));
         }
@@ -515,14 +543,14 @@ pub(crate) mod testutil {
     /// inside the clipping path's own shape and outside the moved region: the document, the clip
     /// group and the art.
     pub fn doc_with_moved_clip_region() -> (Document, NodeId, NodeId) {
-        fn moved(clip: &Node) -> Option<Option<(vectorcraft_geom::BezPath, vectorcraft_geom::FillRule)>> {
+        fn moved(clip: &Node) -> Option<Option<(craft_geom::BezPath, craft_geom::FillRule)>> {
             let mut moves = false;
             clip.walk(&mut |n| moves |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.move"));
             if !moves {
                 return None;
             }
             Some(vectorcraft_doc::hit::clip_regions(clip).into_iter().next().map(|(mut bp, rule)| {
-                bp.apply_affine(vectorcraft_geom::Affine::translate((100.0, 0.0)));
+                bp.apply_affine(craft_geom::Affine::translate((100.0, 0.0)));
                 (bp, rule)
             }))
         }
@@ -583,9 +611,9 @@ pub(crate) mod testutil {
         let l = d.layers[0].id;
         let id = d.alloc_id();
         let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "Path type", Default::default());
-        let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-            vectorcraft_geom::PathEl::MoveTo(Point::new(100.0, 300.0)),
-            vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(100.0, 300.0)),
+            craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
         ]));
         t.kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.2, end: None };
         d.insert(Some(l), 1, Node::new(id, vectorcraft_doc::NodeKind::Text(Box::new(t)))).unwrap();

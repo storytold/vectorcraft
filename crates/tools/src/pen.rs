@@ -31,11 +31,11 @@
 //! where the next one would go.
 //! While a drag pulls a handle out, the Info panel shows it from the anchor to the handle's end.
 
+use craft_geom::{Anchor, BezPath, Point, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{Anchor, BezPath, Point, Vec2};
 
-use crate::direct::hit_handle;
+use crate::direct::hit_handle_over;
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -115,7 +115,7 @@ pub(crate) fn active_path(cx: &ToolContext) -> Option<(NodeId, usize, Point, Poi
         _ => None,
     }?;
     let path = path_node.path_data()?;
-    let open_subs: Vec<(usize, &vectorcraft_geom::SubPath)> = path.subpaths.iter().enumerate().filter(|(_, s)| !s.closed).collect();
+    let open_subs: Vec<(usize, &craft_geom::SubPath)> = path.subpaths.iter().enumerate().filter(|(_, s)| !s.closed).collect();
     if open_subs.len() != 1 {
         return None;
     }
@@ -230,7 +230,7 @@ fn pick_endpoint(first: Option<Point>, last: Point, p: Point, tol: f64, tie: End
 fn alt_converts(cx: &ToolContext, p: Point, m: Mods) -> bool {
     let point = cx.point_tol();
     m.alt
-        && (hit_handle(cx, p, point).is_some()
+        && (hit_handle_over(cx, p, point, || shown_anchor_owners(cx)).is_some()
             || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some()
             || crate::draw2::segment_in(cx, shown_anchor_owners(cx), p, cx.pick_tol()).is_some())
 }
@@ -239,7 +239,8 @@ fn alt_converts(cx: &ToolContext, p: Point, m: Mods) -> bool {
 /// end or an anchor, the Reshape Segment cursor over a segment.
 fn alt_cursor(cx: &ToolContext, p: Point) -> Cursor {
     let point = cx.point_tol();
-    if hit_handle(cx, p, point).is_some() || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some() {
+    if hit_handle_over(cx, p, point, || shown_anchor_owners(cx)).is_some() || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some()
+    {
         Cursor::AnchorPoint
     } else {
         Cursor::ReshapeSegment
@@ -409,7 +410,7 @@ impl Tool for PenTool {
                 if let Some((id, si, ai, a)) = self.handle {
                     let mut h = ev.pos;
                     if ev.mods.shift {
-                        h = a + vectorcraft_geom::constrain_angle_from(ev.pos - a, 45.0, cx.constrain_angle);
+                        h = a + craft_geom::constrain_angle_from(ev.pos - a, 45.0, cx.constrain_angle);
                     }
                     self.vector = Some(h - a);
                     return vec![set_out_handle(id, si, ai, h)];
@@ -431,7 +432,7 @@ impl Tool for PenTool {
                 self.last = ev.pos;
                 let mut out_h = ev.pos;
                 if ev.mods.shift {
-                    out_h = a + vectorcraft_geom::constrain_angle_from(ev.pos - a, 45.0, cx.constrain_angle);
+                    out_h = a + craft_geom::constrain_angle_from(ev.pos - a, 45.0, cx.constrain_angle);
                 }
                 // A closing drag shapes the first anchor's incoming handle, which mirrors the pointer.
                 self.vector = Some(if closing { a - out_h } else { out_h - a });

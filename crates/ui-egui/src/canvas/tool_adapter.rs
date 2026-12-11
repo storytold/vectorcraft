@@ -10,9 +10,9 @@ use craft::ui::canvas::{
     Autoscroll, CanvasTool, Momentary, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey, ToolPass,
     ToolPointer,
 };
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::ViewInfo;
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey as EngineKey};
 
 use super::{Ui, VectorcraftApp};
@@ -128,7 +128,7 @@ pub(crate) fn tool_enter(app: &mut VectorcraftApp, mods: Mods, view: ViewInfo) -
     let r = app.session.tool_key(EngineKey::Enter, mods, view);
     apply_requests(app, r);
     let tool = app.session.tool_id().to_owned();
-    if open(app) == before && vectorcraft_tools::catalog::is_selection_tool(&tool) {
+    if open(app) == before && (vectorcraft_tools::catalog::is_selection_tool(&tool) || tool == vectorcraft_tools::select_by_path::ID) {
         // Nothing selected: it fails and nothing opens (the menu item is disabled then too).
         let _ = crate::toolbar::open_options(app, &tool);
     }
@@ -150,14 +150,24 @@ struct SessionTool<'a> {
     /// The canvas's context and layer: a window over the canvas (a floating document's) hides it from the pointer.
     ctx: egui::Context,
     layer: egui::LayerId,
+    /// The canvas's id, which has the keys when it has the focus.
+    canvas: egui::Id,
     /// The drag samples of this pass for a tool that takes every position the pointer passed, handed to the session
     /// together by [`Self::send_samples`].
     samples: RefCell<Vec<PointerEvent>>,
 }
 
 impl<'a> SessionTool<'a> {
-    fn new(app: &'a mut VectorcraftApp, view: ViewInfo, ui: &Ui) -> Self {
-        Self { app: RefCell::new(app), view, carrying: Cell::new(false), ctx: ui.ctx().clone(), layer: ui.layer_id(), samples: RefCell::new(vec![]) }
+    fn new(app: &'a mut VectorcraftApp, view: ViewInfo, ui: &Ui, canvas: egui::Id) -> Self {
+        Self {
+            app: RefCell::new(app),
+            view,
+            carrying: Cell::new(false),
+            ctx: ui.ctx().clone(),
+            layer: ui.layer_id(),
+            canvas,
+            samples: RefCell::new(vec![]),
+        }
     }
 
     /// Keeps `ev`, a drag or the release, for [`Self::send_samples`] when the tool takes every position the pointer
@@ -506,11 +516,7 @@ impl CanvasTool for SessionTool<'_> {
         // A lone Alt while the canvas has the keys is the tools' modifier let go without a click: the canvas takes it,
         // so it does not give the menu bar the keys and the next tool letter still chooses its tool. F10 and Alt with
         // a letter still reach the bar, and a lone Alt in a field or the bar keeps the framework's rule.
-        let canvas_has_keys = app
-            .ui_ctx
-            .as_ref()
-            .is_some_and(|ctx| !ctx.egui_wants_keyboard_input() && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx));
-        if canvas_has_keys || claim(&mut app, EngineKey::AltTap) {
+        if canvas_has_keys(&app, self.canvas) || claim(&mut app, EngineKey::AltTap) {
             claims = claims.alt_tap();
         }
         claims
@@ -531,28 +537,7 @@ impl CanvasTool for SessionTool<'_> {
                 if self.send_key(k, tool_mods(*mods, space)) || self.busy_key(k) {
                     return true;
                 }
-                // An arrow an application command is bound to runs it, as production's keymap ran it first: the
-                // canvas takes every arrow, so no shortcut runs it otherwise. One it leaves moves the selection, with
-                // Backtick held only its pattern paint. A panel's own arrows (a page preview's) are not the canvas's.
-                let chord = Chord::new(*mods, arrow);
-                let ctx = self.app().ui_ctx.clone();
-                let bound = ctx.as_ref().and_then(craft::ui::runtime::commands::keymap).and_then(|keymap| {
-                    let global = |command: &craft::keymap::CommandRef| {
-                        keymap.bindable(command).is_some_and(|def| keymap.scopes().kind(&def.scope) == craft::keymap::ScopeKind::Application)
-                    };
-                    match keymap.lookup_where(&chord, false, &craft::keymap::Active::NONE, &[], &global) {
-                        craft::keymap::Lookup::Run(command) => Some(command),
-                        // The key's own press fires the group's first tool, as here.
-                        craft::keymap::Lookup::Cycle(commands) => commands.into_iter().next(),
-                        _ => None,
-                    }
-                });
-                match ctx.zip(bound) {
-                    Some((ctx, command)) => {
-                        craft::ui::runtime::commands::fire(&ctx, command, craft::ui::runtime::commands::FireSource::Key);
-                    }
-                    None => crate::shortcuts::nudge(&mut self.app(), *direction, *mods, with.contains(&Key::Backtick)),
-                }
+                canvas_arrow(&mut self.app(), *direction, *mods, arrow, with.contains(&Key::Backtick));
                 true
             }
             ToolKey::Delete { forward, .. } => self.send_key(if *forward { EngineKey::Delete } else { EngineKey::Backspace }, held),
@@ -657,6 +642,112 @@ impl CanvasTool for SessionTool<'_> {
     }
 }
 
+/// Whether the canvas `canvas` has the keys: nothing has the focus or the canvas itself has it (after a click on it),
+/// and the menu bar is neither focused nor open.
+fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
+    app.ui_ctx.as_ref().is_some_and(|ctx| {
+        ctx.memory(|m| m.focused()).is_none_or(|id| id == canvas) && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx)
+    })
+}
+
+/// An arrow key the canvas took and the tool left. An arrow an application command is bound to runs it, as
+/// production's keymap ran it first: the canvas takes every arrow, so no shortcut runs it otherwise. One it leaves
+/// moves the selection, with Backtick held (`patterns_only`) only its pattern paint. A panel's own arrows (a page
+/// preview's) are not the canvas's.
+fn canvas_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, arrow: Key, patterns_only: bool) {
+    let chord = Chord::new(mods, arrow);
+    let ctx = app.ui_ctx.clone();
+    let bound = ctx.as_ref().and_then(craft::ui::runtime::commands::keymap).and_then(|keymap| {
+        let global = |command: &craft::keymap::CommandRef| {
+            keymap.bindable(command).is_some_and(|def| keymap.scopes().kind(&def.scope) == craft::keymap::ScopeKind::Application)
+        };
+        match keymap.lookup_where(&chord, false, &craft::keymap::Active::NONE, &[], &global) {
+            craft::keymap::Lookup::Run(command) => Some(command),
+            // The key's own press fires the group's first tool, as here.
+            craft::keymap::Lookup::Cycle(commands) => commands.into_iter().next(),
+            _ => None,
+        }
+    });
+    match ctx.zip(bound) {
+        Some((ctx, command)) => {
+            craft::ui::runtime::commands::fire(&ctx, command, craft::ui::runtime::commands::FireSource::Key);
+        }
+        None => crate::shortcuts::nudge(app, direction, mods, patterns_only),
+    }
+}
+
+/// The selected Rotate View tool: the framework's [`craft::ui::canvas::RotateViewTool`] turns the view under a drag,
+/// and Escape goes to the app, which first ends pattern editing, isolation mode or Global Edit and only then resets the
+/// view (`shortcuts::escape_ends_one_thing`). An arrow key is kept for the app, which runs it after the pass as it runs
+/// an arrow with the other tools ([`canvas_arrow`]). While the canvas has the keys (the last field), a lone Alt is the
+/// canvas's, as with the other tools, so it does not give the menu bar the keys.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RotateViewCanvasTool(craft::ui::canvas::RotateViewTool, Vec<(egui::Vec2, craft::keymap::Mods, Key, bool)>, bool);
+
+impl CanvasTool for RotateViewCanvasTool {
+    fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
+        self.0.each_pass(cx);
+    }
+
+    fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
+        self.0.press(pointer, cx)
+    }
+
+    fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        self.0.drag(pointer, cx);
+    }
+
+    fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        self.0.release(pointer, cx);
+    }
+
+    fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        self.0.hover(pointer, cx);
+    }
+
+    fn cancel(&mut self, reason: CancelReason, cx: &mut ToolContext<'_>) {
+        self.0.cancel(reason, cx);
+    }
+
+    fn claims(&self) -> ToolClaims {
+        if self.2 { self.0.claims().alt_tap() } else { self.0.claims() }
+    }
+
+    fn key(&mut self, key: &ToolKey, _cx: &mut ToolContext<'_>) -> bool {
+        let ToolKey::Nudge { direction, mods, held, .. } = key else {
+            return false;
+        };
+        let arrow = match (direction.x.abs() > direction.y.abs(), direction.x < 0.0, direction.y < 0.0) {
+            (true, true, _) => Key::Left,
+            (true, false, _) => Key::Right,
+            (false, _, true) => Key::Up,
+            (false, _, false) => Key::Down,
+        };
+        self.1.push((*direction, *mods, arrow, held.contains(&Key::Backtick)));
+        true
+    }
+
+    fn paint(&self, draw: &craft::ui::primitives::Draw<'_>, cx: &ToolContext<'_>) {
+        self.0.paint(draw, cx);
+    }
+
+    fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
+        self.0.cursor(cx)
+    }
+
+    fn autoscrolls(&self) -> bool {
+        self.0.autoscrolls()
+    }
+
+    fn view_only(&self) -> bool {
+        self.0.view_only()
+    }
+
+    fn command_form(&self) -> ToolPath {
+        self.0.command_form()
+    }
+}
+
 /// Runs the tool host on `tool` with the app's momentary set, which the app keeps across passes. A finger, once a pen
 /// has been seen, only navigates (palm rejection).
 fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn CanvasTool) -> ToolHostResponse {
@@ -713,22 +804,39 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     let mut picked = ToolHostResponse::default();
     let mut response = if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool)) {
         picked
-    } else if matches!(app.session.tool_id(), "hand" | "zoom") && app.ui.screen_mode != 3 && app.ui.rearrange_placement.is_none() {
+    } else if VIEW_TOOLS.contains(&app.session.tool_id()) && app.ui.screen_mode != 3 && app.ui.rearrange_placement.is_none() {
         let options = crate::app::view::navigation(&app.session.prefs);
-        let response = if app.session.tool_id() == "zoom" {
-            app.canvas.hand = None;
-            let mut zoom = app.canvas.zoom_tool.take().unwrap_or_else(|| craft::ui::canvas::ZoomTool::new(options));
-            zoom.options = options;
-            let response = host_run(app, ui, pass, &mut zoom);
-            app.canvas.zoom_tool = Some(zoom);
-            response
-        } else {
-            app.canvas.zoom_tool = None;
-            let mut hand = app.canvas.hand.take().unwrap_or_else(|| craft::ui::canvas::HandTool::new(options));
-            hand.options = options;
-            let response = host_run(app, ui, pass, &mut hand);
-            app.canvas.hand = Some(hand);
-            response
+        let response = match app.session.tool_id() {
+            "zoom" => {
+                app.canvas.hand = None;
+                app.canvas.rotate_view_tool = None;
+                let mut zoom = app.canvas.zoom_tool.take().unwrap_or_else(|| craft::ui::canvas::ZoomTool::new(options));
+                zoom.options = options;
+                let response = host_run(app, ui, pass, &mut zoom);
+                app.canvas.zoom_tool = Some(zoom);
+                response
+            }
+            "rotateView" => {
+                app.canvas.hand = None;
+                app.canvas.zoom_tool = None;
+                let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
+                rotate.2 = canvas_has_keys(app, pass.id);
+                let response = host_run(app, ui, pass, &mut rotate);
+                for (direction, mods, arrow, patterns_only) in std::mem::take(&mut rotate.1) {
+                    canvas_arrow(app, direction, mods, arrow, patterns_only);
+                }
+                app.canvas.rotate_view_tool = Some(rotate);
+                response
+            }
+            _ => {
+                app.canvas.zoom_tool = None;
+                app.canvas.rotate_view_tool = None;
+                let mut hand = app.canvas.hand.take().unwrap_or_else(|| craft::ui::canvas::HandTool::new(options));
+                hand.options = options;
+                let response = host_run(app, ui, pass, &mut hand);
+                app.canvas.hand = Some(hand);
+                response
+            }
         };
         if response.gesture.is_some() && !view_tool_held(app) && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()) {
             crate::shortcuts::note_tool_use(app);
@@ -737,7 +845,8 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     } else {
         app.canvas.hand = None;
         app.canvas.zoom_tool = None;
-        let mut tool = SessionTool::new(app, view_info, ui);
+        app.canvas.rotate_view_tool = None;
+        let mut tool = SessionTool::new(app, view_info, ui, pass.id);
         let response = host_run_session(&mut tool, ui, pass);
         tool.send_samples();
         drop(tool);
@@ -793,6 +902,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
 
 fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {
     let mut app = tool.app();
+    if ToolHost::in_gesture(ui.ctx(), pass.id) && cmd_released_during_press(ui, pass) {
+        app.session.pointer_cmd_released();
+    }
     // The host borrows the tool and the app both through the cell, one call at a time.
     let options = crate::app::view::navigation(&app.session.prefs);
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
@@ -802,6 +914,21 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
     tool.app().canvas.momentary = Some(momentary);
     response
+}
+
+/// Detects Cmd/Ctrl releases during the running primary press, including a release and re-press in the same pass.
+fn cmd_released_during_press(ui: &Ui, pass: &ToolPass) -> bool {
+    if pass.press.phase.button_down() && !pass.press.mods.cmd {
+        return true;
+    }
+    let platform = craft::keymap::egui::platform(ui.ctx());
+    ui.input(|input| {
+        input
+            .events
+            .iter()
+            .take_while(|event| !matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))
+            .any(|event| matches!(event, egui::Event::ModifiersChanged(mods) if !craft::keymap::Mods::from_egui(mods, platform).cmd))
+    })
 }
 
 /// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture, and the
@@ -865,12 +992,52 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
     if ev.kind == PointerKind::Down && !app.session.press_lends_tool(ev, view) {
         crate::shortcuts::note_tool_use(app);
     }
+    let before = (ev.kind == PointerKind::Down).then(|| app.session.active().map(|d| (d.uid, d.selection.objects.clone()))).flatten();
     let r = app.session.pointer(ev, view);
     sync_artboard(app);
-    if ev.kind == PointerKind::Down {
-        pressed_with(app, app.session.active_index(), ev.pos, app.session.tool_id());
+    match ev.kind {
+        PointerKind::Down => {
+            pressed_with(app, app.session.active_index(), ev.pos, app.session.tool_id());
+            app.canvas.press_selection = before.filter(|_| vectorcraft_tools::catalog::is_selection_tool(app.session.tool_id()));
+        }
+        PointerKind::Up => released_with(app),
+        _ => {}
     }
     apply_requests(app, r);
+}
+
+/// The release of a selection tool's gesture that changed the selection, a marquee from off the artboards included,
+/// makes the artboard of the selected art the active one, as a press on the art does: Copy then measures Paste in
+/// Place from the art's artboard, not the one active before (#10842). The active artboard stays when any selected
+/// object lies on it (a click on art that spans artboards keeps the one clicked); otherwise the artboard of the
+/// topmost selected object that has one becomes active. A selection cleared, unchanged, in another document, or whose
+/// art lies wholly on the pasteboard leaves the active artboard.
+fn released_with(app: &mut VectorcraftApp) {
+    let Some((uid, before)) = app.canvas.press_selection.take() else { return };
+    app.sync_views();
+    let active = app.view().map(|v| v.artboard);
+    let Some(d) = app.session.active() else { return };
+    if d.uid != uid || d.selection.objects.is_empty() || d.selection.objects == before {
+        return;
+    }
+    let symbols = d.doc.symbol_boxes();
+    let bounds: Vec<_> = d
+        .doc
+        .paint_order(d.selection.objects.iter().copied())
+        .into_iter()
+        .filter_map(|id| d.doc.node(id).and_then(|n| n.geometric_bounds_with(&symbols)))
+        .collect();
+    let lies_on_active = active.and_then(|i| d.doc.artboards.get(i)).is_some_and(|a| {
+        let r = a.rect;
+        bounds.iter().any(|b| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1)
+    });
+    if lies_on_active {
+        return;
+    }
+    let Some(board) = bounds.iter().rev().find_map(|b| d.doc.artboard_for_bounds(*b)) else { return };
+    if let Some(v) = app.view_mut() {
+        v.artboard = board;
+    }
 }
 
 /// A press at `pos` in document `index` with tool `tool` (a selection tool) inside an artboard makes it that

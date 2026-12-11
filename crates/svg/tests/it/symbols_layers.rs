@@ -7,10 +7,10 @@
 use craft_svg::tree::draw::resvg;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PatternDef, Symbol};
-use vectorcraft_geom::{Affine, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, editing, export, export_full, import};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 

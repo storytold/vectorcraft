@@ -11,10 +11,10 @@ use craft::ui::contract::{
     Common, Component, Cx, DragPreview, DropMark, DropTarget, ListDrag, MeasureCx, OsFiles, Pointer as _, Props, Role, Show as _,
 };
 use craft::ui::style::{ComponentStyle, StyleCx};
+use craft_geom::Point;
 use egui::{Pos2, Rect, Response, Ui, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::Point;
 
 use super::BodyKind;
 use super::outline::{hit_at, hit_with};

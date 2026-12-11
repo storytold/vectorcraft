@@ -11,10 +11,10 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, link_toggle};
 use craft::ui::value_drag::Slider;
+use craft_geom::shapes::CornerKind;
 use egui::{IdSalt, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind};
-use vectorcraft_geom::shapes::CornerKind;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;

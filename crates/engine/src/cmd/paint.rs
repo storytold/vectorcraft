@@ -256,6 +256,16 @@ impl Session {
         None
     }
 
+    /// The document node and optional appearance item whose paint the proxy for `stroke` shows
+    /// (`None` for the defaults, tool paint, or a symbol instance part).
+    pub fn proxy_source_id(&self, stroke: bool) -> Option<(NodeId, Option<usize>)> {
+        let st = self.active()?;
+        if st.selection.symbol_part.is_some() {
+            return None;
+        }
+        self.proxy_source(stroke).map(|(n, item)| (n.id, item))
+    }
+
     /// The opacity (0..1) of the fill that `paint.setFill {opacity}` sets (or of the stroke that
     /// `paint.setStroke {opacity}` sets): the item's, or for a gradient mesh with points picked the
     /// first picked point's. The rows the command would edit are read in order (a group without an
@@ -794,22 +804,48 @@ pub(crate) fn check_keep_model(p: &Value, cmd: &str) -> Result<()> {
     check_switches(p, &["keepModel"], cmd)
 }
 
-/// The model RGB colours given in `p` are stored in: the document's in a CMYK document (`None` in
-/// an RGB one, or with `keepModel`).
-pub(super) fn new_color_model(s: &Session, p: &Value) -> Option<vectorcraft_color::cms::Model> {
-    let mode = s.active()?.doc.color_mode;
-    (mode != vectorcraft_doc::ColorMode::Rgb && !bool_or(p, "keepModel", false)).then(|| mode.model())
+/// The model a document stores RGB colours in, with the color settings that convert them.
+#[derive(Clone)]
+pub(crate) struct StoreIn {
+    model: vectorcraft_color::cms::Model,
+    cms: std::sync::Arc<vectorcraft_color::cms::Cms>,
 }
 
-/// `c` in `model` ([`new_color_model`]) when it is an RGB color, converted through the color
-/// settings (the working spaces and their intent) as Document Color Mode converts it. Other colors
-/// are returned as given.
-pub(crate) fn stored_color(model: Option<vectorcraft_color::cms::Model>, c: Color) -> Color {
-    match (c, model) {
-        (Color::Rgb { .. }, Some(m)) => {
-            let cms = vectorcraft_color::cms::active();
-            cms.convert(&c, m, cms.settings().intent)
-        }
+impl StoreIn {
+    /// For the document `d`: its color mode's model and the working settings with its own profiles
+    /// ([`super::colormgmt::doc_cms`]). `None` in an RGB document.
+    pub(crate) fn document(d: &Document) -> Option<Self> {
+        (d.color_mode != vectorcraft_doc::ColorMode::Rgb).then(|| Self { model: d.color_mode.model(), cms: super::colormgmt::doc_cms(d) })
+    }
+
+    /// The color settings the colors convert through.
+    pub(crate) fn cms(&self) -> &std::sync::Arc<vectorcraft_color::cms::Cms> {
+        &self.cms
+    }
+}
+
+/// The color settings colors given to a command convert through: the working settings with the
+/// profiles of the document in front ([`super::colormgmt::doc_cms`]), or the active settings with
+/// no document open.
+pub(crate) fn front_cms(s: &Session) -> std::sync::Arc<vectorcraft_color::cms::Cms> {
+    s.active().map_or_else(vectorcraft_color::cms::active, |d| super::colormgmt::doc_cms(&d.doc))
+}
+
+/// What RGB colours given in `p` are stored as: the model of the document in front in a CMYK
+/// document, through that document's color settings (`None` in an RGB one, or with `keepModel`).
+pub(super) fn new_color_model(s: &Session, p: &Value) -> Option<StoreIn> {
+    if bool_or(p, "keepModel", false) {
+        return None;
+    }
+    StoreIn::document(&s.active()?.doc)
+}
+
+/// `c` in the model of `to` ([`new_color_model`]) when it is an RGB color, converted through its
+/// color settings (the working spaces with the document's own profiles, and their intent) as
+/// Document Color Mode converts it. Other colors are returned as given.
+pub(crate) fn stored_color(to: Option<&StoreIn>, c: Color) -> Color {
+    match (c, to) {
+        (Color::Rgb { .. }, Some(t)) => t.cms.convert(&c, t.model, t.cms.settings().intent),
         _ => c,
     }
 }
@@ -817,7 +853,7 @@ pub(crate) fn stored_color(model: Option<vectorcraft_color::cms::Model>, c: Colo
 /// A color given in `p` as the document stores it: an RGB color in a CMYK document (without
 /// `keepModel`) becomes CMYK through the color settings ([`stored_color`]).
 pub(crate) fn new_color(s: &Session, p: &Value, c: Color) -> Color {
-    stored_color(new_color_model(s, p), c)
+    stored_color(new_color_model(s, p).as_ref(), c)
 }
 
 /// Parse a paint from params (color / none / swatch / gradient). None = no paint keys given. A
@@ -827,7 +863,7 @@ pub(crate) fn new_color(s: &Session, p: &Value, c: Color) -> Color {
 pub(crate) fn paint_from(s: &Session, p: &Value) -> Result<Option<Paint>> {
     check_keep_model(p, "paint")?;
     let model = new_color_model(s, p);
-    let new_color = |c: Color| stored_color(model, c);
+    let new_color = |c: Color| stored_color(model.as_ref(), c);
     if switch_or(p, "none", false, "paint")? {
         return Ok(Some(Paint::None));
     }

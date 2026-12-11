@@ -1,6 +1,6 @@
+use craft_geom::{BezPath, Point};
 use egui::Color32;
 use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
-use vectorcraft_geom::{BezPath, Point};
 
 use super::VectorcraftApp;
 
@@ -127,29 +127,41 @@ fn corners(bp: &mut BezPath, q: [Point; 4]) {
     bp.close_path();
 }
 
-/// The most points ([`overlay_points`]) the selection's outlines and anchors, and the hover
-/// highlight, are drawn for: an Image Trace of a photo selects hundreds of thousands of paths at
-/// once, and selecting all of an opened PDF can select as many type objects, images and gradient
-/// mesh pieces. Their outlines would make a mesh larger than the GPU takes in one buffer (#525,
-/// #2460).
+/// The most points ([`overlay_points`]) the selection's outlines, and the hover highlight, are
+/// drawn for (its anchors have a lower limit, [`OVERLAY_MAX_EDIT_ANCHORS`]): an Image Trace of a
+/// photo selects hundreds of thousands of paths at once, and selecting all of an opened PDF can
+/// select as many type objects, images and gradient mesh pieces. Their outlines would make a mesh
+/// larger than the GPU takes in one buffer (#525, #2460).
 pub(super) const OVERLAY_MAX_ANCHORS: usize = 100_000;
+
+/// The most points ([`overlay_points`]) the selection's anchor squares and handles are drawn for. An
+/// anchor's square and handles make a mesh many times larger than its stretch of outline: with the
+/// Direct Selection tool, ungrouping all of an opened PDF selected some 50,000 anchors whose marks
+/// were larger than the GPU takes in one buffer, which closed the app (#10697).
+pub(super) const OVERLAY_MAX_EDIT_ANCHORS: usize = 20_000;
 
 /// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline ([`overlay_points`],
 /// without the members `hides` leaves out; counting stops there).
 pub(super) fn too_many_anchors<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
-    over_limit(nodes, false, hides)
+    over_limit(nodes, false, hides, OVERLAY_MAX_ANCHORS)
+}
+
+/// Whether `nodes` have more than [`OVERLAY_MAX_EDIT_ANCHORS`] points to mark with anchors
+/// ([`overlay_points`], without the members `hides` leaves out; counting stops there).
+pub(super) fn too_many_to_mark_anchors<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
+    over_limit(nodes, false, hides, OVERLAY_MAX_EDIT_ANCHORS)
 }
 
 /// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline and to cross where they
 /// are linked images or placed documents ([`linked_crosses`]), as the selection marks draw them
 /// without the members `hides` leaves out.
 pub(super) fn too_many_marks<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
-    over_limit(nodes, true, hides)
+    over_limit(nodes, true, hides, OVERLAY_MAX_ANCHORS)
 }
 
-/// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points ([`overlay_points`], with the
-/// ends of the crossing lines when `crosses`) in what [`walk_drawn`] visits; counting stops there.
-fn over_limit<'a>(nodes: impl IntoIterator<Item = &'a Node>, crosses: bool, hides: ViewHides) -> bool {
+/// Whether `nodes` have more than `limit` points ([`overlay_points`], with the ends of the
+/// crossing lines when `crosses`) in what [`walk_drawn`] visits; counting stops there.
+fn over_limit<'a>(nodes: impl IntoIterator<Item = &'a Node>, crosses: bool, hides: ViewHides, limit: usize) -> bool {
     fn over(n: &Node, left: &mut usize, crosses: bool, hides: ViewHides) -> bool {
         let ends = if crosses && is_linked(n) { 4 } else { 0 };
         match left.checked_sub(overlay_points(n) + ends) {
@@ -162,7 +174,7 @@ fn over_limit<'a>(nodes: impl IntoIterator<Item = &'a Node>, crosses: bool, hide
         }
         !matches!(n.kind, NodeKind::Envelope { .. }) && hides.children(n).any(|c| over(c, left, crosses, hides))
     }
-    let mut left = OVERLAY_MAX_ANCHORS;
+    let mut left = limit;
     nodes.into_iter().any(|n| over(n, &mut left, crosses, hides))
 }
 

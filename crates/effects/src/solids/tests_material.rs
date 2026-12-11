@@ -1,7 +1,7 @@
+use craft_geom::BezPath;
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_doc::color::BlendMode;
-use vectorcraft_geom::BezPath;
 
 use super::*;
 
@@ -80,13 +80,14 @@ fn fill_colors(n: &Node) -> Vec<[f32; 3]> {
     colors
 }
 
-/// [`fill_colors`] of [`extrude_scene`] and [`inflate_scene`] as `main` at `f1335a5f19` draws them,
-/// before the 3D effects took a material: their count, and the first, second, middle and last.
+/// [`fill_colors`] of [`extrude_scene`] and [`inflate_scene`] before the 3D effects took a material:
+/// their count, and the first, second, middle and last. The extrusion's corrected depth order
+/// puts a different existing face at the middle sample (#7023).
 const MAIN_EXTRUDE_LEN: usize = 24;
-const MAIN_EXTRUDE_COLORS: [[f32; 3]; 4] = [
+const EXTRUDE_COLORS: [[f32; 3]; 4] = [
     [0.7347116, 0.1836779, 0.09183895],
     [0.6111859, 0.15279648, 0.07639824],
-    [0.3282661, 0.08206653, 0.041033264],
+    [0.26191688, 0.06547922, 0.03273961],
     [0.4674851, 0.116871275, 0.058435638],
 ];
 const MAIN_INFLATE_LEN: usize = 93524;
@@ -146,7 +147,7 @@ fn the_default_material_draws_as_before() {
         }
     }
     for (id, params, len, expected) in
-        [(EXTRUDE, extrude_scene(), MAIN_EXTRUDE_LEN, MAIN_EXTRUDE_COLORS), (INFLATE, inflate_scene(), MAIN_INFLATE_LEN, MAIN_INFLATE_COLORS)]
+        [(EXTRUDE, extrude_scene(), MAIN_EXTRUDE_LEN, EXTRUDE_COLORS), (INFLATE, inflate_scene(), MAIN_INFLATE_LEN, MAIN_INFLATE_COLORS)]
     {
         let colors = fill_colors(&art(id, params));
         assert_eq!(colors.len(), len, "{id} fill count");
@@ -333,8 +334,8 @@ fn finite_art_colors(n: &Node, counts: &mut [usize; 2]) {
 
 #[test]
 fn issue_2126_bevel_facets_are_finite_and_continuous() {
+    use craft_geom::{Shape, kurbo::RoundedRect};
     use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
-    use vectorcraft_geom::{Shape, kurbo::RoundedRect};
 
     // #2126: a curved outline with a Classic bevel shape keeps finite colors and joined highlights.
     let path = PathData::from_bezpath(&RoundedRect::new(100.0, 100.0, 240.0, 200.0, 20.0).to_path(0.1));
@@ -374,7 +375,7 @@ fn a_shiny_material_screens_a_highlight_over_its_faces() {
 fn a_pattern_takes_no_material_highlight() {
     for id in TAKES {
         let mut n = square_node();
-        let paint = Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+        let paint = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
         n.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
         n.appearance.effects.push(crate::new_effect(id, &json!({ MATERIAL: {"roughness": 0.3, "metallic": 0.0} })).unwrap_or_else(|| panic!("{id}")));
         let art = if id == crate::REVOLVE { crate::revolve_art(&n) } else { solid_art(&n) };

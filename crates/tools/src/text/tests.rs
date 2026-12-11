@@ -141,8 +141,8 @@ fn assert_wrapped_hindi_glyphs(db: &FontDb, face: &vectorcraft_text::FontFace, l
 
 #[test]
 fn type_arrows_keep_devanagari_clusters_across_wrapped_lines() {
+    use craft_geom::{Affine, PathData};
     use vectorcraft_doc::{Composer, Justify};
-    use vectorcraft_geom::{Affine, PathData};
 
     // Use the installed-family order and unchanged Hindi input from the single-line test.
     // Shaping and wrapping capabilities vary by face; an eligibility skip is not arrow coverage.
@@ -892,9 +892,9 @@ fn doc_with_rect_and_line() -> (Document, NodeId, NodeId) {
     let (mut d, rect) = crate::testutil::doc_with_rect();
     let l = d.layers[0].id;
     let line = d.alloc_id();
-    let path = vectorcraft_geom::PathData::from_bezpath(&BezPath::from_vec(vec![
-        vectorcraft_geom::PathEl::MoveTo(Point::new(100.0, 400.0)),
-        vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 400.0)),
+    let path = craft_geom::PathData::from_bezpath(&BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(100.0, 400.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 400.0)),
     ]));
     d.insert(Some(l), 1, Node::path(line, path, vectorcraft_doc::Appearance::default_art())).unwrap();
     (d, rect, line)
@@ -1151,7 +1151,7 @@ fn spacing_arrows_follow_each_text_objects_orientation() {
             let (mut d, id, mut tool) = editing("abcd");
             let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
             t.vertical = true;
-            let path = vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1));
+            let path = craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1));
             t.kind = match kind {
                 1 => TextKind::Area { frame: path },
                 2 => TextKind::OnPath { path, start: 0.0, end: None },
@@ -1374,7 +1374,7 @@ fn a_click_in_an_area_frame_below_its_text_edits_it() {
     let l = d.layers[0].id;
     let id = d.alloc_id();
     let mut t = TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle { size: 20.0, ..Default::default() });
-    t.kind = TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
+    t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
     t.cached_bounds = Some(Rect::new(0.0, 0.0, 30.0, 24.0));
     d.insert(Some(l), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
     let (sel, p) = (Selection::default(), paint());
@@ -1544,7 +1544,7 @@ fn the_out_port_follows_the_hyphenation_exceptions() {
     let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
     t.runs = vec![TextRun::new(WORDS, CharStyle { size: 14.0, ..Default::default() })];
     t.para.hyphenate = true;
-    t.kind = TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 70.0, 170.0).to_path(0.1)) };
+    t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 70.0, 170.0).to_path(0.1)) };
     let (mut sel, p) = (Selection::default(), paint());
     sel.set([id]);
     let mut marks = PortMarks::default();
@@ -1660,7 +1660,7 @@ fn area_frames(texts: &[&str]) -> (Document, Vec<NodeId>) {
 
 /// Area type in a `w` × `h` pt frame.
 fn area_kind(w: f64, h: f64) -> TextKind {
-    TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, w, h).to_path(0.1)) }
+    TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, w, h).to_path(0.1)) }
 }
 
 fn text_mut(d: &mut Document, id: NodeId) -> &mut TextObject {

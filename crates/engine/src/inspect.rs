@@ -1,9 +1,9 @@
 //! Agent-friendly document summaries and view-models for panels.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{ArrowAlign, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, WidthProfile};
-use vectorcraft_geom::Rect;
 
 use crate::Session;
 
@@ -12,7 +12,7 @@ pub fn new_art_paint_before_preview(s: &Session) -> &vectorcraft_tools::PaintDef
     s.active().and_then(|st| st.interaction.as_ref()).map_or(&s.paint, |it| &it.paint)
 }
 
-pub(crate) fn rect_json(r: Option<vectorcraft_geom::Rect>) -> Value {
+pub(crate) fn rect_json(r: Option<craft_geom::Rect>) -> Value {
     match r {
         Some(r) => json!({ "x": r.x0, "y": r.y0, "width": r.width(), "height": r.height() }),
         None => Value::Null,

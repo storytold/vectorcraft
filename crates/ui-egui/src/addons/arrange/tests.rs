@@ -19,7 +19,7 @@ fn app() -> (VectorcraftApp, NodeId, NodeId) {
     (app, a, b)
 }
 
-fn bounds(app: &VectorcraftApp, id: NodeId) -> vectorcraft_geom::Rect {
+fn bounds(app: &VectorcraftApp, id: NodeId) -> craft_geom::Rect {
     app.session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap()
 }
 
@@ -165,7 +165,7 @@ fn real_opacity_edits_drive_validation_confirmation_and_cancel() {
 }
 
 /// The bounds of the guide paths on the top-level layer Artboard Guides, from the back.
-fn artboard_guides(app: &VectorcraftApp) -> Vec<vectorcraft_geom::Rect> {
+fn artboard_guides(app: &VectorcraftApp) -> Vec<craft_geom::Rect> {
     let d = &app.session.doc().unwrap().doc;
     let layer = d.layers.iter().find(|l| l.name.as_deref() == Some("Artboard Guides"));
     let guides = layer.and_then(|l| l.children()).into_iter().flatten();
@@ -520,7 +520,7 @@ fn real_match_keyboard_edits_preview_confirm_and_cancel() {
         host::read(&panel.app(), id, |f| (f.text("source").map(str::to_owned), f.text("size").map(str::to_owned))),
         (Some("top".into()), Some("both".into()))
     );
-    assert_eq!(bounds(&panel.app(), a), vectorcraft_geom::Rect::new(-10.0, -15.0, 30.0, 25.0));
+    assert_eq!(bounds(&panel.app(), a), craft_geom::Rect::new(-10.0, -15.0, 30.0, 25.0));
     panel.focus("Stacking Order");
     panel.key(egui::Key::Space, egui::Modifiers::NONE);
     panel.frame();
@@ -530,7 +530,7 @@ fn real_match_keyboard_edits_preview_confirm_and_cancel() {
     panel.frame();
     {
         let app = panel.app();
-        assert_eq!((bounds(&app, a), layer_order(&app), steps(&app)), (vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0), vec![a, b], before));
+        assert_eq!((bounds(&app, a), layer_order(&app), steps(&app)), (craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0), vec![a, b], before));
     }
     click(&mut panel.app(), "Match Objects…");
     panel.frame();
@@ -550,8 +550,8 @@ fn real_match_keyboard_edits_preview_confirm_and_cancel() {
     let app = panel.app();
     assert!(!app.any_dialog_open());
     // b takes a's width, its height in proportion, as one undo step.
-    assert_eq!(bounds(&app, b), vectorcraft_geom::Rect::new(110.0, 110.0, 130.0, 130.0));
-    assert_eq!(bounds(&app, a), vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0));
+    assert_eq!(bounds(&app, b), craft_geom::Rect::new(110.0, 110.0, 130.0, 130.0));
+    assert_eq!(bounds(&app, a), craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0));
     assert_eq!(steps(&app), before + 1);
 }
 
@@ -567,10 +567,7 @@ fn replace_opens_with_the_scale_strokes_preference_and_swap_runs_directly() {
     host::frame(&mut app);
     click(&mut app, "Swap Objects");
     assert!(!app.any_dialog_open());
-    assert_eq!(
-        (bounds(&app, a).center(), bounds(&app, b).center()),
-        (vectorcraft_geom::Point::new(120.0, 120.0), vectorcraft_geom::Point::new(10.0, 5.0))
-    );
+    assert_eq!((bounds(&app, a).center(), bounds(&app, b).center()), (craft_geom::Point::new(120.0, 120.0), craft_geom::Point::new(10.0, 5.0)));
 }
 
 #[test]
@@ -583,10 +580,8 @@ fn zoom_to_selection_fits_the_selection_in_the_view() {
     app.run(ZOOM, json!({})).unwrap();
     let (canvas, view) = (app.view().unwrap().rect, app.canvas_view().unwrap());
     let selected = bounds(&app, b);
-    let (min, max) = (
-        view.to_screen(vectorcraft_geom::Point::new(selected.x0, selected.y0)),
-        view.to_screen(vectorcraft_geom::Point::new(selected.x1, selected.y1)),
-    );
+    let (min, max) =
+        (view.to_screen(craft_geom::Point::new(selected.x0, selected.y0)), view.to_screen(craft_geom::Point::new(selected.x1, selected.y1)));
     assert!(canvas.contains(min) && canvas.contains(max), "the selection lies in the canvas");
     assert!((view.to_screen(selected.center()) - canvas.center()).length() < 1.0, "and is centred");
     app.run("select.none", json!({})).unwrap();
@@ -653,5 +648,5 @@ fn mark_bounds_sends_the_dialog_values_to_its_command() {
     let doc = &app.session.doc().unwrap().doc;
     let rect = doc.node(marks[1]).unwrap();
     assert_eq!((marks[0], rect.name.as_deref(), rect.appearance.stroke_width()), (a, Some("Bounds"), 3.0));
-    assert_eq!(rect.geometric_bounds().unwrap(), vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0));
+    assert_eq!(rect.geometric_bounds().unwrap(), craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0));
 }

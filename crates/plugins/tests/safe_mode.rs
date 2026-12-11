@@ -5,8 +5,8 @@
 
 use std::sync::Mutex;
 
+use craft_geom::{FillRule, PathData, Rect};
 use serde_json::json;
-use vectorcraft_geom::{FillRule, PathData, Rect};
 use vectorcraft_plugins::safe_mode::{self, Item, Source};
 use vectorcraft_plugins::{Error, Limits, Plugin, effect, registry, wat as tpl};
 

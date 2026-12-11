@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use vectorcraft_pathops::addons::pathtools as pt;
-use vectorcraft_pathops::start_nearest;
+use craft_pathops::addons::pathtools as pt;
+use craft_pathops::start_nearest;
 
 use super::common::{dist_to_polyline, ids_json, path_mut, path_of, points_param, poly_bounds, ranged, subpath_len, target_paths};
 use super::{
@@ -1102,8 +1102,7 @@ fn trim_join(d: &vectorcraft_doc::Document, ids: &[NodeId], pts: &[Point], tol: 
                     let mut rest = y.kept.clone();
                     rest.reverse();
                     let (Some(last), Some(first)) = (joined.anchors.last_mut(), rest.anchors.first()) else { continue };
-                    *last =
-                        Anchor { p: last.p, h_in: last.h_in, h_out: first.h_out + (last.p - first.p), kind: vectorcraft_geom::AnchorKind::Corner };
+                    *last = Anchor { p: last.p, h_in: last.h_in, h_out: first.h_out + (last.p - first.p), kind: craft_geom::AnchorKind::Corner };
                     joined.anchors.extend(rest.anchors.into_iter().skip(1));
                     best = Some((trimmed, TrimJoin { a: (*ida, *sa), b: (*idb, *sb), joined }));
                 }
@@ -1243,7 +1242,7 @@ pub(super) fn join_scrub(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_pathops::START_SNAP;
+    use craft_pathops::START_SNAP;
 
     use super::*;
 

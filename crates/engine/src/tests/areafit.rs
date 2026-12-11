@@ -1,9 +1,9 @@
 //! Area type fitting: Auto Size (the frame's height follows the text), Shrink Text to Fit, and
 //! overflow reporting.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{AreaFit, NodeKind, TextKind, TextObject};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -123,7 +123,7 @@ fn auto_height_follows_edits_in_the_same_undo_step() {
     let mut t = text(&s, id);
     t.area.fit = AreaFit::None;
     t.kind = TextKind::Area {
-        frame: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 200.0, grown.height() - 1.0), 0.1)),
+        frame: craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 200.0, grown.height() - 1.0), 0.1)),
     };
     assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow);
     // Character changes resize it too.
@@ -185,9 +185,7 @@ fn auto_height_in_columns_and_by_hand() {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     assert!(lay.glyphs.iter().any(|g| g.origin.x > 160.0), "text flows into the second column");
     t.area.fit = AreaFit::None;
-    t.kind = TextKind::Area {
-        frame: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 300.0, two - 1.0), 0.1)),
-    };
+    t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 300.0, two - 1.0), 0.1)) };
     assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow);
     // Dragging the bottom edge sets the height by hand: Auto Size goes off.
     let b = frame(&s, id);
@@ -405,7 +403,7 @@ fn auto_height_follows_the_leading_model_and_character_alignment() {
     let mut t = text(&s, id);
     t.area.fit = AreaFit::None;
     t.kind = TextKind::Area {
-        frame: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 200.0, mixed.height() - 1.0), 0.1)),
+        frame: craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 200.0, mixed.height() - 1.0), 0.1)),
     };
     assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow, "tight");
 }

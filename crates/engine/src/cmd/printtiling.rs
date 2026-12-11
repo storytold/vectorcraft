@@ -3,9 +3,9 @@
 //! (`print.tiling`), and where the tool put them ([`vectorcraft_pdf::TileOrigin`], saved with
 //! the print settings).
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_pdf::{TileOrigin, TilingPage};
 
 use super::fileio::pdf::pdf_error;

@@ -14,10 +14,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration};
-use vectorcraft_geom::{Affine, Point};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
 use super::{EngineError, Result, Session, bad, number_or, object_param, ok, str_param};

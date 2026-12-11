@@ -92,6 +92,12 @@
 //!   `%AI5_EndRaster`, `N`. The matrix (to ten decimals) is an art-space matrix applied to the
 //!   pixels with their rows running downwards. In a part on `%_` lines, `XI` and the samples are
 //!   not, and `%_%%EndData` ends them.
+//!   An image colorized with a spot ink or Registration is in that ink's Separation space
+//!   instead: `0 O` or `1 O` (its color's overprint), then `1 [c m y k /DeviceCMYK (name)
+//!   /Separation] XC` (`r g b /DeviceRGB` for an ink that isn't CMYK) in place of `XN`, the
+//!   samples the ink's tints (255 at 100 %, scaled by the paint's tint) and 3 for the `Xh` flag
+//!   and the number after the encoding, as in the files users sent whose samples are tints. One
+//!   colorized with another color, or linked, is written in its own gray, with a warning.
 //! - Linked images (version 7 specification §16, with the newer sections): `%AI5_BeginPlace`,
 //!   `%%FileType: 1`, `[matrix] llx lly urx ury 4 4 0` and `(path)` with `` ` ``, `%%IncludeFile:`,
 //!   the folder relative to the document's between `%AI28_BeginPlacedRelativePath` and its end,
@@ -218,8 +224,8 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::{Document, Node, Unit};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_pdf::PrivateData;
 
 use crate::ps;

@@ -437,9 +437,8 @@ fn per_fill_offset_path_renders() {
     let id = rect(&mut s, 100.0);
     run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
-    let render = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default())
-    };
+    let render =
+        |s: &Session| vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
     assert_eq!(render(&s).pixel(90, 150)[3], 0);
     run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 20}, "item": 0}));
     assert_eq!(node(&s, id).appearance.items[0].effects().len(), 1);
@@ -454,9 +453,8 @@ fn text_fill_items_composite_with_their_opacity() {
     run(&mut s, "select.set", json!({"ids": [t.0]}));
     run(&mut s, "appearance.addFill", json!({}));
     run(&mut s, "appearance.setItem", json!({"index": 0, "color": "#ff0000"}));
-    let render = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default())
-    };
+    let render =
+        |s: &Session| vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
     let opaque = render(&s);
     // A pixel the red fill covers fully (over the black character fill).
     let (x, y) = (0..400u32).flat_map(|y| (0..400u32).map(move |x| (x, y))).find(|&(x, y)| opaque.pixel(x, y) == [255, 0, 0, 255]).expect("red text");

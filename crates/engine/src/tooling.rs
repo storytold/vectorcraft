@@ -1,8 +1,8 @@
 //! Hosting the active tool: pointer/key events → actions → commands.
 
+use craft_geom::Point;
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, Selection};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
 use vectorcraft_tools::draw2::FEEDBACK;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
@@ -481,10 +481,9 @@ impl Session {
             let points = self.tool.options().get("meshPoints").cloned().unwrap_or_else(|| Value::Array(vec![]));
             lent.set_option("meshPoints", &points);
         }
-        // The Cmd/Ctrl held for the loan is not the Cmd/Ctrl that mirrors a dragged handle (#7842).
-        if id == "directSelection" {
-            lent.set_option("lentByCmd", &Value::Bool(true));
-        }
+        // The Cmd/Ctrl held for the loan is not the Cmd/Ctrl that mirrors a dragged handle (#7842),
+        // nor one pressed during the drag that suspends snapping.
+        lent.set_option("lentByCmd", &Value::Bool(true));
         self.selection_at_lend = self.active().map(|d| (d.uid, d.selection.clone()));
         self.lender = Some(std::mem::replace(&mut self.tool, lent));
         let cmd = follow_up && ev.mods.cmd;
@@ -1472,6 +1471,13 @@ impl Session {
         self.pointer_held
     }
 
+    /// Records the Cmd/Ctrl release during a held pointer gesture without moving the tool.
+    pub fn pointer_cmd_released(&mut self) {
+        if self.pointer_held {
+            self.tool.pointer_cmd_released();
+        }
+    }
+
     /// What the Info panel shows for the active tool as it is now
     /// ([`vectorcraft_tools::Tool::readout`]), in the view of the last pointer event.
     pub fn tool_readout(&mut self) -> Option<vectorcraft_tools::Readout> {
@@ -1554,7 +1560,7 @@ impl Session {
 
     /// The point a path the active tool is drawing goes on from, and the direction the path
     /// arrives there in (see `Tool::drawing_end`).
-    pub fn tool_drawing_end(&mut self, view: ViewInfo) -> Option<(Point, Option<vectorcraft_geom::Vec2>)> {
+    pub fn tool_drawing_end(&mut self, view: ViewInfo) -> Option<(Point, Option<craft_geom::Vec2>)> {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
     }
 
@@ -2012,10 +2018,13 @@ impl Session {
                 Action::Begin(label) => {
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
+                    // Beginning settles typing in progress and opens a new interaction, even when the
+                    // typing left the document as it was.
+                    let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
                     self.begin_interaction(&label)?;
                     if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
                         it.tool_joined = true;
-                        if open != Some(std::sync::Arc::as_ptr(&it.doc)) {
+                        if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
                             it.tool = true;
                         }
                     }
@@ -2071,14 +2080,22 @@ impl Session {
                 Action::Exec(cmd, p) if cmd == "file.place" && self.place_cursor_requests => ui.push(UiRequest::Place(p)),
                 // The place cursor's file, read within the roots of whoever loaded the cursor.
                 Action::Exec(cmd, mut p) if cmd == "file.place" => {
+                    crate::cmd::place::hpgl_cursor_click_at_full_size(&mut p);
                     if let Some(params) = p.as_object_mut() {
-                        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK] {
+                        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
                             params.remove(key);
                         }
                     }
                     let roots = self.place_queue_roots.clone();
-                    if let Some(w) = crate::file_access::confine(roots.as_ref(), || self.execute(&cmd, &p))?.get("warning").and_then(Value::as_str) {
-                        ui.push(UiRequest::Status(w.to_string()));
+                    let result = crate::file_access::confine(roots.as_ref(), || self.execute(&cmd, &p))?;
+                    let mut warnings: Vec<_> = result.get("warning").and_then(Value::as_str).into_iter().collect();
+                    for warning in result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        if !warnings.contains(&warning) {
+                            warnings.push(warning);
+                        }
+                    }
+                    if !warnings.is_empty() {
+                        ui.push(UiRequest::Status(warnings.join("; ")));
                     }
                 }
                 Action::Exec(cmd, p) => {
@@ -2215,6 +2232,6 @@ fn outlines_for_selection(doc: &vectorcraft_doc::Document, selection: &Selection
     let objects = if named.is_empty() { &selection.objects } else { &named };
     let nodes = objects.iter().filter_map(|&id| doc.node(id));
     let outlines = vectorcraft_render::drawn_outlines(doc, nodes, FEEDBACK_MAX_POINTS)
-        .unwrap_or_else(|| doc.bounds_of(objects, true).map(|b| vectorcraft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect());
+        .unwrap_or_else(|| doc.bounds_of(objects, true).map(|b| craft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect());
     outlines.into_iter().map(|path| Overlay::Path { path, color: FEEDBACK, width: 1.0, dashed: false }).collect()
 }

@@ -44,7 +44,7 @@ const HORIZONTAL_GUIDE_ICON: &str = "dc-guide-horizontal";
 const VERTICAL_GUIDE_ICON: &str = "dc-guide-vertical";
 
 /// Whether Identify Objects By is XML ID.
-fn by_xml_id(app: &VectorcraftApp) -> bool {
+pub(crate) fn by_xml_id(app: &VectorcraftApp) -> bool {
     app.session.prefs.identify_objects_by == "xmlId"
 }
 
@@ -145,6 +145,90 @@ fn kind_of(n: &Node) -> LayerKind {
         NodeKind::Image(_) => LayerKind::Image,
         _ => LayerKind::Object,
     }
+}
+
+/// Whether `n` has an effect, shown or hidden, on the object itself or on one of its fills or strokes.
+fn has_effects(n: &Node) -> bool {
+    !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty())
+}
+
+/// Whether `n` is placed linked: a placed document, or an image with a link.
+fn linked(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::PlacedDocument(_) => true,
+        NodeKind::Image(im) => im.link.is_some(),
+        _ => false,
+    }
+}
+
+/// What the row of `n` shows of `n` itself, besides its thumbnail and the selection: what [`LayerRows::node_info`] and
+/// the row's cells read from it.
+#[derive(PartialEq)]
+struct RowLook {
+    name: String,
+    kind: LayerKind,
+    visible: bool,
+    locked: bool,
+    /// A layer's color, Template, Print, Preview and clipping mask.
+    layer: Option<([u8; 3], bool, bool, bool, bool)>,
+    /// Whether a ruler guide is vertical, which names its row and picks its glyph.
+    vertical_guide: Option<bool>,
+    /// Whether the object is a blend, whose rows end with its spine's.
+    blend: bool,
+    clips: bool,
+    masked: bool,
+    effects: bool,
+    linked: bool,
+    styled: bool,
+}
+
+impl RowLook {
+    fn of(n: &Node, xml_id: bool, lang: crate::i18n::Lang) -> Self {
+        let layer = match &n.kind {
+            NodeKind::Layer { color, template, printable, preview, clip, .. } => Some((color.rgb(), *template, *printable, *preview, *clip)),
+            _ => None,
+        };
+        RowLook {
+            name: listed_name(n, xml_id, lang),
+            kind: kind_of(n),
+            visible: n.visible,
+            locked: n.locked,
+            layer,
+            vertical_guide: match n.kind {
+                NodeKind::RulerGuide { vertical, .. } => Some(vertical),
+                _ => None,
+            },
+            blend: matches!(n.kind, NodeKind::Blend { .. }),
+            clips: n.clips(),
+            masked: n.extras().mask.is_some(),
+            effects: has_effects(n),
+            linked: linked(n),
+            styled: super::rows::has_styled_target(n),
+        }
+    }
+}
+
+/// Whether the Layers panel lists other rows for document `b` than for document `a`, or shows a row differently, with
+/// Identify Objects By read as `xml_id` and names in `lang`: the tree's objects in order, what [`RowLook`] reads of
+/// each, and the opacity mask being edited. Thumbnails are not compared. An object both documents hold in the same
+/// `Arc` is not read, so for a drag that moves one object only that object and the objects holding it are compared.
+pub(crate) fn rows_differ(a: &Document, b: &Document, xml_id: bool, lang: crate::i18n::Lang) -> bool {
+    a.mask_edit != b.mask_edit || children_differ(&a.layers, &b.layers, xml_id, lang)
+}
+
+/// [`rows_differ`] for the objects `a` and `b` hold.
+fn children_differ(a: &[Arc<Node>], b: &[Arc<Node>], xml_id: bool, lang: crate::i18n::Lang) -> bool {
+    a.len() != b.len()
+        || a.iter().zip(b).any(|(x, y)| {
+            !Arc::ptr_eq(x, y)
+                && (x.id != y.id
+                    || RowLook::of(x, xml_id, lang) != RowLook::of(y, xml_id, lang)
+                    || match (x.children(), y.children()) {
+                        (Some(x), Some(y)) => children_differ(x, y, xml_id, lang),
+                        (None, None) => false,
+                        _ => true,
+                    })
+        })
 }
 
 /// A row of the Layers panel.
@@ -367,12 +451,14 @@ impl LayerRows {
     }
 
     /// Whether rows `moving` (objects only when `objects`) may land inside `group`: never into one of
-    /// them or a row inside it, in isolation mode only inside the isolated art, and only where the
-    /// group takes them ([`super::rows::takes`]).
+    /// them or a row inside it, never into a locked layer or group or one inside a locked layer
+    /// (`layer.move` refuses it), in isolation mode only inside the isolated art, and only where
+    /// the group takes them ([`super::rows::takes`]).
     pub(super) fn lands_in(&self, group: NodeId, moving: &[NodeId], objects: bool) -> bool {
         let Some(g) = self.doc.node(group) else { return false };
         let around = self.doc.ancestry(group).unwrap_or_default();
         !moving.iter().any(|m| around.contains(m))
+            && !vectorcraft_engine::cmd::locked_within(&self.doc, group)
             && self.root.is_none_or(|r| around.contains(&r))
             && super::rows::takes(g, objects, moving, &self.doc)
     }
@@ -436,14 +522,8 @@ impl LayerRows {
             LabelUnderline::None
         };
         info.thumbnail = self.opts.thumb(n);
-        // An effect, shown or hidden, on the object itself or on one of its fills or strokes.
-        info.has_effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
-        let linked = match &n.kind {
-            NodeKind::PlacedDocument(_) => true,
-            NodeKind::Image(im) => im.link.is_some(),
-            _ => false,
-        };
-        info.smart = linked.then_some(SmartSource::Linked);
+        info.has_effects = has_effects(n);
+        info.smart = linked(n).then_some(SmartSource::Linked);
         info
     }
 

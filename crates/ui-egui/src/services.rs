@@ -60,7 +60,7 @@ pub struct Services {
     /// line, a few times a second.
     pub clipboard_probe: Option<Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>>,
     /// The pen the host reads itself (tablet APIs the window system doesn't route): the same
-    /// handle the host installs for the framework's pointer feed.
+    /// handle the host installs for the framework's pointer feed ([`crate::stylus::share_pen`]).
     pub pen: Option<PenSource>,
     /// Told whether the active tool reads an airbrush pen's finger wheel (Windows: the host opens
     /// the tablet driver's Wintab context only while it does). Without it nothing is told.

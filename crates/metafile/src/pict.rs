@@ -16,11 +16,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData};
 use craft_metafile::write::{Image, PICT_MAX_POLY_POINTS as MAX_POLY_POINTS, PictWriter};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::StrokeLayer;
-use vectorcraft_geom::{FillRule, PathData};
 
 use crate::scene::{Op, Pen};
 
@@ -146,13 +146,13 @@ impl Writer {
             path.clone()
         } else {
             let cut = PathData::from_bezpath(&self.cut.to_path(0.1));
-            match vectorcraft_pathops::try_boolean(
+            match craft_pathops::try_boolean(
                 &PathData::from_bezpath(path),
                 rule,
                 &cut,
                 FillRule::NonZero,
-                vectorcraft_pathops::BoolOp::Intersect,
-                vectorcraft_pathops::DEFAULT_PRECISION,
+                craft_pathops::BoolOp::Intersect,
+                craft_pathops::DEFAULT_PRECISION,
             ) {
                 Ok(p) => p.to_bezpath(),
                 // Too complex to resolve: written as it is, filled even-odd, its coordinates kept
@@ -200,7 +200,7 @@ impl Writer {
             cur.clear();
         };
         let dev = self.to_dev * path.clone();
-        vectorcraft_geom::flatten(dev.iter(), flatness, |el| match el {
+        craft_geom::flatten(dev.iter(), flatness, |el| match el {
             PathEl::MoveTo(p) => {
                 done(&mut cur);
                 cur.push([i16_of(p.x), i16_of(p.y)]);
@@ -233,7 +233,7 @@ impl Writer {
             }
             flatness *= 4.0;
             coarsened = false;
-            figs = vectorcraft_geom::bez::subpaths(path)
+            figs = craft_geom::bez::subpaths(path)
                 .into_iter()
                 .flat_map(|(range, _)| {
                     let subpath = BezPath::from_vec(path.elements()[range].to_vec());

@@ -295,8 +295,8 @@ mod tests {
     /// allowance is a limit error, not an input that is cut short or built whole first.
     #[test]
     fn a_panel_input_holds_the_selection_within_its_allowance() {
+        use craft_geom::{PathData, Point, SubPath};
         use vectorcraft_doc::{Appearance, Document, Node};
-        use vectorcraft_geom::{PathData, Point, SubPath};
         let mut d = Document::new(200.0, 200.0);
         let layer = d.layers[0].id;
         let ids: Vec<_> = (0..20)

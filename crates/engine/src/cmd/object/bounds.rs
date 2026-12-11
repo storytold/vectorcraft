@@ -167,7 +167,7 @@ fn snapped_box(
     refresh_pixel_aligned(d, &mut after);
     at.iter()
         .filter_map(|q| after.node_at(q))
-        .fold(None, |acc, n| vectorcraft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, n, to_local, s.bounds_measure())))
+        .fold(None, |acc, n| craft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, n, to_local, s.bounds_measure())))
 }
 
 /// [`bounds_transform`] for the width and height `size` in place of those `p` asks for.
@@ -208,7 +208,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let margins = |b: Rect| [g.x0 - b.x0, g.y0 - b.y0, b.x1 - g.x1, b.y1 - g.y1];
     let (m, all) = (margins(vs), margins(v));
     let fixed = [all[0] - m[0], all[1] - m[1], all[2] - m[2], all[3] - m[3]];
-    let rp = vectorcraft_geom::reference_point(v, refi);
+    let rp = craft_geom::reference_point(v, refi);
     let (w, h) = size.map_or_else(|| wanted_size(p, v), |[w, h]| (w, h));
     // The geometric scale that gives the visual size: margins grow by the strokes' scale `f`. It is
     // exact for proportional scales of one path; [`Spans::refit`] checks it, and solves for the
@@ -234,8 +234,8 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     // Move the new visual box's reference point to x, y (default: where it was): the geometric
     // box's reference point moves with the art, the margin from it to `vs`'s by `f`, and the
     // margin from that one to the visual box's stays.
-    let gp = vectorcraft_geom::reference_point(g, refi);
-    let sp = vectorcraft_geom::reference_point(vs, refi);
+    let gp = craft_geom::reference_point(g, refi);
+    let sp = craft_geom::reference_point(vs, refi);
     let new_rp = scale * gp + (sp - gp) * f(sx, sy) + (rp - sp);
     // x, y place the reference point on the page.
     let page = frame.to_doc() * rp;
@@ -273,7 +273,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
             ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
                 let mut n = n.clone();
                 n.transform(xf, sc);
-                vectorcraft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, &n, to_local, how))
+                craft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, &n, to_local, how))
             })
         };
         // The scales above keep the effects' reach as a margin that stays, and give 0 for a size
@@ -363,7 +363,7 @@ pub(crate) fn refit_drawn(
         }
     }
     let (sx, sy, b) = best;
-    Some((sx, sy, vectorcraft_geom::reference_point(b, refi)))
+    Some((sx, sy, craft_geom::reference_point(b, refi)))
 }
 
 /// The `width` and `height` `object.setBounds` asks for a box now `b`: the one not given stays, or
@@ -391,7 +391,7 @@ fn given(p: &Value, key: &str) -> bool {
 /// the anchors, their handles with them, and those objects move or scale.
 fn set_anchor_bounds(s: &mut Session, p: &Value, ids: Vec<NodeId>, b: Rect) -> Result<Value> {
     let refi = reference_index(p)?;
-    let rp = vectorcraft_geom::reference_point(b, refi);
+    let rp = craft_geom::reference_point(b, refi);
     let (w, h) = wanted_size(p, b);
     // A single anchor, or anchors in a line, have no size to scale on that side.
     let ratio = |size: f64, now: f64| if now > 1e-9 { size / now } else { 1.0 };
@@ -416,7 +416,7 @@ fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Option<Rect
     let to_local = frame.to_doc().inverse();
     ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
         let b = if frame.angle == 0.0 { n.visual_bounds_with(&symbols) } else { n.bounds_in(&symbols, to_local, true) };
-        vectorcraft_geom::union_opt(acc, b)
+        craft_geom::union_opt(acc, b)
     })
 }
 

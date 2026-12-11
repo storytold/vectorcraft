@@ -4,10 +4,10 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, ParamCurve, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, LiveCorners, LiveShape, NodeKind};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{Affine, ParamCurve, Point};
 
 use crate::*;
 
@@ -339,7 +339,7 @@ fn star(s: &mut Session) -> NodeId {
     NodeId(s.execute("shape.star", &json!({"cx": 200, "cy": 200, "radius1": 60, "radius2": 30})).unwrap()["id"].as_u64().unwrap())
 }
 
-fn node_path(s: &Session, id: NodeId) -> (vectorcraft_geom::PathData, Option<LiveShape>) {
+fn node_path(s: &Session, id: NodeId) -> (craft_geom::PathData, Option<LiveShape>) {
     let NodeKind::Path { path, live, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not a path") };
     (path.clone(), live.as_deref().cloned())
 }
@@ -791,7 +791,7 @@ fn a_rectangle_and_an_ellipse_take_their_angle() {
     let angle = |s: &Session, id: NodeId| live(s, id).0.shape_angle().unwrap();
     // The ellipse's center: the middle of its untransformed box, wherever its pie leaves the path.
     let ellipse_center = |s: &Session| match live(s, ellipse).0 {
-        LiveShape::Ellipse { w, h, xf, .. } => xf * vectorcraft_geom::Point::new(w / 2.0, h / 2.0),
+        LiveShape::Ellipse { w, h, xf, .. } => xf * craft_geom::Point::new(w / 2.0, h / 2.0),
         l => panic!("{l:?}"),
     };
     let center = ellipse_center(&s);
@@ -1385,7 +1385,7 @@ fn moving_an_anchor_of_a_distorted_rectangle_edits_the_drawn_path() {
                 *path = expected.clone();
                 *slot = Some(Box::new(live));
             }
-            let delta = vectorcraft_geom::Vec2::new(-20.0, 5.0);
+            let delta = craft_geom::Vec2::new(-20.0, 5.0);
             let a = expected.anchor_mut(0, 0).unwrap();
             *a = a.transform(Affine::translate(delta));
             let target = a.p;
@@ -1413,7 +1413,7 @@ fn a_recut_remaps_the_whole_anchor_selection() {
             let lc = LiveCorners::of(n).unwrap();
             let selected: BTreeSet<_> = [0, 2].into_iter().map(|k| *lc.anchors_of(&BTreeSet::from([k])).first().unwrap()).collect();
             let moved = *lc.anchors_of(&BTreeSet::from([0])).first().unwrap();
-            let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + vectorcraft_geom::Vec2::new(50.0, 30.0);
+            let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + craft_geom::Vec2::new(50.0, 30.0);
             (selected, moved, target, lc.sources().to_vec())
         };
         s.doc_mut().unwrap().selection.anchors.insert(id, selected);
@@ -1443,7 +1443,7 @@ fn a_recut_clears_segments_even_when_selected_anchor_indices_stay_the_same() {
         let lc = LiveCorners::of(n).unwrap();
         let selected = lc.anchors_of(&BTreeSet::from([1]));
         let moved = *lc.anchors_of(&BTreeSet::from([2])).first().unwrap();
-        let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + vectorcraft_geom::Vec2::new(-50.0, -30.0);
+        let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + craft_geom::Vec2::new(-50.0, -30.0);
         (selected, moved, target, lc.sources().to_vec())
     };
     s.doc_mut().unwrap().selection.anchors.insert(id, selected.clone());
@@ -1466,7 +1466,7 @@ fn an_unchanged_corner_layout_keeps_the_selection() {
         let before = s.doc().unwrap().selection.clone();
         let n = s.doc().unwrap().doc.node(id).unwrap();
         let sources = LiveCorners::of(n).unwrap().sources().to_vec();
-        let target = n.path_data().unwrap().subpaths[0].anchors[4].p + vectorcraft_geom::Vec2::new(-20.0, 0.0);
+        let target = n.path_data().unwrap().subpaths[0].anchors[4].p + craft_geom::Vec2::new(-20.0, 0.0);
         let params = if command == "path.moveAnchor" {
             json!({"id": id.0, "anchor": 4, "x": target.x, "y": target.y})
         } else {
@@ -1489,7 +1489,7 @@ fn a_recut_keeps_the_key_anchor_on_its_corner() {
             // The top right corner moves to the middle of the rectangle.
             let moved = *lc.anchors_of(&BTreeSet::from([1])).first().unwrap();
             let key = *lc.anchors_of(&BTreeSet::from([3])).first().unwrap();
-            let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + vectorcraft_geom::Vec2::new(-50.0, 30.0);
+            let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + craft_geom::Vec2::new(-50.0, 30.0);
             (BTreeSet::from([moved, key]), moved, key, target, lc.sources().to_vec())
         };
         let sel = &mut s.doc_mut().unwrap().selection;

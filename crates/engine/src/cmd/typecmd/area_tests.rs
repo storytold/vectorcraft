@@ -2935,7 +2935,7 @@ fn set_path_handle_reshapes_type_on_a_path() {
         NodeKind::Text(t) => *t.type_path().unwrap().subpaths[0].anchors.first().unwrap(),
         _ => panic!("not text"),
     };
-    let smooth = first(&s).kind == vectorcraft_geom::AnchorKind::Smooth;
+    let smooth = first(&s).kind == craft_geom::AnchorKind::Smooth;
     s.execute("text.setPathHandle", &json!({"id": id.0, "anchor": 0, "which": "out", "x": 100, "y": 250})).unwrap();
     let a = first(&s);
     assert!((a.h_out.x - 100.0).abs() < 1e-6 && (a.h_out.y - 250.0).abs() < 1e-6, "{a:?}");
@@ -2945,7 +2945,7 @@ fn set_path_handle_reshapes_type_on_a_path() {
     s.execute("text.setPathHandle", &json!({"id": id.0, "anchor": 0, "which": "in", "x": 60, "y": 300, "independent": true})).unwrap();
     let b = first(&s);
     assert_eq!(b.h_out, a.h_out, "independent: the other handle stays");
-    assert_eq!(b.kind, vectorcraft_geom::AnchorKind::Corner);
+    assert_eq!(b.kind, craft_geom::AnchorKind::Corner);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(first(&s), a, "one undo step each");
     assert!(s.execute("text.setPathHandle", &json!({"id": id.0, "anchor": 9, "which": "out", "x": 0, "y": 0})).is_err(), "no such anchor");

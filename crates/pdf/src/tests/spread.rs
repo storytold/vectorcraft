@@ -3,9 +3,9 @@
 //! shape needs (axial and radial shadings, which PDF/A allows); a conic's sweep shading runs over
 //! one run and repeats or reflects it. Read back, each draws as the canvas draws the gradient.
 
+use craft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Document, Node};
-use vectorcraft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_testkit::raster::render_artboard;
 
 use crate::*;

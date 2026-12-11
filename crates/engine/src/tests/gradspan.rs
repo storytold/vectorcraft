@@ -1,9 +1,9 @@
 //! `paint.setFill` / `paint.setStroke` `span: "selection"`: one gradient placed on the union of
 //! the targets' bounds, so the ramp runs across them (#2127).
 
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_color::{GradientPaint, Paint};
-use vectorcraft_geom::{Affine, Point};
 
 use crate::*;
 

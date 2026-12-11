@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Name, Object, Stream};
+use craft_geom::Affine;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::Affine;
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use crate::*;
@@ -291,7 +291,7 @@ fn a_colorized_warped_image_is_written_once_for_all_its_pieces() {
         let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
         n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
         // 0.5 to 1.5 times as wide from left to right.
-        let stretch = |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(p.x * (0.5 + p.x / 144.0), p.y);
+        let stretch = |p: craft_geom::Point| craft_geom::Point::new(p.x * (0.5 + p.x / 144.0), p.y);
         let warped = vectorcraft_doc::live::mesh_warp_image(&n, &im, &stretch, 4, false, false);
         d.insert(d.default_layer(), 0, warped).unwrap();
         let settings: PdfSettings = serde_json::from_value(serde_json::json!({ "compression": compression })).unwrap();
@@ -372,6 +372,47 @@ fn separations_hide_an_overprinting_image_on_plates_without_its_ink() {
     for p in &job.plates {
         let image = &p.layers[0].children().unwrap()[0];
         assert!(image.visible && !image.extras().colorize_overprint, "{:?}", image.extras());
+    }
+}
+
+/// On printed separations an overprinting colorized image with a visible Convert to Shape stroke
+/// that knocks out knocks out on every plate, as it does before that stroke becomes a path of its
+/// own: it is drawn on the plates its color puts no ink on. With an overprinting stroke it is
+/// still hidden there, and with an overprinting white stroke that Discard White Overprint knocks
+/// out it is drawn on every plate.
+#[test]
+fn separations_keep_a_shape_row_knockout_of_an_overprinting_image() {
+    fn image(n: &Node) -> Option<&Node> {
+        match &n.kind {
+            NodeKind::Image(_) => Some(n),
+            _ => n.children()?.iter().find_map(|c| image(c)),
+        }
+    }
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let shown = |overprint: bool, white: bool, postscript: bool| {
+        let mut d = doc(ColorMode::Cmyk, Some(spot.clone()));
+        d.setup.discard_white_overprint = white;
+        let id = d.layers[0].children().unwrap()[0].id;
+        let n = d.node_mut(id).unwrap();
+        n.extras_mut().colorize_overprint = true;
+        let color = if white { Color::cmyk(0.0, 0.0, 0.0, 0.0) } else { Color::cmyk(1.0, 0.0, 0.0, 0.0) };
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(color), 0.25);
+        stroke.overprint = overprint;
+        stroke.effects.push(vectorcraft_doc::Effect { id: "convertToShape.rectangle".into(), params: serde_json::json!({}), visible: true });
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations"}})).unwrap();
+        let names: Vec<String> = print_inks(&d, &settings).0.into_iter().map(|i| i.name).collect();
+        let job = plan(&d, &PrintOptions { settings, postscript, ..Default::default() }).unwrap();
+        names.into_iter().zip(&job.plates).map(|(name, p)| (name, image(&p.layers[0]).expect("the image").visible)).collect::<Vec<_>>()
+    };
+    for postscript in [true, false] {
+        for (overprint, white) in [(false, false), (true, true)] {
+            let knocking = shown(overprint, white, postscript);
+            assert!(knocking.len() > 1 && knocking.iter().all(|(_, v)| *v), "postscript {postscript}, white {white}: {knocking:?}");
+        }
+        for (name, visible) in shown(true, false, postscript) {
+            assert_eq!(visible, name == "Ink", "postscript {postscript}: {name}");
+        }
     }
 }
 

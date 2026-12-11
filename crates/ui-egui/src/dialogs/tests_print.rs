@@ -183,6 +183,29 @@ fn the_print_dialog_is_titled_print_and_the_preset_editor_keeps_its_title() {
 }
 
 #[test]
+fn print_lengths_show_and_take_the_documents_general_unit() {
+    let (mut app, _) = app();
+    app.run("document.setUnits", json!({"units": "mm"})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("custom"));
+    // A4's width, and 10 mm, both stored in points.
+    set(&mut app, "width", json!(595.2756));
+    set(&mut app, "placement.x", json!(28.346457));
+    let texts = window_texts(&mut app);
+    let shows = |text: &str| texts.iter().any(|(t, _)| t == text);
+    assert!(shows("210 mm"), "Width shows in millimeters: {texts:?}");
+    assert!(shows("10 mm"), "the placement X shows in millimeters: {texts:?}");
+    assert!(!shows("595.28 pt"), "Width is not shown in points: {texts:?}");
+    // A number typed into Width is read in millimeters and stored in points.
+    press_control(&mut app, json!({"name": "Width", "index": 0}));
+    call(&mut app, "ui.text", json!({"text": "100"}));
+    call(&mut app, "ui.key", json!({"key": "Tab"}));
+    let width = fields(&app)["width"].as_f64().unwrap();
+    assert!((width - 100.0 * 72.0 / 25.4).abs() < 1e-6, "100 mm is stored as {width} pt");
+}
+
+#[test]
 fn print_sends_every_page_to_the_chosen_printer_and_keeps_the_settings() {
     let (mut app, jobs) = app();
     app.run("file.print", json!({})).unwrap();
@@ -243,6 +266,48 @@ fn done_keeps_the_settings_without_printing_and_bad_settings_keep_the_dialog() {
         (json!("Proofer"), json!(true), json!(true))
     );
     assert!(!crate::menus::enabled(&app, "print.printerSetup"), "the mock has no settings to open");
+}
+
+#[test]
+fn a_document_never_set_up_opens_print_on_the_paper_kept_last() {
+    let (mut app, _) = app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    // 100 × 150 mm, and a copy count, which stays with the document.
+    set(&mut app, "media", json!("custom"));
+    set(&mut app, "width", json!(283.4646));
+    set(&mut app, "height", json!(425.1969));
+    set(&mut app, "copies", json!(3));
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    let kept = app.session.prefs.last_print_paper.clone();
+    // Asking for the settings keeps nothing.
+    app.session.prefs.last_print_paper.clear();
+    app.run("print.setup", json!({})).unwrap();
+    assert!(app.session.prefs.last_print_paper.is_empty());
+    app.session.prefs.last_print_paper = kept.clone();
+
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    assert!(app.session.active().unwrap().doc.print_setup.is_none());
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "custom", "the custom paper comes back: {f}");
+    let near = |k: &str, pt: f64| f[k].as_f64().is_some_and(|v| (v - pt).abs() < 1e-3);
+    assert!(near("width", 283.4646) && near("height", 425.1969), "{f}");
+    assert_eq!(f["copies"], 1, "only the paper is carried to another document");
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert_eq!(app.session.prefs.last_print_paper, kept, "the same paper is kept");
+
+    // A kept paper that no longer reads (narrower than 72 pt) leaves the defaults.
+    app.session.prefs.last_print_paper.insert("width".into(), json!(5.0));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    let default = serde_json::to_value(vectorcraft_pdf::PrintSettings::default()).unwrap();
+    assert_eq!(fields(&app)["media"], default["media"]);
 }
 
 #[test]

@@ -5,7 +5,7 @@ use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer};
 /// How many lines a fill of `path` takes once flattened at `tol`.
 fn lines_at(path: &BezPath, tol: f64) -> usize {
     let mut n = 0;
-    vectorcraft_geom::flatten(path.iter(), tol, |el| n += usize::from(matches!(el, kurbo::PathEl::LineTo(_) | kurbo::PathEl::ClosePath)));
+    craft_geom::flatten(path.iter(), tol, |el| n += usize::from(matches!(el, kurbo::PathEl::LineTo(_) | kurbo::PathEl::ClosePath)));
     n
 }
 
@@ -138,7 +138,7 @@ fn thin_strokes_drawn_as_lines_keep_both_turns_of_a_curve() {
 fn close_smooth_anchors(gap: f64, handle: f64, zoom: f64) -> (BezPath, Vec<kurbo::Point>) {
     let path = close_smooth_path(gap, handle, zoom);
     let mut line = Vec::new();
-    vectorcraft_geom::flatten(path.iter(), 1e-3, |el| {
+    craft_geom::flatten(path.iter(), 1e-3, |el| {
         if let kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) = el {
             line.push(p);
         }
@@ -154,7 +154,7 @@ fn from_curve(path: &BezPath, q: kurbo::Point) -> f64 {
 
 /// The path of [`close_smooth_anchors`].
 fn close_smooth_path(gap: f64, handle: f64, zoom: f64) -> BezPath {
-    use vectorcraft_geom::path::{Anchor, AnchorKind, PathData, SubPath};
+    use craft_geom::path::{Anchor, AnchorKind, PathData, SubPath};
     let dir = kurbo::Vec2::new(0.8, 0.6);
     let mut anchors = vec![
         Anchor::corner(kurbo::Point::new(0.0, 0.0)),
@@ -240,7 +240,7 @@ fn thin_strokes_along_long_handles_cover_the_curve_outline() {
         let o = raster_stroke_outline(&path, &st, w, tol);
         let fine = (tol / 8.0).min(w / 32.0);
         let mut want = BezPath::new();
-        vectorcraft_geom::flatten(crate::effects::stroke::line_outline(&path, &st, w, fine).iter(), fine, |el| want.push(el));
+        craft_geom::flatten(crate::effects::stroke::line_outline(&path, &st, w, fine).iter(), fine, |el| want.push(el));
         let bb = want.bounding_box().inflate(w, w);
         for i in 0..90 {
             for j in 0..90 {
@@ -289,7 +289,7 @@ fn fractional_curved_strokes_retain_coverage_between_notches() {
             let mut previous = 0.0;
             path.move_to((950.0, 500.0));
             let mut arcs = Vec::new();
-            let point = |r: f64, a: f64| vectorcraft_geom::Point::new(500.0 + r * a.cos(), 500.0 + r * a.sin());
+            let point = |r: f64, a: f64| craft_geom::Point::new(500.0 + r * a.cos(), 500.0 + r * a.sin());
             for degrees in [17.0_f64, 64.0, 119.0, 147.0, 201.0, 242.0, 313.0, 360.0] {
                 let a = degrees.to_radians();
                 let k = 4.0 / 3.0 * ((a - previous) / 4.0).tan();
@@ -345,7 +345,7 @@ fn fractional_curved_strokes_retain_coverage_between_notches() {
             }
             let mut node = Node::path(
                 d.alloc_id(),
-                vectorcraft_geom::PathData::from_bezpath(&path),
+                craft_geom::PathData::from_bezpath(&path),
                 Appearance::basic(Paint::None, Paint::solid(Color::BLACK), weight),
             );
             node.opacity = opacity;

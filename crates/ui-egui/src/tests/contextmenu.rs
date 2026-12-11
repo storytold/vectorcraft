@@ -2,11 +2,11 @@
 //! applies to the selection.
 
 use craft::menu::Node;
+use craft_geom::Point;
 use egui::{Event, PointerButton, Pos2, Rect, vec2};
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::{VectorcraftApp, canvas, menus};
 
@@ -18,6 +18,31 @@ fn app() -> VectorcraftApp {
 
 fn rect(app: &mut VectorcraftApp, x: f64, y: f64) -> NodeId {
     NodeId(app.run("shape.rectangle", json!({"x": x, "y": y, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap())
+}
+
+#[test]
+fn a_selected_graph_offers_data() {
+    let mut app = crate::testing::windowed(app());
+    let data_entry = |app: &VectorcraftApp| menus::context_entries(app).into_iter().find(|entry| entry.label == "Data…");
+    let ordinary = rect(&mut app, 0.0, 0.0);
+    app.run("select.set", json!({"ids": [ordinary.0]})).unwrap();
+    assert!(data_entry(&app).is_none());
+
+    let graph = app.run("graph.create", json!({"type": "column", "x": 20, "y": 20, "width": 200, "height": 120, "csv": ",a,b\nQ1,1,2"})).unwrap();
+    let graph = NodeId(graph["id"].as_u64().unwrap());
+    let child = app.session.active().unwrap().doc.node(graph).unwrap().children().unwrap()[0].id;
+    for selected in [graph, child] {
+        app.run("select.set", json!({"ids": [selected.0]})).unwrap();
+        let entry = data_entry(&app).expect("a graph or its member has a Data action");
+        assert!(entry.enabled);
+        assert_eq!(entry.command.as_deref(), Some("graph.setData"));
+    }
+    let entry = data_entry(&app).unwrap();
+    menus::invoke(&mut app, entry.command.as_deref().unwrap(), entry.params);
+    assert!(app.dialogs().unwrap().with(|host| host.is_open::<crate::dialogs::graph_data::GraphDataDialog>()));
+
+    app.run("select.none", json!({})).unwrap();
+    assert!(data_entry(&app).is_none());
 }
 
 /// One headless frame of the canvas on an 800 × 600 window.
@@ -224,7 +249,7 @@ fn shift_f10_with_the_artboard_tool_keeps_the_selected_artboard() {
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
     }
-    let boards: Vec<vectorcraft_geom::Rect> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let boards: Vec<craft_geom::Rect> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
     let centre = view_centre(&app);
     let away = boards.iter().position(|r| !r.contains(centre)).unwrap();
     app.select_tool("artboard");

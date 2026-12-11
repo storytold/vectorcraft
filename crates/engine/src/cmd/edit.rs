@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Unit};
-use vectorcraft_geom::{Affine, Point, Vec2};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
 use super::clipboard::SwatchChoices;
@@ -366,7 +366,7 @@ fn doc_find(s: &mut Session, p: &Value) -> Result<Value> {
     let rect = |key: &str| match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match finite_numbers::<4>(v) {
-            Some([x, y, w, h]) if w >= 0.0 && h >= 0.0 => Ok(Some(vectorcraft_geom::Rect::new(x, y, x + w, y + h))),
+            Some([x, y, w, h]) if w >= 0.0 && h >= 0.0 => Ok(Some(craft_geom::Rect::new(x, y, x + w, y + h))),
             _ => Err(bad(C, format!("`{key}` must be [x, y, width, height]: four finite numbers, width and height not negative"))),
         },
     };
@@ -485,7 +485,7 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     vectorcraft_render::raster_size(region, scale).map_err(|e| bad(C, e))?;
-    vectorcraft_render::raster_size(vectorcraft_geom::Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih)), 1.0).map_err(|e| bad(C, e))?;
+    vectorcraft_render::raster_size(craft_geom::Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih)), 1.0).map_err(|e| bad(C, e))?;
     let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
     let opts = RasterExportOptions { background: Some(background), ..Default::default() }.render_options(RasterFormat::Png);
     // As a PNG export: linked images and placed documents drawn from their files, not the
@@ -826,8 +826,12 @@ fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) {
 fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let menu = s.menu.clone();
+    let marks = s.gradient_marks();
+    let paint = s.paint.clone();
     let st = s.doc_mut()?;
     let e = st.history.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
+    let (uid, restored) = (st.uid, e.gradient_marks);
+    let marks = if let Some((_, after)) = &e.color_mode_paints { marks.matching_defaults(&paint, after) } else { marks };
     let label = e.label.clone();
     let costs = e.costs();
     let editing = st.doc.mask_edit.map(|m| m.layer);
@@ -842,6 +846,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.effect = e.effect;
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
+    turned.gradient_marks = restored.map(|step| marks.undoing(step));
     turned.recost_paints();
     st.history.redo.push(turned);
     st.history.trim();
@@ -856,8 +861,13 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    let paint_restored = paints.is_some();
     if let Some((before, _)) = paints {
         s.paint = before;
+    }
+    if let Some(marks) = restored {
+        let after = s.paint.clone();
+        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)));
     }
     Ok(json!({ "undone": label }))
 }
@@ -865,8 +875,12 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
 fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let menu = s.menu.clone();
+    let marks = s.gradient_marks();
+    let paint = s.paint.clone();
     let st = s.doc_mut()?;
     let e = st.history.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+    let (uid, restored) = (st.uid, e.gradient_marks);
+    let marks = if let Some((before, _)) = &e.color_mode_paints { marks.matching_defaults(&paint, before) } else { marks };
     let label = e.label.clone();
     let costs = e.costs();
     let editing = st.doc.mask_edit.map(|m| m.layer);
@@ -881,6 +895,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.effect = e.effect;
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
+    turned.gradient_marks = restored.map(|step| step.redoing(marks));
     turned.recost_paints();
     st.history.undo.push(turned);
     st.history.trim();
@@ -894,8 +909,13 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    let paint_restored = paints.is_some();
     if let Some((_, after)) = paints {
         s.paint = after;
+    }
+    if let Some(marks) = restored {
+        let after = s.paint.clone();
+        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)));
     }
     Ok(json!({ "redone": label }))
 }
@@ -1527,7 +1547,7 @@ fn paste(s: &mut Session, p: &Value, mode: PasteMode) -> Result<Value> {
 /// Place the objects of `clip` (a library graphic) into the active document centred on `center`,
 /// as one undo step: their resources come along as a paste's do, a swatch whose name the document
 /// gives another colour merged into the document's.
-pub(crate) fn place_clip(s: &mut Session, clip: &Clipboard, center: vectorcraft_geom::Point) -> Result<Value> {
+pub(crate) fn place_clip(s: &mut Session, clip: &Clipboard, center: craft_geom::Point) -> Result<Value> {
     let choices = SwatchChoices::parse(PasteMode::Library.label(), &json!({}))?;
     paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, clip, &choices)
 }

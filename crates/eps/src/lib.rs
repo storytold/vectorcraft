@@ -60,8 +60,8 @@ pub use import::{
 pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
 pub use print::{PrintFonts, PrintJob, PrintPage, print};
 
+use craft_geom::{Point, Rect};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Point, Rect};
 
 #[cfg(any(test, feature = "work-count"))]
 std::thread_local! {

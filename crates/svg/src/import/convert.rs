@@ -1,7 +1,7 @@
 use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, Node, PathData, Point, XNode, roxmltree};
+use craft_geom::path::{Anchor, AnchorKind, SubPath};
+use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
-use vectorcraft_geom::path::{Anchor, AnchorKind, SubPath};
-use vectorcraft_geom::shapes::KAPPA;
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
 pub(super) fn without_ids(n: &Node) -> Node {
@@ -263,12 +263,12 @@ fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)
         _ => {
             let paths: Vec<(PathData, FillRule)> = clips.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
             let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-            (vectorcraft_pathops::unite_all(&refs), FillRule::NonZero)
+            (craft_pathops::unite_all(&refs), FillRule::NonZero)
         }
     };
     for (bp, r) in shapes {
         let child_data = PathData::from_bezpath(bp);
-        let inter = vectorcraft_pathops::boolean(&child_data, *r, &clip_data.0, clip_data.1, vectorcraft_pathops::BoolOp::Intersect);
+        let inter = craft_pathops::boolean(&child_data, *r, &clip_data.0, clip_data.1, craft_pathops::BoolOp::Intersect);
         if !inter.subpaths.is_empty() {
             out.push((inter.to_bezpath(), FillRule::NonZero));
         }

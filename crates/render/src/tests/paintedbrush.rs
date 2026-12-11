@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, SubPath};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, Symbol};
-use vectorcraft_geom::{Affine, PathData, Point, SubPath};
 
 use crate::{RenderOptions, Renderer};
 

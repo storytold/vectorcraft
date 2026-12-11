@@ -34,6 +34,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use craft::ui::sections::{FooterAction, FooterBar, FooterOutput, Panel};
 use craft::ui::style::DataColor;
+use craft_geom::{Affine, Point, shapes};
 use egui::{Color32, Rect, TextureHandle, Ui, pos2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
@@ -45,7 +46,6 @@ use vectorcraft_doc::{
 };
 use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 use vectorcraft_engine::cmd::{styled_node, stylelib};
-use vectorcraft_geom::{Affine, Point, shapes};
 
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::{alt_held, selection_len};
@@ -270,7 +270,7 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     }
     let id = doc.alloc_id();
     let shape = match look.preview {
-        Preview::Square => Node::path(id, shapes::rectangle(vectorcraft_geom::Rect::new(22.0, 22.0, 78.0, 78.0)), Appearance::default()),
+        Preview::Square => Node::path(id, shapes::rectangle(craft_geom::Rect::new(22.0, 22.0, 78.0, 78.0)), Appearance::default()),
         Preview::Text => {
             let style = CharStyle { size: 54.0, ..Default::default() };
             let mut n = Node::new(id, NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Aa", style))));
@@ -282,7 +282,7 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     };
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), 0, styled_node(&shape, g, look.override_chars)).ok()?;
-    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, SIDE, SIDE), px as f64 / SIDE, true));
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, craft_geom::Rect::new(0.0, 0.0, SIDE, SIDE), px as f64 / SIDE, true));
     let mut img = crate::canvas::color_image_owned(img);
     if empty {
         slash(&mut img);

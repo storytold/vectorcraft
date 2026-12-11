@@ -20,9 +20,9 @@ use craft::ui::runtime::measure;
 use craft::ui::runtime::memory::{SaveKey, saved_value, set_saved_value};
 use craft::ui::text::{NumberField, NumberOutput};
 use craft::ui::value_drag::SliderScale;
+use craft_geom::PathData;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, Selection};
-use vectorcraft_geom::PathData;
 
 use super::form;
 // PLAN: assumed `LivePreview` is exported by `dialogs::form` (wg.A20, widgets-w11).

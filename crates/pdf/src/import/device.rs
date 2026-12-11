@@ -1,7 +1,9 @@
+use craft_image_codecs::ChannelLayout;
+
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
 use super::state::{
-    Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, resize_alpha, rgb_png, rgba_png, same_outline,
-    stroke_layer, stroke_outline,
+    Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, resize_alpha, rgba_png, same_outline,
+    samples_png, stroke_layer, stroke_outline,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
@@ -146,9 +148,8 @@ impl<'a> Device<'a> for Builder<'_> {
         // Clips that contain the whole page do nothing visible; don't create groups for them. Only
         // a polygon that really covers it counts: a diamond touching the page edges has the page
         // as its bounding box but cuts its corners away (#1542).
-        let redundant = clip_path.path.elements().len() <= 6
-            && self.page.area() > 0.0
-            && vectorcraft_geom::hit::polygon_covers_rect(&clip_path.path, self.page, 0.01);
+        let redundant =
+            clip_path.path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(&clip_path.path, self.page, 0.01);
         let kind = if redundant { FrameKind::Skip } else { FrameKind::Clip(Box::new(self.clip_node(&clip_path.path, fill_rule(clip_path.fill)))) };
         self.stack.push(Frame::new(kind));
     }
@@ -318,39 +319,50 @@ impl<'a> Device<'a> for Builder<'_> {
                     self.add_image(key, || None, xf);
                     return;
                 }
-                // RGB samples, or RGBA when the image has an alpha channel or is drawn white.
-                let mut decoded: Option<(Decoded, bool)> = None;
+                // RGB samples, or RGBA when the image has an alpha channel or is drawn white. A
+                // DeviceGray image keeps one gray channel (with its alpha), so it stays a grayscale
+                // image: the interpreter gives 8-bit samples with the default or inverted Decode
+                // array as gray, and other depths and Decode arrays as RGB, kept as RGB when a
+                // transfer function tints the grays.
+                let gray_space = !white && crate::import_image::device_gray(st);
+                let mut decoded: Option<(Decoded, ChannelLayout)> = None;
                 r.with_rgba(
                     |img, alpha| {
                         let (w, h, sf) = (img.width(), img.height(), img.scale_factors());
-                        let px = match (img, alpha) {
-                            // An opaque image's RGB samples are encoded as they are, with no copy.
-                            (ImageData::Rgb(d), None) if !white => (d.data, false),
-                            // Gray samples are stored as RGB: as a gray PNG, the image would become a
-                            // grayscale image that a fill color colorizes.
-                            (ImageData::Luma(d), None) if !white => (d.data.iter().flat_map(|g| [*g; 3]).collect(), false),
-                            (img, alpha) => {
+                        let (data, gray) = match img {
+                            ImageData::Luma(d) => (d.data, true),
+                            ImageData::Rgb(d) => match gray_space.then(|| crate::import_image::neutral_levels(&d.data)).flatten() {
+                                Some(levels) => (levels, true),
+                                None => (d.data, false),
+                            },
+                        };
+                        let px = match alpha {
+                            _ if white => {
                                 let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; (w * h) as usize]);
-                                let rgba: Vec<u8> = match img {
-                                    _ if white => a.into_iter().flat_map(|a| [255, 255, 255, a]).collect(),
-                                    ImageData::Rgb(d) => d.data.as_chunks::<3>().0.iter().zip(a).flat_map(|(c, a)| [c[0], c[1], c[2], a]).collect(),
-                                    ImageData::Luma(d) => d.data.iter().zip(a).flat_map(|(g, a)| [*g, *g, *g, a]).collect(),
-                                };
-                                (rgba, true)
+                                (a.into_iter().flat_map(|a| [255, 255, 255, a]).collect(), ChannelLayout::Rgba)
+                            }
+                            // An opaque image's samples are encoded as they are.
+                            None => (data, if gray { ChannelLayout::Gray } else { ChannelLayout::Rgb }),
+                            Some(a) => {
+                                let a = resize_alpha(&a, w, h);
+                                if gray {
+                                    (data.iter().zip(a).flat_map(|(g, a)| [*g, a]).collect(), ChannelLayout::GrayA)
+                                } else {
+                                    (data.as_chunks::<3>().0.iter().zip(a).flat_map(|(c, a)| [c[0], c[1], c[2], a]).collect(), ChannelLayout::Rgba)
+                                }
                             }
                         };
                         decoded = Some(((px.0, w, h, sf), px.1));
                     },
                     None,
                 );
-                let Some(((px, w, h, sf), alpha)) = decoded else {
+                let Some(((px, w, h, sf), layout)) = decoded else {
                     self.warn("an image could not be decoded and was skipped");
                     return;
                 };
                 self.raster_scales.insert(key, sf);
                 let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
-                let png = move || if alpha { rgba_png(px, w, h) } else { rgb_png(px, w, h) };
-                self.add_image(key, || png().map(|png| (ImageBlob::new("image/png", png), w, h)), xf);
+                self.add_image(key, || samples_png(px, w, h, layout).map(|png| (ImageBlob::new("image/png", png), w, h)), xf);
             }
             Image::Stencil(s) => {
                 let white = self.white_images;

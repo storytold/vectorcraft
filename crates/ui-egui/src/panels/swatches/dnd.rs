@@ -39,17 +39,18 @@ pub(super) enum Drop {
 }
 
 impl Drop {
-    /// What releasing `d` before or `after` row `target` (`None`: at the end) with `mods` held does:
-    /// move the rows it carries (Alt: a swatch grabbed may replace `target`), make a swatch of a
-    /// paint dragged from elsewhere (Cmd/Ctrl: a spot color), or a pattern swatch of art dragged off
-    /// the canvas (appearances: nothing).
-    fn of(d: &PanelDrag, target: Option<String>, after: bool, mods: Mods) -> Option<Self> {
+    /// What releasing `d` on the panel of document `document` (its uid) before or `after` row `target`
+    /// (`None`: at the end) with `mods` held does: move the rows it carries (Alt: a swatch grabbed may
+    /// replace `target`), make a swatch of a paint dragged from elsewhere (Cmd/Ctrl: a spot color; from
+    /// another document, the colors it shows without links to that document's swatches), or a pattern
+    /// swatch of art dragged off the canvas (appearances: nothing).
+    fn of(d: &PanelDrag, document: u64, target: Option<String>, after: bool, mods: Mods) -> Option<Self> {
         match d {
             PanelDrag::Paint { rows: Some(r), .. } => {
                 let with = (mods.alt && !r.groups).then(|| r.grabbed.clone());
                 Some(Drop::Move { names: r.names.clone(), target, after, with })
             }
-            PanelDrag::Paint { paint, .. } => Some(Drop::New { paint: paint.clone(), target, replace: mods.alt, spot: mods.cmd }),
+            PanelDrag::Paint { .. } => Some(Drop::New { paint: d.paint_in(document)?, target, replace: mods.alt, spot: mods.cmd }),
             PanelDrag::Art { ids, .. } => Some(Drop::Pattern { ids: ids.iter().map(|id| id.0).collect(), target, replace: mods.alt }),
             _ => None,
         }
@@ -328,11 +329,9 @@ fn place(shown: &[SwatchKey], at: &DropAt<SwatchKey>) -> (Option<String>, bool) 
 /// `drag` dropped onto a swatch or between rows of the `shown` list (ap.AP2 `Dropped`); a gap with no
 /// row under the pointer is the end of the list.
 pub(super) fn on_dropped(app: &mut VectorcraftApp, shown: &[SwatchKey], at: &DropAt<SwatchKey>, drag: &PanelDrag, mods: Mods) {
-    if !app.session.active().is_some_and(|st| accepts(drag, st.uid, st.reverts)) {
-        return;
-    }
+    let Some(document) = app.session.active().filter(|st| accepts(drag, st.uid, st.reverts)).map(|st| st.uid) else { return };
     let (target, after) = place(shown, at);
-    if let Some(drop) = Drop::of(drag, target, after, mods) {
+    if let Some(drop) = Drop::of(drag, document, target, after, mods) {
         apply_drop(app, drop);
     }
 }

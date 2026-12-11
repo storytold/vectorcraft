@@ -46,7 +46,7 @@ fn mapped_art_fills_its_box_in_the_box_s_proportions() {
     let img = render_art(&mut r, doc, "Wide", art, (40, 40)).expect("the art");
     let (painted, red) = painted(&img);
     assert!(red * 10 >= 40 * 40 * 9 && red == painted, "{painted} painted, {red} red");
-    assert!(render_art(&mut r, doc, "Wide", vectorcraft_geom::Rect::new(0.0, 0.0, 0.0, 10.0), (40, 40)).is_none());
+    assert!(render_art(&mut r, doc, "Wide", craft_geom::Rect::new(0.0, 0.0, 0.0, 10.0), (40, 40)).is_none());
 }
 
 /// A symbol that nests another (a library's included) shows the nested art in its
@@ -1400,7 +1400,7 @@ fn edit_symbol_from_the_panel_centers_the_art_on_the_active_artboard_or_the_view
     std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).artboards.clear();
     // A view with no artboard to fit to is never fitted.
     if let Some(v) = app.view_mut() {
-        (v.fitted, v.center) = (false, vectorcraft_geom::Point::new(1000.0, 1000.0));
+        (v.fitted, v.center) = (false, craft_geom::Point::new(1000.0, 1000.0));
     }
     app.run("symbol.edit", json!({"name": "Dot"})).unwrap();
     assert_eq!(editing_art(&app), Some([985.0, 985.0, 1015.0, 1015.0]));
@@ -1648,7 +1648,7 @@ fn reset_transformation_is_enabled_for_a_transformed_instance_and_resets_it() {
     app.run("object.rotate", json!({"angle": 30})).unwrap();
     assert!(row_enabled(&app), "a turned instance enables it");
     fire_menu_row(&mut app, "symbol.instance.resetTransform", None, Mods::NONE);
-    let close = |a: vectorcraft_geom::Affine, b: vectorcraft_geom::Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| (x - y).abs() < 1e-9);
+    let close = |a: craft_geom::Affine, b: craft_geom::Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| (x - y).abs() < 1e-9);
     assert!(close(xf(&app), master), "the menu row resets the instance: {:?} vs {master:?}", xf(&app));
     // The Control bar's Reset.
     let mut p = harness(app, symbol_bar);

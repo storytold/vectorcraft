@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use craft::pdf::write::backend as krilla;
 use craft::pdf::write::{self, Metadata};
+use craft_geom::{Affine, BezPath, FillRule, Rect};
 use krilla::color::separation::{Color as SepColor, SeparationColorant, SeparationSpace};
 use krilla::color::{cmyk, luma, rgb};
 use krilla::configure::{Archival, PdfVersion};
@@ -19,7 +20,6 @@ use kurbo::{PathEl, Shape, Vec2};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject};
 use vectorcraft_effects::stroke::{self, WrittenShape};
-use vectorcraft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_text::embed::Embedding;
 use vectorcraft_text::{ListMarker, TextLayout};
 
@@ -39,8 +39,8 @@ mod paint;
 mod text;
 mod writer;
 
+pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
 pub(crate) use entry::{RgbInCmyk, leaving_out_undecodable};
-pub use entry::{check_page_sizes, export, export_with_report, page_areas};
 #[cfg(test)]
 use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]

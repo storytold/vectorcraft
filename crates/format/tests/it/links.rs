@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::Value;
 use vectorcraft_brush::{Brush, BrushKind, PatternBrush, Scatter};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind};
 use vectorcraft_format::{SaveOptions, base64_decode, load, save, save_with};
-use vectorcraft_geom::Affine;
 
 fn image(d: &mut Document, key: &str, link: Option<LinkInfo>) {
     let (id, layer) = (d.alloc_id(), d.layers[0].id);

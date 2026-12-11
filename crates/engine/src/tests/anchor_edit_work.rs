@@ -1,15 +1,15 @@
 //! An edit of one anchor of a long selected path does not measure the path's segments
-//! ([`vectorcraft_geom::path::measured_segments`]) to check that it stays within the canvas, its
+//! ([`craft_geom::path::measured_segments`]) to check that it stays within the canvas, its
 //! undo step keeps the chunk of anchors it changed rather than a copy of every anchor, and an edit
 //! that leaves the anchor as it was records no undo step.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::path::measured_segments;
+use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::path::measured_segments;
-use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point, SubPath, Vec2};
 
 use crate::*;
 

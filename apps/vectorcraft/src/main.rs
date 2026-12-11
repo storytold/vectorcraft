@@ -212,12 +212,13 @@ fn nightly_window_state() -> Option<std::path::PathBuf> {
     nightly_root().map(|root| root.join("eframe"))
 }
 
-/// The saved window placement (the framework's `window.json`): beside the preferences, as it always
-/// was, or inside a nightly's private profile so the two channels never move each other's windows.
+/// The saved window placement (the framework's `window.json`): beside the preferences
+/// ([`prefs::placement_store`]), or inside a nightly's private profile so the two channels never
+/// move each other's windows.
 fn placement_store() -> Store {
     match nightly_root() {
         Some(root) => Store::at(&root.join(craft::window::restore::FILE_NAME)),
-        None => Store::open("vectorcraft"),
+        None => prefs::placement_store(),
     }
 }
 
@@ -537,14 +538,14 @@ fn launch_arguments(nightly: bool, arguments: &[std::ffi::OsString]) -> Vec<Stri
     if nightly { arguments.iter().map(|a| a.to_string_lossy().into_owned()).collect() } else { std::env::args().skip(1).collect() }
 }
 
-/// Agents in the open window (`vectorcraft_ui_egui::agents`): while the ArtCraft Launcher's switch
-/// names VectorCraft, the window serves agents on loopback and publishes the connection in its
+/// Agents in the open window (`vectorcraft_ui_egui::agents`): while the person lets agents use
+/// VectorCraft (“Let AI agents use this window”, or with the `AI-MCP` flag the ArtCraft Launcher's switch), the window serves agents on loopback and publishes the connection in its
 /// settings folder, where `vectorcraft-cli mcp` finds it. A connection file a crashed run left is
 /// removed first. With `--control` (`control_port`, served by `launched`) that channel serves the
 /// whole run and the link stays off. A nightly and a run without preferences have no link.
 fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<&Listening>) -> Option<vectorcraft_ui_egui::agents::Agents> {
     use craft::automation::agents::{AgentSwitch, remove_stale_connection};
-    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, SaveFn};
+    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, ReloadFn, SaveFn};
     let dir = prefs_dir::prefs_dir()?;
     remove_stale_connection(&dir);
     let switch = AgentSwitch::watch(LAUNCHER_APP_ID, {
@@ -552,11 +553,16 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
         move || ctx.request_repaint()
     });
     let save_dir = dir.clone();
-    let save: SaveFn = Box::new(move |settings| {
-        agent_settings::write_settings(&save_dir, settings).map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
+    let save: SaveFn = Box::new(move |settings, connect_agents| {
+        agent_settings::write_settings(&save_dir, settings, connect_agents)
+            .map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
     });
     let version = format!("VectorCraft {}", env!("VECTORCRAFT_BUILT_VERSION"));
-    let agents = Agents::new(Some(dir.clone()), version, switch, agent_settings::read_settings(&dir), save);
+    // Settings and consent from one read of the file, read again whenever another window saves, so
+    // a revoke there stops this window's link too.
+    let ((settings, connect_agents), reload) = agent_settings::read_and_follow(&dir);
+    let reload: ReloadFn = Box::new(reload);
+    let agents = Agents::new(Some(dir.clone()), version, switch, settings, save).with_connect_agents(connect_agents).with_reload(reload);
     // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
     Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })
 }
@@ -687,12 +693,12 @@ fn main() -> std::process::ExitCode {
     // don't rotate away the user's own logs.
     if let Some(logger) = logger {
         match log_dir().filter(|_| prefs_enabled()) {
-            Some(dir) => match logger.attach_dir(&dir) {
+            Some(dir) => match logging::attach(logger, &dir) {
                 Ok(path) => log::info!("VectorCraft {}, log file {}", vectorcraft_ui_egui::os_window::version(), path.display()),
                 // Standard error only by now (`attach_dir` gave up on the file); unlike `eprintln!`, never panics.
                 Err(e) => log::warn!("no log file: {e}"),
             },
-            None => logger.no_file(),
+            None => logger.stderr_only(),
         }
     }
     let previous_nightly_unclean = previous_nightly_session_was_unclean(nightly);
@@ -777,10 +783,10 @@ fn main() -> std::process::ExitCode {
     // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
     // Preferences › User Interface › System Title Bar.
     let shell_info = desktop_shell_info(Backend::from_env(), forced_to_x11);
-    // On Wayland with no cursor theme, the system pointer stays and no tool cursor is painted
-    // beside it (#2450, #5311).
+    // On Wayland with no cursor theme and no cursor-shape protocol, the system pointer stays and no
+    // tool cursor is painted beside it (#2450, #5311, #11557).
     let wayland = shell_info.backend == Backend::Wayland;
-    let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing);
+    let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing, cursor_theme::compositor_draws_shapes);
     let shell_info = shell_info.caps(caps);
     let titlebar_pref =
         if engine_pref("systemTitleBar").and_then(|v| v.as_bool()).unwrap_or(false) { TitleBarPref::System } else { TitleBarPref::Integrated };
@@ -931,10 +937,8 @@ fn main() -> std::process::ExitCode {
                     restore_main_window(window, &windows.monitors(), &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
                 let spec = main_window_spec(shell_info, windows, host_services::open_link).placement(Arc::new(Mutex::new(placement))).frame(decision);
-                let spec = match start_pen(&winit_window) {
-                    Some(pen) => spec.pen(pen),
-                    None => spec,
-                };
+                let mut services = services(winit_window.clone());
+                let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, start_pen(&winit_window));
                 let folders = settings.lock().get().ui.last_folders.clone();
                 let wake = {
                     let ctx = ctx.clone();
@@ -952,6 +956,8 @@ fn main() -> std::process::ExitCode {
                 .files(files.clone())
                 .build();
                 let mut session = Session::new();
+                // Copy offers other apps an EMF where the system clipboard carries one.
+                session.clipboard_metafile = clipboard::CARRIES_METAFILES;
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
                 // Then Edit › Color Settings, which may name one of those profiles.
@@ -974,7 +980,7 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_new_doc_profiles(&mut session);
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
-                let mut app = VectorcraftApp::new(session, services(winit_window.clone()));
+                let mut app = VectorcraftApp::new(session, services);
                 load_prefs(&mut app, &settings);
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;

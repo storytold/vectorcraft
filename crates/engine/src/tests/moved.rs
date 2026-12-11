@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
+use craft_geom::Vec2;
 use serde_json::{Value, json};
-use vectorcraft_geom::Vec2;
 
 use crate::*;
 

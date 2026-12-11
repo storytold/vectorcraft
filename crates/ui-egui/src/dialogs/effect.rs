@@ -293,7 +293,7 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
 }
 
 /// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution.
-fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
+pub(crate) fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
     let mut params = form::json_of(rows, fields);
     if id == vectorcraft_effects::RASTERIZE {
         super::raster_effects::resolution_of(&mut params);
@@ -434,18 +434,27 @@ fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
     let rows = effect_params(&open.cx, fields);
     let mut params = params_of_rows(&open.cx.id, &rows, fields);
     params.retain(|k, v| open.opened.get(k) != Some(v));
+    let style = take_warp_style(&open.cx.id, fields, &mut params);
+    // Load Texture's path is the dialog's: the image it loaded is in `textureImage`.
+    if super::effect_params::loads_texture(&open.cx.id) {
+        params.remove("texturePath");
+    }
+    command_for(&open.cx.id, open.item.as_ref(), open.index, &open.edit_target, open.aligned, params, style)
+}
+
+/// Takes the Style row's fields out of the `params` a Warp effect's rows gave (`id` another effect: nothing) and
+/// returns the style the user chose in `fields`, which `effect.setParams` takes as `warpStyle`. The dialog's OK and
+/// the Appearance panel's inline editor both send a Warp's rows this way.
+pub(crate) fn take_warp_style(id: &str, fields: &DialogFields, params: &mut Map<String, Value>) -> Option<String> {
+    if !super::warp_effect::is_warp(id) {
+        return None;
+    }
+    // Warp's Style row is `style` (`warp_effect::params`); the style is the effect's id, no parameter.
+    params.remove("style");
+    params.remove("styleChosen");
     // The Style row's companion says the user chose a style: the other targets keep their own
     // Warp ids otherwise.
-    // Warp's Style row is `style` (`warp_effect::params`); the style is the effect's id, no parameter.
-    let warp = super::warp_effect::is_warp(&open.cx.id);
-    let style = (warp && fields.bool("styleChosen") == Some(true)).then(|| fields.text("style").map(str::to_string)).flatten();
-    if warp {
-        params.remove("style");
-    }
-    params.remove("styleChosen");
-    // Load Texture's path is the dialog's: the image it loaded is in `textureImage`.
-    params.remove("texturePath");
-    command_for(&open.cx.id, open.item.as_ref(), open.index, &open.edit_target, open.aligned, params, style)
+    (fields.bool("styleChosen") == Some(true)).then(|| fields.text("style").map(str::to_string)).flatten()
 }
 
 /// The command an effect dialog's OK runs with `params`: `effect.setParams` on the applied effect `index` (found by
@@ -786,6 +795,35 @@ mod tests {
                 assert_eq!(number(&mut app, "size"), Some(19.0));
             }
             assert_eq!(steps(&app), undo, "choosing the options has not yet committed an edit");
+        }
+    }
+
+    const CONTROL_ADD_NEW: &str = r#"ui.dialog.set {field: "choice", value: "alternate"}"#;
+
+    /// The requests docs/control-protocol.md gives for the `effectExists` question, sent as an agent sends them:
+    /// confirm alone edits the applied effect, and the Add New choice opens a fresh dialog.
+    #[test]
+    fn the_documented_effect_exists_answers_edit_or_add_new() {
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &[CONTROL_ADD_NEW]);
+        for (requests, editing) in [
+            (vec![("ui.dialog.confirm", json!({}))], true),
+            (vec![("ui.dialog.set", json!({"field": "choice", "value": "alternate"})), ("ui.dialog.confirm", json!({}))], false),
+        ] {
+            let mut app = app();
+            let node = rect(&mut app, 10);
+            app.run("effect.apply", json!({"ids": [node], "effect": "distort.roughen", "item": null, "params": {"size": 19, "detail": 8}})).unwrap();
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap(), json!({"pending": "effectExists"}));
+            let ctx = app.ui_ctx.clone().unwrap();
+            let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the question is listed");
+            assert_eq!((listed["key"].clone(), listed["fields"].clone()), (json!(null), json!({"choice": "proceed"})), "{listed}");
+            for (method, params) in requests {
+                let r = crate::testing::control_reply(&mut app, method, params.clone());
+                assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+            }
+            let open = app.effect_dialogs.effect.as_ref().expect("the answer opens the effect options");
+            assert!(!open.asking);
+            assert_eq!(open.cx.editing, editing, "edits the applied effect: {editing}");
         }
     }
 

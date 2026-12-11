@@ -7,10 +7,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use vectorcraft_color::{BlendMode, cms};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{Document, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource};
-use vectorcraft_geom::{Point, Rect};
 
 use super::jpeg::{self, ColorModel};
 use super::psd_type;

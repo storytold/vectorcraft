@@ -16,10 +16,10 @@ mod gradient;
 mod outline;
 mod width;
 
+pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
 use kurbo::{BezPath, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
 use vectorcraft_doc::arrow;
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
-pub(crate) use vectorcraft_geom::bez::{kink, segments, subpaths, tangent, unit};
 
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};

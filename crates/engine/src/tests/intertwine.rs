@@ -46,7 +46,7 @@ fn arrange(s: &mut Session, p: Value) -> Value {
     s.execute("object.intertwine.arrange", &p).unwrap()
 }
 
-fn area(s: &Session, id: NodeId) -> Option<vectorcraft_geom::PathData> {
+fn area(s: &Session, id: NodeId) -> Option<craft_geom::PathData> {
     s.doc().unwrap().doc.node(id).unwrap().extras().intertwine.as_deref().cloned()
 }
 
@@ -137,7 +137,7 @@ fn raising_one_overlap_keeps_an_adjacent_third_member_above_its_seam() {
     assert!(green(&r, 39, 45), "C stays in front of A within the margin");
     assert!(red(&r, 39, 55));
     let raised = area(&s, a).unwrap();
-    let inside = |x, y| vectorcraft_tools::intertwine::contains(&raised, vectorcraft_geom::Point::new(x, y));
+    let inside = |x, y| vectorcraft_tools::intertwine::contains(&raised, craft_geom::Point::new(x, y));
     assert!(inside(50.5, 45.5), "the overlap");
     assert!(inside(39.5, 55.5), "the margin where only A paints");
     assert!(!inside(39.5, 45.5), "the margin leaves out where C paints too");
@@ -213,7 +213,7 @@ fn rings_and_bar(s: &mut Session) -> (NodeId, NodeId, NodeId, NodeId) {
 fn order_at(d: &Document, g: NodeId, x: f64, y: f64) -> Vec<NodeId> {
     use vectorcraft_tools::intertwine::{drawn_order, face_at, faces};
     let children = d.node(g).unwrap().children().unwrap();
-    let face = face_at(&faces(children), vectorcraft_geom::Point::new(x, y)).unwrap();
+    let face = face_at(&faces(children), craft_geom::Point::new(x, y)).unwrap();
     drawn_order(children, &face).into_iter().map(|i| children[i].id).collect()
 }
 

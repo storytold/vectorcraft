@@ -51,6 +51,27 @@ fn a_percentage_typed_in_a_field_is_a_share_of_the_value_before_it() {
     assert!((got - want).abs() < SAME, "{got} points, not {want}");
 }
 
+/// #11356: a size field shows a length with the document unit's decimals, four in millimeters and three in points.
+#[test]
+fn a_size_field_shows_the_document_units_decimals() {
+    let shown = |unit: UnitKind| {
+        let lengths = LengthUnits::new(UnitKind::Points, unit, PPI);
+        let mut fixture = Fixture::new(move |ui| {
+            fields::size_field(ui, "Width", Some(100.1234), lengths).id_salt("width").show(ui);
+        });
+        fixture.settle();
+        fixture.texts().iter().map(|t| t.text.clone()).collect::<Vec<_>>()
+    };
+    let mm = shown(UnitKind::Millimetres);
+    assert!(mm.windows(2).any(|t| t == ["35.3213", "mm"]), "millimeters show four decimals: {mm:?}");
+    let pt = shown(UnitKind::Points);
+    assert!(pt.windows(2).any(|t| t == ["100.123", "pt"]), "points show three decimals: {pt:?}");
+    for (kind, suffix) in [(UnitKind::Q, "Q"), (UnitKind::Ha, "H")] {
+        let text = shown(kind);
+        assert!(text.windows(2).any(|pair| pair == ["141.285", suffix]), "{kind:?} shows three decimals: {text:?}");
+    }
+}
+
 /// Preferences › Units › Numbers Without Units Are Points (#394): on (the default), a bare number typed into a picas
 /// field is points and a typed unit still wins; off, it is picas. Any other unit's field reads it in its own unit.
 #[test]
@@ -105,11 +126,51 @@ fn a_press_on_the_canvas_commits_to_the_object_being_edited() {
     let label = fixture.by_label("Width").expect("the Transform panel shows the W field");
     fixture.click(&label).idle(2).key(Key::A, Modifiers::COMMAND).type_text("42").idle(1);
     // A point of the big rectangle away from the small one, where the canvas shows it.
-    let canvas = app.borrow().canvas_view().expect("the canvas is laid out").to_screen(vectorcraft_geom::Point::new(250.0, 200.0));
+    let canvas = app.borrow().canvas_view().expect("the canvas is laid out").to_screen(craft_geom::Point::new(250.0, 200.0));
     fixture.click_at(canvas).idle(3);
 
     let app = app.borrow();
     assert_eq!(width(&app, &small), Some(42.0), "the typed value went to the object being edited");
     assert_eq!(width(&app, &big), Some(400.0), "the object the press selected is unchanged");
     assert_eq!(app.session.doc().ok().map(|d| d.selection.objects.clone()), Some(big), "the press selected the other object");
+}
+
+/// The Transform panel's W field keeps the focus after Enter commits a typed width and after Up steps it. Cmd+Z then
+/// undoes that change in the document and Shift+Cmd+Z redoes it (#10824), instead of the field's own text history
+/// taking the keys and leaving the document's step in place.
+#[test]
+fn undo_in_a_focused_field_undoes_the_committed_and_stepped_width() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).expect("a document");
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).expect("the rectangle");
+    let app = Rc::new(RefCell::new(app));
+    let shared = app.clone();
+    let mut fixture = Fixture::new(move |ui| window(&mut shared.borrow_mut(), ui));
+    fixture.room(egui::vec2(1600.0, 900.0)).settle();
+    // Each key reaches the app as the host gives it: the app's keymap first, then the commands the key fired. Two
+    // seconds pass before each key, so the field's text history has closed its last step, as between a person's keys.
+    let press = |fixture: &mut Fixture, key: Key, modifiers: Modifiers| {
+        crate::testing::fixture_input(&mut app.borrow_mut(), fixture);
+        fixture.advance(2.0).idle(1).key(key, modifiers);
+        for _ in 0..2 {
+            crate::testing::fixture_input(&mut app.borrow_mut(), fixture);
+            fixture.idle(1);
+        }
+    };
+    let width = || {
+        let app = app.borrow();
+        app.session.doc().ok().and_then(|d| app.session.transform_box(&d.selection.objects)).map(|b| b.rect.width())
+    };
+    let label = fixture.by_label("Width").expect("the Transform panel shows the W field");
+    fixture.click(&label).idle(2).key(Key::A, Modifiers::COMMAND).type_text("42").idle(1);
+    press(&mut fixture, Key::Enter, Modifiers::NONE);
+    assert_eq!(width(), Some(42.0), "Enter commits the typed width");
+    press(&mut fixture, Key::Z, Modifiers::COMMAND);
+    assert_eq!(width(), Some(100.0), "Cmd+Z undoes the typed width");
+    press(&mut fixture, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(width(), Some(42.0), "Shift+Cmd+Z redoes it");
+    press(&mut fixture, Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(width(), Some(43.0), "Up steps the width by one point");
+    press(&mut fixture, Key::Z, Modifiers::COMMAND);
+    assert_eq!(width(), Some(42.0), "Cmd+Z undoes the step");
 }

@@ -392,9 +392,9 @@ fn svgz_opens_and_pastes_like_svg() {
 
 #[test]
 fn svg_darkness_preserves_source_model_and_gradient_appearance() {
+    use craft_geom::Rect;
     use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use vectorcraft_doc::{ColorMode, Effect};
-    use vectorcraft_geom::Rect;
     for kind in ["rgb", "cmykSource", "gradient", "cmykDocument"] {
         let mut s = session(1);
         s.edit("paint source", |d, _| {
@@ -433,7 +433,9 @@ fn svg_darkness_preserves_source_model_and_gradient_appearance() {
         let actual = vectorcraft_render::Renderer::new().render_region(&back, region, 1.0, true);
         for x in 80..115 {
             let (a, b) = (actual.pixel(x, 30), expected.pixel(x, 30));
-            assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8), "{kind} at {x}: {a:?} vs {b:?}");
+            let diffs: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).collect();
+            assert_eq!(diffs.len(), 4, "{kind} at {x}: {a:?} vs {b:?}");
+            assert!(diffs.iter().all(|&d| d <= 8), "{kind} at {x}: {a:?} vs {b:?}");
         }
     }
 }
@@ -462,7 +464,7 @@ fn svg_darkness_uses_rendered_shadow_in_non_srgb_working_space() {
         Ok(())
     })
     .unwrap();
-    let region = vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 100.0);
+    let region = craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0);
     let expected = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, true);
     let text = svg(&mut s, json!({}));
     assert!(text.contains("<image"), "a non-sRGB source must preserve its adjusted rendered colors");
@@ -471,7 +473,9 @@ fn svg_darkness_uses_rendered_shadow_in_non_srgb_working_space() {
     let actual = vectorcraft_render::Renderer::new().render_region(&back, region, 1.0, true);
     for x in 80..115 {
         let (a, b) = (actual.pixel(x, 30), expected.pixel(x, 30));
-        assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8), "at {x}: {a:?} vs {b:?}");
+        let diffs: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).collect();
+        assert_eq!(diffs.len(), 4, "at {x}: {a:?} vs {b:?}");
+        assert!(diffs.iter().all(|&d| d <= 8), "at {x}: {a:?} vs {b:?}");
     }
 }
 

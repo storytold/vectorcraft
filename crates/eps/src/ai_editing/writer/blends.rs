@@ -24,11 +24,11 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{blend_spine, blend_steps, blend_steps_settled, pin_spine};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{FillRule, PathData};
 
 use super::{MAX_NEST, Writer, Xy, hide};
 use crate::import::{BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, blend_reads};

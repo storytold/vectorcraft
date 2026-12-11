@@ -33,10 +33,10 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, Point, Rect};
 use kurbo::PathEl;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
-use vectorcraft_geom::{Affine, BezPath, FillRule, Point, Rect};
 
 use crate::MAX_NEST;
 use clip::Region;
@@ -913,7 +913,7 @@ impl<'a> Walk<'a> {
         };
         let (made, taken) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
         let elements = bp.iter().take_while(|_| made.get() < budget).inspect(|_| taken.set(taken.get() + 1));
-        vectorcraft_geom::flatten(elements, self.tolerance, |el| {
+        craft_geom::flatten(elements, self.tolerance, |el| {
             made.set(made.get() + 1);
             match el {
                 PathEl::MoveTo(p) => {

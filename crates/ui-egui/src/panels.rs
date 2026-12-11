@@ -61,17 +61,17 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use craft::behavior::{IconId, Mixed};
+use craft::behavior::{IconId, Mixed, Selection};
 use craft::color_ui::ui::{ChannelRule, HarmonyCommand};
-use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, SwatchPalette, Well};
+use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, Well};
 use craft::keymap::CommandRef;
 use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
-use craft::ui::choice::{Radio, RadioGroup, SwatchSpacing};
+use craft::ui::choice::{Radio, RadioGroup, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing,
-    Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowContainer as _,
+    Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
@@ -85,12 +85,12 @@ use craft::ui::runtime::commands::CommandStates;
 use craft::ui::runtime::env::{Label, with_env};
 use craft::ui::sections::{HeaderStrength, Section};
 use craft::ui::text::{NumberField, link_toggle};
+use craft_geom::shapes::CornerKind;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{LiveCorners, LiveShape, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_engine::inspect::StrokeMixed;
-use vectorcraft_geom::shapes::CornerKind;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
@@ -1111,27 +1111,40 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
     }
 }
 
-/// The open Fill/Stroke chip popover: the chip it hangs from and whether it shows the Color
-/// panel's mixer instead of the swatches.
+/// The open Fill/Stroke chip popover: the chip it hangs from and the panel it shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaintPopover {
     /// The response id of the chip that opened it.
     chip: egui::Id,
-    /// The mixer shows, not the swatches.
-    mixer: bool,
+    /// The panel it shows.
+    view: ChipView,
+}
+
+/// The panel a Fill/Stroke chip popover shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChipView {
+    /// The Swatches panel.
+    Swatches,
+    /// The Color panel's mixer.
+    Mixer,
+    /// The Gradient panel: the stops of the proxy's gradient, each one's color editable.
+    Gradient,
 }
 
 /// The Fill (or `stroke`) chip of the Control bar and the Properties panel: a small square of the proxy's paint, "?"
 /// when the selected objects' paints differ, the stroke as a ring, as production drew both. A click brings that proxy
-/// forward and opens a popover with the Swatches panel; Shift-click (or the popover's toggle)
-/// shows the Color panel's mixer instead.
+/// forward and opens a popover with the Swatches panel, or with the Gradient panel when the proxy is a gradient;
+/// Shift-click (or the popover's toggle) shows the Color panel's mixer instead.
 pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
     let (fill, stroke_paint) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
-    let (paint, mixed, label, tip) = if stroke {
-        (stroke_paint, mixed.1, tl!("Stroke"), tl!("Stroke: click for swatches, Shift-click for the color mixer"))
-    } else {
-        (fill, mixed.0, tl!("Fill"), tl!("Fill: click for swatches, Shift-click for the color mixer"))
+    let (paint, mixed) = if stroke { (stroke_paint, mixed.1) } else { (fill, mixed.0) };
+    let gradient = !mixed && matches!(paint, Paint::Gradient(_));
+    let (label, tip) = match (stroke, gradient) {
+        (true, false) => (tl!("Stroke"), tl!("Stroke: click for swatches, Shift-click for the color mixer")),
+        (true, true) => (tl!("Stroke"), tl!("Stroke: click to edit the gradient, Shift-click for the color mixer")),
+        (false, false) => (tl!("Fill"), tl!("Fill: click for swatches, Shift-click for the color mixer")),
+        (false, true) => (tl!("Fill"), tl!("Fill: click to edit the gradient, Shift-click for the color mixer")),
     };
     let shown = if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(&paint, &|_| None)) };
     let fallback = srgba(&paint.color().unwrap_or(Color::BLACK));
@@ -1144,8 +1157,20 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
         .show(ui);
     let chip = out.edit.response.id;
     if let Some(mods) = out.clicked {
-        app.run("paint.toggleActive", json!({ "fill": !stroke })).ok();
-        app.ui.paint_popover = Some(PaintPopover { chip, mixer: mods.shift });
+        let view = match (mods.shift, gradient) {
+            (true, _) => ChipView::Mixer,
+            (false, true) => ChipView::Gradient,
+            (false, false) => ChipView::Swatches,
+        };
+        // A click that asks for the panel this chip's open popover already shows closes it (#11338); a click asking
+        // for another panel, or on the other chip, switches to that one.
+        let wanted = PaintPopover { chip, view };
+        if app.ui.paint_popover == Some(wanted) {
+            app.ui.paint_popover = None;
+        } else {
+            app.run("paint.toggleActive", json!({ "fill": !stroke })).ok();
+            app.ui.paint_popover = Some(wanted);
+        }
     }
     let mut open = app.ui.paint_popover.is_some_and(|p| p.chip == chip);
     if !open {
@@ -1153,25 +1178,33 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
     }
     // The popover keeps its own open state: the Swatches body opens menus of its own (Swatch
     // Libraries, Show Swatch Kinds), which close with it (#536).
-    // The Swatches body is one collection that scrolls inside the popover's room; the mixer scrolls with the popover.
+    // The Swatches body is one collection that scrolls inside the popover's room; the mixer and the Gradient panel
+    // scroll with the popover.
     let popover = Popover::new(label, Bind::bound(&mut open)).opened_by(&out.edit.response);
-    let popover = if app.ui.paint_popover.is_some_and(|p| p.mixer) { popover } else { popover.collection_body() };
+    let popover = if app.ui.paint_popover.is_some_and(|p| p.view == ChipView::Swatches) { popover.collection_body() } else { popover };
     let _ = popover.show(ui, |ui, _| paint_popover(app, ui));
     if !open {
         app.ui.paint_popover = None;
     }
 }
 
-/// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer toggle above that panel's body.
+/// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer / Gradient toggle above that panel's body.
 /// The mixer is the Color panel, so its menu comes along: the color modes (Grayscale, RGB, HSB,
-/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249).
+/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer edits the gradient stop selected in the
+/// Gradient view, and a double-click on a stop there opens its color.
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let mixer = app.ui.paint_popover.is_some_and(|p| p.mixer);
+    let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
+    let mixer = view == ChipView::Mixer;
     let mut picked = None;
     Row::new().show(ui, |ui, _| {
-        for (icon, tip, m) in [("swatch-book", tl!("Swatches"), false), ("palette", tl!("Color Mixer (Shift-click the chip)"), true)] {
-            if IconButton::new(IconId::new(icon)).label(tip).tooltip(tip).selected(mixer == m).show(ui).clicked() {
-                picked = Some(m);
+        let views = [
+            ("swatch-book", tl!("Swatches"), ChipView::Swatches),
+            ("palette", tl!("Color Mixer (Shift-click the chip)"), ChipView::Mixer),
+            ("dc-gradient", tl!("Gradient"), ChipView::Gradient),
+        ];
+        for (icon, tip, v) in views {
+            if IconButton::new(IconId::new(icon)).label(tip).tooltip(tip).selected(view == v).show(ui).clicked() {
+                picked = Some(v);
             }
         }
         if mixer {
@@ -1181,14 +1214,14 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
             });
         }
     });
-    if let (Some(m), Some(open)) = (picked, &mut app.ui.paint_popover) {
-        open.mixer = m;
+    if let (Some(v), Some(open)) = (picked, &mut app.ui.paint_popover) {
+        open.view = v;
     }
     Divider::horizontal().show(ui);
-    if mixer {
-        color::show(app, ui);
-    } else {
-        swatches::popover(app, ui);
+    match view {
+        ChipView::Mixer => color::show(app, ui),
+        ChipView::Gradient => gradient::show(app, ui),
+        ChipView::Swatches => swatches::popover(app, ui),
     }
 }
 
@@ -1212,18 +1245,24 @@ pub(crate) fn command_warning(answer: &Value) -> Option<&str> {
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
 /// it as one undo step. Falls back to a plain run when no document is open.
 pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) {
+    let _ = try_live_run(app, label, cmd, params, phase);
+}
+
+pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) -> Result<(), String> {
     // The canvas press that took the field's focus committed this gesture already (`committed_preview`).
     if phase == Live::Released && std::mem::take(&mut app.canvas.committed_preview) {
-        return;
+        return Ok(());
     }
-    if app.begin_interaction(label).is_ok() {
+    let setup = app.begin_interaction(label);
+    if setup.is_ok() {
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
         }
-        match app.session.preview(cmd, &params) {
+        let edit = app.session.preview(cmd, &params).map_err(|e| e.to_string());
+        match &edit {
             Ok(answer) => {
-                let warning = command_warning(&answer);
+                let warning = command_warning(answer);
                 let shown = app.ui.live_warning.take();
                 if let Some(warning) = warning {
                     app.status(warning.to_string());
@@ -1238,16 +1277,18 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
                     }
                 }
             }
-            Err(e) => app.ui.status = e.to_string(),
+            Err(e) => app.ui.status.clone_from(e),
         }
-        if phase == Live::Released
-            && let Err(e) = app.session.commit_interaction()
-        {
-            app.ui.status = e.to_string();
+        let commit = if phase == Live::Released { app.session.commit_interaction().map_err(|e| e.to_string()) } else { Ok(()) };
+        if let Err(e) = &commit {
+            app.ui.status.clone_from(e);
         }
         app.sync_views();
+        edit.map(drop).and(commit)
     } else if phase == Live::Released {
-        app.run(cmd, params).ok();
+        app.run(cmd, params).map(drop)
+    } else {
+        setup
     }
 }
 
@@ -1301,21 +1342,33 @@ pub(crate) fn label_or_name(s: &str, built_in: bool) -> &str {
     crate::i18n::label_or_name(crate::i18n::current(), s, built_in)
 }
 
-/// The Session's recent colors (which every paint command feeds) as a wrapping palette named
-/// "Recent Colors"; returns the one clicked, for the caller to apply. A cell drags its color as a
-/// solid paint, which the Swatches panel makes a swatch of.
-pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui) -> Option<Color> {
+/// The Session's recent colors (which every paint command feeds) as a wrapping row of swatch cells named
+/// "Recent Colors", at the cell size of the panel's swatch grid, `per_row` cells to a row where the caller takes its
+/// width from its content (a popover) and as many as the width holds otherwise; returns the one clicked, for the caller
+/// to apply. A cell drags its color as a solid paint, which the Swatches panel makes a swatch of.
+pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<usize>) -> Option<Color> {
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(c.to_hex()), srgba(c))).collect();
-    // A colour no cell holds, so no cell shows as picked and every click is a pick.
-    let mut picked = Srgba::BLACK.with_alpha(0.0);
     let dragged = stored.clone();
-    let out = SwatchPalette::new(tl!("Recent Colors"), Bind::bound(&mut picked), &cells)
+    // The row holds no selection between frames, so every click is a pick.
+    let mut current = Selection::default();
+    let mut table = SwatchTable::new(tl!("Recent Colors"), &cells)
         .spacing(SwatchSpacing::Spaced)
-        .drag_payload(move |drag: &ListDrag<usize>| dragged.get(drag.grabbed).map(|c| PanelDrag::paint(Paint::solid(*c))))
-        .show(ui);
+        .tips(true)
+        .activate(ActivateOn::Click)
+        .space(SpaceAction::ActivateLead)
+        .selection(Bind::bound(&mut current))
+        .drag_payload(move |drag: &ListDrag<usize>| dragged.get(drag.grabbed).map(|c| PanelDrag::paint(Paint::solid(*c))));
+    if let Some(n) = per_row {
+        table = table.per_row(n);
+    }
+    let out = table.show_all(ui);
+    // A secondary click selects a cell without activating it, and picks it too.
+    let secondary =
+        || ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary) || i.pointer.button_released(egui::PointerButton::Secondary));
+    let picked = out.open.or_else(|| out.selected.filter(|_| secondary()));
     // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
-    out.picked_swatch.and_then(|i| stored.get(i).copied())
+    picked.and_then(|i| stored.get(i).copied())
 }
 
 /// A colour as command JSON, keeping its model.

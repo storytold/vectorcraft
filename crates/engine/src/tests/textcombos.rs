@@ -3,10 +3,10 @@
 //! alignment; editing and undo across them; and a save round trip with all of them on.
 //! (`vectorcraft_text`'s `tests_combos` covers the layout side.)
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::text::INLINE_CHAR;
 use vectorcraft_doc::{AreaFit, Composer, Justify, NodeKind, TextKind, TextObject, VerticalAlign};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -61,9 +61,8 @@ fn assert_tight(s: &Session, id: NodeId, what: &str) {
     let b = frame(s, id);
     let mut less = t.clone();
     less.area.fit = AreaFit::None;
-    less.kind = TextKind::Area {
-        frame: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::Shape::to_path(&Rect::new(b.x0, b.y0, b.x1, b.y1 - 1.0), 0.1)),
-    };
+    less.kind =
+        TextKind::Area { frame: craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&Rect::new(b.x0, b.y0, b.x1, b.y1 - 1.0), 0.1)) };
     assert!(lay(&less).overflow, "{what}: a point less overflows ({b:?})");
 }
 

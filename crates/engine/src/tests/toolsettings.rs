@@ -417,7 +417,7 @@ fn spiral_decay_is_normalized_for_active_and_inactive_tools_and_preferences() {
 
 #[test]
 fn legacy_spiral_decay_preferences_report_the_ratio_drawn_after_reopening() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     use vectorcraft_tools::{PointerEvent, PointerKind};
 
     // Older versions saved 100–150, although their geometry already capped the ratio at 0.9999.

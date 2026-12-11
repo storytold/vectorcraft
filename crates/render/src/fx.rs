@@ -49,11 +49,11 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
+use craft_geom::{Affine, BezPath, FillRule, PathEl, Point, Rect, Shape, Size, Vec2};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_effects::pixel::{Channels, PixelFx};
 use vectorcraft_effects::{self as effects, GeomContext, RasterFx};
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathEl, Point, Rect, Shape, Size, Vec2};
 use vello_common::filter_effects::{EdgeMode, Filter, FilterPrimitive};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
@@ -63,12 +63,14 @@ use crate::{Frame, Renderer, blend_mode, fill_rule, paint};
 
 mod bounds;
 mod entries;
+mod overlays;
 mod pixels;
 mod placement;
 mod predicates;
 mod raster;
 mod renderer;
 
+pub use overlays::{plugin_effect_objects, plugin_overlays};
 pub use placement::pinned_appearance_for_geometry_edit;
 
 #[cfg(test)]
@@ -87,6 +89,7 @@ pub(crate) use raster::RASTERIZED;
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 pub(crate) use raster::{PIXEL_BUDGET, PixelEntry, linear_key};
+pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::silhouettes;
 

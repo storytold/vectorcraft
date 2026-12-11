@@ -258,7 +258,7 @@ fn layer_names(app: &VectorcraftApp) -> Vec<String> {
 }
 
 /// The bounds and fill of each object on the bottom layer.
-fn bottom_art(app: &VectorcraftApp) -> Vec<(vectorcraft_geom::Rect, vectorcraft_color::Paint)> {
+fn bottom_art(app: &VectorcraftApp) -> Vec<(craft_geom::Rect, vectorcraft_color::Paint)> {
     let doc = &app.session.doc().unwrap().doc;
     let art = doc.layers[0].children().map(|c| c.to_vec()).unwrap_or_default();
     art.iter().map(|n| (n.geometric_bounds().unwrap(), n.appearance.fill_paint())).collect()

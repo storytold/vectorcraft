@@ -76,8 +76,8 @@ mod thumbs;
 pub use controls::{delete, expand, set_filter};
 // PLAN: the sheet's `pub use` of these cannot work: document-panels-w8 declares them `pub(crate)`, which `pub use` cannot re-export.
 pub(crate) use controls::{menu_rows, menu_states, new_layer_unlisted, run};
-pub(crate) use model::shown_name;
 use model::{DocLayers, LayerRows, RowId, isolated_root};
+pub(crate) use model::{by_xml_id, rows_differ, shown_name};
 pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
 
 /// Layers panel options (≡ › Panel Options…), kept with the UI state.
@@ -226,7 +226,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     refresh_rows(app);
     let (Some(st), Some((_, _, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
     let tree = DocLayers::of(st, kept);
-    let source = thumbs::LayerThumbs { doc: &st.doc };
+    let source = thumbs::LayerThumbs { doc: &st.doc, paper: thumbs::layer_paper(st) };
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
         .thumbnails(&thumbnails, &source)

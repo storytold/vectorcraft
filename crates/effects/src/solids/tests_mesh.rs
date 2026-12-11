@@ -1,7 +1,7 @@
+use craft_geom::BezPath;
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
-use vectorcraft_geom::BezPath;
 
 use super::*;
 
@@ -205,7 +205,7 @@ fn a_gradient_takes_the_average_of_its_stops() {
         vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop { opacity: 0.5, ..GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0)) }];
     let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
     assert!(close(mesh_color(&paint, 1.0), [0.5, 0.0, 0.5, 0.75]));
-    let pattern = Paint::Pattern { pattern: "x".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let pattern = Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY };
     assert!(close(mesh_color(&pattern, 0.5), [0.5, 0.5, 0.5, 0.5]));
 }
 
@@ -340,7 +340,7 @@ fn a_stroke_past_the_limits_is_left_out_of_the_export() {
             Point::new(20_000.0 + r * c, 20_000.0 + r * s)
         })
         .collect();
-    let path = PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+    let path = PathData::single(craft_geom::SubPath::polyline(&points, true));
     let n = Node::path(NodeId(1), path, Appearance::basic(Paint::solid(RED), Paint::solid(Color::BLACK), 2.0));
     for id in [EXTRUDE, INFLATE] {
         // Without caps: a cap of 40,000 corners takes more work to cut into triangles than an

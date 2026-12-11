@@ -21,10 +21,10 @@ mod warp;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{BezPath, Rect};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -174,7 +174,7 @@ impl Calligraphic {
         if !x.is_finite() {
             value.clamp(lo, hi)
         } else if i == 0 {
-            vectorcraft_geom::normalize_deg(x)
+            craft_geom::normalize_deg(x)
         } else {
             x.clamp(lo, hi)
         }
@@ -1424,7 +1424,7 @@ pub fn expand(doc: &Document, n: &Node) -> Option<Node> {
 }
 
 /// A filled path node painted with `paint` (brush output).
-pub(crate) fn filled(path: vectorcraft_geom::PathData, paint: &Paint) -> Node {
+pub(crate) fn filled(path: craft_geom::PathData, paint: &Paint) -> Node {
     Node::path(NodeId(0), path, Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(paint.clone()))], ..Default::default() })
 }
 
@@ -1439,7 +1439,7 @@ pub fn preview_path(w: f64, h: f64) -> BezPath {
 
 /// Union of the geometric bounds of `nodes`.
 pub fn pieces_bounds(nodes: &[Node]) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.visual_bounds()))
+    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds()))
 }
 
 #[cfg(test)]

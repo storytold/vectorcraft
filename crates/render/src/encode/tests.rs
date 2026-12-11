@@ -1,6 +1,6 @@
+use craft_geom::{Point, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Node, NodeKind, TextObject};
-use vectorcraft_geom::{Point, shapes};
 
 use super::png::{PngOptions, encode, pixels_per_metre};
 use super::*;
@@ -455,7 +455,7 @@ fn art_bounds_take_in_the_effects_in_a_symbols_art() {
     art.appearance.effects.push(shadow);
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Box".into(), art: std::sync::Arc::new(art) });
     let (id, l) = (d.alloc_id(), d.layers[0].id);
-    let xf = vectorcraft_geom::Affine::translate((20.0, 20.0));
+    let xf = craft_geom::Affine::translate((20.0, 20.0));
     d.insert(Some(l), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf })).unwrap();
     let b = art_bounds(&d).unwrap();
     assert!(b.x0 <= 20.0 && b.x1 >= 38.0, "the art from x 20 and its shadow to x 38: {b:?}");
@@ -478,7 +478,7 @@ fn art_bounds_take_in_the_effects_of_groups_type_and_images() {
         key: "image".into(),
         width: 30,
         height: 30,
-        xf: vectorcraft_geom::Affine::translate((20.0, 50.0)),
+        xf: craft_geom::Affine::translate((20.0, 50.0)),
         link: None,
         placement: Default::default(),
         pixels: None,

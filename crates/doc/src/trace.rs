@@ -233,8 +233,8 @@ mod tests {
     #[test]
     fn live_trace_result_bounds_exclude_the_retained_bitmap_at_any_angle() {
         use crate::{Appearance, Document, ImageObject, NodeId, NodeKind};
+        use craft_geom::{Affine, PathData, Point, Rect, SubPath};
         use std::sync::Arc;
-        use vectorcraft_geom::{Affine, PathData, Point, Rect, SubPath};
         let mut source = Node::new(
             NodeId(2),
             NodeKind::Image(Box::new(ImageObject {

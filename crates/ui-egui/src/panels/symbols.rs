@@ -97,7 +97,7 @@ impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
             SymbolThumb::Symbol { .. } => render_thumb(&mut renderer, self.doc, self.name, request.side),
             SymbolThumb::Art { w, h, art, .. } => {
                 let [x0, y0, x1, y1] = art.map(f64::from_bits);
-                render_art(&mut renderer, self.doc, self.name, vectorcraft_geom::Rect::new(x0, y0, x1, y1), (*w, *h))
+                render_art(&mut renderer, self.doc, self.name, craft_geom::Rect::new(x0, y0, x1, y1), (*w, *h))
             }
         };
         img.map_or(ThumbRender::Blank, |img| ThumbRender::Ready(crate::canvas::color_image_owned(img)))
@@ -127,7 +127,7 @@ pub(crate) fn paint_symbol(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document
 /// Symbol `name`'s art on white in `rect`, its bounds `art` (at its own size, as a mapped graphic
 /// measures them) stretched to fill `rect`, as a box the art is scaled into shows it. The art is
 /// rendered at most [`MAX_THUMB_PX`] pixels on a side, keyed by its key in `keys`.
-pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, art: vectorcraft_geom::Rect) {
+pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, art: craft_geom::Rect) {
     let Some(&key) = keys.keys.get(name) else { return };
     let ppp = cx.pixels_per_point();
     let (w, h) = (thumb_px(rect.width(), ppp), thumb_px(rect.height(), ppp));
@@ -204,7 +204,7 @@ fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str
     let layer = d.alloc_id();
     d.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
     let id = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::scale_non_uniform(w / 20.0, h / 20.0);
+    let xf = craft_geom::Affine::scale_non_uniform(w / 20.0, h / 20.0);
     d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })).ok()?;
     r.render_thumbnail_words(&d, id, px)
 }
@@ -216,7 +216,7 @@ fn render_art(
     r: &mut vectorcraft_render::Renderer,
     doc: &Document,
     name: &str,
-    art: vectorcraft_geom::Rect,
+    art: craft_geom::Rect,
     (w, h): (u32, u32),
 ) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     let (aw, ah) = (art.width(), art.height());
@@ -228,10 +228,9 @@ fn render_art(
     let layer = d.alloc_id();
     d.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
     let id = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::scale_non_uniform(sw / 20.0, sh / 20.0);
+    let xf = craft_geom::Affine::scale_non_uniform(sw / 20.0, sh / 20.0);
     let n = Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }));
-    let view =
-        vectorcraft_geom::Affine::scale_non_uniform(f64::from(w) / aw, f64::from(h) / ah) * vectorcraft_geom::Affine::translate((-art.x0, -art.y0));
+    let view = craft_geom::Affine::scale_non_uniform(f64::from(w) / aw, f64::from(h) / ah) * craft_geom::Affine::translate((-art.x0, -art.y0));
     r.render_node_words(&d, &n, u16::try_from(w).ok()?, u16::try_from(h).ok()?, view)
 }
 
@@ -398,7 +397,7 @@ fn item_command(app: &mut VectorcraftApp, name: &str, command: &str) {
                 .view()
                 .map(|v| v.center)
                 .or_else(|| app.session.active().and_then(|st| st.doc.artboards.first().map(|a| a.rect.center())))
-                .unwrap_or(vectorcraft_geom::Point::ZERO);
+                .unwrap_or(craft_geom::Point::ZERO);
             run_reported(app, "symbol.place", json!({ "name": name, "x": center.x, "y": center.y }));
         }
         ITEM_EDIT => run_reported(app, "symbol.edit", json!({ "name": name })),

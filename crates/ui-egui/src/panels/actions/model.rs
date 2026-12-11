@@ -347,9 +347,29 @@ pub mod prefs {
         Value::Array(sets).serialize(s)
     }
 
+    /// Rewrites the steps of the sets [`serialize`] wrote for a file that has no null (the
+    /// preferences' TOML): a step without params becomes `[command]`, and one whose params hold a
+    /// null becomes `[command, {}, "<params as JSON>"]`. [`step_of`] reads both back as they were.
+    pub fn without_nulls(sets: &mut Value) {
+        let actions = sets.as_array_mut().into_iter().flatten().filter_map(|set| set.get_mut("actions")?.as_array_mut()).flatten();
+        let steps = actions.filter_map(|action| action.get_mut("steps")?.as_array_mut()).flatten();
+        for step in steps.filter_map(Value::as_array_mut) {
+            match step.get(1) {
+                Some(Value::Null) => step.truncate(1),
+                Some(params) if crate::settings::holds_null(params) => {
+                    let text = params.to_string();
+                    step.truncate(1);
+                    step.extend([json!({}), Value::String(text)]);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn step_of(value: &Value) -> Option<ActionStep> {
         let pair = value.as_array()?;
-        Some(ActionStep::new(pair.first()?.as_str()?, pair.get(1).cloned().unwrap_or(Value::Null)))
+        let encoded = pair.get(2).and_then(Value::as_str).and_then(|text| serde_json::from_str(text).ok());
+        Some(ActionStep::new(pair.first()?.as_str()?, encoded.or_else(|| pair.get(1).cloned()).unwrap_or(Value::Null)))
     }
 
     /// The action a saved value holds; damaged options read as none, none and false.

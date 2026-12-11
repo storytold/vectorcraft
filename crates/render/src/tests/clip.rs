@@ -2,9 +2,9 @@
 //! group's members, text outlines; with nothing to clip by the clipped art is hidden.
 
 use crate::*;
+use craft_geom::{PathData, Point, SubPath, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle};
-use vectorcraft_geom::{PathData, Point, SubPath, shapes};
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 const CLEAR: [u8; 4] = [0, 0, 0, 0];

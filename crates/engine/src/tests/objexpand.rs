@@ -3,10 +3,10 @@
 //! pattern fills into their tiles inside a clip group, and Create Gradient Mesh taking a gradient
 //! fill's colours.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -80,7 +80,7 @@ fn fill_color(n: &Node) -> Color {
 fn render(s: &Session) -> vectorcraft_render::Rendered {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts)
+    vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts)
 }
 
 /// The mean difference of the colour channels of two renders.
@@ -628,7 +628,7 @@ fn a_conic_gradient_becomes_wedges_or_a_mesh_that_paint_it() {
     let (_, wedges) = clip_parts(&g);
     assert_eq!(wedges.len(), 180);
     let first = wedges[0].path_data().unwrap().subpaths[0].anchors[0].p;
-    assert!(first.distance(vectorcraft_geom::Point::new(100.0, 100.0)) < 1e-9, "wedges start at the center: {first:?}");
+    assert!(first.distance(craft_geom::Point::new(100.0, 100.0)) < 1e-9, "wedges start at the center: {first:?}");
     let after = render(&s);
     assert!(differing(&before, &after, 48) < 200, "{}", differing(&before, &after, 48));
     assert!(mean_diff(&before, &after) < 2.0, "{}", mean_diff(&before, &after));
@@ -672,7 +672,7 @@ fn a_mirrored_or_flat_conic_expands_as_the_canvas_draws_it() {
             let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
             let n = d.node_mut(id).unwrap();
             let Paint::Gradient(mut g) = n.appearance.fill_paint().clone() else { panic!("a gradient fill") };
-            let (start, end) = (vectorcraft_geom::Point::new(90.0, 110.0), vectorcraft_geom::Point::new(130.0, 80.0));
+            let (start, end) = (craft_geom::Point::new(90.0, 110.0), craft_geom::Point::new(130.0, 80.0));
             g.geom = Some(vectorcraft_color::GradientGeom { start, end, aspect, focal: None });
             n.appearance.set_fill(Paint::Gradient(g));
             let before = render(&s);
@@ -703,7 +703,7 @@ fn a_diamond_gradient_becomes_nested_squares_or_a_mesh_that_paint_it() {
     let corners = |n: &Node| n.path_data().unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect::<Vec<_>>();
     let (outer, inner) = (corners(squares[0]), corners(squares[119]));
     assert_eq!((outer.len(), inner.len()), (4, 4));
-    let reach = |pts: &[vectorcraft_geom::Point]| pts.iter().map(|p| p.distance(vectorcraft_geom::Point::new(100.0, 100.0))).fold(0.0, f64::max);
+    let reach = |pts: &[craft_geom::Point]| pts.iter().map(|p| p.distance(craft_geom::Point::new(100.0, 100.0))).fold(0.0, f64::max);
     assert!(reach(&outer) > reach(&inner) * 100.0, "largest first: {outer:?} then {inner:?}");
     let after = render(&s);
     assert!(differing(&before, &after, 48) < 200, "{}", differing(&before, &after, 48));
@@ -743,7 +743,7 @@ fn a_turned_or_flat_diamond_expands_as_the_canvas_draws_it() {
             let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
             let n = d.node_mut(id).unwrap();
             let Paint::Gradient(mut g) = n.appearance.fill_paint().clone() else { panic!("a gradient fill") };
-            let (start, end) = (vectorcraft_geom::Point::new(90.0, 110.0), vectorcraft_geom::Point::new(130.0, 80.0));
+            let (start, end) = (craft_geom::Point::new(90.0, 110.0), craft_geom::Point::new(130.0, 80.0));
             g.geom = Some(vectorcraft_color::GradientGeom { start, end, aspect, focal: None });
             n.appearance.set_fill(Paint::Gradient(g));
             let before = render(&s);
@@ -2121,8 +2121,8 @@ fn expand_info_counts_two_fills_but_not_a_plain_rectangle() {
 /// and the stroke's.
 #[test]
 fn a_shadow_before_a_skipped_transform_expands_with_its_own_offset() {
+    use craft_geom::{Anchor, PathData, Point, SubPath};
     use vectorcraft_doc::{Appearance, Effect};
-    use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
     let anchors = (0..=30_000)
         .map(|i| {
             let x = 2.0 * f64::from(i);

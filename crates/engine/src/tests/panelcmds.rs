@@ -132,20 +132,20 @@ fn artboards_are_added_and_duplicated_on_a_side() {
     let src = board(&s, 0);
     let before = undo(&s);
     assert_eq!(s.execute("artboard.new", &json!({"beside": 0, "side": "bottom"})).unwrap()["index"], 1);
-    assert_eq!(board(&s, 1), src + vectorcraft_geom::Vec2::new(0.0, src.height() + 20.0), "same size, 20 pt below");
+    assert_eq!(board(&s, 1), src + craft_geom::Vec2::new(0.0, src.height() + 20.0), "same size, 20 pt below");
     assert_eq!(undo(&s), before + 1, "one undo step");
     assert!(!s.doc().unwrap().doc.artboard_has_art(board(&s, 1)), "the new artboard is empty");
     s.execute("artboard.new", &json!({"beside": 0, "side": "left"})).unwrap();
-    assert_eq!(board(&s, 2), src + vectorcraft_geom::Vec2::new(-(src.width() + 20.0), 0.0));
+    assert_eq!(board(&s, 2), src + craft_geom::Vec2::new(-(src.width() + 20.0), 0.0));
     s.execute("artboard.new", &json!({"side": "top"})).unwrap();
-    assert_eq!(board(&s, 3), board(&s, 2) + vectorcraft_geom::Vec2::new(0.0, -(src.height() + 20.0)), "by default beside the last");
+    assert_eq!(board(&s, 3), board(&s, 2) + craft_geom::Vec2::new(0.0, -(src.height() + 20.0)), "by default beside the last");
     s.execute("artboard.new", &json!({"side": "top", "beside": null, "x": null})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
 
     let before = undo(&s);
     let out = s.execute("artboard.duplicate", &json!({"index": 0, "side": "right", "art": true})).unwrap();
     assert_eq!(out["index"], 4);
-    let dv = vectorcraft_geom::Vec2::new(src.width() + 20.0, 0.0);
+    let dv = craft_geom::Vec2::new(src.width() + 20.0, 0.0);
     assert_eq!(board(&s, 4), src + dv, "the copy sits 20 pt right of the artboard it copies");
     let copies: Vec<NodeId> = out["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
     assert_eq!(copies.len(), 1);
@@ -546,11 +546,10 @@ fn duplicate_artboard_and_alt_drag_copy_artwork_larger_than_artboard() {
     assert!(!alt_copies.contains(&bg_id) && !alt_copies.contains(&banner_id));
     s.execute("edit.undo", &json!({})).unwrap();
 
-    // 3. Move artboard with Artboard tool / command (artboard.move with moveArt: true).
-    // Under strict containment (#890 / #1295), overhanging art stays behind during plain move.
+    // 3. Move artboard with Artboard tool / command (artboard.move with moveArt: true): the move
+    // takes the overhanging art the copy takes (#1295).
     let moved = s.execute("artboard.move", &json!({"index": 0, "dx": 200, "dy": 100, "moveArt": true})).unwrap();
-    let moved_ids = ids(&moved["moved"]);
-    assert_eq!(moved_ids.len(), 0, "move leaves overhanging artwork behind: {moved_ids:?}");
+    assert_eq!(ids(&moved["moved"]), vec![bg_id, banner_id], "the move takes the overhanging artwork");
 }
 
 /// New Artboard and Artboard Options trim the name they are given, as the Artboards panel's rename
@@ -1252,7 +1251,7 @@ fn locked_art_session(on: bool) -> Session {
 }
 
 /// The bounds of every object in the document, and how many objects the clipboard holds.
-fn art_and_clipboard(s: &Session) -> (Vec<Option<vectorcraft_geom::Rect>>, usize) {
+fn art_and_clipboard(s: &Session) -> (Vec<Option<craft_geom::Rect>>, usize) {
     let mut art = vec![];
     for layer in &s.doc().unwrap().doc.layers {
         layer.walk(&mut |n| {
@@ -2405,8 +2404,8 @@ fn delete_empty_artboards_check_matches_measuring_after_varied_changes() {
 /// [`Document::any_artboard_without_art`] answers as asking [`Document::artboard_has_art`] of each.
 #[test]
 fn empty_artboard_checks_match_the_visual_bounds_on_varied_strokes() {
+    use craft_geom::Rect;
     use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
-    use vectorcraft_geom::Rect;
     let mut seed: u64 = 0xa27b_0a2d_e6b7;
     let mut next = |n: u64| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

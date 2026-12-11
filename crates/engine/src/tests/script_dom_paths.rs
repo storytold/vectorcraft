@@ -1,10 +1,10 @@
 //! The script object model's paths, path points and colors.
 
+use craft_geom::Point;
+use craft_geom::path::AnchorKind;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{LineCap, LineJoin};
-use vectorcraft_geom::Point;
-use vectorcraft_geom::path::AnchorKind;
 
 use crate::*;
 
@@ -1656,7 +1656,7 @@ fn point_edits_are_written_before_the_next_other_member_reads() {
     );
     let out: Vec<Value> = out.iter().map(rounded).collect();
     assert_eq!(out, vec![json!([0, 300, 40, 240]), json!([90, 210, 150, 150]), json!([0, 300, 50, 240])]);
-    assert_eq!(node(&s, a).path_data().unwrap().subpaths[0].anchors[1].p, vectorcraft_geom::Point::new(50.0, 0.0));
+    assert_eq!(node(&s, a).path_data().unwrap().subpaths[0].anchors[1].p, craft_geom::Point::new(50.0, 0.0));
 }
 
 #[test]
@@ -1749,8 +1749,8 @@ fn filled_true_on_a_compound_member_places_the_gradient_on_the_compound() {
         s.execute("paint.setFill", &json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
         if let Paint::Gradient(g) = &mut s.paint.fill {
             g.geom = Some(vectorcraft_color::GradientGeom {
-                start: vectorcraft_geom::Point::new(0.0, 0.5),
-                end: vectorcraft_geom::Point::new(1.0, 0.5),
+                start: craft_geom::Point::new(0.0, 0.5),
+                end: craft_geom::Point::new(1.0, 0.5),
                 aspect: 1.0,
                 focal: None,
             });
@@ -2014,8 +2014,8 @@ fn reading_an_unrelated_path_keeps_point_edits_written_together() {
     assert_eq!(node(&s, b), before);
     let edited = node(&s, a);
     let anchors = &edited.path_data().unwrap().subpaths[0].anchors;
-    assert_eq!(anchors[0].p, vectorcraft_geom::Point::new(20.0, 270.0));
-    assert_eq!(anchors[1].p, vectorcraft_geom::Point::new(50.0, 270.0));
+    assert_eq!(anchors[0].p, craft_geom::Point::new(20.0, 270.0));
+    assert_eq!(anchors[1].p, craft_geom::Point::new(50.0, 270.0));
 }
 
 /// Removing the one point that was not direct-selected leaves every point selected, which
@@ -2281,7 +2281,7 @@ fn scaling_an_empty_path_with_line_widths_scales_its_stroke() {
 
 #[test]
 fn filled_true_throws_for_a_new_art_pattern_it_cannot_give() {
-    let placed = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::scale(2.0) };
+    let placed = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::scale(2.0) };
     for (paint, says) in [(placed, "placement of its own"), (vectorcraft_doc::pattern::pattern_paint("Gone"), "not in this document")] {
         for fill in [true, false] {
             let (mut s, _) = doc_with_paints();

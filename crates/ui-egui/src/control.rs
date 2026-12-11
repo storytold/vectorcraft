@@ -48,6 +48,7 @@ use craft::automation::synthetic::{self, Click, Move, Release};
 use craft::automation::{ControlRequest, Reply};
 use craft::behavior::CanvasView;
 use craft::ui::canvas::ViewTurn;
+use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
@@ -1241,6 +1242,8 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
 /// the dialog's held OK ([`Reply::AfterHeldOk`]). The control channel sends that answer to `answer`, and
 /// [`Self::forward`] sends it on as the request's reply.
 pub(crate) struct HeldConfirm {
+    /// The open instance whose confirmation came from the control channel.
+    target: (DialogId, u64),
     /// Where the control channel sends the answer.
     answer: std::sync::mpsc::Receiver<Value>,
     /// Where the request's reply goes.
@@ -1256,10 +1259,14 @@ pub(crate) struct HeldConfirm {
 impl HeldConfirm {
     /// Holds the reply of `req`: the control channel answers the returned confirm in its place. `dialog` is the
     /// dialog `req` set, for a set with an `action`, and `before` the libraries hidden before `req` ran.
-    pub(crate) fn hold(req: &mut ControlRequest, dialog: Option<Value>, before: Hiding) -> Self {
+    pub(crate) fn hold(req: &mut ControlRequest, target: (DialogId, u64), dialog: Option<Value>, before: Hiding) -> Self {
         let (to_confirm, answer) = std::sync::mpsc::channel();
         let reply = std::mem::replace(&mut req.reply, to_confirm);
-        Self { answer, reply, params: req.params.clone(), dialog, before }
+        Self { target, answer, reply, params: req.params.clone(), dialog, before }
+    }
+
+    pub(crate) fn confirms(&self, target: (DialogId, u64)) -> bool {
+        self.target == target
     }
 
     /// Sends the control channel's answer on as the request's reply: inside `{dialog, result}` for a set with an
@@ -1477,6 +1484,15 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // A key the command's description doesn't name is an error, not a default (#1442).
             if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
                 return err(e);
+            }
+            // A plug-in command's menu item with parameters opens its dialog, as a click on it does.
+            if method == "ui.menu.invoke" && vectorcraft_engine::cmd::plugin::is_command_id(id) {
+                if app.session.plugins_loading() {
+                    app.session.finish_plugin_loads();
+                }
+                if let Some(opened) = crate::dialogs::plugin::try_open_command(app, id, &params) {
+                    return wrap(opened.map(|()| Value::Null));
+                }
             }
             wrap(app.run(id, params))
         }
@@ -1868,13 +1884,7 @@ pub(crate) struct RotateViewPress {
 
 /// Rotate View belongs to the canvas, not the engine's placeholder tool. Keep its press view
 /// across requests so document-coordinate drags do not move again as the view turns underneath.
-fn rotate_view_pointer(
-    app: &mut VectorcraftApp,
-    kind: PointerKind,
-    position: vectorcraft_geom::Point,
-    screen: bool,
-    shift: bool,
-) -> Result<(), String> {
+fn rotate_view_pointer(app: &mut VectorcraftApp, kind: PointerKind, position: craft_geom::Point, screen: bool, shift: bool) -> Result<(), String> {
     let window = app.session.active().zip(crate::doc_windows::current(app)).map(|(d, w)| (d.uid, w.1)).ok_or("no document")?;
     let document_resets = app.session.tool_resets();
     let stored = if kind == PointerKind::Down { None } else { app.control_rotate_press };
@@ -1994,7 +2004,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
     for ((e, backquote), (kind, x, y, mods)) in events.iter().zip(held).zip(read) {
         let screen = screen(e);
         if rotating {
-            if let Err(e) = rotate_view_pointer(app, kind, vectorcraft_geom::Point::new(x, y), screen, mods.shift) {
+            if let Err(e) = rotate_view_pointer(app, kind, craft_geom::Point::new(x, y), screen, mods.shift) {
                 return err(e);
             }
             continue;
@@ -2005,7 +2015,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
                 None => return err("no canvas yet"),
             }
         } else {
-            vectorcraft_geom::Point::new(x, y)
+            craft_geom::Point::new(x, y)
         };
         // A tilt given in screen axes leans the same way on the page as on the screen.
         let pen = PointerEvent::json_pen(e).map(|q| match &canvas {
@@ -2037,7 +2047,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
 /// artboards share one coordinate space: its document has one page, 0.
 fn document_map(app: &VectorcraftApp) -> impl Fn(usize, egui::Pos2) -> Option<egui::Pos2> + use<> {
     let canvas = app.canvas_view();
-    move |page, at| canvas.filter(|_| page == 0).map(|view| view.to_screen(vectorcraft_geom::Point::new(f64::from(at.x), f64::from(at.y))))
+    move |page, at| canvas.filter(|_| page == 0).map(|view| view.to_screen(craft_geom::Point::new(f64::from(at.x), f64::from(at.y))))
 }
 
 /// The params of an input method in the window host's spelling: `cmd`, which agents still send, is

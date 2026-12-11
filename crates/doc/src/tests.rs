@@ -1,5 +1,5 @@
 use super::*;
-use vectorcraft_geom::shapes;
+use craft_geom::shapes;
 
 mod lookups;
 mod slices;
@@ -436,7 +436,7 @@ fn art_on_artboard_tolerates_roundoff_at_each_edge() {
 }
 
 #[test]
-fn art_for_artboard_copy_takes_artwork_larger_than_artboard_or_with_bleed() {
+fn art_with_artboard_takes_artwork_larger_than_artboard_or_with_bleed() {
     let mut d = Document::new(200.0, 200.0);
     d.setup.bleed = [9.0; 4];
     let layer = d.layers[0].id;
@@ -477,7 +477,7 @@ fn art_for_artboard_copy_takes_artwork_larger_than_artboard_or_with_bleed() {
     assert!(!strict_art.contains(&outside), "strict art_on_artboard excludes outside shape");
 
     // Copying the artboard takes the artwork touching this artboard that belongs to it, or within bleed.
-    let copy_art = d.art_for_artboard_copy(0, false);
+    let copy_art = d.art_with_artboard(0, false);
     assert!(copy_art.contains(&bg), "oversized background is copied with artboard: {copy_art:?}");
     assert!(copy_art.contains(&bleed), "bleed shape is copied with artboard: {copy_art:?}");
     assert!(copy_art.contains(&bleed_margin_only), "bleed-margin-only shape is copied with artboard: {copy_art:?}");
@@ -503,10 +503,62 @@ fn art_for_artboard_copy_takes_artwork_larger_than_artboard_or_with_bleed() {
     d.insert(Some(layer), usize::MAX, Node::path(neighbor_art, shapes::rectangle(Rect::new(190.0, 50.0, 300.0, 150.0)), Appearance::default_art()))
         .unwrap();
 
-    let copy_art0 = d.art_for_artboard_copy(0, false);
+    let copy_art0 = d.art_with_artboard(0, false);
     assert!(!copy_art0.contains(&neighbor_art), "art owned by neighboring Artboard 1 is not copied with Artboard 0");
-    let copy_art1 = d.art_for_artboard_copy(1, false);
+    let copy_art1 = d.art_with_artboard(1, false);
     assert!(copy_art1.contains(&neighbor_art), "art owned by Artboard 1 is copied with Artboard 1");
+}
+
+/// A moved artboard takes an overhanging background, a group crossing its edge, and a clip group
+/// whose clipping path crosses the edge. A partially overlapping object goes with its owner.
+/// Art also on another locked artboard and locked or hidden art stay unless `locked_and_hidden`.
+#[test]
+fn art_moving_with_takes_art_partly_on_the_artboard() {
+    let mut d = Document::new(200.0, 200.0);
+    d.artboards.push(Artboard { id: 2, rect: Rect::new(300.0, 0.0, 500.0, 200.0), ..d.artboards[0].clone() });
+    let layer = d.layers[0].id;
+    let add = |d: &mut Document, n: Node| {
+        let id = n.id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        id
+    };
+    let path = |d: &mut Document, r: Rect| Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default_art());
+    let bg = path(&mut d, Rect::new(-10.0, -10.0, 210.0, 210.0));
+    let bg = add(&mut d, bg);
+    let (g1, g2) = (path(&mut d, Rect::new(150.0, 20.0, 190.0, 40.0)), path(&mut d, Rect::new(190.0, 20.0, 240.0, 40.0)));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(g1), Arc::new(g2)]);
+    let group = add(&mut d, group);
+    // The clip path crosses the left edge; the clipped art reaches the other artboard.
+    let (clip, wide) = (path(&mut d, Rect::new(-20.0, 50.0, 60.0, 100.0)), path(&mut d, Rect::new(-100.0, 50.0, 450.0, 100.0)));
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(wide)], clip: true });
+    let clipped = add(&mut d, clipped);
+    // 20 pt on artboard 0, 100 pt on artboard 1, the center on neither.
+    let span = path(&mut d, Rect::new(180.0, 120.0, 400.0, 140.0));
+    let span = add(&mut d, span);
+    let far = path(&mut d, Rect::new(600.0, 0.0, 700.0, 100.0));
+    let far = add(&mut d, far);
+    // Nothing lies wholly inside artboard 0.
+    assert!(d.art_on_artboard(d.artboards[0].rect, false).is_empty());
+
+    assert_eq!(d.art_moving_with(0, false), vec![bg, group, clipped]);
+    assert_eq!(d.art_moving_with(1, false), vec![span]);
+    assert_eq!(d.art_moving_with(0, false), d.art_with_artboard(0, false), "a move takes what a copy takes");
+    assert_eq!(d.artboard_owning(d.node(span).unwrap().geometric_bounds().unwrap()), Some(1));
+    assert_eq!(d.artboard_owning(d.node(far).unwrap().geometric_bounds().unwrap()), None);
+
+    // Locked and hidden art stays unless `locked_and_hidden`.
+    d.node_mut(bg).unwrap().locked = true;
+    d.node_mut(group).unwrap().visible = false;
+    assert_eq!(d.art_moving_with(0, false), vec![clipped]);
+    assert_eq!(d.art_moving_with(0, true), vec![bg, group, clipped]);
+
+    // Art partly on artboard 0 that also lies on a locked artboard 1 stays unless `locked_and_hidden`.
+    d.artboards[1].locked = true;
+    let mostly0 = path(&mut d, Rect::new(150.0, 160.0, 320.0, 180.0));
+    let mostly0 = add(&mut d, mostly0);
+    assert!(!d.art_moving_with(0, false).contains(&mostly0));
+    assert!(d.art_moving_with(0, true).contains(&mostly0));
+    assert!(d.art_with_artboard(0, false).contains(&mostly0), "a copy takes it");
 }
 
 #[test]
@@ -568,7 +620,17 @@ fn artboard_for_bounds_edge_cases_and_tie_breaks() {
     // Across the gap between the boards, 20 pt on board 0 and 60 on board 1.
     assert_eq!(d.artboard_for_bounds(Rect::new(80.0, 50.0, 260.0, 50.0)), Some(1), "center (170, 50) in the gap: board 1 holds more of it");
     // Only touching a board's corner from outside: no overlap.
-    assert_eq!(d.artboard_for_bounds(Rect::new(-100.0, 0.0, 0.0, 0.0)), None);
+    let touching = Rect::new(-100.0, 0.0, 0.0, 0.0);
+    assert_eq!(d.artboard_for_bounds(touching), None);
+    assert_eq!(d.artboard_owning(touching), None);
+
+    // Both bleeds hold these unowned bounds. The first match uses the edge tolerance.
+    d.setup.bleed = [60.0; 4];
+    let in_both_bleeds = Rect::new(150.0, 20.0, 160.0 + 0.5e-6, 40.0);
+    assert_eq!(d.artboard_for_bounds(in_both_bleeds), None);
+    assert!(d.artboard_takes(0, in_both_bleeds));
+    assert!(d.artboard_takes(1, in_both_bleeds));
+    assert_eq!(d.artboard_owning(in_both_bleeds), Some(0));
 }
 
 /// The art on a locked artboard (each object of a layer whose bounds overlap it, a group as one

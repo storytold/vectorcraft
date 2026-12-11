@@ -341,7 +341,7 @@ fn clear_selection_perf() {
         let r: Vec<NodeId> = (0..n)
             .map(|i| {
                 let (x, y) = ((i % 400) as f64 * 10.0, (i / 400) as f64 * 10.0);
-                b.rect(vectorcraft_geom::Rect::new(x, y, x + 8.0, y + 8.0), vectorcraft_color::Color::rgb(0.2, 0.4, 0.6), |_| {})
+                b.rect(craft_geom::Rect::new(x, y, x + 8.0, y + 8.0), vectorcraft_color::Color::rgb(0.2, 0.4, 0.6), |_| {})
             })
             .collect();
         let doc = b.build();

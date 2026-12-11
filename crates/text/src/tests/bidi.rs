@@ -230,7 +230,7 @@ fn arrows_keep_to_their_line_where_a_wrapped_line_starts_at_the_same_x() {
 fn wrapping_retains_logical_line_ranges_and_reorders_each_line() {
     let s = "שלום עולם שלום עולם שלום עולם";
     let mut t = TextObject::point(Point::ZERO, s, CharStyle::default());
-    t.kind = TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 55.0, 400.0).to_path(0.1)) };
+    t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 55.0, 400.0).to_path(0.1)) };
     let l = layout(FontDb::global(), &t);
     assert!(l.lines.len() > 1);
     assert!(!l.overflow);
@@ -429,7 +429,7 @@ fn bidi_isolates_numbers_and_brackets_keep_valid_clusters() {
 #[test]
 fn right_aligned_wrapped_rtl_keeps_trailing_spaces_outside_content() {
     let mut t = TextObject::point(Point::ZERO, "שלום עולם שלום עולם שלום עולם", CharStyle::default());
-    t.kind = TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 80.0, 400.0).to_path(0.1)) };
+    t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 80.0, 400.0).to_path(0.1)) };
     t.para.justify = vectorcraft_doc::Justify::Right;
     let l = layout(FontDb::global(), &t);
     assert!(l.lines.len() > 1);
@@ -455,7 +455,7 @@ fn automatic_alignment_follows_each_paragraph_and_explicit_choices_win() {
         t.para.justify = vectorcraft_doc::Justify::Auto;
         let l = layout(db, &t);
         assert!((l.lines[0].x1).abs() < 1e-6, "RTL point type grows left from its anchor: {s}");
-        t.kind = TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
+        t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
         let l = layout(db, &t);
         assert!((l.lines[0].x1 - 200.0).abs() < 1e-6);
         t.para.justify = vectorcraft_doc::Justify::Left;
@@ -658,7 +658,7 @@ fn overflowing_rtl_type_on_a_path_keeps_the_start_of_its_text() {
     let s = "שלום עולם ".repeat(8);
     let mut t = TextObject::point(Point::ZERO, &s, CharStyle::default());
     let line = kurbo::Line::new((0.0, 0.0), (100.0, 0.0)).to_path(0.1);
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
     let l = layout(FontDb::global(), &t);
     assert!(l.overflow && !l.glyphs.is_empty());
     let shown: Vec<_> = source_clusters(&l).into_iter().map(|(byte, _)| byte).collect();
@@ -680,7 +680,7 @@ fn overflowing_rtl_type_on_a_spaced_curve_keeps_the_start_of_its_text() {
     path.line_to((60.0, 0.0));
     path.extend(kurbo::Arc::new((60.0, 12.0), (12.0, 12.0), -std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 0.0).append_iter(0.1));
     let mut t = TextObject::point(Point::ZERO, &s, CharStyle::default());
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
     for spacing in (-12..=12).map(|i| f64::from(i) * 5.0) {
         t.path_spacing = spacing;
         let l = layout(FontDb::global(), &t);
@@ -699,13 +699,13 @@ fn mixed_type_on_a_path_hangs_its_final_period() {
     let s = "bא.";
     let line = kurbo::Line::new((0.0, 0.0), (400.0, 0.0)).to_path(0.1);
     let mut t = TextObject::point(Point::ZERO, s, CharStyle::default());
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
     t.para.roman_hanging = true;
     let advances: Vec<f64> = layout(FontDb::global(), &t).glyphs.iter().map(|g| g.advance).collect();
     assert_eq!(advances.len(), 3);
     // The end bracket halfway through the period, with path beyond it.
     let end = advances[0] + advances[1] + advances[2] * 0.5;
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: Some(end / 400.0) };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: Some(end / 400.0) };
     let l = layout(FontDb::global(), &t);
     assert!(l.glyphs.iter().any(|g| g.byte == s.len() - 1), "the period shows");
     assert!(!l.overflow, "all of it fits");
@@ -720,7 +720,7 @@ fn stepped_hebrew(db: &FontDb, n: usize, steps: &[f64], path: &BezPath, (start, 
     let mut t = TextObject::point(Point::ZERO, "", style.clone());
     t.runs = (0..n).map(|i| TextRun { text: letters[i % letters.len()].to_string(), style: style.clone(), inline: None }).collect();
     let long = kurbo::Line::new((0.0, 0.0), (100_000.0, 0.0)).to_path(0.1);
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&long), start: 0.0, end: None };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&long), start: 0.0, end: None };
     let advances = |t: &TextObject| {
         let l = layout(db, t);
         assert!(!l.overflow);
@@ -737,7 +737,7 @@ fn stepped_hebrew(db: &FontDb, n: usize, steps: &[f64], path: &BezPath, (start, 
     for (i, adv) in advances(&t).into_iter().enumerate() {
         assert!((adv - steps[i % steps.len()]).abs() < 1e-9, "letter {i} takes {adv}");
     }
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(path), start, end };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(path), start, end };
     t
 }
 
@@ -797,7 +797,7 @@ fn the_longest_rtl_start_on_a_path_is_the_one_each_start_gives() {
                 for end in (1..=25).map(|i| f64::from(i) * 0.02) {
                     t.para.direction = direction;
                     t.para.justify = justify;
-                    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: Some(end) };
+                    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: Some(end) };
                     let (found, each) = (layout(&db, &t), crate::layout::layout_trying_each_start(&db, &t));
                     let case = format!("{s:?} {direction:?} {justify:?} {end}");
                     overflowed += usize::from(found.overflow);

@@ -368,7 +368,8 @@ fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<Vec<Value>> {
 }
 
 /// Once per frame: run what the finished dialog left to do, follow a running search, stop the search
-/// of a dialog that is gone, and with no dialog open open the dialog of the first queued document
+/// of a dialog that is gone, and with no modal dialog or popup open ([`VectorcraftApp::dialog_has_keys`]:
+/// a panel in an icon column's flyout does not count) open the dialog of the first queued document
 /// that is still open and still misses fonts.
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
     let answered = app.dialogs().and_then(|d| d.with(|h| h.take::<MissingFontsDialog>()));
@@ -377,7 +378,7 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
     }
     follow_open(app);
     stop_when_closed(app);
-    while !app.any_dialog_open() && !app.ui.pending_fonts.is_empty() {
+    while !app.dialog_has_keys() && !app.ui.pending_fonts.is_empty() {
         let uid = app.ui.pending_fonts.remove(0);
         let Some(dialog) = dialog_for(app, uid) else { continue };
         let Some(dialogs) = app.dialogs() else { return };

@@ -1,8 +1,8 @@
 //! Perspective Selection tool: scaling in perspective, Alt-drag copies, moving perpendicular to the
 //! plane (5), Transform Again and arrow nudges in perspective.
 
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
-use vectorcraft_geom::{Point, Rect, Vec2};
 use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
 use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind, ToolKey};
 

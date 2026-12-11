@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RasterEffectsSettings, Scaling};
-use vectorcraft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rearrange All Artboards…",
             ["Object", "Artboards"],
             None,
-            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft (leftToRight: right-to-left mirrors the order along the rows), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out; a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
+            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft (leftToRight: right-to-left mirrors the order along the rows), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out; a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
             has_doc,
             rearrange_artboards
         ),
@@ -278,7 +278,7 @@ fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let start = if absolute { 0.0 } else { d.bbox_angle(&owners) };
     // An angle within the tolerance of 0 is stored as 0, as `Node::turn_boxes` stores it.
-    let target = match vectorcraft_geom::normalize_deg(start + angle) {
+    let target = match craft_geom::normalize_deg(start + angle) {
         a if a.abs() <= BOX_EPS_DEG => 0.0,
         a => a,
     };
@@ -287,7 +287,7 @@ fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter_map(|id| {
             let n = d.node(*id)?;
-            let by = vectorcraft_geom::normalize_deg(target - n.bbox_angle);
+            let by = craft_geom::normalize_deg(target - n.bbox_angle);
             (by.abs() > BOX_EPS_DEG).then(|| {
                 let mut c = n.clone();
                 c.turn_boxes(by);
@@ -822,7 +822,7 @@ pub(crate) struct Rasterized {
     /// Image pixels → document.
     xf: Affine,
     /// The art's outline, with Create Clipping Mask.
-    clip: Option<(PathData, vectorcraft_geom::FillRule)>,
+    clip: Option<(PathData, craft_geom::FillRule)>,
     /// The note that an image in the art couldn't be decoded ([`render_png`]).
     warning: Option<&'static str>,
 }
@@ -897,7 +897,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
         .collect();
     // What the art draws, its geometry effects applied.
     let each: Vec<Rect> = nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect();
-    let b = each.iter().fold(None, |acc, r| vectorcraft_geom::union_opt(acc, Some(*r)));
+    let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);
     let mut clip_bounds = None;
@@ -950,7 +950,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
     if let Some(rect) = clip_bounds {
         let children = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()).map(std::mem::take).unwrap_or_default();
         let art = Node::group(tmp.alloc_id(), children);
-        let art = super::rasterfx::clip_group(&mut tmp, vectorcraft_geom::shapes::rectangle(rect), vectorcraft_geom::FillRule::NonZero, art);
+        let art = super::rasterfx::clip_group(&mut tmp, craft_geom::shapes::rectangle(rect), craft_geom::FillRule::NonZero, art);
         if let Some(children) = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()) {
             children.push(Arc::new(art));
         }
@@ -1302,7 +1302,7 @@ pub(crate) fn mosaic_square_count(kept: u32, kept_len: f64, other_len: f64, kept
 }
 
 fn polygon_path(pts: &[Point]) -> PathData {
-    PathData::single(vectorcraft_geom::SubPath::new(pts.iter().map(|p| Anchor::corner(*p)).collect(), true))
+    PathData::single(craft_geom::SubPath::new(pts.iter().map(|p| Anchor::corner(*p)).collect(), true))
 }
 
 /// The part of an image under `r` (in document space) copied out of its pixels, with its placement. `None` when
@@ -1653,7 +1653,7 @@ fn mask_image(s: &mut Session, _: &Value) -> Result<Value> {
                 // A distorted image's outline joins its corners.
                 NodeKind::Image(_) if n.is_distorted_image() => Some((*id, PathData::from_bezpath(&n.image_frame()?))),
                 NodeKind::Image(im) => {
-                    Some((*id, vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, im.width as f64, im.height as f64)).transformed(im.xf)))
+                    Some((*id, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, im.width as f64, im.height as f64)).transformed(im.xf)))
                 }
                 _ => None,
             }
@@ -1908,9 +1908,10 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(result);
     }
     // With moveArtwork, each top-level object (a child of a layer or sublayer) moves with the
-    // artboard its center is on, with symbol instances measured by their art as
-    // `Document::art_on_artboard` measures them; locked and hidden art, and art on a locked
-    // artboard, moves only with `locked_and_hidden`.
+    // artboard that owns it (`Document::artboard_owning`: its center is on it, else it overlaps it
+    // most, else it lies in its bleed), as Move Artboard takes art, with symbol instances measured
+    // by their art; locked and hidden art, and art on a locked artboard, moves only with
+    // `locked_and_hidden`.
     fn objects<'a>(n: &'a Node, all: bool, out: &mut Vec<&'a Node>) {
         for c in n.children().into_iter().flatten().filter(|c| c.rides_with_artboard(all)) {
             if c.is_layer() { objects(c, all, out) } else { out.push(c) }
@@ -1926,8 +1927,8 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         tops.into_iter()
             .filter(|n| locked_and_hidden || !locks.holds(n))
             .filter_map(|n| {
-                let c = n.geometric_bounds_with(&symbols)?.center();
-                let dl = *d.artboard_holding(c, false).and_then(|i| deltas.get(i))?;
+                let b = n.geometric_bounds_with(&symbols)?;
+                let dl = *d.artboard_owning(b).and_then(|i| deltas.get(i))?;
                 (dl != Vec2::ZERO).then_some((n.id, dl))
             })
             .collect()

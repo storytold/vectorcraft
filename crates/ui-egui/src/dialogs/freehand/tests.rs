@@ -237,7 +237,7 @@ fn live_curve_fitting_off_shows_the_points_until_the_release_fits_them() {
         crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Up, pts[40]), view);
         (drawing, newest(app))
     };
-    let corners = |anchors: &[vectorcraft_geom::Anchor]| anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p);
+    let corners = |anchors: &[craft_geom::Anchor]| anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p);
     // On by default.
     assert_eq!(app.session.tool_options_of("pencil")["liveFit"].as_bool(), Some(true));
     let (drawing, on) = draw(&mut app, 100.0);

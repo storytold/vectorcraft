@@ -129,7 +129,7 @@ fn program(hex_data: bool, body: &str) -> Vec<u8> {
     [head, cid_font(hex_data), CMAP.as_bytes().to_vec(), format!("{body}\nshowpage\n%%EOF\n").into_bytes()].concat()
 }
 
-fn paths(r: &crate::Imported) -> Vec<vectorcraft_geom::Rect> {
+fn paths(r: &crate::Imported) -> Vec<craft_geom::Rect> {
     all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).map(|n| bounds(n)).collect()
 }
 

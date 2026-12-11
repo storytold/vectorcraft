@@ -1593,7 +1593,7 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
     let found = match if stroke { stroke_paint } else { fill } {
         Paint::Solid { color, .. } => Some((color, drawing.clone())),
         Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Freeform => {
-            let f = g.freeform_on(vectorcraft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+            let f = g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
             let i = s.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
             f.points.get(i).map(|pt| (pt.color, at(&drawing, pt.opacity)))
         }
@@ -1858,7 +1858,7 @@ fn color_below(
         }
     }
     let h = BELOW_SIDE / 2.0;
-    let region = vectorcraft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
+    let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
     // Template layers and guides are aids to drawing, not artwork: left out as exports leave them.
     let opts = vectorcraft_render::RenderOptions {
         background: scope.is_none().then_some([255, 255, 255, 255]),

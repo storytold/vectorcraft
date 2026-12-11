@@ -89,6 +89,23 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 let feature = if t.kind == T::Str { window_type(&unquote(t.text, 64)) } else { FeatureId::ScriptuiWindow };
                 self.acc.feature(feature, l);
             }
+            Pending::External(l) if t.is(".") => self.pending = Pending::ExternalMember(l),
+            Pending::External(l) if t.is("[") => self.pending = Pending::ExternalIndex(l),
+            Pending::External(l) if t.is("(") => self.pending = Pending::ExternalArg(l),
+            Pending::ExternalMember(l) if t.kind == T::Ident => self.external_member(t.text, l),
+            Pending::ExternalIndex(l) if t.kind == T::Str => self.pending = Pending::ExternalIndexName(l, t.text),
+            Pending::ExternalIndexName(l, s) if t.is("]") => match exact_unquote(s) {
+                Some(name) => self.external_member(&name, l),
+                None => self.external(None, l),
+            },
+            Pending::ExternalArg(l) if t.kind == T::Str => self.pending = Pending::ExternalLibrary(l, t.text),
+            Pending::ExternalLibrary(l, s) if t.is(")") => self.external(Some(s), l),
+            Pending::External(l)
+            | Pending::ExternalMember(l)
+            | Pending::ExternalIndex(l)
+            | Pending::ExternalIndexName(l, _)
+            | Pending::ExternalArg(l)
+            | Pending::ExternalLibrary(l, _) => self.external(None, l),
             Pending::Menu(l) => {
                 if t.kind == T::Str {
                     self.pending = Pending::MenuString(l, t.text);
@@ -138,6 +155,30 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         self.acc.feature(FeatureId::MenuCommand, line);
     }
 
+    /// `ExternalObject` called with the string literal `literal` alone, or used another way: only
+    /// the XMP library loads without native code.
+    fn external(&mut self, literal: Option<&str>, line: Option<usize>) {
+        if literal.is_some_and(|s| unquote(s, catalog::XMP_LIBRARY.len() + 1) == catalog::XMP_LIBRARY) {
+            self.acc.feature(FeatureId::ExternalObjectXmp, line);
+        } else {
+            self.acc.feature(FeatureId::ExternalObject, line);
+            self.acc.outside(OutsideId::NativeCode, line, None);
+        }
+    }
+
+    /// Reading `call`, `apply`, `bind`, `prototype`, or an inherited `Object.prototype` member on
+    /// `ExternalObject` counts as native code use.
+    fn external_member(&mut self, name: &str, line: Option<usize>) {
+        if catalog::EXTERNAL_CONSTRUCTOR_MEMBERS.contains(&name)
+            || catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
+            || matches!(name, "toSource" | "reflect")
+        {
+            self.external(None, line);
+        } else {
+            self.acc.feature(FeatureId::ExternalObjectXmp, line);
+        }
+    }
+
     fn open_mode(&mut self, mode: &str, line: Option<usize>) {
         if mode.eq_ignore_ascii_case("r") {
             self.acc.feature(FeatureId::FileRead, line);
@@ -156,6 +197,12 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         match pending {
             Pending::Window(l) | Pending::WindowType(l) => self.acc.feature(FeatureId::ScriptuiWindow, l),
+            Pending::External(l)
+            | Pending::ExternalMember(l)
+            | Pending::ExternalIndex(l)
+            | Pending::ExternalIndexName(l, _)
+            | Pending::ExternalArg(l)
+            | Pending::ExternalLibrary(l, _) => self.external(None, l),
             Pending::Menu(l) | Pending::MenuString(l, _) | Pending::MenuStringComma(l, _) => self.menu(None, l),
             Pending::Setter(l, true) => self.file_setter(l),
             Pending::Open(_) | Pending::Setter(_, false) | Pending::Name(..) | Pending::None => {}
@@ -206,12 +253,11 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.acc.feature(FeatureId::Socket, line);
                 self.acc.outside(OutsideId::Network, line, None);
             }
-            catalog::EXTERNAL_OBJECT => {
-                self.acc.feature(FeatureId::ExternalObject, line);
-                self.acc.outside(OutsideId::NativeCode, line, None);
-            }
+            catalog::EXTERNAL_OBJECT => self.pending = Pending::External(line),
             catalog::WINDOW => self.pending = Pending::Window(line),
-            _ if catalog::XMP.contains(&n) => self.acc.feature(FeatureId::Xmp, line),
+            catalog::XMP_FILE => self.acc.feature(FeatureId::XmpFile, line),
+            _ if catalog::XMP_LANGUAGE.contains(&n) => self.acc.feature(FeatureId::Xmp, line),
+            _ if catalog::XMP.contains(&n) => self.acc.feature(FeatureId::XmpOther, line),
             _ if catalog::XML.contains(&n) => self.acc.feature(FeatureId::Xml, line),
             _ => {}
         }

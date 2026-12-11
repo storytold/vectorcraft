@@ -3,9 +3,9 @@
 
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use craft_geom::{PathData, Point};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{PathData, Point};
 
 use crate::*;
 
@@ -173,7 +173,7 @@ fn characters_before_an_open_path_are_not_highlighted() {
     let _steady = fonts_steady();
     let style = CharStyle { size: 20.0, font_family: "No Such Family 5932".into(), ..Default::default() };
     let mut t = TextObject::point(Point::ZERO, "MMMM", style);
-    let mut line = vectorcraft_geom::BezPath::new();
+    let mut line = craft_geom::BezPath::new();
     line.move_to((0.0, 50.0));
     line.line_to((500.0, 50.0));
     t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };

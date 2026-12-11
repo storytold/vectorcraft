@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
-use vectorcraft_geom::Point;
 use vectorcraft_render::Renderer;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, TOOL_GROUPS, ToolKey};

@@ -7,8 +7,8 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::kurbo::common::solve_cubic;
-use vectorcraft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, Point, SubPath};
+use craft_geom::kurbo::common::solve_cubic;
+use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_trace as tr;
 
 use super::{Capabilities, MAX_ANCHORS, MAX_PATHS, Output, Parts, ProviderError, Request, Steps, Style, Variation, VectorPath};
@@ -232,13 +232,7 @@ impl Decoded {
                 .map(|tp| {
                     let mut tp = within_image(tp, size);
                     if let Some(width) = tp.stroke.take() {
-                        tp.path = vectorcraft_pathops::outline_stroke(
-                            &tp.path,
-                            width,
-                            vectorcraft_pathops::Cap::Butt,
-                            vectorcraft_pathops::Join::Round,
-                            4.0,
-                        );
+                        tp.path = craft_pathops::outline_stroke(&tp.path, width, craft_pathops::Cap::Butt, craft_pathops::Join::Round, 4.0);
                     }
                     tp
                 })

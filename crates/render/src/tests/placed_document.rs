@@ -1,9 +1,9 @@
 //! Placed documents on screen: drawn from bitmaps made in the background (a placeholder until
 //! then), the same as drawn exactly; exports draw them exactly at once.
 
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
-use vectorcraft_geom::shapes;
 
 use crate::*;
 
@@ -19,9 +19,17 @@ use crate::*;
 /// `extrude-low` or `extrude-high` gives the blue a rendered Extrude at that quality, and one whose
 /// bytes start with
 /// `bad` can't be read.
+/// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"bad") {
         return None;
+    }
+    if bytes.starts_with(b"torn") {
+        let d = Document::new(400.0, 300.0);
+        let appearance = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)), appearance);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "sketch.tornEdges".into(), params: serde_json::json!({}), visible: true });
+        return Some((d, art, Rect::new(0.0, 0.0, 400.0, 300.0)));
     }
     let mut d = Document::new(40.0, 20.0);
     d.layers.clear();
@@ -83,7 +91,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     if bytes.starts_with(b"missing-type") {
         use vectorcraft_doc::text::{CharStyle, TextObject};
         let style = CharStyle { size: 12.0, font_family: "No Such Family".into(), ..Default::default() };
-        let t = TextObject::point(vectorcraft_geom::Point::new(2.0, 14.0), "Hamburg", style);
+        let t = TextObject::point(craft_geom::Point::new(2.0, 14.0), "Hamburg", style);
         children.push(Arc::new(Node::new(NodeId(6), NodeKind::Text(Box::new(t)))));
     }
     if bytes.starts_with(b"plugin") {
@@ -100,7 +108,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         use vectorcraft_doc::text::{CharStyle, TextObject};
         let family = String::from_utf8_lossy(family.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
         let style = CharStyle { size: 16.0, font_family: family, ..Default::default() };
-        let t = TextObject::point(vectorcraft_geom::Point::new(2.0, 16.0), "Hamburg", style);
+        let t = TextObject::point(craft_geom::Point::new(2.0, 16.0), "Hamburg", style);
         children.push(Arc::new(Node::new(NodeId(8), NodeKind::Text(Box::new(t)))));
     }
     if bytes.starts_with(b"loop") {
@@ -115,7 +123,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
 const PLACED_PLUGIN: &str = "test.render.placed-art";
 
 /// A 100×100 document showing one placed file (`bytes` under `key`) in the box (10, 10)–(90, 50).
-fn doc_with(key: &str, bytes: &[u8]) -> Document {
+pub(crate) fn doc_with(key: &str, bytes: &[u8]) -> Document {
     vectorcraft_doc::placed_document::set_loader(gated_blue_page);
     let mut d = Document::new(100.0, 100.0);
     d.images.insert(key.into(), ImageBlob::new("application/json", bytes.to_vec()));
@@ -314,6 +322,37 @@ fn a_placed_document_draws_exactly_with_its_own_art() {
     let r = render(&d, false);
     assert_eq!(&r.pixel(50, 30)[..3], &[0, 0, 255], "blue inside the box");
     assert_eq!(&r.pixel(95, 95)[..3], &[255, 255, 255], "nothing outside");
+}
+
+/// Two vector placements of one document filter its effect at their own device pixel phases.
+#[test]
+fn placed_vector_art_filters_kept_rasters_at_each_placements_pixel_phase() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "torn-vector-placements";
+    let mut d = Document::new(400.0, 300.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"torn vector placements".to_vec()));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, placed_node(50, key, 400.0, 300.0, Affine::IDENTITY)).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, progressive_placed: false, ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let first = r.render(&d, 1280, 800, view, &opts);
+    assert!(first.pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != first.pixel(0, 0)), "the view shows the torn edge");
+    assert_eq!(r.pixel_fx.len(), 1);
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    assert!(
+        image.width() > 1280 && image.height() > 800 && f64::from(image.width()) < 200.0 * 64.0,
+        "the placed object keeps a lower-resolution whole-object raster"
+    );
+    let shifted = Affine::translate((0.5 / 64.0, 0.0));
+    d.insert(Some(layer), 1, placed_node(51, key, 400.0, 300.0, shifted)).unwrap();
+    let pixels = r.render(&d, 1280, 800, view, &opts).pixels;
+    assert!(
+        !r.pixel_fx.values().any(|e| Arc::ptr_eq(&image, &e.image)),
+        "the second placement filters at its own phase instead of resampling the first placement's raster"
+    );
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view, &opts).pixels, "the placements match a fresh renderer");
 }
 
 #[test]
@@ -926,7 +965,7 @@ fn installing_a_plugin_used_in_a_placed_document_in_pattern_art_filters_its_rast
 /// with the same renderer. Checks that the plug-in changes the pixels and that the renderer draws
 /// what a new renderer draws.
 fn installing_the_placed_plugin_filters_again(d: &Document, what: &str) {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
@@ -1030,7 +1069,7 @@ fn a_duplicate_bitmap_request_with_unchanged_inputs_makes_it_once() {
 /// being pending, queues no new job, and keeps the art drawn with the current plug-in.
 #[test]
 fn a_bitmap_out_of_date_when_made_and_asked_for_meanwhile_is_made_again() {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let _serial = serial();
@@ -1218,7 +1257,7 @@ fn a_bitmap_smooths_its_images_when_the_frame_does() {
 /// the file's black square, leaving its lower right corner to the blue page.
 #[test]
 fn a_placed_bitmap_is_made_again_when_a_plugin_its_file_uses_is_installed_or_removed() {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let _serial = serial();
@@ -1477,7 +1516,7 @@ fn a_ready_bitmap_draws_again_where_its_file_shows() {
     let only_a = files(&["area-a"]);
     let Changed::Area(a) = placed_area(&d, &only_a) else { panic!("an area") };
     for (x, y) in [(6.0, 6.0), (24.0, 14.0), (31.0, 41.0), (53.0, 53.0), (6.0, 81.0), (24.0, 89.0)] {
-        assert!(a.contains(vectorcraft_geom::Point::new(x, y)), "({x}, {y}) in {a:?}");
+        assert!(a.contains(craft_geom::Point::new(x, y)), "({x}, {y}) in {a:?}");
     }
     assert!(a.x1 < 75.0, "not B: {a:?}");
     // Drawn again only there, it is what the whole frame drawn again shows.

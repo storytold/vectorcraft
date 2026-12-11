@@ -16,6 +16,7 @@ use craft::behavior::dock::{
     Workspace, node_at,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::{Axis, DockSide, IconId};
@@ -73,6 +74,16 @@ pub(crate) struct Runtime {
     /// A panel just floated out of a tool rail, whose window takes over the held press on the next
     /// pass, with the pointer at this point inside it ([`continue_move`]).
     hand_over: Option<(String, egui::Vec2)>,
+    /// The overlay layers panel bodies showed in during the last pass: an icon column's flyout, a floating window in the
+    /// main window ([`panel_layer`]).
+    panel_layers: Vec<egui::Id>,
+    /// The layers panel bodies show in during this pass, which become `panel_layers` once the dock area is drawn.
+    drawing_layers: Vec<egui::Id>,
+}
+
+/// Is `id` an overlay layer that a panel body showed in during the last pass (an icon column's flyout)?
+pub(crate) fn panel_layer(app: &VectorcraftApp, id: egui::Id) -> bool {
+    app.dock_rt.panel_layers.contains(&id)
 }
 
 /// `ui.docking`: the layout in use, the hidden panels, the open flyout, the focused panel, the
@@ -333,6 +344,19 @@ pub(crate) fn dock_collapsed(ui: &UiState) -> bool {
     dock_columns(layout_of(ui)).first().is_some_and(|c| c.iconic)
 }
 
+/// What the menus read from the dock: which panels show ([`showing`]), how many columns each
+/// panel's column lays out (a toolbar's) and whether the dock is collapsed. A floating window's
+/// place isn't part of it, so moving or resizing one doesn't rebuild the menus.
+pub(crate) fn menu_key(ui: &UiState) -> u64 {
+    let layout = layout_of(ui);
+    let mut hasher = DefaultHasher::new();
+    for panel in layout.panels() {
+        (panel, showing(ui, panel), column_of(layout, panel).map(|(_, column)| column.steps)).hash(&mut hasher);
+    }
+    dock_collapsed(ui).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// A floating window's panels, first to last.
 pub(crate) fn window_panels(window: &Floating<String>) -> Vec<String> {
     window.panels().cloned().collect()
@@ -346,10 +370,14 @@ pub(crate) fn floating_window<'a>(layout: &'a Layout<String>, panel: &str) -> Op
 /// The top left a new floating window `height` tall takes beside the window floated last: a cascade
 /// step from it, inside the float space. None while nothing floats.
 pub(crate) fn cascaded_float_origin(app: &VectorcraftApp, height: f32) -> Option<egui::Pos2> {
-    let last = layout_of(&app.ui).floating.last()?.rect;
     let space = command_space(app);
     let size = egui::vec2(space.default_size.x, height);
-    Some(craft::behavior::placement::cascade(last, size, space.area, space.inset).min)
+    cascaded_float_rect(layout_of(&app.ui), &space, size).map(|rect| rect.min)
+}
+
+fn cascaded_float_rect(layout: &Layout<String>, space: &FloatSpace<String>, size: egui::Vec2) -> Option<egui::Rect> {
+    let last = layout.floating.last()?.rect;
+    Some(craft::behavior::placement::cascade(last, size, space.area, space.inset))
 }
 
 /// Is `panel` showing: in front of its group and not in a column collapsed to icons, or in the
@@ -977,7 +1005,8 @@ fn show_actions(ws: &Workspace<String>, space: &FloatSpace<String>, panel: &str,
         (Some(mate), _) => vec![Action::open_at(id, (*mate).to_owned(), DockPlacement::tab(None))],
         (None, true) => vec![Action::open(id, first_dock_panel(layout, panel))],
         (None, false) => {
-            let rect = space.place(space.size_of(&DragUnit::Panel(id.clone()), None));
+            let size = space.size_of(&DragUnit::Panel(id.clone()), None);
+            let rect = cascaded_float_rect(layout, space, size).unwrap_or_else(|| space.place(size));
             vec![Action::float(id, rect)]
         }
     }
@@ -1292,6 +1321,11 @@ pub(crate) struct Panels<'a> {
 
 impl DockPanels<String> for Panels<'_> {
     fn body(&mut self, panel: &String, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
+        if let Some(layer) = craft::ui::runtime::overlay::drawing_parent(ui.ctx())
+            && !self.app.dock_rt.drawing_layers.contains(&layer)
+        {
+            self.app.dock_rt.drawing_layers.push(layer);
+        }
         crate::dock::panel_body(self.app, ui, panel);
         // A floating panel's OS window runs a pass of its own, whose leftover keys the main window's pass never sees.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
@@ -1404,6 +1438,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, keeps_tools: boo
         HidePanels::None
     };
     let hand_over = app.dock_rt.hand_over.take();
+    app.dock_rt.drawing_layers.clear();
     let output = {
         let mut panels = Panels { app: &mut *app };
         let mut area = DockArea::new(
@@ -1428,6 +1463,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, keeps_tools: boo
     };
     app.dock_rt.specs = specs;
     app.dock_rt.rails = rails;
+    app.dock_rt.panel_layers = std::mem::take(&mut app.dock_rt.drawing_layers);
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
     // pass's edits were to the one it replaced.
     if app.ui.dock_workspace.revision() == revision {

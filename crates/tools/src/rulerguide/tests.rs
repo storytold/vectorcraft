@@ -1,8 +1,8 @@
 use super::*;
 use crate::testutil::*;
 use crate::{Mods, ScreenFrame};
+use craft_geom::Vec2;
 use vectorcraft_doc::{Guide, Selection};
-use vectorcraft_geom::Vec2;
 
 fn ev(kind: PointerKind, x: f64, y: f64, mods: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(mods)
@@ -321,7 +321,7 @@ fn an_artboard_guide_is_picked_and_snapped_to_across_its_artboard_only() {
     d.artboards.push(vectorcraft_doc::Artboard {
         id,
         name: "B".into(),
-        rect: vectorcraft_geom::Rect::new(600.0, 0.0, 900.0, 300.0),
+        rect: craft_geom::Rect::new(600.0, 0.0, 900.0, 300.0),
         locked: false,
         show_center_mark: false,
         show_cross_hairs: false,

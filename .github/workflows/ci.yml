@@ -26,6 +26,11 @@ concurrency:
 jobs:
   gate:
     if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
+    # `cache-replace` below needs `actions: write` to delete cache entries. Of gate.yml's jobs, only
+    # `main CI turn` and `cache replace` inherit it; the others set their own permissions.
+    permissions:
+      contents: read
+      actions: write
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
@@ -43,8 +48,10 @@ jobs:
       dev-strip: true
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
-      # The `build (<os>)` job builds the tests once and writes one nextest archive per shard with
-      # that shard's test binaries (`cargo xtask ci archive`), then runs the doctests and the tests
+      # The `build (<os>)` job builds every shard's tests with one cargo command, which compiles
+      # vectorcraft-engine's and vectorcraft-ui-egui's library test harnesses one at a time and
+      # alone (xtask/src/rustc_lock.rs), and writes one nextest archive per shard with that shard's
+      # test binaries (`cargo xtask ci archive`), then runs the doctests and the tests
       # built without the bundled fonts (`cargo xtask ci after-archive`), whose second build of the
       # workspace crates the build job's cache entry keeps. Five test legs download their own archive and
       # run it without building: shards 1 and 2 each run half of vectorcraft-ui-egui's tests, and
@@ -68,15 +75,18 @@ jobs:
         vectorcraft-ui-egui
         vectorcraft-ui-egui
         vectorcraft-engine
-        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask
+        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask vectorcraft-eps vectorcraft-render vectorcraft-three-d
         (rest)
       # The dependency cache also keeps the compiled workspace crates and their library and binary
       # test executables (not the integration tests' executables), so a pull request's build
       # rebuilds only the crates its changes reach. Each main run's `build` job saves a rolling
-      # entry of its own, every build restores the newest one, and
-      # cache-prune.yml deletes the one it replaced after each attempt. The nightly run restores
-      # nothing and builds everything from source.
+      # entry of its own, and every build restores the newest one. With `cache-replace`, the gate's
+      # `cache replace` job deletes the entry it replaced as soon as the `build` job ends, so the
+      # branch does not hold two rolling entries while the test legs run; cache-prune.yml still runs
+      # after each attempt and deletes any entry that job missed. The nightly run restores nothing
+      # and builds everything from source.
       cache-workspace-crates: true
+      cache-replace: true
       cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev

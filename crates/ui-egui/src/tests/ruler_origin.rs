@@ -1,10 +1,10 @@
 //! #1212: real ruler gestures and position fields share the document's zero point.
 
+use craft_geom::Point;
 use egui::{Event, Key, PointerButton, Pos2, Rect, Ui, pos2, vec2};
 use serde_json::json;
 use vectorcraft_doc::{NodeId, Unit};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::{VectorcraftApp, canvas, chrome, panels};
 

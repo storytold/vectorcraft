@@ -650,6 +650,35 @@ fn an_unfinished_character_value_is_dropped_by_undo() {
     assert_eq!(run_values(&p.app(), b, |s| s.tracking), [("Cd".to_string(), 1.0)], "Undo drops the unfinished value");
 }
 
+/// Canceling a preview that made text frees its id without a history restore, and drops the value,
+/// though the text made and selected after it has the same id and tracking.
+#[test]
+fn an_unfinished_character_value_does_not_reach_text_that_takes_a_canceled_previews_id() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let params = json!({"x": 20, "y": 40, "text": "Ab", "size": 12});
+    app.session.begin_interaction("Type").unwrap();
+    let first = app.session.preview("text.create", &params).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(app.session.active().unwrap().selection.objects.as_slice(), [NodeId(first)], "the previewed text is selected");
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Tracking");
+    {
+        let mut app = p.app();
+        let st = app.session.active().unwrap();
+        let (rollbacks, restores) = (st.rollbacks, st.history_restores);
+        app.session.cancel_interaction().unwrap();
+        let st = app.session.active().unwrap();
+        assert!(st.rollbacks > rollbacks, "canceling the preview advances the rollback count");
+        assert_eq!(st.history_restores, restores, "canceling the preview leaves the history restore count unchanged");
+    }
+    let second = p.app().run("text.create", params).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(second, first, "the new text takes the canceled preview's id");
+    p.app().run("select.set", json!({"ids": [second]})).unwrap();
+    finish_typing(&mut p);
+    assert_eq!(run_values(&p.app(), second, |s| s.tracking), [("Ab".to_string(), 1.0)], "the new text takes 1, not 3+1");
+}
+
 /// With Real-time Drawing off, a Type tool range that reaches into typing not applied yet is
 /// another range than the applied text it starts in.
 #[test]

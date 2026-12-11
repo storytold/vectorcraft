@@ -33,8 +33,8 @@
 //!   a scale of 0, a matrix whose determinant is 0 and a transformation that would take the object
 //!   past the canvas.
 
+use craft_geom::{Affine, Point, Rect};
 use serde_json::json;
-use vectorcraft_geom::{Affine, Point, Rect};
 use vectorcraft_js::{Data, HostError};
 
 use super::matrix::{self, Matrix};

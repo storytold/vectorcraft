@@ -1,4 +1,4 @@
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 use super::entry::RgbInCmyk;
 use super::{

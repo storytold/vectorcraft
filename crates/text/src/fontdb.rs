@@ -27,6 +27,7 @@ mod dirs;
 mod face;
 mod glyph_pen;
 mod gsub;
+mod host;
 mod installed;
 mod lookup;
 mod names;
@@ -59,6 +60,7 @@ pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
 pub(crate) use face::{MAX_LIVE_INSTANCES, MAX_OUTLINE_VISITS, outline_glyphs_read};
 pub(crate) use glyph_pen::FlipPen;
 pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, Substitution, SubstitutionKind};
+pub use host::{FaceRequest, HostIndexError, Refusal, Settled};
 pub use installed::{InstalledFace, UnloadedFile};
 #[cfg(not(target_arch = "wasm32"))]
 use names::SysFallback;
@@ -132,6 +134,11 @@ pub struct FontDb {
     /// The lookups of the custom character sets of the composite fonts held or lent, each built
     /// when first used.
     custom_classes: Mutex<composite::CustomClasses>,
+    /// The font indexes a host gave and the faces of them type asked for (RFC-0034, [`host`]).
+    host: Mutex<host::HostFonts>,
+    /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
+    /// lock for it, until one does.
+    host_families_given: std::sync::atomic::AtomicBool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);

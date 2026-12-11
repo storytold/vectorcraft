@@ -210,8 +210,8 @@ fn dot_outlines_take_the_cap_shape_and_wind_like_stroked_dashes() {
 
 #[test]
 fn expand_stroke_region_of_a_round_line_stays_compact() {
+    use craft_geom::{FillRule, PathData, Point, SubPath};
     use std::f64::consts::PI;
-    use vectorcraft_geom::{FillRule, PathData, Point, SubPath};
     let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(100.0, 50.0)], false));
     let st = stroke(10.0, |s| s.cap = vectorcraft_doc::LineCap::Round);
     let region = crate::stroke::outline::outline_region(&path, FillRule::NonZero, &st);

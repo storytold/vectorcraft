@@ -35,13 +35,13 @@ use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::{NumberField, TextField};
+use craft_geom::{Point, Rect};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::{LAYER_COLORS, LayerColor, VIDEO_PIXEL_ASPECT_RANGE};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::newdoc::DocSettings;
-use vectorcraft_geom::{Point, Rect};
 
 use crate::VectorcraftApp;
 use crate::panels::artboards::{FILLS, fill_colors};
@@ -457,7 +457,7 @@ fn place_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue, s: &Setup, (was, w0, h0
         }
     });
     v.reference = refi;
-    let (r, at) = (v.placed(), vectorcraft_geom::reference_point(v.placed(), refi));
+    let (r, at) = (v.placed(), craft_geom::reference_point(v.placed(), refi));
     if let Some(typed) = length_row(ui, tl!("X:"), "x", at.x - s.origin.x, lengths) {
         v.x = artboard_rect(r, refi, Some(typed + s.origin.x), None, None, None, false).x0;
     }
@@ -1227,5 +1227,58 @@ mod tests {
         set(&app, &[("name", json!("Fresh Draft"))]).unwrap();
         ok(&mut app).unwrap();
         assert_eq!(app.session.active().unwrap().doc.artboards[0].name, "Fresh Draft");
+    }
+
+    /// Left and Right, with or without Shift, move the caret in Width and Height and leave the value; a digit typed
+    /// where the caret went edits the number there. Up still steps the value (#11153).
+    #[test]
+    fn left_and_right_move_the_caret_in_width_and_height_and_leave_the_value() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        for (label, want, stepped) in [("Width:", (2900.0, 150.0), "201 pt"), ("Height:", (200.0, 1950.0), "151 pt")] {
+            let app = app();
+            let document = app.session.active().unwrap().doc.clone();
+            let undo = undo_len(&app);
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1100.0, 1100.0));
+            open(&mut panel.app()).unwrap();
+            panel.frame();
+            panel.click_role(label, Role::SPIN_BUTTON);
+            let (shown, value) = (panel.value_role(label, Role::SPIN_BUTTON), actual_value(&panel));
+            panel.key(Key::Home, Modifiers::NONE);
+            for (key, mods) in [
+                (Key::ArrowRight, Modifiers::SHIFT),
+                (Key::ArrowLeft, Modifiers::SHIFT),
+                (Key::ArrowRight, Modifiers::NONE),
+                (Key::ArrowLeft, Modifiers::NONE),
+                (Key::ArrowRight, Modifiers::NONE),
+            ] {
+                panel.key(key, mods);
+                assert_eq!(panel.value_role(label, Role::SPIN_BUTTON), shown, "{key:?} with {mods:?} in {label} leaves the value shown");
+                assert_eq!(actual_value(&panel), value, "{key:?} with {mods:?} in {label} leaves the dialog's value");
+            }
+            // The caret is after the first digit: "200" and "150" become "2900" and "1950".
+            panel.type_text("9");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.click("OK");
+            panel.frame();
+            assert!(!is_open(&panel.app()));
+            {
+                let app = panel.app();
+                let rect = boards(&app)[0];
+                assert_eq!((rect.width(), rect.height()), want, "the digit typed after Left and Right lands at the caret in {label}");
+                assert_eq!(undo_len(&app), undo + 1);
+            }
+            panel.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(panel.app().session.active().unwrap().doc, document);
+
+            open(&mut panel.app()).unwrap();
+            panel.frame();
+            panel.click_role(label, Role::SPIN_BUTTON);
+            panel.key(Key::ArrowUp, Modifiers::NONE);
+            assert_eq!(panel.value_role(label, Role::SPIN_BUTTON).as_deref(), Some(stepped), "Up still steps {label} by one");
+        }
     }
 }

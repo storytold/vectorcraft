@@ -131,7 +131,7 @@ impl Selection {
     }
     /// Where the key anchor ([`Self::key_anchor`]) is. `None` without one, or when the point is
     /// gone from its path.
-    pub fn key_anchor_point(&self, doc: &Document) -> Option<vectorcraft_geom::Point> {
+    pub fn key_anchor_point(&self, doc: &Document) -> Option<craft_geom::Point> {
         let (id, (si, ai)) = self.key_anchor?;
         Some(doc.node(id)?.path_data()?.subpaths.get(si)?.anchors.get(ai)?.p)
     }
@@ -330,25 +330,25 @@ impl Selection {
     }
     /// With direct-selected anchors, what a transform of them measures from: the box around those
     /// anchors and the objects selected whole (`visual`: with their strokes). `None` without any.
-    pub fn anchor_bounds(&self, doc: &Document, visual: bool) -> Option<vectorcraft_geom::Rect> {
+    pub fn anchor_bounds(&self, doc: &Document, visual: bool) -> Option<craft_geom::Rect> {
         if self.anchors.is_empty() {
             return None;
         }
-        vectorcraft_geom::union_opt(doc.bounds_of(&self.whole(), visual), self.anchors_box(doc))
+        craft_geom::union_opt(doc.bounds_of(&self.whole(), visual), self.anchors_box(doc))
     }
     /// The box around the anchors selected with Direct Selection. `None` without any.
-    pub fn anchors_box(&self, doc: &Document) -> Option<vectorcraft_geom::Rect> {
+    pub fn anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
         let mut acc = None;
         for (id, set) in &self.anchors {
             let Some(NodeKind::Path { path, .. }) = doc.node(*id).map(|n| &n.kind) else { continue };
             for a in set.iter().filter_map(|&(si, ai)| path.subpaths.get(si)?.anchors.get(ai)) {
-                acc = vectorcraft_geom::union_opt(acc, Some(vectorcraft_geom::Rect::from_points(a.p, a.p)));
+                acc = craft_geom::union_opt(acc, Some(craft_geom::Rect::from_points(a.p, a.p)));
             }
         }
         acc
     }
     /// Which direction handles belong to selected segments; both for an anchor selection.
-    pub fn handle_sides(&self, id: NodeId, si: usize, ai: usize, sp: &vectorcraft_geom::SubPath) -> (bool, bool) {
+    pub fn handle_sides(&self, id: NodeId, si: usize, ai: usize, sp: &craft_geom::SubPath) -> (bool, bool) {
         let Some(segments) = self.segments.get(&id) else { return (true, true) };
         let previous = ai.checked_sub(1).or_else(|| sp.closed.then_some(sp.segment_count()).and_then(|n| n.checked_sub(1)));
         (previous.is_some_and(|i| segments.contains(&(si, i))), segments.contains(&(si, ai)))

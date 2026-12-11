@@ -24,11 +24,11 @@ use std::{
     sync::Arc,
 };
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
 use super::edit::{outermost, roots_of, selected_roots};
@@ -216,6 +216,16 @@ impl Session {
         }
         let n = st.doc.node(*a.objects.first()?)?;
         (a.index < n.appearance.items.len()).then_some(a.index)
+    }
+
+    /// Make item `index` of the first selected object's stack the active item again, as Undo does for the row a
+    /// restored gradient mark was selected on. Nothing changes when the object has no such item.
+    pub(crate) fn reactivate_appearance_item(&mut self, index: usize) {
+        let Some(st) = self.active() else { return };
+        let objects = st.selection.subjects().to_vec();
+        if objects.first().and_then(|id| st.doc.node(*id)).is_some_and(|n| index < n.appearance.items.len()) {
+            self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, index });
+        }
     }
 
     /// Re-point the active item after an edit of `ids` changed its stack (`None` drops it). Edits

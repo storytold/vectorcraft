@@ -1,9 +1,9 @@
 //! Scissors receives the view's Smart Guides setting and keeps the split endpoint selected.
 
+use craft_geom::{Affine, PathData, Point};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::{Affine, PathData, Point};
 use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
 
 fn path(session: &Session, id: NodeId) -> PathData {

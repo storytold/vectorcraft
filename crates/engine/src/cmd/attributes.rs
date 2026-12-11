@@ -4,9 +4,9 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::FillRule;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageMap, Node, NodeKind, ObjectAttributes};
-use vectorcraft_geom::FillRule;
 
 use super::overprint::{AttributesInfo, apply_overprint, edit_counted, overprint_jobs};
 use super::path::paths_in;
@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Attributes",
             [],
             None,
-            "{overprintFill?: bool, overprintStroke?: bool (aimed as object.setOverprint's fill and stroke, item? too), showCenter?: bool (the canvas shows the selected object's centre point), imageMap?: \"none\"|\"rectangle\"|\"polygon\", url?: string (\"\" removes it; SVG, PDF and .ai export link the object), note?: string, ids?|id?, item?: appearance item index|null, target?: \"object\"|\"contents\"} set the Attributes panel's values on ids or the selection, as one undo step; a URL given joins the recent URLs (attributes.info, newest first, at most 30) → {changed: objects}",
+            "{overprintFill?: bool, overprintStroke?: bool (aimed as object.setOverprint's fill and stroke, item? too), showCenter?: bool (the canvas shows the selected object's centre point), imageMap?: \"none\"|\"rectangle\"|\"polygon\", url?: string (\"\" removes it; SVG, PDF and .ai export link the object), note?: string, ids?|id?, item?: appearance item index|null, target?: \"object\"|\"contents\"} set the Attributes panel's values on ids or the selection, as one undo step (while an object of a dynamic symbol instance's art is selected, without ids or id: imageMap, url and note change the instance's, and overprintFill, overprintStroke and showCenter are refused); a URL given joins the recent URLs (attributes.info, newest first, at most 30) → {changed: objects}",
             has_doc,
             set
         ),
@@ -144,14 +144,35 @@ impl Edits {
     }
 }
 
+/// The instance whose art holds the object selected with Direct Selection
+/// ([`super::brushsym::selected_part`]) when `p` names no objects: its note, URL and image map are the ones the
+/// Attributes panel shows and changes.
+/// The `item` and `target` params are checked as with any other selection, though they aim nothing here.
+pub(super) fn picked_instance(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
+    if super::named_ids(p)?.is_some() {
+        return Ok(None);
+    }
+    let Some((instance, _)) = super::brushsym::selected_part(s)? else { return Ok(None) };
+    super::appearance::item_target(s, p, cmd)?;
+    Ok(Some(instance))
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "attributes.set";
-    let jobs = overprint_jobs(s, p, C, ["overprintFill", "overprintStroke"])?;
+    let part = picked_instance(s, p, C)?;
+    // Overprint and Show Center belong to the picked object itself, which only its paint changes for.
+    if part.is_some() && ["overprintFill", "overprintStroke", "showCenter"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(super::brushsym::part_only());
+    }
+    let jobs = if part.is_some() { vec![] } else { overprint_jobs(s, p, C, ["overprintFill", "overprintStroke"])? };
     let edits = Edits::parse(p)?;
     if jobs.is_empty() && edits.is_empty() {
         return Err(bad(C, "give overprintFill, overprintStroke, showCenter, imageMap, url or note"));
     }
-    let ids = targets(s, p)?;
+    let ids = match part {
+        Some(instance) => vec![instance],
+        None => targets(s, p)?,
+    };
     let changed = edit_counted(s, "Attributes", |d| {
         let mut changed = BTreeSet::new();
         apply_overprint(d, &jobs, C, &mut changed)?;

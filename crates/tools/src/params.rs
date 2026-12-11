@@ -92,8 +92,8 @@ pub fn gradient_params(g: &GradientPaint) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Point;
     use vectorcraft_color::{Gradient, GradientGeom, GradientKind};
-    use vectorcraft_geom::Point;
 
     #[test]
     fn gradient_params_carry_placement_only_when_placed() {

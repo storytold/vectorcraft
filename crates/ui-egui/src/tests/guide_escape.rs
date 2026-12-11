@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::Point;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
 use serde_json::json;
 use vectorcraft_doc::{Document, Selection};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::VectorcraftApp;
 

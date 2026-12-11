@@ -12,10 +12,10 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground, MaskMatch};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind, changed_nodes};
-use vectorcraft_geom::Affine;
 
 use super::super::super::paint::{PROCESS_ON_TRANSPARENCY, colorized_with_process};
 use super::super::super::{CommandSpec, Result, Session, bad, cmd};

@@ -549,7 +549,7 @@ fn reused_font_sheet_ink_includes_decorations_and_handles_blank_runs() {
             assert_eq!(ink, vectorcraft_render::effects::preview::laid_out_ink(&layout, &t));
             let ink = ink.unwrap();
             for (_, bar) in bars {
-                let bounds = vectorcraft_geom::Shape::bounding_box(&bar);
+                let bounds = craft_geom::Shape::bounding_box(&bar);
                 assert!(ink.x0 <= bounds.x0 && ink.y0 <= bounds.y0 && ink.x1 >= bounds.x1 && ink.y1 >= bounds.y1);
             }
         }

@@ -11,9 +11,9 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, LockedArtboards, Node, NodeId, NodeKind};
-use vectorcraft_geom::{PathData, Point};
 
 use super::super::links::{Status, statuses};
 use super::super::panelcmds::listed_artboards;

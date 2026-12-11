@@ -81,8 +81,8 @@ impl FlattenReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Affine;
     use vectorcraft_doc::ImageObject;
-    use vectorcraft_geom::Affine;
 
     fn image(ppi: f64) -> Node {
         Node::new(

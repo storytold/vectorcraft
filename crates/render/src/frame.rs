@@ -185,6 +185,10 @@ pub struct FrameStats {
     /// functions), which this renderer doesn't see. A view that measured what changed through the
     /// renderer ([`crate::Renderer::changed`]) made the art then, and draws it with none made.
     pub three_d_built: usize,
+    /// The images of stacks of colorized images on one pixel grid ([`crate::Renderer::stack_of`])
+    /// the frame drew each on its own, the art below showing between them, because making the
+    /// stack's pixels was past the frame's budget for it: a frame drawn after makes them.
+    pub stacks_deferred: usize,
     pub micros: u64,
 }
 
@@ -205,7 +209,7 @@ impl super::Renderer {
             let bound = f.output.transform_rect_bbox(clip).inflate(1.0, 1.0);
             if bound.is_finite() {
                 self.stats.bounded_view_sized += 1;
-                self.stats.view_sized_bounds = vectorcraft_geom::union_opt(self.stats.view_sized_bounds, Some(bound));
+                self.stats.view_sized_bounds = craft_geom::union_opt(self.stats.view_sized_bounds, Some(bound));
             }
         }
     }
@@ -215,6 +219,11 @@ impl super::Renderer {
 pub(crate) struct Frame<'a> {
     /// Drawing into a multithreaded context: vello filter layers must be rendered offscreen.
     pub(crate) mt: bool,
+    /// Drawing offscreen input or output other than an interactive screen view: a raster kept for
+    /// pans is filtered again after a pan by part of a pixel. Only frames drawn into the screen
+    /// view's own context (each ink plane of a CMYK screen view included) draw kept rasters
+    /// resampled at a fractional offset.
+    pub(crate) exact_pans: bool,
     /// Set the flag if the incomplete paint would need a full render.
     pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,

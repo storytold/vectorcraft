@@ -2,9 +2,9 @@
 //! transparent; and how Separations Preview shows images.
 
 use crate::*;
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::shapes;
 
 /// An uncompressed 1-bit TIFF, BlackIsZero, of 2 × 1 pixels: black, white.
 fn bilevel_tiff() -> Vec<u8> {

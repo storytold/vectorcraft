@@ -266,7 +266,7 @@ fn replace_actions_refuses_bad_params_bad_files_and_a_running_action() {
 
     let text = set_file(&app, 1);
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.run(START_RECORDING, json!({})).unwrap();
+    app.run(START_RECORDING, json!({"set": 1, "action": 0})).unwrap();
     assert_eq!(app.run(REPLACE_SET, json!({ "data": text })).unwrap_err(), "an action is already recording");
     assert_eq!(saved_sets(&app), before, "a recording keeps its set");
     app.run(STOP_RECORDING, json!({})).unwrap();

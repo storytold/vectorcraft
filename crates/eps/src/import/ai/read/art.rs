@@ -111,7 +111,26 @@ impl<'a> Reader<'a> {
         n.knockout_shape = gs.knockout_shape;
         // An `Xy` before the text object was the object's, not its layer's, when the layer's `LB` follows.
         self.layer_state = None;
+        // The story's XML id (`AI11_StoryUID` in its `/StoryDictionary`), which the variable
+        // library's text variables bind it by, besides the object's own `AI10_ArtUID`: the first
+        // frame's slot is the story's. A story written twice, plainly and on `%_` lines, keeps
+        // the plain copy's slot, the one [`super::containers::drop_commented_copies`] keeps. Any
+        // other object with the id, as two objects with one id, leaves the id to neither.
         let hidden = self.obj_hidden;
+        if let Some(s) = story
+            && frame == 0
+            && let Some(uid) = o.obj("StoryDictionary").and_then(|d| d.obj("AI11_StoryUID")).and_then(Obj::content_text).filter(|u| !u.is_empty())
+        {
+            let copy = |seen: &NodeId| self.story_slots.get(seen) == Some(&s);
+            match self.xml_ids.get(&uid).copied().flatten() {
+                Some(seen) if hidden && !self.hidden_ids.contains(&seen) && copy(&seen) => {}
+                Some(seen) if !hidden && self.hidden_ids.contains(&seen) && copy(&seen) => {
+                    self.xml_ids.insert(uid, Some(n.id));
+                }
+                _ => super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, n.id),
+            }
+            self.story_slots.insert(n.id, s);
+        }
         self.add(n, hidden)
     }
 
@@ -158,7 +177,7 @@ impl<'a> Reader<'a> {
             }
         };
         let mut art: Vec<Node> = read.document.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
-        let Some(bbox) = art.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.geometric_bounds())) else { return Ok(()) };
+        let Some(bbox) = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds())) else { return Ok(()) };
         if bbox.width() <= 0.0 || bbox.height() <= 0.0 {
             return Ok(());
         }

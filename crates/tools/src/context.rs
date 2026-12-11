@@ -377,7 +377,7 @@ pub struct ToolContext<'a> {
     pub precise_cursors: bool,
     /// The objects of the Global Edit in progress (Select › Start Global Edit), the one it started
     /// from first, each with its transform; empty while Global Edit is off.
-    pub global_edit: &'a [(NodeId, vectorcraft_geom::Affine)],
+    pub global_edit: &'a [(NodeId, craft_geom::Affine)],
     /// While an interaction is in progress: the document as it was when the interaction began,
     /// which each preview of the interaction replaces the document with before it applies. None
     /// outside an interaction.
@@ -429,7 +429,7 @@ impl ToolContext<'_> {
             ToolKey::Down => Point::new(0.0, step),
             _ => return None,
         };
-        Some(vectorcraft_geom::constrain_axes(self.constrain_angle).map_or(d, |axes| axes * d).to_vec2())
+        Some(craft_geom::constrain_axes(self.constrain_angle).map_or(d, |axes| axes * d).to_vec2())
     }
     /// A move label: `dX: …` over `dY: …`.
     pub fn offset_label(&self, dx: f64, dy: f64) -> String {

@@ -308,7 +308,7 @@ fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
 #[test]
 fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
     let mut bar = status_readout_app();
-    bar.app().hover_doc = Some(vectorcraft_geom::Point::new(7.0, 5.0));
+    bar.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
     let mut stages = Vec::new();
     let (mut message_origin, mut info_origin) = (None, None);
     for width in (400..=2200).rev().step_by(10).map(|w| w as f32) {
@@ -632,7 +632,7 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
         let (x_value, y_value) = {
             let mut app = bar.app();
             app.perf = crate::Perf { render_ms: render, frame_ms: frame, fps, ..Default::default() };
-            app.hover_doc = Some(vectorcraft_geom::Point::new(x, y));
+            app.hover_doc = Some(craft_geom::Point::new(x, y));
             (app.session.general_unit().readout(x), app.session.general_unit().readout(y))
         };
         let texts = status_readout_frame(&mut bar);
@@ -653,6 +653,7 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
             })
             .collect();
         fields.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+        assert_eq!(fields.len(), 5, "{fields:?}");
         assert!(fields.windows(2).all(|w| w[0].bounds.right() <= w[1].bounds.left()), "a readout overlaps the next: {fields:?}");
         let lefts = ["Saved recovery data", "render", "ui ", fps_text.as_str(), "X:", "Y:"].map(|p| status_text(&texts, p).at.x);
         if let Some(first) = baseline {
@@ -672,7 +673,7 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
 fn status_messages_keep_their_origin_when_the_pointer_enters_and_leaves() {
     let mut bar = status_readout_app();
     let mut first = None;
-    for hover in [None, Some(vectorcraft_geom::Point::new(7.0, 5.0)), None] {
+    for hover in [None, Some(craft_geom::Point::new(7.0, 5.0)), None] {
         bar.app().hover_doc = hover;
         let texts = status_readout_frame(&mut bar);
         let left = status_text(&texts, "Saved recovery data").at.x;
@@ -1089,7 +1090,7 @@ fn background_activity_keeps_the_status_message_origin() {
 /// Artboard navigation updates the active artboard and fitted view together.
 #[test]
 fn the_artboard_navigator_goes_to_artboards_and_fitting_shows_the_current_one() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     // Three 200 × 100 artboards in a row, centred at x = 100, 320 and 540.
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
@@ -1179,7 +1180,7 @@ fn assert_status_coordinates(bar: &mut Shown, expected: Option<&str>) {
 
 #[test]
 fn status_coordinates_follow_global_ruler_origins_and_general_units() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("view.globalRulers", json!({"global": true})).unwrap();
@@ -1204,7 +1205,7 @@ fn status_coordinates_follow_global_ruler_origins_and_general_units() {
 
 #[test]
 fn status_coordinates_follow_the_active_artboard_and_ruler_mode() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("artboard.new", json!({"x": 700, "y": -250, "width": 200, "height": 150})).unwrap();
@@ -1233,7 +1234,7 @@ fn status_coordinates_follow_the_active_artboard_and_ruler_mode() {
 fn status_coordinates_handle_missing_pointer_or_document() {
     let mut bar = status_shown(crate::VectorcraftApp::new(Session::new(), Default::default()));
     assert_status_coordinates(&mut bar, None);
-    bar.app().hover_doc = Some(vectorcraft_geom::Point::new(42.0, -21.0));
+    bar.app().hover_doc = Some(craft_geom::Point::new(42.0, -21.0));
     assert_status_coordinates(&mut bar, Some("X: 42.00 pt  Y: -21.00 pt"));
     {
         let mut app = bar.app();
@@ -1251,7 +1252,7 @@ fn status_coordinates_keep_the_inspected_point_relative_after_an_origin_change()
         let mut app = bar.app();
         app.run("view.globalRulers", json!({"global": true})).unwrap();
         app.run("document.setRulerOrigin", json!({"x": 36, "y": 72})).unwrap();
-        app.hover_doc = Some(vectorcraft_geom::Point::new(72.0, 144.0));
+        app.hover_doc = Some(craft_geom::Point::new(72.0, 144.0));
     }
     // PLAN: the readouts keep no hovered value once the pointer leaves the canvas (the retention memory is gone, :777's verdict), so the point stays inspected through `hover_doc`.
     let inspecting = status_readout_frame(&mut bar);
@@ -1262,7 +1263,7 @@ fn status_coordinates_keep_the_inspected_point_relative_after_an_origin_change()
     let inspecting = status_readout_frame(&mut bar);
     assert_eq!(status_text(&inspecting, "X:").text, "X: 144.00 pt");
     assert_eq!(status_text(&inspecting, "Y:").text, "Y: -72.00 pt");
-    assert_eq!(bar.app().hover_doc, Some(vectorcraft_geom::Point::new(72.0, 144.0)), "the readouts never change the absolute canvas hover state");
+    assert_eq!(bar.app().hover_doc, Some(craft_geom::Point::new(72.0, 144.0)), "the readouts never change the absolute canvas hover state");
     assert_eq!(bar.app().session.active().unwrap().doc, before, "painting is read-only");
     bar.app().hover_doc = None;
     let gone = status_readout_frame(&mut bar);
@@ -1533,6 +1534,48 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
         bar.click("From Center").settle();
         assert_eq!(from_center(&bar), json!(want));
         let target = bar.named("From Center");
+        assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
+    }
+}
+
+/// With the Trim at Crossings Tool, the Control bar shows Join checked; a click on it turns the option off and
+/// unchecks it, and a second click turns it on again.
+#[test]
+fn the_trim_tool_s_join_checkbox_sets_the_option() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(vectorcraft_tools::addons::trim::ID);
+    let mut bar = control_shown(app);
+    let join = |bar: &Shown| bar.app().session.tool_options()["join"].clone();
+    assert_eq!(join(&bar), json!(true));
+    let target = bar.named("Join");
+    assert!(bar.checked(&target), "Join starts checked");
+    for want in [false, true] {
+        bar.click("Join").settle();
+        assert_eq!(join(&bar), json!(want));
+        let target = bar.named("Join");
+        assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
+    }
+}
+
+/// With the Select by Path tool, the Control bar shows Ignore Fill Areas unchecked; a click on it
+/// turns the option on and checks it, and a second click turns it off and unchecks it.
+#[test]
+fn the_select_by_path_tool_s_ignore_fill_areas_checkbox_sets_the_option() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+    let mut bar = control_shown(app);
+    let ignore = |bar: &Shown| bar.app().session.tool_options()[vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS].clone();
+    assert_eq!(ignore(&bar), json!(false));
+    let target = bar.named("Ignore Fill Areas");
+    assert!(!bar.checked(&target), "Ignore Fill Areas starts unchecked");
+    for want in [true, false] {
+        bar.click("Ignore Fill Areas").settle();
+        assert_eq!(ignore(&bar), json!(want));
+        let target = bar.named("Ignore Fill Areas");
         assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
     }
 }
@@ -2964,6 +3007,25 @@ fn the_control_bar_leaves_members_out_in_its_priority_order() {
     assert!(seen.iter().all(|s| s[2..].iter().all(|f| *f == s[1])), "the four fields show or go together");
     assert!(seen.iter().any(|s| s[0] && s[1]), "a wide bar shows the fields and the Align buttons");
     assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows the Align buttons without the fields");
+    left_first(&mut bar, "a rectangle", x, "Opacity:");
+}
+
+/// With one stroked path selected, the X, Y, W and H fields leave the Control bar after the path's width profile,
+/// Recolor Artwork and Opacity: every width that shows one of those shows the fields too.
+#[test]
+fn a_selected_path_keeps_the_inline_fields_after_its_detail_and_opacity() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"d": "M10 10 L60 40"})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let names = [BAR_FIELDS[0], "Profile", "Recolor Artwork", "Opacity:"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows {names:?}");
+    for s in &seen {
+        assert!(s[0] || !s[1..].iter().any(|shown| *shown), "{:?} show only with the fields: {s:?}", &names[1..]);
+    }
 }
 
 /// With type selected, the Character and Paragraph groups leave the Control bar before Opacity and the Style group: at
@@ -3139,7 +3201,7 @@ fn the_anchor_points_group_holds_convert_and_anchors() {
 /// pop-up; a kind picked there sets those three corners and leaves the fourth, in one undo step.
 #[test]
 fn the_control_bar_corners_link_opens_the_pop_up_for_the_picked_corners() {
-    use vectorcraft_geom::shapes::CornerKind;
+    use craft_geom::shapes::CornerKind;
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
@@ -3539,6 +3601,8 @@ fn the_control_bar_shows_the_global_edit_options() {
     rect(&mut app, 100.0, 40.0);
     rect(&mut app, 200.0, 80.0);
     let mut bar = control_shown(app);
+    // A bar wide enough for every member: at 1600 points the inline fields take the room the dropdown leaves first.
+    bar.room(egui::vec2(2400.0, 300.0));
     // Whether the latest frame shows the options' Results line.
     let results = |bar: &Shown| bar.names().iter().chain(bar.texts().iter().map(|t| &t.text)).any(|t| t.starts_with("Result"));
     bar.app().run("select.set", json!({"ids": []})).unwrap();
@@ -3685,4 +3749,261 @@ fn control_bar_panel_links_open_anchored_popovers() {
     assert_anchored(&bar, &style_link, &break_link, "Style:");
     bar.click_on(&style_link).settle();
     assert!(bar.find("Break Link to Graphic Style").is_none(), "a second click closes Graphic Styles");
+}
+
+/// The Control bar's Fill and Stroke chips open a swatches popover as tall as its swatches and footer: in a window
+/// with room to spare it ends above the window's bottom, and a taller window does not make it taller.
+#[test]
+fn control_bar_swatch_popovers_fit_their_swatches() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let popover =
+        |bar: &Shown, chip: &str| bar.fixture.by_role(Role::DIALOG).into_iter().find(|t| bar.tree().name_of(t.node) == Some(chip)).map(|t| t.rect);
+    for chip in ["Fill", "Stroke"] {
+        let mut heights = Vec::new();
+        for tall in [900.0, 1800.0] {
+            bar.room(egui::vec2(1600.0, tall)).settle();
+            bar.click(chip).settle();
+            let rect = popover(&bar, chip).unwrap_or_else(|| panic!("{chip}: the swatches popover opens: {:?}", bar.names()));
+            assert!(rect.bottom() < tall - 1.0, "{chip}: the popover {rect:?} ends above the bottom of a window {tall} tall");
+            heights.push(rect.height());
+            bar.key(egui::Key::Escape).advance(1.0).settle();
+            assert!(popover(&bar, chip).is_none(), "{chip}: Escape closes the popover");
+        }
+        assert!((heights[0] - heights[1]).abs() < 1.0, "{chip}: a taller window leaves the popover's height alone: {heights:?}");
+    }
+}
+
+/// The Stroke popover that the Control bar's Stroke: link and the Properties panel's Stroke link open is as wide as a
+/// dock column holds the Stroke panel: its controls, the arrowhead row that fills the width included, span no more
+/// than a dock column, sit inside the popover, and a wider window leaves the popover's width alone (#11320).
+#[test]
+fn stroke_link_popovers_are_a_dock_column_wide() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let column = Rc::new(std::cell::Cell::new(0.0_f32));
+    let seen = Rc::clone(&column);
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 1200.0), move |app, ui| {
+        seen.set(craft::ui::runtime::env::Env::of(ui).tokens.tokens().size.dock.column);
+        super::control_bar(app, ui);
+        crate::panels::properties::show(app, ui);
+    });
+    // Controls only the Stroke panel shows: its first column, the arrowhead row that fills the width, and the end of the
+    // Profile row. The Control bar has a Profile drop-down of its own, so the Profile select is left out.
+    let names = ["Inside", "Dashed line", "Start arrowhead", "End arrowhead", "Swap start and end arrowheads", "Flip Across"];
+    let roles = [Role::CHECK_BOX, Role::COMBO_BOX, Role::BUTTON, Role::RADIO_BUTTON];
+    for opener in ["Stroke:", "Stroke"] {
+        let mut widths = Vec::new();
+        for wide in [1600.0, 3200.0] {
+            bar.room(egui::vec2(wide, 1200.0)).settle();
+            let link = caption(&bar, opener).unwrap_or_else(|| panic!("{opener}: the link is shown: {:?}", bar.names()));
+            bar.click_on(&link).settle();
+            let tree = bar.tree();
+            let dialog = bar
+                .fixture
+                .by_role(Role::DIALOG)
+                .into_iter()
+                .find(|t| tree.name_of(t.node) == Some("Stroke"))
+                .unwrap_or_else(|| panic!("{opener}: the Stroke popover opens: {:?}", bar.names()))
+                .rect;
+            let inside: Vec<egui::Rect> = roles
+                .iter()
+                .flat_map(|role| bar.fixture.by_role(*role))
+                .filter(|t| tree.name_of(t.node).is_some_and(|n| names.contains(&n)))
+                .map(|t| t.rect)
+                .collect();
+            assert_eq!(inside.len(), names.len(), "{opener}: the popover shows each named control once: {inside:?}");
+            for r in &inside {
+                assert!(dialog.contains_rect(*r), "{opener}: the control {r:?} sits inside the popover {dialog:?}");
+            }
+            let left = inside.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+            let right = inside.iter().map(|r| r.right()).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                right - left <= column.get(),
+                "{opener}: in a window {wide} wide the controls span {left}..{right}, more than a dock column ({})",
+                column.get()
+            );
+            widths.push(dialog.width());
+            bar.click_on(&link).settle();
+            assert!(bar.find("Dashed line").is_none(), "{opener}: a second click closes the popover");
+        }
+        assert!((widths[0] - widths[1]).abs() < 1.0, "{opener}: a wider window leaves the popover's width alone: {widths:?}");
+    }
+}
+
+/// The popover a Fill or Stroke chip opens, found by the chip's name.
+fn paint_chip_popover(bar: &Shown, chip: &str) -> Option<Target> {
+    bar.fixture.by_role(Role::DIALOG).into_iter().find(|t| bar.tree().name_of(t.node) == Some(chip))
+}
+
+/// Shows the Fill and Stroke chips that `draw` lays out, with one rectangle selected, and checks that a second click
+/// on a chip closes the popover the first click opened, that a Shift-click switches the open popover to the color
+/// mixer and a second Shift-click closes it (#11338), and, where the chips sit `beside` each other so that the open
+/// popover leaves the other chip uncovered, that a click on the other chip moves the popover there.
+fn check_paint_chips_toggle(draw: impl FnMut(&mut crate::VectorcraftApp, &mut egui::Ui) + 'static, place: &str, beside: bool) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 900.0), draw);
+    bar.settle();
+    for (chip, other) in [("Fill", "Stroke"), ("Stroke", "Fill")] {
+        assert!(paint_chip_popover(&bar, chip).is_none(), "{place} {chip}: starts closed");
+        bar.click(chip).settle();
+        assert!(paint_chip_popover(&bar, chip).is_some(), "{place} {chip}: a click opens the popover: {:?}", bar.names());
+        bar.click(chip).advance(1.0).settle();
+        assert!(paint_chip_popover(&bar, chip).is_none(), "{place} {chip}: a second click closes the popover");
+        if !beside {
+            continue;
+        }
+        bar.click(chip).settle();
+        assert!(paint_chip_popover(&bar, chip).is_some(), "{place} {chip}: a third click opens it again");
+        bar.click(other).advance(1.0).settle();
+        assert!(
+            paint_chip_popover(&bar, other).is_some() && paint_chip_popover(&bar, chip).is_none(),
+            "{place} {chip}: a click on {other} moves the popover there"
+        );
+        bar.click(other).advance(1.0).settle();
+        assert!(paint_chip_popover(&bar, other).is_none(), "{place} {other}: a second click closes the moved popover");
+    }
+    // The mixer adds a Panel menu button of its own beside the ones the bar or panel already shows.
+    let menus = |bar: &Shown| bar.tree().keys().into_iter().filter(|k| bar.tree().name_of(*k) == Some("Panel menu")).count();
+    let closed = menus(&bar);
+    let mixer_menu = |bar: &Shown| menus(bar) > closed;
+    bar.click("Fill").settle();
+    assert!(!mixer_menu(&bar), "{place}: a plain click opens the swatches");
+    bar.fixture.hold(egui::Modifiers::SHIFT);
+    bar.click("Fill").settle();
+    assert!(paint_chip_popover(&bar, "Fill").is_some() && mixer_menu(&bar), "{place}: a Shift-click switches the open popover to the mixer");
+    bar.click("Fill").advance(1.0).settle();
+    bar.fixture.hold(egui::Modifiers::NONE);
+    assert!(paint_chip_popover(&bar, "Fill").is_none(), "{place}: a second Shift-click closes the mixer");
+}
+
+/// A second click on the Control bar's Fill or Stroke chip closes the popover the first click opened.
+#[test]
+fn control_bar_paint_chips_close_their_popover_on_a_second_click() {
+    check_paint_chips_toggle(super::control_bar, "Control bar", true);
+}
+
+/// A second click on the Properties panel's Fill or Stroke chip closes the popover the first click opened. The chips
+/// sit in rows one above the other, so the Fill popover covers the Stroke chip.
+#[test]
+fn properties_paint_chips_close_their_popover_on_a_second_click() {
+    check_paint_chips_toggle(crate::panels::properties::show, "Properties", false);
+}
+
+/// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
+/// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1720 points it
+/// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
+/// every node the bar keeps lies inside it.
+#[test]
+fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let [x, y, w, h] = BAR_FIELDS;
+    bar.room(egui::vec2(1600.0, 300.0)).settle();
+    for field in [x, y, w, h] {
+        assert!(bar.find(field).is_some(), "1600: {field} shows: {:?}", bar.names());
+    }
+    bar.room(egui::vec2(1720.0, 300.0)).settle();
+    for name in [x, y, w, h, "Profile", "Recolor Artwork", "Global Edit Options"] {
+        assert!(bar.find(name).is_some(), "1720: {name} shows: {:?}", bar.names());
+    }
+    let profile = bar.find("Profile").unwrap();
+    let named = bar.texts().into_iter().filter(|t| t.text.starts_with("Uni") && profile.rect.intersects(t.bounds)).count();
+    assert_eq!(named, 0, "the closed picker paints no name");
+    bar.frame(vec![egui::Event::PointerMoved(profile.rect.center())]);
+    bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+    let tip = "Variable Width Profile: Uniform";
+    assert!(bar.texts().iter().any(|t| t.text == tip), "the tooltip reads {tip}: {:?}", bar.texts());
+    bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+    bar.room(egui::vec2(1000.0, 300.0)).settle();
+    assert!([x, y, w, h].iter().all(|field| bar.find(field).is_none()), "1000: the fields leave: {:?}", bar.names());
+    for key in bar.tree().keys() {
+        if let Some(t) = bar.fixture.target(key) {
+            let name = bar.tree().name_of(key);
+            assert!(t.rect.left() >= 0.0 && t.rect.right() <= 1000.0, "1000: {name:?} at {:?} lies inside the bar", t.rect);
+        }
+    }
+}
+
+/// The closed width profile picker paints the full silhouette of the selected stroke profile inside its clip bounds.
+/// The Uniform silhouette's center thickness is within 10% of the thickness at each end.
+/// The custom silhouette is less than half as thick at the center as it is at either end.
+#[test]
+fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    let extents = |bar: &mut Shown, state: &str| {
+        let rect = bar.find("Profile").expect("the closed Profile picker is visible").rect;
+        let mut meshes = Vec::new();
+        let mut bounds = egui::Rect::NOTHING;
+        for (clip, shape) in bar.fixture.frame_clipped_shapes() {
+            let egui::Shape::Mesh(mesh) = shape else { continue };
+            if mesh.texture_id != egui::TextureId::default() || mesh.indices.is_empty() {
+                continue;
+            }
+            let mesh_bounds = mesh.calc_bounds();
+            if !rect.contains_rect(mesh_bounds) {
+                continue;
+            }
+            assert!(clip.contains_rect(mesh_bounds), "the closed Profile picker clips the silhouette for {state}");
+            bounds = bounds.union(mesh_bounds);
+            meshes.push(mesh);
+        }
+        assert!(!meshes.is_empty(), "the closed Profile picker paints a silhouette for {state}");
+        [bounds.left(), bounds.center().x, bounds.right()].map(|x| {
+            let mut top = f32::INFINITY;
+            let mut bottom = f32::NEG_INFINITY;
+            for mesh in &meshes {
+                for &triangle in mesh.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = triangle.map(|index| mesh.vertices[index as usize].pos);
+                    for (start, end) in [(a, b), (b, c), (c, a)] {
+                        if x < start.x.min(end.x) || x > start.x.max(end.x) {
+                            continue;
+                        }
+                        if start.x == end.x {
+                            top = top.min(start.y).min(end.y);
+                            bottom = bottom.max(start.y).max(end.y);
+                        } else {
+                            let t = (x - start.x) / (end.x - start.x);
+                            let y = start.y + t * (end.y - start.y);
+                            top = top.min(y);
+                            bottom = bottom.max(y);
+                        }
+                    }
+                }
+            }
+            assert!(bottom > top, "the silhouette for {state} has no thickness at x={x}");
+            bottom - top
+        })
+    };
+    let [left, middle, right] = extents(&mut bar, "Uniform");
+    for (side, end) in [("left", left), ("right", right)] {
+        assert!((middle - end).abs() <= 0.1 * end, "the Uniform center thickness {middle} is outside 10% of the {side} end {end}");
+    }
+    bar.app().run("stroke.widthProfile.set", json!({"ids": [id], "points": [[0, 1, 1], [0.5, 0.2, 0.2], [1, 1, 1]]})).unwrap();
+    bar.settle();
+    let [left, middle, right] = extents(&mut bar, "the custom profile");
+    for (side, end) in [("left", left), ("right", right)] {
+        assert!(middle < 0.5 * end, "the custom center thickness {middle} is at least half the {side} end thickness {end}");
+    }
 }

@@ -458,7 +458,7 @@ impl TextObject {
     }
     /// Move the out (`out`) or in direction handle of anchor `ai` of subpath `si` of type on a
     /// path's path to `pos` in document space, as a path's anchor takes it
-    /// ([`vectorcraft_geom::Anchor::set_handle`]; `independent`: that side only, the anchor a
+    /// ([`craft_geom::Anchor::set_handle`]; `independent`: that side only, the anchor a
     /// corner): a Direct Selection drag of a handle (#3565). The handle is set in document space,
     /// so a smooth anchor keeps its other handle's length as drawn; the brackets keep their
     /// fractions of the path. False, changing nothing, for other type, when the anchor doesn't

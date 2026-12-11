@@ -4,12 +4,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::corners::{convert_radii_relative, set_corners};
 use vectorcraft_doc::{Appearance, Document, Knockout, LiveCorners, LiveShape, Node, NodeId, NodeKind, OrientedBox, Scaling};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect, Vec2};
 use vectorcraft_render::effects;
 
 use super::edit::{duplicate_beside, outermost, selected_roots, selected_roots_to_transform};

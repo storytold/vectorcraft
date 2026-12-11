@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
+use craft_geom::{ParamCurve, PathData, PathSeg};
 use vectorcraft_doc::Selection;
-use vectorcraft_geom::{ParamCurve, PathData, PathSeg};
 
 fn pt(x: f64, y: f64) -> Point {
     Point::new(x, y)

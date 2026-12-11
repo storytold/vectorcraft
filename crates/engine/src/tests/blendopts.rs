@@ -39,6 +39,25 @@ fn sel(s: &mut Session, ids: &[NodeId]) {
 }
 
 #[test]
+fn defaults_set_what_new_blends_start_with_while_a_blend_is_selected() {
+    let mut s = session();
+    let blend = make(&mut s, 0.0, json!({}));
+    sel(&mut s, &[blend]);
+    let depth = s.doc().unwrap().history.undo.len();
+    let r = s.execute("object.blend.options", &json!({"defaults": true, "distance": 15, "orientation": "path"})).unwrap();
+    assert_eq!(r["defaults"], json!(true));
+    let d = s.prefs.blend_options.unwrap();
+    assert_eq!((d.spacing, d.orientation), (BlendSpacing::Distance(15.0), BlendOrientation::AlignToPath));
+    assert_eq!(spec(&s, blend).1.spacing, BlendSpacing::Steps(3), "the selected blend keeps its options");
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth, "a tool setting, not an undo step");
+    for bad in [json!({"defaults": true, "id": blend.0, "steps": 4}), json!({"defaults": "yes", "steps": 4})] {
+        assert!(s.execute("object.blend.options", &bad).is_err(), "{bad}");
+        assert_eq!(s.prefs.blend_options, Some(d), "{bad}");
+        assert_eq!(spec(&s, blend).1.spacing, BlendSpacing::Steps(3), "{bad}");
+    }
+}
+
+#[test]
 fn options_with_nothing_selected_set_what_new_blends_start_with() {
     let mut s = session();
     let info = s.execute("object.blend.info", &json!({})).unwrap();
@@ -82,6 +101,11 @@ fn info_reads_the_selected_blend() {
 fn start_points_pair_the_clicked_anchors() {
     let mut s = session();
     let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0));
+    // A rectangle has anchors 0 to 3: a start past them is an error, and no blend is made.
+    let undo = s.doc().unwrap().history.undo.len();
+    let err = s.execute("object.blend.make", &json!({"ids": [b.0, a.0], "starts": [4, 0]})).unwrap_err().to_string();
+    assert!(err.contains("past the last anchor"), "{err}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
     // a starts at its top left, b at its bottom right: corners meet their opposites.
     let g = id_of(&s.execute("object.blend.make", &json!({"ids": [b.0, a.0], "starts": [2, 0], "steps": 1})).unwrap());
     let (keys, sp) = spec(&s, g);

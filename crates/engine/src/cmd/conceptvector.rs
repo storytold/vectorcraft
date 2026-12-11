@@ -9,11 +9,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::{Appearance, ImageObject, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 
 use super::buildcmds::TRACE_NAME;
 use super::edit::selected_roots;
@@ -504,9 +504,11 @@ fn cancel(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "job": job, "state": "canceled" }))
 }
 
-/// The appearance of variation path `p`, its widths scaled by `unit` (points per pixel).
-fn appearance_of(p: &cv::VectorPath, unit: f64) -> Appearance {
-    let solid = |c: [u8; 3]| Paint::solid(Color::rgb8(c[0], c[1], c[2]));
+/// The appearance of variation path `p`, its widths scaled by `unit` (points per pixel). Its
+/// colors are stored in the model of `to` ([`super::paint::stored_color`]): CMYK in a CMYK
+/// document, RGB when `to` is `None`.
+fn appearance_of(p: &cv::VectorPath, unit: f64, to: Option<&super::paint::StoreIn>) -> Appearance {
+    let solid = |c: [u8; 3]| Paint::solid(super::paint::stored_color(to, Color::rgb8(c[0], c[1], c[2])));
     let mut items = vec![];
     if let Some(c) = p.fill {
         items.push(AppearanceItem::Fill(FillLayer::new(solid(c))));
@@ -705,6 +707,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids = s.edit("Concept to Vector", |d, sel| {
         let mut groups = vec![];
+        let to = super::paint::StoreIn::document(d);
         for ((v, label), off) in picked.into_iter().zip(label_of).zip(&offsets) {
             let dx = x0 + off - first;
             let xf = Affine::translate((dx, 0.0)) * image.xf;
@@ -715,7 +718,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                     return Err(room());
                 }
                 let mut node = shape_node(d, path, None);
-                node.appearance = appearance_of(vp, unit).into();
+                node.appearance = appearance_of(vp, unit, to.as_ref()).into();
                 members.push(Arc::new(node));
             }
             let mut g = Node::group(d.alloc_id(), members);

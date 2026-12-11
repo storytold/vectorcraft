@@ -1,6 +1,7 @@
 //! Untrusted files never crash the app: garbage, truncated, mutated and hostile SVG, PDF, DXF and HP-GL input,
 //! mutated raster images (Photoshop documents and JPEG XL images among them) placed with File → Place, Photoshop documents' slices (damaged or cut short) opened and placed, and swatch (`.vcswatches`, `.gpl`, `.ase`), graphic style (`.vcstyles`), flattener preset
-//! (`.vcflattener`) and export preset (`.vcexportpresets`) libraries, shortcut sets and action sets other apps save as text (`.kys`, `.aia`), and native files (compressed, damaged, saved for older versions),
+//! (`.vcflattener`) and export preset (`.vcexportpresets`) libraries, shortcut sets and action sets other apps save as text (`.kys`, `.aia`), and native files (compressed, damaged, saved for older versions,
+//! also as their embedded preview is read for thumbnails),
 //! must load as an error or as a document that then renders and exports, without a panic; nor may
 //! bitmaps, PDF and text pasted from other apps, nor EMF and WMF pictures (damaged files, records
 //! of every kind with random contents) opened, placed or pasted, nor PICT pictures (damaged files,
@@ -3157,8 +3158,79 @@ proptest! {
         }
         let _ = vectorcraft_format::sniff(&bytes);
         let _ = vectorcraft_format::preview(&bytes);
+        preview_thumbnail(&bytes)?;
         survive("mutated native file", || vectorcraft_engine::cmd::fileio::load("x.vectorcraft", &bytes).ok().map(|l| l.doc))?;
     }
+
+    /// Damaged native files carrying a preview, as their thumbnail is read from it: flipped bytes
+    /// and cuts anywhere, the embedded PNG's included (inline, and after the JSON in v4).
+    #[test]
+    fn preview_thumbnails_read_mutated_files_without_panicking(which in 0usize..5, cut in 0usize..40_000, edits in prop::collection::vec((0usize..40_000, any::<u8>()), 0..10), tail in any::<bool>()) {
+        let mut bytes = previewed_samples()[which].clone();
+        let n = bytes.len();
+        for &(at, b) in &edits {
+            // Half the cases hit the end of the file: the PNG after the JSON.
+            let at = if tail { n - 1 - at % n.min(16_000) } else { at % n };
+            bytes[at] = b;
+        }
+        // The tail cases keep the whole file, so the damaged PNG is what gets read.
+        if !tail {
+            bytes.truncate(cut.max(2));
+        }
+        preview_thumbnail(&bytes)?;
+    }
+}
+
+/// The rich document saved with an embedded preview: a small one and a large one, in the JSON as
+/// VectorCraft writes it (uncompressed and compressed), and the large one kept after the JSON as
+/// another writer may keep it (v4, uncompressed and compressed).
+fn previewed_samples() -> &'static [Vec<u8>; 5] {
+    use vectorcraft_format::{BLOB_MAGIC, SaveOptions, save_with};
+    static SAMPLES: std::sync::OnceLock<[Vec<u8>; 5]> = std::sync::OnceLock::new();
+    SAMPLES.get_or_init(|| {
+        let png = |w: u32, h: u32| {
+            // Noise, so the PNG stays large (past INLINE_MAX) when it is the big one.
+            let img = image::RgbImage::from_fn(w, h, |x, y| {
+                let v = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)).wrapping_mul(2_246_822_519);
+                image::Rgb([(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8])
+            });
+            let mut out = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+            out
+        };
+        let (small, big) = (png(16, 8), png(96, 96));
+        assert!(big.len() > vectorcraft_format::INLINE_MAX);
+        let d = rich_doc();
+        let save =
+            |preview: &Vec<u8>, compress| save_with(&d, &SaveOptions { preview: Some(preview.clone()), compress, ..SaveOptions::default() }).unwrap();
+        // Saved without a preview, then given one after the data that follows the JSON.
+        let mut after = save_with(&d, &SaveOptions { version: 4, ..SaveOptions::default() }).unwrap();
+        let tail = match after.windows(BLOB_MAGIC.len()).position(|w| w == BLOB_MAGIC) {
+            Some(at) => after.len() - at - BLOB_MAGIC.len(),
+            None => {
+                after.extend_from_slice(BLOB_MAGIC);
+                0
+            }
+        };
+        let field = format!("{{\"preview\":{{\"mime\":\"image/png\",\"blob\":[{tail},{}]}},", big.len());
+        assert_eq!(after.first(), Some(&b'{'));
+        after.splice(0..1, field.bytes());
+        after.extend_from_slice(&big);
+        assert_eq!(vectorcraft_format::preview_checked(&after).unwrap(), Some(big.clone()));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &after).unwrap();
+        let after_gz = gz.finish().unwrap();
+        assert_eq!(vectorcraft_format::preview_checked(&after_gz).unwrap(), Some(big.clone()));
+        [save(&small, false), save(&big, false), save(&big, true), after, after_gz]
+    })
+}
+
+/// A thumbnail read from the embedded preview with the bounded extractor.
+fn preview_thumbnail(bytes: &[u8]) -> Result<(), TestCaseError> {
+    catch_quiet(|| {
+        let _ = vectorcraft_quicklook::thumbnail(bytes, 128.0, 96.0);
+    })
+    .map_err(|msg| TestCaseError::fail(format!("preview thumbnail: panicked: {msg}")))
 }
 
 // ---------- generated art objects' saved fields ----------
@@ -3171,8 +3243,7 @@ fn generated_sample() -> Value {
     use vectorcraft_doc::{Node, NodeId};
     let mut d = Document::new(200.0, 200.0);
     let layer = d.layers.first().map(|l| l.id);
-    let square =
-        Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(10.0, 10.0, 60.0, 60.0)), Default::default());
+    let square = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 60.0, 60.0)), Default::default());
     let mut g = Node::group(NodeId(0), vec![Arc::new(square)]);
     g.id = d.alloc_id();
     let mut params = serde_json::Map::new();
@@ -4551,10 +4622,10 @@ const MESHES_FUZZ_CHARS: usize = 24_000;
 fn meshes_text() -> &'static str {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
+        use craft_geom::Rect;
         use vectorcraft_color::Color;
         use vectorcraft_doc::live::{GradientMesh, MeshPoint, grid_points, smooth_handles};
         use vectorcraft_doc::{Node, NodeKind};
-        use vectorcraft_geom::Rect;
         let mesh = |r: Rect, rows: u32, cols: u32, color: &dyn Fn(usize) -> Color| {
             let pts = grid_points(r, rows, cols);
             let handles = smooth_handles(rows, cols, &pts);
@@ -4585,7 +4656,7 @@ fn meshes_text() -> &'static str {
         let patch = Node::new(doc.alloc_id(), NodeKind::Mesh(patch));
         doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Patch".into(), art: std::sync::Arc::new(patch) });
         let instance =
-            Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Patch".into(), xf: vectorcraft_geom::Affine::translate((20.0, 140.0)) });
+            Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Patch".into(), xf: craft_geom::Affine::translate((20.0, 140.0)) });
         doc.insert(Some(layer), usize::MAX, instance).unwrap();
         let out = vectorcraft_eps::export_ai_editing(&doc, &vectorcraft_eps::AiEditingOptions::default()).unwrap();
         String::from_utf8(out.program).unwrap()
@@ -4709,11 +4780,14 @@ fn the_editing_fixture_reads_its_image_mask_colorized() {
     assert!(layers && found == [(Some("Black global".to_string()), 9, 2, Some(cover))], "{found:?} {warnings:?}");
 }
 
-/// The text document of a story of centred type with two styles, as an editing copy keeps it.
+/// The text document of a story of centred type with two styles, as an editing copy keeps it: its
+/// type is superscript (key 13), at the proportions of the text settings (keys 3 to 7), and its
+/// paragraph takes the first of the document's Mojikumi sets (key 28).
 fn text_document_text() -> String {
-    "/0 << /1 << /0 [ << /0 << /0 << /0 (Helvetica) >> >> >> ] >> /8 << /0 [ << /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 3 4 ] >> >> >> ] >> >>\n\
-     /1 << /1 [ << /0 << /0 (Hi\\rthere\\r) /5 << /0 [ << /0 << /0 << /0 () /5 << /0 2 >> /6 0 >> >> /1 9 >> ] >> \
-     /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << /0 0 /1 14.0 /53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> >> >> >> /1 9 >> ] >> >> \
+    "/0 << /1 << /0 [ << /0 << /0 << /0 (Helvetica) >> >> >> ] >> /3 << /0 [ << /0 << /0 (GyomatsuYakumonoHankaku) >> >> << /0 << /0 (TsumeGumi) >> >> ] >> \
+     /8 << /0 [ << /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 3 4 ] >> >> >> ] >> >>\n\
+     /1 << /0 << /3 0.5 /4 0.25 /5 0.4 /6 0.125 /7 0.8 >> /1 [ << /0 << /0 (Hi\\rthere\\r) /5 << /0 [ << /0 << /0 << /0 () /5 << /0 2 /28 0 >> /6 0 >> >> /1 9 >> ] >> \
+     /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << /0 0 /1 14.0 /13 1 /53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> >> >> >> /1 9 >> ] >> >> \
      /1 << /0 [ << /0 0 >> ] /2 [ << /99 /PC /6 [ << /99 /F /0 << /0 [ 8200.0 8180.0 ] >> /6 [ << /99 /R /6 [ << /99 /R /6 [ << /99 /L /6 [ \
      << /99 /S /0 << /0 [ -5.0 0.0 ] >> /15 << /0 3 >> >> ] >> << /99 /L /0 << /0 [ 0.0 16.8 ] >> /6 [ << /99 /S /0 << /0 [ -9.0 0.0 ] >> /15 << /0 6 >> >> ] >> ] >> ] >> ] >> ] >> ] >> >> ] /2 << /1 12.0 >> >>\n"
         .to_string()
@@ -5564,7 +5638,7 @@ proptest! {
         edits in prop::collection::vec((0usize..30_000, prop::sample::select(vec!['0', '1', '9', ' ', '\n', '(', ')', '[', ']', '<', '>', '/', '%', '_', 'n', 'f', 'z', '~'])), 0..16),
     ) {
         use vectorcraft_doc::{CharStyle, Node, NodeKind, TextKind, TextObject};
-        use vectorcraft_geom::{Affine, Point, Rect, shapes};
+        use craft_geom::{Affine, Point, Rect, shapes};
         let mut doc = Document::new(200.0, 100.0);
         let layer = doc.layers[0].id;
         let mut point = TextObject::point(Point::new(10.0, 30.0), "Turned\ntype", CharStyle::default());
@@ -5969,11 +6043,11 @@ const BLENDS_FUZZ_CHARS: usize = 24_000;
 fn blends_text() -> &'static str {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
+        use craft_geom::{PathData, Point, Rect, SubPath, shapes};
         use std::sync::Arc;
         use vectorcraft_color::{Color, Paint};
         use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
         use vectorcraft_doc::{Appearance, Node, NodeKind};
-        use vectorcraft_geom::{PathData, Point, Rect, SubPath, shapes};
         let mut doc = Document::new(300.0, 200.0);
         let layer = doc.layers[0].id;
         let square = |doc: &mut Document, x: f64, y: f64, c: Color| {
@@ -6033,9 +6107,9 @@ const STYLES_FUZZ_CHARS: usize = 64_000;
 fn styles_text() -> &'static str {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
+        use craft_geom::{FillRule, Rect, shapes};
         use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
         use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, GraphicStyle, Node, NodeKind, OpacityMask, StrokeLayer, WidthProfile};
-        use vectorcraft_geom::{FillRule, Rect, shapes};
         let mut doc = Document::new(200.0, 100.0);
         let layer = doc.layers[0].id;
         let fx = |id: &str| vectorcraft_render::effects::new_effect(id, &json!({})).unwrap();
@@ -6143,11 +6217,11 @@ const BRUSHES_FUZZ_CHARS: usize = 48_000;
 fn brushes_text() -> &'static str {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
+        use craft_geom::{Rect, shapes};
         use std::sync::Arc;
         use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Calligraphic, Colorization, Scatter, Variation};
         use vectorcraft_color::{Color, Paint};
         use vectorcraft_doc::{Appearance, Node, NodeId};
-        use vectorcraft_geom::{Rect, shapes};
         let block = |id: u64, r: Rect| {
             Arc::new(Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
         };
@@ -8607,7 +8681,7 @@ fn brushed_document(kind: usize, art: usize) -> Document {
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind, PatternDef, Symbol};
     let mut doc = nested_document(1);
-    let square = || vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 60.0, 20.0));
+    let square = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 60.0, 20.0));
     let brushed = |doc: &mut Document| {
         let mut look = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::rgb8(0, 0, 0)), 4.0);
         for item in &mut look.items {
@@ -8617,10 +8691,9 @@ fn brushed_document(kind: usize, art: usize) -> Document {
         }
         Node::path(doc.alloc_id(), square(), look)
     };
-    let instance =
-        |doc: &mut Document| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "s0".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let instance = |doc: &mut Document| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "s0".into(), xf: craft_geom::Affine::IDENTITY });
     let painted = |doc: &mut Document| {
-        let fill = Paint::Pattern { pattern: "p0".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+        let fill = Paint::Pattern { pattern: "p0".into(), xf: craft_geom::Affine::IDENTITY };
         Node::path(doc.alloc_id(), square(), Appearance::basic(fill, Paint::None, 0.0))
     };
     let (in_symbol, in_pattern) = (brushed(&mut doc), brushed(&mut doc));
@@ -8702,7 +8775,7 @@ fn a_graph_design_of_deep_art_and_of_a_symbol_holding_itself_is_drawn() {
     use vectorcraft_doc::{GraphDesign, Node, NodeKind};
     on_a_small_stack(|| {
         let mut doc = symbols_document(1, 1, "s0");
-        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "s0".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "s0".into(), xf: craft_geom::Affine::IDENTITY });
         let art = (0..MAX_DEPTH + 4).fold(instance, |inner, _| Node::group(doc.alloc_id(), vec![std::sync::Arc::new(inner)]));
         doc.graph_designs.push(GraphDesign { name: "deep".into(), art: std::sync::Arc::new(art) });
         art_by_name_survives("a graph design of deep art", doc);
@@ -8715,8 +8788,7 @@ fn nested_document(levels: usize) -> Document {
     use vectorcraft_doc::Node;
     use vectorcraft_testkit::fixtures::DocBuilder;
     let mut b = DocBuilder::new(100.0, 100.0);
-    let rect =
-        |b: &mut DocBuilder, x: f64| b.rect_node(vectorcraft_geom::Rect::new(x, 0.0, x + 10.0, 10.0), vectorcraft_color::Color::rgb8(200, 0, 0));
+    let rect = |b: &mut DocBuilder, x: f64| b.rect_node(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0), vectorcraft_color::Color::rgb8(200, 0, 0));
     let mut inner = rect(&mut b, 0.0);
     for _ in 0..levels {
         let beside = rect(&mut b, 20.0);
@@ -8807,7 +8879,7 @@ fn commands_cannot_nest_deeper_than_the_cap() {
 fn symbols_document(count: usize, levels: usize, last: &str) -> Document {
     use vectorcraft_doc::{Node, NodeKind, Symbol};
     let instance =
-        |doc: &mut Document, of: String| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: of, xf: vectorcraft_geom::Affine::IDENTITY });
+        |doc: &mut Document, of: String| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: of, xf: craft_geom::Affine::IDENTITY });
     let mut doc = nested_document(1);
     for i in 0..count {
         let mut art = instance(&mut doc, if i + 1 < count { format!("s{}", i + 1) } else { last.to_string() });
@@ -8883,8 +8955,8 @@ fn a_pattern_painting_its_own_tile_opens_without_the_paint() {
         use vectorcraft_color::Paint;
         use vectorcraft_doc::{Appearance, PatternDef};
         let painted = |doc: &mut Document, with: &str| {
-            let fill = Paint::Pattern { pattern: with.into(), xf: vectorcraft_geom::Affine::IDENTITY };
-            let square = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+            let fill = Paint::Pattern { pattern: with.into(), xf: craft_geom::Affine::IDENTITY };
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
             vectorcraft_doc::Node::path(doc.alloc_id(), square, Appearance::basic(fill, Paint::None, 0.0))
         };
         // One pattern painting its own tile, and two painting each other's.

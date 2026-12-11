@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{PathData, Point, Rect, shapes};
 use kurbo::{PathEl, Shape as _};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, LayerColor, Node, NodeKind, TextObject};
-use vectorcraft_geom::{PathData, Point, Rect, shapes};
 
 use super::*;
 

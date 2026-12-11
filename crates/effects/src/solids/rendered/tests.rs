@@ -1,7 +1,7 @@
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect};
 
 use super::*;
 
@@ -1494,7 +1494,7 @@ fn revolve_on_a_group_that_cant_be_revolved_reports_why() {
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::translate((150.0, 150.0)),
+            xf: craft_geom::Affine::translate((150.0, 150.0)),
             link: None,
             placement: Default::default(),
             pixels: None,

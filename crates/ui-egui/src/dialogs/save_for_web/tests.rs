@@ -312,6 +312,41 @@ fn save_remembers_and_writes_and_done_only_remembers() {
     assert!(!dir.join("Untitled-1.png").exists());
 }
 
+const CONTROL_VIEW: [&str; 2] = ["`view` (`original`, `optimized`, `twoUp`, `fourUp`)", "`zoom` (`fit` or a scale, 1 for 100%)"];
+const CONTROL_DONE: &str = r#"ui.dialog.set {field: "choice", value: "done"}"#;
+
+#[test]
+fn the_documented_view_fields_and_done_answer_save_for_web() {
+    crate::testing::assert_documented(
+        "docs/control-protocol.md",
+        include_str!("../../../../../docs/control-protocol.md"),
+        &CONTROL_VIEW.into_iter().chain([CONTROL_DONE]).collect::<Vec<_>>(),
+    );
+    let dir = vectorcraft_testkit::temp_dir("sfw-documented");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.saveForWeb", json!({})).unwrap();
+    frame(&mut app);
+    let send = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let r = crate::testing::control_reply(app, method, params.clone());
+        assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+    };
+    assert_ne!(fields(&app)["view"], json!("fourUp"));
+    for (field, value) in [("view", json!("fourUp")), ("zoom", json!(1)), ("format", json!("png24"))] {
+        send(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+    }
+    frame(&mut app);
+    assert_eq!((fields(&app)["view"].clone(), fields(&app)["zoom"].as_f64()), (json!("fourUp"), Some(1.0)), "the dialog shows the view and zoom set");
+    let path = dir.join("done.png");
+    send(&mut app, "ui.dialog.set", json!({"field": "path", "value": path}));
+    send(&mut app, "ui.dialog.set", json!({"field": "choice", "value": "done"}));
+    send(&mut app, "ui.dialog.confirm", json!({}));
+    settle(&mut app);
+    assert!(!is_open(&app), "Done closes the dialog");
+    assert_eq!(app.session.last_web_settings().format, vectorcraft_engine::cmd::webexport::WebFormat::Png24, "Done remembers the settings");
+    assert!(!path.exists(), "Done writes no file at the explicit path");
+    assert!(!dir.join("Untitled-1.png").exists(), "Done writes no file");
+}
+
 #[test]
 fn save_for_web_download_waits_for_the_original_drawing() {
     let dir = vectorcraft_testkit::temp_dir("sfw-original-download");

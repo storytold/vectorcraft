@@ -6,14 +6,16 @@
 //! pattern and the line attributes as caps and joins. Circles, arcs, wedges, rectangles and Bézier
 //! curves are drawn as curves (the chord angle isn't used). Filled rectangles, wedges and polygons
 //! (polygon mode, FP) become filled paths, edged ones stroked paths. Plotter units (1016 to the
-//! inch, y up) become points, through user units (SC, IP, IR) and the rotation (RO). The artboard
-//! is the bounds of what the art paints, its strokes included.
+//! inch, y up) become points, through user units (SC, IP, IR) and the rotation (RO). Each page
+//! (PG and FR end one) has an artboard: the bounds of what its art paints, its strokes included.
+//! The artboards stand in a row from left to right.
 //!
 //! VectorCraft's own rules where the device decides: before the first SP the pen is pen 1 (a
 //! device draws nothing until SP), and the hard-clip limits are 11 × 8.5 in from the origin, so
-//! P2 lies there when the file sets no scaling points. SP0 draws nothing. Labels, symbol mode's symbols and raster
-//! images (HP RTL) aren't drawn, the input window doesn't clip, hatched fills are filled solid,
-//! and the art of every page goes on one artboard; each comes back as a warning. Printer escape
+//! P2 lies there when the file sets no scaling points. SP0 draws nothing. A page advance with no
+//! art since the last one starts no page, and pages past the 1,000th go on the last artboard.
+//! Labels, symbol mode's symbols and raster images (HP RTL) aren't drawn, the input window doesn't
+//! clip, and hatched fills are filled solid; each comes back as a warning. Printer escape
 //! sequences and PJL lines around the instructions are skipped.
 //!
 //! [`export`] writes the visible art over a region as an HP-GL or HP-GL/2 plot, and
@@ -31,9 +33,11 @@ pub use write::{HpglOptions, HpglOutput, Origin, Version, export, export_regions
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, LayerColor, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Affine, PathData, Rect};
+use vectorcraft_doc::{
+    ARTBOARD_GAP, Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, LayerColor, MAX_COORD, Node, NodeId, NodeKind, StrokeLayer,
+};
 
 use crate::Imported;
 use lex::Lexer;
@@ -43,6 +47,9 @@ use plot::Plot;
 const PT_PER_PLU: f64 = 72.0 / 1016.0;
 /// The weight of a zero-width pen (one device dot), in points.
 const THINNEST: f64 = 0.25;
+/// The most artboards a plot's pages make (VectorCraft's own limit): the art of later pages goes
+/// on the last one.
+const MAX_PAGES: usize = 1000;
 
 /// Instructions the reader knows and draws nothing for (their parameters are read and dropped).
 const IGNORED: &[[u8; 2]] = &[
@@ -50,14 +57,13 @@ const IGNORED: &[[u8; 2]] = &[
     *b"DS", *b"DV", *b"EC", *b"ES", *b"FI", *b"FN", *b"FS", *b"GM", *b"IM", *b"IV", *b"KY", *b"LM", *b"LO", *b"MC", *b"MG", *b"MT", *b"NR", *b"OA",
     *b"OC", *b"OD", *b"OE", *b"OF", *b"OG", *b"OH", *b"OI", *b"OL", *b"OP", *b"OS", *b"OT", *b"OW", *b"PB", *b"PP", *b"PS", *b"PT", *b"QL", *b"RF",
     *b"RP", *b"SA", *b"SB", *b"SD", *b"SG", *b"SI", *b"SL", *b"SR", *b"SS", *b"ST", *b"SV", *b"TD", *b"TL", *b"TR", *b"UC", *b"VA", *b"VN", *b"VS",
-    *b"XT", *b"YT",
 ];
 
 /// Instructions the reader plays.
 const PLAYED: &[[u8; 2]] = &[
     *b"AA", *b"AR", *b"AT", *b"BL", *b"BP", *b"BR", *b"BZ", *b"CI", *b"CO", *b"CR", *b"DF", *b"DT", *b"EA", *b"EP", *b"ER", *b"EW", *b"FP", *b"FR",
     *b"FT", *b"IN", *b"IP", *b"IR", *b"IW", *b"LA", *b"LB", *b"LT", *b"NP", *b"PA", *b"PC", *b"PD", *b"PE", *b"PG", *b"PM", *b"PR", *b"PU", *b"PW",
-    *b"RA", *b"RO", *b"RR", *b"RT", *b"SC", *b"SM", *b"SP", *b"UL", *b"WD", *b"WG", *b"WU",
+    *b"RA", *b"RO", *b"RR", *b"RT", *b"SC", *b"SM", *b"SP", *b"UL", *b"WD", *b"WG", *b"WU", *b"XT", *b"YT",
 ];
 
 /// Instructions a plot file starts with.
@@ -137,6 +143,34 @@ fn holds_instructions(bytes: &[u8], strict: bool) -> bool {
 /// that a semicolon ends; the rest of [`is_hpgl`]'s check applies, and at least one instruction the
 /// reader knows must be among those it checks.
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
+    read(bytes, Keep::Canvas, true)
+}
+
+/// Read an HP-GL file to place, as [`import`] reads one to open, except that every page has its
+/// own place in the rows, past the 1,000th too. With `placed`, the transform placing applies to the
+/// art once its center is moved to the origin (a move to where it is centered, maybe after a scale
+/// or rotation), a page is left out, with the pages after it, when its art and the art of the pages
+/// before it, placed that way, would pass the canvas's edge. Without it (placing scales the art
+/// into a rectangle), no page is left out for passing the canvas's edge.
+pub fn import_to_place(bytes: &[u8], placed: Option<Affine>) -> Result<Imported, String> {
+    read(bytes, placed.map_or(Keep::All, Keep::Placed), false)
+}
+
+/// Which pages of a plot [`build`] keeps for the canvas's edge.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// The pages whose places in the rows lie on the canvas.
+    Canvas,
+    /// The pages whose art, with the art of the pages before them, stays on the canvas when its
+    /// center is moved to the origin and the transform is applied.
+    Placed(Affine),
+    /// Every page.
+    All,
+}
+
+/// The plot in `bytes`, its pages kept for the canvas's edge by `keep` and its artboards limited
+/// to [`MAX_PAGES`] when `cap` is set (see [`build`]).
+fn read(bytes: &[u8], keep: Keep, cap: bool) -> Result<Imported, String> {
     if !holds_instructions(bytes, false) {
         return Err("not an HP-GL file".into());
     }
@@ -147,33 +181,134 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
     {
         plot.op(op, &mut lex);
     }
-    Ok(build(plot.finish(lex.raster)))
+    Ok(build(plot.finish(lex.raster), keep, cap))
 }
 
 fn rgb(c: [u8; 3]) -> Paint {
     Paint::solid(Color::rgb8(c[0], c[1], c[2]))
 }
 
-/// The plot's shapes as paths on one layer, the artboard round what they paint.
-fn build(plot: Plot) -> Imported {
+/// The plot's shapes as paths on one layer. Each page (up to a `PG` or `FR` page advance) gets an
+/// artboard round what its art paints, the artboards in rows from left to right, [`ARTBOARD_GAP`]
+/// apart, their tops aligned. A row ends where the next artboard would pass [`MAX_COORD`], and the
+/// next row starts [`ARTBOARD_GAP`] below it. The first page that `keep` doesn't keep is left out,
+/// with the pages after it and a warning: with [`Keep::Canvas`] the first page that would still
+/// pass [`MAX_COORD`], with [`Keep::Placed`] the first page whose art, with the art before it,
+/// placed by the transform from its center, would pass [`MAX_COORD`] on either side.
+/// With `cap` set, the pages past the [`MAX_PAGES`]th go on the last artboard, with a warning; when
+/// they don't fit there, it holds the [`MAX_PAGES`]th page alone if that fits, and the pages after
+/// it are left out.
+fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
     // Plotter units, y up, to points, y down.
     let flip = Affine::scale_non_uniform(PT_PER_PLU, -PT_PER_PLU);
     let mut nodes: Vec<Node> = plot.shapes.iter().map(|s| node(s, flip)).collect();
+    // Where each page's shapes end. A page advance after the last art starts no page.
+    let mut ends: Vec<usize> = plot.page_ends.iter().copied().filter(|&e| e < nodes.len()).collect();
+    // Where the last artboard's own page ends when later pages are merged onto it.
+    let own_end = ends.get(MAX_PAGES - 1).copied().filter(|_| cap);
+    if own_end.is_some() {
+        ends.truncate(MAX_PAGES - 1);
+    }
+    ends.push(nodes.len());
     // The strokes' caps and miter joins included.
     let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
-    let frame = nodes.iter().filter_map(Node::visual_bounds).filter(finite).reduce(|a, b| a.union(b)).unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
-    let mut doc = Document::new(frame.width().max(1.0), frame.height().max(1.0));
+    let frame_of = |page: &[Node]| {
+        page.iter().filter_map(Node::visual_bounds).filter(finite).reduce(|a, b| a.union(b)).unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0))
+    };
+    // Where a page of `frame` goes after one ending at `x` in a row from `y` down to `row_bottom`,
+    // with `art` the bounds of the art laid out before it: a page that would pass the canvas's
+    // right edge starts a new row below the last one, and one that `keep` doesn't keep has no
+    // place.
+    let place = |frame: Rect, x: f64, y: f64, row_bottom: f64, art: Option<Rect>| {
+        let (w, h) = (frame.width().max(1.0), frame.height().max(1.0));
+        let (x, y) = if x > 0.0 && x + w > MAX_COORD { (0.0, row_bottom + ARTBOARD_GAP) } else { (x, y) };
+        let fits = match keep {
+            Keep::Canvas => x + w <= MAX_COORD && y + h <= MAX_COORD,
+            Keep::Placed(m) => {
+                let own = Rect::new(x, y, x + frame.width(), y + frame.height());
+                let all = art.map_or(own, |a| a.union(own));
+                let r = m.transform_rect_bbox(all - all.center().to_vec2());
+                [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+            }
+            Keep::All => true,
+        };
+        fits.then_some(Rect::new(x, y, x + w, y + h))
+    };
+    let mut doc = Document::new(1.0, 1.0);
     doc.layers.clear();
-    let shift = Affine::translate(-frame.origin().to_vec2());
-    for n in &mut nodes {
-        n.id = doc.alloc_id();
-        if let NodeKind::Path { path, .. } = &mut n.kind {
-            path.transform(shift);
+    doc.artboards.clear();
+    let (mut start, mut x, mut y, mut row_bottom) = (0, 0.0, 0.0, 0.0);
+    let mut art: Option<Rect> = None;
+    let mut kept = nodes.len();
+    for (i, &whole) in ends.iter().enumerate() {
+        let mut end = whole;
+        let mut frame = frame_of(&nodes[start..end]);
+        let mut at = place(frame, x, y, row_bottom, art);
+        // The last artboard holds the pages merged onto it; when they don't fit, its own page alone.
+        if at.is_none()
+            && let Some(own) = own_end.filter(|_| i + 1 == ends.len())
+        {
+            end = own;
+            frame = frame_of(&nodes[start..end]);
+            at = place(frame, x, y, row_bottom, art);
         }
+        // A page with no place is left out, with the pages after it.
+        let Some(rect) = at else {
+            kept = start;
+            break;
+        };
+        if end < whole {
+            kept = end;
+        }
+        let shift = Affine::translate((rect.x0 - frame.x0, rect.y0 - frame.y0));
+        for n in nodes[start..end].iter_mut() {
+            n.id = doc.alloc_id();
+            if let NodeKind::Path { path, .. } = &mut n.kind {
+                path.transform(shift);
+            }
+        }
+        start = end;
+        let own = Rect::new(rect.x0, rect.y0, rect.x0 + frame.width(), rect.y0 + frame.height());
+        art = Some(art.map_or(own, |a| a.union(own)));
+        y = rect.y0;
+        row_bottom = f64::max(row_bottom, rect.y1);
+        doc.artboards.push(Artboard {
+            id: i as u32 + 1,
+            name: format!("Artboard {}", i + 1),
+            rect,
+            locked: false,
+            show_center_mark: false,
+            show_cross_hairs: false,
+            show_video_safe_areas: false,
+            video_ruler_pixel_aspect_ratio: 1.0,
+            color: None,
+            guide_label: None,
+        });
+        x = rect.x1 + ARTBOARD_GAP;
+    }
+    if kept < nodes.len() {
+        plot.warn(plot::CANVAS);
+    } else if own_end.is_some() {
+        plot.warn(plot::PAGES);
+    }
+    if doc.artboards.is_empty() {
+        // Not even the first page fits: the document keeps a letter-size artboard.
+        doc.artboards.push(Artboard {
+            id: 1,
+            name: "Artboard 1".into(),
+            rect: Rect::new(0.0, 0.0, 612.0, 792.0),
+            locked: false,
+            show_center_mark: false,
+            show_cross_hairs: false,
+            show_video_safe_areas: false,
+            video_ruler_pixel_aspect_ratio: 1.0,
+            color: None,
+            guide_label: None,
+        });
     }
     let mut layer = Node::layer(doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
     if let Some(c) = layer.children_mut() {
-        *c = nodes.into_iter().map(Arc::new).collect();
+        *c = nodes.into_iter().take(kept).map(Arc::new).collect();
     }
     doc.layers = vec![Arc::new(layer)];
     Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![] }

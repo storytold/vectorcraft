@@ -89,9 +89,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_js::{
     ArgInfo, Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts,
 };
@@ -244,7 +244,7 @@ pub(super) struct State {
     paths: RefCell<Vec<paths::PathList>>,
     /// A path and its subpaths with the point changes the run has made to it and not written yet
     /// ([`flush`]).
-    pending: RefCell<Option<(Item, Vec<vectorcraft_geom::path::SubPath>)>>,
+    pending: RefCell<Option<(Item, Vec<craft_geom::path::SubPath>)>>,
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
@@ -896,7 +896,7 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
     }
     let partial = |id: &NodeId| before.anchors.contains_key(id) || before.segments.contains_key(id);
     // Anchors and segments the change removed (a path opened or given fewer points) are left out.
-    let left = |id: &NodeId, p: usize, test: &dyn Fn(&vectorcraft_geom::path::SubPath) -> bool| {
+    let left = |id: &NodeId, p: usize, test: &dyn Fn(&craft_geom::path::SubPath) -> bool| {
         doc.node(*id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.get(p).is_some_and(test))
     };
     let anchor_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| k < sp.anchors.len());

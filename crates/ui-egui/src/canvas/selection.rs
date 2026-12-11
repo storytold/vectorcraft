@@ -15,17 +15,19 @@ use craft::draw::ui::{
 };
 use craft::theme::Srgba;
 use craft::ui::canvas::{CanvasSpace, canvas_space};
-use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, path_runs};
+use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, line_run, path_runs};
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _, Styled as _};
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
+use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
 use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_engine::{DocState, Prefs, ViewInfo};
-use vectorcraft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
 use vectorcraft_tools::Mods;
 
 use super::cursor::ViewKey;
-use super::outline::{ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchors, too_many_marks, walk_drawn};
+use super::outline::{
+    ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchors, too_many_marks, too_many_to_mark_anchors, walk_drawn,
+};
 // PLAN: `BodyKind`, `Win` and `ViewKey::from(CanvasView)` are canvas-w10's (cv.S1, S2, S5); their paths here follow the contract.
 use super::{BodyKind, VectorcraftApp, Win};
 // PLAN: `anchors` takes `tool_points` because the Curvature tool's own points come from `session.overlays`, which only `show` may call (`&mut app`).
@@ -50,7 +52,7 @@ pub(super) struct Outlined {
     pub color: Color32,
     /// The outlines, in document units.
     pub paths: Vec<BezPath>,
-    /// The key object's outline, drawn after the paths at the medium stroke.
+    /// The key object's outline, drawn after the paths at the heavy stroke.
     pub key: Option<BezPath>,
     /// [`outline_revision`] of `paths`, `key` and `color`.
     pub revision: u64,
@@ -163,9 +165,15 @@ fn too_big(app: &VectorcraftApp, st: &DocState) -> bool {
     too_many_marks(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), ViewHides::of(app))
 }
 
+/// Whether the selection has too many points for its anchors and handles to be marked in `app`'s view: its outlines
+/// still show.
+fn too_many_to_mark(app: &VectorcraftApp, st: &DocState) -> bool {
+    too_many_to_mark_anchors(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), ViewHides::of(app))
+}
+
 /// The rectangle of `bounds` as a path.
-fn bounds_path(bounds: vectorcraft_geom::Rect) -> BezPath {
-    vectorcraft_geom::shapes::rectangle(bounds).to_bezpath()
+fn bounds_path(bounds: craft_geom::Rect) -> BezPath {
+    craft_geom::shapes::rectangle(bounds).to_bezpath()
 }
 
 /// The group of `out` in layer colour `color`, added when there is none.
@@ -273,8 +281,8 @@ fn grid_path(key: u64, points: impl Iterator<Item = Point>, color: Color32) -> E
 /// anchors, for a selected segment, and for a path selected whole when `tool` drags handles
 /// ([`vectorcraft_tools::catalog::edits_anchors`]); every other path goes to [`Anchors::plain`], whose anchors show
 /// without handles. `tool_points` is whether the tool draws its own points (the Curvature tool while it draws), which
-/// leaves nothing here. `tool` is the tool whose marks show ([`super::shown_tool`]). Nothing too big to outline, and
-/// nothing during Halftone Preview.
+/// leaves nothing here. `tool` is the tool whose marks show ([`super::shown_tool`]). Nothing when the selection has
+/// too many points to mark ([`too_many_to_mark`]), and nothing during Halftone Preview.
 pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> Anchors {
     let curvature = tool == "curvature";
     let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
@@ -289,7 +297,10 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
-    if hidden(app) || too_big(app, st) || (curvature && tool_points) {
+    // `outlines` strokes each selected path once; the anchors layer adds no line of its own over it, only the selected
+    // segment's.
+    out.options.thickness = Some(0.0);
+    if hidden(app) || too_many_to_mark(app, st) || (curvature && tool_points) {
         return out;
     }
     let (sel, hides) = (&st.selection, ViewHides::of(app));
@@ -543,9 +554,9 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
         let Some(node) = st.doc.node(*id) else { continue };
         let color = c32(st.doc.layer_color(*id));
         if node.shows_center()
-            && let Some(b) = node.geometric_bounds_with(&symbols)
+            && let Some(c) = node.center_point_with(&symbols)
         {
-            out.centers.push((b.center(), color));
+            out.centers.push((c, color));
         }
         if let NodeKind::Text(tx) = &node.kind
             && matches!(tx.kind, vectorcraft_doc::TextKind::Point)
@@ -567,7 +578,7 @@ struct DotsStyle {
     /// The side of a selected anchor's square.
     side: f32,
     /// The width of the key anchor's frame.
-    medium: f32,
+    heavy: f32,
 }
 
 /// The dots of the selection, painted over the canvas: no pointer, key or accessibility node.
@@ -590,7 +601,7 @@ impl Component for SelectionDots<'_> {
     type Output = Response;
 
     fn style(cx: &StyleCx<'_>, _: SelectionDotsStyleKey) -> DotsStyle {
-        DotsStyle { metrics: Metrics::new(), side: cx.tokens.size.handle.sm, medium: cx.tokens.stroke.medium }
+        DotsStyle { metrics: Metrics::new(), side: cx.tokens.size.handle.sm, heavy: cx.tokens.stroke.heavy }
     }
 
     fn measure(&mut self, _: &MeasureCx<'_, Self>) -> egui::Vec2 {
@@ -614,7 +625,7 @@ impl Component for SelectionDots<'_> {
             let key = side + KEY_ANCHOR_GROW;
             painter.painter.add(Shape::rect_filled(square(at, key), 0.0, color));
             let frame = square(at, key + 2.0 * KEY_ANCHOR_GAP);
-            painter.painter.add(Shape::rect_stroke(frame, 0.0, Stroke::new(style.medium, color), StrokeKind::Outside));
+            painter.painter.add(Shape::rect_stroke(frame, 0.0, Stroke::new(style.heavy, color), StrokeKind::Outside));
         }
     }
 
@@ -632,7 +643,9 @@ impl Component for SelectionDots<'_> {
 // selection stalled every frame. `AnchorMarks` draws what the overlay draws under `BezierTool::Anchors`, from the
 // kept marks, and keeps it as one mesh while the marks, the view and the look stay the same. When the craft-libs pin
 // includes both pull requests, remove `AnchorMarks` and this section and go back to
-// `BezierOverlay::display(...).revision(marks.key)`.
+// `BezierOverlay::display(...).revision(marks.key)`. `AnchorMarks` sizes the direction handles' ends with the anchors
+// and fills Solid and Large ends with the path's color ([`handle_end_side`], [`handle_end_fill`]), which the overlay at
+// the pinned craft-libs does not; check that the overlay does the same (craft-libs#3870) before going back to it.
 
 /// The marks' look, resolved from the theme: the colors and widths `BezierOverlay` paints anchors, handles and
 /// outlines with.
@@ -642,13 +655,14 @@ struct AnchorMarksStyle {
     metrics: Metrics,
     /// The outline of a path without a color of its own, and the fill of a selected anchor.
     line: craft::ui::style::StyleColor,
-    /// The fill of a hollow anchor and of a handle's end, per state.
+    /// The fill of a hollow anchor and of a Hollow handle's end, per state.
     fill: craft::ui::style::Stateful<craft::ui::style::StyleColor>,
     /// The edge of an anchor or a handle's end, for a path without a color of its own.
     edge: craft::ui::style::StyleColor,
-    /// An anchor's side.
+    /// An anchor's side when the Path Options give no anchor size, and the theme's small handle end.
     anchor: f32,
-    /// A handle end's side with Large handles.
+    /// The theme's large handle end: Large handle ends are bigger than the anchors as this is than `anchor`
+    /// ([`handle_end_side`]).
     large: f32,
     thin: f32,
     medium: f32,
@@ -987,13 +1001,28 @@ enum MarkFill {
 /// The side of an anchor's mark, then of a direction handle's end, under `options`.
 fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
     let anchor = options.anchor_size.unwrap_or(look.anchor);
-    let handle = if options.handles == HandleStyle::Large { look.large } else { look.anchor };
-    [anchor, handle]
+    [anchor, handle_end_side(options.handles, anchor, look.anchor, look.large)]
 }
 
-/// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order: every outline, the
-/// selected segment, then the anchors and handles near `rect`, then the handles of the other paths' selected anchors
-/// that reach near `rect`. An anchor's or a handle end's fill and edge are one shape under `joins`.
+/// The side of a direction handle's end beside anchors `anchor` wide, so that Selection & Anchor Display › Size sizes
+/// the handle ends with the anchors: the anchor's side, or with Large handles the anchor's side grown as the theme's
+/// large handle end (`large`) is to its small one (`small`). A theme whose small handle end is not above 0 gives Large
+/// ends the anchor's side. The canvas's anchor marks and the tools' marks both size their handle ends here.
+pub(super) fn handle_end_side(style: HandleStyle, anchor: f32, small: f32, large: f32) -> f32 {
+    if style == HandleStyle::Large && small > 0.0 { anchor * large / small } else { anchor }
+}
+
+/// The fill of a direction handle's end under `style`: the look's fill (white) with Hollow handles, else the path's
+/// color, as Solid and Large handle ends are solid dots.
+fn handle_end_fill(style: HandleStyle) -> MarkFill {
+    if style == HandleStyle::Hollow { MarkFill::Look } else { MarkFill::Path }
+}
+
+/// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order, except that the handle
+/// ends are sized with the anchors ([`handle_end_side`]) and Solid and Large ends are filled with the path's color
+/// ([`handle_end_fill`]): every outline, the selected segment, then of the anchors and handles near `rect` and the
+/// handles of the other paths' selected anchors that reach near `rect`: every handle's line, then every handle's end,
+/// then every anchor. An anchor's or a handle end's fill and edge are one shape under `joins`.
 fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect: Rect, look: &MarkLook, joins: Option<Joins>) {
     let options = set.options;
     let option_color = options.color.map(|[r, g, b]| Color32::from(Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)));
@@ -1058,16 +1087,21 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             out.push(shape(Color32::TRANSPARENT, edge));
         }
     };
-    // A direction handle: its line from the anchor, then its end.
-    let handle = |out: &mut Vec<Shape>, path: &EditPath, knot: KnotRef, end: egui::Pos2| {
+    // The handles' lines, the handles' ends and the anchors, painted in that order.
+    let (mut lines, mut ends, mut anchors) = (Vec::new(), Vec::new(), Vec::new());
+    // A direction handle: its line from the anchor and its end.
+    let handle = |lines: &mut Vec<Shape>, ends: &mut Vec<Shape>, path: &EditPath, knot: KnotRef, end: egui::Pos2| {
         let color = path_color(path);
         if let Some(knot) = path.knot(knot) {
-            out.push(Shape::line(vec![view.to_screen(knot.anchor), end], Stroke::new(look.thin, color.unwrap_or(look.line))));
+            lines.push(Shape::line(vec![view.to_screen(knot.anchor), end], Stroke::new(look.thin, color.unwrap_or(look.line))));
         }
-        mark(out, end, handle_side, true, MarkFill::Look, color);
+        mark(ends, end, handle_side, true, handle_end_fill(options.handles), color);
     };
     let selected = Selected::of(set.selection);
     let near = rect.expand(look.reach);
+    // A handle end is near `rect` within the reach, or within its half side and edge and one point for its feathered
+    // edge when that is further.
+    let ends_near = rect.expand(look.reach.max(handle_side / 2.0 + look.thin + 1.0));
     let shown = if circles { Vec::new() } else { shown_handles(set.paths, set.selection, &selected, set.handles, view) };
     let mut handles = shown.iter().peekable();
     for (at, path) in set.paths.iter().enumerate() {
@@ -1076,22 +1110,22 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             let anchor = view.to_screen(knot.anchor);
             if near.contains(anchor) && set.selection.shows(path.key, knot_ref.subpath) {
                 let fill = if selected.draws_selected(path.key, knot_ref) { MarkFill::Path } else { MarkFill::Look };
-                mark(out, anchor, anchor_side, circles, fill, path_color(path));
+                mark(&mut anchors, anchor, anchor_side, circles, fill, path_color(path));
             }
             while let Some(&(_, _, end)) = handles.next_if(|(p, k, _)| *p == at && *k == knot_ref) {
-                if near.contains(end) {
-                    handle(out, path, knot_ref, end);
+                if ends_near.contains(end) {
+                    handle(&mut lines, &mut ends, path, knot_ref, end);
                 }
             }
         }
     }
     if circles || set.handles == HandlesShown::All {
+        out.extend(lines.into_iter().chain(ends).chain(anchors));
         return;
     }
     // The handles of anchors selected in paths other than the edited one whose end is near `rect`, or whose line from
-    // the anchor may cross it. Near is the reach, or the half side and edge of the largest handle end and one point for
-    // its feathered edge when that is further.
-    let near = rect.expand(look.reach.max(look.anchor.max(look.large) / 2.0 + look.thin + 1.0));
+    // the anchor may cross it.
+    let near = ends_near;
     let edited = set.selection.path.map_or(0, |_| set.selection.anchors.len());
     for path in set.paths {
         if set.selection.path == Some(path.key) || !selected.listed.contains(&path.key) {
@@ -1102,14 +1136,17 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
         for (_, knot, end) in handles_of(std::slice::from_ref(path), &own, listed, selected.others_len + edited, set.handles, view) {
             let reaches = near.contains(end) || path.knot(knot).is_some_and(|k| Rect::from_two_pos(view.to_screen(k.anchor), end).intersects(near));
             if reaches {
-                handle(out, path, knot, end);
+                handle(&mut lines, &mut ends, path, knot, end);
             }
         }
     }
+    out.extend(lines.into_iter().chain(ends).chain(anchors));
 }
 
-/// Strokes the run `points`, closed or open, on its centre line.
+/// Strokes the run `points`, closed or open, on its centre line. A closed run with a corner sharper than the miter
+/// limit is stroked open, as `BezierOverlay` strokes it ([`line_run`]), so the corner draws no spike.
 fn stroke_line(out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, stroke: Stroke) {
+    let (points, closed) = line_run(points, closed);
     if closed {
         if stroke.is_empty() {
             return;
@@ -1351,7 +1388,7 @@ impl SelectionMarks {
         if mesh.as_mut().is_some_and(|kept| !kept.translate(by, knot_points(&self.anchors), &self.anchors.options)) {
             *mesh = None;
         }
-        let shift = vectorcraft_geom::Affine::translate(by);
+        let shift = craft_geom::Affine::translate(by);
         for o in &mut self.outlines {
             o.paths.iter_mut().chain(o.key.as_mut()).for_each(|path| path.apply_affine(shift));
             o.revision = outline_revision(&o.paths, o.key.as_ref(), o.color.to_array());

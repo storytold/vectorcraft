@@ -558,7 +558,7 @@ fn a_relinked_file_follows_the_placement_options() {
         (g.id, children[0].geometric_bounds().unwrap())
     };
     let (group, clip) = clip_group(&s);
-    assert_eq!(clip, vectorcraft_geom::Rect::new(-100.0, 0.0, 500.0, 300.0), "clipped to the old bounds");
+    assert_eq!(clip, craft_geom::Rect::new(-100.0, 0.0, 500.0, 300.0), "clipped to the old bounds");
     // Relinked again: the same clip group, its path following.
     run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file("photo.png")}));
     assert_eq!(clip_group(&s).0, group);

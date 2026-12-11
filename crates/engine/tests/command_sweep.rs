@@ -403,6 +403,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "alterPaths",
     "compoundPaths",
     "includeLinkedFiles",
+    "requireSavePath",
     "linksFolder",
 ];
 
@@ -668,6 +669,7 @@ fn structured_junk() {
         ("paint.setFill", json!({"color": [1e308, -1e308, 2]})),
         ("paint.setFill", json!({"color": {"c": 200, "m": -1, "y": 0, "k": 1e9}})),
         ("paint.setGradientGeom", json!({"start": [0, 0], "end": [0, 0]})),
+        ("gradient.selectMidpoint", json!({"index": u64::MAX})),
         ("stroke.set", json!({"weight": -5, "dash": [0, 0, 0], "miterLimit": -1})),
         ("stroke.set", json!({"weight": 1e308, "dash": [-1, -2], "dashOffset": 1e308})),
         ("stroke.set", json!({"dash": [1e-12]})),
@@ -1631,8 +1633,8 @@ fn text_commands_with_junk_params_on_inline_graphics() {
 /// transform) with junk rows and columns: never a panic or a broken tree.
 #[test]
 fn gradient_mesh_from_images_with_junk_params() {
+    use craft_geom::Affine;
     use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
-    use vectorcraft_geom::Affine;
     let img = image::RgbaImage::from_fn(5, 3, |x, y| image::Rgba([x as u8 * 50, y as u8 * 90, 7, if x == 2 { 0 } else { 255 }]));
     let mut png = vec![];
     {

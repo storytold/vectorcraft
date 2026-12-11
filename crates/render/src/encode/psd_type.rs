@@ -4,10 +4,10 @@
 //! character and paragraph attributes with the fonts they use) and an unwarped warp descriptor.
 //! The layer keeps its pixels for readers that show them.
 
+use craft_geom::{Affine, Point, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{CharStyle, Composer, Justify, Node, NodeKind, ParaStyle, TextKind, TextObject};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 /// Point type that a type layer draws as `n` draws: horizontal or vertical point type with text,
 /// whose characters use only the attributes a type layer carries ([`carried`]) in solid colours

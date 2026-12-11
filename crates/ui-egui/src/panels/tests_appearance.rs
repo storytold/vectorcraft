@@ -842,6 +842,23 @@ fn fill_and_stroke_labels_are_links_and_their_empty_space_only_highlights() {
     // PLAN: the row's empty space has no name; its refusals need a point driver on op.A15
 }
 
+/// The "Fill:" link of a fill with a gradient opens the Gradient panel on that fill's stops, and opening it leaves the
+/// gradient as it is.
+#[test]
+fn a_gradient_fills_link_opens_the_gradient_panel() {
+    let mut app = app_with_rect();
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    run(&mut app, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+    let before = crate::panels::current_paints(&app).0;
+    let undo = app.session.active().unwrap().history.undo.len();
+    let mut panel = appearance_panel(app, &[]);
+    panel.click("Fill:");
+    let app = panel.app();
+    assert_eq!(app.ui.transient_panel.as_deref(), Some("gradient"));
+    assert_eq!(crate::panels::current_paints(&app).0, before, "opening it changes no stop");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
 /// "Delete keys": after a click on a group's Contents row or a type object's Characters link, Delete
 /// stays with the panel: the row can't be removed, so nothing is.
 #[test]

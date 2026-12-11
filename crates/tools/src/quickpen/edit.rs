@@ -10,9 +10,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_doc::{AnchorRef, Node, NodeId, Selection};
-use vectorcraft_geom::Point;
 
 use super::{same_node, shared_node};
 use crate::draw2::{anchor_in, segment_in, shown_paths};

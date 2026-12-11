@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::SavedView;
-use vectorcraft_geom::Point;
 
 use crate::cmd::fileio::{SaveMode, save_plan};
 use crate::*;

@@ -663,6 +663,50 @@ fn swatches_made_from_an_rgb_fill_stay_rgb_in_a_cmyk_document() {
     assert_eq!(stop_colors(&ocean), rgb_stops, "Alt-dropped on Ocean");
 }
 
+/// A gradient with a stop linked to a swatch, or a linked solid, dragged from another document onto the panel makes
+/// a swatch of the colors it showed there, without taking this document's swatch of the same name.
+#[test]
+fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
+    let mut app = app();
+    let ink = |app: &mut VectorcraftApp, hex: &str| app.run("swatch.new", json!({"name": "Ink", "color": hex, "global": true})).unwrap();
+    let red = Color::from_hex("#ff0000").unwrap();
+    ink(&mut app, "#ff0000");
+    let stops = json!([{"offset": 0, "color": "#ff0000", "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    let grad = crate::panels::current_paints(&app).0;
+    let Paint::Gradient(g) = &grad else { panic!("a gradient fill") };
+    assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"), "the stop is linked");
+    let source = Some(app.session.active().unwrap().uid);
+    let gradient = PanelDrag::paint_from(grad.clone(), source);
+    let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
+
+    // In its own document the stop stays linked to Ink.
+    dropped_below(&mut app, gradient.clone(), none());
+    let Paint::Gradient(own) = newest_swatch(&app).paint else { panic!("a gradient swatch: {}", app.ui.status) };
+    assert_eq!(own.gradient.stops[0].swatch.as_deref(), Some("Ink"), "a drop in its own document keeps the link");
+
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    ink(&mut app, "#0000ff");
+    let first_stop = |p: Paint| match p {
+        Paint::Gradient(g) => g.gradient.stops[0].clone(),
+        other => panic!("a gradient: {other:?}"),
+    };
+    dropped_below(&mut app, gradient.clone(), none());
+    let stop = first_stop(newest_swatch(&app).paint);
+    assert_eq!((stop.color.to_hex(), stop.swatch), (red.to_hex(), None), "the new swatch keeps red, unlinked: {}", app.ui.status);
+
+    dropped(&mut app, gradient, "Ocean", alt());
+    let stop = first_stop(doc(&app).swatch("Ocean").map(|w| w.paint.clone()).expect("Ocean"));
+    assert_eq!((stop.color.to_hex(), stop.swatch), (red.to_hex(), None), "Alt-dropped on Ocean");
+
+    dropped_below(&mut app, solid, none());
+    let made = newest_swatch(&app);
+    assert_ne!(made.name, "Ink", "a new swatch, not this document's Ink");
+    assert_eq!(made.paint.color().map(|c| c.to_hex()), Some(red.to_hex()), "the solid keeps red");
+    assert_eq!(doc(&app).swatch("Ink").and_then(|w| w.paint.color()).map(|c| c.to_hex()), Some("#0000ff".to_string()));
+}
+
 #[test]
 fn new_color_group_dialog_makes_a_group_from_swatches_or_artwork() {
     let mut app = app();
@@ -1141,6 +1185,81 @@ fn a_recent_color_chip_paints_its_own_color_when_another_chip_draws_the_same() {
     let mut panel = Panel::new(app, show);
     panel.click_role_nth(&hex, Role::LIST_BOX_OPTION, 1);
     assert_eq!(fill_of(&panel.app(), vectorcraft_doc::NodeId(id)), Some(Paint::solid(cmyk)), "the second chip's CMYK color");
+}
+
+/// A secondary click on a Recent Colors chip paints the selection with its color, as a click does.
+#[test]
+fn a_secondary_click_on_a_recent_color_chip_paints_its_color() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let (id, cmyk) = art_with_two_recent_colors(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.secondary_click(&cmyk.to_hex());
+    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "the chip's CMYK color");
+}
+
+/// Recent Colors draws its cells no larger than the panel's swatch tiles, at one size in a wide panel and a narrow one,
+/// and a full list wraps inside the panel instead of stretching or growing its cells.
+#[test]
+fn recent_color_cells_fit_the_swatch_tiles_and_wrap_inside_the_panel() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (app, recent) = app_with_full_recent_colors();
+    let mut panel = Panel::new(app, show);
+    let mut sizes = Vec::new();
+    for room in [vec2(1100.0, 700.0), vec2(260.0, 700.0)] {
+        panel.room(room);
+        panel.frame();
+        let swatch = panel.rect_role("Green, #39b54a", Role::LIST_ITEM);
+        let first = panel.rect_role(&recent[0], Role::LIST_BOX_OPTION);
+        let last = panel.rect_role(&recent[recent.len() - 1], Role::LIST_BOX_OPTION);
+        let over = first.size() - swatch.size();
+        assert!(over.max_elem() <= 0.5, "at {room:?} a recent cell {first:?} is no larger than a swatch tile {swatch:?}");
+        assert!((last.size() - first.size()).abs().max_elem() <= 0.5, "at {room:?} every recent cell has one size");
+        let row = panel.rect_role("Recent Colors", Role::LIST_BOX);
+        assert!(row.max.x <= room.x && last.max.x <= row.max.x + 0.5, "at {room:?} the row {row:?} stays inside the panel");
+        sizes.push(first.size());
+    }
+    assert!((sizes[0] - sizes[1]).abs().max_elem() <= 0.5, "a wide panel does not stretch the cells: {sizes:?}");
+    // The narrow panel wraps the list onto more than one line.
+    let first = panel.rect_role(&recent[0], Role::LIST_BOX_OPTION);
+    let last = panel.rect_role(&recent[recent.len() - 1], Role::LIST_BOX_OPTION);
+    assert!(last.min.y >= first.max.y, "the list wraps: first {first:?}, last {last:?}");
+}
+
+/// In a Fill/Stroke chip popover, which takes its width from its content, a full Recent Colors list wraps after as
+/// many cells as the grid has columns instead of widening the popover to one row of every color.
+#[test]
+fn recent_colors_wrap_at_the_grid_width_in_the_popover() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (app, recent) = app_with_full_recent_colors();
+    let mut panel = Panel::new(app, popover);
+    panel.room(vec2(1600.0, 900.0));
+    panel.frame();
+    let cell = |i: usize| panel.rect_role(&recent[i], Role::LIST_BOX_OPTION);
+    let columns = usize::from(POPOVER_COLUMNS);
+    let (first, end, next) = (cell(0), cell(columns - 1), cell(columns));
+    assert!((end.center().y - first.center().y).abs() <= 0.5, "the first {columns} cells share a line: {first:?}, {end:?}");
+    assert!(next.min.y >= first.max.y, "cell {columns} starts the next line: {next:?} under {first:?}");
+    assert!((next.min.x - first.min.x).abs() <= 0.5, "the next line starts under the first cell: {next:?}, {first:?}");
+}
+
+/// The app with a filled rectangle whose fill changed more times than Recent Colors keeps; → it and the recent
+/// colors' hex names, newest first.
+fn app_with_full_recent_colors() -> (VectorcraftApp, Vec<String>) {
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    for i in 0..40u32 {
+        app.run("paint.setFill", json!({"ids": [id], "color": format!("#{:02x}40{:02x}", i * 6, 255 - i * 6)})).unwrap();
+    }
+    let recent: Vec<String> = app.session.recent_colors.iter().map(Color::to_hex).collect();
+    assert!(recent.len() > 20, "a long recent list: {}", recent.len());
+    (app, recent)
 }
 
 /// A rectangle filled with a CMYK color and then an RGB one, so Recent Colors holds the RGB color

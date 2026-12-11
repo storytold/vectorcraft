@@ -2,9 +2,9 @@
 //! File → Place of a drawing (fitted, centred or at its origin), the format table, binary files,
 //! a drawing `document.export` wrote opened again, and the image files a drawing links to.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Rect;
 
 use super::*;
 
@@ -201,7 +201,7 @@ fn a_copied_dxf_drawing_pastes_as_its_objects() {
     s.execute("edit.paste", &json!({"center": [300, 200]})).unwrap();
     let doc = &s.doc().unwrap().doc;
     let pasted: Vec<_> = doc.layers.iter().flat_map(|l| l.children().into_iter().flatten()).collect();
-    let b = pasted.iter().fold(None, |b, n| vectorcraft_geom::union_opt(b, n.geometric_bounds())).unwrap();
+    let b = pasted.iter().fold(None, |b, n| craft_geom::union_opt(b, n.geometric_bounds())).unwrap();
     assert!((b.width() - 200.0 * MM).abs() < 1e-6 && (b.height() - 100.0 * MM).abs() < 1e-6, "{b:?}");
     assert!((b.center().x - 300.0).abs() < 1e-6 && (b.center().y - 200.0).abs() < 1e-6, "{b:?}");
     let mut refused = |p: Value| s.execute("clipboard.importCad", &p).unwrap_err().to_string();

@@ -40,10 +40,11 @@ pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         transform::object_fields(app, ui, groups);
         Row::new().show(ui, |ui, _| {
             transform::rotate_field(app, ui, &[]);
-            // The icons are named for their mirror line: `flip-vertical-2` draws a vertical line, the
-            // left-right flip, which the Properties panel calls Flip Along Horizontal Axis (#1910).
-            IconButton::command(IconId::new("flip-vertical-2"), "ui.transform.flipHorizontal").label(tl!("Flip Along Horizontal Axis")).show(ui);
-            IconButton::command(IconId::new("flip-horizontal-2"), "ui.transform.flipVertical").label(tl!("Flip Along Vertical Axis")).show(ui);
+            // The left-right flip is the one the Properties panel calls Flip Along Horizontal Axis (#1910);
+            // its icon follows the selection's turned box ([`transform::flip_icons`]).
+            let [horizontal, vertical] = transform::flip_icons(app);
+            IconButton::command(horizontal, "ui.transform.flipHorizontal").label(tl!("Flip Along Horizontal Axis")).show(ui);
+            IconButton::command(vertical, "ui.transform.flipVertical").label(tl!("Flip Along Vertical Axis")).show(ui);
             more_options(app, ui);
         });
         if let Some(n) = first_selected(app)

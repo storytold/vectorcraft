@@ -565,8 +565,8 @@ mod tests {
         assert!(values(&["-salt", "salt=0"]).is_empty());
     }
     use crate::{FontDb, layout};
+    use craft_geom::Point;
     use vectorcraft_doc::TextObject;
-    use vectorcraft_geom::Point;
 
     fn glyphs(features: &[&str]) -> usize {
         let st = CharStyle { font_family: "Source Serif 4".into(), features: features.iter().map(|s| s.to_string()).collect(), ..Default::default() };

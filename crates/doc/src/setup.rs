@@ -3,9 +3,9 @@
 //! options and the document's typographic defaults. Every field is defaulted, so documents saved
 //! before Document Setup existed load unchanged.
 
+use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::Color;
-use vectorcraft_geom::Rect;
 
 use crate::text::ScriptMetrics;
 

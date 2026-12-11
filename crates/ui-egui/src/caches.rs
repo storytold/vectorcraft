@@ -2,9 +2,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use craft_geom::{Point, Vec2};
 use serde_json::Value;
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{Point, Vec2};
 
 use super::{canvas, render_worker};
 
@@ -31,7 +31,7 @@ pub struct CanvasCache {
     pub whole_frames: bool,
     /// The shown web frame can still be patched outside this enclosure in its own raster pixels.
     /// Present only when all frame-size-dependent output has a known bound.
-    pub view_sized_bounds: Option<vectorcraft_geom::Rect>,
+    pub view_sized_bounds: Option<craft_geom::Rect>,
     /// Draws for a patch against a web frame with bounded view-sensitive art.
     /// The renderer of the whole frame keeps its raster and derived-art caches across these patches.
     pub web_patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
@@ -39,6 +39,8 @@ pub struct CanvasCache {
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.
     pub reused: Option<f64>,
+    /// The frame shown before isolation mode last changed ([`canvas::IsolationFrame`]).
+    pub(crate) isolation_frame: Option<canvas::IsolationFrame>,
     /// Set in the web build, which has no render worker: while the view changes on a document whose
     /// last render took more than 8 ms, the canvas draws the frame shown reprojected and renders
     /// once the view has been still for [`canvas::STILL_SECS`].
@@ -78,21 +80,26 @@ pub struct CanvasCache {
     /// Characters and Auto Spell Check draw over. A pass that draws neither drops them
     /// ([`canvas::marks::marks_of`]).
     pub text_nodes: canvas::marks::TextNodes,
+    /// What live-effect plug-ins show besides geometry, for the frame shown
+    /// ([`canvas::plugin_overlays`]).
+    pub plugin_overlays: Option<canvas::plugin_overlays::PluginOverlays>,
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
     pub momentary: Option<craft::ui::canvas::Momentary>,
     pub hand: Option<craft::ui::canvas::HandTool>,
     /// The selected Zoom tool keeps its press and drag rectangle between canvas passes.
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
+    /// The selected Rotate View tool keeps its press angle and view between canvas passes.
+    pub(crate) rotate_view_tool: Option<canvas::RotateViewCanvasTool>,
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
     /// Measure Type by Glyph Bounds).
     pub selection_box: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_doc::OrientedBox>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
-    pub selection_bounds: Option<((u64, u64), Option<vectorcraft_geom::Rect>)>,
+    pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,
     /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
     pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
     /// [`VectorcraftApp::content_bounds_of`] for (document uid, revision), one entry for each open document.
-    pub content_bounds: Vec<((u64, u64), Option<vectorcraft_geom::Rect>)>,
+    pub content_bounds: Vec<((u64, u64), Option<craft_geom::Rect>)>,
     /// Whether the 3D and Materials panel's Export 3D Object button is available (a selected
     /// object has a 3D effect that `assets.add3D` exports) for (document uid, revision).
     pub three_d_exportable: Option<((u64, u64), bool)>,
@@ -132,6 +139,9 @@ pub struct CanvasCache {
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,
+    /// The open document uid and selection when a selection tool's press landed: its release makes the artboard of a
+    /// new selection in that same document the active one (`tool_adapter::released_with`, #10842).
+    pub press_selection: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,
     /// The input time of the last pass whose pointer button events all landed on a canvas, with no other layer over it:
     /// the menus' state key leaves such a press out (`menus::model::last_press`).
     pub pressed_at: Option<f64>,
@@ -207,7 +217,7 @@ pub struct CanvasCache {
     pub(crate) transparency_state:
         Option<(crate::panels::transparency::StateKey, vectorcraft_engine::cmd::TransparencyInfo, Option<Arc<vectorcraft_doc::Node>>)>,
     /// The Navigator's view region, for (document uid, revision, View Artboard Contents Only).
-    pub nav_region: Option<((u64, u64, bool), vectorcraft_geom::Rect)>,
+    pub nav_region: Option<((u64, u64, bool), craft_geom::Rect)>,
     /// The Document Info panel's values, for (document uid, revision, selection only, options).
     pub doc_info: Option<DocInfoCache>,
     /// The Variables panel's rows, for the panel's key.

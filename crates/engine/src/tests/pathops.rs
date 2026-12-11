@@ -1,9 +1,9 @@
 //! Tests for Pathfinder, Object → Path and Type commands.
 
+use craft_geom::{FillRule, PathData, Point, Rect, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeKind};
-use vectorcraft_geom::{FillRule, PathData, Point, Rect, SubPath};
 
 use crate::*;
 
@@ -39,7 +39,7 @@ fn path_of(s: &Session, id: NodeId) -> (PathData, FillRule) {
 
 fn area_of(s: &Session, id: NodeId) -> f64 {
     let (p, r) = path_of(s, id);
-    vectorcraft_pathops::area(&p, r)
+    craft_pathops::area(&p, r)
 }
 
 fn bounds(s: &Session, id: NodeId) -> Rect {
@@ -179,9 +179,9 @@ fn divide_refuses_cutting_lines_past_the_segment_cap() {
     let base = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
     let cutter = NodeId(s.execute("path.create", &json!({"anchors": [{"x": -10, "y": 50}, {"x": 110, "y": 50}]})).unwrap()["id"].as_u64().unwrap());
     // A zigzag across the square with one segment more than the cap, the square's four sides aside.
-    let segments = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS - 3;
+    let segments = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS - 3;
     s.edit("zigzag", |d, sel| {
-        let mut bp = vectorcraft_geom::BezPath::new();
+        let mut bp = craft_geom::BezPath::new();
         bp.move_to((-10.0, 40.0));
         for i in 1..=segments {
             let x = -10.0 + 120.0 * i as f64 / segments as f64;
@@ -886,10 +886,10 @@ fn auto_simplify_keeps_the_shape_within_a_400th_of_its_size() {
     let result = path_of(&s, id).0.clone();
     assert!(result.anchor_count() < original.anchor_count() / 2, "{}", result.anchor_count());
     // How far each point along the original lies from the nearest point of the result.
-    use vectorcraft_geom::ParamCurve;
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::ParamCurve;
+    use craft_geom::kurbo::ParamCurveNearest;
     let fitted = &result.subpaths[0];
-    let off = |p: vectorcraft_geom::Point| {
+    let off = |p: craft_geom::Point| {
         (0..fitted.segment_count()).map(|i| fitted.segment(i).nearest(p, 1e-9).distance_sq.sqrt()).fold(f64::INFINITY, f64::min)
     };
     let sp = &original.subpaths[0];
@@ -1454,12 +1454,12 @@ fn hairline_slivers_keep_shapes_too_complex_to_measure_and_count_them() {
     let mut s = session();
     let sliver = filled(&mut s, "M10 10 L50 40 L10.001 10.0015 Z");
     // A closed zigzag of more anchors than one shape is measured with.
-    let n = vectorcraft_pathops::MAX_THICKNESS_PIECES + 1;
-    let anchors = (0..n).map(|k| vectorcraft_geom::Anchor::corner(kurbo::Point::new(100.0 + k as f64 * 0.001, 100.0 + (k % 2) as f64))).collect();
+    let n = craft_pathops::MAX_THICKNESS_PIECES + 1;
+    let anchors = (0..n).map(|k| craft_geom::Anchor::corner(kurbo::Point::new(100.0 + k as f64 * 0.001, 100.0 + (k % 2) as f64))).collect();
     let huge = filled(&mut s, "M100 100 L110 100 L110 110 Z");
     s.edit("t", |d, _| {
         if let NodeKind::Path { path, .. } = &mut d.node_mut(huge).unwrap().kind {
-            *path = PathData::single(vectorcraft_geom::SubPath::new(anchors, true));
+            *path = PathData::single(craft_geom::SubPath::new(anchors, true));
         }
         Ok(())
     })
@@ -1932,7 +1932,7 @@ fn divide_cutting_lines_keep_appearance_unrelated_art_and_one_undo() {
                 Appearance::basic(if line_has_fill { Paint::solid(Color::BLACK) } else { Paint::None }, Paint::solid(Color::rgb(0.8, 0.2, 0.1)), 2.0)
                     .into();
             if curved {
-                let mut bp = vectorcraft_geom::BezPath::new();
+                let mut bp = craft_geom::BezPath::new();
                 bp.move_to((-10.0, 50.0));
                 bp.curve_to((30.0, 15.0), (70.0, 85.0), (110.0, 50.0));
                 n.kind = NodeKind::Path { path: PathData::from_bezpath(&bp), rule: FillRule::NonZero, live: None, clipping: false, guide: false };
@@ -2061,7 +2061,7 @@ fn outline_stroke_preserves_bent_open_fill_and_history() {
 
 #[test]
 fn outline_stroke_mixed_contours_preserve_all_fill() {
-    use vectorcraft_geom::{Anchor, Point, SubPath};
+    use craft_geom::{Anchor, Point, SubPath};
     let mut s = session();
     let id = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
     s.edit("mixed contours", |d, _| {
@@ -2096,7 +2096,7 @@ fn outline_stroke_keeps_open_compound_contours_and_members() {
 }
 
 fn check_outlined_compound_members(mixed: bool) {
-    use vectorcraft_geom::{Anchor, Point, SubPath};
+    use craft_geom::{Anchor, Point, SubPath};
     let mut s = session();
     let outer = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
     let inner = rect(&mut s, 35.0, 35.0, 30.0, 30.0);

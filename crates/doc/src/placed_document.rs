@@ -21,8 +21,8 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use craft_geom::{Affine, PathData, Rect, SubPath};
 use serde::{Deserialize, Serialize};
-use vectorcraft_geom::{Affine, PathData, Rect, SubPath};
 
 use vectorcraft_color::{Color, Paint};
 
@@ -104,9 +104,9 @@ impl PlacedDocument {
     }
 
     /// The four corners of the box in the document.
-    pub fn corners(&self) -> [vectorcraft_geom::Point; 4] {
+    pub fn corners(&self) -> [craft_geom::Point; 4] {
         let r = self.natural();
-        [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| self.xf * vectorcraft_geom::Point::new(x, y))
+        [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| self.xf * craft_geom::Point::new(x, y))
     }
 
     /// The box in the document (axis-aligned).

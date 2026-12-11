@@ -1,10 +1,10 @@
 //! A live-effect plug-in before a fill's or stroke's own 3D effect is told which fill or stroke it
 //! is on, in the drawn art, the exported meshes and the wireframe.
 
+use craft_geom::{PathData, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, Node, NodeId};
-use vectorcraft_geom::{PathData, Rect, shapes};
 use vectorcraft_plugins::wat as tpl;
 
 use crate::{EXTRUDE, solid_art, three_d_meshes_in, three_d_wireframe_in};

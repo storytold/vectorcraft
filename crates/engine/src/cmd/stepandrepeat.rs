@@ -1,8 +1,8 @@
 //! Object › Step and Repeat: lays out copies of the selection on a grid or fills a sheet, for
 //! print-and-cut work (stickers, labels).
 
+use craft_geom::{Rect, Vec2, rotate_deg};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Rect, Vec2, rotate_deg};
 
 use super::edit::selected_roots;
 use super::object::group_nodes;

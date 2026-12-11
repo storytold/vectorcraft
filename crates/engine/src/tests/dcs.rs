@@ -244,9 +244,9 @@ fn update_and_relink_draw_the_files_clipping_path_through_a_distorted_images_cor
     };
     let on_page = |s: &Session, x: f64| {
         let map = node(s).image_map().unwrap();
-        [(0.0, 0.0), (x, 0.0), (x, 2.0), (0.0, 2.0)].map(|(px, py)| map.apply(vectorcraft_geom::Point::new(px, py)).unwrap())
+        [(0.0, 0.0), (x, 0.0), (x, 2.0), (0.0, 2.0)].map(|(px, py)| map.apply(craft_geom::Point::new(px, py)).unwrap())
     };
-    let matches = |found: &[vectorcraft_geom::Point], want: &[vectorcraft_geom::Point]| {
+    let matches = |found: &[craft_geom::Point], want: &[craft_geom::Point]| {
         found.len() == want.len() && want.iter().all(|w| found.iter().any(|f| f.distance(*w) < 1e-6))
     };
     assert!(matches(&anchors(&s), &on_page(&s, 1.0)), "the left half: {:?} vs {:?}", anchors(&s), on_page(&s, 1.0));
@@ -290,7 +290,7 @@ fn place_with_replace_draws_the_files_clipping_path_through_a_distorted_images_c
     let anchors: Vec<_> = path.anchors().map(|(_, _, a)| a.p).collect();
     // The left half of the 2 × 2 pixels, where the corners put it.
     let map = node.image_map().unwrap();
-    let want = [(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)].map(|(x, y)| map.apply(vectorcraft_geom::Point::new(x, y)).unwrap());
+    let want = [(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)].map(|(x, y)| map.apply(craft_geom::Point::new(x, y)).unwrap());
     assert!(anchors.len() == want.len() && want.iter().all(|w| anchors.iter().any(|a| a.distance(*w) < 1e-6)), "{anchors:?} vs {want:?}");
 }
 
@@ -844,7 +844,7 @@ fn a_clipping_path_given_another_fill_rule_is_not_the_files_and_stays() {
     s.edit("rule", |d, _| {
         let clip = d.node(group).and_then(|g| g.children()).map(|ch| ch[0].id).unwrap();
         if let Some(Node { kind: NodeKind::Path { rule, .. }, .. }) = d.node_mut(clip) {
-            *rule = vectorcraft_geom::FillRule::EvenOdd;
+            *rule = craft_geom::FillRule::EvenOdd;
         }
         Ok(())
     })
@@ -869,7 +869,7 @@ fn an_even_odd_clipping_path_is_placed_and_matched_under_the_nonzero_rule() {
     let id = image_of(&s, &r["ids"][0]).id;
     let doc = &s.doc().unwrap().doc;
     let clip = &doc.node(group).and_then(|g| g.children()).expect("the file's clip group")[0];
-    assert!(matches!(clip.kind, NodeKind::Path { rule: vectorcraft_geom::FillRule::NonZero, clipping: true, .. }), "{:?}", clip.kind);
+    assert!(matches!(clip.kind, NodeKind::Path { rule: craft_geom::FillRule::NonZero, clipping: true, .. }), "{:?}", clip.kind);
     // The file without its clipping path: the group's clipping path is the file's, and goes.
     let unclipped = String::from_utf8(two_plates()).unwrap().replacen("closepath clip newpath", "closepath newpath     ", 1);
     std::fs::write(&path, unclipped.as_bytes()).unwrap();

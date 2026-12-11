@@ -38,15 +38,17 @@ impl Keyboard {
         });
     }
 
-    /// `key` pressed (or repeated while it is down) at `time`, typing `letter`.
+    /// `key` pressed (or repeated while it is down) at `time`, typing `letter`, then the pass the app
+    /// asks for after it, 10 ms later.
     fn press(&self, app: &mut VectorcraftApp, time: f64, key: Key, letter: &str) {
-        let press = egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-        self.frame(app, time, vec![press, egui::Event::Text(letter.into())]);
+        self.frame(app, time, vec![key_event(key, true), egui::Event::Text(letter.into())]);
+        if self.ctx.has_requested_repaint() {
+            self.frame(app, time + 0.01, vec![]);
+        }
     }
 
     fn release(&self, app: &mut VectorcraftApp, time: f64, key: Key) {
-        let release = egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
-        self.frame(app, time, vec![release]);
+        self.frame(app, time, vec![key_event(key, false)]);
     }
 
     fn press_s(&self, app: &mut VectorcraftApp, time: f64) {
@@ -56,6 +58,11 @@ impl Keyboard {
     fn release_s(&self, app: &mut VectorcraftApp, time: f64) {
         self.release(app, time, Key::S);
     }
+}
+
+/// The press or release of `key`.
+fn key_event(key: Key, pressed: bool) -> egui::Event {
+    egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
 }
 
 /// A document with a selected rectangle and the Pen tool chosen.
@@ -105,6 +112,57 @@ fn a_quick_press_of_a_tool_key_chooses_the_tool_for_good() {
     keys.frame(&mut app, 5.0, vec![]);
     assert_eq!(app.session.tool_id(), "scale", "Scale stays chosen");
     assert!(app.held_tool.is_empty());
+}
+
+/// After a press of S whose pass took 0.4 s, a release that came during that pass reaches the app in the
+/// next pass, with its time: no pass saw S still down, so Scale stays chosen. S still down in that next
+/// pass and let go 0.3 s after it returns to the Pen.
+#[test]
+fn a_release_in_the_first_pass_after_a_slow_press_is_a_quick_press() {
+    for still_down in [false, true] {
+        let mut app = pen_app();
+        let keys = Keyboard::new();
+        keys.frame(&mut app, 0.0, vec![key_event(Key::S, true), egui::Event::Text("s".into())]);
+        assert_eq!(app.session.tool_id(), "scale");
+        if still_down {
+            keys.frame(&mut app, 0.4, vec![]);
+            keys.release_s(&mut app, 0.7);
+        } else {
+            keys.release_s(&mut app, 0.4);
+        }
+        keys.frame(&mut app, 1.0, vec![]);
+        assert_eq!(app.session.tool_id(), if still_down { "pen" } else { "scale" }, "still down in the next pass: {still_down}");
+        assert!(app.held_tool.is_empty());
+    }
+}
+
+/// S (or H) let go and the canvas pressed in one pass: a press that came after the release does not use
+/// Scale (or the Hand, over every pass of its drag), so the tool stays chosen; a press that came before it
+/// uses the tool, and the Pen comes back.
+#[test]
+fn a_press_after_the_release_in_its_pass_does_not_use_the_held_tool() {
+    for (key, letter, tool) in [(Key::S, "s", "scale"), (Key::H, "h", "hand")] {
+        for press_first in [false, true] {
+            let mut app = pen_app();
+            let keys = Keyboard::new();
+            keys.frame(&mut app, 0.0, vec![]);
+            let at = app.canvas_view().expect("the canvas was drawn").rect.center();
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            keys.frame(&mut app, 0.01, vec![egui::Event::PointerMoved(at)]);
+            keys.press(&mut app, 0.02, key, letter);
+            assert_eq!(app.session.tool_id(), tool);
+            let events = if press_first { vec![button(at, true), key_event(key, false)] } else { vec![key_event(key, false), button(at, true)] };
+            keys.frame(&mut app, 0.1, events);
+            let to = at + egui::vec2(30.0, 20.0);
+            keys.frame(&mut app, 0.11, vec![egui::Event::PointerMoved(at + egui::vec2(15.0, 10.0))]);
+            keys.frame(&mut app, 0.12, vec![egui::Event::PointerMoved(to)]);
+            keys.frame(&mut app, 0.13, vec![button(to, false)]);
+            keys.frame(&mut app, 0.14, vec![]);
+            assert_eq!(app.session.tool_id(), if press_first { "pen" } else { tool }, "{tool}, press first: {press_first}");
+            assert!(app.held_tool.is_empty());
+        }
+    }
 }
 
 /// S held past the threshold, with its key repeats, and let go returns to the Pen.

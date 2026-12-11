@@ -22,6 +22,7 @@ use super::{
 pub(crate) use paint::{CONTROL_BOXES_MEASURED, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
 
 mod images;
+pub(crate) use images::image_tint;
 mod nodes;
 mod paint;
 mod text;
@@ -30,6 +31,17 @@ mod text;
 pub(crate) use paint::{CROP_STROKES, crop_line};
 #[cfg(test)]
 pub(crate) use text::{edge_coverage, edge_grid, type_reach};
+
+#[cfg(test)]
+thread_local! {
+    /// Paired ink passes retried at the current sampling phase on this thread.
+    static INK_RETRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn ink_retries() -> u64 {
+    INK_RETRIES.get()
+}
 
 impl Renderer {
     pub fn new() -> Self {
@@ -66,6 +78,8 @@ impl Renderer {
             brushes: Default::default(),
             shadows: PtrMap::default(),
             pixel_fx: PtrMap::default(),
+            ink_pan_reuse: None,
+            ink_retry: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
             doc_inputs: None,
             transparency: None,
@@ -106,8 +120,22 @@ impl Renderer {
             raster: vello_cpu::RasterizerSettings::default(),
             isolation: None,
             isolation_settled: false,
+            outline_type_ids: Vec::new(),
+            outline_type: false,
             proof_art: None,
             hairline: 1.0,
+            stacks: None,
+            stacked: None,
+            stacked_page: 0,
+            bilevel: HashMap::new(),
+            stack_work: 0,
+            stack_budget: u64::MAX,
+            #[cfg(test)]
+            stack_member_keys: 0,
+            #[cfg(test)]
+            stack_bilevel_lookups: 0,
+            #[cfg(test)]
+            stack_validations: std::cell::Cell::new(0),
         }
     }
 
@@ -163,13 +191,15 @@ impl Renderer {
     ) -> Rendered<P> {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, width, height, view, opts, false, 1, patch)
+        self.render_as(doc, width, height, view, opts, false, false, 1, patch)
     }
 
     /// [`Self::render`], or with `inks` the ink amounts in the working CMYK space instead of
     /// screen colours (4 bytes a pixel, see [`Self::render_region_inks`]). `cell` is the side of a
     /// pixel of the output in pixels of this render: the supersampling factor while an export
-    /// draws its art at several times its size, else 1 ([`Frame::output`]).
+    /// draws its art at several times its size, else 1 ([`Frame::output`]). With `exact_pans` or
+    /// `inks`, no raster kept for pans draws resampled after a pan by part of a pixel
+    /// ([`Frame::exact_pans`]).
     #[allow(clippy::too_many_arguments)]
     fn render_as<P: FramePixels>(
         &mut self,
@@ -179,16 +209,18 @@ impl Renderer {
         view: Affine,
         opts: &RenderOptions,
         inks: bool,
+        exact_pans: bool,
         cell: u32,
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let exact_pans = exact_pans || opts.supersample;
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
             if let Some(k) = supersample_factor(w, h) {
                 let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, k, patch);
+                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, true, k, patch);
                 self.hairline = hairline;
                 let mut pixels = P::blank(w as usize * h as usize);
                 downsample(&big.pixels, big.width as usize, k as usize, pixels.bytes_mut());
@@ -229,6 +261,7 @@ impl Renderer {
         let hidden_inputs = Frame::hidden_inputs(opts);
         let frame = Frame {
             mt: threads > 0,
+            exact_pans: inks || exact_pans,
             patch,
             doc,
             symbols: &symbols,
@@ -263,10 +296,30 @@ impl Renderer {
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).
             let planes = if proof::preserving(opts).is_some() { None } else { frame.plates };
-            let cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
-            let stats = self.stats;
-            let k: Vec<u8> = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+            let before = self.stats;
+            let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
+            self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
+            let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
+            let mut stats = self.stats;
+            let mut k: Vec<u8> = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+            if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
+                // One plane drew a content's kept raster resampled and the other made it again:
+                // both passes draw again at the current sampling phase.
+                #[cfg(test)]
+                INK_RETRIES.set(INK_RETRIES.get().saturating_add(1));
+                self.stats = before;
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
+                self.ink_retry = true;
+                drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
+                cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
+                stats = self.stats;
+                k = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+                self.ink_retry = false;
+            }
+            // The K plane's stacks drawn image by image count too: the frame is not whole.
+            let deferred = self.stats.stacks_deferred;
             self.stats = stats;
+            self.stats.stacks_deferred = deferred;
             let pixels = if inks {
                 ink::amounts(&cmy, &k)
             } else {
@@ -289,16 +342,27 @@ impl Renderer {
         Rendered { width: w as u32, height: h as u32, pixels }
     }
 
+    /// Limit the pixels each frame reads making the pixels of stacked colorized images (and
+    /// finding whether they are black and white) to `budget` once it has read some, such as
+    /// [`crate::STACK_WORK_BUDGET`]: the stacks past it are drawn image by image, counted in
+    /// [`FrameStats::stacks_deferred`], and made in the frames after. For a view that draws again;
+    /// a renderer starts without a limit, so an export draws every stack whole.
+    pub fn set_stack_budget(&mut self, budget: u64) {
+        self.stack_budget = budget;
+    }
+
     /// Start a frame: cache entries used from now on are marked with its stamp.
     fn begin_frame(&mut self) {
         self.stamp += 1;
         self.measuring = false;
         self.inline_depth = 0;
+        self.ink_retry = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
         self.twice_drawn = 0;
         self.placed_frame = None;
+        self.stack_work = 0;
     }
 
     /// Drop stale bounds and paths, including old versions of edited nodes.
@@ -352,6 +416,9 @@ impl Renderer {
         }
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| g - e.3 <= 3);
+        }
+        if self.bilevel.len() > 1024 {
+            self.bilevel.retain(|_, e| g - e.1 <= 3);
         }
         // Filtered rasters are large: only those of the last frame stay.
         self.pixel_fx.retain(|_, e| e.stamp == g);
@@ -443,9 +510,14 @@ impl Renderer {
         // Page Isolated Blending / Page Knockout Group: the page is a group of its own.
         let page_group = !f.opts.outline && (doc.page_isolate || doc.page_knockout);
         let knockout = page_group && doc.page_knockout;
+        // Colorized images stacked on one grid are drawn as a stack ([`Self::stack_of`]) on a
+        // page drawn whole: not while an opacity mask is edited or in a knockout page.
+        let stacked_page = if mask_layer.is_none() && !knockout { std::ptr::from_ref(doc) as usize } else { 0 };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
             r.knockout = knockout;
+            let outer = std::mem::replace(&mut r.stacked_page, stacked_page);
             r.draw_children(c, fr, &layers, knockout);
+            r.stacked_page = outer;
             r.knockout = false;
         };
         if page_group {
@@ -482,7 +554,9 @@ impl Renderer {
     fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered<P> {
         let (w, h) = region_pixels(region, scale);
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
-        self.render_document(doc, w, h, view, opts, None)
+        let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+        let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
+        self.render_as(doc, w, h, view, opts, false, true, 1, None)
     }
 
     /// `region` of `doc` as ink amounts in the working CMYK space, 4 bytes a pixel (0 = no ink):
@@ -494,7 +568,7 @@ impl Renderer {
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as::<Vec<u8>>(doc, w, h, view, opts, true, 1, None).pixels
+        self.render_as::<Vec<u8>>(doc, w, h, view, opts, true, false, 1, None).pixels
     }
 
     /// Render a single node (thumbnails, previews) fitted into `size`×`size` pixels.
@@ -566,8 +640,21 @@ impl Renderer {
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
         let hidden_inputs = Frame::hidden_inputs(opts);
-        let frame =
-            Frame { mt: false, patch: None, doc, symbols: &symbols, view, visible, px, opts, hidden_inputs, ink: Ink::Display, output, plates: None };
+        let frame = Frame {
+            mt: false,
+            exact_pans: true,
+            patch: None,
+            doc,
+            symbols: &symbols,
+            view,
+            visible,
+            px,
+            opts,
+            hidden_inputs,
+            ink: Ink::Display,
+            output,
+            plates: None,
+        };
         let raster = std::mem::replace(&mut self.raster, raster_settings(opts));
         self.draft_three_d(opts.three_d_draft);
         let _crossed = self.cross_placed(&frame);

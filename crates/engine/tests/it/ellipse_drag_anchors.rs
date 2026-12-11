@@ -1,9 +1,9 @@
 //! Ellipse arrow keys edit the anchor count of the shape actually being dragged.
 
+use craft_geom::{AnchorKind, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeId};
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::{AnchorKind, Rect};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {

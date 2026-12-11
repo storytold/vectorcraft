@@ -315,6 +315,11 @@ pub(crate) fn draft_language(app: &VectorcraftApp) -> Option<crate::i18n::Lang> 
     Some(crate::i18n::Lang::from_pref(&code))
 }
 
+/// The Direction the draft chooses (`uiDirection`), so a change shows before OK; `None` while the window is closed.
+pub(crate) fn draft_direction(app: &VectorcraftApp) -> Option<String> {
+    app.prefs.as_ref()?.draft.get::<String>("uiDirection")
+}
+
 /// The draft as JSON, plus `__category`, `__search` and General › Script File Access's rows and error
 /// (`__scriptAccess`, `__scriptAccessError`, each script and path named as `script.grants` names it to the request
 /// being served); `None` while the window is closed.

@@ -145,7 +145,7 @@ fn draw_behind_and_inside() {
 /// outer half of the stroke was cut off and the new art covered the inner half.
 #[test]
 fn draw_inside_keeps_the_objects_stroke_whole_and_over_the_new_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     use vectorcraft_render::{RenderOptions, Renderer};
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 240, "height": 240})).unwrap();
@@ -342,7 +342,7 @@ fn pasting_in_draw_inside_puts_the_copies_inside_the_object() {
 /// group is gone.
 #[test]
 fn drawing_inside_an_isolated_object_keeps_the_new_art_in_isolation_mode() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     use vectorcraft_render::{RenderOptions, Renderer};
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut s = session();

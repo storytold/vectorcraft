@@ -197,7 +197,7 @@ fn shift_square_alt_center() {
 }
 
 /// A 500 × 500 document holding `paths`.
-fn doc_holding_paths(paths: impl IntoIterator<Item = vectorcraft_geom::PathData>) -> vectorcraft_doc::Document {
+fn doc_holding_paths(paths: impl IntoIterator<Item = craft_geom::PathData>) -> vectorcraft_doc::Document {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     for (i, path) in paths.into_iter().enumerate() {
@@ -233,7 +233,7 @@ fn tangent_label_at(o: &[Overlay], at: Point, within: f64) -> bool {
 #[test]
 fn a_circle_from_its_center_snaps_its_radius_to_touch_a_line() {
     // The line's ends and middle line up with none of the corners below.
-    let d = doc_holding_paths([vectorcraft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
+    let d = doc_holding_paths([craft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
     let (s, p) = (Selection::default(), paint());
     let c = ToolContext { measurement_labels: true, ..cx(&d, &s, &p) };
     // The pointer makes the radius 98; the line is 100 below the center.
@@ -280,7 +280,7 @@ fn a_circle_from_its_center_snaps_its_radius_to_touch_a_line() {
 /// every point is square to it.
 #[test]
 fn a_circle_from_its_center_snaps_to_touch_another_circle_from_outside_and_inside() {
-    use vectorcraft_geom::shapes::ellipse;
+    use craft_geom::shapes::ellipse;
     // A circle of radius 50 around (350, 300), its center 50√13 from (200, 200).
     let d = doc_holding_paths([ellipse(Rect::new(300.0, 250.0, 400.0, 350.0))]);
     let (s, p) = (Selection::default(), paint());
@@ -317,8 +317,8 @@ fn a_circle_from_its_center_snaps_to_touch_another_circle_from_outside_and_insid
 /// point of the curve, measured here by sampling the path's own segments densely.
 #[test]
 fn a_circle_from_its_center_snaps_to_touch_a_curve() {
-    use vectorcraft_geom::ParamCurve;
-    let path = vectorcraft_geom::shapes::ellipse(Rect::new(300.0, 100.0, 500.0, 200.0));
+    use craft_geom::ParamCurve;
+    let path = craft_geom::shapes::ellipse(Rect::new(300.0, 100.0, 500.0, 200.0));
     let center = Point::new(250.0, 300.0);
     let sp = &path.subpaths[0];
     let (want, at) = (0..sp.segment_count())
@@ -335,10 +335,10 @@ fn a_circle_from_its_center_snaps_to_touch_a_curve() {
     assert!((b[2] / 2.0 - want).abs() < 1e-4 && (b[3] / 2.0 - want).abs() < 1e-4, "radius {} want {want}", b[2] / 2.0);
     assert!(tangent_label_at(&o, at, 1e-2), "{at:?} {o:?}");
     // Straight out from a symmetric curve's middle (t = 0.5, (200, 262.5)), 162.5 from (200, 100).
-    let mut bump = vectorcraft_geom::BezPath::new();
+    let mut bump = craft_geom::BezPath::new();
     bump.move_to((100.0, 300.0));
     bump.curve_to((150.0, 250.0), (250.0, 250.0), (300.0, 300.0));
-    let d = doc_holding_paths([vectorcraft_geom::PathData::from_bezpath(&bump)]);
+    let d = doc_holding_paths([craft_geom::PathData::from_bezpath(&bump)]);
     let c = cx(&d, &s, &p);
     let (b, o) = circle_drag(&c, Point::new(200.0, 100.0), Point::new(40.0, 40.0));
     assert!((b[2] - 325.0).abs() < 1e-9 && (b[3] - 325.0).abs() < 1e-9, "{b:?}");
@@ -351,7 +351,7 @@ fn a_circle_from_its_center_snaps_to_touch_a_curve() {
 /// neither is offered.
 #[test]
 fn a_circle_from_its_center_keeps_its_radius_without_the_snap_or_a_smooth_touch() {
-    let line = vectorcraft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0));
+    let line = craft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0));
     let d = doc_holding_paths([line]);
     let (s, p) = (Selection::default(), paint());
     // The pointer makes the radius 98, 2 short of touching the line.
@@ -372,7 +372,7 @@ fn a_circle_from_its_center_keeps_its_radius_without_the_snap_or_a_smooth_touch(
     // The line's left end is square below (60, 200), but it is an open end, also with a second
     // line starting there the same way, which overlaps it rather than carrying it on.
     assert_eq!(circle_drag(&c, Point::new(60.0, 200.0), Point::new(63.0, 102.0)).0, [-38.0, 102.0, 196.0, 196.0]);
-    let line = |a: (f64, f64), b: (f64, f64)| vectorcraft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
+    let line = |a: (f64, f64), b: (f64, f64)| craft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
     let d = doc_holding_paths([line((60.0, 300.0), (380.0, 300.0)), line((60.0, 300.0), (200.0, 300.0))]);
     let c = cx(&d, &s, &p);
     assert_eq!(circle_drag(&c, Point::new(60.0, 200.0), Point::new(63.0, 102.0)).0, [-38.0, 102.0, 196.0, 196.0]);
@@ -393,7 +393,7 @@ fn a_circle_from_its_center_keeps_its_radius_without_the_snap_or_a_smooth_touch(
 /// are measured.
 #[test]
 fn a_circle_from_its_center_prefers_an_anchor_and_measures_the_segments_nearest_the_pointer() {
-    let line = |a: (f64, f64), b: (f64, f64)| vectorcraft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
+    let line = |a: (f64, f64), b: (f64, f64)| craft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
     let (s, p) = (Selection::default(), paint());
     let center = Point::new(200.0, 200.0);
     // Shift keeps the corner on the diagonal, and it slides onto the anchor (297, 103): radius 97.
@@ -426,10 +426,10 @@ fn a_circle_from_its_center_prefers_an_anchor_and_measures_the_segments_nearest_
 /// axes: the circle still touches the line.
 #[test]
 fn a_circle_snapped_to_touch_keeps_to_the_constrain_angle() {
-    let d = doc_holding_paths([vectorcraft_geom::shapes::line(Point::new(0.0, 300.0), Point::new(450.0, 300.0))]);
+    let d = doc_holding_paths([craft_geom::shapes::line(Point::new(0.0, 300.0), Point::new(450.0, 300.0))]);
     let (s, p) = (Selection::default(), paint());
     let c = ToolContext { constrain_angle: 30.0, ..cx(&d, &s, &p) };
-    let axes = vectorcraft_geom::constrain_axes(30.0).unwrap();
+    let axes = craft_geom::constrain_axes(30.0).unwrap();
     let center = Point::new(200.0, 200.0);
     let both = Mods { alt: true, shift: true, ..Mods::default() };
     let mut t = ShapeTool::new("ellipse");
@@ -457,7 +457,7 @@ fn a_circle_snapped_to_touch_keeps_to_the_constrain_angle() {
 /// stops the snap.
 #[test]
 fn a_circle_from_its_center_does_not_snap_to_touch_with_the_grid_or_pixels() {
-    let d = doc_holding_paths([vectorcraft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
+    let d = doc_holding_paths([craft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
     let (s, p) = (Selection::default(), paint());
     let on = cx(&d, &s, &p);
     let grid = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
@@ -499,7 +499,7 @@ fn a_circle_from_its_center_does_not_snap_to_touch_with_the_grid_or_pixels() {
 fn a_jittered_alt_shift_press_beside_a_path_is_a_click() {
     // With a Constrain Angle, Shift does not hold the corner on the page's diagonal, which would
     // take it onto the line.
-    let d = doc_holding_paths([vectorcraft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
+    let d = doc_holding_paths([craft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
     let (s, p) = (Selection::default(), paint());
     let c = ToolContext { constrain_angle: 30.0, ..cx(&d, &s, &p) };
     let both = Mods { alt: true, shift: true, ..Mods::default() };
@@ -516,7 +516,7 @@ fn a_jittered_alt_shift_press_beside_a_path_is_a_click() {
 /// circle is not sized to touch the line.
 #[test]
 fn a_circle_from_its_center_prefers_an_anchor_or_a_crossing_at_the_pointer() {
-    let line = |a: (f64, f64), b: (f64, f64)| vectorcraft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
+    let line = |a: (f64, f64), b: (f64, f64)| craft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
     let (s, p) = (Selection::default(), paint());
     let center = Point::new(200.0, 200.0);
     let base = line((60.0, 300.0), (380.0, 300.0));
@@ -534,11 +534,11 @@ fn a_circle_from_its_center_prefers_an_anchor_or_a_crossing_at_the_pointer() {
 /// onto that anchor runs smoothly through it: the circle touches it there.
 #[test]
 fn a_circle_from_its_center_touches_a_path_at_an_anchor_with_retracted_handles() {
-    let mut run = vectorcraft_geom::BezPath::new();
+    let mut run = craft_geom::BezPath::new();
     run.move_to((60.0, 300.0));
     run.curve_to((100.0, 300.0), (200.0, 300.0), (200.0, 300.0));
     run.curve_to((200.0, 300.0), (300.0, 300.0), (380.0, 300.0));
-    let d = doc_holding_paths([vectorcraft_geom::PathData::from_bezpath(&run)]);
+    let d = doc_holding_paths([craft_geom::PathData::from_bezpath(&run)]);
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
     let (b, o) = circle_drag(&c, Point::new(200.0, 200.0), Point::new(215.0, 102.0));
@@ -626,7 +626,7 @@ fn three_shift_clicks_with_the_ellipse_tool_run_the_circle_through_them() {
         Overlay::Path { path, dashed: true, .. } => Some(path.clone()),
         _ => None,
     });
-    let b = vectorcraft_geom::Shape::bounding_box(&preview.expect("the circle is previewed"));
+    let b = craft_geom::Shape::bounding_box(&preview.expect("the circle is previewed"));
     assert!(b.x0.abs() < 1e-9 && (b.y0 + 10.0).abs() < 1e-9 && (b.x1 - 100.0).abs() < 1e-9 && (b.y1 - 90.0).abs() < 1e-9, "{b:?}");
     assert_eq!(
         click(&mut t, 10.0, 70.0),
@@ -659,7 +659,7 @@ fn the_circle_preview_passes_through_the_snapped_pointer() {
         Overlay::Path { path, dashed: true, .. } => Some(path),
         _ => None,
     });
-    let b = vectorcraft_geom::Shape::bounding_box(&preview.expect("the circle is previewed"));
+    let b = craft_geom::Shape::bounding_box(&preview.expect("the circle is previewed"));
     let want = [100.0, -25.0, 350.0, 225.0];
     assert!([b.x0, b.y0, b.x1, b.y1].iter().zip(want).all(|(a, w)| (a - w).abs() < 1e-9), "{b:?}");
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 98.0, 102.0).with_mods(shift));
@@ -1035,7 +1035,7 @@ fn line_segment_options_and_fill_line() {
 }
 
 /// A document holding the closed paths `paths`, unselected.
-fn doc_with_paths(paths: Vec<vectorcraft_geom::PathData>) -> vectorcraft_doc::Document {
+fn doc_with_paths(paths: Vec<craft_geom::PathData>) -> vectorcraft_doc::Document {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     for (k, path) in paths.into_iter().enumerate() {
@@ -1046,8 +1046,8 @@ fn doc_with_paths(paths: Vec<vectorcraft_geom::PathData>) -> vectorcraft_doc::Do
 }
 
 /// The circle of radius `r` about `c`, as the Ellipse tool draws it.
-fn circle(c: Point, r: f64) -> vectorcraft_geom::PathData {
-    vectorcraft_geom::shapes::ellipse(Rect::new(c.x - r, c.y - r, c.x + r, c.y + r))
+fn circle(c: Point, r: f64) -> craft_geom::PathData {
+    craft_geom::shapes::ellipse(Rect::new(c.x - r, c.y - r, c.x + r, c.y + r))
 }
 
 /// The ends of the line a Line Segment drag from `press` through `drag` to `to` (with `mods`)
@@ -1126,7 +1126,7 @@ fn a_line_from_one_circle_to_another_lands_on_their_common_tangent() {
 fn a_line_from_a_turned_ellipse_lands_on_its_tangent_with_a_circle() {
     let ce = Point::new(100.0, 250.0);
     let turn = Affine::rotate_about(30f64.to_radians(), ce);
-    let ellipse = vectorcraft_geom::shapes::ellipse(Rect::new(40.0, 220.0, 160.0, 280.0)).transformed(turn);
+    let ellipse = craft_geom::shapes::ellipse(Rect::new(40.0, 220.0, 160.0, 280.0)).transformed(turn);
     let (c2, r2) = (Point::new(320.0, 260.0), 40.0);
     let d = doc_with_paths(vec![ellipse, circle(c2, r2)]);
     let (s, p) = (Selection::default(), paint());
@@ -1169,7 +1169,7 @@ fn a_line_from_a_turned_ellipse_lands_on_its_tangent_with_a_circle() {
 /// tangent still wins over that anchor.
 #[test]
 fn a_line_keeps_its_start_without_a_tangent_snap() {
-    use vectorcraft_geom::{BezPath, PathData};
+    use craft_geom::{BezPath, PathData};
     let (c1, c2, r) = (Point::new(100.0, 250.0), Point::new(300.0, 250.0), 50.0);
     let d = doc_with_paths(vec![circle(c1, r), circle(c2, r)]);
     let (s, p) = (Selection::default(), paint());
@@ -1245,7 +1245,7 @@ fn a_line_near_the_second_path_takes_the_tangent_touching_it_nearest() {
     assert!((a - on_a).hypot() < 0.15 && (b - on_b).hypot() < 0.15, "{a:?} {b:?}, want {on_a:?} {on_b:?}");
 
     // A rounded rectangle whose top right corner is a quarter circle of radius 20 about (140, 220).
-    let rounded = vectorcraft_geom::shapes::rounded_rectangle(Rect::new(40.0, 200.0, 160.0, 300.0), 20.0);
+    let rounded = craft_geom::shapes::rounded_rectangle(Rect::new(40.0, 200.0, 160.0, 300.0), 20.0);
     let (c2, r2) = (Point::new(320.0, 260.0), 40.0);
     let d = doc_with_paths(vec![rounded, circle(c2, r2)]);
     let c = cx(&d, &s, &p);
@@ -1260,7 +1260,7 @@ fn a_line_near_the_second_path_takes_the_tangent_touching_it_nearest() {
 /// press put it.
 #[test]
 fn a_line_to_a_crescent_or_from_an_anchor_beside_the_curve_keeps_its_start() {
-    use vectorcraft_geom::{BezPath, PathData};
+    use craft_geom::{BezPath, PathData};
     let (c1, r) = (Point::new(100.0, 250.0), 50.0);
     let mut bp = BezPath::new();
     bp.move_to((260.0, 250.0));
@@ -1279,7 +1279,7 @@ fn a_line_to_a_crescent_or_from_an_anchor_beside_the_curve_keeps_its_start() {
     // A square whose corner (99, 199) lies about 1 pt outside the first circle's top; a second
     // circle to the right. The press snaps to that corner and the line starts there.
     let (c2, r2) = (Point::new(300.0, 250.0), 50.0);
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(80.0, 180.0, 99.0, 199.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(80.0, 180.0, 99.0, 199.0));
     let d = doc_with_paths(vec![circle(c1, r), square, circle(c2, r2)]);
     let c = cx(&d, &s, &p);
     let corner = Point::new(99.0, 199.0);
@@ -1895,7 +1895,7 @@ fn a_move_from_the_centre_point_snaps_and_shows_the_hollow_arrow() {
     // Another rectangle whose left edge is at x = 300: the moved selection's right edge lands 4 pt
     // short of it, within the Smart Guides' reach.
     let (layer, id) = (d.layers[0].id, d.alloc_id());
-    d.insert(Some(layer), 1, Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 350.0, 180.0)), Appearance::default_art()))
+    d.insert(Some(layer), 1, Node::path(id, craft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 350.0, 180.0)), Appearance::default_art()))
         .unwrap();
     let p = paint();
     let c = cx(&d, &s, &p);

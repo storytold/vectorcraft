@@ -33,10 +33,10 @@ use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
+use craft_geom::{Affine, BezPath, PathEl};
 use egui::{Color32, ColorImage, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, GlyphForm, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, BezPath, PathEl};
 use vectorcraft_text::{ContextAlternates, FontDb, FontFace};
 
 use crate::VectorcraftApp;
@@ -113,7 +113,7 @@ fn browsed_face(app: &VectorcraftApp) -> (String, String, Option<Arc<FontFace>>)
 pub(crate) fn rasterize(path: &BezPath, w: usize, h: usize) -> Vec<u8> {
     let mut edges: Vec<(f64, f64, f64, f64)> = vec![];
     let (mut start, mut last) = (None, (0.0, 0.0));
-    vectorcraft_geom::kurbo::flatten(path, 0.1, |el| match el {
+    craft_geom::kurbo::flatten(path, 0.1, |el| match el {
         PathEl::MoveTo(p) => {
             if let Some(s) = start.replace((p.x, p.y)) {
                 edges.push((last.0, last.1, s.0, s.1));
@@ -453,6 +453,18 @@ impl GlyphSource for VcGlyphs {
     }
 }
 
+/// The families the font list offers: the font menus' families (`menu`, from
+/// [`FontDb::menu_family_list`]) without the composite fonts (`composites`), which have no glyphs
+/// of their own, and with `current`, the family the panel shows, at the end when the menus leave
+/// it out (a hidden system family that a document uses).
+fn glyph_families(menu: &[String], composites: &[String], current: &str) -> Vec<String> {
+    let mut families: Vec<String> = menu.iter().filter(|f| !composites.contains(f)).cloned().collect();
+    if !current.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case(current)) {
+        families.push(current.to_string());
+    }
+    families
+}
+
 /// Browse and insert glyphs from the chosen font, with font controls below the glyph grid.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let db = FontDb::global();
@@ -466,7 +478,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let (family, style) = source.font();
         (family.to_string(), style.to_string())
     };
-    let (families, styles) = (db.families(), db.styles(&family));
+    let families = glyph_families(&db.menu_family_list(), &db.composite_font_names(), &family);
+    let styles = db.styles(&family);
     let can_insert = can_insert(app);
     let mut panel =
         GlyphsPanel::new(tl!("Glyphs"), &source, Bind::bound(&mut family), Bind::bound(&mut style), Bind::bound(&mut app.ui.glyphs_panel))

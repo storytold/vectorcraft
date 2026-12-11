@@ -466,7 +466,7 @@ fn start_ignore_sampler(app: &mut VectorcraftApp) {
 
 /// Match Image Trace's input bytes, not the current canvas result or the working-space colour.
 fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<String> {
-    let point = vectorcraft_geom::Point::new(p["point"][0].as_f64()?, p["point"][1].as_f64()?);
+    let point = craft_geom::Point::new(p["point"][0].as_f64()?, p["point"][1].as_f64()?);
     if !point.x.is_finite() || !point.y.is_finite() {
         return None;
     }

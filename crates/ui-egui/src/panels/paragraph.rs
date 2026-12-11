@@ -32,7 +32,7 @@ use vectorcraft_doc::{
     ParaStyle, SingleWordJustify,
 };
 
-use super::character::{Metric, Shared, doc_unit, text_style};
+use super::character::{Metric, Shared, doc_unit, paragraph_target, text_style};
 use crate::VectorcraftApp;
 use crate::edits::{self, EditPath};
 
@@ -862,9 +862,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let shown = values(app);
     // Paragraph direction, with the Middle Eastern (Indic) options.
     let direction = if app.session.prefs.show_indic_options { DirectionRow::Explicit } else { DirectionRow::Hidden };
-    // Indents and paragraph spacing are distances (General); type sizes follow Units ▸ Type.
-    let controls =
-        ParagraphControls::new(tl!("Paragraph"), &shown).unit(doc_unit(app.session.general_unit())).hyphenate(!hidden).direction_row(direction);
+    // Indents and paragraph spacing are distances (General); type sizes follow Units ▸ Type. A value
+    // typed and not yet committed stays with the paragraphs it was typed for ([`paragraph_target`]).
+    let controls = ParagraphControls::new(tl!("Paragraph"), &shown)
+        .unit(doc_unit(app.session.general_unit()))
+        .hyphenate(!hidden)
+        .direction_row(direction)
+        .edit_target(paragraph_target(app));
     let words = localized_control_words();
     let show = |ui: &mut Ui| controls.show_with(ui, |ui| lists_row(app, ui));
     let out =

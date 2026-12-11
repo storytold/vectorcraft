@@ -141,3 +141,27 @@ fn refreshing_the_font_list_during_a_save_leaves_the_document_saved() {
     assert_eq!(d.doc.metadata.modified, Some(777));
     assert!(!d.is_dirty());
 }
+
+/// A background save taken before the fonts change, Undo and Redo after the change: the document is
+/// saved once the file is written, though measuring replaced the states it went through.
+#[test]
+fn a_save_taken_before_the_fonts_changed_stays_saved_after_undo_and_redo() {
+    use crate::cmd::fileio::{SaveMode, save_job, save_plan};
+    const FAMILY: &str = "Relayout Saved Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Type", "font": FAMILY})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let uid = s.doc().unwrap().uid;
+    let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": "/x/saved.vectorcraft", "modified": 777})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let face = vectorcraft_text::test_fonts::named_copy(true, (FAMILY, "Regular", "Version 1.000", "RelayoutSavedSans-Regular"));
+    FontDb::global().add_font(face.expect("the test font builds"));
+    s.execute("text.rescanFonts", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    job.write(|_, _| Ok(())).unwrap();
+    job.complete(&mut s, uid);
+    assert!(!s.doc().unwrap().is_dirty());
+}

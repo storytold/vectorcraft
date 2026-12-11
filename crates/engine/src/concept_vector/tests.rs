@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use craft_geom::{Affine, PathData, Point, Rect, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, SubPath};
 use vectorcraft_trace::Raster;
 
 use super::offline::{self, ID};
@@ -804,6 +804,59 @@ fn insert_keeps_the_stroke_caps_of_each_path() {
     assert_eq!(caps, [vectorcraft_doc::appearance::LineCap::Square, vectorcraft_doc::appearance::LineCap::Round]);
 }
 
+/// Insert stores a path's fill and stroke in the document's color model, as `paint.setFill` and
+/// `paint.setStroke` store the same RGB colors: CMYK through the document's own CMYK profile in
+/// a CMYK document, the variation's RGB in an RGB one.
+#[test]
+fn insert_paints_in_the_documents_color_mode() {
+    if !crate::tests::in_own_process("concept_vector::tests::insert_paints_in_the_documents_color_mode") {
+        return;
+    }
+    use vectorcraft_color::{Color, Paint};
+    fn red_on_blue(r: &Request, _: Steps) -> Result<Vec<Variation>, ProviderError> {
+        let sq = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(20.0, 20.0)], true));
+        let path = VectorPath { path: sq, fill: Some([220, 30, 30]), stroke: Some(([30, 60, 200], 2.0)), square_caps: false };
+        Ok(r.styles.iter().map(|st| Variation { style: st.clone(), paths: vec![path.clone()], warnings: vec![] }).collect())
+    }
+    let solid = |p: &Paint| match p {
+        Paint::Solid { color, .. } => *color,
+        other => panic!("not a solid paint: {other:?}"),
+    };
+    // The inserted path's fill and stroke, then a rectangle's painted with the same colors by the
+    // paint commands, in an RGB document or a CMYK one, with or without its own CMYK profile.
+    let colors = |cmyk: bool, own_profile: bool| -> [Color; 4] {
+        let (mut s, img) = doc_with(&art());
+        if cmyk {
+            s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        }
+        if own_profile {
+            s.execute("edit.assignProfile", &json!({"cmyk": vectorcraft_color::cms::FOGRA51_CMYK})).unwrap();
+        }
+        with_fake(&mut s, fake(red_on_blue));
+        let job = generate(&mut s, json!({"provider": "test.fake", "styles": ["s0"], "id": img.0})).unwrap()["job"].as_u64().unwrap();
+        let r = s.execute("conceptVector.insert", &json!({"job": job, "variations": ["s0"]})).unwrap();
+        let group = NodeId(r["ids"][0].as_u64().unwrap());
+        let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [rect], "color": "#dc1e1e"})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [rect], "color": "#1e3cc8"})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let path = &d.node(group).unwrap().children().unwrap().first().unwrap().appearance;
+        let rect = &d.node(NodeId(rect)).unwrap().appearance;
+        let fill_stroke = |a: &vectorcraft_doc::Appearance| [solid(&a.fill().unwrap().paint), solid(&a.stroke().unwrap().paint)];
+        let ([fill, stroke], [painted_fill, painted_stroke]) = (fill_stroke(path), fill_stroke(rect));
+        [fill, stroke, painted_fill, painted_stroke]
+    };
+    let [fill, stroke, painted_fill, painted_stroke] = colors(true, true);
+    assert!(matches!(fill, Color::Cmyk { .. }) && matches!(stroke, Color::Cmyk { .. }), "{fill:?} {stroke:?}");
+    assert_eq!((fill, stroke), (painted_fill, painted_stroke));
+    // The document's own profile converts them differently from the working one.
+    let [working_fill, working_stroke, ..] = colors(true, false);
+    assert!(matches!(working_fill, Color::Cmyk { .. }), "{working_fill:?}");
+    assert_ne!((fill, stroke), (working_fill, working_stroke));
+    let [fill, stroke, ..] = colors(false, false);
+    assert_eq!((fill, stroke), (Color::rgb8(220, 30, 30), Color::rgb8(30, 60, 200)));
+}
+
 /// An image scaled down to fit keeps within the pixel limit whatever its shape, a long thin one
 /// included, and one that fits stays as it is.
 #[test]
@@ -950,7 +1003,7 @@ fn a_failed_script_leaves_the_jobs_as_they_were() {
 }
 
 /// The bounds of object `id` in the document.
-fn bounds(s: &Session, id: u64) -> vectorcraft_geom::Rect {
+fn bounds(s: &Session, id: u64) -> craft_geom::Rect {
     let d = &s.doc().unwrap().doc;
     vectorcraft_render::painted_bounds(d, d.node(NodeId(id)).unwrap()).unwrap()
 }
@@ -1369,7 +1422,7 @@ fn insert_refuses_a_distorted_image() {
     s.edit("distort", |d, _| {
         let n = d.node_mut(img).ok_or(crate::EngineError::NoNode(img))?;
         let [a, b, c, e] = n.image_corners().ok_or(crate::EngineError::NoNode(img))?;
-        n.set_image_corners([a + vectorcraft_geom::Vec2::new(30.0, 0.0), b, c, e]).map_err(|q| crate::EngineError::Other(format!("{q:?}")))
+        n.set_image_corners([a + craft_geom::Vec2::new(30.0, 0.0), b, c, e]).map_err(|q| crate::EngineError::Other(format!("{q:?}")))
     })
     .unwrap();
     assert!(s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());

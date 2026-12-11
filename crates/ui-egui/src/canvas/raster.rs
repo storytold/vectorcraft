@@ -6,8 +6,8 @@ use craft::ui::contract::Show as _;
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::frame;
+use craft_geom::{Affine, Point, Rect};
 use egui::{Color32, Ui, pos2, vec2};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use super::artboards::{artboard_paper, paper_color, shows_artboards, shows_transparency_grid};
 use super::cursor::{STILL_SECS, still_wait};
@@ -75,7 +75,9 @@ pub(super) fn changed_pixels(
     }
     let (interacting, dragging) = if starting { (shown_key.interacting, shown_key.dragging) } else { (key.interacting, key.dragging) };
     let same_view = *shown_key == CacheKey { revision: shown_key.revision, placed: shown_key.placed, interacting, dragging, ..key.clone() };
-    let worker_kept = app.canvas.from_worker && (app.canvas.moved || app.canvas.reused.is_some());
+    // A frame waiting to render whole (copied pixels, or stacks left for later, drawn here or by
+    // the worker) is not patched or kept as it is: it renders whole.
+    let worker_kept = app.canvas.from_worker && app.canvas.moved || app.canvas.reused.is_some();
     // A frame on its way of an older revision is not shown when it arrives ([`show_worker_frame`]).
     let on_its_way = app.canvas.worker.as_ref().and_then(|w| w.pending.as_ref()).is_some_and(|p| p.doc != key.doc || p.revision >= key.revision);
     if !same_view || app.canvas.texture.is_none() || worker_kept || on_its_way {
@@ -151,6 +153,101 @@ pub(crate) struct WorkerFrame {
     /// The frame drew art in a way that depends on its size
     /// ([`vectorcraft_render::FrameStats::view_sized`]).
     pub(crate) view_sized: bool,
+    /// The frame drew stacked images each on its own, past the frame's budget for making their
+    /// pixels ([`vectorcraft_render::FrameStats::stacks_deferred`]): it is rendered again.
+    pub(crate) deferred: bool,
+}
+
+/// The frame shown before isolation mode last changed (entered, left, or moved to another group or
+/// layer), with what [`crate::CanvasCache`] holds about it. When the canvas goes back to the
+/// isolation that frame was rendered with, it shows that frame again and draws only what changed
+/// since, as for an edit ([`changed_pixels`]), instead of rendering the whole canvas: the dimming
+/// of the art around an isolated group changes every pixel of the frame (#11360).
+pub(crate) struct IsolationFrame {
+    texture: egui::TextureHandle,
+    key: CacheKey,
+    shown: (std::sync::Arc<vectorcraft_doc::Document>, vectorcraft_render::RenderOptions),
+    last_ms: f64,
+    moved: bool,
+    from_worker: bool,
+    whole_frames: bool,
+    view_sized_bounds: Option<Rect>,
+    reused: Option<f64>,
+}
+
+impl IsolationFrame {
+    /// The frame `canvas` shows; None while it shows none.
+    fn of(canvas: &crate::CanvasCache) -> Option<Self> {
+        Some(IsolationFrame {
+            texture: canvas.texture.clone()?,
+            key: canvas.key.clone()?,
+            shown: canvas.shown.clone()?,
+            last_ms: canvas.last_ms,
+            moved: canvas.moved,
+            from_worker: canvas.from_worker,
+            whole_frames: canvas.whole_frames,
+            view_sized_bounds: canvas.view_sized_bounds,
+            reused: canvas.reused,
+        })
+    }
+
+    /// Shows this frame on `canvas`.
+    fn show(self, canvas: &mut crate::CanvasCache) {
+        canvas.texture = Some(self.texture);
+        canvas.key = Some(self.key);
+        canvas.shown = Some(self.shown);
+        canvas.last_ms = self.last_ms;
+        canvas.moved = self.moved;
+        canvas.from_worker = self.from_worker;
+        canvas.whole_frames = self.whole_frames;
+        canvas.view_sized_bounds = self.view_sized_bounds;
+        canvas.reused = self.reused;
+    }
+}
+
+/// The frame `key` asks for has another isolation than the frame shown. When the frame kept from
+/// before isolation mode last changed ([`IsolationFrame`]) has the isolation of `key` and differs
+/// from it only in the document, and only a part of it, or nothing, needs drawing again
+/// ([`changed_pixels`]), it is shown again, the frame shown is kept instead, and that part is
+/// returned. Otherwise the frame shown is kept, and stays shown until the new frame is drawn.
+/// [`picture`] drops a kept frame of another document than the one shown.
+fn isolation_changed(
+    app: &mut VectorcraftApp,
+    key: &CacheKey,
+    doc: &vectorcraft_doc::Document,
+    opts: &vectorcraft_render::RenderOptions,
+    view: Affine,
+    (w, h): (u32, u32),
+) -> Option<Option<[u32; 4]>> {
+    let shown = app.canvas.key.as_ref()?;
+    if shown.doc != key.doc || shown.isolated == key.isolated {
+        return None;
+    }
+    let current = IsolationFrame::of(&app.canvas)?;
+    let back =
+        app.canvas.isolation_frame.take_if(|kept| CacheKey { revision: kept.key.revision, placed: kept.key.placed, ..key.clone() } == kept.key);
+    if let Some(kept) = back {
+        kept.show(&mut app.canvas);
+        if let Some(region) = changed_pixels(app, key, doc, opts, view, w, h) {
+            app.canvas.isolation_frame = Some(current);
+            app.canvas.web_patch_renderer = None;
+            return Some(region);
+        }
+        // Too much changed: the whole frame renders, and the frame shown stays until it is drawn.
+        current.show(&mut app.canvas);
+        app.canvas.isolation_frame = IsolationFrame::of(&app.canvas);
+        return None;
+    }
+    if app.canvas.isolation_frame.as_ref().is_none_or(|kept| kept.key != current.key) {
+        app.canvas.isolation_frame = Some(current);
+    }
+    None
+}
+
+/// The frame kept from before isolation mode last changed shares the texture of the frame shown
+/// ([`isolation_changed`]) until the new frame is drawn.
+fn texture_kept(canvas: &crate::CanvasCache) -> bool {
+    canvas.isolation_frame.as_ref().zip(canvas.texture.as_ref()).is_some_and(|(kept, tex)| kept.texture.id() == tex.id())
 }
 
 /// Nothing but the position of the view differs between the frame `kept` and the job `job`, in
@@ -220,7 +317,8 @@ fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u32>
 
 /// The frame of `job` from `pixels`, the last frame's moved by the pan, and the exposed `parts`
 /// rendered on their own, with its [`vectorcraft_render::FrameStats::moved`]. None when a part draws
-/// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`]).
+/// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`])
+/// or leaves stacked images for a later frame ([`vectorcraft_render::FrameStats::stacks_deferred`]).
 fn composed_frame(
     r: &mut vectorcraft_render::Renderer,
     mut words: Vec<u32>,
@@ -233,7 +331,8 @@ fn composed_frame(
     for [x0, y0, x1, y1] in parts {
         let view = Affine::translate((-f64::from(x0), -f64::from(y0))) * job.view;
         let part = r.render(&job.doc, x1 - x0, y1 - y0, view, &job.opts);
-        if r.stats.view_sized > 0 {
+        // A part that left stacks for a later frame would keep their wrong pixels in the next pans.
+        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 {
             return None;
         }
         moved += r.stats.moved;
@@ -259,6 +358,7 @@ fn composed_frame(
 /// nothing but the position of the view differs from that frame. A frame after a zoom or an edit
 /// holds none, so it costs no copy, and the first pan step after it renders whole.
 pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option<KeptFrame>, job: &crate::render_worker::Job) -> WorkerFrame {
+    r.set_stack_budget(canvas_stack_budget());
     let holds_pixels = kept.as_ref().is_none_or(|k| only_position_differs(k, job));
     let copied = kept.as_ref().and_then(|k| {
         let pan = whole_pixel_pan(k, job)?;
@@ -273,9 +373,12 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     });
     // A copied frame's parts draw nothing that depends on the frame's size ([`composed_frame`]).
     let view_sized = !reused && r.stats.view_sized > 0;
+    // A copied frame's parts leave no stacks for later ([`composed_frame`]).
+    let deferred = !reused && r.stats.stacks_deferred > 0;
     let keeps = job.may_keep
         && moved == 0
         && r.stats.view_sized == 0
+        && !deferred
         && img.pixels.len().saturating_mul(4) <= MAX_KEPT_BYTES
         && (img.width, img.height) == (job.w, job.h);
     *kept = keeps.then(|| KeptFrame {
@@ -287,7 +390,31 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     // The kept frame stays sRGB, so the next frame's copied pixels are converted only once.
     let width = img.width;
     crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, job.view, job.key.over());
-    WorkerFrame { img, moved, reused, view_sized }
+    r.set_stack_budget(u64::MAX);
+    WorkerFrame { img, moved, reused, view_sized, deferred }
+}
+
+/// [`vectorcraft_render::Renderer::set_stack_budget`] for a frame of the canvas, which draws again:
+/// [`vectorcraft_render::STACK_WORK_BUDGET`]. A renderer is limited only while it draws such a
+/// frame ([`render_job`], [`draw_changed`], [`draw_frame`]), so whatever else it draws (a PNG
+/// render for automation, an import preview) draws every stack whole.
+#[cfg(not(test))]
+fn canvas_stack_budget() -> u64 {
+    vectorcraft_render::STACK_WORK_BUDGET
+}
+
+/// [`canvas_stack_budget`] in unit tests: the budget [`TEST_STACK_BUDGET`] holds.
+#[cfg(test)]
+fn canvas_stack_budget() -> u64 {
+    TEST_STACK_BUDGET.with(std::cell::Cell::get)
+}
+
+/// Draw with `r` as a frame of the canvas draws ([`canvas_stack_budget`]), then without a limit again.
+fn canvas_render<T>(r: &mut vectorcraft_render::Renderer, draw: impl FnOnce(&mut vectorcraft_render::Renderer) -> T) -> T {
+    r.set_stack_budget(canvas_stack_budget());
+    let out = draw(r);
+    r.set_stack_budget(u64::MAX);
+    out
 }
 
 /// Upload the art's raster into the canvas texture in the buffer it was rendered into, without
@@ -295,9 +422,11 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
 pub(super) fn upload(app: &mut VectorcraftApp, ctx: &egui::Context, img: vectorcraft_render::Rendered<Vec<u32>>, pixel: bool) {
     let color = color_image_owned(img);
     let options = if pixel { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+    // The frame kept from before isolation mode changed keeps its pixels.
+    let kept = texture_kept(&app.canvas);
     match &mut app.canvas.texture {
-        Some(tex) => tex.set(color, options),
-        None => app.canvas.texture = Some(ctx.load_texture("canvas", color, options)),
+        Some(tex) if !kept => tex.set(color, options),
+        _ => app.canvas.texture = Some(ctx.load_texture("canvas", color, options)),
     }
 }
 
@@ -381,6 +510,12 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
     }
     poll_worker(app, ui, key.doc);
+    // A frame kept from before isolation mode of another document than the one shown is dropped,
+    // with its texture and document, also when the worker's frame for this document is shown
+    // without drawing a frame here.
+    if app.canvas.isolation_frame.as_ref().is_some_and(|kept| kept.key.doc != key.doc) {
+        app.canvas.isolation_frame = None;
+    }
     // With `waits_for_still` set (the web build, which has no render worker), a heavy document is
     // not rendered while only the view changes: the frame shown is drawn reprojected, and the
     // first frame after the view has been still for STILL_SECS renders. An edit meanwhile is drawn
@@ -666,7 +801,8 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     if !done.reused {
         app.canvas.last_ms = done.ms;
     }
-    app.canvas.reused = done.reused.then(|| frame::clock(ctx));
+    // Copied pixels, or stacks left for a later frame: rendered whole again once still.
+    app.canvas.reused = (done.reused || done.deferred).then(|| frame::clock(ctx));
     app.canvas.moved = done.moved > 0;
     app.canvas.from_worker = true;
     app.canvas.whole_frames = done.view_sized;
@@ -781,6 +917,9 @@ thread_local! {
     /// frame the test finished before it lands in the wait. A test that answers the job from
     /// another thread sets [`std::time::Duration::MAX`] to wait for that answer.
     pub(crate) static TEST_FIRST_FRAME_GRACE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// The budget for making stacks' pixels a frame of the canvas has in unit tests
+    /// ([`canvas_stack_budget`]). A test can set a small one to make the canvas defer stacks.
+    pub(crate) static TEST_STACK_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(vectorcraft_render::STACK_WORK_BUDGET) };
     /// The address of the words the last [`color_image_owned`] on this thread was given.
     static HANDED_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -829,6 +968,10 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
     if region.is_none() {
         // Nothing in view to draw again: what was made to measure the edit isn't drawn.
         app.canvas.renderer.finish_measurement_only();
+    } else if texture_kept(&app.canvas) {
+        // The part is drawn into the texture the frame kept from before isolation mode changed
+        // shares, so that frame no longer holds its own pixels.
+        app.canvas.isolation_frame = None;
     }
     let display = app.display_profile.transform(app.session.prefs.monitor_profile_display);
     if let (Some([x0, y0, x1, y1]), Some(tex)) = (region, &mut app.canvas.texture) {
@@ -836,17 +979,23 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
         let plain_patch = app.canvas.view_sized_bounds.is_some();
         let renderer = if plain_patch { web_patch_renderer(&mut app.canvas.web_patch_renderer) } else { &mut app.canvas.renderer };
         let part = effects.view(|| {
-            if plain_patch {
-                renderer.render_plain_patch_words(doc, x1 - x0, y1 - y0, part_view, opts)
-            } else {
-                Some(renderer.render_words(doc, x1 - x0, y1 - y0, part_view, opts))
-            }
+            canvas_render(renderer, |renderer| {
+                if plain_patch {
+                    renderer.render_plain_patch_words(doc, x1 - x0, y1 - y0, part_view, opts)
+                } else {
+                    Some(renderer.render_words(doc, x1 - x0, y1 - y0, part_view, opts))
+                }
+            })
         });
         let Some(mut part) = part else {
             app.canvas.view_sized_bounds = None;
             return false;
         };
-        if renderer.stats.view_sized > 0 || renderer.stats.previewed > 0 || app.canvas.from_worker && renderer.stats.moved > 0 {
+        if renderer.stats.view_sized > 0
+            || renderer.stats.previewed > 0
+            || renderer.stats.stacks_deferred > 0
+            || app.canvas.from_worker && renderer.stats.moved > 0
+        {
             app.canvas.whole_frames = true;
             app.canvas.view_sized_bounds = None;
             return false;
@@ -909,6 +1058,9 @@ fn edit_in_frame_shown(
 
 fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     let Frame { key, doc, effects, size: (w, h), view, opts, pixel } = frame;
+    // Going back to an isolation shows the frame kept from before it changed, when only a part of
+    // it needs drawing again.
+    let back = isolation_changed(app, key, doc, &opts, view, (w, h));
     // Frames that would be slow on this thread (the last one took over 8 ms) go
     // to the worker. An interaction's frames stay on the worker once it drew the frame shown:
     // its renderer keeps the rasters of the art's effects that make those frames fast, and this
@@ -925,7 +1077,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     // artboards show meanwhile.
     let first = app.canvas.texture.is_none() || !same_doc;
     let heavy = first || app.canvas.last_ms > 8.0 || settling || staying;
-    let changed = changed_pixels(app, key, doc, &opts, view, w, h);
+    let changed = back.or_else(|| changed_pixels(app, key, doc, &opts, view, w, h));
     // A new view can copy from the worker's last frame. The frame shown asked for again renders
     // whole. The worker keeps either one for the next pan to copy from.
     let may_copy = app.canvas.key.as_ref() != Some(key);
@@ -935,6 +1087,14 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     // again, here, into the texture. `last_ms` stays the whole frame's.
     let part = Frame { key, doc, effects, size: (w, h), view, opts, pixel };
     let drawn = changed.is_some_and(|region| draw_changed(app, &part, region));
+    if back.is_some() && !drawn {
+        // The part could not be drawn: the frame that was shown stays until the whole frame is drawn.
+        let now = IsolationFrame::of(&app.canvas);
+        if let Some(was) = app.canvas.isolation_frame.take() {
+            was.show(&mut app.canvas);
+        }
+        app.canvas.isolation_frame = now;
+    }
     let Frame { opts, .. } = part;
     match (&mut app.canvas.worker, heavy, drawn) {
         (_, _, true) => {}
@@ -964,7 +1124,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         _ => {
             let t0 = monotonic_ms();
             let renderer = &mut app.canvas.renderer;
-            let mut img = effects.view(|| renderer.render_words(doc, w, h, view, &opts));
+            let mut img = effects.view(|| canvas_render(renderer, |renderer| renderer.render_words(doc, w, h, view, &opts)));
             effects.first_view_done();
             let width = img.width;
             crate::display_profile::convert_over(display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, view, key.over());
@@ -981,7 +1141,14 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
                 app.canvas.web_patch_renderer = None;
             }
             app.canvas.from_worker = false;
-            app.canvas.reused = None;
+            // Stacks left for a later frame: rendered whole again once still.
+            app.canvas.reused = (stats.stacks_deferred > 0).then(|| frame::clock(ui.ctx()));
+            // With nothing else to draw, a pass still comes to render it whole once still: the
+            // wait for it was looked at earlier in this pass, before this frame was drawn. A worker frame is
+            // shown before that wait is looked at, which asks for the pass itself.
+            if stats.stacks_deferred > 0 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(STILL_SECS));
+            }
         }
     }
     if let Some(done) = landed {

@@ -7,7 +7,7 @@ use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowView {
     /// The document point at the centre of the canvas.
-    pub center: vectorcraft_geom::Point,
+    pub center: craft_geom::Point,
     /// The zoom is 1 at the window's displayed 100%.
     pub zoom: f64,
     /// The camera uses this scale at the window's displayed 100%.
@@ -33,11 +33,11 @@ impl WindowView {
 
     /// The part of the document the canvas shows: the box around its four corners, which a
     /// rotated view turns.
-    pub fn visible(&self) -> vectorcraft_geom::Rect {
+    pub fn visible(&self) -> craft_geom::Rect {
         let (sin, cos) = self.rotation.to_radians().sin_cos();
         let (w, h) = (self.size[0] / self.zoom / 2.0, self.size[1] / self.zoom / 2.0);
         let (x, y) = (w * cos.abs() + h * sin.abs(), w * sin.abs() + h * cos.abs());
-        vectorcraft_geom::Rect::new(self.center.x - x, self.center.y - y, self.center.x + x, self.center.y + y)
+        craft_geom::Rect::new(self.center.x - x, self.center.y - y, self.center.x + x, self.center.y + y)
     }
 }
 
@@ -254,7 +254,7 @@ struct OutsideLivePaint {
 pub struct Moved {
     pub from: std::sync::Weak<Document>,
     pub to: std::sync::Weak<Document>,
-    pub by: vectorcraft_geom::Vec2,
+    pub by: craft_geom::Vec2,
     /// The selection the move was made with, which is also the selection after it.
     pub selection: Selection,
 }
@@ -485,32 +485,42 @@ impl RecalledSelection {
 }
 
 /// The documents that changes that are not edits to save (Puppet Warp pins dropped, Edit Text ended,
-/// type laid out again after a font scan) replaced, each counted as having the content of the
-/// document it was replaced by ([`DocState::change_unsaved`]). A document that nothing holds any
-/// more is dropped the next time one is added.
+/// type laid out again after a font change) replaced, each counted as having the content of the
+/// document it was replaced by ([`DocState::change_unsaved`]). Each chain of such changes is kept
+/// while its last document is held: type measured again in a state Undo brought back does not
+/// forget the state Redo returns to, which a save taken before may name. A document that nothing
+/// holds any more is dropped the next time one is added.
 #[derive(Clone, Debug, Default)]
 struct SameContent {
-    /// The document the last such change made.
-    now: std::sync::Weak<Document>,
-    /// The documents with its content that such changes replaced, oldest first.
-    before: Vec<std::sync::Weak<Document>>,
+    /// Each chain: the document its last change made, and the documents with its content that its
+    /// changes replaced, oldest first.
+    chains: Vec<(std::sync::Weak<Document>, Vec<std::sync::Weak<Document>>)>,
 }
 
 impl SameContent {
     /// Note that `now` replaced `before` without a change to its content.
     fn replaced(&mut self, before: std::sync::Weak<Document>, now: &Arc<Document>) {
-        if !self.now.ptr_eq(&before) {
-            self.before.clear();
-        }
-        self.before.retain(|d| d.strong_count() > 0);
+        self.chains.retain(|(last, _)| last.strong_count() > 0);
+        let at = self.chains.iter().position(|(last, _)| last.ptr_eq(&before));
+        let (last, replaced) = match at {
+            Some(i) => &mut self.chains[i],
+            None => {
+                self.chains.push((before.clone(), vec![]));
+                let Some(chain) = self.chains.last_mut() else { return };
+                chain
+            }
+        };
+        replaced.retain(|d| d.strong_count() > 0);
         if before.strong_count() > 0 {
-            self.before.push(before);
+            replaced.push(before);
         }
-        self.now = Arc::downgrade(now);
+        *last = Arc::downgrade(now);
     }
     /// Whether `doc` is one of the documents with the content of `now`.
     fn holds(&self, now: &Arc<Document>, doc: &Arc<Document>) -> bool {
-        std::ptr::eq(self.now.as_ptr(), Arc::as_ptr(now)) && self.before.iter().any(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(doc)))
+        self.chains.iter().any(|(last, replaced)| {
+            std::ptr::eq(last.as_ptr(), Arc::as_ptr(now)) && replaced.iter().any(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(doc)))
+        })
     }
 }
 
@@ -546,6 +556,12 @@ impl DocState {
         let transparency_grid = std::mem::take(&mut doc.transparency_grid);
         let saved_open = doc.layers_open.take();
         let layers_open = OpenRows::new(&doc, saved_open);
+        // Type not measured yet is measured in the fonts now as the document opens: a document
+        // measured before (New Document from State) keeps when, and is measured again when that
+        // was before the fonts changed ([`crate::Session::poll_fonts`]).
+        if doc.type_measured.get() == 0 {
+            doc.type_measured.set(crate::cmd::fonts::generation());
+        }
         let doc = Arc::new(doc);
         Self {
             saved_doc: doc.clone(),
@@ -792,7 +808,7 @@ impl DocState {
                 _ => it.selection,
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
-            self.push_undo(it.label, it.doc, selection);
+            self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks));
             self.effect_step = effect;
             if let Some(paints) = it.color_mode_paints
                 && let Some(e) = self.history.undo.last_mut()
@@ -810,8 +826,16 @@ impl DocState {
     /// Record an undo step: `doc` and `selection` as they were before an edit (the document now is
     /// the one after it). In an undo group only the group's first edit records one: the edits
     /// after it extend that step. A new step named after the effect in [`DocState::effect_step`]
-    /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none.
-    pub(crate) fn push_undo(&mut self, mut label: String, doc: Arc<Document>, selection: Arc<Selection>) {
+    /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none. The step keeps
+    /// `gradient_marks`, the selected gradient stop, midpoint and freeform point from before the edit,
+    /// with default-paint marks taken from the start of the undo group when one is open.
+    pub(crate) fn push_undo(
+        &mut self,
+        mut label: String,
+        doc: Arc<Document>,
+        selection: Arc<Selection>,
+        mut gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
+    ) {
         let mut effect = self.effect_step;
         if let Some(g) = &mut self.undo_group {
             let recorded = |first: &Arc<Document>| self.history.undo.last().is_some_and(|l| Arc::ptr_eq(&l.doc, first));
@@ -821,6 +845,8 @@ impl DocState {
                 return;
             }
             g.first = Some(doc.clone());
+            let edit_marks = gradient_marks.unwrap_or(crate::cmd::gradient::GradientMarks::new(None, None, None));
+            gradient_marks = Some(edit_marks.with_group_defaults(g.gradient_marks));
             if let Some(l) = &g.label {
                 label = l.clone();
                 effect = None;
@@ -828,6 +854,7 @@ impl DocState {
         }
         let mut e = HistoryEntry::kept(label, doc, selection, &self.doc);
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
+        e.gradient_marks = gradient_marks;
         self.history.undo.push(e);
         self.history.clear_redo();
         self.history.trim();

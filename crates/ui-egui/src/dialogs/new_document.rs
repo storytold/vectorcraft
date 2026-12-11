@@ -205,6 +205,9 @@ pub(crate) struct Memory {
     units_chosen: bool,
     /// The four bleed fields were unlinked.
     bleed_split: bool,
+    /// The units of the settings as the dialog last saw them, which a `ui.dialog.set` of the units replaces: None
+    /// before the first frame, when the settings are still in the units of the entry they were filled from.
+    units: Option<Unit>,
 }
 
 impl DocumentSettings for VcNewDocument {
@@ -238,7 +241,15 @@ impl DocumentSettings for VcNewDocument {
     fn note_set(&mut self, field: &str, memory: &mut Memory) {
         if field == "units" {
             memory.units_chosen = true;
+            // The set read the fields back with Align New Objects to Pixel Grid as it was: units changed from pixels
+            // turn it off, as the Units list does.
+            if let Some(before) = memory.units.or(self.entry_units) {
+                let now = self.settings.units;
+                self.settings.units = before;
+                self.settings.set_units(now);
+            }
         }
+        memory.units = Some(self.settings.units);
         if let Some(o) = self.turn.take().filter(|_| field == "orientation") {
             let name = self.settings.name.clone();
             if let Ok(turned) = self.settings.clone().with_params(&json!({ "orientation": o }), "ui.dialog.set") {
@@ -277,14 +288,16 @@ impl DocumentSettings for VcNewDocument {
         DocumentCard::new(text(name), saved.settings.size_label(), saved.clone(), CardSource::Recent)
     }
 
-    /// A card sets everything but the document's name, and keeps the units chosen in Preset Details.
+    /// A card sets everything but the document's name, and keeps the units chosen in Preset Details. A pixel card in
+    /// other units chosen there does not align new objects to the pixel grid ([`DocSettings::set_units`]).
     fn apply_card(&mut self, card: &DocumentCard<Self>, _setup: &Setup, memory: &mut Memory) {
         let units = self.settings.units;
         self.settings = card.settings.settings.clone();
         self.entry_units = Some(self.settings.units);
         if memory.units_chosen {
-            self.settings.units = units;
+            self.settings.set_units(units);
         }
+        memory.units = Some(self.settings.units);
         memory.bleed_split = !self.settings.bleed.iter().all(|b| *b == self.settings.bleed[0]);
     }
 
@@ -315,7 +328,7 @@ impl DocumentSettings for VcNewDocument {
                 size_field(ui, &width, &mut s.width, lengths);
                 let select = Select::new(text(tl!("Units")), Bind::given(unit), &units).sizing(Sizing::Content);
                 if let Some(u) = select.show(ui).events.committed().cloned() {
-                    s.units = u;
+                    s.set_units(u);
                     memory.units_chosen = true;
                 }
             });
@@ -397,8 +410,12 @@ impl DocumentSettings for VcNewDocument {
 
         // Drafts stay in their controls until committed: ending the preset or choosing units cannot be undone by
         // restoring only a scalar value. Units and orientation only change how the page shows; other edits end the preset.
+        // Units changed from pixels also turn Align New Objects to Pixel Grid off, as part of choosing the units.
         let mut after = values.settings.clone();
         after.units = before.units;
+        if values.settings.units != before.units {
+            after.align_new_objects_to_pixel_grid = before.align_new_objects_to_pixel_grid;
+        }
         if !turned && after != before {
             values.settings.name = CUSTOM.into();
             values.entry_units = None;
@@ -410,14 +427,16 @@ impl DocumentSettings for VcNewDocument {
         if let Some(id) = action {
             cx.request_action(id);
         }
+        memory.units = Some(values.settings.units);
         *cx.memory() = memory;
     }
 }
 
 /// The card of the built-in `preset`, in the units chosen in Preset Details and turned to the picked
-/// `orientation` (a square has none).
+/// `orientation` (a square has none). A pixel preset in other units does not align new objects to the pixel grid.
 fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Option<Orientation>) -> DocumentCard<VcNewDocument> {
-    let mut s = DocSettings { units: values.settings.units, ..preset.clone() };
+    let mut s = preset.clone();
+    s.set_units(values.settings.units);
     let landscape = orientation.map(|o| o == Orientation::Landscape);
     if let Some(landscape) = landscape
         && s.width != s.height
@@ -1080,13 +1099,26 @@ mod tests {
         assert_eq!(doc.setup.background, expected.settings.background);
     }
 
+    /// Clicks the control named `name` once the details column has scrolled it into view: at the dialog's open size the
+    /// column shows only its first rows.
+    fn click_shown(panel: &mut Panel, name: &str) {
+        panel.reveal(name);
+        panel.click(name);
+    }
+
+    /// [`click_shown`] for the control of `role` named `name`.
+    fn click_shown_role(panel: &mut Panel, name: &str, role: Role) {
+        panel.access_role(name, role, craft::ui::testing::focus::AccessActionKind::ScrollIntoView);
+        panel.click_role(name, role);
+    }
+
     fn canceled_detail_choice(label: &str) {
         let mut panel = actual_preset_dialog();
         if matches!(label, "Color Mode" | "Raster Effects" | "Preview Mode") {
-            panel.click("Advanced Options");
+            click_shown(&mut panel, "Advanced Options");
         }
         let original = fields(&panel.app());
-        panel.click_role(label, Role::COMBO_BOX);
+        click_shown_role(&mut panel, label, Role::COMBO_BOX);
         panel.key(Key::End, Modifiers::NONE);
         panel.frame();
         assert_eq!(fields(&panel.app()), original, "a proposed choice preserves the preset and its full settings");
@@ -1127,7 +1159,7 @@ mod tests {
     fn canceled_detail_number(label: &str, typed: &str) {
         let mut panel = actual_preset_dialog();
         if matches!(label, "Spacing" | "Columns") {
-            panel.click("More Settings");
+            click_shown(&mut panel, "More Settings");
         }
         let original = fields(&panel.app());
         panel.click(label);
@@ -1139,7 +1171,7 @@ mod tests {
         if matches!(label, "Spacing" | "Columns") {
             assert_eq!(fields(&panel.app()), original, "closing More Settings keeps the selected preset");
             if panel.shows("Columns") {
-                panel.click("More Settings");
+                click_shown(&mut panel, "More Settings");
             }
         } else {
             {
@@ -1185,7 +1217,7 @@ mod tests {
         // Preview Mode's last choice, Overprint, turns on the whole process's Overprint Preview.
         let _view = crate::testing::DefaultProofView::new();
         let mut panel = actual_preset_dialog();
-        panel.click("Advanced Options");
+        click_shown(&mut panel, "Advanced Options");
         for (label, key) in [
             ("Units", "units"),
             ("Background Contents", "backgroundContents"),
@@ -1194,7 +1226,7 @@ mod tests {
             ("Preview Mode", "previewMode"),
         ] {
             let before = fields(&panel.app())[key].clone();
-            panel.click_role(label, Role::COMBO_BOX);
+            click_shown_role(&mut panel, label, Role::COMBO_BOX);
             panel.key(Key::End, Modifiers::NONE);
             panel.key(Key::Enter, Modifiers::NONE);
             assert_ne!(fields(&panel.app())[key], before, "Enter commits {label}");
@@ -1218,14 +1250,15 @@ mod tests {
             set(&panel.app(), "preset", json!("Resolution fixture")).unwrap();
             panel.frame();
             panel.frame();
-            panel.click("Advanced Options");
+            click_shown(&mut panel, "Advanced Options");
+            panel.access_role("Raster Effects", Role::COMBO_BOX, craft::ui::testing::focus::AccessActionKind::ScrollIntoView);
             let shown = format!("{ppi} ppi");
             assert_eq!(panel.value_role("Raster Effects", Role::COMBO_BOX).as_deref(), Some(shown.as_str()), "the closed menu reads {ppi} ppi");
             assert!(panel.painted(&shown).iter().any(|r| r.width() > 0.0), "the closed menu draws {shown}");
             assert_eq!(fields(&panel.app())["rasterEffectsPpi"], json!(ppi));
             let mut want = ppi;
             if pick {
-                panel.click_role("Raster Effects", Role::COMBO_BOX);
+                click_shown_role(&mut panel, "Raster Effects", Role::COMBO_BOX);
                 panel.key(Key::End, Modifiers::NONE);
                 panel.key(Key::Enter, Modifiers::NONE);
                 panel.frame();
@@ -1379,6 +1412,10 @@ mod tests {
             .filter_map(|n| n.bounds())
             .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
             .collect();
+        // The cards' pane scrolls, and a card it cuts off reports only its shown part, shorter than the others: the
+        // cards it shows whole are checked.
+        let whole = cards.iter().map(|card| card.height()).fold(0.0, f32::max);
+        let cards: Vec<_> = cards.into_iter().filter(|card| card.height() >= whole - 1.0).collect();
         assert!(!cards.is_empty(), "a preset card that is not selected");
         let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
         let rects: Vec<_> = shapes.iter().filter_map(|shape| if let egui::Shape::Rect(rect) = shape { Some(rect) } else { None }).collect();
@@ -1470,6 +1507,67 @@ mod tests {
         // Next time it opens on the document just made, named after the next untitled one.
         open(&mut app);
         assert_eq!(fields(&app)["name"], json!("Untitled-2"));
+    }
+
+    /// The New Document key and fields in docs/control-protocol.md.
+    const CONTROL_NEW_DOCUMENT: [&str; 4] = [
+        "opens the `new-document` dialog",
+        "`tab` (the tab shown, such as `recent`)",
+        "Use `ui.click {control: {name: \"Preset Name\", role: \"TextInput\"}}` on the Preset Name field, select its text with \
+         `ui.key {key: \"A\", cmd: true}` and enter the name with `ui.text`",
+        "(there is no `ui.dialog.set` field for the preset name)",
+    ];
+
+    /// New Document answered with the requests docs/control-protocol.md gives, sent through the control channel:
+    /// `tab` and `preset` are fields, the tab, preset-name and saving fields the dialog does not list are refused, and
+    /// the Save Document Preset pane saves a preset under the name typed into Preset Name.
+    #[test]
+    fn the_documented_new_document_fields_are_the_ones_it_takes() {
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_NEW_DOCUMENT);
+        let mut app = app();
+        app.session.prefs.new_doc_presets = vec![DocSettings { name: "Poster".into(), width: 300.0, height: 500.0, ..DocSettings::default() }];
+        open(&mut app);
+        let listed = crate::control::inspect(&app, &ctx(&app))["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("listed");
+        assert_eq!(listed["key"], "new-document", "{listed}");
+        for field in ["category", "presetName", "__saving", "advanced", "bleedLinked"] {
+            assert!(listed["fields"].get(field).is_none(), "{field} is listed: {listed}");
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": "Print"}));
+            assert_eq!(r["ok"], false, "New Document takes {field}: {r}");
+            assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+        }
+        for (field, value) in [("tab", json!("recent")), ("preset", json!("Poster"))] {
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+            assert_eq!(r["ok"], true, "ui.dialog.set {field} {value} is refused: {r}");
+            if field == "tab" {
+                assert_eq!(fields(&app)["tab"], json!("recent"));
+            }
+        }
+        let f = fields(&app);
+        assert_eq!(
+            (&f["preset"], &f["basedOn"], &f["width"], &f["height"]),
+            (&json!("Poster"), &json!("Poster"), &json!(300.0), &json!(500.0)),
+            "{f}"
+        );
+        drop(laid_out(&mut app));
+        crate::dialogs::tests_print::press(&mut app, "Save Document Preset");
+        crate::dialogs::tests_print::press_control(&mut app, json!({"name": "Preset Name", "role": "TextInput"}));
+        let listed = crate::control::inspect(&app, &ctx(&app))["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("listed");
+        for field in ["presetName", "__saving"] {
+            assert!(listed["fields"].get(field).is_none(), "{field} is listed: {listed}");
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": "Print"}));
+            assert_eq!(r["ok"], false, "New Document takes {field}: {r}");
+            assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+        }
+        let before = app.session.prefs.new_doc_presets.len();
+        crate::dialogs::tests_print::call(&mut app, "ui.key", json!({"key": "A", "cmd": true}));
+        crate::dialogs::tests_print::call(&mut app, "ui.text", json!({"text": "Saved Poster"}));
+        crate::dialogs::tests_print::call(&mut app, "ui.key", json!({"key": "Enter"}));
+        assert_eq!(app.session.prefs.new_doc_presets.len(), before + 1);
+        let names: Vec<&str> = app.session.prefs.new_doc_presets.iter().map(|p| p.name.as_str()).collect();
+        let saved =
+            app.session.prefs.new_doc_presets.iter().find(|p| p.name == "Saved Poster").unwrap_or_else(|| panic!("saved as one of {names:?}"));
+        assert_eq!((saved.width, saved.height), (300.0, 500.0));
+        assert!(app.dialogs().unwrap().with(|h| h.is_open::<Hosted>()), "New Document stays open after saving a preset");
     }
 
     /// The four Bleed fields stay inside the dialog in a 1280 by 900 window; in one row, Right ran past the dialog's
@@ -1678,6 +1776,37 @@ mod tests {
         assert!(app.session.prefs.new_doc_presets.iter().find(|p| p.name == "Pixel Letter").expect("saved").align_new_objects_to_pixel_grid);
         create(&mut app);
         assert!(app.session.active().unwrap().doc.setup.align_new_objects_to_pixel_grid);
+    }
+
+    /// A pixel card's Align New Objects to Pixel Grid turns off when its units change to inches, and stays off when the
+    /// card is picked again in those units; the document Create makes takes it (#11134). A built-in pixel card shown in
+    /// inches does not align new objects either; shown in pixels, it does.
+    #[test]
+    fn a_pixel_card_in_chosen_units_does_not_align_new_objects() {
+        const KEY: &str = "alignNewObjectsToPixelGrid";
+        let mut app = app();
+        app.run(
+            "file.newPresets.save",
+            json!({"name": "Screen", "width": 800, "height": 600, "units": "Pixels", "alignNewObjectsToPixelGrid": true}),
+        )
+        .unwrap();
+        open(&mut app);
+        set(&app, "preset", json!("Screen")).unwrap();
+        assert_eq!(fields(&app)[KEY], json!(true));
+        set(&app, "units", json!("Inches")).unwrap();
+        assert_eq!(fields(&app)[KEY], json!(false), "changing the units from pixels");
+        set(&app, "preset", json!("Screen")).unwrap();
+        assert_eq!(fields(&app)[KEY], json!(false), "picking the pixel card in the chosen units");
+        create(&mut app);
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!((doc.units, doc.setup.align_new_objects_to_pixel_grid), (Unit::Inches, false));
+        // A built-in pixel card shows in the units chosen.
+        let web = newdoc::find(&app.session, "Web 1920×1080").unwrap();
+        let aligns = |units| {
+            let values = VcNewDocument::of(DocSettings { units, ..DocSettings::default() });
+            built_in_card(&web, &values, None).settings.settings.align_new_objects_to_pixel_grid
+        };
+        assert_eq!((aligns(Unit::Pixels), aligns(Unit::Inches)), (true, false));
     }
 
     /// With Preferences › Units › General in millimeters, New Document opens on the most recent
@@ -1936,11 +2065,15 @@ mod tests {
             assert!(label.y1 <= field.y0 + 0.5, "the {name} label {label:?} stands above its field {field:?}");
             assert!((label.x0 - field.x0).abs() <= 1.0, "the {name} label {label:?} starts at its field's left edge {field:?}");
         }
-        // The four Bleed fields share one row, and the link button follows the last of them.
+        // The details column the dialog opens with is narrow: Top and Bottom share a row above Left and Right, and the
+        // link button follows Right.
         let sides = ["Top", "Bottom", "Left", "Right"].map(|side| node(&nodes, side, Role::SpinButton));
-        assert!(sides.windows(2).all(|w| w[0].y0 == w[1].y0 && w[0].x1 <= w[1].x0), "one row, in order: {sides:?}");
+        for pair in [[sides[0], sides[1]], [sides[2], sides[3]]] {
+            assert!(pair[0].y0 == pair[1].y0 && pair[0].x1 <= pair[1].x0, "two sides to a row, in order: {sides:?}");
+        }
+        assert!(sides[1].y1 <= sides[2].y0, "Left and Right stand under Top and Bottom: {sides:?}");
         let link = node(&nodes, "Make all settings the same", Role::Button);
-        assert!(sides[3].x1 <= link.x0, "the link button {link:?} ends the Bleed row {sides:?}");
+        assert!(sides[3].x1 <= link.x0 && link.y0 < sides[3].y1 && sides[3].y0 < link.y1, "the link button {link:?} follows Right {sides:?}");
     }
 
     /// A chip follows Background Contents in its row: No Color while the list says Transparent, white once it says
@@ -1995,9 +2128,9 @@ mod tests {
         assert_eq!(fields(&panel.app())["bleed"], json!([1.0, 1.0, 1.0, 1.0]), "linking sets every side to Top");
     }
 
-    /// At 1280 by 900 the preset cards stand four to a row, with the details column beside them.
+    /// At the size the dialog opens at the preset cards stand three to a row, with the details column beside them.
     #[test]
-    fn new_document_presets_show_four_columns_at_the_default_size() {
+    fn new_document_presets_show_three_columns_at_the_default_size() {
         use egui::accesskit::Role;
         let nodes = dialog_nodes(1280.0, 900.0);
         let list = node(&nodes, "Blank Document Presets", Role::ListBox);
@@ -2005,7 +2138,7 @@ mod tests {
         let cards: Vec<_> = nodes.iter().filter(|(r, _, b)| *r == Role::ListItem && inside(b)).map(|(_, _, b)| *b).collect();
         let first = cards.iter().map(|b| b.y0).fold(f64::INFINITY, f64::min);
         let row = cards.iter().filter(|b| (b.y0 - first).abs() < 0.5).count();
-        assert_eq!(row, 4, "four cards to the first row: {cards:?}");
+        assert_eq!(row, 3, "three cards to the first row: {cards:?}");
         let details = node(&nodes, "Width", Role::SpinButton);
         assert!(cards.iter().all(|b| b.x1 < details.x0), "the cards stay left of the details column");
     }

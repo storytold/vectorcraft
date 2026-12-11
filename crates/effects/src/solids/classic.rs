@@ -3,10 +3,10 @@
 //! color. Rotate (Classic): the plane Rotate turns, drawn with the No Shading and Diffuse surfaces.
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node};
-use vectorcraft_geom::Rect;
 use vectorcraft_three_d::{Bevel, ClassicShading, ClassicSurface, Extrude, Facet, Light};
 
 use super::graphics::map_art::{self, MapArt, MapBudget, SolidLayout};
@@ -343,7 +343,7 @@ pub(crate) fn surface(
     group.blend = blend;
     if let Some(mask) = mask {
         let bounds = group.visual_bounds().unwrap_or(Rect::ZERO).inflate(1.0, 1.0);
-        let coverage = Node::path(n.id, vectorcraft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
+        let coverage = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
         group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(coverage, true)));
     }
     (group, invisible, dropped)

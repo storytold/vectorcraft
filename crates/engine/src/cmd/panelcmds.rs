@@ -1,9 +1,9 @@
 //! Commands the panels need beyond the core set: artboard reorder, duplicate, copy and cut, and the advanced
 //! Character/Paragraph attributes.
 
+use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Composer, JustificationOptions, NodeKind, Scaling, SingleWordJustify, TextRun};
-use vectorcraft_geom::{Rect, Vec2};
 
 use super::{Affine, CommandSpec, NodeId, Result, Session, bad, bool_or, check_switches, cmd, has_doc, index, ok, switch_or};
 use crate::{Clipboard, EngineError};
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut Artboard",
             [],
             None,
-            "{index? | indices?, selectedArtboards?, art?, lockedAndHidden?} put the artboards and the art fully inside each on the clipboard (leaving oversized or overhanging art on the canvas and off the clipboard), then delete the artboards and that art in one undo step (one artboard is always left: the cut fails when it names every artboard, a locked one, or the one an open Create Font Sheet dialog uses; art also on another locked artboard stays, and is left off the clipboard, unless lockedAndHidden). With art, screen print marks go with their recorded owner artboard even outside its bounds, subject to lockedAndHidden; edit.cut runs this while the Artboard tool is chosen → {copied: objects}",
+            "{index? | indices?, selectedArtboards?, art?, lockedAndHidden?} put the artboards and the art on each (as artboard.copy takes it) on the clipboard, then delete the artboards and that art in one undo step (one artboard is always left: the cut fails when it names every artboard, a locked one, or the one an open Create Font Sheet dialog uses; art also on another locked artboard stays, and is left off the clipboard, unless lockedAndHidden). With art, screen print marks go with their recorded owner artboard even outside its bounds, subject to lockedAndHidden; edit.cut runs this while the Artboard tool is chosen → {copied: objects}",
             has_doc,
             |s, p| {
                 boards_and_art_noted(s, p, "artboard.cut")?;
@@ -289,10 +289,10 @@ pub(crate) fn locked_and_hidden(s: &mut Session, p: &Value, art: bool, cmd: &str
     Ok(all)
 }
 
-/// The art that goes with artboard `i` when `art`: when copying, the art on the artboard (fully
-/// inside, within its bleed or centered/overlapping on it, #4479); with `moving` (a move or a cut),
-/// the objects fully inside it (locked and hidden ones only when `all`), in paint order. With
-/// `moving`, the art also on another locked artboard stays unless `all`
+/// The art that goes with artboard `i` when `art`: the art on the artboard (fully inside, within
+/// its bleed, or overlapping it and owned by it, #4479; locked and hidden ones only when `all`),
+/// in paint order ([`vectorcraft_doc::Document::art_with_artboard`]). With `moving` (a move or a
+/// cut), the art also on another locked artboard stays unless `all`
 /// ([`vectorcraft_doc::Document::art_moving_with`]); a copy takes it.
 pub(crate) fn artboard_art(s: &Session, i: usize, art: bool, all: bool, moving: bool) -> Result<Vec<NodeId>> {
     let d = &s.doc()?.doc;
@@ -301,7 +301,7 @@ pub(crate) fn artboard_art(s: &Session, i: usize, art: bool, all: bool, moving: 
     }
     Ok(match (art, moving) {
         (false, _) => vec![],
-        (true, false) => d.art_for_artboard_copy(i, all),
+        (true, false) => d.art_with_artboard(i, all),
         (true, true) => d.art_moving_with(i, all),
     })
 }

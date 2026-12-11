@@ -31,8 +31,8 @@ mod video;
 
 use std::f64::consts::{PI, TAU};
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::Value;
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::util::{flag, num, text};
 

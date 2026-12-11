@@ -5,7 +5,7 @@
 //! print is drawn without seams under perspective. With perspective, each panel is cut at a near
 //! plane in front of the eye before it is projected.
 
-use vectorcraft_geom::{Point, Rect};
+use craft_geom::{Point, Rect};
 
 use super::pose::{Folded, polygon};
 use super::{Blank, Panel};

@@ -34,9 +34,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use craft_geom::Point;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{CharStyle, Shared, TextObject, TextStyleDef};
-use vectorcraft_geom::Point;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref};
 
 use super::{

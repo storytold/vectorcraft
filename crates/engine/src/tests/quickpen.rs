@@ -1,8 +1,8 @@
 //! The Quick Pen tool driven through the session, and `path.quickPen`.
 
+use craft_geom::{PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{PathData, Point, SubPath};
 use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind, ToolKey};
 
 use crate::tooling::ViewInfo;
@@ -168,12 +168,12 @@ fn an_alt_tap_during_a_drag_switches_the_piece_and_drawing_goes_on() {
     let v = view();
     s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 300.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 210.0, 310.0), v).unwrap();
-    assert_eq!(only_path(&s).anchors.get(joint).unwrap().kind, vectorcraft_geom::AnchorKind::Smooth);
+    assert_eq!(only_path(&s).anchors.get(joint).unwrap().kind, craft_geom::AnchorKind::Smooth);
     key(&mut s, ToolKey::AltTap);
     s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 300.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 300.0), v).unwrap();
     assert_eq!(s.tool_options()["action"], "sharpArc");
-    assert_eq!(only_path(&s).anchors.get(joint).unwrap().kind, vectorcraft_geom::AnchorKind::Corner);
+    assert_eq!(only_path(&s).anchors.get(joint).unwrap().kind, craft_geom::AnchorKind::Corner);
     click(&mut s, 100.0, 300.0);
     assert_eq!(only_path(&s).anchors.last().unwrap().p, pt(100.0, 300.0), "the same path");
 }
@@ -1400,7 +1400,7 @@ fn shift_click(s: &mut Session, x: f64, y: f64) {
 /// Is segment `i` of `sp` a circular arc: do its points a quarter and three quarters along lie on
 /// the circle through its ends and its middle?
 fn segment_is_circular(sp: &SubPath, i: usize) -> bool {
-    use vectorcraft_geom::ParamCurve;
+    use craft_geom::ParamCurve;
     let seg = sp.segment(i);
     let (a, b, c) = (seg.eval(0.0), seg.eval(0.5), seg.eval(1.0));
     let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));

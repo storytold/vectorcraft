@@ -2,9 +2,9 @@
 //! into their dashes, and a gradient hatch's colors and placement. Both work in the hatch's own
 //! plane (its object coordinate system), where the boundary and the pattern lines are given.
 
+use craft_geom::{Affine, Point, Vec2};
 use kurbo::{BezPath, PathEl};
 use vectorcraft_color::{GradientGeom, GradientKind};
-use vectorcraft_geom::{Affine, Point, Vec2};
 
 use craft_dxf::model::{self, PatternLine};
 

@@ -615,7 +615,7 @@ fn a_dropped_file_of_each_library_kind_opens_in_its_destination() {
         "a.jsxinc",
         "a.jsxbin",
     ] {
-        for spot in [DropSpot::Unknown, DropSpot::Elsewhere, DropSpot::Canvas(vectorcraft_geom::Point::new(1.0, 1.0))] {
+        for spot in [DropSpot::Unknown, DropSpot::Elsewhere, DropSpot::Canvas(craft_geom::Point::new(1.0, 1.0))] {
             assert_eq!(app.drop_target(name, spot, true), DropTarget::Open, "{name}");
         }
     }
@@ -901,7 +901,7 @@ fn the_place_dialog_lists_the_files_and_loads_the_cursor_with_several() {
 fn one_file_places_centred_in_the_view_and_replace_swaps_the_selection() {
     let mut app = app();
     let ctx = window(&app);
-    app.view_mut().unwrap().center = vectorcraft_geom::Point::new(120.0, 80.0);
+    app.view_mut().unwrap().center = craft_geom::Point::new(120.0, 80.0);
     let dir = Folder::new("ui-place-replace");
     place_picked(&mut app, &ctx, &dir.file("one.png", &png(300, 150, 300.0)));
     assert!(flag(&app, "link") && !flag(&app, "__replace"), "Link on; Replace needs one selected object");
@@ -909,7 +909,7 @@ fn one_file_places_centred_in_the_view_and_replace_swaps_the_selection() {
     answer(&mut app, &[]);
     assert!(dialog_kind(&app).is_none());
     let first = selected_image(&app);
-    assert_eq!(first.geometric_bounds().unwrap().center(), vectorcraft_geom::Point::new(120.0, 80.0), "centred in the view");
+    assert_eq!(first.geometric_bounds().unwrap().center(), craft_geom::Point::new(120.0, 80.0), "centred in the view");
     // With one object selected, Replace applies.
     place_picked(&mut app, &ctx, &dir.file("two.png", &png(40, 40, 144.0)));
     assert!(flag(&app, "__replace"));
@@ -1433,8 +1433,34 @@ fn browser_place_same_named_pdfs_keep_each_click_at_full_size() {
         answer(&mut app, &[("page", json!(2))]);
         let st = app.session.active().unwrap();
         let bounds = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();
-        assert_eq!((bounds.width().round(), bounds.center()), (width, vectorcraft_geom::Point::new(center, 60.0)));
+        assert_eq!((bounds.width().round(), bounds.center()), (width, craft_geom::Point::new(center, 60.0)));
     }
+}
+
+/// A browser HP-GL cursor click keeps native size with import options turned off.
+#[test]
+fn browser_place_hpgl_click_keeps_native_size_without_import_options() {
+    let mut app = app();
+    let ctx = window(&app);
+    let picker = scripted(&mut app);
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    app.run("file.place", json!({})).unwrap();
+    // Two files load the cursor (one file is placed at once).
+    picker.answer_contents(&[("pages.plt", pages.as_bytes()), ("line.plt", b"IN;SP1;PA0,0;PD1016,0;PU;")]);
+    poll(&mut app, &ctx);
+    answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
+    assert_eq!(app.session.tool_options()["count"], 2);
+    click(&mut app);
+    let st = app.session.active().unwrap();
+    let group = st.doc.node(st.selection.objects[0]).unwrap();
+    let children = group.children().unwrap();
+    assert_eq!(children.len(), 25);
+    for child in children {
+        let b = child.visual_bounds().unwrap();
+        assert!((b.width() - 708_661.0).abs() < 2.0, "{b:?}");
+        assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD));
+    }
+    assert!(app.ui.status.contains("don't fit on the canvas"), "{}", app.ui.status);
 }
 
 /// A deliberate drag keeps its box even when it equals that source's queued dimensions.
@@ -1454,7 +1480,7 @@ fn browser_place_same_named_pdfs_keep_an_exact_size_drag_box() {
     answer(&mut app, &[("page", json!(2))]);
     let st = app.session.active().unwrap();
     let bounds = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();
-    assert_eq!((bounds.width().round(), bounds.center()), (100.0, vectorcraft_geom::Point::new(60.0, 60.0)));
+    assert_eq!((bounds.width().round(), bounds.center()), (100.0, craft_geom::Point::new(60.0, 60.0)));
 }
 
 /// A locked PDF must not make a same-named unlocked PDF discard its deliberate drag size.
@@ -1597,7 +1623,7 @@ fn the_place_cursors_files_ask_for_their_import_options_when_show_import_options
     answer(&mut app, &[("page", json!(2))]);
     let st = app.session.active().unwrap();
     let b = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();
-    assert_eq!((b.width().round(), b.center()), (300.0, vectorcraft_geom::Point::new(60.0, 60.0)));
+    assert_eq!((b.width().round(), b.center()), (300.0, craft_geom::Point::new(60.0, 60.0)));
     app.run("file.place", json!({"paths": [two, a]})).unwrap();
     answer(&mut app, &[("link", json!(false))]);
     cursor_gesture(&mut app, vectorcraft_tools::Mods::default(), (60.0, 60.0));
@@ -1691,7 +1717,7 @@ fn an_encrypted_pdf_in_the_place_cursor_asks_for_its_password_when_clicked() {
     let pages = two_pages();
     let locked = dir.file("locked.pdf", &pdf(&pages, Some("pw")));
     // The click gives the box of the size the cursor holds it at, a letter page.
-    let center = vectorcraft_geom::Point::new(316.0, 406.0);
+    let center = craft_geom::Point::new(316.0, 406.0);
     let placed = |app: &VectorcraftApp| {
         let st = app.session.active().unwrap();
         let b = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();

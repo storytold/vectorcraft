@@ -14,9 +14,9 @@ use craft::ui::canvas::{CanvasSpace, SplitAt, SplitLayout, SplitViews};
 use craft::ui::contract::{Bind, ShowContainer as _};
 use craft::ui::primitives::textures::{LoadedPicture, Priority, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::runtime::env::Env;
+use craft_geom::{Affine, Point};
 use egui::Ui;
 use serde_json::json;
-use vectorcraft_geom::{Affine, Point};
 
 use super::BodyKind;
 use super::raster::{
