@@ -68,12 +68,16 @@ mod single_instance;
 mod system_fonts;
 mod tablet;
 mod window_frame;
+#[cfg(any(windows, test))]
 mod windows_alt_codes;
 #[cfg(windows)]
 mod windows_cores;
 #[cfg(windows)]
 mod windows_display_size;
+#[cfg(any(windows, test))]
+mod windows_input;
 mod windows_stylus;
+#[cfg(any(windows, test))]
 mod windows_symbol_chars;
 mod windows_wintab;
 mod xwayland;
@@ -823,28 +827,25 @@ fn main() -> std::process::ExitCode {
     // With Windows Ink, winit reports a pen as a touch and drops its barrel button and which end
     // is down; the message hook notes each pointer contact and whether it starts with the barrel
     // button held, and writes the pen's end into the pen feed (`windows_stylus`). It also notes the
-    // keypad digits of Alt + keypad codes (`windows_alt_codes`).
+    // keypad digits of Alt + keypad codes and the symbol-font input for each window.
     #[cfg(windows)]
     let options = {
         use winit::platform::windows::EventLoopBuilderExtWindows as _;
         let mut options = options;
         options.event_loop_builder = Some(Box::new(|builder| {
             builder.with_msg_hook(|msg| {
-                // Alt + keypad codes (#5108); neither hook consumes a message.
-                windows_alt_codes::msg_hook(msg);
+                // Both hooks observe the message before winit dispatches it.
+                windows_input::msg_hook(msg);
                 windows_stylus::msg_hook(msg)
             });
         }));
+        options.viewport_hooks = Some(Arc::new(windows_input::Hooks));
         options
     };
     // Quitting takes the X11 windows of floating panels and documents off screen with the main
     // window, so eframe's windows are recorded as it makes and drops them (`quit_windows`).
     #[cfg(target_os = "linux")]
     let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(quit_windows::Hooks)), ..options };
-    // Floating panels and dialogs that draw their own title bar stay borderless on Windows, as the
-    // main window does (`window_frame`, #10797).
-    #[cfg(all(windows, feature = "wgpu"))]
-    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(window_frame::Hooks)), ..options };
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
