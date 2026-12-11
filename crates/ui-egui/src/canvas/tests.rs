@@ -349,6 +349,60 @@ fn the_bounding_box_handles_follow_the_anchor_display_size() {
     assert!(default < large, "Size 7 draws a bigger handle than Size 3: {large} against {default}");
 }
 
+/// A press just inside the outer corner of the drawn bottom-right handle at Selection & Anchor Display › Size 7, where
+/// the handle is drawn bigger than at the default Size, takes the handle: the drag scales the rectangle instead of
+/// turning it.
+#[test]
+fn a_press_on_the_rim_of_a_large_bounding_box_handle_scales() {
+    let mut app = drag_app();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "anchorSize", "value": 7})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let corner = app.canvas_view().unwrap().to_screen(Point::new(210.0, 140.0));
+    let (shapes, mut delta) = frame_output(&mut app, &ctx);
+    delta.clear();
+    let handle = shapes
+        .iter()
+        .map(Shape::visual_bounding_rect)
+        .filter(|r| r.is_finite() && r.center().distance(corner) < 1.0 && (r.width() - r.height()).abs() < 0.5)
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap_or_else(|| panic!("a handle is drawn at the box's bottom-right corner, {corner:?}"));
+    let rim = handle.max - vec2(0.5, 0.5);
+    assert!(rim.distance(corner) > 5.0 * std::f32::consts::SQRT_2, "the rim is past the default reach: {rim:?} from {corner:?}");
+    let bounds = |app: &VectorcraftApp| app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap();
+    let before = bounds(&app);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rim)]);
+    frame(&mut app, &ctx, vec![press(rim, true)]);
+    for i in 1..=4 {
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rim + vec2(10.0, 0.0) * i as f32)]);
+    }
+    frame(&mut app, &ctx, vec![press(rim + vec2(40.0, 0.0), false)]);
+    let after = bounds(&app);
+    assert!(after.width() > before.width() + 20.0, "the drag widens the rectangle: {before:?} to {after:?}");
+    // A scale from the bottom-right handle keeps the opposite corner in place; a turn about the centre moves it.
+    assert!((after.x0 - before.x0).abs() < 1e-6 && (after.y0 - before.y0).abs() < 1e-6, "the top-left corner stays: {before:?} to {after:?}");
+}
+
+/// The tools take the bounding box's handles at the side the canvas draws them: from the theme's handle size the last
+/// canvas pass read, grown by Selection & Anchor Display › Size.
+#[test]
+fn the_tools_take_the_box_handles_at_the_side_the_canvas_draws() {
+    let mut app = drag_app();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.canvas.theme_handle_side.is_some(), "the canvas pass reads the theme's handle size");
+    app.canvas.theme_handle_side = Some(10.0);
+    app.session.execute("prefs.set", &json!({"key": "anchorSize", "value": 6})).unwrap();
+    let drawn = super::selection::box_handle_side(&app.session.prefs, 10.0);
+    let info = app.view_info();
+    let taken = app.session.with_tool_context(info, |cx| cx.box_handle_side());
+    assert!((taken - f64::from(drawn)).abs() < 1e-6, "the tools take {taken}, the canvas draws {drawn}");
+    assert!(drawn > super::selection::box_handle_side(&app.session.prefs, 8.0), "a bigger theme handle draws bigger: {drawn}");
+}
+
 /// Drags a selected rectangle with the Selection tool in six frames and checks each frame that moved it: a mark at
 /// its corner after the frame's event, none at its corner before.
 fn selection_drag_marks_follow(mut app: VectorcraftApp) {

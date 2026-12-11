@@ -215,6 +215,7 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     let layers = move || bounds;
     let host_caps_lock = craft::ui::runtime::lock_keys::caps_lock(ui.ctx());
     app.follow_caps_lock(host_caps_lock);
+    app.canvas.theme_handle_side = Some(Env::of(ui).tokens.tokens().size.handle.md);
     // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
     // cursors the tools are told about.
     let precise = app.precise_cursors() != host_caps_lock;

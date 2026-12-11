@@ -1699,6 +1699,39 @@ fn the_place_cursors_files_ask_for_their_import_options_when_show_import_options
     assert_eq!(dialog_kind(&app), None);
 }
 
+/// A PDF the place cursor places embedded without asking takes the PDF Text preference.
+#[test]
+fn the_place_cursors_embedded_pdf_takes_the_pdf_text_preference() {
+    use vectorcraft_testkit::pdf::{first_extra, pdf_with};
+    let mut app = app();
+    let dir = Folder::new("ui-place-cursor-pdf-text");
+    let font = format!("/Font << /F1 {} 0 R >>", first_extra(1));
+    let page = PdfPage { resources: font, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET") };
+    let one = dir.file("one.pdf", &pdf_with(&[page], &["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"], None));
+    let a = dir.file("a.png", &png(10, 10, 72.0));
+    // (type objects, paths and compound paths)
+    let count = |app: &VectorcraftApp| {
+        let (mut types, mut paths) = (0, 0);
+        app.session.active().unwrap().doc.walk(|node| {
+            types += usize::from(matches!(node.kind, NodeKind::Text(_)));
+            paths += usize::from(matches!(node.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        });
+        (types, paths)
+    };
+    for (pref, want) in [("outlines", 0), ("text", 1)] {
+        let before = count(&app);
+        app.run("prefs.set", json!({"key": "pdfTextAs", "value": pref})).unwrap();
+        app.run("file.place.queue", json!({"paths": [a, one]})).unwrap();
+        crate::place::place_from_cursor(&mut app, &json!({"path": one, "link": false, "rect": [10, 10, 110, 110]}));
+        assert_eq!(dialog_kind(&app), None, "{pref}");
+        let (types, paths) = count(&app);
+        assert_eq!(types, want, "{pref}");
+        if want == 0 {
+            assert!(paths > before.1, "outlines: the glyphs are placed as paths");
+        }
+    }
+}
+
 /// A Shift-click of the place cursor asks for the current file's import options however the
 /// cursor was loaded; a file without import options, and a Shift-drag, place as before.
 #[test]
