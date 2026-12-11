@@ -138,7 +138,8 @@ pub(crate) fn queue(app: &mut VectorcraftApp, files: impl IntoIterator<Item = (S
 /// ([`crate::plugin_runs::checks_started`]), and no dialog asks anything ([`may_switch`]). A
 /// question an open asks (Import PDF, an importer's options, missing fonts, a plug-in's approval)
 /// is answered or canceled before the next file opens, since a second question of the same kind
-/// would replace it. A failure is reported for its own file, and the rest still open.
+/// would replace it. A closed question holds the queue until its answer is consumed. A failure
+/// is reported for its own file, and the rest still open.
 pub(crate) fn open_queued(app: &mut VectorcraftApp) {
     while !app.opening.queued.is_empty()
         && app.opening.pending.is_empty()
@@ -329,9 +330,11 @@ fn track(
 
 /// May the active document change now ([`poll`])?
 pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
-    // Profile questions and text options can wait behind progress. A closed profile question
-    // can also have an answer the dialog pump has not consumed. These still belong to the current file.
+    // Deferred questions and unconsumed answers still belong to the current file, even when
+    // no dialog is visibly asking.
     if app.asking_dialog_open()
+        || app.plugin_dialog.is_some()
+        || app.pending_plugin_install.is_some()
         || app.pending_profile_open.is_some()
         || !app.queued_profile_opens.is_empty()
         || !app.ui.text_opens.is_empty()

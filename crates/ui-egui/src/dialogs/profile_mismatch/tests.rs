@@ -293,7 +293,10 @@ fn files_picked_together_wait_for_deferred_profile_questions(app: &mut Vectorcra
             let paths = [format!("/art/deferred-{outcome}.vectorcraft"), "/art/bad.vectorcraft".into(), "/art/next.pdf".into()];
             crate::opening::queue(app, paths.map(|p| (p, None)));
             crate::opening::start(app, "/art/independent.vectorcraft", file(None));
-            app.opening.pending[0].started -= 2.0 * crate::export_progress::DELAY;
+            // Both reads can show progress, so the delay cannot hide the independent one.
+            for pending in &mut app.opening.pending {
+                pending.started -= 2.0 * crate::export_progress::DELAY;
+            }
             let ctx = app.ui_ctx.clone().unwrap();
             for _ in 0..2 {
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::export_progress::show(app, ui));
@@ -574,6 +577,33 @@ fn a_paste_question_about_both_models_has_a_choice_for_each() {
     );
 }
 
+/// A lost graphics context cancels only the question it showed. A deferred question still opens
+/// on the replacement host and can be answered there.
+fn a_replaced_context_releases_profile_questions(tagged: &[u8]) {
+    for closed in [false, true] {
+        let mut app = app();
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::io::open_bytes(&mut app, "lost.vectorcraft", tagged, None).unwrap();
+        crate::io::open_bytes(&mut app, "next.vectorcraft", tagged, None).unwrap();
+        let before = app.session.documents().len();
+        if closed {
+            let id = open_id::<ProfileMismatchDialog>(&app);
+            host(&app, |h| assert!(h.cancel_by_id(&ctx, id)));
+        }
+        app.adopt_context(&ctx);
+        assert!(app.pending_profile_open.is_some(), "same-context adoption keeps the unsettled question");
+        let fresh = crate::testing::ui_context();
+        app.adopt_context(&fresh);
+        assert!(app.pending_profile_open.is_none(), "the lost host's question must not hold later files");
+        pump(&mut app);
+        assert!(app.queued_profile_opens.is_empty(), "the deferred question moved to the replacement host");
+        let id = open_id::<ProfileMismatchDialog>(&app);
+        answer_ok(&mut app, id);
+        assert_eq!(app.session.documents().len(), before + 1, "only the deferred file opens");
+        assert!(app.pending_profile_open.is_none());
+    }
+}
+
 /// With Color Settings' Ask boxes on, File › Open asks about a document whose profile is not the
 /// working space, or that has none, and opens it as chosen; Cancel doesn't open it, and a profile the
 /// list doesn't offer is refused with the question still open. Paste, and a drag from another
@@ -634,6 +664,7 @@ fn opening_and_pasting_ask_about_profiles() {
     a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(&mut app, &tagged);
     files_picked_together_keep_background_visibility_through_profile_confirmation(&mut app, &tagged);
     files_picked_together_wait_for_deferred_profile_questions(&mut app, &tagged);
+    a_replaced_context_releases_profile_questions(&tagged);
 
     // Missing Profiles: Ask When Opening, and a profile the list doesn't offer.
     app.run("edit.colorSettings", json!({"askMismatchOpen": false, "askMissingOpen": true, "rgbPolicy": "preserveEmbedded"})).unwrap();

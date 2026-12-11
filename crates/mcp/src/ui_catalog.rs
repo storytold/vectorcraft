@@ -1763,7 +1763,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelOpen",
         "Cancel Opening",
         "",
-        "{} stop opening every file being read in the background and every DWG drawing being converted (its progress window's Cancel): the files don't open and the drawings don't open or place → {cancelled: n}",
+        "{} stop opening every file being read in the background and every DWG drawing being converted (its progress window's Cancel): the files don't open and the drawings don't open or place; files waiting in the same picker batch are discarded too → {cancelled: n}",
     ),
     (
         "file.openInBackground",
