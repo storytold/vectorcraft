@@ -1006,6 +1006,7 @@ fn a_file_whose_pdf_part_cant_be_read_opens_from_its_editing_data() {
         assert_eq!(r["format"], json!(&name[4..]), "{name}: {r}");
         assert_eq!(r["warnings"], json!([unread_pdf_part(&e)]), "{name}: {r}");
         check_sample(&s);
+        assert!(!s.active().unwrap().opened_from_pdf_content, "{name}: read from its editing data");
         assert!(load(name, &file).unwrap().editing_data, "{name}");
         for p in [json!({"pages": "1"}), json!({"layers": false})] {
             assert_eq!(open(&mut s, name, &file, p.clone()).unwrap_err().to_string(), e, "{name}: {p}");
