@@ -573,6 +573,41 @@ fn mixed_freeform_points_store_through_the_documents_own_profiles() {
     assert!(working.iter().zip([gc, gm, gy, gk]).any(|(a, b)| (a - b).abs() > 1e-3), "the working profiles separate green differently");
 }
 
+/// A linear gradient from cyan to an RGB green, sampled for a CMYK document whose assigned RGB
+/// profile is not the working one, separates the green stop through the document's own profiles
+/// and mixes the inks.
+#[test]
+fn mixed_gradient_stops_separate_through_the_documents_own_profiles() {
+    if !super::in_own_process("tests::colormgmt::mixed_gradient_stops_separate_through_the_documents_own_profiles") {
+        return;
+    }
+    use craft_geom::{Point, Rect};
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
+    let (cyan, green) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(0.2, 0.6, 0.3));
+    let g = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, green)]));
+    let bounds = Rect::new(0.0, 0.0, 20.0, 10.0);
+    let d = &s.doc().unwrap().doc;
+    let own = cmd::colormgmt::doc_cms(d);
+    let ink = |cms: &cms::Cms| cms.to_cmyk(&green, cms.settings().intent);
+    let (theirs, working) = (ink(&own), ink(&cms::working()));
+    assert!(theirs.iter().zip(working).any(|(a, b)| (a - b).abs() > 0.01), "the assigned profile separates green differently");
+    // Another session's document puts the working spaces in place as the active settings.
+    Session::new().execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let sample = cmd::expand::gradient_sampler(&g, bounds, d);
+    let inks = |p: Point| match sample(p).0 {
+        Color::Cmyk { c, m, y, k } => [c, m, y, k],
+        c => panic!("CMYK expected: {c:?}"),
+    };
+    let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+    assert!(close(inks(Point::new(20.0, 5.0)), theirs), "the green stop: {:?} vs {theirs:?}", inks(Point::new(20.0, 5.0)));
+    let half: [f32; 4] = std::array::from_fn(|i| ([1.0, 0.0, 0.0, 0.0][i] + theirs[i]) / 2.0);
+    assert!(close(inks(Point::new(10.0, 5.0)), half), "halfway, half of each stop's inks: {:?} vs {half:?}", inks(Point::new(10.0, 5.0)));
+}
+
 #[test]
 fn proof_colors_simulate_press_on_screen() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());

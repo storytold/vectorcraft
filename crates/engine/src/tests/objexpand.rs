@@ -1958,6 +1958,97 @@ fn a_freeform_gradient_expands_with_the_inks_of_its_points() {
     }
 }
 
+/// A CMYK document with a selected rectangle filled with a linear gradient through `stops`, RGB
+/// stops kept as RGB.
+fn cmyk_gradient(stops: Value) -> (Session, NodeId) {
+    let mut s = cmyk_session();
+    let id = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 140, "height": 120}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}, "keepModel": true}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    (s, NodeId(id))
+}
+
+fn cyan_to_rgb_red() -> Value {
+    json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": "#ff0000"}])
+}
+
+#[test]
+fn a_gradient_with_rgb_stops_expands_as_its_inks_draw_in_a_cmyk_document() {
+    let (mut s, _) = cmyk_gradient(cyan_to_rgb_red());
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    for strip in strips {
+        inks(fill_color(strip));
+    }
+}
+
+#[test]
+fn a_cyan_to_gray_gradient_expands_to_a_mesh_as_its_inks_draw_in_a_cmyk_document() {
+    let stops = json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"gray": 0.6}}]);
+    let (mut s, _) = cmyk_gradient(stops);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 1.5, "the mesh draws as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, content) = clip_parts(&g);
+    let NodeKind::Mesh(m) = &content[0].kind else { panic!("a mesh: {:?}", content[0].kind) };
+    for p in &m.points {
+        let [_, m, y, _] = inks(p.color);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "cyan and black ink only: {:?}", p.color);
+    }
+}
+
+#[test]
+fn create_gradient_mesh_takes_a_mixed_gradient_as_its_inks_draw_in_a_cmyk_document() {
+    let (mut s, id) = cmyk_gradient(cyan_to_rgb_red());
+    let before = render(&s);
+    run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 16}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 1.5, "the mesh draws as the gradient did: {diff}");
+    let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!("a mesh: {:?}", node(&s, id).kind) };
+    for p in &m.points {
+        inks(p.color);
+    }
+}
+
+#[test]
+fn a_hue_gradient_of_cmyk_stops_expands_to_inks_in_a_cmyk_document() {
+    let mut s = cmyk_session();
+    let stops = json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 1, "y": 0, "k": 0}}]);
+    gradient_rect(&mut s, Rect::new(20.0, 20.0, 160.0, 140.0), json!({"kind": "linear", "method": "hue-clockwise", "stops": stops}), false);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    assert_eq!(strips.len(), 255);
+    for strip in strips {
+        inks(fill_color(strip));
+    }
+}
+
+/// In an RGB document the canvas mixes the stops' display colors, and the strips are those mixes,
+/// in display RGB.
+#[test]
+fn a_gradient_with_rgb_stops_expands_to_display_mixes_in_an_rgb_document() {
+    let mut s = session();
+    gradient_rect(&mut s, Rect::new(20.0, 20.0, 160.0, 140.0), json!({"kind": "linear", "stops": cyan_to_rgb_red()}), false);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    assert_eq!(strips.len(), 255);
+    assert!(strips.iter().all(|n| matches!(fill_color(n), Color::Rgb { .. })), "mixed in display RGB");
+}
+
 #[test]
 fn fill_off_leaves_the_fill_live_and_stroke_off_keeps_the_stroke() {
     // Fill unchecked: the stroke is outlined, the gradient fill stays a gradient.

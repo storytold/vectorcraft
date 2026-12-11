@@ -9,6 +9,57 @@ fn sample_endpoints_and_mid() {
     assert!((mid - 0.5).abs() < 1e-5);
 }
 
+/// Stops that already mix as inks stay as they are; others become their curve's stops, separated
+/// into inks, mixed linearly in them, with the opacities kept.
+#[test]
+fn in_inks_separates_stops_that_do_not_mix_as_inks() {
+    let sep = |c: &Color| c.to_cmyk();
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let two = |a: Color, b: Color| Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+    assert!(two(cyan, Color::cmyk(0.0, 1.0, 0.0, 0.0)).in_inks(sep).is_none(), "CMYK stops");
+    assert!(two(Color::gray(0.2), Color::gray(0.8)).in_inks(sep).is_none(), "gray stops");
+    assert!(Gradient::new(GradientKind::Linear, vec![]).in_inks(sep).is_none(), "no stops");
+    let mut perceptual = two(cyan, Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    perceptual.method = GradientMethod::Perceptual;
+    assert!(perceptual.in_inks(sep).is_some() && !perceptual.mixes_as_inks(), "a Perceptual curve is mixed in display colors");
+    assert!(!two(cyan, Color::gray(0.5)).mixes_as_inks(), "CMYK and gray stops mix in display colors");
+    // A hue method's curve: the ends' own inks, and between them the inks of the color the
+    // gradient has there.
+    let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    let mut hue = two(cyan, magenta);
+    hue.method = GradientMethod::HueClockwise;
+    let inked = hue.in_inks(sep).unwrap_or_else(|| panic!("a hue curve separates"));
+    let n = inked.stops.len();
+    assert!(n > 2, "the curve has stops between the ends: {n}");
+    assert_eq!((inked.stops[0].color, inked.stops[n - 1].color), (cyan, magenta));
+    for s in &inked.stops[1..n - 1] {
+        let want = hue.sample(s.offset).0.to_cmyk();
+        assert!(s.color.to_cmyk().iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-4), "at {}: {:?} vs {want:?}", s.offset, s.color);
+    }
+
+    let mut g = two(cyan, Color::rgb(1.0, 0.0, 0.0));
+    g.stops[0].midpoint = 0.3;
+    g.stops[1].opacity = 0.4;
+    let inked = g.in_inks(sep).unwrap_or_else(|| panic!("cyan to RGB red separates"));
+    assert_eq!(inked.method, GradientMethod::Classic);
+    assert_eq!(inked.stops.len(), 3, "the off-centre midpoint is a stop");
+    assert!(inked.stops.iter().all(|s| s.color.model() == crate::cms::Model::Cmyk), "{:?}", inked.stops);
+    assert_eq!(inked.stops[2].color.to_cmyk(), Color::rgb(1.0, 0.0, 0.0).to_cmyk());
+    // The midpoint stop: at 0.3, with the inks of the color and the opacity halfway between the
+    // two stops (`sample` maps the midpoint to halfway).
+    let mid = &inked.stops[1];
+    let (half, half_opacity) = (Color::lerp(&cyan, &Color::rgb(1.0, 0.0, 0.0), 0.5).to_cmyk(), 0.7);
+    assert!((mid.offset - 0.3).abs() < 1e-6, "at {}", mid.offset);
+    assert!(mid.color.to_cmyk().iter().zip(half).all(|(x, y)| (x - y).abs() < 1e-5), "{:?} vs {half:?}", mid.color);
+    assert!((mid.opacity - half_opacity).abs() < 1e-5, "opacity {}", mid.opacity);
+    // Halfway between the midpoint stop and the end: half of each one's inks.
+    let (a, b) = (&inked.stops[1], &inked.stops[2]);
+    let (mixed, opacity) = inked.sample_keep_model((a.offset + b.offset) / 2.0);
+    let want: [f32; 4] = std::array::from_fn(|i| (a.color.to_cmyk()[i] + b.color.to_cmyk()[i]) / 2.0);
+    assert!(mixed.to_cmyk().iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-5), "{mixed:?} vs {want:?}");
+    assert!((opacity - (a.opacity + b.opacity) / 2.0).abs() < 1e-5 && opacity < 1.0, "opacity {opacity}");
+}
+
 /// Sampling increasing positions in one pass gives what sampling each alone does, out-of-order
 /// and repeated stop offsets included.
 #[test]
