@@ -43,7 +43,7 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; at full tone every shape but line is the cell's square), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; at full tone every shape but line is the cell's square), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
         defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true}),
         raster: false,
         lengths: Lengths::default(),
@@ -71,12 +71,23 @@ pub enum DotShape {
     Elliptical,
 }
 
-/// The named styles: each sets a dot shape and a screen angle.
-pub const STYLES: [(&str, DotShape, f64); 4] = [
-    ("grid", DotShape::Euclidean, 0.0),
-    ("gridAngle", DotShape::Euclidean, 45.0),
-    ("gridDots", DotShape::Circle, 0.0),
-    ("gridDotsAngle", DotShape::Circle, 45.0),
+/// The named styles: each has an id, the label the Style list shows, a dot shape and a screen
+/// angle. Every shape has a style at 0° and one at 45°.
+pub const STYLES: [(&str, &str, DotShape, f64); 14] = [
+    ("grid", "Grid", DotShape::Euclidean, 0.0),
+    ("gridAngle", "Grid Angle", DotShape::Euclidean, 45.0),
+    ("gridDots", "Grid Dots", DotShape::Circle, 0.0),
+    ("gridDotsAngle", "Grid Dots Angle", DotShape::Circle, 45.0),
+    ("gridEllipses", "Grid Ellipses", DotShape::Ellipse, 0.0),
+    ("gridEllipsesAngle", "Grid Ellipses Angle", DotShape::Ellipse, 45.0),
+    ("gridSquares", "Grid Squares", DotShape::Square, 0.0),
+    ("gridSquaresAngle", "Grid Squares Angle", DotShape::Square, 45.0),
+    ("gridDiamonds", "Grid Diamonds", DotShape::Diamond, 0.0),
+    ("gridDiamondsAngle", "Grid Diamonds Angle", DotShape::Diamond, 45.0),
+    ("gridLines", "Grid Lines", DotShape::Line, 0.0),
+    ("gridLinesAngle", "Grid Lines Angle", DotShape::Line, 45.0),
+    ("gridChains", "Grid Chains", DotShape::Elliptical, 0.0),
+    ("gridChainsAngle", "Grid Chains Angle", DotShape::Elliptical, 45.0),
 ];
 
 /// The shape and angle of style `s`: `Some(None)` for `custom` (the shape and angle as given),
@@ -85,7 +96,13 @@ pub fn style(s: &str) -> Option<Option<(DotShape, f64)>> {
     if s.eq_ignore_ascii_case("custom") {
         return Some(None);
     }
-    STYLES.iter().find(|(name, ..)| name.eq_ignore_ascii_case(s)).map(|&(_, shape, angle)| Some((shape, angle)))
+    STYLES.iter().find(|(name, ..)| name.eq_ignore_ascii_case(s)).map(|&(_, _, shape, angle)| Some((shape, angle)))
+}
+
+/// The style ids `style` accepts, `custom` first, joined by `sep`, for the messages that refuse an
+/// unknown style.
+pub fn style_ids(sep: &str) -> String {
+    std::iter::once("custom").chain(STYLES.iter().map(|(id, ..)| *id)).collect::<Vec<_>>().join(sep)
 }
 
 impl DotShape {
@@ -994,9 +1011,35 @@ mod tests {
         assert_eq!(with("grid"), (DotShape::Euclidean, 0.0));
         assert_eq!(with("gridAngle"), (DotShape::Euclidean, 45.0));
         assert_eq!(with("gridDots"), (DotShape::Circle, 0.0));
+        assert_eq!(with("gridSquares"), (DotShape::Square, 0.0));
+        assert_eq!(with("gridDiamondsAngle"), (DotShape::Diamond, 45.0));
+        assert_eq!(with("gridLinesAngle"), (DotShape::Line, 45.0));
+        assert_eq!(with("gridChains"), (DotShape::Elliptical, 0.0));
         assert_eq!(with("custom"), (DotShape::Circle, 45.0));
         assert_eq!(with("checker"), (DotShape::Circle, 45.0));
         assert_eq!((style("GRIDDOTS"), style("custom"), style("checker")), (Some(Some((DotShape::Circle, 0.0))), Some(None), None));
+        assert_eq!(style("GRIDELLIPSESANGLE"), Some(Some((DotShape::Ellipse, 45.0))));
+        // A shape name alone is not a style.
+        assert_eq!((style("square"), style("gridSquare"), style("")), (None, None, None));
+    }
+
+    /// The Style list offers every dot shape straight and angled, each pair once, under ids no
+    /// other style shares in any letter case.
+    #[test]
+    fn styles_cover_every_shape_straight_and_angled() {
+        let shapes =
+            [DotShape::Circle, DotShape::Ellipse, DotShape::Square, DotShape::Diamond, DotShape::Line, DotShape::Euclidean, DotShape::Elliptical];
+        for shape in shapes {
+            for angle in [0.0, 45.0] {
+                let named = STYLES.iter().filter(|&&(_, _, s, a)| s == shape && a == angle).count();
+                assert_eq!(named, 1, "{shape:?} at {angle}°");
+            }
+        }
+        let mut ids: Vec<String> = STYLES.iter().map(|(id, ..)| id.to_ascii_lowercase()).chain(["custom".into()]).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), STYLES.len() + 1);
+        assert_eq!(style_ids("|").split('|').filter_map(style).count(), STYLES.len() + 1, "every listed id is a style");
     }
 
     #[test]

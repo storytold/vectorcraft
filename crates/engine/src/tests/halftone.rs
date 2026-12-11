@@ -93,6 +93,23 @@ fn halftone_styles_set_the_shape_and_angle_unless_given() {
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
+/// The styles for the other dot shapes draw the dots of the shape and angle they name.
+#[test]
+fn halftone_shape_styles_draw_their_shape_and_angle() {
+    for (style, shape, angle) in
+        [("gridSquares", "square", 0), ("gridDiamondsAngle", "diamond", 45), ("gridLines", "line", 0), ("gridChainsAngle", "elliptical", 45)]
+    {
+        let named = dots_of(json!({"frequency": 18, "style": style}));
+        assert_eq!(named, dots_of(json!({"frequency": 18, "shape": shape, "angle": angle})), "{style}");
+        assert_ne!(named, dots_of(json!({"frequency": 18, "shape": shape, "angle": 45 - angle})), "{style}: the angle matters");
+    }
+    // The error names the new styles.
+    let mut s = session();
+    red_rect(&mut s);
+    let err = s.execute("object.vectorHalftone", &json!({"style": "gridSquare"})).unwrap_err().to_string();
+    assert!(err.contains("gridSquaresAngle") && err.contains("gridChains"), "{err}");
+}
+
 #[test]
 fn halftone_refuses_null_and_non_string_styles() {
     for style in [json!(null), json!(42), json!(true), json!([]), json!({})] {
@@ -114,15 +131,19 @@ fn halftone_refuses_null_and_non_string_styles() {
 fn halftone_effect_refuses_an_unknown_style() {
     const HALFTONE: &str = "addon.color.halftone";
     let mut s = session();
-    red_rect(&mut s);
+    let id = red_rect(&mut s);
     let before = s.doc().unwrap().doc.clone();
     assert!(s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "gridDot"}})).is_err());
     assert_eq!(s.doc().unwrap().doc, before);
     s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "GRIDDOTS"}})).unwrap();
     let applied = s.doc().unwrap().doc.clone();
-    assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "gridDot"}})).is_err());
+    let err = s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "gridDot"}})).unwrap_err().to_string();
+    assert!(err.contains("gridDiamondsAngle"), "{err}");
     assert_eq!(s.doc().unwrap().doc, applied);
     s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "custom"}})).unwrap();
+    // The styles for the other shapes are taken too, in any letter case.
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "GRIDLINESANGLE"}})).unwrap();
+    assert_eq!(node(&s, id).appearance.effects[0].params["style"], json!("GRIDLINESANGLE"));
 }
 
 #[test]

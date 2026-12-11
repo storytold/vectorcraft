@@ -1151,7 +1151,9 @@ Colour adjustment effects (Effect → Color Adjustments) open the `effect` dialo
 Halftone… (`engine.execute {command: "ui.menuDialog", params: {command: "object.vectorHalftone"}}`) opens the
 `object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`,
 `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one undo step.
-The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, and `gridDotsAngle`. A named style hides
+The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `gridEllipses`,
+`gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`, `gridDiamondsAngle`, `gridLines`,
+`gridLinesAngle`, `gridChains`, and `gridChainsAngle`. A named style hides
 Shape and Angle, which apply only with Custom.
 
 Tool options last: `tool.setOption {key, value}` or `{values: {…}}` (and `tool` to set another tool's) sets them, and
