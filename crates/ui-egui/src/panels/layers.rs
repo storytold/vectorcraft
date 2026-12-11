@@ -58,7 +58,7 @@ use craft::layers::ui::options::LayersSettings;
 use craft::layers::ui::panel::{Groups, LayerRowLook, LayersPanel};
 use craft::layers::ui::thumbs::ThumbContents;
 use craft::ui::contract::{Bind, PlainData, Tracked};
-use craft::ui::list::ThumbSize;
+use craft::ui::list::{ThumbPoints, ThumbSize};
 use egui::{Color32, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -94,6 +94,9 @@ pub struct PanelOptions {
     /// Row Size: the thumbnail size, which sets the rows' height.
     #[serde(deserialize_with = "saved_row_size")]
     pub row_size: RowSize,
+    /// The row height in points for [`RowSize::Other`], 12 to 100 ([`ThumbPoints`]).
+    #[serde(deserialize_with = "saved_other_size")]
+    pub other_size: u16,
     /// Thumbnails on layer, group and object rows.
     pub thumb_layers: bool,
     pub thumb_groups: bool,
@@ -102,9 +105,20 @@ pub struct PanelOptions {
 
 impl Default for PanelOptions {
     fn default() -> Self {
-        Self { layers_only: false, locate_selected: false, row_size: RowSize::Medium, thumb_layers: true, thumb_groups: true, thumb_objects: true }
+        Self {
+            layers_only: false,
+            locate_selected: false,
+            row_size: RowSize::Medium,
+            other_size: OTHER_SIZE,
+            thumb_layers: true,
+            thumb_groups: true,
+            thumb_objects: true,
+        }
     }
 }
+
+/// The Other row height, in points, before the user enters one.
+pub const OTHER_SIZE: u16 = 26;
 
 /// Panel Options › Row Size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, PlainData)]
@@ -117,6 +131,8 @@ pub enum RowSize {
     Medium,
     /// Large rows.
     Large,
+    /// Rows [`PanelOptions::other_size`] points high.
+    Other,
 }
 
 /// A saved Row Size: its name, or the row height in points that options saved before Row Size had
@@ -138,6 +154,13 @@ fn saved_row_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RowSize, D::
     })
 }
 
+/// A saved Other row height: a number, brought to the nearest whole height in the range. Anything else
+/// loads as the default, so the rest of the saved options still load.
+fn saved_other_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    let points = Value::deserialize(d)?.as_f64().unwrap_or(f64::from(OTHER_SIZE));
+    Ok(points.round().clamp(f64::from(ThumbPoints::MIN), f64::from(ThumbPoints::MAX)) as u16)
+}
+
 impl PanelOptions {
     /// The rows' thumbnail size, which sets their height.
     pub fn thumb_size(&self) -> ThumbSize {
@@ -145,6 +168,7 @@ impl PanelOptions {
             RowSize::Small => ThumbSize::Small,
             RowSize::Medium => ThumbSize::Medium,
             RowSize::Large => ThumbSize::Large,
+            RowSize::Other => ThumbSize::Custom(ThumbPoints::new(self.other_size)),
         }
     }
 

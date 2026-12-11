@@ -1,32 +1,39 @@
 //! Layers panel › Panel Options…: Show Layers Only, Locate Selected Objects, the row size and
 //! which rows show thumbnails.
 //!
-//! Fields: `layersOnly`, `locateSelected`, `rowSize` (`small`, `medium` or `large`), `thumbLayers`,
-//! `thumbGroups` and `thumbObjects`. OK applies them to the panel (kept with the UI state).
+//! Fields: `layersOnly`, `locateSelected`, `rowSize` (`small`, `medium`, `large` or `other`),
+//! `otherSize` (the row height in points for `other`, 12 to 100), `thumbLayers`, `thumbGroups` and
+//! `thumbObjects`. OK applies them to the panel (kept with the UI state).
 
 use craft::ui::contract::Bind;
+use craft::ui::list::ThumbPoints;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::runtime::env::UnitKind;
 use serde_json::Value;
 
 use super::host::open_held;
 use crate::VectorcraftApp;
-use crate::panels::layers::{PanelOptions, RowSize};
+use crate::panels::layers::{OTHER_SIZE, PanelOptions, RowSize};
 
 /// The command Layers Panel Options answers for; the key of its dialog.
 const CMD: &str = "ui.layersPanelOptions";
 
 /// The row sizes the dialog offers: the field's value and the size it stands for.
-const SIZES: [(&str, RowSize); 3] = [("small", RowSize::Small), ("medium", RowSize::Medium), ("large", RowSize::Large)];
+const SIZES: [(&str, RowSize); 4] = [("small", RowSize::Small), ("medium", RowSize::Medium), ("large", RowSize::Large), ("other", RowSize::Other)];
 
 /// The dialog's rows.
 // PLAN: the sheet names `Param::bool`/`Param::choice`; the framework has `Param::new(key, label, ParamKind::..)` only.
 fn rows() -> Vec<Param> {
-    let sizes = [("small", tl!("Small")), ("medium", tl!("Medium")), ("large", tl!("Large"))];
+    let sizes = [("small", tl!("Small")), ("medium", tl!("Medium")), ("large", tl!("Large")), ("other", tl!("Other"))];
     let sizes = sizes.into_iter().map(|(id, label)| (id.to_owned(), label.into())).collect();
+    let (lo, hi) = (i64::from(ThumbPoints::MIN), i64::from(ThumbPoints::MAX));
     vec![
         Param::new("layersOnly", tl!("Show Layers Only"), ParamKind::bool(false)),
         Param::new("locateSelected", tl!("Locate Selected Objects"), ParamKind::bool(false)),
         Param::new("rowSize", tl!("Row Size:"), ParamKind::choice(sizes, Some("medium".to_owned()))),
+        Param::new("otherSize", tl!("Other row height"), ParamKind::int(Some(lo), Some(hi), i64::from(OTHER_SIZE)))
+            .unit(UnitKind::Points)
+            .enabled_when("rowSize", "other"),
         Param::section(tl!("Thumbnails:")),
         Param::new("thumbLayers", tl!("Layers"), ParamKind::bool(true)),
         Param::new("thumbGroups", tl!("Group"), ParamKind::bool(true)),
@@ -42,6 +49,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     fields.set("layersOnly", o.layers_only);
     fields.set("locateSelected", o.locate_selected);
     fields.set("rowSize", SIZES.iter().find(|s| s.1 == o.row_size).map_or("medium", |s| s.0));
+    fields.set("otherSize", i64::from(ThumbPoints::new(o.other_size).get()));
     fields.set("thumbLayers", o.thumb_layers);
     fields.set("thumbGroups", o.thumb_groups);
     fields.set("thumbObjects", o.thumb_objects);
@@ -51,10 +59,12 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ok = |app: &mut VectorcraftApp, result: &ParamResult| {
         let f = &result.fields;
         let flag = |key: &str| f.bool(key).unwrap_or_default();
+        let other_size = app.ui.layers_panel.other_size;
         app.ui.layers_panel = PanelOptions {
             layers_only: flag("layersOnly"),
             locate_selected: flag("locateSelected"),
             row_size: SIZES.iter().find(|s| Some(s.0) == f.text("rowSize")).map_or(RowSize::Medium, |s| s.1),
+            other_size: f.int("otherSize").and_then(|v| u16::try_from(v).ok()).map_or(other_size, |v| ThumbPoints::new(v).get()),
             thumb_layers: flag("thumbLayers"),
             thumb_groups: flag("thumbGroups"),
             thumb_objects: flag("thumbObjects"),
@@ -110,6 +120,42 @@ mod tests {
         // Options saved with a row height in points load as the nearest size.
         let old: crate::UiState = serde_json::from_value(json!({"layers_panel": {"rowSize": 500}})).unwrap();
         assert_eq!(old.layers_panel.row_size, RowSize::Large);
+    }
+
+    /// Row Size › Other draws the rows at the height `otherSize` gives (12 to 100 pt), keeps it with the
+    /// UI state, and opens the dialog on it again; a height outside that range is refused.
+    #[test]
+    fn other_row_size_sets_the_row_height_in_points() {
+        let mut app = app();
+        app.run(CMD, json!({})).unwrap();
+        let (id, fields) = open_dialog(&app);
+        assert_eq!(fields["otherSize"], json!(OTHER_SIZE), "opens on the default height");
+        let ctx = app.ui_ctx.clone().unwrap();
+        let dialogs = app.dialogs().unwrap();
+        dialogs.with(|host| host.set_json_field(&ctx, id, "rowSize", json!("other"))).unwrap();
+        for bad in [json!(11), json!(101), json!(500)] {
+            assert!(dialogs.with(|host| host.set_json_field(&ctx, id, "otherSize", bad.clone())).is_err(), "{bad} is refused");
+        }
+        apply(&mut app, &[("rowSize", json!("other")), ("otherSize", json!(50))]);
+        let o = &app.ui.layers_panel;
+        assert_eq!((o.row_size, o.other_size), (RowSize::Other, 50));
+        assert_eq!(o.thumb_size(), craft::ui::list::ThumbSize::Custom(ThumbPoints::new(50)));
+        let back: crate::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+        assert_eq!((back.layers_panel.row_size, back.layers_panel.other_size), (RowSize::Other, 50), "kept with the UI state");
+        app.run(CMD, json!({})).unwrap();
+        let fields = open_dialog(&app).1;
+        assert_eq!((&fields["rowSize"], &fields["otherSize"]), (&json!("other"), &json!(50)), "opens on the saved size");
+        // A saved height outside the range is drawn, and shown, at the nearest end of it.
+        let old: crate::UiState = serde_json::from_value(json!({"layers_panel": {"rowSize": "other", "otherSize": 500}})).unwrap();
+        assert_eq!(old.layers_panel.thumb_size(), craft::ui::list::ThumbSize::Custom(ThumbPoints::new(100)));
+        // One that is not a height in points loads as the default, and the other options still load.
+        for (saved, loaded) in [(json!(50.4), 50), (json!(-5), 12), (json!(1e9), 100), (json!("tall"), OTHER_SIZE)] {
+            let state = json!({"layers_panel": {"rowSize": "other", "otherSize": saved, "layersOnly": true}});
+            let old: crate::UiState = serde_json::from_value(state).unwrap();
+            assert_eq!((old.layers_panel.other_size, old.layers_panel.layers_only), (loaded, true), "{saved}");
+        }
+        let old: crate::UiState = serde_json::from_value(json!({"layers_panel": {"rowSize": "other"}})).unwrap();
+        assert_eq!(old.layers_panel.other_size, OTHER_SIZE, "options saved without a height");
     }
 
     /// Locate Selected Objects is off by default and in options saved without it; OK turns it on
