@@ -660,6 +660,33 @@ fn the_wells_show_a_gradient_and_none_as_the_tools_proxy_does() {
     }
 }
 
+/// The panel's Stroke well shows a solid stroke as a ring, as the Tools panel's proxy does: a band
+/// of the stroke's color round an open middle, not a square filled with it.
+#[test]
+fn the_stroke_well_is_a_ring_as_in_the_tools_proxy() {
+    use crate::tests::panel_harness::Panel;
+    let stroke = egui::Color32::from_rgb(0xcc, 0x33, 0x11);
+    let painted = || {
+        let mut app = app();
+        app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+        app.run("paint.setStroke", json!({"color": "#cc3311"})).unwrap();
+        // A recent colour chip would paint the stroke's colour as a filled square too.
+        app.session.recent_colors.clear();
+        app
+    };
+    // How `draw` paints the stroke's color: as a band (a wide outline) and as a filled rectangle.
+    let looks = |draw: fn(&mut VectorcraftApp, &mut Ui)| {
+        let mut panel = Panel::new(painted(), draw);
+        let (shapes, _) = panel.paint_at(1.0);
+        let rects: Vec<_> = shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = s { Some(r.clone()) } else { None }).collect();
+        let band = rects.iter().any(|r| r.stroke.color == stroke && r.stroke.width > 1.0);
+        let filled = rects.iter().any(|r| r.fill == stroke);
+        (band, filled)
+    };
+    assert_eq!(looks(crate::panels::proxy), (true, false), "the Tools proxy paints the stroke as a ring");
+    assert_eq!(looks(show), (true, false), "the Color panel paints the stroke as a ring, not a filled square");
+}
+
 /// With the Color or the Gradient panel open as a pop-out, each frame at rest runs one pass of the window: no frame
 /// runs a second pass that egui discards.
 #[test]
