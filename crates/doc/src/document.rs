@@ -249,7 +249,7 @@ impl Document {
             metadata: DocMetadata::default(),
             raster_effects: RasterEffectsSettings::default(),
             last_view: None,
-            transparency_grid: false,
+            transparency_grid: None,
             layers_open: None,
             color_profiles: ColorProfiles::default(),
             export_settings: Default::default(),

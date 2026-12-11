@@ -310,10 +310,9 @@ pub struct Document {
     /// save time only, so changing the view never marks the document modified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_view: Option<SavedView>,
-    /// View → Show Transparency Grid when the document was saved. Written at save time only,
-    /// like [`Document::last_view`]; older files open with the grid hidden.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub transparency_grid: bool,
+    /// The saved View → Show Transparency Grid choice, if the document overrides the preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparency_grid: Option<bool>,
     /// The layers, sublayers and groups open in the Layers panel when the document was saved; they
     /// reopen that way. `None`: the default, only the top-level layers open. Written at save time
     /// only, like [`Document::last_view`].

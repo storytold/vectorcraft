@@ -1175,7 +1175,7 @@ pub(super) fn backdrop(
             // In Overprint Preview the canvas around the artboards is white paper.
             everywhere: vectorcraft_render::proof::overprint_preview_on().then_some([255; 3]),
             artboards: st.doc.artboards.iter().map(|ab| (ab.rect, rgb(artboard_paper(ab, paper)))).collect(),
-            grid: shows_transparency_grid(st).then(|| (setup.grid_colors.map(|c| rgb(crate::panels::c32(&c))), setup.grid_size.cell())),
+            grid: shows_transparency_grid(app, st).then(|| (setup.grid_colors.map(|c| rgb(crate::panels::c32(&c))), setup.grid_size.cell())),
         }
     } else {
         crate::display_profile::Backdrop { everywhere: Some(rgb(paper)), artboards: vec![], grid: None }

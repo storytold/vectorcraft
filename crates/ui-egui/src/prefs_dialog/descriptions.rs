@@ -208,6 +208,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("gridsInBack", "Draws the grid behind the artwork; off, the grid is drawn over it."),
     ("showPixelGrid", "In Pixel Preview at 600% zoom or more, the active view shows a line at the edge of every document pixel over the artwork."),
+    ("transparencyGridByDefault", "Show the transparency grid in documents without their own View menu setting."),
     ("patternTileEdgeColor", "The color of the tile edge and the dashed swatch bounds shown while you edit a pattern."),
     // Smart Guides
     (

@@ -50,7 +50,13 @@ fn window_toggle_label(app: &VectorcraftApp, id: &str) -> Option<String> {
         .into(),
         "view.boundingBox" => if v.bounding_box { "Hide Bounding Box" } else { "Show Bounding Box" }.into(),
         "view.transparencyGrid" => {
-            if app.session.active().is_some_and(|d| d.transparency_grid) { "Hide Transparency Grid" } else { "Show Transparency Grid" }.into()
+            let default = app.session.prefs.transparency_grid_by_default;
+            if app.session.active().is_some_and(|d| d.transparency_grid_enabled(default)) {
+                "Hide Transparency Grid"
+            } else {
+                "Show Transparency Grid"
+            }
+            .into()
         }
         "view.showMissingLinks" => {
             if app.session.active().is_some_and(|d| d.show_missing_links) { "Hide Missing Links" } else { "Show Missing Links" }.into()

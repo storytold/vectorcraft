@@ -250,6 +250,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("gridSubdivisions", "Guides & Grid", "Grid", "Subdivisions", int(1, 1000)),
     p!("gridsInBack", "Guides & Grid", "Grid", "Grids In Back", bool),
     p!("showPixelGrid", "Guides & Grid", "Grid", "Show Pixel Grid (Above 600% Zoom)", bool),
+    p!("transparencyGridByDefault", "Guides & Grid", "Transparency Grid", "Show Transparency Grid by Default", bool),
     // Smart Guides
     p!("smartGuideColor", "Smart Guides", "Display Options", "Color", color),
     p!("alignmentGuides", "Smart Guides", "Display Options", "Alignment Guides", bool),

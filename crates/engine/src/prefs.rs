@@ -206,6 +206,7 @@ pub struct Prefs {
     pub grid_subdivisions: u32,
     pub grids_in_back: bool,
     pub show_pixel_grid: bool,
+    pub transparency_grid_by_default: bool,
     // Smart Guides
     pub smart_guide_color: String,
     pub alignment_guides: bool,
@@ -681,6 +682,7 @@ impl Default for Prefs {
             grid_subdivisions: 8,
             grids_in_back: true,
             show_pixel_grid: true,
+            transparency_grid_by_default: false,
             smart_guide_color: s("#ff3dfc"),
             alignment_guides: true,
             object_highlighting: true,

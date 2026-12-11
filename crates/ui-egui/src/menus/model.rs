@@ -122,7 +122,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     if let Some(d) = s.active() {
         let revision = d.interaction.as_ref().map_or(d.revision, |it| it.revision);
         let previewing = d.interaction.as_ref().is_some_and(|it| !it.by_tool());
-        (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), d.transparency_grid, d.print_tiling).hash(&mut h);
+        let grid = d.transparency_grid_enabled(s.prefs.transparency_grid_by_default);
+        (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), grid, d.print_tiling).hash(&mut h);
     }
     (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts().len()).hash(&mut h);
     // Apply Last Filter and Last Filter… are named after the filter that ran last.

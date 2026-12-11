@@ -58,8 +58,8 @@ const PAPER: [u8; 4] = [255, 255, 255, 255];
 
 /// What document `st`'s Layers panel thumbnails show art on: white paper, or nothing (`None`, so the
 /// panel's checkerboard shows through) while the canvas shows the transparency grid.
-pub(crate) fn layer_paper(st: &vectorcraft_engine::DocState) -> Option<[u8; 4]> {
-    (!crate::canvas::shows_transparency_grid(st)).then_some(PAPER)
+pub(crate) fn layer_paper(app: &crate::VectorcraftApp, st: &vectorcraft_engine::DocState) -> Option<[u8; 4]> {
+    (!crate::canvas::shows_transparency_grid(app, st)).then_some(PAPER)
 }
 
 /// Where the Layers panel's thumbnails come from: the rows of document `doc`.
@@ -691,14 +691,18 @@ mod tests {
         let (doc, n) = doc_with(|id| path(id.0, 3));
         let key = LayerThumb::pixels(RowId::Node(n.id), craft::layers::ui::thumbs::ThumbContents::LayerBounds);
         let request = ThumbRequest::for_cell(24.0, 1.0);
-        let hidden = LayerThumbs { doc: &doc, paper: layer_paper(app.session.active().unwrap()) };
+        let hidden = LayerThumbs { doc: &doc, paper: layer_paper(&app, app.session.active().unwrap()) };
         let img = made_now(&hidden, &key, &request);
         assert_eq!(img.pixels[0], egui::Color32::WHITE, "with the grid hidden, white paper fills the corner");
         assert!(img.pixels.iter().any(|p| p.r() < 128), "and the line draws over it");
-        app.run("view.transparencyGrid", serde_json::json!({})).unwrap();
-        let shown = LayerThumbs { doc: &doc, paper: layer_paper(app.session.active().unwrap()) };
+        app.session.prefs.transparency_grid_by_default = true;
+        let shown = LayerThumbs { doc: &doc, paper: layer_paper(&app, app.session.active().unwrap()) };
         let img = made_now(&shown, &key, &request);
         assert_eq!(img.pixels[0].a(), 0, "with the grid shown, the corner is transparent and the checkerboard shows through");
         assert_ne!(hidden.revision(&key, &request), shown.revision(&key, &request), "showing the grid draws the thumbnails again");
+        app.run("view.transparencyGrid", serde_json::json!({})).unwrap();
+        let explicit_off = LayerThumbs { doc: &doc, paper: layer_paper(&app, app.session.active().unwrap()) };
+        assert_eq!(explicit_off.paper, hidden.paper, "explicitly hiding the grid restores white paper despite the default");
+        assert_eq!(explicit_off.revision(&key, &request), hidden.revision(&key, &request), "the white-paper thumbnail is reusable");
     }
 }
