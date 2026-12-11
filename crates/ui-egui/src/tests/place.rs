@@ -1206,6 +1206,109 @@ fn the_place_dialog_offers_a_postscript_ai_and_an_eps_file_as_a_locked_object() 
     assert!(!flag(&app, "__documents") && flag(&app, "__others"), "{:?}", fields(&app));
 }
 
+#[test]
+fn links_tooltip_for_documents_and_images_says_what_link_off_gives_a_document() {
+    let mixed = crate::dialogs::place::link_tip(true, true);
+    let documents = mixed.lines().find(|l| l.contains("PDF")).unwrap_or_else(|| panic!("no line for PDF documents: {mixed}"));
+    assert!(documents.contains("one locked object") && documents.contains("editable copy"), "{mixed}");
+    // Images alone keep the image wording, with nothing about documents.
+    assert!(!crate::dialogs::place::link_tip(false, true).contains("locked object"));
+}
+
+/// A one-artboard document with a rectangle, as `format` (`pdf` or `ai`).
+fn rectangle_file(format: &str) -> Vec<u8> {
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    src.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
+    let r = src.execute("document.serialize", &json!({"format": format})).unwrap();
+    vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn a_document_placed_without_link_says_how_to_edit_its_clip_group() {
+    let mut app = app();
+    let ctx = window(&app);
+    let dir = Folder::new("ui-place-clip-hint");
+    let ps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n1 0 0 setrgbcolor 10 10 50 50 rectfill\nshowpage\n%%EOF\n";
+    let files = [dir.file("flyer.pdf", &rectangle_file("pdf")), dir.file("flyer.ai", &rectangle_file("ai")), dir.file("flyer.eps", ps)];
+    for path in &files {
+        app.status("");
+        place_picked(&mut app, &ctx, path);
+        answer(&mut app, &[("link", json!(false))]);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.node(st.selection.objects[0]).unwrap().kind_label(), "Clip Group", "{path}");
+        // A placed PDF page also notes that art past the page was clipped; the hint comes first.
+        let hint = app.ui.status == crate::placing::PLACED_CLIP_GROUP
+            || app.ui.status.starts_with("Placed in a clip group (double-click it to edit its contents) with 1 note: ");
+        assert!(hint, "{path}: {}", app.ui.status);
+    }
+    // The EPS file, placed last, has no notes: the hint alone.
+    assert_eq!(app.ui.status, crate::placing::PLACED_CLIP_GROUP);
+    // An image is selected with one click: no hint.
+    app.status("");
+    place_picked(&mut app, &ctx, &dir.file("pic.png", &png(10, 10, 72.0)));
+    answer(&mut app, &[("link", json!(false))]);
+    assert_eq!(app.ui.status, "");
+    // With Link the document is one locked object: no hint either.
+    place_picked(&mut app, &ctx, &files[0]);
+    answer(&mut app, &[("link", json!(true))]);
+    assert!(app.ui.status.starts_with("Placed with 1 note: "), "{}", app.ui.status);
+}
+
+#[test]
+fn an_image_clipped_by_its_files_clipping_path_gives_no_clip_group_hint() {
+    let mut app = app();
+    let dir = Folder::new("ui-place-clip-hint-image");
+    let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+    let mut r = app.run("file.place", json!({"path": path, "link": false})).unwrap();
+    assert!(crate::placing::in_clip_group(&app, &r), "{r}");
+    // The same clip group, named as an image's by the reply (a PSD or DCS file's clipping path).
+    r["image"] = json!(r["ids"][0]);
+    assert!(!crate::placing::in_clip_group(&app, &r), "{r}");
+}
+
+#[test]
+fn template_art_placed_from_a_document_gives_no_clip_group_hint() {
+    let mut app = app();
+    let ctx = window(&app);
+    let dir = Folder::new("ui-place-clip-hint-template");
+    place_picked(&mut app, &ctx, &dir.file("flyer.pdf", &rectangle_file("pdf")));
+    answer(&mut app, &[("link", json!(false)), ("template", json!(true))]);
+    let st = app.session.active().unwrap();
+    assert!(st.selection.objects.is_empty(), "template art is locked and not selected");
+    assert!(app.ui.status.starts_with("Placed with 1 note: "), "{}", app.ui.status);
+    // A linked template document embedded later stays on its locked layer: no hint either.
+    let path = dir.file("linked.pdf", &rectangle_file("pdf"));
+    let r = app.run("file.place", json!({"path": path, "link": true, "template": true})).unwrap();
+    let id = r["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![id]);
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind_label(), "Clip Group");
+    assert_eq!(app.ui.status, "Embedded 1 linked file");
+}
+
+#[test]
+fn embedding_a_placed_document_says_how_to_edit_its_clip_group() {
+    let mut app = app();
+    let dir = Folder::new("ui-embed-clip-hint");
+    let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+    let r = app.run("file.place", json!({"path": path, "link": true})).unwrap();
+    let id = r["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![id]);
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind_label(), "Clip Group");
+    assert!(app.ui.status.starts_with("Embedded 1 linked file; placed art is in a clip group"), "{}", app.ui.status);
+    // Break Link expands a placed document the same way.
+    let r = app.run("file.place", json!({"path": path, "link": true})).unwrap();
+    crate::panels::links::break_link(&mut app, vec![r["ids"][0].as_u64().unwrap()]);
+    assert!(app.ui.status.starts_with("Broke 1 link; placed art is in a clip group"), "{}", app.ui.status);
+    // A linked image becomes an embedded image, not a clip group.
+    let png = dir.file("pic.png", &png(10, 10, 72.0));
+    let r = app.run("file.place", json!({"path": png, "link": true})).unwrap();
+    crate::panels::links::embed_images(&mut app, vec![r["ids"][0].as_u64().unwrap()]);
+    assert_eq!(app.ui.status, "Embedded 1 image");
+}
+
 /// Tool key `key` as the Control bar's Apply (Enter) and Cancel (Escape) send it.
 fn tool_key(app: &mut VectorcraftApp, key: vectorcraft_tools::ToolKey) {
     let view = app.view_info();
