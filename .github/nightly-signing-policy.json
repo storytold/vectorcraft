@@ -144,7 +144,8 @@
         "deb",
         "flatpak",
         "oci",
-        "rpm"
+        "rpm",
+        "web"
       ]
     },
     "macos-aarch64": {
