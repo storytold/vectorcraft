@@ -1344,8 +1344,9 @@ pub struct CustomToolbar {
     #[serde(default, skip_serializing)]
     pub floating: Vec<FloatingFlyout>,
     /// Its command buttons, after its tools: Command Palette result ids (a command's id, or
-    /// `plugin:`, `effect:` or `panel:` and an id). A command that is gone, such as an uninstalled
-    /// plug-in's, is kept and shows as unavailable until it comes back.
+    /// `plugin:`, `effect:` or `panel:` and an id) and ids of menu bar items
+    /// (`custom_toolbars::items`). A command that is gone, such as an uninstalled plug-in's, is kept
+    /// and shows as unavailable until it comes back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
     /// The labels given to its command buttons with Rename Button…, keyed by the command's id. A
