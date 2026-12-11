@@ -329,7 +329,14 @@ fn track(
 
 /// May the active document change now ([`poll`])?
 pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
-    if app.asking_dialog_open() || crate::dialogs::missing_fonts::waiting(app) {
+    // Profile questions and text options can wait behind progress. A closed profile question
+    // can also have an answer the dialog pump has not consumed. These still belong to the current file.
+    if app.asking_dialog_open()
+        || app.pending_profile_open.is_some()
+        || !app.queued_profile_opens.is_empty()
+        || !app.ui.text_opens.is_empty()
+        || crate::dialogs::missing_fonts::waiting(app)
+    {
         return false;
     }
     let s = &app.session;
@@ -470,7 +477,12 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 
 /// The progress window's entry for the first file being read, or drawing being converted, it
 /// shows.
-pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
+pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
+    // These questions hold pending reads in `may_switch`. Give them the dialog slot even
+    // while another read is pending, or progress and the question wait for each other.
+    if !app.queued_profile_opens.is_empty() || !app.ui.text_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app) {
+        return None;
+    }
     let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started));
     let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started));
     let waiting: Vec<(&String, f64)> = pending.chain(converting).collect();

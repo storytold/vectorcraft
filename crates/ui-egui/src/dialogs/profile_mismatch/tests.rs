@@ -272,6 +272,74 @@ fn a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(app: &mut
     app.run("edit.colorSettings", json!({"askMismatchOpen": true})).unwrap();
 }
 
+/// A profile question deferred behind progress holds the next file until its answer is
+/// consumed, even with an independent read pending. Cancel and a policy change release it too;
+/// a later failed read keeps its message.
+fn files_picked_together_wait_for_deferred_profile_questions(app: &mut VectorcraftApp, tagged: &[u8]) {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    for outcome in ["confirm", "cancel", "policy"] {
+        let tagged = tagged.to_vec();
+        let pdf = pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(200.0, 100.0, "")], None);
+        let reader = app.services.read.replace(Box::new(move |path: &str| {
+            if path.ends_with("bad.vectorcraft") {
+                Err("read failed".into())
+            } else {
+                Ok(if path.ends_with(".pdf") { pdf.clone() } else { tagged.clone() })
+            }
+        }));
+        crate::opening::tests::with_threads(|| {
+            let before = app.session.documents().len();
+            let paths = [format!("/art/deferred-{outcome}.vectorcraft"), "/art/bad.vectorcraft".into(), "/art/next.pdf".into()];
+            crate::opening::queue(app, paths.map(|p| (p, None)));
+            crate::opening::start(app, "/art/independent.vectorcraft", file(None));
+            app.opening.pending[0].started -= 2.0 * crate::export_progress::DELAY;
+            let ctx = app.ui_ctx.clone().unwrap();
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::export_progress::show(app, ui));
+                out.textures_delta.clear();
+            }
+            assert!(app.any_dialog_open() && !app.asking_dialog_open(), "progress alone is visible");
+            crate::opening::tests::open_ready(app);
+            assert_eq!(app.queued_profile_opens.len(), 1, "the profile question waits behind progress");
+            assert_eq!(app.opening.queued.len(), 2, "later files wait for the deferred question");
+            assert!(crate::dialogs::confirm::open_message(app).is_none());
+            assert_eq!(app.opening.pending.len(), 1, "the independent read still waits");
+            // The deferred question must supersede progress even with another read pending.
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::export_progress::show(app, ui));
+            out.textures_delta.clear();
+            if outcome == "policy" {
+                app.run("edit.colorSettings", json!({"askMismatchOpen": false})).unwrap();
+            }
+            pump(app);
+            if outcome != "policy" {
+                let id = open_id::<ProfileMismatchDialog>(app);
+                if outcome == "cancel" {
+                    host(app, |h| h.cancel_by_id(&ctx, id));
+                } else {
+                    assert!(host(app, |h| h.confirm_by_id(&ctx, id)));
+                }
+                crate::opening::poll(app);
+                assert_eq!(app.opening.queued.len(), 2, "the closed question still waits for its answer to be consumed");
+                pump(app);
+            }
+            crate::opening::tests::open_ready(app);
+            assert_eq!(app.session.documents().len(), before + 1 + usize::from(outcome != "cancel"));
+            assert_eq!(crate::dialogs::confirm::open_message(app), Some(("Can't open “bad.vectorcraft”.".into(), "read failed".into())));
+            assert_eq!(app.opening.queued.len(), 1, "the failed read's message holds the PDF");
+            let id = open_id::<crate::dialogs::confirm::Message>(app);
+            answer_cancel(app, id);
+            crate::opening::poll(app);
+            assert!(is_open::<crate::dialogs::import_pdf::ImportPdfDialog>(app), "the PDF asks after the profile and error are settled");
+            let id = open_id::<crate::dialogs::import_pdf::ImportPdfDialog>(app);
+            answer_cancel(app, id);
+            assert!(app.opening.queued.is_empty());
+        });
+        app.services.read = reader;
+        app.run("edit.colorSettings", json!({"askMismatchOpen": true})).unwrap();
+    }
+}
+
 fn files_picked_together_keep_background_visibility_through_profile_confirmation(app: &mut VectorcraftApp, tagged: &[u8]) {
     let plain = file(None);
     let tagged = tagged.to_vec();
@@ -565,6 +633,7 @@ fn opening_and_pasting_ask_about_profiles() {
     a_file_waiting_for_its_question_is_not_read_again(&mut app, &tagged);
     a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(&mut app, &tagged);
     files_picked_together_keep_background_visibility_through_profile_confirmation(&mut app, &tagged);
+    files_picked_together_wait_for_deferred_profile_questions(&mut app, &tagged);
 
     // Missing Profiles: Ask When Opening, and a profile the list doesn't offer.
     app.run("edit.colorSettings", json!({"askMismatchOpen": false, "askMissingOpen": true, "rgbPolicy": "preserveEmbedded"})).unwrap();

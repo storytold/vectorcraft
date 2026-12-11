@@ -186,6 +186,112 @@ fn files_picked_together_stay_in_the_background_once_it_is_chosen() {
     });
 }
 
+/// Text options deferred behind the previous file's progress must settle before another file
+/// starts. A later read error keeps its own message and does not discard the remaining file.
+#[test]
+fn files_picked_together_wait_for_deferred_text_options() {
+    for confirm in [false, true] {
+        with_threads(|| {
+            let drawing = bytes("First");
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+            app.services.read = Some(Box::new(move |path: &str| match path {
+                "/art/notes.txt" => Ok(b"one two".to_vec()),
+                "/art/bad.vectorcraft" => Err("read failed".into()),
+                _ => Ok(drawing.clone()),
+            }));
+            let ctx = app.ui_ctx.clone().unwrap();
+            queue(&mut app, ["/art/first.vectorcraft", "/art/notes.txt", "/art/bad.vectorcraft", "/art/last.vectorcraft"].map(|p| (p.into(), None)));
+            age(&mut app);
+            progress(&mut app, &ctx);
+            progress(&mut app, &ctx);
+            assert!(app.any_dialog_open() && !app.asking_dialog_open());
+            open_ready(&mut app);
+            assert_eq!(app.ui.text_opens.len(), 1, "text options wait behind progress");
+            assert_eq!(app.opening.queued.len(), 2, "later files wait for the deferred text options");
+            assert!(crate::dialogs::confirm::open_message(&app).is_none());
+            progress(&mut app, &ctx);
+            crate::dialogs::host::pump(&mut app, &ctx);
+            assert_eq!(dialog_keys(&app), [crate::dialogs::text_import::KIND]);
+            let options = open_dialogs(&app).pop().unwrap().id;
+            if confirm {
+                crate::tests::picks::answer_dialog(&mut app, options, &[], true);
+            } else {
+                cancel_dialog(&mut app, options);
+            }
+            poll(&mut app);
+            assert_eq!(app.session.documents().len(), 1 + usize::from(confirm), "only a confirmed text file opens");
+            assert_eq!(crate::dialogs::confirm::open_message(&app), Some(("Can't open “bad.vectorcraft”.".into(), "read failed".into())));
+            assert_eq!(app.opening.queued.len(), 1, "the failed read holds the last file");
+            let message = open_dialogs(&app).pop().unwrap().id;
+            cancel_dialog(&mut app, message);
+            poll(&mut app);
+            open_ready(&mut app);
+            assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/last.vectorcraft"));
+        });
+    }
+}
+
+/// Deferred text options can interrupt opening progress even with two reads already started.
+#[test]
+fn deferred_text_options_supersede_progress_for_independent_reads() {
+    for confirm in [false, true] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        let ctx = app.ui_ctx.clone().unwrap();
+        start(&mut app, "/art/first.vectorcraft", bytes("First"));
+        start(&mut app, "/art/second.vectorcraft", bytes("Second"));
+        wait_read(&mut app);
+        age(&mut app);
+        progress(&mut app, &ctx);
+        progress(&mut app, &ctx);
+        assert!(app.any_dialog_open() && !app.asking_dialog_open());
+        crate::io::open_bytes(&mut app, "/art/notes.txt", b"one two", Some("/art/notes.txt".into())).unwrap();
+        assert_eq!(app.ui.text_opens.len(), 1);
+        poll(&mut app);
+        assert_eq!(app.opening.pending.len(), 2, "the reads wait for text options");
+        progress(&mut app, &ctx);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(dialog_keys(&app), [crate::dialogs::text_import::KIND], "text options supersede progress without hiding or cancelling reads");
+        let options = open_dialogs(&app).pop().unwrap().id;
+        if confirm {
+            crate::tests::picks::answer_dialog(&mut app, options, &[], true);
+        } else {
+            cancel_dialog(&mut app, options);
+        }
+        open_ready(&mut app);
+        assert!(app.opening.pending.is_empty(), "both independent reads finish after the answer");
+        assert_eq!(app.session.documents().len(), 2 + usize::from(confirm));
+        assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/second.vectorcraft"));
+    }
+}
+
+/// Missing Fonts also waits for the dialog slot while it blocks later ready reads.
+#[test]
+fn deferred_missing_fonts_supersede_progress_for_independent_reads() {
+    let mut maker = VectorcraftApp::new(Session::new(), Services::default());
+    maker.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    maker.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "No Such Font Family"})).unwrap();
+    let asks = vectorcraft_format::save(&maker.session.doc().unwrap().doc, false);
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    start(&mut app, "/art/asks.vectorcraft", asks);
+    start(&mut app, "/art/second.vectorcraft", bytes("Second"));
+    wait_read(&mut app);
+    age(&mut app);
+    progress(&mut app, &ctx);
+    progress(&mut app, &ctx);
+    assert!(app.any_dialog_open() && !app.asking_dialog_open());
+    poll(&mut app);
+    assert_eq!(app.opening.pending.len(), 1, "the second read waits for Missing Fonts");
+    progress(&mut app, &ctx);
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert_eq!(dialog_keys(&app), [crate::dialogs::missing_fonts::KIND], "Missing Fonts supersedes progress");
+    let question = open_dialogs(&app).pop().unwrap().id;
+    cancel_dialog(&mut app, question);
+    open_ready(&mut app);
+    assert!(app.opening.pending.is_empty());
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/second.vectorcraft"));
+}
+
 fn install_importer(app: &mut VectorcraftApp, src: &str) {
     let wasm = wat::parse_str(src).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();

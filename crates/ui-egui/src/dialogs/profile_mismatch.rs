@@ -91,8 +91,8 @@ const PASTE_CHOICES: [(&str, &str); 2] = [("preserveNumbers", "Preserve the colo
 /// Settings asks about its profile ([`ReadFile::ask`]): then the dialog asks first, and the result
 /// is `{dialog}`. A file read while another one's question, or another dialog, is open waits for
 /// its own question until that one closes (`{dialog, queued: true}`). Opened, the views follow and the file
-/// goes on the recent files ([`crate::io::opened`]). `background`: the file was read off the UI
-/// thread, and the rest of its read after an answer is done there too.
+/// goes on the recent files ([`crate::io::opened`]). [`OpenRead::Background`]: the file was read off
+/// the UI thread, and the rest of its read after an answer is done there with the same visibility.
 pub(crate) fn open_or_ask(app: &mut VectorcraftApp, file: ReadFile, path: Option<String>, read: OpenRead) -> Result<Value, String> {
     ask_or_open(app, PendingOpen { file, path, scope: ScopeHandle::capture(), read, asked: Value::Null })
 }
