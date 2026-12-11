@@ -596,7 +596,7 @@ impl Renderer {
         self.check_plugins(doc);
         self.check_symbols(doc);
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, w as f64, h as f64));
-        let pixels = self.node_pixels(doc, n, (w, h), view, visible, opts, false, 1);
+        let pixels = self.node_pixels(doc, n, (w, h), view, visible, opts, false, 1, None);
         Some(Rendered { width: w as u32, height: h as u32, pixels })
     }
 
@@ -604,7 +604,13 @@ impl Renderer {
     /// space); `forced` draws it whatever its visibility and bounds. With [`RenderOptions::supersample`]
     /// and Art Optimized edges the art is drawn with hard edges at several times the size and
     /// averaged down, and [`RenderOptions::precise`] picks the quality render mode, as in a page
-    /// render ([`Self::render_as`], [`Self::draw_frame`]). `cell` is as in [`Self::render_as`].
+    /// render ([`Self::render_as`], [`Self::draw_frame`]). A document that the page draws through
+    /// ink planes ([`Self::blends_in_cmyk`]) draws its nodes through them too, so opaque art shows
+    /// the page's colors. The solid straight-alpha `background`, when given, goes under the art on
+    /// each ink plane before their inks are shown, as the page's background does
+    /// ([`Self::draw_frame`]), so translucent art over it shows the page's colors on that
+    /// background; without one, translucent art is shown on no paper. `cell` is as in
+    /// [`Self::render_as`].
     #[allow(clippy::too_many_arguments)]
     fn node_pixels<P: FramePixels>(
         &mut self,
@@ -616,7 +622,9 @@ impl Renderer {
         opts: &RenderOptions,
         forced: bool,
         cell: u32,
+        background: Option<[u8; 4]>,
     ) -> P {
+        let inks = Self::blends_in_cmyk(doc, opts);
         if opts.supersample
             && opts.anti_alias == AntiAlias::Art
             && let Some(k) = supersample_factor(u32::from(w), u32::from(h))
@@ -625,14 +633,54 @@ impl Renderer {
             // `supersample_factor` keeps each side within MAX_CONTEXT_SIDE, so it fits in a u16.
             let (bw, bh) = (u32::from(w) * k, u32::from(h) * k);
             let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-            let big: Vec<u8> = self.node_pixels(doc, n, (bw as u16, bh as u16), Affine::scale(f64::from(k)) * view, visible, &hard, forced, k);
+            // Ink planes take the background before their inks are shown; screen colors take it
+            // after the averaging.
+            let under = if inks { background } else { None };
+            let big: Vec<u8> = self.node_pixels(doc, n, (bw as u16, bh as u16), Affine::scale(f64::from(k)) * view, visible, &hard, forced, k, under);
             self.hairline = hairline;
             let mut pixels = P::blank(usize::from(w) * usize::from(h));
             downsample(&big, bw as usize, k as usize, pixels.bytes_mut());
+            if !inks && let Some(bg) = background {
+                over_background(pixels.bytes_mut(), bg);
+            }
             #[cfg(test)]
             group::FINISHED.with(|p| p.set(pixels.bytes_mut().as_ptr() as usize));
             return pixels;
         }
+        if inks {
+            // As the page draws it ([`Self::render_as`]): one pass per ink plane, then the inks
+            // shown on screen.
+            let mut cmy: Vec<u8> = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, Ink::Cmy);
+            let mut k: Vec<u8> = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, Ink::K);
+            let Some(bg) = background else { return P::from_bytes(ink::compose(&cmy, &k, opts, 0).0) };
+            over_background(&mut cmy, Ink::Cmy.fixed8(bg));
+            over_background(&mut k, Ink::K.fixed8(bg));
+            // Where only the background shows, it keeps its exact screen color.
+            let shown = RenderOptions { background: Some(bg), ..opts.clone() };
+            return P::from_bytes(ink::compose(&cmy, &k, &shown, 0).0);
+        }
+        let mut pixels: P = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, Ink::Display);
+        if let Some(bg) = background {
+            over_background(pixels.bytes_mut(), bg);
+        }
+        pixels
+    }
+
+    /// One pass of [`Self::node_pixels`]: node `n` drawn with `ink` ([`Ink::Display`] for screen
+    /// colors, [`Ink::Cmy`] or [`Ink::K`] for an ink plane).
+    #[allow(clippy::too_many_arguments)]
+    fn node_pass<P: FramePixels>(
+        &mut self,
+        doc: &Document,
+        n: &Arc<Node>,
+        (w, h): (u16, u16),
+        view: Affine,
+        visible: Rect,
+        opts: &RenderOptions,
+        forced: bool,
+        cell: u32,
+        ink: Ink,
+    ) -> P {
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
         let mut ctx = single_threaded_context(w, h);
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
@@ -650,7 +698,7 @@ impl Renderer {
             px,
             opts,
             hidden_inputs,
-            ink: Ink::Display,
+            ink,
             output,
             plates: None,
         };
@@ -736,10 +784,7 @@ impl Renderer {
         // A 1-pixel margin on each side, unless the thumbnail is too small to keep one.
         let s = (w as f64 - 2.0).max(1.0) / b.width().max(b.height()).max(1e-6);
         let view = Affine::translate((w as f64 / 2.0, w as f64 / 2.0)) * Affine::scale(s) * Affine::translate(-b.center().to_vec2());
-        let mut pixels: P = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1);
-        if let Some(bg) = background {
-            over_background(pixels.bytes_mut(), bg);
-        }
+        let pixels: P = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1, background);
         Some(Rendered { width: w as u32, height: w as u32, pixels })
     }
 }

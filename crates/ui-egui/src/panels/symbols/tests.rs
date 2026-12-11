@@ -73,6 +73,34 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
     }
 }
 
+/// A document put in CMYK draws its symbols' previews through ink planes: an unchanged symbol (a
+/// Gray fill keeps its color) gets a new thumbnail key, and its thumbnail shows the Gray fill as
+/// the CMYK page does.
+#[test]
+fn symbol_thumbnails_follow_the_document_color_mode() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Symbol};
+    let mut rgb = Document::new(100.0, 100.0);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let art = Node::path(rgb.alloc_id(), shape, Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0));
+    rgb.symbols.push(Symbol { name: "Plain".into(), art: Arc::new(art.clone()), dynamic: false });
+    let mut cmyk = rgb.clone();
+    cmyk.color_mode = ColorMode::Cmyk;
+    assert_ne!(Thumbs::of(&rgb).key("Plain"), Thumbs::of(&cmyk).key("Plain"));
+    let centre = |d: &Document| {
+        let img = render_thumb(&mut vectorcraft_render::Renderer::new(), d, "Plain", 20).expect("a thumbnail");
+        img.pixels[10 * 20 + 10].to_ne_bytes()
+    };
+    // The art drawn on a CMYK page.
+    let mut page = Document::new_with_mode(10.0, 10.0, ColorMode::Cmyk);
+    let layer = page.layers[0].id;
+    page.insert(Some(layer), 0, art).unwrap();
+    let want = vectorcraft_render::Renderer::new().render_region(&page, page.artboards[0].rect, 1.0, false).pixel(5, 5);
+    let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
+    assert!(near(centre(&cmyk), want), "{:?} vs the page's {want:?}", centre(&cmyk));
+    assert!(!near(centre(&rgb), want), "an RGB document shows the Gray fill another way");
+}
+
 /// `draw` in the panel harness over `app`, with the app's dialogs on the fixture's window, as the
 /// app's own window hosts them.
 fn harness(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Panel {

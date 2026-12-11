@@ -128,6 +128,56 @@ fn unrelated_transparency_leaves_cmyk_colours_as_they_are() {
     assert!(!Renderer::blends_in_cmyk(&d, &outline));
 }
 
+/// A node's thumbnail (Layers, Links, Symbols) shows a CMYK document's colors as the page does,
+/// through the ink planes: a Gray fill and an RGB fill, in bytes and in words. In Outline view
+/// neither draws through the planes.
+#[test]
+fn thumbnails_show_colors_as_the_page_does() {
+    let mut d = Document::new_with_mode(20.0, 10.0, ColorMode::Cmyk);
+    let grey = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::gray(0.9));
+    add(&mut d, grey);
+    let red = rect(&mut d, Rect::new(10.0, 0.0, 20.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
+    add(&mut d, red);
+    let page = Renderer::new().render_region(&d, d.artboards[0].rect, 1.0, true);
+    let thumbnail = |n: &Node, opts: &RenderOptions| {
+        let mut r = Renderer::new();
+        let bytes = r.render_node_thumbnail_with(&d, n, 20, None, opts).unwrap();
+        let words = r.render_node_thumbnail_words_with(&d, n, 20, None, opts).unwrap();
+        assert!(bytemuck::cast_slice::<u32, u8>(&words.pixels) == bytes.pixels.as_slice(), "both pixel layouts draw the same");
+        bytes.pixel(10, 10)
+    };
+    let nodes = d.layers[0].children().unwrap().to_vec();
+    for (n, at) in nodes.iter().zip([(5, 5), (15, 5)]) {
+        let got = thumbnail(n, &RenderOptions::default());
+        assert!(near(got, page.pixel(at.0, at.1), 1), "{got:?} vs the page's {:?}", page.pixel(at.0, at.1));
+        // A node render through the page's view draws the same pixel.
+        let drawn = Renderer::new().render_node(&d, n, 20, 10, Affine::IDENTITY).unwrap().pixel(at.0, at.1);
+        assert!(near(drawn, page.pixel(at.0, at.1), 1), "{drawn:?} vs the page's {:?}", page.pixel(at.0, at.1));
+    }
+    // Screen colors draw the Gray fill darker than its black ink shows; Outline view draws no fill.
+    assert!(!near(page.pixel(5, 5), Color::gray(0.9).to_rgba8(1.0), 2));
+    let outline = RenderOptions { outline: true, ..Default::default() };
+    assert_eq!(thumbnail(&nodes[0], &outline)[3], 0, "an outline thumbnail leaves the fill's inside empty");
+}
+
+/// A translucent node's thumbnail on white paper takes the paper on its ink planes, as the page
+/// does, so its color matches the page, supersampled too; the margin keeps the paper's exact color.
+#[test]
+fn a_translucent_thumbnail_takes_its_paper_as_the_page_does() {
+    let d = doc(ColorMode::Cmyk, None, Color::gray(0.9), Blend::Normal, 0.5);
+    let top = d.layers[0].children().unwrap()[0].clone();
+    let page = centre(&d);
+    let supersampled = RenderOptions { supersample: true, ..Default::default() };
+    for opts in [RenderOptions::default(), supersampled] {
+        let mut r = Renderer::new();
+        let thumb = r.render_node_thumbnail_with(&d, &top, 20, Some([255; 4]), &opts).unwrap();
+        assert!(near(thumb.pixel(10, 10), page, 1), "{:?} vs the page's {page:?}", thumb.pixel(10, 10));
+        assert_eq!(thumb.pixel(0, 0), [255; 4], "the margin shows the paper's exact color");
+        let words = r.render_node_thumbnail_words_with(&d, &top, 20, Some([255; 4]), &opts).unwrap();
+        assert!(bytemuck::cast_slice::<u32, u8>(&words.pixels) == thumb.pixels.as_slice(), "both pixel layouts draw the same");
+    }
+}
+
 /// A 200 × 150 pt CMYK page drawn by ink planes: a Gray background, translucent ellipses in each
 /// blend mode, an object with an opacity mask, one with a drop shadow, a gradient with a
 /// translucent stop, an overprinting fill and objects across the page's edges.

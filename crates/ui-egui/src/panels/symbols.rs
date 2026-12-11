@@ -138,8 +138,9 @@ pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Docu
 /// The thumbnail keys of a document version's or a library's symbols, worked out once for it
 /// ([`document_symbols`], [`library_symbols`]): a symbol's key is its name, its art and every
 /// resource the art uses ([`art_resources`]: the symbols it nests, patterns with their options,
-/// swatches and colour groups, gradients, images, styles…), so a thumbnail renders again when one
-/// of those changes and stays cached when anything else does.
+/// swatches and colour groups, gradients, images, styles…), and whether the document is CMYK (drawn
+/// through ink planes), so a thumbnail renders again when one of those changes and stays cached when
+/// anything else does.
 pub(crate) struct Thumbs {
     keys: HashMap<String, u64>,
     /// Keeps the addresses the keys count from being reused.
@@ -156,7 +157,7 @@ impl Thumbs {
             counters::KEYED.with(|c| c.set(c.get() + 1));
             let deps = art_resources(doc, [&*s.art]);
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key).hash(&mut h);
+            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).hash(&mut h);
             keys.entry(s.name.clone()).or_insert(h.finish());
             kept.push((Arc::downgrade(&s.art), deps));
         }
