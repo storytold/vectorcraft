@@ -2185,7 +2185,8 @@ of the colors around it (the two stops, the line's two points, or all the points
 share, so CMYK stops and points give CMYK points. Points that are all CMYK, Gray, Lab or RGB mix in that model on the
 canvas, in the swatch and Fill and Stroke chips, and in the SVG, PDF, EPS and EMF writers; points in different models
 mix in display RGB (in a CMYK document, on the canvas and in Expand and Create Gradient Mesh, as the inks of each
-point). With Appearance of Black set to Rich, the canvas mixes points that include pure CMYK black in display RGB. With the
+point). With Appearance of Black set to Rich, the canvas of an RGB document mixes points that include pure CMYK black in
+display RGB. With the
 Gradient tool on a freeform gradient a click on a point selects it (drag to move it), a click on a line adds a point
 on it, a click elsewhere on the art adds a point (in Lines mode joined to the selected one), and Delete removes the
 selected point:

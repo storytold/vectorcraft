@@ -2505,7 +2505,7 @@ fn returning_from_a_fractional_pan_rebuilds_the_view_copy_at_the_original_phase(
     }
 }
 
-/// On a CMYK canvas with transparency, the CMY and K planes each keep a whole-object raster. A pan
+/// On a CMYK canvas, the CMY and K planes each keep a whole-object raster. A pan
 /// by half a pixel draws both kept rasters resampled at the same offset, and each channel value
 /// lies within 2 of the range the frames of the whole-pixel pans around it show within one device
 /// pixel. A whole-pixel pan draws both kept rasters and matches a fresh renderer exactly.
@@ -2520,7 +2520,7 @@ fn cmyk_pans_draw_both_planes_kept_rasters_at_fractional_and_whole_offsets() {
     for (dx, dy) in [(0.5, 0.5), (40.0, 0.0)] {
         let mut r = Renderer::new();
         let _ = r.render(&d, 1280, 800, view(0.0, 0.0), &opts);
-        assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+        assert_eq!(r.pixel_fx.len(), 2, "a CMYK document draws separate CMY and K rasters");
         let images: Vec<_> = r
             .pixel_fx
             .values()
@@ -2608,7 +2608,7 @@ fn cmyk_cache_trimming_reduces_and_evicts_both_planes_together() {
     let mut r = Renderer::new();
     let _ = r.render(&d, 1280, 800, view, &opts);
     assert!(r.shadows.is_empty(), "the budget covers only the pixel rasters");
-    assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+    assert_eq!(r.pixel_fx.len(), 2, "a CMYK document draws separate CMY and K rasters");
     let copies: Vec<_> = r
         .pixel_fx
         .iter_mut()
@@ -2702,7 +2702,7 @@ fn cmyk_cache_trimming_keeps_a_pair_whole_when_one_plane_lacks_a_view_copy() {
     let prepare = || {
         let mut r = Renderer::new();
         let _ = r.render(&d, 1280, 800, view, &opts);
-        assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+        assert_eq!(r.pixel_fx.len(), 2, "a CMYK document draws separate CMY and K rasters");
         for (key, e) in &mut r.pixel_fx {
             assert!(e.pan.is_some() && e.k < 1.0 && !e.exact_pans && e.shown.is_some(), "both planes start eligible for resampling");
             e.stamp = u64::from(key.2 == Ink::K);
@@ -2739,7 +2739,7 @@ fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
     for plane in [Ink::Cmy, Ink::K] {
         let mut r = Renderer::new();
         let initial = r.render(&d, 1280, 800, view(0.0, 0.0), &opts).pixels;
-        assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+        assert_eq!(r.pixel_fx.len(), 2, "a CMYK document draws separate CMY and K rasters");
         let images: Vec<_> = r
             .pixel_fx
             .values()
