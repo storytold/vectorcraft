@@ -273,7 +273,9 @@ impl Scope {
 /// solid colours and gradient stops of fills, strokes and text runs, gradient-mesh points, the
 /// pixels of embedded images without a colorize paint and the art of patterns used as fills or
 /// strokes. A recoloured image becomes a new image and a recoloured pattern a new pattern swatch
-/// ("Dots 2"); the originals stay as they are for other objects. Colours that change lose their
+/// ("Dots 2"); the originals stay as they are for other objects. A CMYK image gives `f` its inks,
+/// and an image whose new colors are all CMYK is stored as a CMYK image
+/// ([`ImageBlob::map_colors`]). Colours that change lose their
 /// swatch link. Only nodes that change are kept as copies.
 pub(crate) struct Recolor<'a> {
     f: &'a dyn Fn(Color) -> Color,
@@ -430,10 +432,7 @@ impl<'a> Recolor<'a> {
         } else if self.gray_images {
             blob.map_gray(|[r, g, b]| f(Color::rgb8(r, g, b)).to_rgba8(1.0)[0])
         } else {
-            blob.map_rgb(|[r, g, b]| {
-                let [r, g, b, _] = f(Color::rgb8(r, g, b)).to_rgba8(1.0);
-                [r, g, b]
-            })
+            blob.map_colors(f)
         };
         let new = new.map(|blob| {
             let k = blob.content_key();

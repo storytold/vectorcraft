@@ -489,9 +489,19 @@ fn image_node(s: &mut Session) -> NodeId {
 
 /// A selected embedded 2×2 image of the pixels `px`.
 fn image_of(s: &mut Session, px: [[u8; 4]; 4]) -> NodeId {
-    let bytes = png(px);
+    place_blob(s, vectorcraft_doc::ImageBlob::png(png(px)))
+}
+
+/// A selected embedded 2×2 CMYK image of the inks `inks` (C, M, Y and K bytes per pixel).
+fn cmyk_image_of(s: &mut Session, inks: [[u8; 4]; 4]) -> NodeId {
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, inks.concat()).unwrap();
+    place_blob(s, vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap())
+}
+
+/// A selected embedded 2×2 image of `blob`.
+fn place_blob(s: &mut Session, blob: vectorcraft_doc::ImageBlob) -> NodeId {
     s.edit("Place", |d, sel| {
-        d.images.insert("pic".into(), vectorcraft_doc::ImageBlob::png(bytes));
+        d.images.insert("pic".into(), blob);
         let id = d.alloc_id();
         let im = vectorcraft_doc::ImageObject {
             key: "pic".into(),
@@ -593,6 +603,82 @@ fn adjust_colors_converting_to_gray_stores_an_image_as_grayscale() {
     };
     assert!(source(true).is_some(), "converted to gray");
     assert!(source(false).is_none(), "the colors keep their model");
+}
+
+/// The inks of image object `id`, `None` when it is not a CMYK image.
+fn inks_of(s: &Session, id: NodeId) -> Option<Vec<u8>> {
+    s.doc().unwrap().doc.images[&image_key(s, id)].cmyk().map(|i| i.data)
+}
+
+/// `c`'s ink bytes, 0 to 255 per ink.
+fn ink_bytes(c: Color) -> [u8; 4] {
+    c.to_cmyk().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// A color of ink bytes `px`.
+fn ink_color(px: [u8; 4]) -> Color {
+    let [c, m, y, k] = px.map(|v| f32::from(v) / 255.0);
+    Color::cmyk(c, m, y, k)
+}
+
+/// Convert to CMYK stores an opaque RGB image as a CMYK image of the converted colors in one undo
+/// step, and has nothing more to convert after that.
+#[test]
+fn convert_to_cmyk_stores_an_opaque_rgb_image_as_cmyk() {
+    let mut s = session();
+    let px = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    let id = image_of(&mut s, px);
+    let r = s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+    assert_eq!(r["changed"], 1);
+    let want: Vec<u8> = px.iter().flat_map(|p| ink_bytes(Color::rgb8(p[0], p[1], p[2]).in_model(vectorcraft_color::cms::Model::Cmyk))).collect();
+    assert_eq!(inks_of(&s, id), Some(want), "the converted inks");
+    let again = s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+    assert_eq!(again["changed"], 0, "a CMYK image has nothing to convert");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(inks_of(&s, id), None, "one undo step restores the RGB image");
+}
+
+/// Convert to CMYK leaves an image with transparent pixels as RGB, keeping its alpha.
+#[test]
+fn convert_to_cmyk_keeps_an_image_with_transparency_rgb() {
+    let mut s = session();
+    let id = image_node(&mut s);
+    s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+    assert_eq!(inks_of(&s, id), None);
+    assert_eq!(pixels(&s, id)[3][3], 128, "alpha kept");
+}
+
+const CMYK_PX: [[u8; 4]; 4] = [[255, 0, 0, 0], [0, 128, 0, 0], [0, 0, 64, 32], [10, 20, 30, 40]];
+
+/// Invert, Saturate and Adjust Colors in CMYK mode recolor a CMYK image from its inks and keep it
+/// CMYK.
+#[test]
+fn edit_colors_keep_a_cmyk_image_cmyk() {
+    let mut s = session();
+    let id = cmyk_image_of(&mut s, CMYK_PX);
+    s.execute("edit.colors.invert", &json!({})).unwrap();
+    let want: Vec<u8> = CMYK_PX.iter().flat_map(|p| ink_bytes(ink_color(*p).invert_keep_model())).collect();
+    assert_eq!(inks_of(&s, id), Some(want), "inverted inks");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.colors.adjustBalance", &json!({"c": 10})).unwrap();
+    let cyan = |v: u8| ((f32::from(v) / 255.0 + 0.1).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let want: Vec<u8> = CMYK_PX.iter().flat_map(|p| [cyan(p[0]), p[1], p[2], p[3]]).collect();
+    assert_eq!(inks_of(&s, id), Some(want), "10% more cyan, the other inks kept");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.colors.saturate", &json!({"intensity": 50})).unwrap();
+    assert!(inks_of(&s, id).is_some_and(|i| i != CMYK_PX.concat()), "saturated, still CMYK");
+}
+
+/// Convert to RGB stores a CMYK image as an RGB image of the inks as shown.
+#[test]
+fn convert_to_rgb_stores_a_cmyk_image_as_rgb() {
+    let mut s = session();
+    let id = cmyk_image_of(&mut s, CMYK_PX);
+    let r = s.execute("edit.colors.toRGB", &json!({})).unwrap();
+    assert_eq!(r["changed"], 1);
+    assert_eq!(inks_of(&s, id), None);
+    let want: Vec<[u8; 4]> = CMYK_PX.iter().map(|p| ink_color(*p).to_rgba8(1.0)).collect();
+    assert_eq!(pixels(&s, id), want);
 }
 
 /// Convert to Indexed Color stores an image as a palette PNG in one undo step; an image with few

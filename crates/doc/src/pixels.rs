@@ -4,7 +4,20 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
+use vectorcraft_color::Color;
+
 use crate::ImageBlob;
+use crate::cmyk::Inks;
+
+/// The ink bytes of `c` when it is a CMYK color, each amount 0 to 1 rounded to 0 to 255; `None`
+/// for other colors.
+fn ink_bytes(c: &Color) -> Option<[u8; 4]> {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    match *c {
+        Color::Cmyk { c, m, y, k } => Some([q(c), q(m), q(y), q(k)]),
+        _ => None,
+    }
+}
 
 /// The most memory the decoded RGBA pixels of one image may take: the allowance the importers
 /// and the renderer decode within (a 60 in sheet at 300 ppi is ~475 MB). The web app has 4 GB to
@@ -86,6 +99,80 @@ impl ImageBlob {
         if !changed {
             return None;
         }
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+        Some(Self::png(png))
+    }
+
+    /// The image with `f` applied to each pixel's color, as Edit › Edit Colors maps colors. A CMYK
+    /// image whose inks [`Self::cmyk`] reads gives `f` each pixel's inks as a CMYK color; any other
+    /// image gives its straight RGB, and its fully transparent pixels are left alone. `f` runs once
+    /// per distinct color. The new image is a Deflate-compressed CMYK TIFF of 8-bit inks when `f`
+    /// gives a CMYK color for every pixel and the image is opaque, carrying the CMYK ICC profile
+    /// of a CMYK source ([`Self::cmyk_icc_profile`]); otherwise it is a PNG of each result's RGB
+    /// with the alpha kept. `None` when the image can't be decoded, or when nothing changed: a
+    /// CMYK image whose inks all stay, or an RGB image that stays RGB with the same pixels.
+    pub fn map_colors(&self, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
+        if let Some(inks) = self.cmyk() {
+            return self.map_inks(&inks, f);
+        }
+        let mut img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let mut memo: HashMap<[u8; 3], Color> = HashMap::new();
+        for px in img.pixels().filter(|p| p.0[3] > 0) {
+            let rgb = [px.0[0], px.0[1], px.0[2]];
+            memo.entry(rgb).or_insert_with(|| f(Color::rgb8(rgb[0], rgb[1], rgb[2])));
+        }
+        // A CMYK image has no alpha channel, so an image with transparent pixels stays RGB.
+        if img.pixels().all(|p| p.0[3] == 255) {
+            let (width, height) = img.dimensions();
+            let data: Option<Vec<[u8; 4]>> = img.pixels().map(|p| memo.get(&[p.0[0], p.0[1], p.0[2]]).and_then(ink_bytes)).collect();
+            if let Some(inks) = data.and_then(|data| Inks::new(width, height, data.concat())) {
+                return Self::cmyk_tiff(&inks);
+            }
+        }
+        let mut changed = false;
+        for px in img.pixels_mut().filter(|p| p.0[3] > 0) {
+            let Some(out) = memo.get(&[px.0[0], px.0[1], px.0[2]]) else { continue };
+            let [r, g, b, _] = out.to_rgba8(1.0);
+            if [r, g, b] != px.0[..3] {
+                px.0[..3].copy_from_slice(&[r, g, b]);
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+        Some(Self::png(png))
+    }
+
+    /// [`Self::map_colors`] for a CMYK image of inks `inks`: a CMYK TIFF when `f` keeps every
+    /// pixel CMYK, an opaque RGB PNG otherwise.
+    fn map_inks(&self, inks: &Inks, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
+        let ink = |v: u8| f32::from(v) / 255.0;
+        let mut memo: HashMap<[u8; 4], Color> = HashMap::new();
+        for px in inks.data.as_chunks::<4>().0 {
+            memo.entry(*px).or_insert_with(|| f(Color::cmyk(ink(px[0]), ink(px[1]), ink(px[2]), ink(px[3]))));
+        }
+        let pixels = inks.data.as_chunks::<4>().0;
+        let kept: Option<Vec<[u8; 4]>> = pixels.iter().map(|px| memo.get(px).and_then(ink_bytes)).collect();
+        if let Some(kept) = kept {
+            let data = kept.concat();
+            if data == inks.data {
+                return None;
+            }
+            let out = Inks::new(inks.width, inks.height, data)?;
+            return Self::cmyk_tiff_with_icc(&out, self.cmyk_icc_profile().as_deref());
+        }
+        let rgb: Option<Vec<[u8; 3]>> = pixels
+            .iter()
+            .map(|px| {
+                let [r, g, b, _] = memo.get(px)?.to_rgba8(1.0);
+                Some([r, g, b])
+            })
+            .collect();
+        let img = image::RgbImage::from_raw(inks.width, inks.height, rgb?.concat())?;
         let mut png = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(Self::png(png))
@@ -532,6 +619,49 @@ mod tests {
         assert_eq!(b.content_key(), blob(&[[255, 0, 0, 255], [255, 0, 0, 128], [0, 0, 255, 255], [10, 20, 30, 0]], 2, 2).content_key());
         assert!(b.map_rgb(|c| c).is_none(), "nothing changed");
         assert!(ImageBlob::png(vec![1, 2, 3]).map_rgb(|c| c).is_none(), "undecodable");
+    }
+
+    /// The CMYK color a test map gives: `c`'s first channel as cyan ink, the others none.
+    fn cyan_of(c: Color) -> Color {
+        Color::cmyk(c.to_rgb()[0], 0.0, 0.0, 0.0)
+    }
+
+    /// An opaque RGB image whose new colors are all CMYK becomes a CMYK image of those inks; one
+    /// with a transparent pixel stays an RGB PNG.
+    #[test]
+    fn map_colors_stores_cmyk_results_of_an_opaque_image_as_inks() {
+        let opaque = blob(&[[255, 0, 0, 255], [0, 0, 0, 255]], 2, 1);
+        let out = opaque.map_colors(cyan_of).unwrap();
+        assert_eq!(out.cmyk().map(|i| i.data), Some(vec![255, 0, 0, 0, 0, 0, 0, 0]));
+        let clear = blob(&[[255, 0, 0, 255], [0, 0, 0, 0]], 2, 1);
+        let out = clear.map_colors(cyan_of).unwrap();
+        assert!(!out.is_cmyk(), "an image with transparency keeps its alpha as RGB");
+        assert_eq!(pixels(&out)[1], [0, 0, 0, 0], "the transparent pixel is left alone");
+        assert!(opaque.map_colors(|c| c).is_none(), "RGB results with the same pixels change nothing");
+    }
+
+    /// A CMYK image gives the map its inks; CMYK results keep it CMYK with its profile, RGB ones
+    /// make it an RGB PNG, and unchanged inks change nothing.
+    #[test]
+    fn map_colors_maps_the_inks_of_a_cmyk_image() {
+        let inks = Inks::new(2, 1, vec![255, 0, 0, 0, 0, 51, 0, 102]).unwrap();
+        let b = ImageBlob::cmyk_tiff(&inks).unwrap();
+        let mut seen = vec![];
+        let out = b
+            .map_colors(|c| {
+                seen.push(c);
+                match c {
+                    Color::Cmyk { c, m, y, k } => Color::cmyk(1.0 - c, m, y, k),
+                    other => other,
+                }
+            })
+            .unwrap();
+        assert_eq!(seen, [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 51.0 / 255.0, 0.0, 102.0 / 255.0)], "each pixel's inks, once each");
+        assert_eq!(out.cmyk().map(|i| i.data), Some(vec![0, 0, 0, 0, 255, 51, 0, 102]), "cyan inverted, the other inks kept");
+        let rgb = b.map_colors(|c| c.in_model(vectorcraft_color::cms::Model::Rgb)).unwrap();
+        assert!(!rgb.is_cmyk(), "RGB results make an RGB image");
+        assert_eq!(pixels(&rgb)[0], Color::cmyk(1.0, 0.0, 0.0, 0.0).to_rgba8(1.0), "the inks as shown in RGB, opaque");
+        assert!(b.map_colors(|c| c).is_none(), "the same inks change nothing");
     }
 
     /// An uncompressed 1-bit TIFF, BlackIsZero, of `w` × `h` pixels: `rows` holds each row's bits,
