@@ -605,14 +605,25 @@ mod tests {
         panel.frame();
         let at = panel.rect_role("CMYK:", Role::COMBO_BOX);
         assert!(at.width() < 240.0, "the CMYK menu fits the panel: {at:?}");
+        assert!(panel.elided(&name), "the narrow menu cuts the profile name");
         let before = panel.painted(&name).len();
         panel.frame_with(vec![egui::Event::PointerMoved(at.center())]);
+        assert_eq!(panel.painted(&name).len(), before, "the tooltip waits for a rest");
         panel.advance(craft::ui::contract::tooltip::DELAY);
         panel.frame();
         panel.frame();
         let shown = panel.painted(&name);
+        let clips = panel.painted_clips(&name);
         assert_eq!(shown.len(), before + 1, "a rest on the cut CMYK menu shows {name:?} whole: {shown:?}");
-        assert!(shown.iter().any(|rect| !at.contains_rect(*rect)), "the whole name shows outside the menu: {shown:?} {at:?}");
+        assert!(
+            shown.iter().zip(&clips).any(|(rect, clip)| clip.contains_rect(*rect) && !at.contains_rect(*rect)),
+            "the whole name is visible outside the menu: {shown:?} {clips:?} {at:?}"
+        );
+        panel.frame_with(vec![egui::Event::PointerMoved(egui::pos2(239.0, 599.0))]);
+        panel.advance(craft::ui::contract::tooltip::DELAY);
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.painted(&name).len(), before, "leaving the menu dismisses the tooltip");
     }
 
     #[test]
