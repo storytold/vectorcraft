@@ -131,9 +131,10 @@ pub struct VariationAxis {
 }
 
 /// Faces of variable fonts instanced at axis settings their named instances don't have
-/// ([`FontDb::instance`]). Each setting of a face keeps its id for the life of the process, so a
+/// ([`FontDb::instance`]). Each setting of a face keeps its id while the face is loaded, so a
 /// laid-out glyph's face can be found again ([`FontDb::face_by_id`]) after the built face was
-/// dropped to bound the memory the cache holds.
+/// dropped to bound the memory the cache holds. A rescan that drops the face drops its settings
+/// too, and the settings of the faces instanced from them ([`FontDb::load_system_fonts`]).
 #[derive(Default)]
 pub(super) struct Instances {
     /// The id of each face and setting.
@@ -149,6 +150,19 @@ pub(super) type InstanceKey = (u32, Vec<([u8; 4], u32)>);
 
 /// How many instanced faces [`Instances::live`] holds at most.
 pub(crate) const MAX_LIVE_INSTANCES: usize = 256;
+
+/// A font file's size in bytes (a suitcase font's resource fork's) and its modification time, or
+/// `None` for the time when the file system does not give one ([`FontFace::file_stamp`]).
+pub(super) type FileStamp = (u64, Option<std::time::SystemTime>);
+
+/// The [`FileStamp`] of the file at `path` now; `None` when its metadata cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    // A suitcase font has nothing in its data fork: its fonts are in the resource fork.
+    let len = if meta.len() == 0 { crate::suitcase::fork_len(path) } else { meta.len() };
+    Some((len, meta.modified().ok()))
+}
 
 #[derive(Clone)]
 pub(super) enum FontBytes {
@@ -181,6 +195,11 @@ pub struct FontFace {
     /// The file the face was read from (cataloged system fonts); `None` for the bundled fonts and
     /// fonts added as bytes.
     pub(super) path: Option<std::path::PathBuf>,
+    /// The [`FileStamp`] [`Self::path`] had just before the face's bytes were read from it; `None`
+    /// without a path, or when the file's metadata could not be read then. A rescan drops a face
+    /// whose file now has another stamp, or whose metadata can no longer be read, and a face
+    /// without a stamp whose file's metadata can now be read ([`FontDb::load_system_fonts`]).
+    pub(super) file_stamp: Option<FileStamp>,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).
     pub(crate) ascent: f64,

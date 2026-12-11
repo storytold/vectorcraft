@@ -861,6 +861,65 @@ fn shadow_of_offscreen_object_is_not_culled() {
     assert!(lum(img.pixel(10, 40)) < 100, "{row:?}");
 }
 
+/// Item effects can move paint into the view even when the original path is far outside it.
+#[test]
+fn object_shadows_include_moved_fill_and_stroke_geometry() {
+    for stroke in [false, true] {
+        for movement in [0, 10_000, 20_000] {
+            let mut d = doc_with(
+                Rect::new(-10_000.0, 20.0, -100.0, 40.0),
+                Color::WHITE,
+                vec![("stylize.dropShadow", json!({"x": 0, "y": 10, "blur": 0, "opacity": 100}))],
+            );
+            let id = d.layers[0].children().unwrap()[0].id;
+            let n = d.node_mut(id).unwrap();
+            if stroke {
+                let effects = n.appearance.effects.clone();
+                n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 4.0).into();
+                n.appearance.effects = effects;
+            }
+            let item = &mut n.appearance.items[usize::from(stroke)];
+            item.effects_mut().push(Effect { id: "distort.transform".into(), params: json!({"moveH": movement}), visible: true });
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            for threads in [0, 2] {
+                let mut renderer = Renderer::new();
+                renderer.threads = threads;
+                let image = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+                if movement == 10_000 {
+                    assert!(lum(image.pixel(50, 49)) < 100, "stroke {stroke}, threads {threads}: moved paint casts a visible shadow");
+                    assert_eq!(lum(image.pixel(50, 70)), WHITE, "the shadow stays within its painted reach");
+                } else {
+                    assert_eq!(lum(image.pixel(50, 49)), WHITE, "stroke {stroke}, movement {movement}: offscreen paint casts no shadow here");
+                }
+            }
+        }
+    }
+}
+
+/// A fill's raster effects belong to the silhouette of its object's later shadow.
+#[test]
+fn object_shadows_include_fill_raster_effect_reach() {
+    let mut d = doc_with(
+        Rect::new(30.0, -100.0, 70.0, -80.0),
+        Color::WHITE,
+        vec![("stylize.dropShadow", json!({"x": 0, "y": 30, "blur": 0, "opacity": 100}))],
+    );
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 0, "y": 100, "blur": 0, "opacity": 100}),
+        visible: true,
+    });
+    for threads in [0, 2] {
+        let mut renderer = Renderer::new();
+        renderer.threads = threads;
+        let image = renderer.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() });
+        assert!(lum(image.pixel(50, 10)) < 100, "the fill's own shadow reaches the view");
+        assert!(lum(image.pixel(50, 40)) < 100, "threads {threads}: the object casts a shadow of the fill's shadow");
+        assert_eq!(lum(image.pixel(50, 60)), WHITE, "the nested shadows do not cover unrelated pixels");
+    }
+}
+
 #[test]
 fn geometry_effect_is_rendered() {
     let r = Rect::new(30.0, 30.0, 70.0, 70.0);
@@ -4608,6 +4667,11 @@ fn an_image_inner_glow_follows_its_visible_pixels() {
         let mut r = Renderer::new();
         r.threads = threads;
         let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert_eq!(img.pixels.len(), 100 * 100 * 4);
+        assert!(
+            img.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "threads {threads}: the glow's alpha mask leaves the opaque canvas intact"
+        );
         for (x, y) in [(31, 50), (40, 31), (45, 50)] {
             assert!(lum(img.pixel(x, y)) < 10, "threads {threads}: no glow on the transparent pixels at ({x}, {y}): {:?}", img.pixel(x, y));
         }

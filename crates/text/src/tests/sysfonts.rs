@@ -114,8 +114,7 @@ fn steady_fonts_hold_back_other_threads_font_changes() {
 /// change [`crate::layout_inputs`] only once the guard is dropped.
 #[test]
 fn steady_fonts_hold_back_other_threads_hyphenation_changes() {
-    let db = FontDb::with_font_dirs(vec![]);
-    let steady = crate::test_fonts::steady_fonts(&db);
+    let steady = crate::test_fonts::steady_fonts(FontDb::global());
     let before = crate::layout_inputs();
     std::thread::scope(|scope| {
         let setting = scope.spawn(|| crate::set_hyphenation_exceptions(&crate::hyphenation_exceptions()));
@@ -286,6 +285,30 @@ fn collection(faces: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(&f);
     }
     out
+}
+
+/// The font `data` with `extra` font units added to every advance width in its `hmtx` table: a
+/// new version of the font, spaced wider, of the same size and with the same names.
+fn respaced(mut data: Vec<u8>, extra: u16) -> Vec<u8> {
+    let (hmtx, metrics) = {
+        let font = skrifa::FontRef::new(&data).unwrap();
+        let hmtx = font.table_directory.table_records().iter().find(|r| r.tag() == skrifa::Tag::new(b"hmtx")).unwrap().offset() as usize;
+        (hmtx, usize::from(skrifa::raw::TableProvider::hhea(&font).unwrap().number_of_h_metrics()))
+    };
+    for at in (0..metrics).map(|i| hmtx + 4 * i) {
+        let width = u16::from_be_bytes([data[at], data[at + 1]]);
+        data[at..at + 2].copy_from_slice(&(width + extra).to_be_bytes());
+    }
+    data
+}
+
+/// Writes `data` over the font file at `path` and moves its modification time on by two seconds:
+/// a font exported again under the same name. The file system's clock may not tick between two
+/// writes in a test.
+fn write_again(path: &Path, data: &[u8]) {
+    let before = std::fs::metadata(path).unwrap().modified().unwrap();
+    std::fs::write(path, data).unwrap();
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(before + std::time::Duration::from_secs(2)).unwrap();
 }
 
 /// A font folder (with a subfolder, a damaged font and a file that isn't a font) holding
@@ -512,6 +535,132 @@ fn rescanning_drops_loaded_fonts_removed_since() {
     assert_eq!(db.outline(&again, glyph).elements(), db.outline(&face, glyph).elements());
 }
 
+/// A font file written again under the same name, at the same size (a font editor exporting a new
+/// version into the font folder), replaces the faces loaded from it at the next rescan: type takes
+/// the new version's spacing, and the old version's cached outlines are dropped. So does a file
+/// written again at another size with the same modification time. Faces of files that did not
+/// change stay loaded as they were.
+#[test]
+fn rescanning_reloads_fonts_written_again_under_the_same_name() {
+    let dir = font_dir("written-again");
+    let regular = dir.join("Sysfont-Regular.ttf");
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let old = db.face(FAMILY, "Regular").unwrap();
+    let bold = db.face(FAMILY, "Bold").unwrap();
+    let glyph = old.glyph_for('A');
+    let (width, outline) = (old.advance(glyph), db.outline(&old, glyph));
+    let generation = db.generation();
+
+    write_again(&regular, &respaced(std::fs::read(&regular).unwrap(), 100));
+    assert!(db.installed_fonts_changed());
+    assert_eq!(db.load_system_fonts(), 2);
+    let new = db.face(FAMILY, "Regular").unwrap();
+    assert_ne!(new.id(), old.id(), "the face is loaded again from the file");
+    assert_eq!(new.advance(glyph), width + 100.0, "the new version's spacing");
+    assert!(db.face_by_id(old.id()).is_none());
+    assert!(!Arc::ptr_eq(&db.outline(&old, glyph), &outline), "its cached outlines are dropped");
+    assert_ne!(db.generation(), generation, "type set in it is laid out again");
+    assert_eq!(db.face(FAMILY, "Bold").unwrap().id(), bold.id(), "a file that did not change keeps its face");
+
+    // Scanned again with nothing changed: the face loaded from the new version stays.
+    assert_eq!(db.load_system_fonts(), 2);
+    assert_eq!(db.face(FAMILY, "Regular").unwrap().id(), new.id());
+
+    // Another size, the same modification time: loaded again too.
+    let time = std::fs::metadata(&regular).unwrap().modified().unwrap();
+    let mut longer = respaced(std::fs::read(&regular).unwrap(), 100);
+    longer.extend_from_slice(&[0; 4]);
+    std::fs::write(&regular, &longer).unwrap();
+    std::fs::File::options().write(true).open(&regular).unwrap().set_modified(time).unwrap();
+    assert_eq!(db.load_system_fonts(), 2);
+    let last = db.face(FAMILY, "Regular").unwrap();
+    assert_ne!(last.id(), new.id());
+    assert_eq!(last.advance(glyph), width + 200.0);
+}
+
+/// A variable font's faces instanced at other axis settings ([`FontDb::instance`]), and the faces
+/// instanced from those in turn, leave with the face they were made from when its file is written
+/// again. A rescan that finds the file unchanged keeps them all.
+#[test]
+fn rescanning_drops_instances_of_fonts_written_again() {
+    let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-written-again-variable", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Variable.ttf");
+    let first = crate::test_fonts::variable_font().expect("the variable test font builds");
+    std::fs::write(&file, &first).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let face = db.face(crate::test_fonts::VARIABLE_FAMILY, "Regular").unwrap();
+    let axes = std::collections::BTreeMap::from([("wght".to_string(), 600.0)]);
+    let instance = db.instance(&face, &axes);
+    assert_ne!(instance.id(), face.id(), "an instance of its own");
+    assert!(db.face_by_id(instance.id()).is_some());
+    let heavier = std::collections::BTreeMap::from([("wght".to_string(), 700.0)]);
+    let nested = db.instance(&instance, &heavier);
+    assert_ne!(nested.id(), instance.id(), "an instance of the instance");
+    assert!(db.face_by_id(nested.id()).is_some());
+
+    // Scanned with the file unchanged: every instance stays.
+    db.load_system_fonts();
+    assert_eq!(db.face_by_id(instance.id()).map(|f| f.id()), Some(instance.id()));
+    assert_eq!(db.face_by_id(nested.id()).map(|f| f.id()), Some(nested.id()));
+
+    write_again(&file, &respaced(first, 100));
+    db.load_system_fonts();
+    assert!(db.face_by_id(face.id()).is_none());
+    assert!(db.face_by_id(instance.id()).is_none(), "the instance of the old version is dropped");
+    assert!(db.face_by_id(nested.id()).is_none(), "the instance of that instance is dropped too");
+    let again = db.face(crate::test_fonts::VARIABLE_FAMILY, "Regular").unwrap();
+    assert_ne!(db.instance(&again, &axes).id(), instance.id());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A face loaded as the fallback for a character no other font has, and a face loaded from a file
+/// read for a search ([`FontDb::read_unloaded_file`], [`FontDb::load_read_face`]), are loaded
+/// again once their file is written again, as a face loaded by its family name is.
+#[test]
+fn rescanning_reloads_fallback_and_searched_faces_written_again() {
+    const C: char = '\u{F0001}';
+    let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-written-again-fallback", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = renamed("SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(&base).unwrap();
+    let mut builder = write_fonts::FontBuilder::new();
+    builder.add_raw(write_fonts::types::Tag::new(b"cmap"), crate::embed::cmap(&[(C as u32, 1)]).unwrap());
+    for r in font.table_directory.table_records() {
+        let tag = write_fonts::types::Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag()).unwrap().as_bytes());
+        }
+    }
+    let file = dir.join("Covering.ttf");
+    let first = builder.build();
+    std::fs::write(&file, &first).unwrap();
+
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert_eq!(db.load_system_fonts(), 1);
+    let old = db.face_covering(C).unwrap();
+    assert_eq!(old.path().map(std::fs::canonicalize).unwrap().unwrap(), std::fs::canonicalize(&file).unwrap());
+    let width = old.advance(1);
+    write_again(&file, &respaced(first.clone(), 100));
+    db.load_system_fonts();
+    assert!(db.face_by_id(old.id()).is_none(), "the fallback face of the old version is dropped");
+    let new = db.face_covering(C).unwrap();
+    assert_eq!(new.advance(1), width + 100.0);
+
+    // Read for a search and loaded from what was read.
+    let searched = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert_eq!(searched.load_system_fonts(), 1);
+    let read = searched.read_unloaded_file(&file, u64::MAX).faces.into_iter().next().unwrap();
+    let read = searched.load_read_face(read);
+    write_again(&file, &first);
+    searched.load_system_fonts();
+    assert!(searched.face_by_id(read.id()).is_none(), "the searched face of the old version is dropped");
+    assert_eq!(searched.face(FAMILY, "Regular").unwrap().advance(1), width);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The scan dates each installed family by its font files' creation times: a family installed
 /// just now is recently added for 30 days, and leaves the list when its files are removed and the
 /// folders scanned again. Where the file system keeps no creation time, nothing is listed.
@@ -609,6 +758,103 @@ fn font_lists_leave_out_hidden_system_families_which_still_resolve() {
     // Loading it changed the fonts: the list is built again, still without it.
     let again = db.menu_family_list();
     assert!(!Arc::ptr_eq(&listed, &again) && *listed == *again);
+}
+
+/// With a lister that names every font the platform lists as available (CoreText's on macOS), the
+/// fonts in the font folders that it leaves out (kept for documents only, or turned off by the
+/// user) are left out of the font menus, also once a document loads them, and still resolve. A
+/// font turned back on is listed after the next rescan. A font added from bytes, of a family the
+/// catalog does not hold, is listed. A lister that is not complete hides nothing.
+#[test]
+fn font_lists_leave_out_the_system_fonts_a_complete_lister_leaves_out() {
+    use craft::font_catalog::{FontEnv, Os};
+    const LISTED: &str = "Listed Sans 3";
+    const DOC_ONLY: &str = "DocOnly Sans3";
+    const TURNED_OFF: &str = "TurnedOffSans";
+    const ADDED: &str = "Added Sans 33";
+    let root = std::env::temp_dir().join(format!("vc-sysfonts-{}-complete-lister", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let fonts = root.join("System/Library/Fonts");
+    let user = root.join("home/Library/Fonts");
+    std::fs::create_dir_all(fonts.join("Supplemental")).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(fonts.join("Listed.ttf"), renamed_to("SourceSans3-Regular.ttf", LISTED)).unwrap();
+    std::fs::write(fonts.join("Supplemental/DocOnly.ttf"), renamed_to("SourceSans3-Regular.ttf", DOC_ONLY)).unwrap();
+    std::fs::write(user.join("TurnedOff.ttf"), renamed_to("SourceSans3-Regular.ttf", TURNED_OFF)).unwrap();
+    let env = FontEnv { os: Os::MacOs, root: root.clone(), home: Some(root.join("home")), ..Default::default() };
+    let named = Arc::new(std::sync::Mutex::new(vec![fonts.join("Listed.ttf")]));
+    let listed_now = Arc::clone(&named);
+    let lister = move || listed_now.lock().unwrap().clone();
+
+    let db = FontDb::for_platform_lister_test(env.clone(), Arc::new(lister.clone()), true);
+    let menu = db.menu_family_list();
+    assert!(has(&menu, LISTED) && has(&menu, FALLBACK_FAMILY), "{menu:?}");
+    assert!(!has(&menu, DOC_ONLY) && !has(&menu, TURNED_OFF), "{menu:?}");
+    assert!(has(&db.families(), DOC_ONLY) && has(&db.families(), TURNED_OFF));
+    // A document that names one still finds it, and loading it leaves it out of the menus.
+    assert_eq!(db.face(DOC_ONLY, "Regular").unwrap().family, DOC_ONLY);
+    let loaded = db.menu_family_list();
+    assert!(!Arc::ptr_eq(&menu, &loaded) && !has(&loaded, DOC_ONLY), "{loaded:?}");
+    assert_eq!(db.add_font(renamed_to("SourceSans3-Regular.ttf", ADDED)), 1);
+    assert!(has(&db.menu_family_list(), ADDED));
+    // Turning a font back on changes no file; the next rescan lists it.
+    let before = db.menu_family_list();
+    named.lock().unwrap().push(user.join("TurnedOff.ttf"));
+    db.load_system_fonts();
+    let after = db.menu_family_list();
+    assert!(!has(&before, TURNED_OFF) && has(&after, TURNED_OFF) && !has(&after, DOC_ONLY), "{after:?}");
+
+    let not_complete = FontDb::for_platform_lister_test(env, Arc::new(lister), false);
+    let menu = not_complete.menu_family_list();
+    assert!(has(&menu, LISTED) && has(&menu, DOC_ONLY) && has(&menu, TURNED_OFF), "{menu:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn truncated_platform_lists_keep_folder_fonts_available_until_a_complete_rescan() {
+    use craft::font_catalog::{FontEnv, Os};
+    const LISTED: &str = "Listed Sans 3";
+    const RECOVERED: &str = "Again Sans 33";
+    const HIDDEN: &str = "Other Sans 33";
+    const EXTERNAL: &str = "Outer Sans 33";
+    let root = std::env::temp_dir().join(format!("vc-sysfonts-{}-truncated-lister", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let fonts = root.join("System/Library/Fonts");
+    std::fs::create_dir_all(&fonts).unwrap();
+    for (name, family) in [("Listed.ttf", LISTED), ("Again.ttf", RECOVERED), ("Other.ttf", HIDDEN)] {
+        std::fs::write(fonts.join(name), renamed_to("SourceSans3-Regular.ttf", family)).unwrap();
+    }
+    let listed = fonts.join("Listed.ttf");
+    let external = root.join("000-external.ttf");
+    std::fs::write(&external, renamed_to("SourceSans3-Regular.ttf", EXTERNAL)).unwrap();
+    let mut duplicates = vec![listed.clone(); 65_536];
+    duplicates.push(fonts.join("Again.ttf"));
+    let named = Arc::new(std::sync::Mutex::new(duplicates));
+    let current = named.clone();
+    let env = FontEnv { os: Os::MacOs, root: root.clone(), home: Some(root.join("home")), ..Default::default() };
+    let db = FontDb::for_platform_lister_test(env, Arc::new(move || current.lock().unwrap().clone()), true);
+    let menu = db.menu_family_list();
+    assert!(has(&menu, LISTED) && has(&menu, RECOVERED), "a later path after duplicates stays available: {menu:?}");
+    assert!(!has(&menu, HIDDEN), "the deduplicated list is complete: {menu:?}");
+    let incomplete: Vec<_> = std::iter::once(listed.clone())
+        .chain(std::iter::once(external))
+        .chain((0..65_536).map(|n| root.join(format!("absent-{n}.ttf"))))
+        .chain(std::iter::once(fonts.join("Again.ttf")))
+        .collect();
+    for _ in 0..2 {
+        *named.lock().unwrap() = incomplete.clone();
+        db.load_system_fonts();
+        let menu = db.menu_family_list();
+        assert!(has(&menu, LISTED) && has(&menu, RECOVERED) && has(&menu, HIDDEN), "an incomplete scan hides no folder font: {menu:?}");
+        assert!(has(&menu, EXTERNAL), "an incomplete scan still reads bounded files outside font folders: {menu:?}");
+        assert_eq!(db.face(RECOVERED, "Regular").unwrap().family, RECOVERED);
+        assert!(has(&db.menu_family_list(), RECOVERED));
+        *named.lock().unwrap() = vec![listed.clone()];
+        db.load_system_fonts();
+        let menu = db.menu_family_list();
+        assert!(has(&menu, LISTED) && !has(&menu, RECOVERED) && !has(&menu, HIDDEN), "a complete rescan filters again: {menu:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

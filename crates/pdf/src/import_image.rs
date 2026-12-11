@@ -13,7 +13,9 @@
 //! Separation, or a DeviceN of one colorant) keeps it: its tints are read as a grayscale image
 //! ([`tint_gray`]) that the ink colorizes. A gray or RGB JPEG is kept as it is ([`plain_jpeg`]),
 //! an ICC-based one carrying its color space's profile, and its mask, if any, becomes its opacity
-//! mask. Every other image is read as RGB by the interpreter.
+//! mask. A decoded DeviceGray image ([`device_gray`]) is read by the
+//! interpreter and kept as a grayscale image while its levels stay neutral ([`neutral_levels`]).
+//! Every other image is read as RGB by the interpreter.
 
 use craft::pdf::syntax::object::stream::{ImageColorSpace, ImageDecodeParams};
 use craft::pdf::syntax::object::{Array, Dict, Name, Stream};
@@ -156,6 +158,22 @@ const MAX_INTENTS: usize = 16;
 /// Is the image's color space DeviceCMYK (or its inline abbreviation)?
 fn device_cmyk(d: &Dict<'_>) -> bool {
     d.get::<Name<'_>>(key(d, b"ColorSpace", b"CS")).is_some_and(|n| matches!(n.as_ref(), b"DeviceCMYK" | b"CMYK"))
+}
+
+/// Is the image's color space DeviceGray (or its inline abbreviation)?
+pub(crate) fn device_gray(st: &Stream<'_>) -> bool {
+    let d = st.dict();
+    d.get::<Name<'_>>(key(d, b"ColorSpace", b"CS")).is_some_and(|n| matches!(n.as_ref(), b"DeviceGray" | b"G"))
+}
+
+/// The gray levels of RGB samples `rgb` when every pixel is a neutral gray (red, green and blue
+/// equal); `None` at the first pixel that is not, and when `rgb` ends with an incomplete pixel.
+pub(crate) fn neutral_levels(rgb: &[u8]) -> Option<Vec<u8>> {
+    let (px, rest) = rgb.as_chunks::<3>();
+    if !rest.is_empty() {
+        return None;
+    }
+    px.iter().map(|&[r, g, b]| (r == g && g == b).then_some(r)).collect()
 }
 
 /// Each component's Decode range (`[0 1]` each when the array is missing or malformed).
@@ -365,4 +383,17 @@ pub(crate) fn tint_gray(st: &Stream<'_>, width: u32, height: u32) -> Result<Vec<
 pub(crate) fn has_mask(st: &Stream<'_>) -> bool {
     let d = st.dict();
     d.contains_key(b"SMask") || d.contains_key(b"Mask") || d.get::<u8>(b"SMaskInData").is_some_and(|v| v != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::neutral_levels;
+
+    #[test]
+    fn neutral_levels_take_gray_pixels_only() {
+        assert_eq!(neutral_levels(&[0, 0, 0, 128, 128, 128]), Some(vec![0, 128]));
+        assert_eq!(neutral_levels(&[0, 0, 0, 128, 127, 128]), None, "a tinted pixel");
+        assert_eq!(neutral_levels(&[42, 42, 42, 255]), None, "an incomplete pixel");
+        assert_eq!(neutral_levels(&[]), Some(vec![]));
+    }
 }

@@ -477,7 +477,7 @@ pub fn written_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: 
     let g = &st.path_gradient()?.gradient;
     let clip = match outlines {
         [one] => one.clone(),
-        _ => vectorcraft_pathops::stroke_region(outlines).to_bezpath(),
+        _ => craft_pathops::stroke_region(outlines).to_bezpath(),
     };
     let grow = if g.stops.iter().all(|s| s.opacity >= 1.0) { SLICE_GROW } else { 0.0 };
     let unrolled = g.unrolled();

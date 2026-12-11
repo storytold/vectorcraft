@@ -792,7 +792,7 @@ fn pathfinder_effect_on_a_group_with_type_cuts_the_glyphs_out() {
     let glyphs = effects::outline_text(&node(&s, t)).unwrap();
     let b = glyphs.geometric_bounds().unwrap();
     assert!(b.x0 > 105.0 && b.y0 > 105.0 && b.x1 < 195.0 && b.y1 < 195.0, "the type lies inside the square: {b:?}");
-    let area = |n: &vectorcraft_doc::Node| effects::member_shapes(None, n).iter().map(|(p, r)| vectorcraft_pathops::area(p, *r)).sum::<f64>();
+    let area = |n: &vectorcraft_doc::Node| effects::member_shapes(None, n).iter().map(|(p, r)| craft_pathops::area(p, *r)).sum::<f64>();
     let glyph_area = area(&glyphs);
     s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
     let g = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
