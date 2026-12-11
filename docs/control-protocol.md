@@ -181,7 +181,7 @@ color group selected alone in the Swatches panel; its `ui.dialog.confirm` runs `
 the dialog open; when another document is active, or the color group at the group's place in the list no longer has the
 name and swatches it opened with, the confirm closes the dialog and renames nothing.
 
-The Color Picker is a dialog too: `engine.execute {command: "ui.colorPicker", params: {stroke?, color?}}` opens it for the fill (or stroke) proxy; `ui.dialog.set {field: "hex", value: "00FF00"}` (or `color`, `channel`, `webOnly`, `swatches`) then `ui.dialog.confirm` applies the colour through `paint.setFill` / `paint.setStroke`.
+`engine.execute {command: "ui.colorPicker", params: {stroke?, color?}}` opens the Color Picker for the fill (or stroke) proxy. After `ui.dialog.set {field: "hex", value: "00FF00"}` (or `color`, `channel`, `webOnly`, `swatches`), `ui.dialog.confirm` applies the color through `paint.setFill` / `paint.setStroke`. When the proxy shows a gradient, `ui.dialog.confirm` changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art.
 
 Sample Color from Screen: `ui.sampleScreenColor {stroke?, picker?}` shows the system's color sampler (macOS; Linux through the XDG desktop portal's [PickColor](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html); Windows; browsers with an EyeDropper) and returns `null` at once. When the person at the computer clicks a color anywhere on the screen, it runs `paint.setFill` (or `paint.setStroke`) with that color as one undo step, or with `picker: true` sets the open Color Picker's `color`; a cancel (Escape on macOS, Windows and in browsers) leaves the colors as they were. The sampled display sRGB color is converted into the working RGB space. `ui.inspect` reports `screenSampler: true` until the sampler answers. On Windows, the sampler copies every monitor when it is shown and covers them with that still copy under a crosshair: a left click picks the copied pixel, read as sRGB (the colors of HDR and wide-gamut displays are not converted), and Escape, a click of another mouse button or switching to another window cancels. A screen that can't be copied puts a message in the status bar and ends the wait. On Linux, a session without a portal that has PickColor, a portal that does not return from the call within 25 seconds (VectorCraft's own limit) or leaves the bus before it answers, and a portal that ends the request in another way each put a message in the status bar and end the wait, so the sampler can be shown again. A portal that returns from the call and then neither answers nor leaves the bus keeps the sampler open. Without a sampler (FreeBSD, DragonFly BSD, NetBSD, OpenBSD, other browsers) the call returns an error. To read a color from VectorCraft's own window without a person, call `ui.screenshot`.
 
@@ -549,8 +549,10 @@ there. The same menu's Add Command submenu searches the Command Palette's result
 `toolbar.addCommand {command, toolbar, at}` moves one to place `at` among the command buttons (Move Up and Move Down
 in the button's context menu), and `toolbar.removeCommand {command, toolbar}` takes one off (Remove Command in the
 menu, Remove from Toolbar in the context menu). `command` is a palette result's id: a command's id, or
-`plugin:<id>`, `effect:<id>` or `panel:<id>`. A click on the button runs what the command's menu item runs, and the
-button is dimmed while that item is. A missing `toolbar` is an error for both and changes nothing. For
+`plugin:<id>`, `effect:<id>` or `panel:<id>`; or a menu bar item's, which the menu's Add Menu Item submenu adds: a
+command's id, a space and the item's params as JSON with no spaces (`object.align {"horizontal":"left"}`), or `menu:`
+and the English menu path of an item that is not built yet. A click on the button runs what the command's menu item
+runs, and the button is dimmed while that item is, and pressed while it is checked. A missing `toolbar` is an error for both and changes nothing. For
 `toolbar.addCommand`, an unknown command, a tool, a command that needs params a click does not give
 (`toolbar.addTool`) or a place past the end is also an error and changes nothing. `toolbar.removeCommand` with a
 command the toolbar has no button for, a tool's id included, is not an error: it answers with the toolbar's command
@@ -1151,7 +1153,7 @@ Colour adjustment effects (Effect → Color Adjustments) open the `effect` dialo
 Halftone… (`engine.execute {command: "ui.menuDialog", params: {command: "object.vectorHalftone"}}`) opens the
 `object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`,
 `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one undo step.
-The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, and `gridDotsAngle`. A named style hides
+The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`, and `mergingDotsAngle`. A named style hides
 Shape and Angle, which apply only with Custom.
 
 Tool options last: `tool.setOption {key, value}` or `{values: {…}}` (and `tool` to set another tool's) sets them, and
