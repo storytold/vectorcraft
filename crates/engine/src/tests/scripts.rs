@@ -147,6 +147,36 @@ fn pipes_and_folders_are_not_read() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A param of the wrong type is an error that names it, before any file is read, instead of a
+/// reply that leaves the included files out.
+#[test]
+fn a_param_of_the_wrong_type_is_refused() {
+    let dir = folder("types");
+    std::fs::write(dir.join("scripts/main.jsx"), "#include 'lib/net.jsxinc'\n").unwrap();
+    std::fs::write(dir.join("scripts/lib/net.jsxinc"), "var s = new Socket();\n").unwrap();
+    let path = dir.join("scripts/main.jsx").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    let none = dir.join("none.jsx").to_string_lossy().into_owned();
+    for bad in [json!("true"), json!(1), json!([true]), json!({"on": true})] {
+        for path in [&path, &none] {
+            let e = s.execute("script.check", &json!({"path": path, "includes": bad})).unwrap_err().to_string();
+            assert!(e.contains("`includes` must be true or false"), "{bad}: {e}");
+        }
+        let e = s.execute("script.check", &json!({"data": "alert(1);", "includes": bad})).unwrap_err().to_string();
+        assert!(e.contains("`includes` must be true or false"), "{bad}: {e}");
+    }
+    for key in ["path", "data", "dataBase64", "name"] {
+        let mut p = json!({"path": path, "includes": true});
+        p[key] = json!(5);
+        let e = s.execute("script.check", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}` must be a string")), "{p}: {e}");
+    }
+    for (includes, status) in [(true, "checked"), (false, "notRead")] {
+        assert_eq!(statuses(&check(json!({"path": path, "includes": includes}))), [status]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn kinds_limits_and_bad_params() {
     let kind = |p: Value| check(p)["kind"].as_str().unwrap().to_string();
