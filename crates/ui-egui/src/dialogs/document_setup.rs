@@ -566,7 +566,11 @@ fn color(mode: ColorMode) -> Vec<PropertyRow> {
     let convert = if mode == ColorMode::Rgb { tl!("Convert to CMYK") } else { tl!("Convert to RGB") };
     let mut rows = vec![
         section(tl!("Document Color Mode")),
-        choice("colorMode", tl!("Color Mode:"), [("rgb", "RGB Color"), ("cmyk", "CMYK Color")].map(|(a, b)| (a.to_string(), b.to_string()))),
+        choice(
+            "colorMode",
+            tl!("Color Mode:"),
+            [("rgb", tl!("RGB Color")), ("cmyk", tl!("CMYK Color"))].map(|(id, label)| (id.to_string(), label.to_string())),
+        ),
         PropertyRow::field(Param::new("convertColors", convert, ParamKind::bool(true)).enabled_when_in("colorMode", others)),
         section(tl!("Assign Profile")),
     ];
@@ -682,6 +686,41 @@ mod tests {
         panel.click("OK");
         let app = panel.app();
         assert!(!is_open(&app), "{}", app.ui.status);
+    }
+
+    /// Choosing an interface-language color mode still submits the original mode ID.
+    #[test]
+    fn color_mode_choices_use_the_interface_language_and_keep_their_ids() {
+        use crate::i18n::{self, LangExt as _};
+
+        // The interface language is process-wide.
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::color_mode_choices_use_the_interface_language_and_keep_their_ids") {
+            return;
+        }
+        i18n::set_current(i18n::Lang::from_code("cs").expect("cs registered"));
+        let mut panel = setup_panel("Color");
+        let field = "Barevný režim";
+        let convert = "Převést na CMYK";
+        assert_eq!(panel.value_role(field, Role::COMBO_BOX).as_deref(), Some("Barvy RGB"));
+        assert_eq!(panel_values(&panel)["colorMode"], json!("rgb"));
+        assert!(!panel.enabled_role(convert, Role::CHECK_BOX));
+
+        panel.click_role(field, Role::COMBO_BOX);
+        panel.key(Key::End, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(panel.value_role(field, Role::COMBO_BOX).as_deref(), Some("Barvy CMYK"));
+        let values = panel_values(&panel);
+        assert_eq!(values["colorMode"], json!("cmyk"));
+        assert_eq!(values["convertColors"], json!(true));
+        assert!(panel.enabled_role(convert, Role::CHECK_BOX));
+
+        panel.click_role(field, Role::COMBO_BOX);
+        panel.key(Key::Home, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(panel.value_role(field, Role::COMBO_BOX).as_deref(), Some("Barvy RGB"));
+        assert_eq!(panel_values(&panel)["colorMode"], json!("rgb"));
+        assert!(!panel.enabled_role(convert, Role::CHECK_BOX));
+        i18n::set_current(i18n::Lang::EN);
     }
 
     /// A language highlighted in the Language menu changes neither the language nor the quotes, and
