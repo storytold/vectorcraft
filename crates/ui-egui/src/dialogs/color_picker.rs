@@ -656,7 +656,7 @@ fn finish(
             super::recolor::answer_row(dialogs, *parent, open.row.clone());
             // CMYK inks or Lab values in the fields reach the row as they stand, not converted through sRGB.
             if r.picked.model.as_ref().is_some_and(|v| matches!(v.model, "cmyk" | "lab")) {
-                super::recolor::answer_model(dialogs, *parent, key, color_of(&r.picked));
+                super::recolor::answer_model(dialogs, *parent, key, picked_color(&r.picked));
             }
             if !super::save_for_web::take_palette_pick(app, *parent, key, open.start, r.picked.color) {
                 dialogs.with(|h| h.answer_color(*parent, key, r.picked.color));
