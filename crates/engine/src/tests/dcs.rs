@@ -641,7 +641,8 @@ fn two_plates_square() -> Vec<u8> {
 /// The bounds (width, height) of the clipping path of clip group `g`.
 fn clip_size(doc: &Document, g: NodeId) -> (f64, f64) {
     let NodeKind::Group { children, clip: true } = &doc.node(g).unwrap().kind else { panic!("a clip group: {:?}", doc.node(g).unwrap().kind) };
-    let b = children[0].geometric_bounds().expect("a clipping path");
+    let clip = vectorcraft_doc::clipping_path_in(children).expect("a clipping path");
+    let b = children[clip].geometric_bounds().expect("a clipping path");
     (b.width(), b.height())
 }
 

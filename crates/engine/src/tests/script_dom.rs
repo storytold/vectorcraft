@@ -5073,7 +5073,7 @@ fn remove_all_on_a_clip_group_releases_its_mask() {
 }
 
 /// `remove()` on a clip group's clipping path while other art stays in the group releases the
-/// mask, so the art above it is not made the clipping path, and so does emptying a clipping layer
+/// mask, so no other member is made the clipping path, and so does emptying a clipping layer
 /// with the document's `pageItems.removeAll()`.
 #[test]
 fn deleting_a_clipping_path_releases_its_mask() {
@@ -5086,7 +5086,8 @@ fn deleting_a_clipping_path_releases_its_mask() {
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
     let kids = |s: &Session| s.active().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
-    let mask = kids(&s)[0];
+    let mask = s.active().unwrap().doc.node(g).unwrap().clipping_path().unwrap().id;
+    assert_eq!(kids(&s).len(), 3);
     assert!(matches!(s.active().unwrap().doc.node(mask).unwrap().kind, NodeKind::Compound { .. }));
     s.execute("object.setProps", &json!({"id": mask.0, "name": "mask"})).unwrap();
     let clips = |s: &Session| s.active().unwrap().doc.node(g).unwrap().clips();

@@ -1540,7 +1540,7 @@ fn clip_group(s: &mut Session, ids: &[NodeId]) -> NodeId {
 fn clip_path_of(s: &Session, id: NodeId) -> vectorcraft_doc::Node {
     let n = node(s, id);
     assert!(n.clips(), "{id:?} still clips");
-    (*n.children().unwrap()[0]).clone()
+    (**n.clipping_path().unwrap()).clone()
 }
 
 /// Unpainted Objects leaves a clipping layer's clipping path, which has no paint of its own.
@@ -1582,19 +1582,28 @@ fn clean_up_keeps_a_group_or_type_used_as_a_clipping_path() {
     let mut s = session();
     let art = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
     let top = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
-    let g = clip_group(&mut s, &[art, top]);
     let unpainted = rect(&mut s, 20.0, 20.0, 10.0, 10.0);
     let stray = one_anchor_path(&mut s);
     let empty = NodeId(s.execute("text.create", &json!({"x": 10, "y": 10, "text": ""})).unwrap()["id"].as_u64().unwrap());
-    let inner = s
+    // Make takes no group as a clipping path, so the clip group is built as a file read gives it:
+    // the group on top of the art, marked as the clipping path.
+    let (g, inner) = s
         .edit("t", |d, _| {
             d.node_mut(unpainted).unwrap().appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+            let layer = d.parent_of(art);
             let members = [top, unpainted, stray, empty].map(|id| d.remove(id)).into_iter().collect::<std::result::Result<Vec<_>, _>>()?;
-            let inner = d.alloc_id();
-            d.children_mut(Some(g))?.insert(0, std::sync::Arc::new(vectorcraft_doc::Node::group(inner, members)));
-            Ok(inner)
+            let art = d.remove(art)?;
+            let mut inner = vectorcraft_doc::Node::group(d.alloc_id(), members);
+            inner.set_clipping_path(true);
+            let inner_id = inner.id;
+            let mut g = vectorcraft_doc::Node::group(d.alloc_id(), vec![art, std::sync::Arc::new(inner)]);
+            g.set_clips(true);
+            let g_id = g.id;
+            d.children_mut(layer)?.push(std::sync::Arc::new(g));
+            Ok((g_id, inner_id))
         })
         .unwrap();
+    assert_eq!(clip_path_of(&s, g).id, inner, "the marked group is the clipping path");
     let r = s.execute("object.path.cleanUp", &json!({})).unwrap();
     assert_eq!(r["removed"], 0);
     let clip = clip_path_of(&s, g);
