@@ -646,6 +646,23 @@ impl Node {
         }
     }
 
+    fn transform_area_frame_appearance(&mut self, a: Affine, k: Option<f64>, sc: &Scaling) {
+        if self.extras().area_frame_appearance.is_some()
+            && let Some(frame) = self.extras_mut().area_frame_appearance.as_deref_mut()
+        {
+            if let Some(k) = k
+                && sc.strokes
+            {
+                frame.scale_strokes(k);
+                if let Some(f) = sc.effects {
+                    frame.scale_effects(k, f);
+                }
+            }
+            frame.transform_gradients(a);
+            frame.transform_svg_filters(a);
+        }
+    }
+
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
         self.transform_extras(a, sc);
         // The path the objects are attached to, before it is transformed.
@@ -679,20 +696,7 @@ impl Node {
         if self.appearance.has_svg_filter() {
             self.appearance.transform_svg_filters(a);
         }
-        if self.extras().area_frame_appearance.is_some()
-            && let Some(frame) = self.extras_mut().area_frame_appearance.as_deref_mut()
-        {
-            if let Some(k) = k
-                && sc.strokes
-            {
-                frame.scale_strokes(k);
-                if let Some(f) = sc.effects {
-                    frame.scale_effects(k, f);
-                }
-            }
-            frame.transform_gradients(a);
-            frame.transform_svg_filters(a);
-        }
+        self.transform_area_frame_appearance(a, k, sc);
         if sc.patterns {
             crate::pattern::transform_pattern_paints(self, a);
         }
