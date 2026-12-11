@@ -34,6 +34,29 @@ fn help_links_open_through_the_main_windows_link_opener() {
     assert!(frames.opened().is_empty(), "the integration is not asked to open it too");
 }
 
+/// winit converts the position a window moves to at the scale of the display the window opened on. A window saved on a
+/// scale 1 display beside a scale 2 primary, where a new window opens on macOS, lands at its saved desktop position on
+/// macOS and at its saved desktop pixels elsewhere. A window with no saved position does not move.
+#[test]
+fn a_saved_window_moves_to_its_desktop_position_whatever_the_scale_of_the_display_it_opened_on() {
+    use craft::behavior::placement::Placement;
+    use craft::host::target::Os;
+    let opened_on = 2.0;
+    // On the scale 1 display right of the primary, and on the primary itself.
+    for (at, scale, points) in [([2200, 100], 1.0, [2200.0, 100.0]), ([400, 200], 2.0, [200.0, 100.0])] {
+        let mut saved = Placement::new([1200.0, 800.0], scale);
+        saved.position_px = Some(at);
+        let mac = outer_position(&saved, Os::Mac).map(|p| p.to_logical::<f64>(opened_on));
+        assert_eq!(mac.map(|p| [p.x, p.y]), Some(points), "macOS, saved at {at:?} at scale {scale}");
+        for os in [Os::Windows, Os::Linux] {
+            let pixels = outer_position(&saved, os).map(|p| p.to_physical::<i32>(opened_on));
+            assert_eq!(pixels.map(|p| [p.x, p.y]), Some(at), "{os:?}, saved at {at:?} at scale {scale}");
+        }
+    }
+    let unsaved = Placement::new([1200.0, 800.0], 1.0);
+    assert!(outer_position(&unsaved, Os::Mac).is_none() && outer_position(&unsaved, Os::Windows).is_none());
+}
+
 /// The saved UI state of an old `ui.json`, as the legacy import reads it.
 fn legacy_ui(bytes: &[u8]) -> Option<vectorcraft_ui_egui::UiState> {
     vectorcraft_ui_egui::parse_legacy(bytes).ok().map(|(settings, _)| settings.ui)

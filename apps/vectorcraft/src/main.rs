@@ -123,7 +123,7 @@ fn restore_main_window(
     wayland: bool,
 ) {
     use craft::behavior::placement::{Defaults, Placement, place};
-    use winit::dpi::{LogicalSize, PhysicalPosition};
+    use winit::dpi::LogicalSize;
 
     let home = home_monitor(window, monitors);
     let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
@@ -135,13 +135,26 @@ fn restore_main_window(
         placement.repaired()
     });
     let placement = place(saved.as_ref(), monitors, home, &defaults);
-    if let Some([x, y]) = placement.position_px {
-        window.set_outer_position(PhysicalPosition::new(x, y));
+    if let Some(position) = outer_position(&placement, craft::host::target::Os::current()) {
+        window.set_outer_position(position);
     }
     let [width, height] = placement.normal.size;
     let _ = window.request_inner_size(LogicalSize::new(width, height));
     if placement.maximized {
         window.set_maximized(true);
+    }
+}
+
+/// The saved outer top-left corner of `placement` in the space the window system on `os` moves windows in: desktop
+/// points on macOS, desktop pixels elsewhere. `None` when no position is saved.
+fn outer_position(placement: &craft::behavior::placement::Placement, os: craft::host::target::Os) -> Option<winit::dpi::Position> {
+    use craft::behavior::placement::OuterPosition;
+    use winit::dpi::{LogicalPosition, PhysicalPosition};
+
+    match placement.outer_position(os)? {
+        OuterPosition::Points([x, y]) => Some(LogicalPosition::new(x, y).into()),
+        OuterPosition::Pixels([x, y]) => Some(PhysicalPosition::new(x, y).into()),
+        _ => None,
     }
 }
 
