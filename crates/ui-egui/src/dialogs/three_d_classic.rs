@@ -406,7 +406,10 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
     let surface = surface_number(fields);
     let map = maps_of(fields).into_iter().find(|m| m.surface == surface);
     let tokens = Env::of(ui).tokens.clone();
-    let size = vec2(ui.available_width().max(tokens.size.plot.width), tokens.size.plot.height);
+    // While the dialog measures its rows, the room offered is the widest the dialog may be: the view asks for its
+    // least width there, and fills the row once the dialog has its size.
+    let offered = if craft::ui::runtime::measure::active(ui.ctx()) { 0.0 } else { ui.available_width() };
+    let size = vec2(offered.max(tokens.size.plot.width), tokens.size.plot.height);
     let (room, response) = ui.allocate_exact_size(size, Sense::hover());
     let (width, height) = (flat.width.max(1e-6), flat.height.max(1e-6));
     let margin = f64::from(tokens.space.gap.item) * 2.0;
