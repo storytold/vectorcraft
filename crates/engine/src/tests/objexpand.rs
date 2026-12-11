@@ -1928,12 +1928,14 @@ fn a_freeform_gradient_expands_with_the_inks_of_its_points() {
     for c in expanded(&mut s, 1.0) {
         assert!(close_inks(inks(c), [0.5, 0.2, 0.0, 0.1]), "{c:?}");
     }
-    // Points in different models mix in display RGB, stored in a CMYK document as CMYK.
+    // Points in different models in a CMYK document mix as inks, as the canvas draws them: cyan and
+    // a Gray (black ink) give cyan and black ink only.
     let (cyan, gray) = (ink(1.0, 0.0, 0.0, 0.0), json!({"gray": 0.5}));
     let mut s = cmyk_session();
     freeform_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), [cyan.clone(), cyan, gray.clone(), gray]);
     for c in expanded(&mut s, 2.5) {
-        inks(c);
+        let [_, m, y, _] = inks(c);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "{c:?}");
     }
 }
 
