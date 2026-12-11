@@ -888,7 +888,10 @@ pub(crate) fn recode(
         for rule in std::iter::once(&color_rule).chain(mono_rule.as_ref()) {
             peak = peak.max(recode_peak(fitted, rule, size, jpeg, convert, source.is_some(), oversize)?);
         }
-        peak.checked_sub(decoded_bytes)
+        // While decoding, the JPEG decoder holds its own copy of the data and, for a progressive
+        // frame, its coefficients; its limits don't cover either.
+        let codec = if jpeg { jpeg_decoder_bytes(bytes, source_dims, original.channel_count())? } else { 0 };
+        peak.max(decoded_bytes.checked_add(codec)?).checked_sub(decoded_bytes)
     };
     let Some(workspace) = peak().and_then(|bytes| budget.reserve(bytes)) else { return refused() };
 
@@ -1145,6 +1148,43 @@ fn decoded_within(bytes: &[u8]) -> Result<DynamicImage, bool> {
     let mut r = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| false)?;
     r.limits(limits());
     r.decode().map_err(|e| matches!(e, image::ImageError::Limits(_)))
+}
+
+/// The bytes the JPEG decoder holds besides its output while it decodes JPEG `bytes` of `w` × `h`
+/// pixels and `channels` components: its copy of `bytes`, and for a progressive frame two bytes
+/// a coefficient for each component of every pixel, the sides rounded up to 32 (the largest
+/// MCU). `None` when that overflows.
+fn jpeg_decoder_bytes(bytes: &[u8], (w, h): (u32, u32), channels: u8) -> Option<u64> {
+    let copy = u64::try_from(bytes.len()).ok()?;
+    let Some(components) = progressive_components(bytes) else { return Some(copy) };
+    let pad = |n: u32| u64::from(n).div_ceil(32) * 32;
+    let coefficients = (pad(w) * pad(h)).checked_mul(2 * u64::from(components.max(channels)))?;
+    copy.checked_add(coefficients)
+}
+
+/// The component count of the progressive frame header of JPEG `bytes` (SOF2, SOF6, SOF10 or
+/// SOF14), read up to the first start-of-scan; `None` for a baseline or extended frame, or
+/// when the headers end first.
+fn progressive_components(bytes: &[u8]) -> Option<u8> {
+    let mut p = 2;
+    loop {
+        // Fill bytes before a marker are passed over.
+        while bytes.get(p) == Some(&0xFF) {
+            p += 1;
+        }
+        let marker = *bytes.get(p)?;
+        if bytes.get(p - 1) != Some(&0xFF) || matches!(marker, 0xDA | 0xD9) {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([*bytes.get(p + 1)?, *bytes.get(p + 2)?]));
+        if matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE) {
+            return bytes.get(p + 8).copied();
+        }
+        if matches!(marker, 0xC0 | 0xC1 | 0xC3 | 0xC5 | 0xC7 | 0xC9 | 0xCB | 0xCD | 0xCF) || len < 2 {
+            return None;
+        }
+        p = p.checked_add(1 + len)?;
+    }
 }
 
 /// The pixels of `decoder`, whose `decoded_bytes` are already reserved, with the decoder's own

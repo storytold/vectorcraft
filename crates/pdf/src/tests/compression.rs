@@ -453,6 +453,27 @@ fn compressed_jpeg_output_is_charged_to_the_same_budget() {
     assert!(has_budget_warning(&report, "8 × 8"), "{:?}", report.warnings);
 }
 
+#[test]
+fn a_progressive_jpeg_is_charged_for_its_decoder_coefficients() {
+    let jpeg = |progressive: bool| {
+        let pixels: Vec<u8> = (0..16 * 16).flat_map(|i| [60, (i % 256) as u8, 200]).collect();
+        let mut out = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut out, 90);
+        encoder.set_progressive(progressive);
+        encoder.encode(&pixels, 16, 16, jpeg_encoder::ColorType::Rgb).unwrap();
+        out
+    };
+    let settings = json!({"compression": {"color": {"compression": "zip"}}});
+    // The baseline frame fits; the progressive one's coefficients (32 × 32 × 3 × 2 bytes) don't.
+    let baseline = export_with_image_limits(&image_doc(jpeg(false), "image/jpeg", (16, 16)), settings.clone(), 1 << 20, 4096);
+    assert_eq!(image_sizes(&baseline.bytes), [(16, 16)], "{:?}", baseline.warnings);
+    let decodes = crate::images::TEST_RECODE_DECODES.get();
+    let progressive = export_with_image_limits(&image_doc(jpeg(true), "image/jpeg", (16, 16)), settings, 1 << 20, 4096);
+    assert_eq!(crate::images::TEST_RECODE_DECODES.get(), decodes);
+    assert!(image_sizes(&progressive.bytes).is_empty());
+    assert!(has_budget_warning(&progressive, "16 × 16"), "{:?}", progressive.warnings);
+}
+
 /// When the Output settings convert colors, a color image beyond the decode allowance can't be
 /// kept as it is: it is unconverted, and so is one whose header can't be read. A color image
 /// whose pixel data can't be read (tagged with an ICC profile it is converted from or not) can't
