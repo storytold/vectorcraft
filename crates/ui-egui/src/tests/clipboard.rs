@@ -812,6 +812,165 @@ fn type_range_copy_stays_styled_when_pasted_as_art() {
     assert_eq!(t.runs[0].style.style_name.as_deref(), Some("Emphasis"));
 }
 
+fn type_at(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+    let node = app.session.active().unwrap().doc.node(NodeId(id)).unwrap();
+    let vectorcraft_doc::NodeKind::Text(t) = &node.kind else { panic!("not type") };
+    (**t).clone()
+}
+
+/// Edit type `id` with bytes `start..end` of its text selected.
+fn edit_type(app: &mut VectorcraftApp, id: u64, start: usize, end: usize) {
+    let view = app.view_info();
+    app.session.select_tool("selection", view).unwrap();
+    app.session.select_tool("type", view).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"id": id, "start": start, "end": end}));
+}
+
+fn type_command(app: &mut VectorcraftApp, id: &str) {
+    assert!(crate::panels::character::intercept_text_command(app, id).is_some(), "{id} acts on the type being edited");
+    crate::background::wait_all(app);
+}
+
+fn new_type(app: &mut VectorcraftApp, text: &str) -> u64 {
+    run(app, "text.create", json!({"x": 20, "y": 200, "text": text, "size": 12}))["id"].as_u64().unwrap()
+}
+
+/// Two paragraphs, the first with indents, spacing and a tab stop and the second right-aligned
+/// with ruby over "漢字".
+fn formatted_paragraphs(app: &mut VectorcraftApp) -> u64 {
+    let id = new_type(app, "a\tb\n漢字");
+    let end = "a\tb\n漢字".len();
+    run(app, "text.setFormat", json!({"id": id, "start": 0, "end": 1, "leftIndent": 18, "rightIndent": 30, "firstLineIndent": 8, "spaceAfter": 12}));
+    run(app, "text.tabs.set", json!({"id": id, "start": 0, "end": 1, "stops": [{"position": 72}]}));
+    run(app, "text.setFormat", json!({"id": id, "start": 4, "end": end, "spaceBefore": 5}));
+    run(app, "type.ruby", json!({"id": id, "start": 4, "end": end, "text": "かんじ", "position": "below"}));
+    id
+}
+
+#[test]
+fn type_copy_and_cut_keep_paragraph_formatting_and_ruby() {
+    for command in ["edit.copy", "edit.cut"] {
+        let (mut app, _board) = super::sysclip::app();
+        let source = formatted_paragraphs(&mut app);
+        let copied = type_at(&app, source);
+        assert_ne!(copied.para_at(0), copied.para_at(1));
+        edit_type(&mut app, source, 0, copied.plain_text().len());
+        type_command(&mut app, command);
+
+        // Into type being edited: after its last line, then typing on in the same typing session.
+        let into = new_type(&mut app, "Start\n");
+        let before = type_at(&app, into);
+        edit_type(&mut app, into, 6, 6);
+        type_command(&mut app, "edit.paste");
+        let v = app.view_info();
+        app.session.tool_text("!", v).unwrap();
+        let t = type_at(&app, into);
+        assert_eq!(t.plain_text(), "Start\na\tb\n漢字!");
+        assert_eq!(t.paragraph_styles(), [before.para_at(0), copied.para_at(0), copied.para_at(1)].map(Clone::clone), "{command}");
+        let pasted: Vec<_> = t.ruby.iter().map(|r| (r.start - 6, r.end - 6, r.text.clone(), r.position)).collect();
+        let own: Vec<_> = copied.ruby.iter().map(|r| (r.start, r.end, r.text.clone(), r.position)).collect();
+        assert_eq!(pasted, own, "{command}");
+        app.session.select_tool("selection", v).unwrap();
+        run(&mut app, "edit.undo", json!({}));
+        assert_eq!(type_at(&app, into), before, "{command}: one step of Undo");
+
+        // As art.
+        run(&mut app, "edit.paste", json!({}));
+        let art = app.session.active().unwrap().selection.objects[0].0;
+        let t = type_at(&app, art);
+        assert_eq!(t.plain_text(), copied.plain_text());
+        assert_eq!(t.paragraph_styles(), copied.paragraph_styles(), "{command}");
+        assert_eq!(t.ruby, copied.ruby, "{command}");
+    }
+}
+
+#[test]
+fn a_type_paste_takes_no_formatting_from_a_copy_before_the_last_one() {
+    let (mut app, _board) = super::sysclip::app();
+    let styled = formatted_paragraphs(&mut app);
+    let text = type_at(&app, styled).plain_text();
+    run(&mut app, "text.setRangeStyle", json!({"id": styled, "size": 36}));
+    edit_type(&mut app, styled, 0, text.len());
+    type_command(&mut app, "edit.copy");
+
+    // Then an object with the same text is copied.
+    let object = new_type(&mut app, &text);
+    let v = app.view_info();
+    app.session.select_tool("selection", v).unwrap();
+    copy(&mut app, NodeId(object));
+    crate::background::wait_all(&mut app);
+
+    let into = new_type(&mut app, "");
+    edit_type(&mut app, into, 0, 0);
+    let before = type_at(&app, into);
+    type_command(&mut app, "edit.paste");
+    let t = type_at(&app, into);
+    assert_eq!(t.plain_text(), text);
+    assert!(t.runs.iter().all(|r| r.style.size == 12.0), "{:?}", t.runs);
+    assert_eq!(t.para, before.para);
+    assert!(t.ruby.is_empty());
+}
+
+#[test]
+fn typing_the_copied_text_takes_the_surrounding_style() {
+    let (mut app, _board) = super::sysclip::app();
+    let big = run(&mut app, "text.create", json!({"x": 20, "y": 40, "text": "A", "size": 36}))["id"].as_u64().unwrap();
+    edit_type(&mut app, big, 0, 1);
+    type_command(&mut app, "edit.copy");
+    let into = new_type(&mut app, "Vitamin ");
+    let v = app.view_info();
+    let caret = |app: &mut VectorcraftApp, at: usize| app.session.set_tool_option("textSelection", &json!({"id": into, "start": at, "end": at}));
+    let runs = |app: &VectorcraftApp| type_at(app, into).runs.into_iter().map(|r| (r.text, r.style.size)).collect::<Vec<_>>();
+    // With the Type tool still chosen after the copy.
+    caret(&mut app, 8);
+    app.session.tool_text("A", v).unwrap();
+    assert_eq!(runs(&app), [("Vitamin A".to_string(), 12.0)]);
+    // And after a paste.
+    type_command(&mut app, "edit.paste");
+    caret(&mut app, 0);
+    app.session.tool_text("A", v).unwrap();
+    assert_eq!(runs(&app), [("AVitamin A".to_string(), 12.0), ("A".to_string(), 36.0)]);
+}
+
+#[test]
+fn a_type_paste_keeps_the_size_a_scaled_object_shows() {
+    let (mut app, _board) = super::sysclip::app();
+    let source = formatted_paragraphs(&mut app);
+    let len = type_at(&app, source).plain_text().len();
+    run(&mut app, "text.setRangeStyle", json!({"id": source, "size": 24, "leading": 30, "baselineShift": 2}));
+    let stored = type_at(&app, source);
+    run(&mut app, "object.transform", json!({"ids": [source], "matrix": [4, 0, 0, 2, 0, 0]}));
+    edit_type(&mut app, source, 0, len);
+    type_command(&mut app, "edit.copy");
+
+    let shown = |t: &vectorcraft_doc::TextObject| {
+        let s = t.effective_char_style(&t.first_style()).unwrap();
+        (s.size, s.leading, s.baseline_shift, s.h_scale)
+    };
+    let expected = shown(&type_at(&app, source));
+    assert_eq!((expected.0, expected.1, expected.2), (48.0, Some(60.0), 4.0));
+    // Into unscaled type.
+    let plain = new_type(&mut app, "");
+    edit_type(&mut app, plain, 0, 0);
+    type_command(&mut app, "edit.paste");
+    let t = type_at(&app, plain);
+    assert_eq!(shown(&t), expected);
+    let p = t.para_at(0);
+    let tabs: Vec<f64> = p.tabs.iter().map(|t| t.position).collect();
+    assert_eq!((p.left_indent, p.right_indent, p.first_line_indent, p.space_after, tabs), (72.0, 120.0, 32.0, 24.0, vec![288.0]));
+    // Back into the scaled type: what it stores.
+    edit_type(&mut app, source, 0, len);
+    type_command(&mut app, "edit.paste");
+    let t = type_at(&app, source);
+    assert_eq!((t.runs, t.para, t.paras), (stored.runs, stored.para, stored.paras));
+    // As art.
+    let v = app.view_info();
+    app.session.select_tool("selection", v).unwrap();
+    run(&mut app, "edit.paste", json!({}));
+    let art = app.session.active().unwrap().selection.objects[0].0;
+    assert_eq!(shown(&type_at(&app, art)), expected);
+}
+
 /// #5929: a styled Type-range Copy pasted into a new point type object made by a Type tool click
 /// (placeholder text selected) keeps its font, size and colour, and replaces the placeholder: the
 /// paste takes the copied runs, not the new object's default style.

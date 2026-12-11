@@ -800,6 +800,21 @@ fn select_all_and_styled_paste() {
 }
 
 #[test]
+fn a_styled_paste_over_the_same_text_takes_its_formatting() {
+    let (d, _, mut tool) = editing("abc");
+    tool.caret = 2;
+    tool.anchor = 1;
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let big = TextRun { text: "b".into(), style: CharStyle { size: 40.0, ..Default::default() }, inline: None };
+    tool.set_option("copy", &json!(vec![big.clone()]));
+    let acts = tool.text_input(&c, "b");
+    let Action::Preview(_, params) = acts.last().unwrap() else { panic!() };
+    assert_eq!((params["start"].as_u64(), params["end"].as_u64()), (Some(1), Some(2)));
+    assert_eq!(serde_json::from_value::<Vec<TextRun>>(params["runs"].clone()).unwrap(), vec![big]);
+}
+
+#[test]
 fn common_affixes_are_char_safe() {
     assert_eq!(common_affixes("hello", "help", usize::MAX), (3, 0));
     assert_eq!(common_affixes("aXb", "ab", usize::MAX), (1, 1));

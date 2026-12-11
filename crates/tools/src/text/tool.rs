@@ -2,8 +2,17 @@ use super::plain::{char_range_to_bytes, plain_ceil_boundary, plain_chars_after, 
 use super::ports::{ported, ports, ports_shown};
 use super::{
     Action, BezPath, Cursor, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect, Shape, SurroundingUnit, TextKind,
-    TextRun, Tool, ToolContext, ToolKey, TypeTool, Value, edit, json,
+    TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, edit, json,
 };
+
+/// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`].
+fn copy_option(v: &Value) -> Option<TypeFragment> {
+    if v.is_array() {
+        let runs: Vec<TextRun> = serde_json::from_value(v.clone()).ok()?;
+        return Some(TypeFragment { runs, ..Default::default() });
+    }
+    serde_json::from_value(v.clone()).ok()
+}
 
 impl Tool for TypeTool {
     fn id(&self) -> &'static str {
@@ -140,10 +149,9 @@ impl Tool for TypeTool {
         let Some(s) = self.input_text(cx, s) else { return vec![] };
         self.clicks = (None, 0);
         // Pasting what we copied keeps its formatting (unless pasted text is kept plain).
-        let clip: String = self.clipboard.iter().map(|r| r.text.as_str()).collect();
-        if !committing && !s.is_empty() && s == clip && !cx.paste_plain_text {
-            let runs = self.clipboard.clone();
-            return self.replace(cx, "", Some(runs));
+        if !committing && !s.is_empty() && s == self.clipboard.text() && !cx.paste_plain_text {
+            let copied = self.copied_type(cx);
+            return self.replace(cx, "", Some(copied));
         }
         let mut out = self.replace(cx, &s, None);
         if list_space {
@@ -304,7 +312,7 @@ impl Tool for TypeTool {
         let mut out = self.replace(cx, &text, None);
         if text.is_empty() {
             // Cancelled before anything else was typed: no empty undo step.
-            if self.typing.as_ref().is_some_and(|ty| ty.cur == ty.base) {
+            if self.typing.as_ref().is_some_and(|ty| ty.cur == ty.base && !ty.pasted) {
                 self.typing = None;
                 out.push(Action::Cancel);
             }
@@ -538,8 +546,8 @@ impl Tool for TypeTool {
                 }
             }
             "copy" => {
-                if let Ok(runs) = serde_json::from_value::<Vec<TextRun>>(v.clone()) {
-                    self.clipboard = runs;
+                if let Some(copied) = copy_option(v) {
+                    self.clipboard = copied;
                 }
             }
             "stopEditing" => {
@@ -561,7 +569,7 @@ impl Tool for TypeTool {
             "textSelection" => index("editing", "id") && index("anchor", "start") && index("caret", "end"),
             "select" => index("start", "start") && index("end", "end"),
             "prevTool" | "previousTool" => return crate::option_check::string_or_null(key, v),
-            "copy" => serde_json::from_value::<Vec<TextRun>>(v.clone()).is_ok(),
+            "copy" => copy_option(v).is_some(),
             "commitTyping" | "endTyping" | "selectAll" | "stopEditing" => true,
             "missingFontEdit" => v.get("token").and_then(Value::as_u64).is_some() && v.get("ok").and_then(Value::as_bool).is_some(),
             _ => return Err(crate::option_check::unknown(key)),
@@ -570,7 +578,7 @@ impl Tool for TypeTool {
             "textSelection" => "{editing, anchor, caret} with whole numbers",
             "select" => "{start, end} with whole numbers",
             "missingFontEdit" => "{token, ok} with a whole number and true or false",
-            _ => "a list of text runs",
+            _ => "a list of text runs, or {runs, paras, ruby}",
         };
         if ok { Ok(()) } else { Err(format!("`{key}` must be {shape}")) }
     }

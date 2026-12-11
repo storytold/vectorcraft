@@ -44,6 +44,29 @@ fn undo_labels(s: &Session) -> Vec<String> {
 }
 
 #[test]
+fn edit_range_takes_paragraph_attributes_and_ruby() {
+    let mut s = session();
+    let id = text(&mut s, "one\ntwo\nthree");
+    let before = obj(&s, id);
+    let indent = |v: f64| serde_json::to_value(vectorcraft_doc::ParaStyle { left_indent: v, ..before.para.clone() }).unwrap();
+    let indents = |s: &Session| obj(s, id).paragraph_styles().iter().map(|p| p.left_indent).collect::<Vec<_>>();
+    let p = json!({"id": id.0, "start": 4, "end": 7, "insert": "a\nb", "paras": [indent(5.0), indent(6.0)], "ruby": [{"start": 6, "end": 7, "text": "bee"}]});
+    s.execute("text.editRange", &p).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "one\na\nb\nthree");
+    assert_eq!(indents(&s), [0.0, 5.0, 6.0, 0.0]);
+    assert_eq!(obj(&s, id).ruby, [vectorcraft_doc::RubySpan::new(6, 7, "bee")]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(obj(&s, id), before);
+    // One entry per paragraph of the new text, and a list of each.
+    for bad in [json!({"paras": [indent(5.0)]}), json!({"paras": 5}), json!({"ruby": "bee"})] {
+        let mut p = json!({"id": id.0, "start": 4, "end": 7, "insert": "a\nb"});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.execute("text.editRange", &p).is_err(), "{bad}");
+        assert_eq!(obj(&s, id), before);
+    }
+}
+
+#[test]
 fn edit_range_replaces_and_undoes() {
     let mut s = session();
     let id = text(&mut s, "Hello world");

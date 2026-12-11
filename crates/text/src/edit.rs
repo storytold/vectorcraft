@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use vectorcraft_doc::text::INLINE_CHAR;
-use vectorcraft_doc::{CharStyle, TextRun};
+use vectorcraft_doc::{CharStyle, RubySpan, TextObject, TextRun, TypeFragment};
 
 /// Is `s` exactly one object replacement character (an inline graphic run's text)?
 pub fn is_inline_text(s: &str) -> bool {
@@ -200,6 +200,74 @@ pub fn slice_runs(runs: &[TextRun], start: usize, end: usize) -> Vec<TextRun> {
         off = re;
     }
     out
+}
+
+/// Replace bytes `start..end` of `t`'s text with `insert`, or with `runs` when given. Its
+/// paragraph attributes and ruby follow the edit ([`TextObject::splice_paras`],
+/// [`TextObject::ruby_after_replace`]). Returns the caret after the insertion.
+pub fn replace_text(t: &mut TextObject, start: usize, end: usize, insert: &str, runs: Option<&[TextRun]>) -> usize {
+    let styled: Option<String> = runs.map(|r| r.iter().map(|r| r.text.as_str()).collect());
+    let inserted = styled.as_deref().unwrap_or(insert);
+    t.splice_paras(start, end, inserted);
+    let caret = match runs {
+        Some(r) => replace_range_styled(&mut t.runs, start, end, r),
+        None => replace_range(&mut t.runs, start, end, insert),
+    };
+    t.ruby_after_replace(start, end, inserted.len());
+    caret
+}
+
+/// Copy bytes `start..end` of `t`'s text with the attributes of the paragraphs they touch and the
+/// ruby whose base characters are all among them.
+pub fn copy_range(t: &TextObject, start: usize, end: usize) -> TypeFragment {
+    let plain = t.plain_text();
+    let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
+    TypeFragment {
+        runs: slice_runs(&t.runs, a, b),
+        paras: t.paragraphs_in(a, b).map(|i| t.para_at(i).clone()).collect(),
+        ruby: t.ruby.iter().filter(|r| a <= r.start && r.end <= b).map(|r| RubySpan { start: r.start - a, end: r.end - a, ..r.clone() }).collect(),
+    }
+}
+
+/// Replace bytes `start..end` of `t`'s text with the copied `f`. A pasted paragraph keeps its own
+/// attributes unless it joins text of the paragraph it is pasted into, which keeps that
+/// paragraph's: the first pasted one when text stands before it, the last one when text stands
+/// after it (or, pasted after a paragraph, when it holds no text). `continues`: the last
+/// paragraph of `t` goes on in the next frame of its story. Pasted ruby replaces ruby over the
+/// same characters. Returns the caret after the paste.
+pub fn paste_range(t: &mut TextObject, start: usize, end: usize, f: &TypeFragment, continues: bool) -> usize {
+    let plain = t.plain_text();
+    let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
+    let joins_before = if a == 0 { t.first_para_continues } else { plain.as_bytes().get(a - 1) != Some(&b'\n') };
+    let joins_after = if b == plain.len() { continues } else { plain.as_bytes().get(b) != Some(&b'\n') };
+    // Text after a replaced range that reaches into a later paragraph keeps that paragraph's
+    // attributes, unless the paste joins it to text before the range.
+    let replaced = t.paragraphs_in(a, b);
+    let after = (replaced.len() > 1 && joins_after).then(|| t.para_at(replaced.end - 1).clone());
+    let pasted = f.text();
+    let caret = replace_text(t, a, b, "", Some(&f.runs));
+    // One entry per paragraph of the pasted text; any other number is not this text's.
+    let paragraphs = 1 + pasted.bytes().filter(|&c| c == b'\n').count();
+    if f.paras.len() == paragraphs {
+        let first = t.paragraphs_in(a, a).start;
+        let mut styles = t.paragraph_styles();
+        for (i, (own, copied)) in styles.iter_mut().skip(first).zip(&f.paras).enumerate() {
+            let last = i + 1 == paragraphs;
+            let joins = (i == 0 && joins_before) || (last && (joins_after || (i > 0 && pasted.ends_with('\n'))));
+            if !joins {
+                own.clone_from(copied);
+            } else if let Some(after) = after.as_ref().filter(|_| last && (i > 0 || !joins_before)) {
+                own.clone_from(after);
+            }
+        }
+        t.set_paragraph_styles(styles);
+    }
+    let ruby = f.ruby.iter().filter(|r| r.start < r.end && r.end <= pasted.len());
+    let ruby: Vec<RubySpan> = ruby.map(|r| RubySpan { start: r.start + a, end: r.end + a, ..r.clone() }).collect();
+    t.ruby.retain(|old| !ruby.iter().any(|new| new.start < old.end && old.start < new.end));
+    t.ruby.extend(ruby);
+    t.normalize_ruby();
+    caret
 }
 
 // ---------- navigation on plain text ----------

@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use craft_geom::{BezPath, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
-use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, TextLayout, edit};
 
 use crate::guides::DrawSnap;
@@ -77,6 +77,47 @@ struct Typing {
     /// The other frames of the story whose text the session removed: it began by replacing the
     /// whole story that Select All selected ([`TypeTool::story`]).
     clear: Vec<NodeId>,
+    /// The bytes at the end of the text that no edit of the session touched.
+    tail: usize,
+    /// Copied type was pasted: the preview then gives the paragraph attributes and the ruby too,
+    /// and its span ends no earlier than the edits did (pasted text that repeats the text it
+    /// replaced may be styled differently).
+    pasted: bool,
+}
+
+impl Typing {
+    /// A session on `t` that also removes the text of the frames in `clear`.
+    fn new(t: &TextObject, clear: Vec<NodeId>) -> Self {
+        Self { base: t.runs.clone(), cur: t.runs.clone(), lo: usize::MAX, clear, tail: usize::MAX, pasted: false }
+    }
+
+    /// An edit of bytes `a..b` of the text, `len` bytes long before it.
+    fn touch(&mut self, a: usize, b: usize, len: usize) {
+        self.lo = self.lo.min(a);
+        self.tail = self.tail.min(len.saturating_sub(b));
+    }
+
+    /// One preview for the whole session: the `text.editRange` params that make the changed span of
+    /// `base` the one of `cur`, with its runs, and the text before and after the session with the
+    /// byte where the span ends in each. `after`: the edited object with the session's edits.
+    fn preview(&self, id: NodeId, after: &TextObject) -> (Value, (String, usize), (String, usize)) {
+        let base: String = self.base.iter().map(|r| r.text.as_str()).collect();
+        let cur: String = self.cur.iter().map(|r| r.text.as_str()).collect();
+        let (p, s) = common_affixes(&base, &cur, self.lo);
+        let s = if self.pasted { s.min(self.tail) } else { s };
+        let (from, to) = (base.len() - s, cur.len() - s);
+        let runs = edit::slice_runs(&self.cur, p, to);
+        let runs = if runs.is_empty() { json!([]) } else { serde_json::to_value(&runs).unwrap_or(json!([])) };
+        let mut params = json!({"id": id.0, "start": p, "end": from, "runs": runs});
+        if !self.clear.is_empty() {
+            params["clear"] = json!(self.clear.iter().map(|f| f.0).collect::<Vec<_>>());
+        }
+        if self.pasted {
+            params["paras"] = json!(after.paragraphs_in(p, to).map(|i| after.para_at(i)).collect::<Vec<_>>());
+            params["ruby"] = json!(after.ruby);
+        }
+        (params, (base, from), (cur, to))
+    }
 }
 
 /// IME marked text inside the typing session, not yet committed.
@@ -214,8 +255,9 @@ pub struct TypeTool {
     before_press: Option<BeforePress>,
     /// Click counting for double/triple click (position of the last click, count).
     clicks: (Option<Point>, u8),
-    /// Styled copy of the last copied range (pasting the same plain text keeps its styles).
-    clipboard: Vec<TextRun>,
+    /// The copied type that a paste of its plain text brings with its formatting (the `copy`
+    /// option).
+    clipboard: TypeFragment,
     /// The list typed characters last started (`text.startList`), so that after Undo puts them back
     /// the caret goes on after them, and after Redo it goes back.
     listed: Option<TypedList>,
@@ -469,8 +511,9 @@ impl TypeTool {
         self.replace(cx, if mods.shift { "\u{2028}" } else { "\n" }, None)
     }
 
-    /// Replace the selection with `insert` (styled `runs` when given) inside the typing session.
-    fn replace(&mut self, cx: &ToolContext, insert: &str, styled: Option<Vec<TextRun>>) -> Vec<Action> {
+    /// Replace the selection with `insert` (or with the copied type `styled`) inside the typing
+    /// session.
+    fn replace(&mut self, cx: &ToolContext, insert: &str, styled: Option<TypeFragment>) -> Vec<Action> {
         let Some(id) = self.editing else { return vec![] };
         let Some(t) = Self::text(cx, id) else {
             self.editing = None;
@@ -491,26 +534,46 @@ impl TypeTool {
         if fresh {
             out.push(Action::Begin("Typing".into()));
         }
-        let ty = self.typing.get_or_insert_with(|| Typing { base: t.runs.clone(), cur: t.runs.clone(), lo: usize::MAX, clear: others });
+        let ty = self.typing.get_or_insert_with(|| Typing::new(t, others));
         let len = edit::runs_len(&ty.cur);
         let (a, b) = (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len));
-        ty.lo = ty.lo.min(a);
-        let caret = match &styled {
-            Some(r) => edit::replace_range_styled(&mut ty.cur, a, b, r),
-            None => edit::replace_range(&mut ty.cur, a, b, insert),
+        ty.touch(a, b, len);
+        // The session's runs are the object's here, so its paragraphs and ruby are the session's too.
+        let mut after = t.clone();
+        let caret = match styled {
+            Some(f) => {
+                ty.pasted = true;
+                // The last paragraph goes on in the next frame of the story, unless the session
+                // removes that frame's text.
+                let next = if ty.clear.is_empty() { cx.doc.story_of(id).into_iter().skip_while(|f| *f != id).nth(1) } else { None };
+                let continues = next.and_then(|f| Self::text(cx, f)).is_some_and(|n| n.first_para_continues);
+                edit::paste_range(&mut after, a, b, &f, continues)
+            }
+            None => edit::replace_text(&mut after, a, b, insert, None),
         };
+        ty.cur.clone_from(&after.runs);
+        let (params, before, now) = ty.preview(id, &after);
         self.caret = caret;
         self.anchor = caret;
         self.goal_x = None;
-        // One preview for the whole session: the changed span of base → cur, with its runs.
-        let base: String = ty.base.iter().map(|r| r.text.as_str()).collect();
-        let cur: String = ty.cur.iter().map(|r| r.text.as_str()).collect();
-        let (p, s) = common_affixes(&base, &cur, ty.lo);
-        let runs = edit::slice_runs(&ty.cur, p, cur.len() - s);
-        let runs = if runs.is_empty() { json!([]) } else { serde_json::to_value(&runs).unwrap_or(json!([])) };
-        out.push(Action::Preview("text.editRange".into(), edit_range_params(id, p, base.len() - s, runs, &ty.clear)));
-        self.note_edit(fresh, id, (&base, base.len() - s), (&cur, cur.len() - s));
+        out.push(Action::Preview("text.editRange".into(), params));
+        self.note_edit(fresh, id, (&before.0, before.1), (&now.0, now.1));
         out
+    }
+
+    /// The copied type as the edited object stores it: at the object's scale, linked only to
+    /// paragraph styles the document has.
+    fn copied_type(&self, cx: &ToolContext) -> TypeFragment {
+        let mut f = self.clipboard.clone();
+        for para in &mut f.paras {
+            if para.style_name.as_ref().is_some_and(|name| !cx.doc.para_styles.iter().any(|s| s.name == *name)) {
+                para.style_name = None;
+            }
+        }
+        match self.editing.and_then(|id| Self::text(cx, id)) {
+            Some(t) => t.fragment_from_document(f),
+            None => f,
+        }
     }
 
     /// Tab (`by` 1) or Shift+Tab (`by` -1) in type `t` (plain text `text`) with the selection
@@ -999,33 +1062,23 @@ impl TypeTool {
             p.range.end = shift(p.range.end.min(len));
         }
         self.goal_x = None;
-        let ty = self.typing.get_or_insert_with(|| Typing { base: t.runs.clone(), cur: t.runs.clone(), lo: usize::MAX, clear: vec![] });
+        let ty = self.typing.get_or_insert_with(|| Typing::new(t, vec![]));
+        let mut after = t.clone();
         // Delete from the end so earlier offsets stay valid; each call floors to a char boundary
         // and the one Preview below still makes the whole session one undo step.
+        let mut len = len;
         for &(a, b) in sorted.iter().rev() {
-            ty.lo = ty.lo.min(a);
-            edit::replace_range(&mut ty.cur, a, b, "");
+            ty.touch(a, b, len);
+            len -= b - a;
+            edit::replace_text(&mut after, a, b, "", None);
         }
+        ty.cur.clone_from(&after.runs);
         // One preview for the whole session, exactly as `replace` does.
-        let base: String = ty.base.iter().map(|r| r.text.as_str()).collect();
-        let cur: String = ty.cur.iter().map(|r| r.text.as_str()).collect();
-        let (p, s) = common_affixes(&base, &cur, ty.lo);
-        let runs = edit::slice_runs(&ty.cur, p, cur.len() - s);
-        let runs = if runs.is_empty() { json!([]) } else { serde_json::to_value(&runs).unwrap_or(json!([])) };
-        out.push(Action::Preview("text.editRange".into(), edit_range_params(id, p, base.len() - s, runs, &ty.clear)));
-        self.note_edit(fresh, id, (&base, base.len() - s), (&cur, cur.len() - s));
+        let (params, before, now) = ty.preview(id, &after);
+        out.push(Action::Preview("text.editRange".into(), params));
+        self.note_edit(fresh, id, (&before.0, before.1), (&now.0, now.1));
         out
     }
-}
-
-/// The params of a typing session's `text.editRange` preview: bytes `start..end` of `id` become
-/// `runs`, and the text of the frames in `clear` goes.
-fn edit_range_params(id: NodeId, start: usize, end: usize, runs: Value, clear: &[NodeId]) -> Value {
-    let mut p = json!({"id": id.0, "start": start, "end": end, "runs": runs});
-    if !clear.is_empty() {
-        p["clear"] = json!(clear.iter().map(|f| f.0).collect::<Vec<_>>());
-    }
-    p
 }
 
 #[cfg(test)]
