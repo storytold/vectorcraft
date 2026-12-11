@@ -7,7 +7,9 @@ use super::dirs::confined_font_dirs;
 use super::dirs::system_catalog;
 #[cfg(test)]
 use super::dirs::with_platform_lister;
-use super::face::{BUNDLED, FontBytes, FontFace, Instances};
+#[cfg(not(target_arch = "wasm32"))]
+use super::face::file_stamp;
+use super::face::{BUNDLED, FileStamp, FontBytes, FontFace, Instances};
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::SysFallback;
 use super::names::{name, pick_native_label};
@@ -321,26 +323,28 @@ impl FontDb {
     /// Add a user font (TTF/OTF/TTC bytes). Returns the number of faces added (0 if unparseable or
     /// every face was already present).
     pub fn add_font(&self, bytes: Vec<u8>) -> usize {
-        self.add_font_from(bytes, None)
+        self.add_font_from(bytes, None, None)
     }
 
-    /// [`FontDb::add_font`] for the bytes of the file at `path` (when known).
-    pub(super) fn add_font_from(&self, bytes: Vec<u8>, path: Option<&Path>) -> usize {
-        self.add_fonts([(bytes, path.map(Path::to_path_buf))])
+    /// [`FontDb::add_font`] for the bytes of the file at `path` (when known), with the file's size
+    /// and modification time from just before they were read ([`FontFace::file_stamp`]).
+    pub(super) fn add_font_from(&self, bytes: Vec<u8>, path: Option<&Path>, stamp: Option<FileStamp>) -> usize {
+        self.add_fonts([(bytes, path.map(Path::to_path_buf), stamp)])
     }
 
-    /// Add the faces of `files` (each file's bytes, and the file when known) all at once: a lookup
+    /// Add the faces of `files` (each file's bytes, the file when known, and its size and
+    /// modification time from just before the bytes were read) all at once: a lookup
     /// on another thread finds all of them or none, never a family with only some of its styles
     /// loaded, whose nearest style it would take instead (Arial Bold Italic, the first of Arial's
     /// files, for upright Regular text). Returns the number of faces added.
-    pub(super) fn add_fonts(&self, files: impl IntoIterator<Item = (Vec<u8>, Option<PathBuf>)>) -> usize {
+    pub(super) fn add_fonts(&self, files: impl IntoIterator<Item = (Vec<u8>, Option<PathBuf>, Option<FileStamp>)>) -> usize {
         // Another version of a family and style is kept: a document may name it (the first one
         // loaded stays the one the family and style alone resolve to).
         let same = |f: &FontFace, family: &str, style: &str, version: &str| {
             f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style) && f.version == version
         };
         let mut made: Vec<FontFace> = Vec::new();
-        for (bytes, path) in files {
+        for (bytes, path, stamp) in files {
             let data = Arc::new(bytes);
             for (i, spec) in enumerate_faces(&data) {
                 let version = skrifa::FontRef::from_index(&data, i).ok().and_then(|f| name(&f, &[StringId::VERSION_STRING])).unwrap_or_default();
@@ -348,7 +352,8 @@ impl FontDb {
                 if self.read_faces().iter().any(|f| present(f)) || made.iter().any(present) {
                     continue;
                 }
-                if let Some(f) = make_face(FontBytes::Owned(data.clone()), i, spec, path.clone()) {
+                if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, path.clone()) {
+                    f.file_stamp = stamp.filter(|_| path.is_some());
                     made.push(f);
                 }
             }
@@ -391,8 +396,9 @@ impl FontDb {
 
     /// Scan the font folders again (fonts installed or removed since), cataloging the faces
     /// found (native only). Font data is loaded when a cataloged family is first resolved. Faces
-    /// loaded from files the scan no longer finds are dropped. Returns the number of installed
-    /// faces cataloged.
+    /// loaded from files the scan no longer finds, and from files written again since they were
+    /// read (another size or modification time), are dropped; the next lookup loads the file as it
+    /// is now. Returns the number of installed faces cataloged.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_system_fonts(&self) -> usize {
         // The first scan waits for nothing: a guard is made only for a database already cataloged.
@@ -411,17 +417,40 @@ impl FontDb {
         // Faces loaded from a file this scan did not catalog, as a face or a version of one (the font was removed, or its folder
         // is no longer read) are dropped with their outlines. A family with no face left and no
         // cataloged file leaves the lists, and type set in it resolves to the fallback font. A face
-        // without a file (bundled, or added as bytes) stays.
+        // without a file (bundled, or added as bytes) stays. Faces whose file now has another size
+        // or modification time than when it was read (a font exported again under the same name),
+        // or whose file's metadata can no longer be read, are dropped too: the next lookup of the
+        // family loads the file as it is now. So are faces read when the file's metadata could not
+        // be read, once it can: loaded again, they carry the file's stamp.
+        let mut stamps: HashMap<PathBuf, Option<FileStamp>> = HashMap::new();
         let mut dropped = std::collections::HashSet::new();
         self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| {
-            let keep = f.path.as_ref().is_none_or(|p| installed.contains(p));
+            let keep =
+                f.path.as_ref().is_none_or(|p| installed.contains(p) && *stamps.entry(p.clone()).or_insert_with(|| file_stamp(p)) == f.file_stamp);
             if !keep {
                 dropped.insert(f.id);
             }
             keep
         });
         if !dropped.is_empty() {
-            log::debug!("dropped {} font faces whose files are no longer installed", dropped.len());
+            log::debug!("dropped {} font faces whose files are no longer installed or were written again", dropped.len());
+            // The faces instanced from them at other axis settings go with them, and so do the faces
+            // instanced from those in turn. Instances of faces that stay are kept.
+            {
+                let mut inst = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let instanced: Vec<u32> = inst.recipes.iter().filter(|(_, (base, _))| dropped.contains(base)).map(|(id, _)| *id).collect();
+                    if instanced.is_empty() {
+                        break;
+                    }
+                    for id in instanced {
+                        inst.recipes.remove(&id);
+                        inst.live.remove(&id);
+                        dropped.insert(id);
+                    }
+                }
+                inst.ids.retain(|(base, _), _| !dropped.contains(base));
+            }
             self.outlines.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _), _| !dropped.contains(id));
             // A face of a host's index that arrived while an installed file drew it may be gone.
             self.forget_host_faces_loaded();
@@ -437,10 +466,11 @@ impl FontDb {
         n
     }
 
-    /// Whether fonts were installed or removed since the last scan (a font folder it read
-    /// changed, or a new one is to be read), for [`FontDb::load_system_fonts`] to catalog them.
-    /// Costs a look at each folder the scan read, not a scan. `false` before the first scan and on
-    /// wasm.
+    /// Whether fonts were installed, removed or written again since the last scan (a font folder
+    /// it read changed, a new one is to be read, or a font file it read has another size or
+    /// modification time), for [`FontDb::load_system_fonts`] to catalog them. Costs a look at the
+    /// metadata of each folder the scan read and of up to 8,192 of its font files, not a scan.
+    /// `false` before the first scan and on wasm.
     pub fn installed_fonts_changed(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {

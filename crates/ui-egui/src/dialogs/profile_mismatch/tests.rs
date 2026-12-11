@@ -215,6 +215,36 @@ fn a_question_waits_for_an_open_dialog(app: &mut VectorcraftApp, tagged: &[u8]) 
     assert_eq!(app.session.documents().len(), docs + 1);
 }
 
+/// File › Open of a file that waits for its profile question, the one asked or one queued behind
+/// another dialog, does not read it again: no second question is queued, and one answer opens one
+/// document. `tagged` asks with the settings in force.
+fn a_file_waiting_for_its_question_is_not_read_again(app: &mut VectorcraftApp, tagged: &[u8]) {
+    let dir = crate::tests_folder::Folder::new("profile-mismatch-reopen");
+    let path = dir.file("waiting.vectorcraft", tagged);
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    let docs = app.session.documents().len();
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), json!({ "dialog": OPEN_KIND }));
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), Value::Null, "the asked file is not read again");
+    assert!(app.queued_profile_opens.is_empty(), "no second question");
+    let id = open_id::<ProfileMismatchDialog>(app);
+    answer_ok(app, id);
+    assert_eq!(app.session.documents().len(), docs + 1);
+    // Closed, so the next open reads the file again instead of bringing its tab to the front.
+    app.session.execute("file.close", &json!({})).unwrap();
+    app.sync_views();
+
+    crate::dialogs::confirm::tell(app, "Waiting", "");
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), json!({ "dialog": OPEN_KIND, "queued": true }));
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), Value::Null, "the queued file is not read again");
+    assert_eq!(app.queued_profile_opens.len(), 1, "one question waits");
+    let id = open_id::<crate::dialogs::confirm::Message>(app);
+    answer_cancel(app, id);
+    let id = open_id::<ProfileMismatchDialog>(app);
+    answer_ok(app, id);
+    assert!(!is_open::<ProfileMismatchDialog>(app) && app.queued_profile_opens.is_empty(), "nothing else asks");
+    assert_eq!(app.session.documents().len(), docs + 1);
+}
+
 /// A file read off the UI thread waits for another file's question, and Color Settings change so
 /// that it has none any more: once the first question closes, the rest of its read is done off the
 /// UI thread too, and it opens when that is done. `tagged` asks with the settings in force, which
@@ -506,6 +536,7 @@ fn opening_and_pasting_ask_about_profiles() {
     links_read_under_the_roots_of_the_open(&mut app);
     files_opened_together_ask_in_turn(&mut app, &tagged);
     a_question_waits_for_an_open_dialog(&mut app, &tagged);
+    a_file_waiting_for_its_question_is_not_read_again(&mut app, &tagged);
     a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(&mut app, &tagged);
 
     // Missing Profiles: Ask When Opening, and a profile the list doesn't offer.
