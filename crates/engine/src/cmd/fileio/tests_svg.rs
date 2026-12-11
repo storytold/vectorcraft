@@ -565,11 +565,9 @@ fn editing_svg_point_roots_keep_size_on_reopen() {
         if !stored {
             assert!(!String::from_utf8_lossy(&native).contains("svg_size_in_points"), "legacy document has no provenance field");
         }
-        for (units, responsive, expected) in [
-            (Some(vectorcraft_svg::SizeUnit::Pt), false, true),
-            (Some(vectorcraft_svg::SizeUnit::Px), false, stored),
-            (None, true, stored),
-        ] {
+        for (units, responsive, expected) in
+            [(Some(vectorcraft_svg::SizeUnit::Pt), false, true), (Some(vectorcraft_svg::SizeUnit::Px), false, stored), (None, true, stored)]
+        {
             let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, units, responsive, ..Default::default() };
             let text = vectorcraft_svg::export_full(&doc, &opts, Some(&native)).svg;
             let mut s = Session::new();
@@ -595,9 +593,8 @@ fn editing_svg_point_roots_fall_back_to_artwork() {
     let stale = intact.replace(r#"width="216pt""#, r#"width="108pt""#);
     for (text, expected, warning) in [(damaged, "216pt", load::EDITING_DAMAGED), (stale, "108pt", load::EDITING_STALE)] {
         let mut s = Session::new();
-        let r = s
-            .execute("document.open", &json!({"name": "fallback.svg", "dataBase64": vectorcraft_format::base64_encode(text.as_bytes())}))
-            .unwrap();
+        let r =
+            s.execute("document.open", &json!({"name": "fallback.svg", "dataBase64": vectorcraft_format::base64_encode(text.as_bytes())})).unwrap();
         assert_eq!(r["restored"], false, "{r}");
         assert!(r["warnings"].as_array().unwrap().contains(&json!(warning)), "{r}");
         let out = svg(&mut s, json!({}));
