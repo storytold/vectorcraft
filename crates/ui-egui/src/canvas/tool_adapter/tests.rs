@@ -85,6 +85,112 @@ fn space_let_go_while_the_canvas_is_away_ends_the_momentary_hand() {
     }
 }
 
+/// When Space auto-repeats while the momentary Hand's press is down.
+#[derive(Clone, Copy, Debug)]
+enum SpaceRepeat {
+    /// After the pointer has moved part of the way.
+    MidDrag,
+    /// Right after the press, before the pointer moves.
+    AfterPress,
+    /// During a click: the pointer goes up where it went down.
+    DuringClick,
+}
+
+/// Holds Space over the canvas with the Rectangle tool, presses, lets Space auto-repeat at `repeat`, and lets Space go
+/// before the release (`space_up_first`) or after it. Once both Space and the button are up, the Hand is no longer
+/// held: a drag after that draws a rectangle and leaves the view where it was.
+fn space_repeat_then_release(repeat: SpaceRepeat, space_up_first: bool) {
+    let case = format!("{repeat:?}, Space up before the release {space_up_first}");
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("rectangle");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let view = app.canvas_view().unwrap();
+    let start = view.to_screen(Point::new(150.0, 100.0));
+    let end = view.to_screen(Point::new(250.0, 200.0));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let space_repeat = || {
+        vec![
+            egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::Text(" ".into()),
+        ]
+    };
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+    frame(&mut app, &ctx, vec![space_key(true)]);
+    frame(&mut app, &ctx, vec![]);
+    assert!(view_tool_held(&app), "{case}: Space down holds the Hand");
+    frame(&mut app, &ctx, vec![button(start, true)]);
+    let up_at = match repeat {
+        SpaceRepeat::MidDrag => {
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start.lerp(end, 0.5))]);
+            frame(&mut app, &ctx, space_repeat());
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+            end
+        }
+        SpaceRepeat::AfterPress => {
+            frame(&mut app, &ctx, space_repeat());
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+            end
+        }
+        SpaceRepeat::DuringClick => {
+            frame(&mut app, &ctx, space_repeat());
+            start
+        }
+    };
+    if space_up_first {
+        frame(&mut app, &ctx, vec![space_key(false)]);
+        frame(&mut app, &ctx, vec![button(up_at, false)]);
+    } else {
+        frame(&mut app, &ctx, vec![button(up_at, false)]);
+        frame(&mut app, &ctx, vec![space_key(false)]);
+    }
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+    frame(&mut app, &ctx, vec![]);
+    assert!(!view_tool_held(&app), "{case}: the Hand ends once Space and the button are up");
+    let paths = |app: &VectorcraftApp| {
+        let mut n = 0;
+        app.session.active().unwrap().doc.walk(|node| n += usize::from(node.path_data().is_some()));
+        n
+    };
+    let before = (app.canvas_view().unwrap().center, paths(&app));
+    assert_eq!(before.1, 0, "{case}: the Hand's drag drew nothing");
+    frame(&mut app, &ctx, vec![button(start, true)]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start.lerp(end, 0.5))]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    frame(&mut app, &ctx, vec![button(end, false)]);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.canvas_view().unwrap().center, before.0, "{case}: the drag after the key is up pans nothing");
+    assert_eq!(paths(&app), 1, "{case}: the drag after the key is up draws a rectangle");
+}
+
+/// A Space auto-repeat while the Hand's drag is under way, with Space let go before or after the release, does not keep
+/// the momentary Hand once both are up (#10346).
+#[test]
+fn a_space_repeat_mid_drag_does_not_keep_the_momentary_hand() {
+    for space_up_first in [false, true] {
+        space_repeat_then_release(SpaceRepeat::MidDrag, space_up_first);
+    }
+}
+
+/// A Space auto-repeat right after the Hand's press, before the pointer moves, does not keep the momentary Hand once
+/// Space and the button are up.
+#[test]
+fn a_space_repeat_after_the_press_does_not_keep_the_momentary_hand() {
+    for space_up_first in [false, true] {
+        space_repeat_then_release(SpaceRepeat::AfterPress, space_up_first);
+    }
+}
+
+/// A Space auto-repeat during a click that does not move does not keep the momentary Hand once Space and the button
+/// are up.
+#[test]
+fn a_space_repeat_during_a_click_does_not_keep_the_momentary_hand() {
+    for space_up_first in [false, true] {
+        space_repeat_then_release(SpaceRepeat::DuringClick, space_up_first);
+    }
+}
+
 /// A momentary Hand whose key is down at another physical position than the one its shortcut names (another keyboard
 /// layout) stays held across passes while that key is down, and ends once it goes up while the canvas is away.
 #[test]

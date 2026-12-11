@@ -5,6 +5,8 @@ use super::MetadataProvider;
 #[cfg(not(target_arch = "wasm32"))]
 use super::PathBuf;
 use super::build::{instanced, style_distance, style_italic, style_weight};
+#[cfg(not(target_arch = "wasm32"))]
+use super::face::file_stamp;
 use super::face::{FALLBACK_FAMILY, FontFace, MAX_LIVE_INSTANCES, Variation, VariationAxis};
 use super::glyph_pen::{FlipPen, svg_drawn};
 #[cfg(not(target_arch = "wasm32"))]
@@ -323,7 +325,12 @@ impl FontDb {
         let mut paths: Vec<PathBuf> = faces.iter().flat_map(|f| catalog.versions(f)).filter_map(|f| f.path).collect();
         paths.sort();
         paths.dedup();
-        let files = paths.into_iter().flat_map(|p| font_files(&p).into_iter().map(move |data| (data, Some(p.clone()))));
+        // Each file's size and time are read before its bytes, so a file written meanwhile is seen
+        // as changed by the next rescan ([`FontDb::load_system_fonts`]).
+        let files = paths.into_iter().flat_map(|p| {
+            let stamp = file_stamp(&p);
+            font_files(&p).into_iter().map(move |data| (data, Some(p.clone()), stamp))
+        });
         self.add_fonts(files) > 0 || self.is_loaded(family)
     }
 
@@ -540,6 +547,12 @@ impl FontDb {
         let base = self.read_faces().iter().find(|f| f.id == base).cloned()?;
         let built = Arc::new(instanced(&base, variations, id)?);
         let mut inst = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        // A rescan that dropped the base while the face was built removed its recipe in the same
+        // locked step as the live face ([`FontDb::load_system_fonts`]): the face built from the old
+        // file is not kept.
+        if !inst.recipes.contains_key(&id) {
+            return None;
+        }
         if inst.live.len() >= MAX_LIVE_INSTANCES {
             inst.live.clear();
         }
@@ -703,10 +716,11 @@ impl FontDb {
             if std::fs::metadata(&p).map(|m| m.len() > 40 << 20).unwrap_or(true) {
                 continue;
             }
+            let stamp = file_stamp(&p);
             for data in font_files(&p) {
                 let hit =
                     enumerate_faces(&data).iter().any(|(i, _)| skrifa::FontRef::from_index(&data, *i).is_ok_and(|f| f.charmap().map(c).is_some()));
-                if hit && self.add_font_from(data, Some(&p)) > 0 && covered(self) {
+                if hit && self.add_font_from(data, Some(&p), stamp) > 0 && covered(self) {
                     return true;
                 }
             }

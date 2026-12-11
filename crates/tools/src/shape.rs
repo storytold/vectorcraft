@@ -43,7 +43,7 @@ use crate::bbox::{Handle, move_delta, rotate_for_drag, scale_for_drag};
 use crate::corners::{self, CornerDrag};
 use crate::guides::{DrawSnap, Leave, PointSnap, TangentLine, square};
 use crate::pie::{self, PieDrag};
-use crate::select::{MoveSnap, handle_cursor, hit_center, is_area_type, matrix_json, rotate_zone, shown_box};
+use crate::select::{MoveSnap, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, rotate_zone, screen_offset, shown_box};
 use crate::sidewidget::{self, SideDrag};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -61,19 +61,11 @@ pub const COPY_SPACING: f64 = 8.0;
 pub const MAX_COPIES: usize = 128;
 
 /// How far (screen points, along each axis) from a bounding-box handle's centre a shape tool's
-/// press scales the selection: half the drawn handle square, which is 6 points wide at the default
-/// Selection & Anchor Display › Size 3 and a point wider or narrower per step. The Selection tool
-/// takes 5 points.
+/// press scales the selection: half the drawn handle square ([`ToolContext::box_handle_side`]).
+/// The Selection tool reaches at least as far, and at least 5 points
+/// ([`crate::select::bbox_handle_reach`]).
 fn handle_reach(cx: &ToolContext) -> f64 {
-    (6.0 + f64::from(cx.anchor_size.clamp(1, 7)) - 3.0) / 2.0
-}
-
-/// A document offset `d` in screen points: across and down the window.
-fn screen_offset(cx: &ToolContext, d: Vec2) -> (f64, f64) {
-    match cx.screen {
-        Some(s) if s.right.hypot2() > 0.0 && s.down.hypot2() > 0.0 => (d.dot(s.right) / s.right.hypot2(), d.dot(s.down) / s.down.hypot2()),
-        _ => (d.x * cx.zoom, d.y * cx.zoom),
-    }
+    cx.box_handle_side() / 2.0
 }
 
 /// Does tool `id` keep the selection's bounding box and Live Shape widgets on show and let its
@@ -334,14 +326,7 @@ impl ShapeTool {
     /// a press just beside a handle still draws a new shape.
     fn over_handle(&self, cx: &ToolContext, p: Point) -> Option<(Handle, OrientedBox)> {
         let bx = self.box_of(cx)?;
-        let reach = handle_reach(cx);
-        Handle::ALL
-            .into_iter()
-            .find(|h| {
-                let (x, y) = screen_offset(cx, p - bx.to_doc() * h.pos(bx.rect));
-                x.abs() <= reach && y.abs() <= reach
-            })
-            .map(|h| (h, bx))
+        handle_within(cx, &bx, p, handle_reach(cx)).map(|h| (h, bx))
     }
 
     /// Is `p` over the centre point of a selected object (Attributes › Show Center), where a press
@@ -492,7 +477,7 @@ impl ShapeTool {
             },
             PointerKind::Up => match self.widget.take() {
                 Some(WidgetDrag::Corner(c)) => c.finish(),
-                Some(WidgetDrag::Pie(d)) => d.finish(),
+                Some(WidgetDrag::Pie(d)) => d.finish(cx, ev.pos),
                 Some(WidgetDrag::Sides(mut d)) => {
                     let mut out = d.drag(cx, ev.pos);
                     out.extend(d.finish());
