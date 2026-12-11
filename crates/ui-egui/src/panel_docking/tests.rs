@@ -822,6 +822,25 @@ fn independently_reopened_tab_is_not_restored_by_the_group_key() {
 }
 
 #[test]
+fn new_window_panel_cascade_keeps_the_baseline_size_constraints() {
+    let mut h = Harness::new();
+    let mut space = command_space(&h.app);
+    space.area = Rect::from_min_size(pos2(100.0, 80.0), vec2(240.0, 300.0));
+    h.app.dock_rt.space = Some(space);
+    h.app.run("window.panel", json!({"panel": "separations", "toggle": true})).unwrap();
+    assert!(floating_window(&h.layout(), "separations").is_some());
+
+    let space = command_space(&h.app);
+    let preferred = space.size_of(&DragUnit::Panel("imageTrace".to_owned()), None);
+    assert!(preferred.x > space.area.width() && preferred.y > space.area.height());
+    let baseline = space.place(preferred);
+    h.app.run("window.panel", json!({"panel": "imageTrace", "toggle": true})).unwrap();
+    let trace = floating_window(&h.layout(), "imageTrace").unwrap().rect;
+    assert_eq!(trace.size(), baseline.size(), "cascading keeps the size constrained by the original placement");
+    assert!(space.area.contains_rect(trace), "the new window stays inside the float area: {trace:?} in {:?}", space.area);
+}
+
+#[test]
 fn new_window_panels_cascade_and_reopened_panels_keep_their_positions() {
     let mut h = Harness::new();
     let show = |h: &mut Harness, panel: &str| {
@@ -830,7 +849,7 @@ fn new_window_panels_cascade_and_reopened_panels_keep_their_positions() {
     };
     let trace = show(&mut h, "imageTrace");
     let preview = show(&mut h, "separations");
-    assert_ne!(trace.min, preview.min, "the second panel must leave the first title bar visible");
+    assert!(!preview.contains(trace.min), "the second panel must leave the first title bar visible: {trace:?} under {preview:?}");
 
     h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 180, "y": 100})).unwrap();
     let moved = floating_window(&h.layout(), "imageTrace").unwrap().rect;

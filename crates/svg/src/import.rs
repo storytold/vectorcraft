@@ -188,9 +188,9 @@ pub(crate) fn import_finding(
     if let Some(err) = files.refused() {
         return Err(err);
     }
-    let size = tree.size();
+    let (width, height) = units.size(xml.root_element(), tree.size());
     let k = units.k;
-    let mut doc = Document::new(size.width() as f64 * k, size.height() as f64 * k);
+    let mut doc = Document::new(width * k, height * k);
     doc.units = units.unit;
     // The file's own title, when it gives one, is the document's File Info title; the document's
     // name stays what `Document::new` gave it, for the caller to name after the file.
