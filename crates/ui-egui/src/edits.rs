@@ -271,7 +271,8 @@ pub(crate) fn removed_preview_may_commit(app: &VectorcraftApp, id: GestureId) ->
 }
 
 /// Ends gestures whose component disappears while they run (`FrameOutput::removed_gestures`),
-/// whose `Cancel` never arrives. Removed undo scopes end first, keeping their edits as steps,
+/// whose `Cancel` never arrives. The Layers panel's sweep of a removed gesture ends first. Removed undo scopes end
+/// next, keeping their edits as steps,
 /// then the Gradient panel's Location field cleans up its tracked stop, then preview records end.
 /// Each removed preview record is removed. Its interaction commits only if the gesture still owns
 /// it, its last preview count matches the session's count, and no tool drag begins or joins it.
@@ -279,6 +280,7 @@ pub(crate) fn removed_preview_may_commit(app: &VectorcraftApp, id: GestureId) ->
 /// A preview another edit runs or queues afterward stays open for that edit. An interaction a tool
 /// drag begins or joins stays open for that drag. A joining gesture records nothing.
 pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    crate::panels::layers::end_removed_sweep(app, removed);
     for id in removed {
         if let Some(open) = app.edit_scopes.remove(id) {
             app.session.end_undo_scope(open.scope, false);
@@ -302,7 +304,7 @@ pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
 
 /// Ends a preview that did not commit: rolled back, except where the document moved or the
 /// component went away, which keep what was previewed.
-fn end_preview(app: &mut VectorcraftApp, reason: CancelReason) {
+pub(crate) fn end_preview(app: &mut VectorcraftApp, reason: CancelReason) {
     if !app.session.in_interaction() {
         return;
     }

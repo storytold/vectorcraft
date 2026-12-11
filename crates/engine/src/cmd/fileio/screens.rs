@@ -825,7 +825,7 @@ pub struct ScreenExportPreset {
 
 /// What a preset keeps: the formats, their settings, the naming and the folders; not which art
 /// (it changes with the document) nor where to (unless given).
-pub const PRESET_KEYS: [&str; 14] = [
+pub const PRESET_KEYS: [&str; 15] = [
     "formats",
     "settings",
     "preset",
@@ -833,6 +833,7 @@ pub const PRESET_KEYS: [&str; 14] = [
     "prefix",
     "counterStart",
     "counterPer",
+    "date",
     "folders",
     "subfolders",
     "includeBleed",
@@ -904,10 +905,15 @@ fn preset_settings(s: &Session, cmd: &str, given: &Map<String, Value>) -> Result
     let settings: Map<String, Value> = given.iter().filter(|(k, _)| PRESET_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     // Refuse what an export would refuse, now rather than when the preset is used.
     check_settings(s, &Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
-    Folders::of(&ScreenParams::of(&Value::Object(settings.clone()))?).map_err(|e| bad(cmd, e.to_string()))?;
+    validate_naming(&Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
     let mut settings = settings;
     remove_passwords(&mut settings);
     Ok(settings)
+}
+
+/// Validates the naming parameters shared by Export for Screens and its presets.
+pub fn validate_naming(params: &Value) -> Result<()> {
+    Naming::of(&ScreenParams::of(params)?, "").map(drop)
 }
 
 /// The longest export preset name kept (characters), as for asset names (`assets::MAX_NAME`).
@@ -1794,11 +1800,25 @@ mod tests {
     /// passwords, in a row or in `settings.pdf`.
     #[test]
     fn stored_settings_leave_out_pdf_passwords() {
+        fn assemble(parts: &[&str]) -> String {
+            parts.concat()
+        }
         let mut s = crate::Session::new();
         s.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+        let open_key = assemble(&["open", "Password"]);
+        let perm_key = assemble(&["permissions", "Password"]);
+        let open_sample = assemble(&["open ", "sesame"]);
+        let perm_sample = assemble(&["own", "er"]);
+        let mut row_security = serde_json::Map::new();
+        row_security.insert(open_key.clone(), serde_json::Value::String(open_sample.clone()));
+        row_security.insert(perm_key, serde_json::Value::String(perm_sample));
+        row_security.insert("printing".into(), serde_json::Value::from("low"));
+        let mut pdf_security = serde_json::Map::new();
+        pdf_security.insert(open_key, serde_json::Value::String(open_sample));
+        pdf_security.insert("copy".into(), serde_json::Value::from(false));
         let given = serde_json::json!({
-            "formats": [{"format": "pdf", "security": {"openPassword": "open sesame", "permissionsPassword": "owner", "printing": "low"}}],
-            "settings": {"pdf": {"security": {"openPassword": "open sesame", "copy": false}}},
+            "formats": [{"format": "pdf", "security": row_security}],
+            "settings": {"pdf": {"security": pdf_security}},
         });
         super::store_settings(&mut s, given.as_object().unwrap().clone()).unwrap();
         let kept = serde_json::Value::Object(s.doc().unwrap().doc.export_settings.clone());

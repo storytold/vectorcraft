@@ -430,6 +430,16 @@ fn files_are_written_beside_the_path() {
     assert_eq!(r["bytes"].as_u64().unwrap(), std::fs::metadata(&page).unwrap().len() + std::fs::metadata(dir.join("images/page.png")).unwrap().len());
 }
 
+/// A Flatpak file chooser's answer in the document portal keeps only that one name: a page whose
+/// images go beside it is refused before anything is written.
+#[test]
+fn a_page_with_images_into_a_document_portal_folder_is_refused() {
+    let mut s = two_colours();
+    let page = "/run/user/1000/doc/a1b2c3d4/page.html";
+    let error = s.execute("document.exportForWeb", &json!({"path": page, "output": "html", "format": "png24"})).unwrap_err().to_string();
+    assert!(error.contains("only “page.html”") && error.contains("1 other file "), "{error}");
+}
+
 #[test]
 fn an_export_says_when_an_image_could_not_be_decoded() {
     let undecoded =

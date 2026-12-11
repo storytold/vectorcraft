@@ -11,7 +11,7 @@ use crate::images;
 /// if it is and its pixels take it ([`vectorcraft_doc::ImageBlob::takes_colorize`]), as `ink`
 /// paints it: the display color, or on an ink plane the color's own inks, as a fill of that color
 /// paints them.
-pub(super) fn image_tint(doc: &Document, n: &Node, ink: Ink) -> Option<[u8; 3]> {
+pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink) -> Option<[u8; 3]> {
     let c = n.extras().colorize.as_deref()?.color()?;
     if let NodeKind::Image(im) = &n.kind
         && doc.image_blob(&doc.shown_image(n, im)).is_some_and(|b| !b.takes_colorize())
@@ -134,10 +134,22 @@ impl Renderer {
         let unit = f.view * im.xf * Affine::scale_non_uniform(im.width as f64, im.height as f64);
         // The outline view shows the image's own pixels.
         let tint = tint.filter(|_| !outline);
+        // In a stack of colorized images on its pixel grid ([`Self::stack_of`]): shrunk to a mip
+        // level, the pixels [`images::stacked`] makes; otherwise its own pixels, unsmoothed when
+        // every image of the stack is black and white, so no pixel edge shows what is below.
+        let stack = self.stacked.take().filter(|_| tint.is_some());
+        let side = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
+        let (stacked, hard) = match (stack, tint) {
+            (Some(stack), Some(_)) if mip_level(unit, side(im.width), side(im.height)) == 0 => (None, self.stack_bilevel(f, &stack)),
+            (Some(stack), Some(rgb)) => (self.stacked_pixmap(f, &stack, rgb, unit), false),
+            _ => (None, false),
+        };
         // With `kept_images_only`, an image still to be decoded: it draws as a light box, not as
         // an undecoded image.
         let mut pending = false;
-        let shown = if outline && !self.shows_outline_images(f) {
+        let shown = if let Some(pm) = stacked {
+            Some(Shown::whole(pm))
+        } else if outline && !self.shows_outline_images(f) {
             None
         } else if f.opts.kept_images_only {
             let kept = self.nearest_kept(f, &im.key, im.pixels.as_deref(), outline, tint, unit);
@@ -186,7 +198,7 @@ impl Renderer {
                 f64::from(ay + u32::from(pm.height())) * sy,
             )
             .intersect(rect);
-            let quality = if f.opts.smooth_images && !pixelated { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
+            let quality = if f.opts.smooth_images && !pixelated && !hard { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
             let sampler = peniko::ImageSampler { quality, ..Default::default() };
             ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
             match area {
@@ -256,6 +268,172 @@ impl Renderer {
         if area.is_some() {
             ctx.pop_layer();
         }
+    }
+
+    /// The pixels the image of `stack` ([`Self::stack_of`]), colorized with `rgb`, draws through
+    /// `m` (unit square → device pixels) shrunk to a mip level, under the images above it on its
+    /// pixel grid: [`images::stacked`] at the mip level [`image_mip`] would draw (at least 1),
+    /// whether or not the frame draws mips (shrunk from the full pixels, each pixel would still
+    /// show the art below between the images). Kept with the images and marked used there. With
+    /// [`RenderOptions::kept_images_only`] the level kept nearest it, only looked at; `None` when
+    /// none is kept, the pixels of an image of the stack can't be had, or making them is past the
+    /// frame's budget ([`Self::charge_stack_work`]).
+    ///
+    /// A level kept is found by the stack's keys ([`Self::stack_keys`]), worked out once for all
+    /// its images. One missing is made for every image of the stack at once, in one pass.
+    fn stacked_pixmap(&mut self, f: &Frame, stack: &crate::stacked::Stack, rgb: [u8; 3], m: Affine) -> Option<Arc<Pixmap>> {
+        let key = |keys: &crate::stacked::StackKeys, at: usize, rgb: [u8; 3], level: u8| {
+            let ((own, _), above) = (keys.own.get(at)?, keys.above.get(at)?);
+            Some(images::ImageKey { tint: Some(rgb), mip: level, stack: *above, ..own.clone() })
+        };
+        // Kept: found by the keys of the decoded pixels, without decoding or touching them.
+        let mut charged = false;
+        if let Some(keys) = self.stack_keys(f.doc, stack) {
+            let &(_, (w, h)) = keys.own.get(stack.at)?;
+            let level = mip_level(m, w, h).max(1);
+            if f.opts.kept_images_only {
+                let s = images::store();
+                return (1..=level).rev().chain(level + 1..=16).find_map(|l| s.peek(&key(&keys, stack.at, rgb, l)?));
+            }
+            if let Some(pm) = lookup(&key(&keys, stack.at, rgb, level)?, true) {
+                return Some(pm);
+            }
+            // Past the budget, nothing is decoded either.
+            if !self.charge_stack_work(u64::from(w) * u64::from(h) * keys.own.len() as u64) {
+                self.stats.stacks_deferred += 1;
+                return None;
+            }
+            charged = true;
+        } else if f.opts.kept_images_only {
+            return None;
+        }
+        let doc = f.doc;
+        let (mut own, mut pixels, mut rgbs) = (Vec::new(), Vec::new(), Vec::new());
+        for n in stack.members.iter() {
+            let NodeKind::Image(im) = &n.kind else { return None };
+            let shown = doc.shown_image(n, im);
+            let (k, pm) = self.image_pixmap(doc, &shown.key, shown.pixels.as_deref(), false, true)?;
+            own.push((k, (pm.width(), pm.height())));
+            pixels.push(pm);
+            rgbs.push(image_tint(doc, n, f.ink)?);
+        }
+        let keys = crate::stacked::StackKeys::new(own);
+        let &(_, (w, h)) = keys.own.get(stack.at)?;
+        let level = mip_level(m, w, h).max(1);
+        let wanted = key(&keys, stack.at, rgb, level)?;
+        if let Some(pm) = lookup(&wanted, true) {
+            return Some(pm);
+        }
+        let work = u64::from(w) * u64::from(h) * pixels.len() as u64;
+        if !charged && !self.charge_stack_work(work) {
+            self.stats.stacks_deferred += 1;
+            return None;
+        }
+        let mut made = None;
+        for (at, pm) in images::stacked(&pixels, &rgbs, level)?.into_iter().enumerate() {
+            let Some(&tint) = rgbs.get(at) else { continue };
+            let Some(k) = key(&keys, at, tint, level) else { continue };
+            let pm = images::store().insert(k.clone(), Arc::new(pm));
+            if k == wanted {
+                made = Some(pm);
+            }
+        }
+        made
+    }
+
+    /// Whether every image of `stack` is black and white ([`images::bilevel`]), worked out once for
+    /// the stack ([`Self::stack_memo`]) and once per image's decoded pixels. `false`, not kept,
+    /// with [`RenderOptions::kept_images_only`] for pixels not yet worked out, for pixels that
+    /// can't be decoded now (but may be later), and for pixels whose scan is past the frame's
+    /// budget ([`Self::charge_stack_work`]): then for the rest of the frame without looking again.
+    fn stack_bilevel(&mut self, f: &Frame, stack: &crate::stacked::Stack) -> bool {
+        let stamp = self.stamp;
+        match self.stack_memo(stack).map(|m| (m.bilevel, m.deferred)) {
+            Some((Some(b), _)) => return b,
+            // Past the budget earlier in this frame: not looked at again until the next.
+            Some((None, at)) if at == stamp => {
+                self.stats.stacks_deferred += 1;
+                return false;
+            }
+            _ => {}
+        }
+        let keys = self.stack_keys(f.doc, stack);
+        let mut known = true;
+        let mut all = true;
+        for (i, n) in stack.members.iter().enumerate() {
+            let NodeKind::Image(im) = &n.kind else { return false };
+            let shown = f.doc.shown_image(n, im);
+            let key = match keys.as_ref().and_then(|k| k.own.get(i)) {
+                Some((k, _)) => Some(k.clone()),
+                None => self.image_key(f.doc, &shown.key, shown.pixels.as_deref(), false).map(|(k, _)| k),
+            };
+            #[cfg(test)]
+            {
+                self.stack_bilevel_lookups += 1;
+            }
+            let bilevel = match key.as_ref().and_then(|k| self.bilevel.get_mut(k)) {
+                Some(entry) => {
+                    entry.1 = stamp;
+                    Some(entry.0)
+                }
+                None if f.opts.kept_images_only => None,
+                None => match self.image_pixmap(f.doc, &shown.key, shown.pixels.as_deref(), false, false) {
+                    Some((k, pm)) if self.charge_stack_work(u64::from(pm.width()) * u64::from(pm.height())) => {
+                        let b = images::bilevel(&pm);
+                        self.bilevel.insert(k, (b, stamp));
+                        Some(b)
+                    }
+                    Some(_) => {
+                        self.stats.stacks_deferred += 1;
+                        if let Some(memo) = self.stack_memo(stack) {
+                            memo.deferred = stamp;
+                        }
+                        None
+                    }
+                    // Pixels that can never be had are not black and white; pixels with no room to
+                    // be decoded now may be later, so the answer is not kept.
+                    None if self.noted_undecodable(f.doc, &shown.key, shown.pixels.as_deref()) => Some(false),
+                    None => None,
+                },
+            };
+            match bilevel {
+                Some(true) => {}
+                Some(false) => {
+                    all = false;
+                    break;
+                }
+                None => {
+                    known = false;
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if known && let Some(memo) = self.stack_memo(stack) {
+            memo.bilevel = Some(all);
+        }
+        all
+    }
+
+    /// The key of the decoded pixels of `shown`, an image of a stack, and their size
+    /// ([`Self::image_key`]); counted in tests.
+    pub(crate) fn stack_member_key(&mut self, doc: &Document, shown: &vectorcraft_doc::ImageObject) -> Option<(images::ImageKey, (u16, u16))> {
+        #[cfg(test)]
+        {
+            self.stack_member_keys += 1;
+        }
+        self.image_key(doc, &shown.key, shown.pixels.as_deref(), false)
+    }
+
+    /// Spend `work` (pixels read) of the frame's budget for making stacks' pixels
+    /// ([`Self::stack_budget`]): `false`, spending nothing, when it would pass the budget and some
+    /// was spent already. The first work of a frame is always done, so every frame makes some.
+    fn charge_stack_work(&mut self, work: u64) -> bool {
+        if self.stack_work > 0 && self.stack_work.saturating_add(work) > self.stack_budget {
+            return false;
+        }
+        self.stack_work = self.stack_work.saturating_add(work);
+        true
     }
 
     /// Name image `key` recoloured by `map` (its hash `hash`) as `derived` (the key the adjusted

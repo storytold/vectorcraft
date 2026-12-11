@@ -22,6 +22,7 @@ use super::{
 pub(crate) use paint::{CONTROL_BOXES_MEASURED, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
 
 mod images;
+pub(crate) use images::image_tint;
 mod nodes;
 mod paint;
 mod text;
@@ -33,6 +34,8 @@ pub(crate) use text::{edge_coverage, edge_grid, type_reach};
 
 #[cfg(test)]
 thread_local! {
+    /// Starting charge for exercising the symbol limit without allocating millions of nodes.
+    pub(crate) static SYMBOL_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Paired ink passes retried at the current sampling phase on this thread.
     static INK_RETRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -81,7 +84,6 @@ impl Renderer {
             ink_retry: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
             doc_inputs: None,
-            transparency: None,
             live: live::LiveCache::default(),
             knockout: false,
             shape_of: 0,
@@ -123,6 +125,18 @@ impl Renderer {
             outline_type: false,
             proof_art: None,
             hairline: 1.0,
+            stacks: None,
+            stacked: None,
+            stacked_page: 0,
+            bilevel: HashMap::new(),
+            stack_work: 0,
+            stack_budget: u64::MAX,
+            #[cfg(test)]
+            stack_member_keys: 0,
+            #[cfg(test)]
+            stack_bilevel_lookups: 0,
+            #[cfg(test)]
+            stack_validations: std::cell::Cell::new(0),
         }
     }
 
@@ -278,16 +292,18 @@ impl Renderer {
             self.stats.micros = now().saturating_sub(start);
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
-        let mut pixels = if inks || self.blends_in_cmyk(doc, opts) {
+        let mut pixels = if inks || Self::blends_in_cmyk(doc, opts) {
             // Blending in CMYK: one frame per ink plane, then their inks shown on screen (through a
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).
             let planes = if proof::preserving(opts).is_some() { None } else { frame.plates };
             let before = self.stats;
-            let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget);
+            let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
             self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
             let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
             let mut stats = self.stats;
+            // Each ink pass gets the same symbol allowance; stack work stays frame-wide.
+            (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
             let mut k: Vec<u8> = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
             if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
                 // One plane drew a content's kept raster resampled and the other made it again:
@@ -295,19 +311,28 @@ impl Renderer {
                 #[cfg(test)]
                 INK_RETRIES.set(INK_RETRIES.get().saturating_add(1));
                 self.stats = before;
-                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = budgets;
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
                 self.ink_retry = true;
                 drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
                 cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
                 stats = self.stats;
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
                 k = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
                 self.ink_retry = false;
             }
+            // The K plane's stacks drawn image by image count too: the frame is not whole.
+            let deferred = self.stats.stacks_deferred;
             self.stats = stats;
+            self.stats.stacks_deferred = deferred;
             let pixels = if inks {
                 ink::amounts(&cmy, &k)
             } else {
-                let (pixels, composed) = ink::compose(&cmy, &k, opts, threads);
+                let rich = if ink::needs_black_coverage(opts) {
+                    self.black_coverage(budgets, |r, ink| r.draw_frame(&Frame { ink, exact_pans: true, plates: None, ..frame }, w, h))
+                } else {
+                    Vec::new()
+                };
+                let (pixels, composed) = ink::compose(&cmy, &k, &rich, opts, threads);
                 self.stats.ink_threads = composed;
                 pixels
             };
@@ -326,6 +351,26 @@ impl Renderer {
         Rendered { width: w as u32, height: h as u32, pixels }
     }
 
+    /// Render vector black eligibility through the artwork's clipping, opacity and blends.
+    fn black_coverage(&mut self, budgets: (u64, u32, u64, u64, u64), mut draw: impl FnMut(&mut Self, Ink) -> Vec<u8>) -> Vec<u8> {
+        (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
+        let stats = self.stats;
+        let coverage = ink::black_coverage(&draw(self, Ink::BlackCoverage));
+        let deferred = self.stats.stacks_deferred;
+        self.stats = stats;
+        self.stats.stacks_deferred = deferred;
+        coverage
+    }
+
+    /// Limit the pixels each frame reads making the pixels of stacked colorized images (and
+    /// finding whether they are black and white) to `budget` once it has read some, such as
+    /// [`crate::STACK_WORK_BUDGET`]: the stacks past it are drawn image by image, counted in
+    /// [`FrameStats::stacks_deferred`], and made in the frames after. For a view that draws again;
+    /// a renderer starts without a limit, so an export draws every stack whole.
+    pub fn set_stack_budget(&mut self, budget: u64) {
+        self.stack_budget = budget;
+    }
+
     /// Start a frame: cache entries used from now on are marked with its stamp.
     fn begin_frame(&mut self) {
         self.stamp += 1;
@@ -335,8 +380,13 @@ impl Renderer {
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
+        #[cfg(test)]
+        {
+            self.symbol_nodes = SYMBOL_START.get();
+        }
         self.twice_drawn = 0;
         self.placed_frame = None;
+        self.stack_work = 0;
     }
 
     /// Drop stale bounds and paths, including old versions of edited nodes.
@@ -390,6 +440,9 @@ impl Renderer {
         }
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| g - e.3 <= 3);
+        }
+        if self.bilevel.len() > 1024 {
+            self.bilevel.retain(|_, e| g - e.1 <= 3);
         }
         // Filtered rasters are large: only those of the last frame stay.
         self.pixel_fx.retain(|_, e| e.stamp == g);
@@ -481,9 +534,14 @@ impl Renderer {
         // Page Isolated Blending / Page Knockout Group: the page is a group of its own.
         let page_group = !f.opts.outline && (doc.page_isolate || doc.page_knockout);
         let knockout = page_group && doc.page_knockout;
+        // Colorized images stacked on one grid are drawn as a stack ([`Self::stack_of`]) on a
+        // page drawn whole: not while an opacity mask is edited or in a knockout page.
+        let stacked_page = if mask_layer.is_none() && !knockout { std::ptr::from_ref(doc) as usize } else { 0 };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
             r.knockout = knockout;
+            let outer = std::mem::replace(&mut r.stacked_page, stacked_page);
             r.draw_children(c, fr, &layers, knockout);
+            r.stacked_page = outer;
             r.knockout = false;
         };
         if page_group {
@@ -627,12 +685,37 @@ impl Renderer {
         self.begin_frame();
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);
         self.clip_paths.clear();
-        if forced {
-            self.draw_forced_arc(&mut ctx, &frame, n);
+        let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
+        let mut draw = |r: &mut Self, ink| {
+            ctx.reset();
+            ctx.set_aliasing_threshold(opts.anti_alias.threshold());
+            (r.knockout, r.nested, r.backdrop, r.picture) = (false, 0, None, None);
+            r.clip_paths.clear();
+            let frame = Frame { ink, ..frame };
+            if forced {
+                r.draw_forced_arc(&mut ctx, &frame, n);
+            } else {
+                r.draw_arc(&mut ctx, &frame, n);
+            }
+            Vec::<u8>::finish(r, &mut ctx)
+        };
+        let pixels = if Self::blends_in_cmyk(doc, opts) {
+            let cmy = draw(self, Ink::Cmy);
+            (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
+            let k = draw(self, Ink::K);
+            let rich = if ink::needs_black_coverage(opts) { self.black_coverage(budgets, &mut draw) } else { Vec::new() };
+            // Node renders are transparent; their optional thumbnail background is applied later.
+            let transparent = RenderOptions { background: None, ..opts.clone() };
+            P::from_bytes(ink::compose(&cmy, &k, &rich, &transparent, 0).0)
         } else {
-            self.draw_arc(&mut ctx, &frame, n);
-        }
-        let pixels = P::finish(self, &mut ctx);
+            let frame = Frame { ink: if opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
+            if forced {
+                self.draw_forced_arc(&mut ctx, &frame, n);
+            } else {
+                self.draw_arc(&mut ctx, &frame, n);
+            }
+            P::finish(self, &mut ctx)
+        };
         self.end_frame();
         self.raster = raster;
         pixels

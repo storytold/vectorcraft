@@ -142,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Image",
             ["Object"],
             None,
-            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on) → {id, width, height, trimmed? (with trim), warning? (without trim: the image couldn't be decoded, as object.rasterize says)}",
+            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); a linked image that shows its preview is an error: embed or relink it first → {id, width, height, trimmed? (with trim), warning? (without trim: the image couldn't be decoded, as object.rasterize says)}",
             has_image,
             crop_image
         ),
@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rearrange All Artboards…",
             ["Object", "Artboards"],
             None,
-            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft (leftToRight: right-to-left mirrors the order along the rows), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out; a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
+            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft (leftToRight: right-to-left mirrors the order along the rows), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out; a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
             has_doc,
             rearrange_artboards
         ),
@@ -1437,6 +1437,11 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
     if node.is_distorted_image() {
         return Err(super::xform::distorted_image_error(C, id));
     }
+    // The preview stands in for a file that hasn't been read: the cut would keep only its few
+    // pixels and drop the link to the file that has them all.
+    if im.link.is_some() && super::links::previewing(&st.doc, &im.key) {
+        return Err(bad(C, "the linked image shows its preview: embed or relink it first"));
+    }
     if switch_or(p, "trim", false, C)? {
         if p.get("ppi").is_some_and(|v| !v.is_null()) {
             return Err(bad(C, "trim keeps the image's pixels as they are: leave out ppi"));
@@ -1516,9 +1521,12 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
     bare.blend = Default::default();
     bare.appearance = Appearance::default().into();
     bare.visible = true;
-    // The image's own pixels are cut, not the masked ones a color mask shows: the mask is made
-    // again for the cut pixels after the edit.
+    // The image's own pixels are cut, not the masked or colorized ones it shows: the object keeps
+    // its opacity mask and its colorize paint, and a color mask is made again for the cut pixels
+    // after the edit.
     if let Some(e) = bare.extras_if_any() {
+        e.mask = None;
+        e.colorize = None;
         e.color_mask = None;
     }
     let (dw, dh) = ((r.width() * scale).round().max(1.0), (r.height() * scale).round().max(1.0));
@@ -1908,9 +1916,10 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(result);
     }
     // With moveArtwork, each top-level object (a child of a layer or sublayer) moves with the
-    // artboard its center is on, with symbol instances measured by their art as
-    // `Document::art_on_artboard` measures them; locked and hidden art, and art on a locked
-    // artboard, moves only with `locked_and_hidden`.
+    // artboard that owns it (`Document::artboard_owning`: its center is on it, else it overlaps it
+    // most, else it lies in its bleed), as Move Artboard takes art, with symbol instances measured
+    // by their art; locked and hidden art, and art on a locked artboard, moves only with
+    // `locked_and_hidden`.
     fn objects<'a>(n: &'a Node, all: bool, out: &mut Vec<&'a Node>) {
         for c in n.children().into_iter().flatten().filter(|c| c.rides_with_artboard(all)) {
             if c.is_layer() { objects(c, all, out) } else { out.push(c) }
@@ -1926,8 +1935,8 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         tops.into_iter()
             .filter(|n| locked_and_hidden || !locks.holds(n))
             .filter_map(|n| {
-                let c = n.geometric_bounds_with(&symbols)?.center();
-                let dl = *d.artboard_holding(c, false).and_then(|i| deltas.get(i))?;
+                let b = n.geometric_bounds_with(&symbols)?;
+                let dl = *d.artboard_owning(b).and_then(|i| deltas.get(i))?;
                 (dl != Vec2::ZERO).then_some((n.id, dl))
             })
             .collect()

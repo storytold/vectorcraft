@@ -1610,6 +1610,57 @@ fn crop_image_to_a_rect_between_pixels_keeps_the_rect() {
     assert!(close(b.x0, 21.0) && close(b.y0, 11.0) && close(b.width(), 60.0) && close(b.height(), 40.0), "{b:?}");
 }
 
+/// A crop that draws the image (off the pixel grid, or turned) cuts its own pixels: an opacity
+/// mask and a colorize color apply once to the cropped image, and taking them off shows the pixels
+/// as they were.
+#[test]
+fn a_drawn_crop_leaves_an_opacity_mask_and_a_colorize_color_out_of_the_pixels() {
+    let px = image::GrayImage::from_pixel(100, 80, image::Luma([128]));
+    let mut png = Vec::new();
+    px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let shown = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        vectorcraft_render::Renderer::new().render_region(doc, Rect::new(0.0, 0.0, 100.0, 80.0), 1.0, false).pixel(50, 40)
+    };
+    let alike = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2);
+    for turned in [false, true] {
+        for masked in [false, true] {
+            let case = format!("turned: {turned}, masked: {masked}");
+            let mut s = Session::new();
+            s.execute("document.open", &json!({"name": "gray.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+            s.execute("select.all", &json!({})).unwrap();
+            let img = selected(&s)[0];
+            if turned {
+                s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+            }
+            let plain = shown(&s);
+            assert!(alike(plain, [128, 128, 128, 255]), "{case}: {plain:?}");
+            if masked {
+                let m = rect(&mut s, -100.0, -100.0, 300.0, 300.0);
+                s.execute("paint.setFill", &json!({"color": "#808080", "ids": [m.0]})).unwrap();
+                let r = s.execute("transparency.makeOpacityMask", &json!({"ids": [img.0, m.0]})).unwrap();
+                assert_eq!(r["id"], img.0, "{case}");
+            } else {
+                s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [img.0]})).unwrap();
+                assert!(node(&s, img).extras().colorize.is_some(), "{case}");
+            }
+            let before = shown(&s);
+            assert!((120..=136).contains(&before[3]), "{case}: half covered: {before:?}");
+            sel(&mut s, &[img]);
+            s.execute("object.cropImage", &json!({"rect": [20.5, 10.5, 60, 60]})).unwrap();
+            let after = shown(&s);
+            assert!(alike(after, before), "{case}: {before:?} before the crop, {after:?} after");
+            if masked {
+                s.execute("transparency.disableOpacityMask", &json!({"ids": [img.0]})).unwrap();
+            } else {
+                s.execute("paint.setFill", &json!({"none": true, "ids": [img.0]})).unwrap();
+            }
+            let own = shown(&s);
+            assert!(alike(own, plain), "{case}: {plain:?} in the image, {own:?} cut");
+        }
+    }
+}
+
 /// Crop Image's `ppi` resamples the cut pixels to that resolution; the image keeps the box's size.
 #[test]
 fn crop_image_resamples_the_cut_to_the_resolution_asked_for() {
@@ -2086,6 +2137,21 @@ fn convert_to_artboards_and_rearrange() {
     let d = &s.doc().unwrap().doc;
     assert_eq!(d.artboards[1].rect, Rect::new(0.0, 650.0, 200.0, 750.0));
     assert_eq!(bounds(&s, b), Rect::new(50.0, 675.0, 60.0, 685.0));
+}
+
+/// Rearrange moves art partly on an artboard, its center on none, with the artboard that owns it,
+/// as Move Artboard takes it (#1295); art on no artboard stays.
+#[test]
+fn rearrange_moves_art_partly_on_an_artboard_with_it() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 200, "height": 100})).unwrap();
+    // 50 pt on artboard 2, its center past the artboard's right edge.
+    let hanging = rect(&mut s, 1050.0, 20.0, 250.0, 20.0);
+    let away = rect(&mut s, 1500.0, 20.0, 50.0, 20.0);
+    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "moveArtwork": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards[1].rect, Rect::new(0.0, 650.0, 200.0, 750.0));
+    assert_eq!(bounds(&s, hanging), Rect::new(150.0, 670.0, 400.0, 690.0));
+    assert_eq!(bounds(&s, away), Rect::new(1500.0, 20.0, 1550.0, 40.0));
 }
 
 /// Convert to Artboards names an artboard one past the highest artboard id the document has, also

@@ -119,6 +119,14 @@ fn remove_and_anchor_toggle_open_a_selected_group() {
     assert_eq!(sel.partial(a), Some(&[(0, 0), (0, 2), (0, 3)].into()));
     assert_eq!(sel.partial(b), Some(&[(0, 0), (0, 1), (0, 3)].into()), "the other anchors of b stay selected");
     assert_eq!(sel.partial(c), None);
+    // A member whose own anchors were picked while its group stays selected keeps them: a
+    // Shift-click on another of its anchors adds only that anchor.
+    reset(&mut s);
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "toggle"})).unwrap();
+    let sel = &s.active().unwrap().selection;
+    assert_eq!(sel.partial(a), Some(&[(0, 0), (0, 1)].into()), "only the clicked anchor of a joins its picked one");
+    assert_eq!((sel.objects.len(), sel.partial(b), sel.partial(c)), (3, None, None), "b and c stay selected whole");
     // An anchor of a path that is not selected joins the selection by itself.
     let d = NodeId(s.execute("shape.rectangle", &json!({"x": 60, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [c.0]})).unwrap();

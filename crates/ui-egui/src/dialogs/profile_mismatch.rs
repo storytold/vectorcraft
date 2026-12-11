@@ -93,7 +93,8 @@ pub fn open_or_ask(app: &mut VectorcraftApp, file: ReadFile, path: Option<String
 }
 
 /// [`open_or_ask`] for a file that has its scope already. While another dialog is open (a paste
-/// waiting for its Swatch Conflict answer, say), the question waits for it to close too.
+/// waiting for its Swatch Conflict answer, say), the question waits for it to close too. A panel in
+/// an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
 fn ask_or_open(app: &mut VectorcraftApp, mut pending: PendingOpen) -> Result<Value, String> {
     let Some(q) = pending.file.ask() else {
         // The question is gone (or there was none): a file read off the UI thread does the rest of
@@ -101,7 +102,7 @@ fn ask_or_open(app: &mut VectorcraftApp, mut pending: PendingOpen) -> Result<Val
         let scope = pending.scope.clone();
         return open_now(app, pending, scope);
     };
-    if app.pending_profile_open.is_some() || app.any_dialog_open() {
+    if app.pending_profile_open.is_some() || app.dialog_has_keys() {
         app.queued_profile_opens.push_back(pending);
         return Ok(json!({ "dialog": OPEN_KIND, "queued": true }));
     }
@@ -145,17 +146,24 @@ fn open_dialog(name: &str, q: &ProfileQuestion) -> ProfileMismatchDialog {
     dialog
 }
 
-/// With no dialog open, the next file waiting for its profile question asks it, or opens as its
-/// policy says when the question is gone (Color Settings changed meanwhile). A file that fails to
-/// open is reported, and the next one comes.
+/// With no modal dialog or popup open (a panel in an icon column's flyout does not count), the next
+/// file waiting for its profile question asks it, or opens as its policy says when the question is
+/// gone (Color Settings changed meanwhile). A file that fails to open is reported, and the next one
+/// comes.
 pub(crate) fn ask_next(app: &mut VectorcraftApp) {
-    while app.pending_profile_open.is_none() && !app.any_dialog_open() {
+    while app.pending_profile_open.is_none() && !app.dialog_has_keys() {
         let Some(next) = app.queued_profile_opens.pop_front() else { return };
         let name = next.file.name();
         if let Err(e) = ask_or_open(app, next) {
             crate::io::report_open_error(app, &name, &e);
         }
     }
+}
+
+/// Whether a file read from a path that `same` matches waits for its profile question, the one the
+/// dialog asks or one queued behind it.
+pub(crate) fn waits_for(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bool {
+    app.pending_profile_open.iter().chain(&app.queued_profile_opens).any(|p| p.path.as_deref().is_some_and(&same))
 }
 
 /// The `profileChoice` the dialog's answer gives.
@@ -178,7 +186,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
         None => {}
     }
     pump_paste(app);
-    if !app.any_dialog_open() {
+    if !app.dialog_has_keys() {
         ask_next(app);
     }
 }
