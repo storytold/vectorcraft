@@ -5540,10 +5540,19 @@ rulers back in the General unit from the ruler origin; they stay shown. It retur
 
 ## Clipping masks
 
-`object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound path or a
-text object (it loses its paint). Compound holes, even-odd fills, glyph outlines and the union of a group's members
-clip alike on screen, in raster export and in SVG and PDF. `object.clippingMask.release` turns the clip group into a
-plain group and keeps the clipping path with whatever paint it has.
+`object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound path, a
+text object or a plain group of paths, compound paths and text objects (it loses its paint, and so do the group's
+members). A group made a clipping mask this way clips to where all of its visible members overlap: two members that do
+not overlap clip everything away. Compound holes, even-odd fills, glyph outlines, that overlap and the union of the
+members of a group in a clip group made another way (an imported SVG clip path, for example) clip alike on screen, in
+hit testing, in raster export and in SVG and PDF.
+
+`object.clippingMask.release` on a clip group made by `object.clippingMask.make` takes the group apart: its members
+take its place and become the selection, and the clipping path goes back on top of the art it clipped, with whatever
+paint it has, as one undo step. A clip group made another way (opened from a file saved before this behavior, or
+imported), or one that is hidden or has transparency settings (opacity, blend mode, Isolate Blending, Knockout Group),
+an appearance or an opacity mask of its own, becomes a plain
+group instead, with the clipping path kept as its bottom member.
 
 A clipping path can be painted after Make (`paint.setFill`, `paint.setStroke`, `stroke.set` with its `ids`): its fill
 paints behind the clipped art and its stroke over it, not clipped, on screen and in SVG and PDF.

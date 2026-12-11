@@ -412,7 +412,7 @@ impl Node {
         match &self.kind {
             NodeKind::Path { path, .. } => path.bounds(),
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                children.first().and_then(|c| c.geometric(symbols))
+                children.first().and_then(|c| c.clip_box(symbols))
             }
             NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } => self
                 .editing_children()
@@ -544,6 +544,23 @@ impl Node {
         Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }
 
+    /// The geometric box of the art this object clips as the clipping path of a clip group: its
+    /// geometric box, or for a group that clips by its members' overlap
+    /// ([`crate::NodeExtras::clip_intersect`]) the box all of its visible members' boxes share,
+    /// `None` when they share none.
+    fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+        if !matches!(self.kind, NodeKind::Group { clip: false, .. }) || !self.extras().clip_intersect {
+            return self.geometric(symbols);
+        }
+        let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.geometric(symbols));
+        let first = boxes.next()??;
+        boxes.try_fold(first, |acc, b| {
+            let b = b?;
+            let shared = Rect::new(acc.x0.max(b.x0), acc.y0.max(b.y0), acc.x1.min(b.x1), acc.y1.min(b.y1));
+            (shared.x0 <= shared.x1 && shared.y0 <= shared.y1).then_some(shared)
+        })
+    }
+
     /// The box of [`Node::visual_bounds`], or of [`Node::visual_bounds_with`] when `symbols` is
     /// given.
     pub(crate) fn visual(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
@@ -554,7 +571,7 @@ impl Node {
                 if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces {
                     clip.visual(symbols)
                 } else {
-                    clip.geometric(symbols)
+                    clip.clip_box(symbols)
                 }
             }
             NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols))),

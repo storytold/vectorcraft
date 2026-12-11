@@ -10,16 +10,23 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
 /// its members. The live geometry effects of the clipping path (and of the members it clips by)
 /// reshape the region, as they reshape what it paints, and so do the geometry effects of a path's
 /// fills and strokes: the region is then the union of the paths they give, as an export bakes them.
-/// `None` when there is nothing to clip by (the clipped art is then hidden).
+/// A group made a clipping path by Make Clipping Mask clips by where its visible members overlap
+/// ([`Node::clip_parts`]). `None` when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
-    reshaped_clip_outline(clip).unwrap_or_else(|| clip.clip_outline(Some(&outline_text), &unite))
+    reshaped_clip_outline(clip).unwrap_or_else(|| clip.clip_outline(Some(&outline_text), &unite, &intersect))
 }
 
-/// [`clip_outline`] of a clipping path that a live geometry effect reshapes; `None` when nothing
-/// `clip` clips by has a geometry effect of its own or on a fill or stroke. A hidden member of a
-/// group or layer does not clip, so its effects are not counted.
+/// [`clip_outline`] of a clipping path that a live geometry effect reshapes, or that clips by its
+/// members' overlap ([`Node::clips_by_overlap`]), which needs booleans to measure; `None` when
+/// neither: nothing `clip` clips by has a geometry effect of its own or on a fill or stroke, and it
+/// does not clip by an overlap. A hidden member of a group or layer does not clip, so its effects
+/// are not counted.
 pub fn reshaped_clip_outline(clip: &Node) -> Option<Option<(BezPath, FillRule)>> {
-    clip_effects_applied(clip, true, || true).map(|m| m.clip_outline(Some(&outline_text), &unite))
+    let outline = |m: &Node| m.clip_outline(Some(&outline_text), &unite, &intersect);
+    match clip_effects_applied(clip, true, || true) {
+        Some(m) => Some(outline(&m)),
+        None => clip.clips_by_overlap().then(|| outline(clip)),
+    }
 }
 
 /// `n`, the clipping path of a clip group, with the live geometry effects of everything it clips by
@@ -123,8 +130,12 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     // A group's or layer's effects reshape each of its members (a clip group's its clipping
     // path), as an export evaluates them; otherwise they reshape its region, below.
     if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-        && let Some(e) = crate::group::evaluate_container(None, cur)
+        && let Some(mut e) = crate::group::evaluate_container(None, cur)
     {
+        // A group that clips by its members' overlap still does once they are reshaped.
+        if cur.extras().clip_intersect && matches!(e.kind, NodeKind::Group { clip: false, .. }) {
+            e.extras_mut().clip_intersect = true;
+        }
         return Some(e);
     }
     // A path or compound path, as an export bakes it.
@@ -150,7 +161,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
             return Some(e);
         }
     }
-    let (bp, rule) = cur.clip_outline(Some(&outline_text), &unite)?;
+    let (bp, rule) = cur.clip_outline(Some(&outline_text), &unite, &intersect)?;
     let (g, _) = crate::bake::apply(&n.appearance.effects, &PathData::from_bezpath(&bp), &crate::GeomContext::of(n));
     let mut p = Node::path(n.id, g, Appearance::default());
     if let NodeKind::Path { rule: r, .. } = &mut p.kind {
@@ -373,4 +384,11 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
     let paths: Vec<(PathData, FillRule)> = shapes.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
     let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
     craft_pathops::unite_all(&refs).to_bezpath()
+}
+
+/// What every one of `regions` covers, each under its own fill rule, as one path filled non-zero.
+fn intersect(regions: &[(BezPath, FillRule)]) -> BezPath {
+    let paths: Vec<(PathData, FillRule)> = regions.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
+    let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
+    craft_pathops::boolean_n(&refs, |inside| inside.len() == refs.len()).to_bezpath()
 }

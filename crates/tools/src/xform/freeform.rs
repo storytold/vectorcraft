@@ -200,12 +200,17 @@ fn on_object(cx: &ToolContext, id: NodeId, p: Point) -> bool {
         });
         !effects
     };
+    // A mask that clips by its members' overlap needs `p` inside every member.
+    let inside_mask = |clip: &vectorcraft_doc::Node| {
+        let parts = vectorcraft_doc::hit::clip_plain_parts(clip);
+        !parts.is_empty() && parts.iter().all(|part| contains(part))
+    };
     let unmasked = || {
-        ancestry.iter().filter_map(|a| cx.doc.node(*a)).filter(|a| a.clips()).all(|a| {
-            a.children()
-                .and_then(|c| c.first())
-                .is_none_or(|clip| clip.id == id || plain(clip) && contains(&vectorcraft_doc::hit::clip_regions(clip)))
-        })
+        ancestry
+            .iter()
+            .filter_map(|a| cx.doc.node(*a))
+            .filter(|a| a.clips())
+            .all(|a| a.children().and_then(|c| c.first()).is_none_or(|clip| clip.id == id || plain(clip) && inside_mask(clip)))
     };
     if contains(&n.clip_shapes(None)) && unmasked() {
         return true;

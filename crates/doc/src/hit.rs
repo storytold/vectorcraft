@@ -1172,11 +1172,19 @@ fn edits_contents(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Envelope { editing: true, .. })
 }
 
-/// Is `p` inside the region `clip` clips to ([`clip_areas`])? In outline mode ([`HitOptions::outline`])
-/// the canvas draws no effects, so the plain shapes of `clip` ([`clip_regions`]) count.
+/// Is `p` inside the region `clip` clips to: the region its live effects or its members' overlap
+/// give it ([`clip_region`]), else its plain parts ([`clip_plain_parts`]), every one of which `p`
+/// must be in. In outline mode ([`HitOptions::outline`]) the canvas draws no effects, so the plain
+/// parts count.
 fn clip_contains(clip: &Node, p: Point, outline: bool) -> bool {
-    let areas = if outline { clip_regions(clip) } else { clip_areas(clip) };
-    areas.iter().any(|(bp, rule)| fill_contains(bp, *rule, p))
+    let inside = |areas: &[(BezPath, FillRule)]| areas.iter().any(|(bp, rule)| fill_contains(bp, *rule, p));
+    match (!outline).then(|| clip_region(clip)).flatten() {
+        Some(region) => inside(region.as_ref().as_slice()),
+        None => {
+            let parts = clip_plain_parts(clip);
+            !parts.is_empty() && parts.iter().all(|part| inside(part))
+        }
+    }
 }
 
 /// The region of a clip group's clipping path as the canvas clips by it, with the live geometry
@@ -1205,6 +1213,13 @@ pub(crate) fn clip_region_inputs() -> (u64, bool) {
 /// then can the registered [`ClipRegion`] find a geometry effect in it.
 fn has_effects(clip: &Node) -> bool {
     clip.try_walk(&mut |n| if has_own_effects(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+
+/// Does the region `clip` clips to need the registered [`ClipRegion`]: a live effect in it
+/// ([`has_effects`]), or members whose overlap it clips to ([`Node::clips_by_overlap`]), which
+/// takes booleans to measure?
+fn needs_region(clip: &Node) -> bool {
+    clip.clips_by_overlap() || has_effects(clip)
 }
 
 /// Does `n`, anything it holds, or the art of a symbol an instance in it shows have a visible
@@ -1251,13 +1266,13 @@ thread_local! {
     static CLIPS_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The region clipping path `clip` clips to with its live geometry effects applied
-/// ([`set_clip_region`]), or `None` when it has none or nothing is registered; its plain shapes
-/// ([`clip_regions`]) are the region then. The region is evaluated again when `clip` or the
-/// [`LiveInputs`] have changed since.
+/// The region clipping path `clip` clips to with its live geometry effects applied, or with its
+/// members' overlap measured ([`Node::clips_by_overlap`]) ([`set_clip_region`]), or `None` when it
+/// has neither or nothing is registered; its plain parts ([`clip_plain_parts`]) are the region
+/// then. The region is evaluated again when `clip` or the [`LiveInputs`] have changed since.
 fn clip_region(clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
     let f = CLIP_REGION.get()?;
-    if !has_effects(clip) {
+    if !needs_region(clip) {
         return None;
     }
     let inputs = live_inputs();
@@ -1310,14 +1325,15 @@ thread_local! {
     static CLIP_BOXES: RefCell<(HashMap<NodeId, ClipBox>, usize)> = RefCell::new((HashMap::new(), 0));
 }
 
-/// The box of the region `clip` clips to with its live geometry effects applied ([`clip_region`]),
-/// `None` when it has none or no region. The box is kept until `clip` or the [`LiveInputs`] change.
-/// When the boxes kept are full, a new box replaces as many others as it needs room for, so the
-/// pointer moving over more clip groups than fit still finds most of their boxes.
+/// The box of the region `clip` clips to with its live geometry effects applied or its members'
+/// overlap measured ([`clip_region`]), `None` when it has neither or no region. The box is kept
+/// until `clip` or the [`LiveInputs`] change. When the boxes kept are full, a new box replaces as
+/// many others as it needs room for, so the pointer moving over more clip groups than fit still
+/// finds most of their boxes.
 pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
     use craft_geom::kurbo::Shape;
     CLIP_REGION.get()?;
-    if !has_effects(clip) {
+    if !needs_region(clip) {
         return None;
     }
     let inputs = live_inputs();
@@ -1345,23 +1361,25 @@ pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
     rect
 }
 
-/// The regions a click inside a clip group must fall in: those `clip` clips to with its live
-/// effects applied, as the canvas clips ([`clip_region`]), else its plain shapes ([`clip_regions`]).
-fn clip_areas(clip: &Node) -> Vec<(BezPath, FillRule)> {
-    match clip_region(clip) {
-        Some(region) => region.as_ref().iter().cloned().collect(),
-        None => clip_regions(clip),
-    }
+/// The regions `clip` clips to by its plain shapes ([`Node::clip_shapes`]), without its live
+/// effects. Text counts by its frame: glyph outlines need the font engine, above this crate. A
+/// group that clips by its members' overlap ([`Node::clips_by_overlap`]) clips to only the part of
+/// these that [`clip_plain_parts`] all cover.
+pub fn clip_regions(clip: &Node) -> Vec<(craft_geom::BezPath, craft_geom::FillRule)> {
+    clip.clip_shapes(Some(&text_frame))
 }
 
-/// The regions `clip` clips to by its plain shapes ([`Node::clip_shapes`]), without its live
-/// effects. Text counts by its frame: glyph outlines need the font engine, above this crate.
-pub fn clip_regions(clip: &Node) -> Vec<(craft_geom::BezPath, craft_geom::FillRule)> {
-    let frame = |n: &Node| {
-        let b = n.geometric_bounds()?;
-        Some(Node::path(n.id, craft_geom::shapes::rectangle(b), Default::default()))
-    };
-    clip.clip_shapes(Some(&frame))
+/// The parts of the region `clip` clips to by its plain shapes ([`Node::clip_parts`]), without its
+/// live effects: a point is inside the region when it is inside one shape of every part. Text
+/// counts by its frame, as in [`clip_regions`]. Empty when `clip` clips to nothing.
+pub fn clip_plain_parts(clip: &Node) -> Vec<Vec<(craft_geom::BezPath, craft_geom::FillRule)>> {
+    clip.clip_parts(Some(&text_frame))
+}
+
+/// Text as a path of its frame, for the plain shapes of a clipping path.
+fn text_frame(n: &Node) -> Option<Node> {
+    let b = n.geometric_bounds()?;
+    Some(Node::path(n.id, craft_geom::shapes::rectangle(b), Default::default()))
 }
 
 /// Can a click at `p` hit `c`, the child `i` of `parent`, or something inside it? Not when it is
@@ -3775,7 +3793,7 @@ pub fn marquee_in(parent: &Node, r: Rect) -> Option<Rect> {
 }
 
 /// The part of `probe` in which it can touch the children of `parent`, by the region its
-/// clipping path clips to ([`clip_areas`]), or by that path's plain shapes with `outline`
+/// clipping path clips to ([`clip_region`]), or by that path's plain parts with `outline`
 /// ([`marquee_in_view`]).
 fn probe_in_parent(parent: &Node, probe: &Probe, outline: bool) -> Option<Probe> {
     match parent.children().and_then(|c| c.first()) {
@@ -3786,9 +3804,21 @@ fn probe_in_parent(parent: &Node, probe: &Probe, outline: bool) -> Option<Probe>
 
 /// The part of `probe` in which it can touch the art that `clip` clips (the clipping path of
 /// a clip group or of a layer with a clipping mask), or `None` when `probe` meets none of
-/// those regions.
+/// those regions: the region its live effects or its members' overlap give it ([`clip_region`]),
+/// else each of its plain parts ([`clip_plain_parts`]) in turn.
 fn probe_in_clip(clip: &Node, probe: &Probe, outline: bool) -> Option<Probe> {
-    let regions = if outline { clip_regions(clip) } else { clip_areas(clip) };
+    if let Some(region) = (!outline).then(|| clip_region(clip)).flatten() {
+        return probe_in_regions(region.as_ref().as_slice(), probe);
+    }
+    let parts = clip_plain_parts(clip);
+    if parts.is_empty() {
+        return None;
+    }
+    parts.iter().try_fold(probe.clone(), |probe, regions| probe_in_regions(regions, &probe))
+}
+
+/// The part of `probe` inside `regions`, or `None` when it meets none of them.
+fn probe_in_regions(regions: &[(BezPath, FillRule)], probe: &Probe) -> Option<Probe> {
     match probe {
         Probe::Rect(r) => {
             // The edge of a region is its outline with each open subpath closed, as `fill_contains` fills it.
@@ -3803,7 +3833,7 @@ fn probe_in_clip(clip: &Node, probe: &Probe, outline: bool) -> Option<Probe> {
             let bounds = regions.iter().map(|(bp, _)| bp.bounding_box()).reduce(|a, b| a.union(b))?;
             Some(Probe::Rect(r.intersect(bounds)))
         }
-        Probe::Path { segs, bounds } => clip_probe_to_regions(segs, *bounds, &regions),
+        Probe::Path { segs, bounds } => clip_probe_to_regions(segs, *bounds, regions),
     }
 }
 

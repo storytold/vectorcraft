@@ -62,6 +62,8 @@ impl Serialize for Node {
             e.color_mask.is_none(),
             is_default(&e.warp_piece),
             is_default(&e.clip_pieces),
+            is_default(&e.clip_intersect),
+            is_default(&e.clip_wrapper),
             e.image_quad.is_none(),
             generated.is_none(),
         ];
@@ -115,6 +117,8 @@ impl Serialize for Node {
         field!("color_mask", &e.color_mask);
         field!("warp_piece", &e.warp_piece);
         field!("clip_pieces", &e.clip_pieces);
+        field!("clip_intersect", &e.clip_intersect);
+        field!("clip_wrapper", &e.clip_wrapper);
         field!("image_quad", &e.image_quad);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
         st.end()
@@ -272,6 +276,10 @@ pub(super) struct NodeWire {
     warp_piece: bool,
     #[serde(default)]
     clip_pieces: bool,
+    #[serde(default)]
+    clip_intersect: bool,
+    #[serde(default)]
+    clip_wrapper: bool,
     #[serde(default, deserialize_with = "image_corners")]
     image_quad: Option<Box<[craft_geom::Point; 4]>>,
     /// Read as it is and checked against the node's kind and art ([`crate::generated`]).
@@ -509,6 +517,10 @@ impl From<NodeWire> for Node {
             color_mask: w.color_mask,
             warp_piece: w.warp_piece,
             clip_pieces: w.clip_pieces,
+            // Only a plain group clips by its members' overlap, and only a clip group is taken
+            // apart by Release.
+            clip_intersect: w.clip_intersect && matches!(w.kind, NodeKind::Group { clip: false, .. }),
+            clip_wrapper: w.clip_wrapper && matches!(w.kind, NodeKind::Group { clip: true, .. }),
             image_quad,
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
         };

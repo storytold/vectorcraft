@@ -99,6 +99,14 @@ pub struct NodeExtras {
     /// are applied, one path or compound path per fill and stroke: as the clipping path of a clip group it paints
     /// those pieces as the path paints its fills and strokes ([`Node::clip_paint`]).
     pub clip_pieces: bool,
+    /// As a group made the clipping path of a clip group by Object › Clipping Mask › Make: it clips
+    /// to where all of its visible members overlap, not to their union ([`Node::clip_parts`]).
+    /// Groups without it, such as imported ones, clip to their union.
+    pub clip_intersect: bool,
+    /// As a clip group made by Object › Clipping Mask › Make: Object › Clipping Mask › Release
+    /// takes the group apart and puts its members back where it was. Clip groups without it, such
+    /// as imported ones, stay as plain groups after Release.
+    pub clip_wrapper: bool,
     /// As an image after Perspective Distort or Free Distort, where its pixel rectangle's corners
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
@@ -140,6 +148,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     color_mask: None,
     warp_piece: false,
     clip_pieces: false,
+    clip_intersect: false,
+    clip_wrapper: false,
     image_quad: None,
     generated: None,
 };

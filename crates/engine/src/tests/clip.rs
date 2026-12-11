@@ -88,12 +88,12 @@ fn compound_clip_keeps_its_hole_and_release_gives_the_compound_back() {
     // Clicks hit the art only where it shows.
     assert_eq!(hit(&s, 20.0, 50.0), Some(art));
     assert_eq!(hit(&s, 50.0, 50.0), None, "the hole");
-    // Release: a plain group, the compound path back on top of the art, unpainted.
+    // Release: the clip group goes, the compound path back on top of the art, unpainted.
     select(&mut s, &[g]);
     s.execute("object.clippingMask.release", &json!({})).unwrap();
+    assert_eq!(layer_top(&s), [art, donut]);
     let d = &s.doc().unwrap().doc;
-    let NodeKind::Group { children, clip: false } = &d.node(g).unwrap().kind else { panic!("a plain group") };
-    assert!(matches!(children[0].kind, NodeKind::Compound { .. }) && children[0].id == donut);
+    assert!(matches!(d.node(donut).unwrap().kind, NodeKind::Compound { .. }) && d.node(donut).unwrap().appearance.fill_paint().is_none());
     assert!(opaque(&render(&s), 50, 50), "nothing clips any more");
 }
 
@@ -198,12 +198,209 @@ fn make_refuses_a_top_object_that_cannot_clip() {
     let mut s = session();
     let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
     let (a, b) = (ellipse(&mut s, 10.0, 20.0), ellipse(&mut s, 50.0, 20.0));
-    select(&mut s, &[a, b]);
-    s.execute("object.group", &json!({})).unwrap();
-    let group = s.doc().unwrap().selection.objects[0];
-    select(&mut s, &[art, group]);
+    let inner = group_of(&mut s, &[a, b]);
+    let c = ellipse(&mut s, 30.0, 20.0);
+    let outer = group_of(&mut s, &[inner, c]);
+    let before = s.doc().unwrap().doc.clone();
+    select(&mut s, &[art, outer]);
     let err = s.execute("object.clippingMask.make", &json!({})).unwrap_err();
-    assert!(err.to_string().contains("path, compound path or text"), "{err}");
+    assert!(err.to_string().contains("only paths, compound paths and text"), "a group in the group: {err}");
+    assert_eq!(*s.doc().unwrap().doc, *before, "the refused Make leaves the members painted and the document as it was");
+
+    // A group whose members are all hidden has nothing to clip by.
+    let hidden = ellipse(&mut s, 60.0, 20.0);
+    let lone = group_of(&mut s, &[hidden]);
+    select(&mut s, &[hidden]);
+    s.execute("object.hide", &json!({})).unwrap();
+    select(&mut s, &[art, lone]);
+    let err = s.execute("object.clippingMask.make", &json!({})).unwrap_err();
+    assert!(err.to_string().contains("needs a visible"), "{err}");
+
+    // A clip group is not a plain group.
+    let (p, q) = (ellipse(&mut s, 5.0, 20.0), ellipse(&mut s, 8.0, 20.0));
+    select(&mut s, &[p, q]);
+    let clip_group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    select(&mut s, &[art, clip_group]);
+    let err = s.execute("object.clippingMask.make", &json!({})).unwrap_err();
+    assert!(err.to_string().contains("path, compound path, text object or plain group"), "{err}");
+}
+
+/// `ids` grouped by Object › Group.
+fn group_of(s: &mut Session, ids: &[NodeId]) -> NodeId {
+    select(s, ids);
+    id_of(&s.execute("object.group", &json!({})).unwrap())
+}
+
+/// The ids of the objects directly in the first layer, bottom first.
+fn layer_top(s: &Session) -> Vec<NodeId> {
+    let d = &s.doc().unwrap().doc;
+    d.layers[0].children().unwrap().iter().map(|n| n.id).collect()
+}
+
+/// Art across the artboard under a group of two rectangles 20 pt high at y 40: one from x 10 to
+/// 60 and one from x `second` to `second` + 50. Make Clipping Mask runs with the group on top.
+fn group_mask(s: &mut Session, second: f64) -> (NodeId, NodeId, [NodeId; 2], NodeId) {
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let rect = |s: &mut Session, x: f64| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 50, "height": 20})).unwrap());
+    let members = [rect(s, 10.0), rect(s, second)];
+    let mask = group_of(s, &members);
+    select(s, &[art, mask]);
+    let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    (art, mask, members, g)
+}
+
+#[test]
+fn a_new_group_mask_clips_where_its_members_overlap() {
+    let mut s = session();
+    // The members overlap from x 40 to 60.
+    let (art, mask, members, g) = group_mask(&mut s, 40.0);
+    let d = &s.doc().unwrap().doc;
+    for m in members {
+        assert!(d.node(m).unwrap().appearance.fill_paint().is_none(), "the members lose their paint");
+    }
+    let r = render(&s);
+    assert!(opaque(&r, 50, 50), "the overlap shows the art");
+    assert!(!opaque(&r, 20, 50) && !opaque(&r, 80, 50), "each member alone does not");
+    assert!(!opaque(&r, 50, 30), "outside both");
+    assert_outputs_agree(&mut s, &[(50, 50), (20, 50), (80, 50), (50, 30), (42, 45), (58, 55)]);
+    // Clicks and the clip group's box follow the overlap too.
+    assert_eq!(hit(&s, 50.0, 50.0), Some(art));
+    assert_eq!(hit(&s, 20.0, 50.0), None);
+    assert_eq!(hit(&s, 80.0, 50.0), None);
+    let b = s.doc().unwrap().doc.node(g).unwrap().geometric_bounds().unwrap();
+    let mask_box = s.doc().unwrap().doc.node(mask).unwrap().geometric_bounds().unwrap();
+    assert!(b.x0 >= 40.0 - 1e-6 && b.x1 <= 60.0 + 1e-6, "{b:?} lies in the overlap");
+    assert!(b.width() < mask_box.width(), "{b:?} is narrower than the group of both members, {mask_box:?}");
+    // In outline view, clicks still need the overlap.
+    let d = &s.doc().unwrap().doc;
+    let outline = vectorcraft_doc::hit::HitOptions { outline: true, ..Default::default() };
+    let leaf = |x: f64| vectorcraft_doc::hit::hit_test(d, craft_geom::Point::new(x, 50.0), outline).map(|h| h.leaf);
+    assert_eq!(leaf(20.0), None, "outline view, one member only");
+
+    // Without the mark Make sets, the same group clips by the union of its members, as before.
+    let mut legacy = (**d).clone();
+    if let Some(n) = legacy.node_mut(mask) {
+        n.extras_mut().clip_intersect = false;
+    }
+    let r = vectorcraft_render::Renderer::new().render(&legacy, 100, 100, Affine::IDENTITY, &Default::default());
+    assert!(opaque(&r, 20, 50) && opaque(&r, 80, 50) && opaque(&r, 50, 50), "a group without the mark clips by its union");
+}
+
+#[test]
+fn a_new_group_mask_of_members_that_do_not_overlap_clips_everything_away() {
+    let mut s = session();
+    // From x 10 to 60 and from x 70 to 120: no overlap.
+    let (art, mask, members, g) = group_mask(&mut s, 70.0);
+    let r = render(&s);
+    for x in [20, 50, 80, 95] {
+        assert!(!opaque(&r, x, 50), "nothing shows at x {x}");
+    }
+    assert_outputs_agree(&mut s, &[(20, 50), (80, 50)]);
+    assert_eq!(hit(&s, 20.0, 50.0), None);
+    assert_eq!(hit(&s, 80.0, 50.0), None);
+    // Release still takes it apart.
+    select(&mut s, &[g]);
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+    assert_eq!(layer_top(&s), [art, mask]);
+    assert_eq!(child_ids(&s, mask), members);
+    assert!(opaque(&render(&s), 50, 50), "nothing clips any more");
+}
+
+#[test]
+fn a_new_group_mask_with_a_hole_and_a_scaled_member_clips_by_their_overlap() {
+    let mut s = session();
+    // A donut (ring 10..90 with a hole 35..65) and a band across its middle, scaled to twice its
+    // height from y 45..55 to 40..60.
+    let (art, donut) = art_and_donut(&mut s);
+    let band = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 45, "width": 100, "height": 10})).unwrap());
+    select(&mut s, &[band]);
+    s.execute("object.scale", &json!({"sx": 100, "sy": 200})).unwrap();
+    let mask = group_of(&mut s, &[donut, band]);
+    select(&mut s, &[art, mask]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let r = render(&s);
+    assert!(opaque(&r, 20, 50) && opaque(&r, 80, 50), "the ring inside the band");
+    assert!(!opaque(&r, 50, 50), "the hole stays transparent");
+    assert!(!opaque(&r, 50, 20) && !opaque(&r, 50, 80), "the ring outside the band");
+    assert!(opaque(&r, 20, 42), "the band was scaled from its centre");
+    assert_outputs_agree(&mut s, &[(20, 50), (80, 50), (50, 50), (50, 20), (50, 80), (20, 42)]);
+    assert_eq!(hit(&s, 50.0, 50.0), None, "the hole");
+    assert_eq!(hit(&s, 20.0, 50.0), Some(art));
+}
+
+#[test]
+fn release_takes_apart_a_new_clip_group_in_one_undo_step() {
+    let mut s = session();
+    let (art, mask, members, g) = group_mask(&mut s, 40.0);
+    let below = id_of(&s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap());
+    select(&mut s, &[below]);
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    assert_eq!(layer_top(&s), [below, g]);
+    let made = s.doc().unwrap().doc.clone();
+    select(&mut s, &[g]);
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+    // The members take the clip group's place, the group on top of the art as before Make, with
+    // their own ids, and become the selection.
+    assert_eq!(layer_top(&s), [below, art, mask]);
+    assert_eq!(child_ids(&s, mask), members);
+    let st = s.doc().unwrap();
+    assert!(st.doc.node(g).is_none(), "the clip group is gone");
+    assert_eq!(st.selection.objects, [art, mask]);
+    let m = st.doc.node(mask).unwrap();
+    assert!(matches!(m.kind, NodeKind::Group { clip: false, .. }) && !m.extras().clip_intersect, "the group is a plain group again");
+    assert!(opaque(&render(&s), 20, 50), "nothing clips any more");
+    // One undo step gives the clip group back, and redo takes it apart again.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(*s.doc().unwrap().doc, *made);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(layer_top(&s), [below, art, mask]);
+}
+
+#[test]
+fn release_keeps_clip_groups_it_did_not_make_as_plain_groups() {
+    // An imported clip group stays a group, as before.
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "clips.svg", "dataBase64": vectorcraft_format::base64_encode(SVG.as_bytes())})).unwrap();
+    let mut clips = vec![];
+    s.doc().unwrap().doc.walk(|n| {
+        if n.clips() {
+            clips.push(n.id);
+        }
+    });
+    select(&mut s, &clips);
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    for g in &clips {
+        assert!(matches!(d.node(*g).unwrap().kind, NodeKind::Group { clip: false, .. }), "imported clip group {g:?} stays a group");
+    }
+
+    // A clip group Make made, given an opacity of its own, stays a group too: taking it apart
+    // would lose the opacity.
+    let mut s = session();
+    let (_, mask, _, g) = group_mask(&mut s, 40.0);
+    select(&mut s, &[g]);
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    select(&mut s, &[g]);
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(g).expect("the clip group stays");
+    assert!(matches!(n.kind, NodeKind::Group { clip: false, .. }) && (n.opacity - 0.5).abs() < 1e-6);
+    assert_eq!(child_ids(&s, g)[0], mask, "the clipping group stays its bottom member");
+    assert!(!d.node(mask).unwrap().extras().clip_intersect);
+}
+
+#[test]
+fn a_new_group_mask_and_its_release_survive_saving_and_opening() {
+    let mut s = session();
+    let (art, mask, _, g) = group_mask(&mut s, 40.0);
+    let saved = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap()["dataBase64"].clone();
+    let mut o = Session::new();
+    o.execute("document.open", &json!({"name": "mask.vectorcraft", "dataBase64": saved})).unwrap();
+    let r = render(&o);
+    assert!(opaque(&r, 50, 50) && !opaque(&r, 20, 50) && !opaque(&r, 80, 50), "the overlap still clips");
+    select(&mut o, &[g]);
+    o.execute("object.clippingMask.release", &json!({})).unwrap();
+    assert_eq!(layer_top(&o), [art, mask], "the reopened clip group is still taken apart");
 }
 
 /// An SVG clip path made of several shapes (imported as one multi-subpath clipping path) and an

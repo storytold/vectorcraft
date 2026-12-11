@@ -5,16 +5,48 @@ use super::{BezPath, FillRule, Node, Outliner, Rect, shapes};
 /// live above this crate (`craft-pathops`), so callers supply it.
 pub type Uniter<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 
+/// Intersects filled regions (each under its own fill rule) into one path filled non-zero: what
+/// all of them cover. Booleans live above this crate (`craft-pathops`), so callers supply it.
+pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
+
 impl Node {
     /// The filled regions this object clips to as the clipping path of a clip group, in document
     /// space, each with its fill rule: a path, a compound path (with its holes), an image's frame,
     /// text outlined by `text` (glyph outlines need the font engine, above this crate), the visible
     /// members of a group (their union) and the clipping path of a nested clip group. Live objects
-    /// are evaluated first. Guides and symbol instances add nothing.
+    /// are evaluated first. Guides and symbol instances add nothing. A group that clips by its
+    /// members' overlap ([`crate::NodeExtras::clip_intersect`]) is clipped to by
+    /// [`Self::clip_parts`], not by these shapes alone.
     pub fn clip_shapes(&self, text: Outliner) -> Vec<(BezPath, FillRule)> {
         let mut out = vec![];
         self.push_clip_shapes(text, &mut out);
         out
+    }
+
+    /// Whether this object, as a clipping path, clips to where its members overlap: a plain group
+    /// made a clipping path by Make Clipping Mask ([`crate::NodeExtras::clip_intersect`]), directly
+    /// or as the clipping path of a nested clip group.
+    pub fn clips_by_overlap(&self) -> bool {
+        match &self.kind {
+            NodeKind::Group { clip: false, .. } => self.extras().clip_intersect,
+            NodeKind::Group { children, clip: true } => children.first().is_some_and(|c| c.clips_by_overlap()),
+            _ => false,
+        }
+    }
+
+    /// The parts of the region this object clips to as the clipping path of a clip group: the
+    /// region is what every part covers, and each part covers the union of its shapes
+    /// ([`Self::clip_shapes`]). A group that clips by its members' overlap
+    /// ([`Self::clips_by_overlap`]) has one part for each visible member, and none when no member
+    /// is visible (it then clips to nothing). Anything else has one part, its shapes.
+    pub fn clip_parts(&self, text: Outliner) -> Vec<Vec<(BezPath, FillRule)>> {
+        match &self.kind {
+            NodeKind::Group { children, clip: true } if self.clips_by_overlap() => children.first().map(|c| c.clip_parts(text)).unwrap_or_default(),
+            NodeKind::Group { children, clip: false } if self.clips_by_overlap() => {
+                children.iter().filter(|c| c.visible).map(|c| c.clip_shapes(text)).collect()
+            }
+            _ => vec![self.clip_shapes(text)],
+        }
     }
 
     fn push_clip_shapes(&self, text: Outliner, out: &mut Vec<(BezPath, FillRule)>) {
@@ -63,15 +95,26 @@ impl Node {
 
     /// The region this object clips to as one path and fill rule ([`Self::clip_shapes`]), shared
     /// by the renderer and the SVG and PDF writers so every output clips alike. One shape keeps its
-    /// own rule; several are united by `unite` (filled non-zero). `None` when there is nothing to
-    /// clip by: the clipped art is then hidden.
-    pub fn clip_outline(&self, text: Outliner, unite: Uniter) -> Option<(BezPath, FillRule)> {
-        let mut shapes = self.clip_shapes(text);
-        match shapes.len() {
+    /// own rule; several are united by `unite` (filled non-zero). A group that clips by its
+    /// members' overlap ([`Self::clip_parts`]) has each member's shapes united that way, and the
+    /// members' regions intersected by `intersect` (filled non-zero). `None` when there is nothing
+    /// to clip by, members that do not overlap included: the clipped art is then hidden.
+    pub fn clip_outline(&self, text: Outliner, unite: Uniter, intersect: Intersector) -> Option<(BezPath, FillRule)> {
+        let one = |mut shapes: Vec<(BezPath, FillRule)>| match shapes.len() {
             0 => None,
             1 => shapes.pop(),
             _ => Some((unite(&shapes), FillRule::NonZero)),
+        };
+        let mut parts = self.clip_parts(text);
+        if parts.len() == 1 {
+            return parts.pop().and_then(one);
         }
+        let regions = parts.into_iter().map(one).collect::<Option<Vec<_>>>()?;
+        if regions.is_empty() {
+            return None;
+        }
+        let overlap = intersect(&regions);
+        (!overlap.elements().is_empty()).then_some((overlap, FillRule::NonZero))
     }
 
     /// What this object paints as the clipping path of a clip group, shared by the renderer and
