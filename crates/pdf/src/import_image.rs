@@ -203,7 +203,7 @@ fn cmyk_palette(d: &Dict<'_>) -> Option<CmykPalette> {
     if !matches!(it.next::<Name<'_>>()?.as_ref(), b"Indexed" | b"I") {
         return None;
     }
-    let (icc, device) = match it.next::<Object<'_>>()? {
+    let (profile, device) = match it.next::<Object<'_>>()? {
         Object::Name(n) if matches!(n.as_ref(), b"DeviceCMYK" | b"CMYK") => (None, true),
         Object::Array(base) => {
             let mut b = base.flex_iter();
@@ -214,7 +214,7 @@ fn cmyk_palette(d: &Dict<'_>) -> Option<CmykPalette> {
                     if profile.dict().get::<u8>(b"N") != Some(4) {
                         return None;
                     }
-                    (cmyk_profile(&profile), false)
+                    (Some(profile), false)
                 }
                 _ => return None,
             }
@@ -239,6 +239,8 @@ fn cmyk_palette(d: &Dict<'_>) -> Option<CmykPalette> {
         return None;
     }
     let inks = table.get(..entries * 4)?.to_vec();
+    // The profile is read last, so that a palette refused above doesn't decode it.
+    let icc = profile.as_ref().and_then(cmyk_profile);
     Some(CmykPalette { inks, icc, device })
 }
 
