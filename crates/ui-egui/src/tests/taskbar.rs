@@ -2309,13 +2309,9 @@ fn the_task_bar_stays_clear_of_the_scroll_bars_and_the_canvas_edge() {
 /// Floating controls disappear when the scroll bars leave no canvas area and return after the canvas grows.
 #[test]
 fn floating_controls_return_after_the_canvas_has_no_usable_area() {
-    for (tool, control) in [
-        ("selection", BAR),
-        ("quickPen", "Quick Pen"),
-        ("contour", "Bake"),
-        ("freeTransform", "Perspective Distort"),
-        ("dimension", "Tool Options…"),
-    ] {
+    for (tool, control) in
+        [("selection", BAR), ("quickPen", "Quick Pen"), ("contour", "Bake"), ("freeTransform", "Perspective Distort"), ("dimension", "Tool Options…")]
+    {
         let mut app = app();
         app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
         app.select_tool(tool);
