@@ -918,6 +918,100 @@ fn units_and_ruler_guides_survive_save_and_reopen() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// The undo and redo steps of the active document, and whether it has unsaved changes.
+fn history(s: &Session) -> (usize, usize, bool) {
+    let st = s.doc().unwrap();
+    (st.history.undo.len(), st.history.redo.len(), st.is_dirty())
+}
+
+/// A Save in a batch (as the Actions panel plays an action) or in a script is no undo step, as a
+/// Save of its own is none, and leaves the steps to redo.
+#[test]
+fn a_save_in_a_batch_or_a_script_records_no_undo_step() {
+    let d = dir("no-step");
+    let p = path(&d, "a.vectorcraft");
+    let save = json!({"modified": 2_000_000_000});
+    let played = json!([{"set": "Set", "name": "Save", "steps": [{"command": "document.save", "params": save}]}]);
+    for (id, params) in [
+        ("document.save", save.clone()),
+        ("command.batch", json!({"commands": [{"command": "document.save", "params": save}]})),
+        ("script.run", json!({"source": "vc.run('document.save', {modified: 2000000000});"})),
+        ("script.run", json!({"source": "app.doScript('Save', 'Set');", "actions": played})),
+    ] {
+        let mut s = session();
+        rect(&mut s);
+        rect(&mut s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("document.save", &json!({"path": p, "modified": 1_900_000_000})).unwrap();
+        let art = s.doc().unwrap().doc.layers.clone();
+        assert_eq!(history(&s), (1, 1, false), "{id} {params}");
+        s.execute(id, &params).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
+        assert_eq!(history(&s), (1, 1, false), "{id} {params}");
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc.layers, art, "{id} {params}");
+        assert_ne!(st.doc.metadata.modified, Some(1_900_000_000), "the document was saved: {id} {params}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(history(&s), (0, 2, true), "Undo takes back the edit before: {id} {params}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A batch or a script that saves and then edits is one undo step, and Undo brings back the
+/// document as it was saved. One that edits and then saves brings back the document before it.
+#[test]
+fn undo_of_a_save_and_an_edit_brings_back_the_saved_document() {
+    let d = dir("save-and-edit");
+    let p = path(&d, "a.vectorcraft");
+    let save = json!({"command": "document.save", "params": {}});
+    let edit = json!({"command": "shape.rectangle", "params": {"x": 60, "y": 10, "width": 20, "height": 20}});
+    let script = |steps: &[&Value]| {
+        let source: String = steps.iter().map(|c| format!("vc.run({}, {});", c["command"], c["params"])).collect();
+        ("script.run", json!({"source": source}))
+    };
+    for (first, second, dirty) in [(&save, &edit, false), (&edit, &save, true)] {
+        for (id, params) in [("command.batch", json!({"commands": [first, second]})), script(&[first, second])] {
+            let mut s = session();
+            rect(&mut s);
+            s.execute("document.save", &json!({"path": p, "modified": 1_900_000_000})).unwrap();
+            let before = objects(&s);
+            s.execute(id, &params).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
+            assert_eq!(history(&s), (2, 0, !dirty), "{id} {params}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!((objects(&s), history(&s)), (before, (1, 1, dirty)), "{id} {params}");
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!((objects(&s), history(&s)), (before + 1, (2, 0, !dirty)), "{id} {params}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A save that ends while a drag has not changed the document yet stamps its dates under the drag:
+/// the drag ends without an undo step, and the document stays saved.
+#[test]
+fn a_save_that_ends_during_an_interaction_records_no_undo_step() {
+    use crate::cmd::fileio::save_job;
+
+    for cancel in [false, true] {
+        let mut s = session();
+        rect(&mut s);
+        let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": "/x/a.vectorcraft", "modified": 1_900_000_000})).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        let uid = s.doc().unwrap().uid;
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 0, "dy": 0})).unwrap();
+        let st = s.doc().unwrap();
+        assert!(st.interaction.as_ref().is_some_and(|it| it.preview.is_some() && std::sync::Arc::ptr_eq(&it.doc, &st.doc)));
+        job.complete(&mut s, uid);
+        if cancel {
+            s.cancel_interaction().unwrap();
+        } else {
+            s.commit_interaction().unwrap();
+        }
+        assert_eq!(history(&s), (1, 0, false), "canceled: {cancel}");
+        assert_eq!(s.doc().unwrap().doc.metadata.modified, Some(1_900_000_000), "canceled: {cancel}");
+    }
+}
+
 /// A ruler guide hidden or locked on its own (the Layers panel's eye and lock on its row,
 /// `layer.setProps` on its node) stays so through Save, Close and Open, and the other guide stays
 /// visible and unlocked.
