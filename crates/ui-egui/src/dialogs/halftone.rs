@@ -101,10 +101,14 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
     rows.push(Param::new("clip", tl!("Clip to Art"), ParamKind::bool(true)));
     rows.push(Param::new("screening", tl!("Screening"), ParamKind::choice(options(&SCREENINGS), Some("am".into()))));
     rows.push(
-        Param::new("minDot", tl!("Minimum Dot"), ParamKind::range(*MIN_DOT_RANGE.start(), *MIN_DOT_RANGE.end(), MIN_DOT_DEFAULT, SliderScale::Linear))
-            .decimals(0)
-            .unit(UnitKind::Percent)
-            .visible_when("screening", "hybrid"),
+        Param::new(
+            "minDot",
+            tl!("Minimum Dot"),
+            ParamKind::range(*MIN_DOT_RANGE.start(), *MIN_DOT_RANGE.end(), MIN_DOT_DEFAULT, SliderScale::Linear),
+        )
+        .decimals(0)
+        .unit(UnitKind::Percent)
+        .visible_when("screening", "hybrid"),
     );
     if !live {
         rows.push(Param::new("keepOriginal", tl!("Keep Original"), ParamKind::bool(false)));

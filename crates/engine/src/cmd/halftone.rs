@@ -37,9 +37,10 @@ pub(crate) fn screening_param(id: &str, p: &Value) -> Result<Screening> {
     };
     let min_dot = match p.get("minDot") {
         None | Some(Value::Null) => MIN_DOT_DEFAULT,
-        Some(v) => v.as_f64().filter(|m| MIN_DOT_RANGE.contains(m)).ok_or_else(|| {
-            bad(id, format!("`minDot` must be a percent of the cell from {} to {}", MIN_DOT_RANGE.start(), MIN_DOT_RANGE.end()))
-        })?,
+        Some(v) => v
+            .as_f64()
+            .filter(|m| MIN_DOT_RANGE.contains(m))
+            .ok_or_else(|| bad(id, format!("`minDot` must be a percent of the cell from {} to {}", MIN_DOT_RANGE.start(), MIN_DOT_RANGE.end())))?,
     };
     Screening::parse(name, min_dot).ok_or_else(|| bad(id, "`screening` must be am or hybrid"))
 }

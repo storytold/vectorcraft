@@ -259,11 +259,7 @@ fn hybrid_tones(shape: DotShape, t: f64, corners: [f64; 4], min: f64, (i, j): (i
     {
         return HybridCell::Quarters(kind, std::array::from_fn(|k| if corners[k] > light { snap(k, corners[k]) } else { t.min(light) }));
     }
-    let t = if (MIN_TONE..min).contains(&t) {
-        if hybrid_threshold(i, j, screen, 0.0) < t / min { min } else { 0.0 }
-    } else {
-        t
-    };
+    let t = if (MIN_TONE..min).contains(&t) { if hybrid_threshold(i, j, screen, 0.0) < t / min { min } else { 0.0 } } else { t };
     let corners = if shape.holes_on_corners() { std::array::from_fn(|k| snap(k, corners[k])) } else { corners };
     HybridCell::Dot(t, corners)
 }
@@ -2151,7 +2147,7 @@ mod tests {
             let mut px = vec![255u8; w * hh * 4];
             for (k, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let x = region.x0 + ((k % w) as f64 + 0.5) / scale;
-                let tone = if (x / cell).floor().rem_euclid(2.0) == 0.0 { 0.86 } else { 0.99 };
+                let tone: f64 = if (x / cell).floor().rem_euclid(2.0) == 0.0 { 0.86 } else { 0.99 };
                 p[..3].fill(((1.0 - tone) * 255.0).round() as u8);
             }
             let s = Samples::new(px, (w, hh), region, scale, true, false).unwrap();
