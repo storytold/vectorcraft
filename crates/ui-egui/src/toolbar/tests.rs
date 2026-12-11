@@ -345,30 +345,44 @@ fn polygon_and_star_canvas_counts_persist_without_new_toolbar_dialogs() {
     }
 }
 
-/// The paint chips, drawing modes and the rest of the footer lie inside the rail at one and at two columns (one column
-/// shows the current drawing mode alone), and in two columns the three drawing modes sit side by side, each setting
-/// its mode (#1129). The window is tall enough for every tool and the controls under them, which scroll with the tools.
+/// The paint chips, drawing modes and the rest of the footer lie inside the rail's columns of tools at one and at two
+/// columns (one column shows the current drawing mode alone), with Compact Tools off and on. In two columns each of the
+/// three drawing modes has a button of its own, as large as Change Screen Mode's, that sets its mode (#1129): Draw
+/// Normal and Draw Behind side by side, Draw Inside and Change Screen Mode under them. The window is tall enough for
+/// every tool and the controls under them, which scroll with the tools.
 #[test]
 fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
     let mut app = app_with(200, 200);
     let ctx = reader();
     let height = 2000.0;
-    let footer =
-        ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)", "Draw Normal (Shift+D)", "Draw Behind (Shift+D)", "Draw Inside (Shift+D)"];
-    let mut nodes = vec![];
-    for (k, double) in [false, true].into_iter().enumerate() {
+    let one = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)", "Draw Normal (Shift+D)", "Change Screen Mode (F)"];
+    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)", "Draw Inside (Shift+D)"];
+    let mut t0 = 0.0;
+    for (double, compact) in [(false, false), (false, true), (true, true), (true, false)] {
         app.run("window.toolbarColumns", json!({ "double": double })).unwrap();
-        nodes = settled(&mut app, &ctx, k as f64 * 10.0, height);
-        // The rail itself, not its dock grip, which is named for the pane too.
-        let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the rail is drawn");
-        for label in &footer[..if double { 6 } else { 4 }] {
+        app.run("window.toolbarCompact", json!({ "on": compact })).unwrap();
+        let nodes = settled(&mut app, &ctx, t0, height);
+        t0 += 10.0;
+        let case = format!("double {double}, compact {compact}");
+        let tools = cells(&app, &nodes).into_iter().reduce(egui::Rect::union).expect("the rail shows tools");
+        for label in one.iter().chain(if double { &modes[..] } else { &[] }) {
             let r = named_rect(&nodes, label);
-            assert!(rail.expand(0.5).contains_rect(r), "double {double}: {label} {r:?} in {rail:?}");
+            assert!(shown(&r), "{case}: {label} is hidden: {r:?}");
+            assert!(r.left() >= tools.left() - 0.5 && r.right() <= tools.right() + 0.5, "{case}: {label} {r:?} in {tools:?}");
+        }
+        if double {
+            let [normal, behind, inside] = modes.map(|label| named_rect(&nodes, label));
+            let screen = named_rect(&nodes, "Change Screen Mode (F)");
+            let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+            assert!(near(normal.top(), behind.top()) && near(inside.top(), screen.top()), "{case}: two lines of two");
+            assert!(normal.right() <= behind.left() && normal.bottom() <= inside.top(), "{case}: apart");
+            for r in [normal, behind, inside] {
+                assert!(near(r.width(), screen.width()) && near(r.height(), screen.height()), "{case}: {r:?} against {screen:?}");
+            }
         }
     }
-    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)", "Draw Inside (Shift+D)"].map(|label| named_rect(&nodes, label));
-    assert!(modes.iter().all(|r| (r.top() - modes[0].top()).abs() < 0.5), "side by side: {modes:?}");
-    click(&mut app, &ctx, 20.0, modes[1].center(), height);
+    let nodes = settled(&mut app, &ctx, t0, height);
+    click(&mut app, &ctx, t0 + 10.0, named_rect(&nodes, modes[1]).center(), height);
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
 }
 
