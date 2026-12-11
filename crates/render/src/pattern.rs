@@ -472,7 +472,10 @@ fn set_tile_paint(ctx: &mut RenderContext, pm: Arc<Pixmap>, xf: Affine, (sx, sy)
     ctx.set_paint_transform(xf * Affine::scale_non_uniform(1.0 / sx, 1.0 / sy));
 }
 
-/// A swatch thumbnail of pattern `name`: the tiling around the tile, fitted into `size`².
+/// A swatch thumbnail of pattern `name`: the tiling around the tile, fitted into `size`². In a
+/// document the page draws through ink planes (a CMYK document), the swatch is drawn through them
+/// too, so its colors match the page's as drawn with the default display options (no proof and
+/// no rich black); translucent art is shown on no paper.
 pub fn render_pattern_swatch(doc: &Document, name: &str, size: u32) -> Option<Rendered> {
     pattern_swatch(doc, name, size)
 }
@@ -489,7 +492,21 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let side = w.max(h);
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
-    let (pixels, _) = with_tile_renderer(|r| rasterize_as(r, doc, def, (region, (px, px), true), Ink::Display, (false, true, false), P::finish))?;
+    let at = (region, (px, px), true);
+    let images = (false, true, false);
+    let opts = RenderOptions::default();
+    // A document the page draws through ink planes ([`Renderer::blends_in_cmyk`]) shows its
+    // swatches through them too, so a swatch has the colors its pattern has on the page.
+    let pixels = if Renderer::blends_in_cmyk(doc, &opts) {
+        let (cmy, k) = with_tile_renderer(|r| {
+            let (cmy, _) = rasterize_as(r, doc, def, at, Ink::Cmy, images, <Vec<u8> as FramePixels>::finish);
+            let (k, _) = rasterize_as(r, doc, def, at, Ink::K, images, <Vec<u8> as FramePixels>::finish);
+            (cmy, k)
+        })?;
+        P::from_bytes(crate::ink::compose(&cmy, &k, &opts, 0).0)
+    } else {
+        with_tile_renderer(|r| rasterize_as(r, doc, def, at, Ink::Display, images, P::finish))?.0
+    };
     Some(Rendered { width: px as u32, height: px as u32, pixels })
 }
 

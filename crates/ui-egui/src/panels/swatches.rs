@@ -706,25 +706,25 @@ pub(super) fn paint_swatch(cx: &ContentPainterCx<'_>, rect: Rect, paint: &Paint,
     }
 }
 
-/// Draws a pattern swatch from the pattern of its name in `doc` (cached by the definition's identity and size);
-/// `false` when the pattern renders nothing.
+/// Draws a pattern swatch from the pattern of its name in `doc` (cached by [`pattern_key`]); `false` when the pattern
+/// renders nothing.
 fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &Paint) -> bool {
     use std::collections::HashMap;
-    type Key = (String, Vec<usize>, String, u32);
+    use vectorcraft_color::cms::Cms;
+    // Each entry holds a weak reference to the color settings its key names, so their address is not reused by other
+    // settings while the entry is cached.
+    type Entry = (std::sync::Weak<Cms>, Option<egui::TextureHandle>);
     thread_local! {
-        static CACHE: crate::graphics::TexCache<HashMap<Key, Option<egui::TextureHandle>>> = crate::graphics::TexCache::default();
+        static CACHE: crate::graphics::TexCache<HashMap<PatternKey, Entry>> = crate::graphics::TexCache::default();
     }
     let Paint::Pattern { pattern, .. } = paint else { return false };
-    let Some(def) = doc.pattern(pattern) else { return false };
     let ctx = cx.painter.ctx();
     let px = (r.width() * ctx.pixels_per_point()).round().max(4.0) as u32;
-    let key = (
-        pattern.clone(),
-        def.art.iter().map(|a| Arc::as_ptr(a) as usize).collect(),
-        format!("{:?}{:?}{:?}", def.tile, def.tile_type, def.overlap),
-        px,
-    );
-    let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).unwrap_or_else(|| {
+    let cms = vectorcraft_color::cms::active();
+    let Some(key) = pattern_key(doc, &cms, pattern, px) else { return false };
+    let tex = CACHE.with(|c| c.borrow().get(&key).map(|(_, tex)| tex.clone())).unwrap_or_else(|| {
+        #[cfg(test)]
+        PATTERN_RENDERS.with(|n| n.set(n.get() + 1));
         let tex = pattern_image(doc, pattern, px)
             .map(|color| ctx.load_texture(format!("pattern-swatch-{pattern}-{px}"), color, egui::TextureOptions::LINEAR));
         CACHE.with(|c| {
@@ -732,7 +732,7 @@ fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &
             if c.len() > 256 {
                 c.clear();
             }
-            c.insert(key, tex.clone());
+            c.insert(key, (Arc::downgrade(&cms), tex.clone()));
         });
         tex
     });
@@ -740,6 +740,33 @@ fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     cx.data_shapes([Shape::rect_filled(r, 0.0, Color32::WHITE), Shape::image(tex.id(), r, uv, Color32::WHITE)]);
     true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many pattern swatch images [`pattern_thumb_in`] has rendered on this thread, for tests of its cache.
+    static PATTERN_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What a pattern swatch's cached image depends on: the pattern's name, art, tiling, the document's color mode, the
+/// active color settings and the size in pixels.
+type PatternKey = (String, Vec<usize>, String, bool, usize, u32);
+
+/// The cache key of pattern `name`'s swatch in `doc` at `px` pixels square, drawn with color settings `cms`; `None`
+/// when `doc` has no such pattern.
+fn pattern_key(doc: &Document, cms: &Arc<vectorcraft_color::cms::Cms>, name: &str, px: u32) -> Option<PatternKey> {
+    let def = doc.pattern(name)?;
+    Some((
+        name.to_owned(),
+        def.art.iter().map(|a| Arc::as_ptr(a) as usize).collect(),
+        format!("{:?}{:?}{:?}", def.tile, def.tile_type, def.overlap),
+        // A CMYK document draws its swatches through ink planes, and a Gray color keeps its value when the mode
+        // changes, so the same art draws a different swatch in each mode.
+        doc.color_mode == vectorcraft_doc::ColorMode::Cmyk,
+        // The color settings and profiles in use decide how colors show and separate into inks.
+        Arc::as_ptr(cms) as usize,
+        px,
+    ))
 }
 
 /// The swatch image of pattern `name` in `doc`, `px` pixels square; `None` when `doc` has no such pattern.
