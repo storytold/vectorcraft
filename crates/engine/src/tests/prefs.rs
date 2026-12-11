@@ -298,6 +298,27 @@ fn lock_guides_by_default_is_off_and_older_preferences_leave_guides_unlocked() {
     assert!(!s.guides_locked() && !s.prefs.lock_guides_by_default);
 }
 
+/// On Copy: PDF is on by default and in preferences saved without it; preferences saved with it
+/// off keep it off, so a Copy in that session offers no PDF.
+#[test]
+fn copy_as_pdf_is_on_by_default_and_a_saved_off_stays_off() {
+    assert!(Prefs::default().copy_as_pdf);
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert!(older.copy_as_pdf);
+    let mut first = Session::new();
+    first.execute("prefs.set", &json!({"key": "copyAsPdf", "value": false})).unwrap();
+    let saved: Prefs = serde_json::from_value(first.prefs.to_json()).unwrap();
+    assert!(!saved.copy_as_pdf);
+    let mut s = Session::new();
+    s.apply_prefs(saved);
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    assert!(!s.clipboard_flavour_types().contains(&crate::cmd::clipboard::PDF));
+    assert!(s.execute("prefs.set", &json!({"key": "copyAsPdf", "value": "on"})).is_err());
+    assert!(!s.prefs.copy_as_pdf);
+}
+
 /// Preferences saved with the option on start a session with guides locked. A document opened in
 /// it has its ruler guides and guide paths locked, and new guides can still be made. View › Guides
 /// › Lock Guides then unlocks them for the session and leaves the preference on.
@@ -3006,6 +3027,25 @@ fn scroll_sideways_with_cmd_wheel_is_on_by_default() {
     assert!(!s.prefs.ctrl_wheel_scrolls_sideways);
     s.execute("prefs.reset", &json!({})).unwrap();
     assert!(s.prefs.ctrl_wheel_scrolls_sideways);
+}
+
+/// General › Alt Key Selects the Menu Bar starts on: in a new session, in a preferences file saved
+/// before the option existed and after a reset. `prefs.set` turns it off, a saved file keeps it
+/// off, and a value that is not a boolean is refused without changing it.
+#[test]
+fn alt_selects_the_menu_bar_is_on_by_default_and_kept_when_saved() {
+    assert!(Prefs::default().alt_selects_menu_bar);
+    let old: Prefs = serde_json::from_value(json!({"zoomWithMouseWheel": false})).unwrap();
+    assert!(old.alt_selects_menu_bar, "a file saved before the option existed reads as on");
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": false})).unwrap();
+    assert!(!s.prefs.alt_selects_menu_bar);
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(!saved.alt_selects_menu_bar, "a saved file keeps it off");
+    assert!(s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": "no"})).is_err());
+    assert!(!s.prefs.alt_selects_menu_bar, "a refused value leaves it as it was");
+    s.execute("prefs.reset", &json!({})).unwrap();
+    assert!(s.prefs.alt_selects_menu_bar);
 }
 
 /// The Transform panel menu's choice starts as `default` (the panels follow General › Transform

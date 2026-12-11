@@ -1629,9 +1629,29 @@ fn evaluated_art_is_not_kept_while_a_placed_document_may_show_in_it() {
 /// from (300, 0) to (320, 20); nothing for anything else.
 fn painted_far_away(_: Option<&Document>, n: &Node) -> Vec<(BezPath, FillRule, AppearanceItem)> {
     match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } if symbol == "FillAndStrokeSymbol" => {
+            let fill_rect = shapes::rectangle(Rect::new(300.0, 0.0, 320.0, 20.0)).to_bezpath();
+            let stroke_rect = shapes::rectangle(Rect::new(360.0, 0.0, 380.0, 20.0)).to_bezpath();
+            vec![
+                (fill_rect, FillRule::NonZero, AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::BLACK)))),
+                (stroke_rect, FillRule::NonZero, AppearanceItem::Stroke(crate::StrokeLayer::new(Paint::solid(Color::BLACK), 4.0))),
+            ]
+        }
         NodeKind::SymbolInstance { symbol, .. } if symbol.starts_with("Painted") => {
             let square = shapes::rectangle(Rect::new(300.0, 0.0, 320.0, 20.0)).to_bezpath();
             vec![(square, FillRule::NonZero, AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)))))]
+        }
+        NodeKind::Image(im) if im.key == "StrokeFrame" => {
+            let frame = shapes::rectangle(Rect::new(-100.0, -100.0, 200.0, 200.0)).to_bezpath();
+            vec![(frame, FillRule::NonZero, AppearanceItem::Stroke(crate::StrokeLayer::new(Paint::solid(Color::BLACK), 4.0)))]
+        }
+        NodeKind::Image(im) if im.key == "FillAndStrokeFrame" => {
+            let fill_rect = shapes::rectangle(Rect::new(-20.0, -20.0, 120.0, 120.0)).to_bezpath();
+            let stroke_rect = shapes::rectangle(Rect::new(-40.0, -40.0, 140.0, 140.0)).to_bezpath();
+            vec![
+                (fill_rect, FillRule::NonZero, AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::BLACK)))),
+                (stroke_rect, FillRule::NonZero, AppearanceItem::Stroke(crate::StrokeLayer::new(Paint::solid(Color::BLACK), 4.0))),
+            ]
         }
         _ => vec![],
     }
@@ -3772,4 +3792,794 @@ fn hovers_past_many_paths_read_their_anchors_once() {
     }
     assert_eq!(measured_control_anchors() - before, first, "later hovers read no anchor");
     assert!(hit_at(&d, 25.0, 25.0, HitOptions::default()).is_some(), "a square is still hit");
+}
+
+fn touched_in_view(doc: &Document, points: &[Point], scope: Option<NodeId>, outline: bool, skip_guides: bool) -> Vec<NodeId> {
+    touched_by_path(doc, points, PathTouchOptions { scope, outline, skip_guides, ..PathTouchOptions::default() })
+}
+
+#[test]
+fn touched_by_path_hits_outlines_filled_interiors_and_group_leaves() {
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let unfilled = stroked(&mut d, &[(10.0, 10.0), (90.0, 10.0), (90.0, 90.0), (10.0, 90.0)], true);
+    let filled = d.alloc_id();
+    d.insert(Some(l), 99, Node::path(filled, shapes::rectangle(Rect::new(110.0, 10.0, 190.0, 90.0)), Appearance::default_art())).unwrap();
+    let leaf_a = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(210.0, 10.0, 250.0, 50.0)), Appearance::default_art());
+    let leaf_b = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(260.0, 10.0, 300.0, 50.0)), Appearance::default_art());
+    let (leaf_a_id, leaf_b_id) = (leaf_a.id, leaf_b.id);
+    let grp = Node::group(d.alloc_id(), vec![Arc::new(leaf_a), Arc::new(leaf_b)]);
+    d.insert(Some(l), 99, grp).unwrap();
+
+    // Drag strictly inside unfilled misses; inside filled hits (except in Outline view).
+    let inside_unfilled = [Point::new(30.0, 40.0), Point::new(70.0, 60.0)];
+    assert!(touched_in_view(&d, &inside_unfilled, None, false, false).is_empty());
+
+    let inside_filled = [Point::new(130.0, 40.0), Point::new(170.0, 60.0)];
+    assert_eq!(touched_in_view(&d, &inside_filled, None, false, false), [filled]);
+    assert!(touched_in_view(&d, &inside_filled, None, true, false).is_empty(), "outline ignores fill");
+
+    // Drag across unfilled edge, filled box, and only the first leaf in the group.
+    let cross = [Point::new(0.0, 30.0), Point::new(230.0, 30.0)];
+    assert_eq!(touched_in_view(&d, &cross, None, false, false), [unfilled, filled, leaf_a_id]);
+    assert_ne!(leaf_a_id, leaf_b_id);
+}
+
+#[test]
+fn touched_by_path_keeps_compounds_whole_and_respects_guides_and_clips() {
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+
+    // Donut compound path: outer 0..100, hole 30..70 (EvenOdd).
+    let outer = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let hole = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)), Appearance::default_art());
+    let donut = d.alloc_id();
+    d.insert(Some(l), 99, Node::new(donut, NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: FillRule::EvenOdd })).unwrap();
+
+    // Guide path at x=120..160.
+    let guide = d.alloc_id();
+    let mut gnode = Node::path(guide, shapes::rectangle(Rect::new(120.0, 10.0, 160.0, 90.0)), Appearance::default_art());
+    if let NodeKind::Path { guide: g, .. } = &mut gnode.kind {
+        *g = true;
+    }
+    d.insert(Some(l), 99, gnode).unwrap();
+
+    // Clipped child extending beyond mask (mask 200..250, child 200..320).
+    let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(200.0, 0.0, 250.0, 100.0)), Appearance::default_art());
+    let child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(200.0, 20.0, 320.0, 80.0)), Appearance::default_art());
+    let child_id = child.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 99, clip).unwrap();
+
+    // Inside the donut hole misses; crossing the outer edge picks the compound node id.
+    let in_hole = [Point::new(40.0, 40.0), Point::new(60.0, 60.0)];
+    assert!(touched_in_view(&d, &in_hole, None, false, false).is_empty());
+    let cross_donut = [Point::new(10.0, 50.0), Point::new(50.0, 50.0)];
+    assert_eq!(touched_in_view(&d, &cross_donut, None, false, false), [donut]);
+
+    // Guide skipped when skip_guides is true, hit when false.
+    let cross_guide = [Point::new(110.0, 50.0), Point::new(170.0, 50.0)];
+    assert!(touched_in_view(&d, &cross_guide, None, false, true).is_empty());
+    assert_eq!(touched_in_view(&d, &cross_guide, None, false, false), [guide]);
+
+    // Outside the clip mask misses clipped portion; crossing inside the clip mask hits child_id.
+    let outside_clip = [Point::new(280.0, 10.0), Point::new(310.0, 90.0)];
+    assert!(touched_in_view(&d, &outside_clip, None, false, false).is_empty());
+    let inside_clip = [Point::new(220.0, 50.0), Point::new(240.0, 50.0)];
+    assert_eq!(touched_in_view(&d, &inside_clip, None, false, false), [child_id]);
+}
+
+#[test]
+fn touched_by_path_handles_collinear_strokes_painted_items_and_nonrect_clips() {
+    set_image_paint(painted_far_away);
+
+    // 1. Collinear overlap in both directions (drag containing segment and segment containing drag).
+    let mut d = Document::new(400.0, 400.0);
+    let line_id = stroked(&mut d, &[(0.0, 0.0), (100.0, 0.0)], false);
+    assert_eq!(touched_in_view(&d, &[Point::new(-20.0, 0.0), Point::new(120.0, 0.0)], None, true, false), [line_id]);
+    assert_eq!(touched_in_view(&d, &[Point::new(20.0, 0.0), Point::new(80.0, 0.0)], None, true, false), [line_id]);
+    assert!(touched_in_view(&d, &[Point::new(-20.0, 0.0), Point::new(-5.0, 0.0)], None, true, false).is_empty());
+
+    // 2. Full drag segment against painted stroke caps (round, butt, square).
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let make_cap = |cap: crate::LineCap| {
+        let mut st = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+        st.cap = cap;
+        Appearance { items: vec![AppearanceItem::Stroke(st)], ..Appearance::default() }
+    };
+    let round_id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(round_id, shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 0.0)), make_cap(crate::LineCap::Round))).unwrap();
+    let cap_drag = [Point::new(105.0, -20.0), Point::new(105.0, 20.0)];
+    assert_eq!(touched_in_view(&d, &cap_drag, None, false, false), [round_id], "crosses round cap");
+    assert!(touched_in_view(&d, &[Point::new(105.0, -20.0), Point::new(105.0, -12.0)], None, false, false).is_empty());
+    d.node_mut(round_id).unwrap().appearance = make_cap(crate::LineCap::Butt).into();
+    assert!(touched_in_view(&d, &cap_drag, None, false, false).is_empty(), "butt cap ends at x=100");
+    d.node_mut(round_id).unwrap().appearance = make_cap(crate::LineCap::Square).into();
+    assert_eq!(
+        touched_in_view(&d, &[Point::new(107.0, 12.0), Point::new(112.0, 7.0)], None, false, false),
+        [round_id],
+        "diagonal drag clips square cap corner"
+    );
+
+    // 3. Stroke-only painted shape on an Image does not hit empty interior space.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let img_id = d.alloc_id();
+    let im = crate::ImageObject {
+        key: "StrokeFrame".into(),
+        width: 100,
+        height: 100,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.insert(Some(l), 0, Node::new(img_id, NodeKind::Image(Box::new(im)))).unwrap();
+    assert!(
+        touched_in_view(&d, &[Point::new(-50.0, 40.0), Point::new(-30.0, 60.0)], None, false, false).is_empty(),
+        "empty space inside enlarged stroke rectangle must not select image"
+    );
+    assert_eq!(
+        touched_in_view(&d, &[Point::new(-101.0, 40.0), Point::new(-101.0, 60.0)], None, false, false),
+        [img_id],
+        "dragging inside the 4-point painted stroke selects image without crossing centerline or frame"
+    );
+
+    // 4. Non-rectangular triangular clip restricts path segments to the actual triangle, not its bounding box.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let tri_mask = Node::path(
+        d.alloc_id(),
+        PathData::from_bezpath(&{
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.line_to((100.0, 0.0));
+            bp.line_to((0.0, 100.0));
+            bp.close_path();
+            bp
+        }),
+        Appearance::default(),
+    );
+    let hidden_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(75.0, 75.0, 90.0, 90.0)), Appearance::default_art());
+    let visible_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+    let (mask_id, hidden_id, visible_id) = (tri_mask.id, hidden_child.id, visible_child.id);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(tri_mask), Arc::new(hidden_child), Arc::new(visible_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    let exit_drag = [Point::new(10.0, 10.0), Point::new(80.0, 40.0), Point::new(80.0, 80.0)];
+    let hit = touched_in_view(&d, &exit_drag, None, false, false);
+    assert_eq!(hit, [mask_id, visible_id], "crosses mask hypotenuse and visible child, never hidden clipped-away child");
+    assert!(!hit.contains(&hidden_id));
+}
+
+#[test]
+fn touched_by_path_handles_evenodd_cancel_distorted_image_butt_entry_profile_and_reversal_bevel() {
+    // 1. Two identical contours in an EvenOdd clipping mask cancel: hidden child is never selected,
+    //    while dragging along/across the mask's own contour still selects the mask.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let c1 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let c2 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let cancel_mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(c1), Arc::new(c2)], rule: FillRule::EvenOdd });
+    let mask_id = cancel_mask.id;
+    let hidden_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 110.0, 110.0)), Appearance::default_art());
+    let hidden_id = hidden_child.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(cancel_mask), Arc::new(hidden_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    let edge_drag = [Point::new(10.0, 0.0), Point::new(90.0, 0.0)];
+    assert_eq!(touched_in_view(&d, &edge_drag, None, false, false), [mask_id]);
+    assert!(!touched_in_view(&d, &[Point::new(-20.0, 50.0), Point::new(120.0, 50.0)], None, false, false).contains(&hidden_id));
+
+    // 2. Distorted image is tested against its actual quadrilateral frame, not its AABB.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let img_id = d.alloc_id();
+    let im = crate::ImageObject {
+        key: "Plain".into(),
+        width: 100,
+        height: 100,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut img_node = Node::new(img_id, NodeKind::Image(Box::new(im)));
+    img_node.set_image_corners([Point::new(40.0, 0.0), Point::new(60.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)]).unwrap();
+    d.insert(Some(l), 0, img_node).unwrap();
+    assert!(touched_in_view(&d, &[Point::new(10.0, 10.0), Point::new(20.0, 10.0)], None, false, false).is_empty());
+    assert_eq!(touched_in_view(&d, &[Point::new(45.0, 10.0), Point::new(55.0, 10.0)], None, false, false), [img_id]);
+
+    // 3. Butt-capped stroke entered through its end face with both drag endpoints outside.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut butt = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    butt.cap = crate::LineCap::Butt;
+    let butt_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(
+            butt_id,
+            shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 0.0)),
+            Appearance { items: vec![AppearanceItem::Stroke(butt)], ..Appearance::default() },
+        ),
+    )
+    .unwrap();
+    assert_eq!(touched_in_view(&d, &[Point::new(-20.0, 1.0), Point::new(5.0, 11.0)], None, false, false), [butt_id]);
+
+    // 4. Width profile bulge between quarter-point samples hits; uniform narrow profile misses.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut profiled = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    profiled.profile =
+        Some(crate::WidthProfile { points: vec![(0.0, 0.1, 0.1), (0.08, 0.1, 0.1), (0.10, 2.0, 2.0), (0.12, 0.1, 0.1), (1.0, 0.1, 0.1)] });
+    let prof_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(
+            prof_id,
+            shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 0.0)),
+            Appearance { items: vec![AppearanceItem::Stroke(profiled)], ..Appearance::default() },
+        ),
+    )
+    .unwrap();
+    let bulge_drag = [Point::new(5.0, 8.0), Point::new(15.0, 8.0)];
+    assert_eq!(touched_in_view(&d, &bulge_drag, None, false, false), [prof_id]);
+    let mut narrow = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    narrow.profile = Some(crate::WidthProfile { points: vec![(0.0, 0.1, 0.1), (1.0, 0.1, 0.1)] });
+    d.node_mut(prof_id).unwrap().appearance = Appearance { items: vec![AppearanceItem::Stroke(narrow)], ..Appearance::default() }.into();
+    assert!(touched_in_view(&d, &bulge_drag, None, false, false).is_empty());
+
+    // 5. Zero-area 180° reversal bevel does not create an unbounded hit strip.
+    let mut d = Document::new(1200.0, 1200.0);
+    let l = d.layers[0].id;
+    let mut bp = BezPath::new();
+    bp.move_to((0.0, 0.0));
+    bp.line_to((100.0, 0.0));
+    bp.line_to((0.0, 0.0));
+    bp.move_to((0.0, 1000.0));
+    bp.line_to((10.0, 1000.0));
+    let mut bevel_st = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    bevel_st.join = crate::LineJoin::Bevel;
+    let rev_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(rev_id, PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(bevel_st)], ..Appearance::default() }),
+    )
+    .unwrap();
+    assert!(touched_in_view(&d, &[Point::new(90.0, 1000.0), Point::new(110.0, 1000.0)], None, false, false).is_empty());
+
+    // 6. Corner contact on effective clip boundary selects clipped child; sub-1e-5 gap past
+    //    canceled EvenOdd contours does not leak into hidden child.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let sq_mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let corner_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default_art());
+    let (sq_mask_id, corner_child_id) = (sq_mask.id, corner_child.id);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(sq_mask), Arc::new(corner_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    let corner_hit = touched_in_view(&d, &[Point::new(-10.0, 10.0), Point::new(10.0, -10.0)], None, false, false);
+    assert_eq!(corner_hit, [sq_mask_id, corner_child_id], "corner contact at (0,0) selects mask and clipped child");
+
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let gap = 2.0_f64.powi(-18);
+    let r1 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let r2 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let r3 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, -20.0, 100.0, -gap)), Appearance::default());
+    let gap_mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(r1), Arc::new(r2), Arc::new(r3)], rule: FillRule::EvenOdd });
+    let gap_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, -gap * 0.5, 90.0, 50.0)), Appearance::default_art());
+    let gap_child_id = gap_child.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(gap_mask), Arc::new(gap_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert!(
+        !touched_in_view(&d, &[Point::new(20.0, 0.0), Point::new(80.0, 0.0)], None, false, false).contains(&gap_child_id),
+        "drag along canceled y=0 edge must not jump across sub-1e-5 gap to select hidden child"
+    );
+
+    // 7. Show Images in Outline Mode off: outline-only hit on image frame, interior drag misses.
+    let mut d = Document::new(400.0, 400.0);
+    d.setup.outline_images = false;
+    let l = d.layers[0].id;
+    let img_id = d.alloc_id();
+    let im = crate::ImageObject {
+        key: "OutlineImg".into(),
+        width: 100,
+        height: 100,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.insert(Some(l), 0, Node::new(img_id, NodeKind::Image(Box::new(im)))).unwrap();
+    assert!(touched_in_view(&d, &[Point::new(20.0, 20.0), Point::new(80.0, 80.0)], None, true, false).is_empty());
+    assert_eq!(touched_in_view(&d, &[Point::new(-10.0, 50.0), Point::new(20.0, 50.0)], None, true, false), [img_id]);
+    d.setup.outline_images = true;
+    assert_eq!(touched_in_view(&d, &[Point::new(20.0, 20.0), Point::new(80.0, 80.0)], None, true, false), [img_id]);
+
+    // 8. Width-profile hit strictly between knots/midpoints (0, 1, 0 at 0, 0.4, 1).
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut taper = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    taper.profile = Some(crate::WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.4, 1.0, 1.0), (1.0, 0.0, 0.0)] });
+    let taper_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(
+            taper_id,
+            shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 0.0)),
+            Appearance { items: vec![AppearanceItem::Stroke(taper)], ..Appearance::default() },
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        touched_in_view(&d, &[Point::new(22.0, 6.87640625), Point::new(28.0, 8.49359375)], None, false, false),
+        [taper_id],
+        "drag grazing width-profile bulge between knots hits"
+    );
+    // Sub-1e-12 tangent graze at x=20 hits analytically.
+    assert_eq!(
+        touched_in_view(&d, &[Point::new(17.0, 5.3125 - 1e-13), Point::new(26.0, 8.125 - 1e-13)], None, false, false),
+        [taper_id],
+        "1e-13 tangent graze against cubic width profile hits"
+    );
+    // Asymmetric width profile: wide left side does not starve right-side hit detection.
+    let mut asym = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    asym.profile = Some(crate::WidthProfile { points: vec![(0.0, 2.0, 0.0), (0.4, 0.0, 1.0), (1.0, 0.0, 0.0)] });
+    d.node_mut(taper_id).unwrap().appearance = Appearance { items: vec![AppearanceItem::Stroke(asym)], ..Appearance::default() }.into();
+    assert_eq!(
+        touched_in_view(&d, &[Point::new(5.0, 1.5325), Point::new(26.0, 8.095)], None, false, false),
+        [taper_id],
+        "asymmetric profile hits on applicable right side"
+    );
+
+    // 9. Sharp 5e-5 rad clip triangle tip preserves its filled sector on corner contact.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let sharp_mask = Node::path(
+        d.alloc_id(),
+        PathData::from_bezpath(&{
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.line_to((100.0, 0.0));
+            bp.line_to((100.0, 0.005));
+            bp.close_path();
+            bp
+        }),
+        Appearance::default(),
+    );
+    let tip_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default_art());
+    let (sharp_mask_id, tip_child_id) = (sharp_mask.id, tip_child.id);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(sharp_mask), Arc::new(tip_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert_eq!(
+        touched_in_view(&d, &[Point::new(0.0, -10.0), Point::new(0.0, 10.0)], None, false, false),
+        [sharp_mask_id, tip_child_id],
+        "sharp clip corner contact selects clipped child"
+    );
+}
+
+#[test]
+fn touched_by_path_handles_curved_and_line_curve_cusps_without_disconnected_fill_leak() {
+    // 1. Curved cusp with coincident tangents (y = ±x^2) selects clipped child at tip.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let cusp_mask = Node::path(
+        d.alloc_id(),
+        PathData::from_bezpath(&{
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.quad_to((0.5, 0.0), (1.0, 1.0));
+            bp.line_to((1.0, -1.0));
+            bp.quad_to((0.5, 0.0), (0.0, 0.0));
+            bp.close_path();
+            bp
+        }),
+        Appearance::default(),
+    );
+    let cusp_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default_art());
+    let (cusp_mask_id, cusp_child_id) = (cusp_mask.id, cusp_child.id);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(cusp_mask), Arc::new(cusp_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert_eq!(
+        touched_in_view(&d, &[Point::new(0.0, -10.0), Point::new(0.0, 10.0)], None, false, false),
+        [cusp_mask_id, cusp_child_id],
+        "curved cusp tip contact selects mask and clipped child"
+    );
+
+    // 2. Line-curve cusp (y = 0 and y = 0.01 x^2 on 0..100) selects clipped child at tip.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let lc_mask = Node::path(
+        d.alloc_id(),
+        PathData::from_bezpath(&{
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.line_to((100.0, 0.0));
+            bp.line_to((100.0, 100.0));
+            bp.quad_to((50.0, 0.0), (0.0, 0.0));
+            bp.close_path();
+            bp
+        }),
+        Appearance::default(),
+    );
+    let lc_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default_art());
+    let (lc_mask_id, lc_child_id) = (lc_mask.id, lc_child.id);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(lc_mask), Arc::new(lc_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert_eq!(
+        touched_in_view(&d, &[Point::new(0.0, -10.0), Point::new(0.0, 10.0)], None, false, false),
+        [lc_mask_id, lc_child_id],
+        "line-curve cusp tip contact selects mask and clipped child"
+    );
+
+    // 3. Canceled EvenOdd zero-derivative cusps near a disconnected filled rectangle must not leak.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let make_cubic_cusp = || {
+        // x = 10000 u^2, y = ±10000 u^3 (cubic Bezier control points: (0,0), (0,0), (10000/3,0), (10000,±10000)).
+        let mut bp = BezPath::new();
+        bp.move_to((0.0, 0.0));
+        bp.curve_to((0.0, 0.0), (10_000.0 / 3.0, 0.0), (10_000.0, 10_000.0));
+        bp.line_to((10_000.0, -10_000.0));
+        bp.curve_to((10_000.0 / 3.0, 0.0), (0.0, 0.0), (0.0, 0.0));
+        bp.close_path();
+        PathData::from_bezpath(&bp)
+    };
+    let c1 = Node::path(d.alloc_id(), make_cubic_cusp(), Appearance::default());
+    let c2 = Node::path(d.alloc_id(), make_cubic_cusp(), Appearance::default());
+    let sep = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.005, -0.001, 0.015, 0.001)), Appearance::default());
+    let mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(c1), Arc::new(c2), Arc::new(sep)], rule: FillRule::EvenOdd });
+    let hidden = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-0.002, -0.002, 0.002, 0.002)), Appearance::default_art());
+    let hidden_id = hidden.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(hidden)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert!(
+        !touched_in_view(&d, &[Point::new(0.0, -10.0), Point::new(0.0, 10.0)], None, false, false).contains(&hidden_id),
+        "disconnected fill past canceled zero-derivative cusps must not select hidden child at origin"
+    );
+
+    // 4. Separate filled rectangle starting 2^-38 pts from a canceled EvenOdd edge must not leak.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let gap = 2.0_f64.powi(-38);
+    let r1 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, 0.0, 0.0, 100.0)), Appearance::default());
+    let r2 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, 0.0, 0.0, 100.0)), Appearance::default());
+    let near_sep = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(gap, 0.0, 10.0, 100.0)), Appearance::default());
+    let gap_mask =
+        Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(r1), Arc::new(r2), Arc::new(near_sep)], rule: FillRule::EvenOdd });
+    let gap_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, 10.0, 0.5 * gap, 90.0)), Appearance::default_art());
+    let gap_child_id = gap_child.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(gap_mask), Arc::new(gap_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert!(
+        !touched_in_view(&d, &[Point::new(0.0, 20.0), Point::new(0.0, 80.0)], None, false, false).contains(&gap_child_id),
+        "drag along canceled EvenOdd edge must not sample across 2^-38 gap into separate fill"
+    );
+
+    // 5. Long 10M-pt drag must not bridge a narrow 0.005-pt unfilled gap between mask rectangles.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let fill_only = || Appearance { items: vec![AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::BLACK)))], ..Appearance::default() };
+    let left_m = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 100.0)), Appearance::default());
+    let right_m = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.005, 0.0, 20.0, 100.0)), Appearance::default());
+    let long_mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(left_m), Arc::new(right_m)], rule: FillRule::NonZero });
+    let in_gap = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.001, 20.0, 10.004, 80.0)), fill_only());
+    let in_gap_id = in_gap.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(long_mask), Arc::new(in_gap)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert!(
+        !touched_in_view(&d, &[Point::new(-5_000_000.0, 50.0), Point::new(5_000_000.0, 50.0)], None, false, false).contains(&in_gap_id),
+        "10M-pt drag must preserve 0.005-pt unfilled gap between clip intervals"
+    );
+
+    // 6. Drag running 5e-7 pts outside a clip mask must not be retained as boundary contact.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let rect_mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let outside_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, 10.0, -2.5e-7, 90.0)), fill_only());
+    let outside_child_id = outside_child.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(rect_mask), Arc::new(outside_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert!(
+        !touched_in_view(&d, &[Point::new(-5e-7, 20.0), Point::new(-5e-7, 80.0)], None, false, false).contains(&outside_child_id),
+        "exterior drag 5e-7 pts outside mask must not select hidden child"
+    );
+}
+
+#[test]
+fn touched_by_path_handles_width_profile_step_boundaries_precisely() {
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut step_st = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    step_st.profile = Some(crate::WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)] });
+    let step_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(
+            step_id,
+            shapes::line(Point::new(0.0, 0.0), Point::new(128.0, 0.0)),
+            Appearance { items: vec![AppearanceItem::Stroke(step_st)], ..Appearance::default() },
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        touched_in_view(&d, &[Point::new(56.0, 9.0), Point::new(72.0, 9.0)], None, false, false),
+        [step_id],
+        "drag crossing wide side of a width-profile step hits"
+    );
+    assert!(
+        touched_in_view(&d, &[Point::new(50.0, 9.0), Point::new(60.0, 9.0)], None, false, false).is_empty(),
+        "drag staying on zero-width side of step misses"
+    );
+    assert!(
+        touched_in_view(&d, &[Point::new(64.0 - 2.0_f64.powi(-17), 6.0), Point::new(64.0 - 2.0_f64.powi(-18), 9.0)], None, false, false).is_empty(),
+        "drag stopping just short of step on zero-width side must not snap to wide side"
+    );
+    assert_eq!(
+        touched_in_view(&d, &[Point::new(64.0, 8.0), Point::new(64.0, 12.0)], None, false, false),
+        [step_id],
+        "vertical drag intersecting the rendered width-step face hits even when fa == fb"
+    );
+    assert!(
+        touched_in_view(&d, &[Point::new(64.0, 12.0), Point::new(64.0, 15.0)], None, false, false).is_empty(),
+        "vertical drag above the rendered width-step face misses"
+    );
+
+    // Distinct nearby knots (0.5 and 0.5 + 2^-24) must not be collapsed into a step at 0.5.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut ramp_st = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    ramp_st.profile =
+        Some(crate::WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5 + 2.0_f64.powi(-24), 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    let ramp_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(
+            ramp_id,
+            shapes::line(Point::new(0.0, 0.0), Point::new(128.0, 0.0)),
+            Appearance { items: vec![AppearanceItem::Stroke(ramp_st)], ..Appearance::default() },
+        ),
+    )
+    .unwrap();
+    assert!(
+        touched_in_view(&d, &[Point::new(64.0, 6.0), Point::new(64.0 + 2.0_f64.powi(-19), 9.0)], None, false, false).is_empty(),
+        "distinct nearby width-profile knots must stay at their own positions instead of snapping width to 0.5"
+    );
+}
+
+#[test]
+fn touched_by_path_ignores_fill_areas_when_requested() {
+    set_image_paint(painted_far_away);
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let ignore = PathTouchOptions { ignore_fills: true, ..PathTouchOptions::default() };
+    let normal = PathTouchOptions::default();
+
+    // 1. Filled rectangle with 10-pt stroke: interior misses, outline & stroke hit.
+    let rect_id = d.alloc_id();
+    let mut ap = Appearance::default_art();
+    ap.items.push(AppearanceItem::Stroke(crate::StrokeLayer::new(Paint::solid(Color::BLACK), 10.0)));
+    d.insert(Some(l), 0, Node::path(rect_id, shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 110.0)), ap)).unwrap();
+    let interior = [Point::new(40.0, 40.0), Point::new(80.0, 80.0)];
+    assert_eq!(touched_by_path(&d, &interior, normal), [rect_id], "normal mode hits filled path interior");
+    assert!(touched_by_path(&d, &interior, ignore).is_empty(), "ignore_fills skips filled path interior");
+    assert_eq!(
+        touched_by_path(&d, &[Point::new(7.0, 40.0), Point::new(7.0, 80.0)], ignore),
+        [rect_id],
+        "ignore_fills still hits painted stroke outside the centerline"
+    );
+    assert_eq!(touched_by_path(&d, &[Point::new(0.0, 60.0), Point::new(20.0, 60.0)], ignore), [rect_id], "ignore_fills still hits path outline");
+
+    // 2. Filled compound path: interior misses, outer or inner contour hits.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let outer = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let hole = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), Appearance::default());
+    let mut comp = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: FillRule::EvenOdd });
+    comp.appearance = Appearance::default_art().into();
+    let comp_id = comp.id;
+    d.insert(Some(l), 0, comp).unwrap();
+    let comp_fill_drag = [Point::new(10.0, 10.0), Point::new(30.0, 30.0)];
+    assert_eq!(touched_by_path(&d, &comp_fill_drag, normal), [comp_id]);
+    assert!(touched_by_path(&d, &comp_fill_drag, ignore).is_empty(), "ignore_fills skips compound fill interior");
+    assert_eq!(touched_by_path(&d, &[Point::new(35.0, 50.0), Point::new(45.0, 50.0)], ignore), [comp_id], "ignore_fills hits compound contour edge");
+
+    // 3. Image with painted fill & stroke effects: interior & painted fill miss, frame edge & painted stroke hit.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let img_id = d.alloc_id();
+    let im = crate::ImageObject {
+        key: "FillAndStrokeFrame".into(),
+        width: 100,
+        height: 100,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.insert(Some(l), 0, Node::new(img_id, NodeKind::Image(Box::new(im)))).unwrap();
+    assert_eq!(touched_by_path(&d, &[Point::new(30.0, 30.0), Point::new(70.0, 70.0)], normal), [img_id]);
+    assert_eq!(
+        touched_by_path(&d, &[Point::new(-15.0, 30.0), Point::new(-10.0, 70.0)], normal),
+        [img_id],
+        "normal mode hits image painted fill effect"
+    );
+    assert!(touched_by_path(&d, &[Point::new(30.0, 30.0), Point::new(70.0, 70.0)], ignore).is_empty(), "ignore_fills skips image interior");
+    assert!(
+        touched_by_path(&d, &[Point::new(-15.0, 30.0), Point::new(-10.0, 70.0)], ignore).is_empty(),
+        "ignore_fills skips image painted fill effect"
+    );
+    assert_eq!(touched_by_path(&d, &[Point::new(-5.0, 50.0), Point::new(5.0, 50.0)], ignore), [img_id], "ignore_fills hits image frame outline");
+    assert_eq!(
+        touched_by_path(&d, &[Point::new(-41.0, 30.0), Point::new(-41.0, 70.0)], ignore),
+        [img_id],
+        "ignore_fills hits image painted stroke effect"
+    );
+
+    // 4. Gradient mesh: interior misses under ignore_fills, outer outline hits.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mesh_id = d.alloc_id();
+    let area = shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 120.0));
+    let mesh = crate::GradientMesh::for_path_with(&area, 2, 2, &|_| (Color::BLACK, 1.0)).unwrap();
+    d.insert(Some(l), 0, Node::new(mesh_id, NodeKind::Mesh(mesh))).unwrap();
+    assert_eq!(touched_by_path(&d, &[Point::new(40.0, 40.0), Point::new(90.0, 90.0)], normal), [mesh_id]);
+    assert!(touched_by_path(&d, &[Point::new(40.0, 40.0), Point::new(90.0, 90.0)], ignore).is_empty(), "ignore_fills skips mesh interior");
+    assert_eq!(touched_by_path(&d, &[Point::new(10.0, 70.0), Point::new(30.0, 70.0)], ignore), [mesh_id], "ignore_fills hits mesh outline");
+}
+
+#[test]
+fn touched_by_path_text_respects_type_path_only_and_empty_area_frame() {
+    use crate::{CharStyle, TextKind, TextObject};
+
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut add = |t: TextObject| {
+        let id = d.alloc_id();
+        d.insert(Some(l), 9, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        id
+    };
+
+    // Point type at (10, 100), layout bounds 0..60 x -16..4 (world 10..70 x 84..104), baseline y = 100.
+    let mut point = TextObject::point(Point::new(10.0, 100.0), "Hello", CharStyle { size: 20.0, ..CharStyle::default() });
+    point.cached_bounds = Some(Rect::new(0.0, -16.0, 60.0, 4.0));
+    let point_id = add(point);
+
+    // Area type at (100, 100): 200x200 frame with one laid-out line in 0..80 x 0..24 (world 100..180 x 100..124).
+    let mut area = TextObject::point(Point::new(100.0, 100.0), "Area", CharStyle { size: 20.0, ..CharStyle::default() });
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)) };
+    area.cached_bounds = Some(Rect::new(0.0, 0.0, 80.0, 24.0));
+    area.cached_baselines = vec![(Point::new(0.0, 18.0), Point::new(80.0, 18.0))];
+    let area_id = add(area);
+
+    // Type on a path at (10, 300) with a 100x40 rectangular path.
+    let mut on_path = TextObject::point(Point::new(10.0, 300.0), "Path", CharStyle::default());
+    on_path.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0)), start: 0.0, end: None };
+    let on_path_id = add(on_path);
+
+    let normal = PathTouchOptions::default();
+    let ignore = PathTouchOptions { ignore_fills: true, ..PathTouchOptions::default() };
+    let path_only = PathTouchOptions { type_path_only: true, ..PathTouchOptions::default() };
+    let path_only_ignore = PathTouchOptions { type_path_only: true, ignore_fills: true, ..PathTouchOptions::default() };
+    let outline = PathTouchOptions { outline: true, ..PathTouchOptions::default() };
+
+    // Point type: drag through glyphs off its baseline hits unless type_path_only is set; crossing baseline hits in all modes.
+    let point_glyphs = [Point::new(20.0, 88.0), Point::new(60.0, 88.0)];
+    assert_eq!(touched_by_path(&d, &point_glyphs, normal), [point_id]);
+    assert_eq!(touched_by_path(&d, &point_glyphs, ignore), [point_id], "ignore_fills still hits point text glyphs");
+    assert!(touched_by_path(&d, &point_glyphs, path_only).is_empty(), "type_path_only skips point text off baseline");
+    assert!(touched_by_path(&d, &point_glyphs, path_only_ignore).is_empty());
+    let point_baseline = [Point::new(40.0, 95.0), Point::new(40.0, 105.0)];
+    assert_eq!(touched_by_path(&d, &point_baseline, path_only), [point_id]);
+    assert_eq!(touched_by_path(&d, &point_baseline, path_only_ignore), [point_id]);
+
+    // Area type: empty part of frame misses in every mode; laid-out text hits unless type_path_only; frame edge always hits.
+    let area_empty = [Point::new(120.0, 220.0), Point::new(260.0, 260.0)];
+    assert!(touched_by_path(&d, &area_empty, normal).is_empty(), "empty area-type frame misses");
+    assert!(touched_by_path(&d, &area_empty, ignore).is_empty());
+    assert!(touched_by_path(&d, &area_empty, outline).is_empty());
+    assert!(touched_by_path(&d, &area_empty, path_only).is_empty());
+
+    let area_glyphs = [Point::new(120.0, 105.0), Point::new(160.0, 105.0)];
+    assert_eq!(touched_by_path(&d, &area_glyphs, normal), [area_id]);
+    assert_eq!(touched_by_path(&d, &area_glyphs, ignore), [area_id]);
+    assert!(touched_by_path(&d, &area_glyphs, path_only).is_empty());
+
+    let area_frame_edge = [Point::new(290.0, 200.0), Point::new(310.0, 200.0)];
+    assert_eq!(touched_by_path(&d, &area_frame_edge, normal), [area_id]);
+    assert_eq!(touched_by_path(&d, &area_frame_edge, ignore), [area_id]);
+    assert_eq!(touched_by_path(&d, &area_frame_edge, path_only), [area_id]);
+    assert_eq!(touched_by_path(&d, &area_frame_edge, outline), [area_id]);
+
+    // Type on a path: interior misses under type_path_only, crossing path hits.
+    let on_path_inside = [Point::new(30.0, 315.0), Point::new(80.0, 325.0)];
+    assert_eq!(touched_by_path(&d, &on_path_inside, normal), [on_path_id]);
+    assert!(touched_by_path(&d, &on_path_inside, path_only).is_empty());
+    let on_path_edge = [Point::new(50.0, 295.0), Point::new(50.0, 310.0)];
+    assert_eq!(touched_by_path(&d, &on_path_edge, path_only), [on_path_id]);
+}
+
+#[test]
+fn touched_by_path_curved_mesh_uses_outline_not_bbox() {
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mesh_id = d.alloc_id();
+    let circle = shapes::ellipse(Rect::new(50.0, 50.0, 150.0, 150.0));
+    let mesh = crate::GradientMesh::for_path_with(&circle, 2, 2, &|_| (Color::BLACK, 1.0)).unwrap();
+    d.insert(Some(l), 0, Node::new(mesh_id, NodeKind::Mesh(mesh))).unwrap();
+
+    let normal = PathTouchOptions::default();
+    let ignore = PathTouchOptions { ignore_fills: true, ..PathTouchOptions::default() };
+    let outline = PathTouchOptions { outline: true, ..PathTouchOptions::default() };
+
+    // Top-left bbox corner (52..60, 52) is inside 50..150 x 50..150 bbox but outside the radius-50 circle centered at (100, 100).
+    let bbox_corner = [Point::new(52.0, 52.0), Point::new(60.0, 52.0)];
+    assert!(touched_by_path(&d, &bbox_corner, normal).is_empty(), "curved mesh must not hit empty bbox corner");
+    assert!(touched_by_path(&d, &bbox_corner, ignore).is_empty());
+    assert!(touched_by_path(&d, &bbox_corner, outline).is_empty());
+
+    // Interior between mesh lines hits in normal mode, misses under ignore_fills and outline mode.
+    let cell_interior = [Point::new(72.0, 72.0), Point::new(82.0, 82.0)];
+    assert_eq!(touched_by_path(&d, &cell_interior, normal), [mesh_id]);
+    assert!(touched_by_path(&d, &cell_interior, ignore).is_empty());
+    assert!(touched_by_path(&d, &cell_interior, outline).is_empty());
+
+    // Crossing an internal mesh line hits in outline mode.
+    let mesh_line = [Point::new(90.0, 75.0), Point::new(110.0, 75.0)];
+    assert_eq!(touched_by_path(&d, &mesh_line, outline), [mesh_id]);
+
+    // Crossing the curved outer outline hits in every mode.
+    let curved_edge = [Point::new(40.0, 100.0), Point::new(60.0, 100.0)];
+    assert_eq!(touched_by_path(&d, &curved_edge, normal), [mesh_id]);
+    assert_eq!(touched_by_path(&d, &curved_edge, ignore), [mesh_id]);
+    assert_eq!(touched_by_path(&d, &curved_edge, outline), [mesh_id]);
+}
+
+#[test]
+fn touched_by_path_symbol_instance_respects_ignore_fills() {
+    set_image_paint(painted_far_away);
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    d.symbols.push(crate::Symbol { dynamic: false, name: "FillAndStrokeSymbol".into(), art: Arc::new(art) });
+    let inst = d.alloc_id();
+    let mut n = Node::new(inst, NodeKind::SymbolInstance { symbol: "FillAndStrokeSymbol".into(), xf: craft_geom::Affine::IDENTITY });
+    n.appearance = Appearance::default_art().into();
+    let offset = crate::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 10}), visible: true };
+    n.appearance.items[0].effects_mut().push(offset);
+    d.insert(Some(l), 0, n).unwrap();
+
+    let normal = PathTouchOptions::default();
+    let ignore = PathTouchOptions { ignore_fills: true, ..PathTouchOptions::default() };
+
+    // Instance box hits in both modes.
+    assert_eq!(touched_by_path(&d, &[Point::new(5.0, 10.0), Point::new(15.0, 10.0)], normal), [inst]);
+    assert_eq!(touched_by_path(&d, &[Point::new(5.0, 10.0), Point::new(15.0, 10.0)], ignore), [inst]);
+
+    // Painted Fill effect at (300..320, 0..20) hits normally, but is skipped when ignore_fills is true.
+    let fill_drag = [Point::new(305.0, 10.0), Point::new(315.0, 10.0)];
+    assert_eq!(touched_by_path(&d, &fill_drag, normal), [inst]);
+    assert!(touched_by_path(&d, &fill_drag, ignore).is_empty(), "ignore_fills skips symbol painted fill effect");
+
+    // Painted Stroke effect at (360..380, 0..20) with 4-pt stroke still hits when ignore_fills is true.
+    let stroke_drag = [Point::new(359.0, 5.0), Point::new(359.0, 15.0)];
+    assert_eq!(touched_by_path(&d, &stroke_drag, ignore), [inst], "ignore_fills keeps symbol painted stroke effect");
 }
