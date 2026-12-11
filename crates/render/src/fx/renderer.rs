@@ -3,11 +3,11 @@ use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, ItemGeom,
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
-    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, content_changing, doc_raster_ppi, image_size, linear_key, pan_margin, pcolor,
-    shade_filter, shadow_filter, silhouette,
+    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, content_changing, doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key,
+    pan_margin, shade_filter, shadow_filter, silhouette,
 };
 use super::{
-    Affine, Arc, BezPath, FillRule, Frame, GeomContext, Ink, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
+    Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
     blend_mode, effects, fill_rule, peniko,
 };
 
@@ -70,7 +70,7 @@ impl Renderer {
             _ => return None,
         };
         let linear = linear_key(f.view);
-        let key = (n as *const Node as usize, i, f.ink);
+        let key = (n as *const Node as usize, i, f.ink, f.raster_neutral_marks(n));
         let stamp = self.stamp;
         let interacting = f.opts.interacting;
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
@@ -200,7 +200,7 @@ impl Renderer {
                     let mut a: Vec<f32> = pm.data().iter().map(|p| if solid && p.a > 0 { 255.0 } else { p.a as f32 }).collect();
                     effects::pixel::dilate_plane(&mut a, wu, hu, grow / f.px / scale);
                     effects::pixel::blur_plane(&mut a, wu, hu, sigma);
-                    let [cr, cg, cb] = f.ink.rgb(&color);
+                    let [cr, cg, cb] = effect_rgb(f, color);
                     let tint = |v: f32, ch: f32| (v * ch).round().clamp(0.0, 255.0) as u8;
                     for (px, av) in pm.data_mut().iter_mut().zip(&a) {
                         let al = (av * opacity).clamp(0.0, 255.0);
@@ -265,7 +265,7 @@ impl Renderer {
         };
         let filter = match darkness {
             Some(_) => shade_filter(blur),
-            None => shadow_filter(0.0, 0.0, blur, pcolor(f.ink, &color)),
+            None => shadow_filter(0.0, 0.0, blur, effect_paint(f, color)),
         };
         // The offset moves the content rather than the filter: vello_cpu drops layer content
         // that lies entirely outside the viewport before filtering.
@@ -295,7 +295,7 @@ impl Renderer {
         &mut self,
         f: &Frame,
         n: &Node,
-        key: (usize, usize, Ink),
+        key: crate::frame::RasterKey,
         fx: &RasterFx,
         reach: Rect,
         owner: Option<&Arc<Node>>,
@@ -307,8 +307,8 @@ impl Renderer {
             _ => (0.0, 0.0, false),
         };
         let (linear, stamp, size) = (linear_key(f.view), self.stamp, reach.size());
-        let fits = |k: &(usize, usize, Ink), e: &ShadowEntry| {
-            (k.1, k.2) == (key.1, key.2)
+        let fits = |k: &crate::frame::RasterKey, e: &ShadowEntry| {
+            (k.1, k.2, k.3) == (key.1, key.2, key.3)
                 && e.stamp < stamp
                 && e.linear == linear
                 && e.view.is_none()
@@ -1053,7 +1053,7 @@ impl Renderer {
         let pixels = matches!(content.node.kind, NodeKind::Image(_));
         for fx in rfx {
             let RasterFx::InnerGlow { mode, opacity, blur, color, center } = fx else { continue };
-            let filter = shadow_filter(0.0, 0.0, *blur, pcolor(f.ink, color));
+            let filter = shadow_filter(0.0, 0.0, *blur, effect_paint(f, *color));
             if pixels {
                 self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |r, c, fr, comp| {
                     if let Some((m, o)) = comp {
@@ -1288,6 +1288,11 @@ mod tests {
             mt: false,
             exact_pans: true,
             patch: None,
+            neutral_editor_marks: false,
+            editor_marks: None,
+            unseparated: None,
+            blended_guides: None,
+            blending_editor_marks: false,
             doc: &doc,
             symbols: &symbols,
             view: Affine::IDENTITY,
@@ -1295,7 +1300,7 @@ mod tests {
             px: 1.0,
             opts: &opts,
             hidden_inputs: Frame::hidden_inputs(&opts),
-            ink: Ink::Display,
+            ink: crate::Ink::Display,
             output: Affine::IDENTITY,
             plates: None,
         };

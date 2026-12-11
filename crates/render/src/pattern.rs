@@ -37,7 +37,7 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// What a tile is kept under: the pattern's name, the bits of its raster scale
 /// ([`raster_scale`]), ink plane, and the undecoded-image mark, image smoothing and Low-quality 3D
 /// ([`RenderOptions::three_d_draft`]) settings.
-type TileKey = (String, u64, Ink, (bool, bool, bool));
+type TileKey = (String, u64, Ink, (bool, bool, bool), Option<u64>, bool);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -103,6 +103,7 @@ struct TileEntry {
     /// tile ([`draft_can_change`]). A tile drawn at stored quality that it cannot change is shown in
     /// draft frames too.
     draft_sensitive: bool,
+    editor_marks: bool,
 }
 
 struct PatternCache {
@@ -250,16 +251,26 @@ pub(crate) fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
 
 /// Rasterize `region` (pattern space) of the infinite tiling into a `w`×`h` pixmap, colours as
 /// `ink` paints them.
-fn rasterize(
-    r: &mut Renderer,
-    doc: &Document,
-    def: &PatternDef,
-    region: Rect,
-    size: (u16, u16),
+fn rasterize(r: &mut Renderer, f: &Frame, def: &PatternDef, region: Rect, size: (u16, u16), images: (bool, bool, bool)) -> (Pixmap, bool, bool) {
+    let marks = std::cell::Cell::new(false);
+    let tile = TileDraw {
+        ink: f.ink,
+        plates: f.plates,
+        unseparated: f.unseparated,
+        neutral_marks: f.neutral_editor_marks,
+        editor_marks: f.plates.and_then(crate::proof::PlateLut::separation_proof).map(|_| &marks),
+    };
+    let (image, left_out) = rasterize_as(r, f.doc, def, (region, size, true), tile, images, |r, ctx| r.finish(ctx, r.raster));
+    (image, left_out, marks.get())
+}
+
+#[derive(Default)]
+struct TileDraw<'a> {
     ink: Ink,
-    images: (bool, bool, bool),
-) -> (Pixmap, bool) {
-    rasterize_as(r, doc, def, (region, size, true), ink, images, |r, ctx| r.finish(ctx, r.raster))
+    plates: Option<&'a crate::proof::PlateLut>,
+    unseparated: Option<&'a Document>,
+    neutral_marks: bool,
+    editor_marks: Option<&'a std::cell::Cell<bool>>,
 }
 
 /// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
@@ -269,7 +280,7 @@ fn rasterize_as<T>(
     doc: &Document,
     def: &PatternDef,
     (region, size, exact_pans): (Rect, (u16, u16), bool),
-    ink: Ink,
+    tile: TileDraw<'_>,
     (mark_undecoded_images, smooth_images, three_d_draft): (bool, bool, bool),
     finish: impl FnOnce(&mut Renderer, &mut RenderContext) -> T,
 ) -> (T, bool) {
@@ -279,7 +290,15 @@ fn rasterize_as<T>(
     let mut ctx = crate::single_threaded_context(w, h);
     let view = Affine::scale_non_uniform(w as f64 / region.width().max(1e-9), h as f64 / region.height().max(1e-9))
         * Affine::translate(-region.origin().to_vec2());
-    let opts = RenderOptions { mark_undecoded_images, smooth_images, three_d_draft, ..Default::default() };
+    let proof = tile.plates.and_then(crate::proof::PlateLut::separation_proof);
+    let opts = RenderOptions {
+        mark_undecoded_images,
+        smooth_images,
+        three_d_draft,
+        proof: proof.cloned(),
+        skip_templates: proof.is_some(),
+        ..Default::default()
+    };
     r.draft_three_d(three_d_draft);
     r.image_left_out = Some(false);
     let pattern_images_left_out = images_left_out();
@@ -290,7 +309,8 @@ fn rasterize_as<T>(
     let px_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
     // A tile drawn for a proof that preserves the colors' numbers shows its images through that
     // proof too.
-    let plates = crate::proof::ink_plate_lut(ink, doc);
+    let kept_lut = tile.plates.is_none().then(|| crate::proof::ink_plate_lut(tile.ink, doc)).flatten();
+    let plates = tile.plates.or(kept_lut.as_deref());
     let hidden_inputs = Frame::hidden_inputs(&opts);
     for o in def.offsets_covering(region) {
         let v = view * def.instance_xf(o);
@@ -298,6 +318,11 @@ fn rasterize_as<T>(
             mt: false,
             exact_pans,
             patch: None,
+            neutral_editor_marks: tile.neutral_marks,
+            editor_marks: tile.editor_marks,
+            unseparated: tile.unseparated,
+            blended_guides: None,
+            blending_editor_marks: false,
             doc,
             symbols: &symbols,
             view: v,
@@ -305,9 +330,9 @@ fn rasterize_as<T>(
             px: 1.0 / v.determinant().abs().sqrt().max(1e-12),
             opts: &opts,
             hidden_inputs,
-            ink,
+            ink: tile.ink,
             output: v,
-            plates: plates.as_deref(),
+            plates,
         };
         for a in &def.art {
             r.draw_arc(&mut ctx, &frame, a);
@@ -368,7 +393,17 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let (pw, ph) = def.period();
     let scale = raster_scale(s, (pw, ph));
     let params = (def.tile, def.tile_type, def.overlap);
-    let key_for = |draft: bool| (name.to_string(), scale.to_bits(), ink, (f.opts.mark_undecoded_images, f.opts.smooth_images, draft));
+    let plate_generation = f.plates.map(|plates| plates.generation);
+    let key_for = |draft: bool| {
+        (
+            name.to_string(),
+            scale.to_bits(),
+            ink,
+            (f.opts.mark_undecoded_images, f.opts.smooth_images, draft),
+            plate_generation,
+            f.neutral_editor_marks,
+        )
+    };
     let cms = vectorcraft_color::cms::active();
     let lookup = |key: &TileKey| {
         CACHE.with(|c| {
@@ -384,14 +419,20 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
                         && e.deps.as_ref().is_none_or(|d| d.current(doc))
                 })
-                .map(|e| (e.pixmap.clone(), e.sx, e.sy, e.failed, e.image_left_out, e.draft_sensitive))
+                .map(|e| (e.pixmap.clone(), e.sx, e.sy, e.failed, e.image_left_out, e.draft_sensitive, e.editor_marks))
         })
     };
     // A tile drawn at stored quality that Low-quality 3D cannot change is shown in draft frames too;
     // only the others are drawn and kept apart for them.
     let still = lookup(&key_for(false));
     let hit = if f.opts.three_d_draft && still.as_ref().is_none_or(|h| h.5) { lookup(&key_for(true)) } else { still.clone() };
-    let kept = |(pm, sx, sy, failed, image_left_out, _): (Arc<Pixmap>, f64, f64, u64, bool, bool)| {
+    let keep_marks = |editor_marks| {
+        if editor_marks && let Some(marks) = f.editor_marks {
+            marks.set(true);
+        }
+    };
+    let kept = |(pm, sx, sy, failed, image_left_out, _, editor_marks): (Arc<Pixmap>, f64, f64, u64, bool, bool, bool)| {
+        keep_marks(editor_marks);
         crate::paint::add_decode_failures(failed);
         if image_left_out {
             IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));
@@ -408,7 +449,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
             let before = crate::paint::decode_failures();
             let still_in_draft = STILL_IN_DRAFT.with(std::cell::Cell::get);
-            let Some((pm, image_left_out)) = with_tile_renderer(|r| rasterize(r, doc, def, Rect::new(0.0, 0.0, pw, ph), (w, h), ink, images)) else {
+            let Some((pm, image_left_out, editor_marks)) = with_tile_renderer(|r| rasterize(r, f, def, Rect::new(0.0, 0.0, pw, ph), (w, h), images))
+            else {
                 // Nested too deep to draw a tile: a draft shows the tile kept at stored quality.
                 let Some(still) = still else {
                     // The tiles around this grey are not kept for later drafts, which draw them
@@ -424,6 +466,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 set_tile_paint(ctx, pm, xf, (sx, sy), f.opts.smooth_images);
                 return true;
             };
+            keep_marks(editor_marks);
             let failed = crate::paint::decode_failures() - before;
             if image_left_out {
                 IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));
@@ -452,6 +495,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     failed,
                     image_left_out,
                     draft_sensitive,
+                    editor_marks,
                 };
                 tiles.insert(key, entry, bytes, t);
             });
@@ -489,7 +533,8 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let side = w.max(h);
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
-    let (pixels, _) = with_tile_renderer(|r| rasterize_as(r, doc, def, (region, (px, px), true), Ink::Display, (false, true, false), P::finish))?;
+    let (pixels, _) =
+        with_tile_renderer(|r| rasterize_as(r, doc, def, (region, (px, px), true), TileDraw::default(), (false, true, false), P::finish))?;
     Some(Rendered { width: px as u32, height: px as u32, pixels })
 }
 
@@ -544,7 +589,7 @@ impl Renderer {
             bounds.apply_affine(f.view);
             ctx.set_transform(Affine::IDENTITY);
             ctx.set_stroke(vello_cpu::kurbo::Stroke::new(1.0).with_dashes(0.0, [4.0, 3.0]));
-            ctx.set_paint(f.ink.fixed([r, g, b, 255]));
+            ctx.set_paint(f.editor_paint([r, g, b, 255]));
             ctx.stroke_path(&bounds);
         }
         true

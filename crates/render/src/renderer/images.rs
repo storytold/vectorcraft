@@ -157,7 +157,7 @@ impl Renderer {
             if pending {
                 // Not decoded: a light box where the image will be, as a placed document's
                 // bitmap shows while it is made (`placed_document`).
-                ctx.set_paint(f.ink.fixed([128, 128, 128, 40]));
+                ctx.set_paint(f.editor_paint([128, 128, 128, 40]));
                 match area {
                     Some((bp, rule)) => {
                         ctx.set_transform(f.view);
@@ -256,7 +256,7 @@ impl Renderer {
         }
         let rect = Rect::new(0.0, 0.0, w, h);
         ctx.set_transform(f.view * im.xf);
-        ctx.set_paint(f.ink.fixed([128, 128, 128, 40]));
+        ctx.set_paint(f.editor_paint([128, 128, 128, 40]));
         ctx.fill_rect(&rect);
         let mut cross = rect.to_path(0.1);
         cross.move_to((0.0, 0.0));

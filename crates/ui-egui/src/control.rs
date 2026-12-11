@@ -1700,10 +1700,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     crate::menus::opt_index(p, "artboard")?,
                     crate::menus::opt_number(p, "scale")?,
                     crate::menus::opt_bool(p, "traceViews")?,
+                    crate::menus::opt_bool(p, "proofView")?,
                     crate::menus::opt_bool(p, "data")?,
                 ))
             })();
-            let (index, scale, trace_views, data) = match given {
+            let (index, scale, trace_views, proof_view, data) = match given {
                 Ok(given) => given,
                 Err(e) => return err(e),
             };
@@ -1719,6 +1720,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
             let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
             opts.trace_views = trace_views == Some(true);
+            if proof_view == Some(true) {
+                vectorcraft_render::proof::apply_active_view(&mut opts);
+            }
             let img = app.canvas.renderer.render_region_with(&doc, r, scale, &opts);
             let png = match img.to_png() {
                 Ok(png) => png,

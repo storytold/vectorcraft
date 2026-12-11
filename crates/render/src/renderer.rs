@@ -123,6 +123,8 @@ impl Renderer {
             outline_type_ids: Vec::new(),
             outline_type: false,
             proof_art: None,
+            proof_plates: None,
+            placed_proof_art: HashMap::new(),
             hairline: 1.0,
             stacks: None,
             stacked: None,
@@ -214,6 +216,8 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let adjusted = proof::document_separations(doc, opts);
+        let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
@@ -234,6 +238,7 @@ impl Renderer {
         self.check_plugins(doc);
         // The document's own symbols: proofing rewrites the colors and blend modes of their art.
         self.check_symbols(doc);
+        let unseparated = opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()).then_some(doc);
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;
@@ -257,10 +262,18 @@ impl Renderer {
         };
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
-        let plates = proof::plate_lut(opts, doc);
+        let plates = proof::plate_lut_kept(opts, doc, self.proof_plates.as_ref());
+        self.proof_plates.clone_from(&plates);
         let hidden_inputs = Frame::hidden_inputs(opts);
+        let editor_marks = std::cell::Cell::new(false);
+        let blended_guides = std::cell::RefCell::new(Vec::new());
         let frame = Frame {
             mt: threads > 0,
+            neutral_editor_marks: false,
+            editor_marks: (!inks && proof::colored_plate(opts).is_some()).then_some(&editor_marks),
+            blended_guides: (!inks && proof::colored_plate(opts).is_some()).then_some(&blended_guides),
+            blending_editor_marks: false,
+            unseparated,
             exact_pans: inks || exact_pans,
             patch,
             doc,
@@ -291,6 +304,7 @@ impl Renderer {
             self.stats.micros = now().saturating_sub(start);
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
+        let initial_budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
         let mut pixels = if inks || self.blends_in_cmyk(doc, opts) {
             // Blending in CMYK: one frame per ink plane, then their inks shown on screen (through a
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
@@ -332,11 +346,40 @@ impl Renderer {
         } else {
             self.draw_frame(&frame, w, h)
         };
-        self.end_frame();
         let bytes = pixels.bytes_mut();
         if !inks && !bytes.is_empty() {
-            proof::post(bytes, opts);
+            let reference = editor_marks.get().then(|| {
+                // White editor marks occlude ink without adding coverage. The display
+                // pixels retain the original paint, alpha, and stacking order.
+                let stats = self.stats;
+                let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = initial_budgets;
+                let reference = Frame { neutral_editor_marks: true, editor_marks: None, ..frame };
+                let drawn = self.draw_frame::<Vec<u8>>(&reference, w, h);
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
+                self.stats = stats;
+                drawn
+            });
+            let guides = blended_guides.take();
+            let blended = (!guides.is_empty()).then(|| {
+                let mut mask = single_threaded_context(w, h);
+                mask.set_aliasing_threshold(opts.anti_alias.threshold());
+                mask.set_paint(peniko::Color::WHITE);
+                for guide in guides {
+                    mask.set_transform(Affine::scale(f64::from(cell.max(1))) * guide.output_from_view);
+                    mask.set_stroke(guide.stroke);
+                    mask.stroke_path(&guide.path);
+                }
+                self.finish(&mut mask, self.raster)
+            });
+            proof::post(bytes, opts, doc, reference.as_deref(), blended.as_ref());
+            if frame.editor_marks.is_some()
+                && let Some(bg) = opts.background
+            {
+                over_background(bytes, frame.ink.fixed8(screen_under_art(&frame, bg)));
+            }
         }
+        self.end_frame();
         self.stats.symbol_art = symbols.art_measured();
         self.stats.micros = now().saturating_sub(start);
         Rendered { width: w as u32, height: h as u32, pixels }
@@ -396,6 +439,7 @@ impl Renderer {
     /// End a frame: drop cache entries not used for a few frames (every render, thumbnails too,
     /// so the nodes they hold go with them).
     fn end_frame(&mut self) {
+        self.placed_proof_art.retain(|_, entry| entry.stamp == self.stamp);
         let g = self.stamp;
         self.sweep_node_geometry();
         if self.strokes.len() > 1024 {
@@ -491,7 +535,10 @@ impl Renderer {
             self.contexts.remove(0);
         }
         let Some(mut pixels) = pixels else { return P::from_bytes(Vec::new()) };
-        if let Some(bg) = opts.background {
+        if let Some(bg) = opts.background
+            && f.editor_marks.is_none()
+            && !f.neutral_editor_marks
+        {
             over_background(pixels.bytes_mut(), f.ink.fixed8(screen_under_art(f, bg)));
         }
         pixels
@@ -644,6 +691,11 @@ impl Renderer {
             mt: false,
             exact_pans: true,
             patch: None,
+            neutral_editor_marks: false,
+            editor_marks: None,
+            unseparated: None,
+            blended_guides: None,
+            blending_editor_marks: false,
             doc,
             symbols: &symbols,
             view,

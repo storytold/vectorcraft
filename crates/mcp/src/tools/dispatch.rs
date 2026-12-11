@@ -455,6 +455,10 @@ fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
         Some(v) => v.as_u64().ok_or("`artboard` must be a 0-based artboard index")?,
     };
     let trace_views = trace_views(a)?;
+    let proof_view = match a.get("proofView") {
+        None => false,
+        Some(value) => value.as_bool().ok_or("`proofView` must be a boolean")?,
+    };
     let doc = b.call("document.inspect", json!({"depth":0}))?;
     let board =
         doc.get("artboards").and_then(Value::as_array).and_then(|v| v.get(usize::try_from(index).ok()?)).ok_or(format!("no artboard {index}"))?;
@@ -472,6 +476,9 @@ fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     let mut p = json!({"scale":scale, "artboard": index});
     if trace_views {
         p["traceViews"] = json!(true);
+    }
+    if proof_view {
+        p["proofView"] = json!(true);
     }
     let r = b.call("ui.render", p)?;
     let encoded = r.get("pngBase64").and_then(Value::as_str).ok_or("renderer returned no image")?;

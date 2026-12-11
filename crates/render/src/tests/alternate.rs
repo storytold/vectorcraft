@@ -29,6 +29,14 @@ fn highlight_substituted_fonts_follows_the_preference_in_every_document() {
         let without = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &off);
         assert!(pinkish(&with.pixels) > 50, "stored {stored}: the preference on highlights the text");
         assert_eq!(pinkish(&without.pixels), 0, "stored {stored}: the preference off leaves no highlight");
+
+        let proof = proof::ProofSetup { separations: Some(vec!["Cyan".to_owned()]), ..Default::default() };
+        let gray = RenderOptions { proof: Some(proof), ..on.clone() };
+        let colored = RenderOptions { color_single_plate: true, ..gray.clone() };
+        let gray_frame = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &gray);
+        let colored_frame = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &colored);
+        assert!(pinkish(&gray_frame.pixels) > 50);
+        assert!(pinkish(&colored_frame.pixels) > 50, "showing Cyan in color preserves the highlight");
     }
 }
 

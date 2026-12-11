@@ -730,6 +730,15 @@ fn forget_unread(p: &PlacedDocument) {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PlacedProof {
+    pub(crate) stamp: u64,
+    art: Option<crate::proof::Prepared>,
+    plates: Option<Arc<crate::proof::PlateLut>>,
+    doc: Option<Arc<vectorcraft_doc::Document>>,
+    source: Option<Arc<vectorcraft_doc::Document>>,
+}
+
 impl Renderer {
     /// Draw placed document `p` in frame `f`: from a cached bitmap on screen, else exactly; in
     /// Outline mode without Document Setup → Show Images in Outline Mode, its box crossed from
@@ -774,13 +783,45 @@ impl Renderer {
         // The art in its own coordinates, with its own resources (its composite fonts included, and
         // none of the host document's).
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&e.doc.composite_fonts);
-        let symbols = e.doc.symbol_boxes().quick();
+        let mut proof_doc = None;
+        let mut source = None;
+        let mut child_plates = None;
+        if f.opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()) {
+            let kept = self.placed_proof_art.entry(p.key.clone()).or_default();
+            kept.stamp = self.stamp;
+            if kept.source.as_ref().is_none_or(|doc| !Arc::ptr_eq(&doc.layers[0], &e.art)) {
+                let mut doc = (*e.doc).clone();
+                doc.layers.push(e.art.clone());
+                kept.source = Some(Arc::new(doc));
+            }
+            source = kept.source.clone();
+            if let Some(original) = source.as_deref() {
+                let prepared = crate::proof::prepare(original, f.opts, &mut kept.art).into_owned();
+                proof_doc = Some(kept.doc.insert(Arc::new(prepared)).clone());
+            }
+            child_plates = crate::proof::plate_lut_kept(f.opts, &e.doc, kept.plates.as_ref());
+            kept.plates.clone_from(&child_plates);
+        }
+        let doc = proof_doc.as_deref().unwrap_or(&e.doc);
+        let art = proof_doc.as_ref().map_or(&e.art, |d| &d.layers[0]);
+        let symbols = doc.symbol_boxes().quick();
         let visible = m.inverse().transform_rect_bbox(f.visible);
-        let inner = Frame { exact_pans: true, doc: &e.doc, symbols: &symbols, view: f.view * m, visible, px: f.px / k, output: f.output * m, ..*f };
+        let inner = Frame {
+            exact_pans: true,
+            doc,
+            symbols: &symbols,
+            view: f.view * m,
+            visible,
+            px: f.px / k,
+            output: f.output * m,
+            plates: child_plates.as_deref().or(f.plates),
+            unseparated: source.as_deref(),
+            ..*f
+        };
         let _inside = Inside::enter();
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
-        self.draw_arc(ctx, &inner, &e.art);
+        self.draw_arc(ctx, &inner, art);
         self.host_outline_images = host;
     }
 

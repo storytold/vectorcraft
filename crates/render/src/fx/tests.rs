@@ -2752,7 +2752,7 @@ fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
         for image in &images {
             assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image)), "a stationary frame keeps both source rasters");
         }
-        let e = r.pixel_fx.iter_mut().find(|((_, _, ink), _)| *ink == plane).unwrap().1;
+        let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == plane).unwrap().1;
         let (crop, copy, rel) = e.shown.take().unwrap();
         e.image = copy;
         e.k = 1.0;
@@ -3621,6 +3621,33 @@ fn outline_images_filters_the_whole_object_raster_again_after_a_pan() {
     assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "Show Images in Outline Mode filters the content again");
     assert!(pixels != unchanged, "Show Images in Outline Mode changes the image through the effect");
     assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "Show Images in Outline Mode draws as a new renderer does");
+}
+
+#[test]
+fn separations_preview_reuses_effects_beside_editing_guides() {
+    use vectorcraft_doc::NodeKind;
+
+    let mut d =
+        doc_with(Rect::new(15.0, 15.0, 50.0, 50.0), Color::cmyk(1.0, 0.0, 0.0, 0.0), vec![("blur.radial", json!({"amount": 1, "quality": "draft"}))]);
+    let mut guide = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(6.5, 5.5, 60.5, 55.5)), Appearance::default());
+    if let NodeKind::Path { guide: flag, .. } = &mut guide.kind {
+        *flag = true;
+    }
+    d.insert(Some(d.layers[0].id), 1, guide).unwrap();
+    let proof = crate::proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let opts = RenderOptions {
+        background: Some([255; 4]),
+        guide: ([235, 0, 35], false),
+        proof: Some(proof),
+        color_single_plate: true,
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new();
+    let first = renderer.render(&d, 80, 70, Affine::IDENTITY, &opts);
+    let effect = renderer.pixel_fx.values().next().unwrap().image.clone();
+    let second = renderer.render(&d, 80, 70, Affine::IDENTITY, &opts);
+    assert_eq!(second.pixels, first.pixels);
+    assert!(renderer.pixel_fx.values().any(|entry| Arc::ptr_eq(&entry.image, &effect)));
 }
 
 /// A new guide color or style, or turning the Layer Options' screen look on or off, filters the

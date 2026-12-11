@@ -52,6 +52,15 @@ fn colr_layers_draw_their_colours_not_the_fill() {
 }
 
 #[test]
+fn separations_preview_converts_colr_palette_colors() {
+    let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), color_single_plate: true, ..Default::default() };
+    let img = render(true, COLOUR_CHAR, 0.0, opts);
+    assert!(ink(&img, |p| p[0].saturating_sub(p[1]) > 40 && p[0].saturating_sub(p[2]) > 40).is_none(), "original red is absent on Cyan");
+    assert!(ink(&img, |p| p[1].saturating_sub(p[0]) > 30 && p[2].saturating_sub(p[0]) > 30).is_some(), "the glyph contains Cyan coverage");
+}
+
+#[test]
 fn the_foreground_layer_takes_the_fill() {
     let img = render(false, COLOUR_CHAR, 0.0, RenderOptions::default());
     assert!(ink(&img, magenta).is_some(), "the `I` layer is in the foreground colour");

@@ -59,6 +59,8 @@ impl Renderer {
     /// no layer open around it, else it is drawn isolated), from transparency when it is (so
     /// non-isolated groups inside can copy their backdrop).
     pub(crate) fn group(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, draw: &mut Content) {
+        let frame = Frame { blending_editor_marks: f.blending_editor_marks || c.blend != Blend::Normal, ..*f };
+        let f = &frame;
         if c.blends
             && !c.isolated
             && c.opacity >= 1.0

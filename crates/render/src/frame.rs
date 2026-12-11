@@ -33,6 +33,9 @@ pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHa
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
 /// stroke's place in it, width bits, tolerance level).
+/// Source node, effect slot, ink plane and whether its editor marks paint neutrally.
+pub(crate) type RasterKey = (usize, usize, Ink, bool);
+
 pub(crate) type StrokeKey = (usize, usize, u64, i32);
 
 /// What the [`StrokeKey`] of the latest outline of an object's stroke is found under once the
@@ -227,6 +230,8 @@ pub(crate) struct Frame<'a> {
     /// Set the flag if the incomplete paint would need a full render.
     pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,
+    /// Original resources while drawing separated art. Opacity masks read these colors.
+    pub(crate) unseparated: Option<&'a Document>,
     /// `doc`'s symbol art boxes, which culling measures symbol instances by ([`SymbolBoxes::quick`]).
     pub(crate) symbols: &'a SymbolBoxes<'a>,
     pub(crate) view: Affine,
@@ -246,9 +251,43 @@ pub(crate) struct Frame<'a> {
     pub(crate) output: Affine,
     /// With Separations Preview, the tables placed images show the visible plates through.
     pub(crate) plates: Option<&'a crate::proof::PlateLut>,
+    /// Editor marks paint white in the ink coverage reference, retaining their opacity.
+    pub(crate) neutral_editor_marks: bool,
+    /// Set when an editor mark draws while tinting a solo plate.
+    pub(crate) editor_marks: Option<&'a std::cell::Cell<bool>>,
+    /// The transform and stroke of a guide inside a non-normal blend group, in output pixels.
+    pub(crate) blended_guides: Option<&'a std::cell::RefCell<Vec<BlendedGuide>>>,
+    pub(crate) blending_editor_marks: bool,
+}
+
+pub(crate) struct BlendedGuide {
+    pub(crate) path: BezPath,
+    pub(crate) stroke: kurbo::Stroke,
+    pub(crate) output_from_view: Affine,
 }
 
 impl Frame<'_> {
+    /// A cached raster can carry editor marks without calling their paint routines again.
+    pub(crate) fn raster_neutral_marks(&self, node: &Node) -> bool {
+        if !(self.neutral_editor_marks || self.editor_marks.is_some_and(|marks| !marks.get())) {
+            return false;
+        }
+        let holds_marks = crate::proof::raster_can_hold_editor_marks(self, node);
+        if let Some(marks) = self.editor_marks {
+            marks.set(holds_marks);
+        }
+        self.neutral_editor_marks && holds_marks
+    }
+
+    pub(crate) fn editor_paint(&self, rgba: [u8; 4]) -> vello_cpu::peniko::Color {
+        if let Some(marks) = self.editor_marks
+            && rgba[..3] != [255; 3]
+        {
+            marks.set(true);
+        }
+        self.ink.fixed(if self.neutral_editor_marks { [255, 255, 255, rgba[3]] } else { rgba })
+    }
+
     /// Hash the hidden objects once for the options a frame draws with.
     pub(crate) fn hidden_inputs(opts: &RenderOptions) -> u64 {
         let mut hidden: Vec<_> = opts.hidden.iter().collect();

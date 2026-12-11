@@ -587,7 +587,188 @@ fn separations_preview_shows_an_rgb_images_process_inks() {
     let cyan_only = render(&separations(&["Cyan"]));
     let (c, r) = (cyan_only.pixel(5, 5), cyan_only.pixel(15, 5));
     assert!(c[0] < 128 && c[0] == c[1] && c[1] == c[2], "the cyan pixel shows its cyan ink as a grey, got {c:?}");
-    assert!(r[..3].iter().all(|v| *v >= 230), "red carries next to no cyan ink, got {r:?}");
+    assert!(r[0].min(r[1]).min(r[2]) >= 230, "red carries next to no cyan ink, got {r:?}");
+    let colored = render(&RenderOptions { color_single_plate: true, ..separations(&["Cyan"]) });
+    let cyan = colored.pixel(5, 5);
+    assert!(cyan[0] < cyan[1] && cyan[0] < cyan[2], "the cyan ink is visible in its color, got {cyan:?}");
+    assert!(near(cyan, colored.pixel(25, 5), 3), "the image and fill show the same cyan ink");
+    let after_switch = render(&RenderOptions { color_single_plate: true, ..separations(&["Cyan", "Previous document spot"]) });
+    assert_eq!(after_switch.pixels, colored.pixels, "a spot plate from another document does not prevent a solo preview");
+    let composite = separations(&["Cyan", "Magenta", "Yellow", "Black"]);
+    let before = render(&composite);
+    let after = render(&RenderOptions { color_single_plate: true, ..composite });
+    assert_eq!(before.pixels, after.pixels, "the setting affects solo plates only");
+}
+
+#[test]
+fn separations_preview_tints_only_the_composited_cyan_coverage() {
+    let mut doc = Document::new_with_mode(30.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = Some(doc.layers[0].id);
+    let base = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    doc.insert(layer, 0, base).unwrap();
+    let mut top = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(10.0, 0.0, 30.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    top.blend = vectorcraft_color::BlendMode::Difference;
+    doc.insert(layer, 1, top).unwrap();
+    let grey = separations(&["Cyan"]);
+    let colored = RenderOptions { color_single_plate: true, ..grey.clone() };
+    let draw = |opts: &RenderOptions| Renderer::new().render(&doc, 30, 20, Affine::IDENTITY, opts);
+    let mono = draw(&grey);
+    let tint = draw(&colored);
+    let paper = mono.pixel(15, 10);
+    assert!(paper[..3].iter().all(|channel| *channel >= 250), "Difference leaves paper in the cyan plate: {paper:?}");
+    assert!(near(tint.pixel(15, 10), paper, 2), "ink color preserves the composited paper: {:?}", tint.pixel(15, 10));
+    let cyan = tint.pixel(5, 10);
+    assert!(cyan[0] < cyan[1] && cyan[0] < cyan[2], "uncovered cyan still shows its ink color: {cyan:?}");
+}
+
+#[test]
+fn separations_preview_keeps_path_guides_in_the_guide_color() {
+    let mut doc = Document::new_with_mode(30.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = Some(doc.layers[0].id);
+    let mut guide = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(4.5, 4.5, 24.5, 15.5)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    doc.insert(layer, 0, guide).unwrap();
+    let art = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(17.0, 0.0, 30.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    doc.insert(layer, 1, art).unwrap();
+    let options = RenderOptions { artboards: true, color_single_plate: true, guide: ([255, 0, 0], false), ..separations(&["Cyan"]) };
+    let draw = |opts: &RenderOptions| Renderer::new().render(&doc, 30, 20, Affine::IDENTITY, opts);
+    let shown = draw(&options);
+    let red = shown.pixel(12, 4);
+    assert!(red[0] >= 250 && red[1] < 50 && red[2] < 50, "the path guide stays red in the sole cyan plate: {red:?}");
+    let covered = shown.pixel(21, 4);
+    assert_eq!(covered, shown.pixel(21, 10), "art above the guide still covers it");
+    assert!(covered[0] < covered[1] && covered[0] < covered[2], "the cyan object retains its ink color");
+    let hidden = RenderOptions { hide_guides: true, ..options };
+    assert_eq!(draw(&hidden).pixel(12, 4), [255; 4]);
+}
+
+#[test]
+fn separations_preview_keeps_layer_outlines_neutral() {
+    let mut doc = Document::new_with_mode(30.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let color_layer = doc.layers[0].id;
+    let mut outline_layer = Node::layer(doc.alloc_id(), "Outline", vectorcraft_doc::LayerColor::Preset(1));
+    let outline_id = outline_layer.id;
+    if let NodeKind::Layer { preview, .. } = &mut outline_layer.kind {
+        *preview = false;
+    }
+    doc.insert(None, 1, outline_layer).unwrap();
+    for (layer, bounds) in [(color_layer, Rect::new(16.0, 0.0, 30.0, 20.0)), (outline_id, Rect::new(4.5, 4.5, 10.5, 15.5))] {
+        let shape =
+            Node::path(doc.alloc_id(), shapes::rectangle(bounds), Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0));
+        doc.insert(Some(layer), 0, shape).unwrap();
+    }
+    let opts = RenderOptions { artboards: true, ..separations(&["Cyan"]) };
+    let mut renderer = Renderer::new();
+    let mono = renderer.render(&doc, 30, 20, Affine::IDENTITY, &opts);
+    let color = RenderOptions { color_single_plate: true, ..opts };
+    let tint = renderer.render(&doc, 30, 20, Affine::IDENTITY, &color);
+    assert!(mono.pixel(7, 4)[0] < 100);
+    assert_eq!(tint.pixel(7, 4), mono.pixel(7, 4));
+    assert_eq!(tint.pixel(7, 8), [255; 4]);
+    let cyan = tint.pixel(20, 8);
+    assert!(cyan[0] < cyan[1] && cyan[0] < cyan[2], "the preview layer still shows cyan: {cyan:?}");
+}
+
+#[test]
+fn separations_preview_shows_only_the_selected_ink_in_pattern_tiles() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = doc.layers[0].id;
+    let make = |id, rect, paint| Node::path(id, shapes::rectangle(rect), Appearance::basic(paint, Paint::None, 0.0));
+    let inks = [Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(1.0, 0.0, 0.0, 0.0)];
+    let art = inks
+        .into_iter()
+        .enumerate()
+        .map(|(i, ink)| {
+            let x = i as f64 * 10.0;
+            Arc::new(make(doc.alloc_id(), Rect::new(x, 0.0, x + 10.0, 20.0), Paint::solid(ink)))
+        })
+        .collect();
+    let mut pattern = PatternDef::new("Inks", art);
+    pattern.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    doc.patterns.push(pattern);
+    let fill = make(doc.alloc_id(), Rect::new(0.0, 0.0, 40.0, 20.0), pattern_paint("Inks"));
+    doc.insert(Some(layer), 0, fill).unwrap();
+    let opts = RenderOptions { artboards: true, color_single_plate: true, ..separations(&["Cyan"]) };
+    let mut renderer = Renderer::new();
+    for _ in 0..2 {
+        let shown = renderer.render(&doc, 40, 20, Affine::IDENTITY, &opts);
+        assert_eq!(shown.pixel(5, 10), [255; 4], "a black-only tile makes no mark on Cyan");
+        let [r, g, b, _] = shown.pixel(15, 10);
+        assert!(r < g && r < b, "a cyan tile shows in cyan: {r}, {g}, {b}");
+        assert_eq!(shown.pixel(25, 10), [255; 4], "the repeated tile uses the same plates");
+    }
+}
+
+#[test]
+fn separations_preview_keeps_the_nonwhite_background() {
+    let doc = Document::new(30.0, 20.0);
+    let background = [185, 190, 195, 255];
+    let opts = RenderOptions { background: Some(background), color_single_plate: true, ..separations(&["Cyan"]) };
+    let mut renderer = Renderer::new();
+    assert_eq!(renderer.render(&doc, 30, 20, Affine::IDENTITY, &opts).pixel(7, 4), background);
+}
+
+#[test]
+fn separations_preview_keeps_a_pattern_opacity_masks_luminance() {
+    use vectorcraft_doc::OpacityMask;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = doc.layers[0].id;
+    let rect = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let pattern_ink =
+        Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0));
+    doc.patterns.push(PatternDef::new("Mask", vec![Arc::new(pattern_ink)]));
+    let mask = Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::basic(pattern_paint("Mask"), Paint::None, 0.0));
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let mut fill = Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::basic(cyan, Paint::None, 0.0));
+    fill.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    doc.insert(Some(layer), 0, fill).unwrap();
+    let mut renderer = Renderer::new();
+    let normal = RenderOptions::default();
+    let proof = RenderOptions { color_single_plate: true, ..separations(&["Cyan"]) };
+    let baseline = renderer.render(&doc, 40, 20, Affine::IDENTITY, &normal).pixel(10, 10)[3];
+    let separated = renderer.render(&doc, 40, 20, Affine::IDENTITY, &proof).pixel(10, 10)[3];
+    assert!(baseline < 128, "the black pattern should mask most of the fill: {baseline}");
+    assert!(baseline.abs_diff(separated) <= 1, "the selected plate changed mask coverage: {baseline} vs {separated}");
+}
+
+#[test]
+fn separations_preview_keeps_a_multiply_groups_black_guide_visible() {
+    let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = doc.layers[0].id;
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let ink = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(cyan, Paint::None, 0.0));
+    doc.insert(Some(layer), 0, ink).unwrap();
+    let mut guide = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(5.5, 4.5, 23.5, 15.5)), Appearance::default());
+    if let NodeKind::Path { guide: flag, .. } = &mut guide.kind {
+        *flag = true;
+    }
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(guide)]);
+    group.blend = vectorcraft_color::BlendMode::Multiply;
+    doc.insert(Some(layer), 1, group).unwrap();
+    let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+    let preview = Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, &opts);
+    let [r, g, b, _] = preview.pixel(12, 4);
+    assert!(r < 30 && g < 30 && b < 30, "the guide remains black: {r}, {g}, {b}");
+    let [r, g, b, _] = preview.pixel(12, 8);
+    assert!(g > r + 20 && b > r + 20, "adjacent artwork still shows Cyan: {r}, {g}, {b}");
 }
 
 /// A CMYK image shows its own inks on the plates, not inks separated again from its display

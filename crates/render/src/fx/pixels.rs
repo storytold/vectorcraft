@@ -69,9 +69,9 @@ impl Renderer {
 
     /// Records fractional reuse and lower-resolution whole-object rebuilds per cached content
     /// and ink plane during paired passes of a frame that is not exact.
-    fn note_ink_pan_reuse(&mut self, f: &Frame, key: Option<(usize, usize, Ink)>, fractional: bool, rebuilt: bool) {
+    fn note_ink_pan_reuse(&mut self, f: &Frame, key: Option<crate::frame::RasterKey>, fractional: bool, rebuilt: bool) {
         let Some(seen) = self.ink_pan_reuse.as_mut().filter(|_| !f.exact_pans && (fractional || rebuilt)) else { return };
-        let Some((node, slot, ink)) = key else { return };
+        let Some((node, slot, ink, _)) = key else { return };
         let plane = match ink.base() {
             Ink::Cmy => 0,
             Ink::K => 1,
@@ -155,7 +155,7 @@ impl Renderer {
         let line = 72.0 / ppi;
         let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line).map(|d| m + d / f.px));
         let linear = linear_key(f.view);
-        let key = content.cache.map(|slot| (content.node as *const Node as usize, slot, f.ink));
+        let key = content.cache.map(|slot| (content.node as *const Node as usize, slot, f.ink, f.raster_neutral_marks(content.node)));
         // Made again at this zoom and rotation (after a pan), a raster cropped to the view covers a
         // margin around the view too, so that later pans within the margin draw it.
         let again = key.and_then(|key| self.pixel_fx.get(&key)).is_some_and(|e| e.linear == linear && e.valid.is_none())
@@ -473,7 +473,7 @@ impl Renderer {
 
     /// Keep `entry` for `key` and trim the cache, deferring trimming for a whole raster at a lower
     /// resolution until [`Self::draw_kept`] draws it.
-    fn keep_pixel_content(&mut self, key: (usize, usize, Ink), entry: PixelEntry) {
+    fn keep_pixel_content(&mut self, key: crate::frame::RasterKey, entry: PixelEntry) {
         let low = entry.pan.is_some();
         self.pixel_fx.insert(key, entry);
         if !low {
@@ -496,7 +496,7 @@ impl Renderer {
         &mut self,
         ctx: &mut RenderContext,
         f: &Frame,
-        key: Option<(usize, usize, Ink)>,
+        key: Option<crate::frame::RasterKey>,
         screen: Rect,
         (image, at, k): (std::sync::Arc<vello_cpu::Pixmap>, (f64, f64), f64),
     ) {
@@ -583,7 +583,7 @@ impl Renderer {
         &mut self,
         f: &Frame,
         content: &Content,
-        key: (usize, usize, Ink),
+        key: crate::frame::RasterKey,
         chain: &[&RasterFx],
         channels: Channels,
         inputs: &Inputs,
@@ -595,8 +595,8 @@ impl Renderer {
         }
         let (linear, stamp, anchor) = (linear_key(f.view), self.stamp, content.reach.origin());
         let outline = feather_outline(chain, content, anchor);
-        let fits = |k: &(usize, usize, Ink), e: &PixelEntry| {
-            (k.1, k.2) == (key.1, key.2)
+        let fits = |k: &crate::frame::RasterKey, e: &PixelEntry| {
+            (k.1, k.2, k.3) == (key.1, key.2, key.3)
                 && e.stamp < stamp
                 && e.linear == linear
                 && match crop {
@@ -683,6 +683,9 @@ impl Renderer {
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;
         (o.hide_guides, o.guide, o.hide_templates, o.skip_templates, o.dim_templates).hash(&mut h);
+        if hashed.images || hashed.placed_documents || hashed.shows_definitions() {
+            f.plates.map(|plates| plates.generation).hash(&mut h);
+        }
         // Cached effects can include dashed strokes drawn as solid lines.
         f.opts.solid_dashes.hash(&mut h);
         f.hidden_inputs.hash(&mut h);
