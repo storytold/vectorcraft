@@ -1,8 +1,8 @@
-//! Eyedropper Options (double-click the Eyedropper tool): the raster sample size and the Picks Up /
-//! Applies trees of attributes. OK runs `eyedropper.setOptions` (the options live in the
-//! preferences).
+//! Eyedropper Options (double-click the Eyedropper tool): the raster sample size, whether to skip
+//! locked layers, and the Picks Up / Applies trees of attributes. OK runs `eyedropper.setOptions`
+//! to save the preferences.
 //!
-//! Fields: `sampleSize` (1, 3 or 5), `pickUp` and `apply` (`{appearance: {transparency, fill:
+//! Fields: `sampleSize` (1, 3 or 5), `ignoreLockedLayers`, `pickUp` and `apply` (`{appearance: {transparency, fill:
 //! {color, transparency, overprint}, stroke: {color, transparency, overprint, weight, cap, join,
 //! miter, dash}}, character, paragraph}`, each leaf a bool).
 
@@ -45,11 +45,12 @@ const TREE: &[(&str, &str, u8)] = &[
     ("/paragraph", "Paragraph Style", 0),
 ];
 
-/// The rows: the sample size (its option ids are the sizes as text) and the two trees.
+/// The rows: the raster sample size, whether to skip locked layers, and the two trees.
 fn params() -> Vec<Param> {
     let sizes = SAMPLE_SIZES.iter().map(|(n, label)| (n.to_string(), Label::from(tl!(label)))).collect();
     vec![
         Param::new("sampleSize", tl!("Raster Sample Size:"), ParamKind::choice(sizes, Some("1".into()))),
+        Param::new("ignoreLockedLayers", tl!("Ignore Locked Layers"), ParamKind::bool(false)),
         Param::custom("trees", "", trees).companions(["pickUp", "apply"]),
     ]
 }
@@ -155,8 +156,11 @@ mod tests {
         assert_eq!(state(&apply["appearance"]), None);
         set_of(&mut app, KIND, "apply", apply).unwrap();
         set_of(&mut app, KIND, "sampleSize", json!("5")).unwrap();
+        assert_eq!(field_of(&app, KIND, "ignoreLockedLayers"), json!(false));
+        set_of(&mut app, KIND, "ignoreLockedLayers", json!(true)).unwrap();
         try_confirm(&mut app, KIND).unwrap();
         let o = app.session.prefs.eyedropper;
+        assert!(o.ignore_locked_layers);
         assert_eq!(
             (o.sample_size, o.apply.appearance.stroke.dash, o.apply.appearance.fill.color, o.pick_up.appearance.stroke.dash),
             (5, false, true, true)

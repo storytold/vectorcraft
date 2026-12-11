@@ -1090,16 +1090,22 @@ fn the_gradient_and_mesh_commands_refuse_a_keep_model_given_as_text() {
 fn the_options_are_a_preference() {
     let mut s = Session::new();
     assert!(s.execute("eyedropper.setOptions", &json!({"sampleSize": 4})).is_err());
+    assert!(s.execute("eyedropper.setOptions", &json!({"ignoreLockedLayers": "true"})).is_err());
     assert!(s.execute("eyedropper.setOptions", &json!({"apply": {"character": 1}})).is_err());
-    s.execute("eyedropper.setOptions", &json!({"sampleSize": 3, "apply": {"paragraph": false}})).unwrap();
+    s.execute("eyedropper.setOptions", &json!({"sampleSize": 3, "ignoreLockedLayers": true, "apply": {"paragraph": false}})).unwrap();
     let got = s.execute("prefs.get", &json!({"key": "eyedropper"})).unwrap();
     assert_eq!((&got["sampleSize"], &got["apply"]["paragraph"], &got["pickUp"]["paragraph"]), (&json!(3), &json!(false), &json!(true)));
     s.execute("prefs.set", &json!({"key": "eyedropper", "value": {"pickUp": {"appearance": false}}})).unwrap();
     assert!(!s.prefs.eyedropper.pick_up.appearance.fill.color && s.prefs.eyedropper.sample_size == 3);
+    assert!(s.prefs.eyedropper.ignore_locked_layers);
     // Saved with the preferences; older preferences (no options) load the defaults.
     let back: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
     assert_eq!(back, s.prefs);
-    let mut old = Prefs::default().to_json();
+    let mut old = s.prefs.to_json();
+    old["eyedropper"].as_object_mut().unwrap().remove("ignoreLockedLayers");
+    let restored = serde_json::from_value::<Prefs>(old.clone()).unwrap();
+    assert!(!restored.eyedropper.ignore_locked_layers);
+    assert_eq!(restored.eyedropper.sample_size, 3);
     old.as_object_mut().unwrap().remove("eyedropper");
     assert_eq!(serde_json::from_value::<Prefs>(old).unwrap().eyedropper, EyedropperOptions::default());
     s.execute("prefs.reset", &json!({})).unwrap();

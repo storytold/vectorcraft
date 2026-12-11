@@ -1,5 +1,6 @@
 //! Visible art is readable by the Eyedropper without making it editable (#1251).
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
@@ -67,15 +68,75 @@ fn locked_objects_and_layers_are_sources_in_all_read_modes() {
     }
 }
 
+fn locked_reference(s: &mut Session, target: NodeId, nested: bool) -> NodeId {
+    let root = s.execute("layer.new", &json!({"name": "References", "top": true})).unwrap()["id"].clone();
+    let layer = if nested { s.execute("layer.newSublayer", &json!({"parent": root, "name": "Reference"})).unwrap()["id"].clone() } else { root };
+    let source = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": "#337744"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 7})).unwrap();
+    s.execute("layer.setProps", &json!({"id": layer, "locked": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    NodeId(source)
+}
+
+#[test]
+fn ignore_locked_layers_picks_the_unlocked_source_for_hover_and_click() {
+    let at = Point::new(40.0, 40.0);
+    for nested in [false, true] {
+        for mods in read_modes() {
+            let (mut s, below, target, _) = fixture();
+            let front = locked_reference(&mut s, target, nested);
+            s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+            assert_eq!(s.hover_object(at, mods, ViewInfo::default()), Some(front));
+            assert_sample(&mut s, front, target, mods);
+            s.execute("edit.undo", &json!({})).unwrap();
+
+            s.execute("eyedropper.setOptions", &json!({"ignoreLockedLayers": true})).unwrap();
+            assert_eq!(s.hover_object(at, mods, ViewInfo::default()), Some(below));
+            assert_sample(&mut s, below, target, mods);
+        }
+    }
+}
+
+#[test]
+fn a_gradient_stop_skips_a_locked_layer_and_stays_armed_on_a_miss() {
+    let (mut s, _, target, below) = fixture();
+    locked_reference(&mut s, target, true);
+    s.execute("eyedropper.setOptions", &json!({"ignoreLockedLayers": true})).unwrap();
+    s.execute("paint.editGradient", &json!({})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+    s.set_tool_option("stop", &json!("gradient"));
+    let at = PointerEvent::new(PointerKind::Down, 40.0, 40.0);
+    s.execute("layer.setProps", &json!({"id": below.0, "visible": false})).unwrap();
+    let before = json!(s.doc().unwrap().doc);
+    let history = s.doc().unwrap().history.undo.len();
+    assert_eq!(s.hover_object(at.pos, at.mods, ViewInfo::default()), None);
+    assert!(s.pointer(&at, ViewInfo::default()).unwrap().is_empty());
+    assert_eq!(s.tool_options()["stop"], "gradient");
+    assert_eq!(json!(s.doc().unwrap().doc), before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+
+    s.execute("layer.setProps", &json!({"id": below.0, "visible": true})).unwrap();
+    let requests = s.pointer(&at, ViewInfo::default()).unwrap();
+    assert!(matches!(requests.as_slice(), [UiRequest::SwitchTool(tool)] if tool == "gradient"));
+    let paint = s.doc().unwrap().doc.node(target).unwrap().appearance.fill_paint();
+    let vectorcraft_color::Paint::Gradient(g) = paint else { panic!("gradient retained") };
+    assert_eq!(g.gradient.stops[1].color.to_hex(), "#e23355");
+}
+
 #[test]
 fn isolation_allows_reading_surrounding_art_without_leaving_the_group() {
-    for mods in read_modes() {
-        let (mut s, source, target, _) = fixture();
-        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
-        s.execute("object.isolate", &json!({"id": group})).unwrap();
-        s.execute("select.set", &json!({"ids": [target]})).unwrap();
-        assert_sample(&mut s, source, target, mods);
-        assert_eq!(s.doc().unwrap().isolation, Some(group));
+    for ignore_locked_layers in [false, true] {
+        for mods in read_modes() {
+            let (mut s, source, target, _) = fixture();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            s.execute("object.isolate", &json!({"id": group})).unwrap();
+            s.execute("select.set", &json!({"ids": [target]})).unwrap();
+            s.execute("eyedropper.setOptions", &json!({"ignoreLockedLayers": ignore_locked_layers})).unwrap();
+            assert_sample(&mut s, source, target, mods);
+            assert_eq!(s.doc().unwrap().isolation, Some(group));
+        }
     }
 }
 

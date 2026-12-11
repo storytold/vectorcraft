@@ -40,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Eyedropper Options",
             [],
             None,
-            "{sampleSize?: 1|3|5 (pixels square averaged when sampling an image: point, 3×3, 5×5), pickUp?, apply?: {appearance?: {transparency?, fill?: {color?, transparency?, overprint?}, stroke?: {color?, transparency?, overprint?, weight?, cap?, join?, miter?, dash?}}, character?, paragraph?} (bools; a bool for a branch sets all of it)} Eyedropper Options, kept in the preferences: what appearance.copyFrom picks up from the clicked object and applies (only attributes in both trees are copied; every fill and stroke attribute copies the whole appearance stack); {} reads them → the options",
+            "{sampleSize?: 1|3|5 (pixels square averaged when sampling an image: point, 3×3, 5×5), ignoreLockedLayers?: bool (default false; skip locked layers when picking a source), pickUp?, apply?: {appearance?: {transparency?, fill?: {color?, transparency?, overprint?}, stroke?: {color?, transparency?, overprint?, weight?, cap?, join?, miter?, dash?}}, character?, paragraph?} (bools; a bool for a branch sets all of it)} Eyedropper Options, kept in the preferences: what appearance.copyFrom picks up from the clicked object and applies (only attributes in both trees are copied; every fill and stroke attribute copies the whole appearance stack); {} reads them → the options",
             always,
             eyedropper_options
         ),
@@ -538,24 +538,29 @@ impl EyedropperAttrs {
 pub struct EyedropperOptions {
     /// Pixels square averaged when sampling an image: 1 (point), 3 or 5.
     pub sample_size: u32,
+    /// Ignore locked layers and their contents when picking a source.
+    pub ignore_locked_layers: bool,
     pub pick_up: EyedropperAttrs,
     pub apply: EyedropperAttrs,
 }
 
 impl Default for EyedropperOptions {
     fn default() -> Self {
-        Self { sample_size: 1, pick_up: Default::default(), apply: Default::default() }
+        Self { sample_size: 1, ignore_locked_layers: false, pick_up: Default::default(), apply: Default::default() }
     }
 }
 
 impl EyedropperOptions {
-    /// These options with `sampleSize`, `pickUp` and `apply` from `p` applied: a tree given as an
-    /// object sets the flags it names, a bool sets every flag of its branch.
+    /// Merge the options from `p`. A tree given as an object sets the flags it names,
+    /// and a bool sets every flag of its branch.
     pub(crate) fn merged(&self, p: &Value) -> std::result::Result<Self, String> {
         let mut v = serde_json::to_value(self).map_err(|e| e.to_string())?;
         if let Some(n) = p.get("sampleSize").filter(|n| !n.is_null()) {
             let n = n.as_u64().filter(|n| matches!(n, 1 | 3 | 5)).ok_or("`sampleSize` must be 1, 3 or 5")?;
             v["sampleSize"] = json!(n);
+        }
+        if let Some(skip) = p.get("ignoreLockedLayers").filter(|v| !v.is_null()) {
+            v["ignoreLockedLayers"] = json!(skip.as_bool().ok_or("`ignoreLockedLayers` must be a bool")?);
         }
         for key in ["pickUp", "apply"] {
             if let Some(t) = p.get(key).filter(|t| !t.is_null()) {

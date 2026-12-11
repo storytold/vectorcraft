@@ -272,6 +272,8 @@ pub struct ToolContext<'a> {
     /// Eyedropper Options' raster sample size: the pixels square averaged when the Eyedropper
     /// samples an image (1, 3 or 5).
     pub raster_sample: u32,
+    /// Whether the active Eyedropper skips locked layers when picking a source.
+    pub eyedropper_ignore_locked_layers: bool,
     /// General → Use Preview Bounds: the bounding box measures visual bounds (strokes included).
     pub preview_bounds: bool,
     /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
@@ -504,6 +506,7 @@ impl ToolContext<'_> {
             area_type_interior: false,
             ignore_layer_preview: false,
             unfilled_interiors: false,
+            skip_locked_layers: false,
         }
     }
 

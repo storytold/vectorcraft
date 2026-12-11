@@ -159,7 +159,7 @@ impl Sampler<'_> {
 /// The Eyedropper's hit options: a click inside a fill or among characters samples it too,
 /// whatever Object and Type Object Selection by Path Only say.
 fn sample_options(cx: &ToolContext) -> HitOptions {
-    HitOptions { path_only: false, type_path_only: false, ..cx.hit_options() }
+    HitOptions { path_only: false, type_path_only: false, skip_locked_layers: cx.eyedropper_ignore_locked_layers, ..cx.hit_options() }
 }
 
 /// The visible object under `p`, using the Eyedropper's source selection rules.
@@ -494,7 +494,8 @@ fn art_color_at(s: &mut Sampler, levels: &mut [Option<Document>], art: impl Into
         renumber(scratch, &mut n);
         scratch.insert(Some(layer), usize::MAX, n).ok()?;
     }
-    let opts = HitOptions { scope: None, tol: 0.0, outline: false, ..s.opts };
+    // A scratch document holds the rendered contents of an eligible source, not reference layers.
+    let opts = HitOptions { scope: None, tol: 0.0, outline: false, skip_locked_layers: false, ..s.opts };
     color_under(s, scratch, deeper, p, opts).map(|(c, _)| c)
 }
 
@@ -532,8 +533,8 @@ fn image_color_at(s: &Sampler, n: &Node, p: Point) -> Option<Color> {
 }
 
 /// The selected, editable gradient mesh and its points that an Eyedropper click at `p` recolors
-/// ([`crate::meshedit::color_points`]): the topmost visible object within reach of `p` (locked art
-/// included, clipping applied) must be that mesh, and the points are its point within reach of
+/// ([`crate::meshedit::color_points`]): the topmost object the Eyedropper can read within reach of
+/// `p` must be that mesh, and the points are its point within reach of
 /// `p`, else the four points around its patch under `p`.
 fn selected_mesh_points(cx: &ToolContext, p: Point) -> Option<(NodeId, Vec<usize>)> {
     let tol = cx.tol(5.0);
@@ -1228,6 +1229,19 @@ mod tests {
         d.node_mut(id).unwrap().set_image_corners(q).unwrap();
         let left = PointerEvent::new(PointerKind::Down, 4.0, 5.0);
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &left)), "#0000ff");
+
+        // With a locked reference layer, an opt-in Shift sample reaches the artwork beneath its image.
+        d.node_mut(l).unwrap().locked = true;
+        let below = d.alloc_id();
+        d.insert(None, 0, Node::layer(below, "Art", vectorcraft_doc::LayerColor::Preset(0))).unwrap();
+        let red = solid_rect(&mut d, Rect::new(0.0, 0.0, 40.0, 30.0), Color::rgb(1.0, 0.0, 0.0));
+        d.insert(Some(below), 0, red).unwrap();
+        let mut c = crate::testutil::cx(&d, &s, &p);
+        let shift = left.with_mods(Mods { shift: true, ..Default::default() });
+        let mut tool = EyedropperTool::default();
+        assert_eq!(sampled_hex(&tool.pointer(&c, &shift)), "#0000ff");
+        c.eyedropper_ignore_locked_layers = true;
+        assert_eq!(sampled_hex(&tool.pointer(&c, &shift)), "#ff0000");
     }
 
     /// #2276: a CMYK image gives its ink amounts as they are, not the RGB its decoder shows.
