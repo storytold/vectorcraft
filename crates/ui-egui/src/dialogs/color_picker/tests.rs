@@ -495,6 +495,119 @@ fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
     }
 }
 
+/// The fill (or stroke) of the first selected object.
+fn paint_of(app: &VectorcraftApp, stroke: bool) -> Paint {
+    let (fill, line) = crate::panels::current_paints(app);
+    if stroke { line } else { fill }
+}
+
+fn set_cmd(stroke: bool) -> &'static str {
+    if stroke { "paint.setStroke" } else { "paint.setFill" }
+}
+
+/// [`app`] with global swatch "Ink" (a spot color with `spot`).
+fn app_with_ink(spot: bool) -> (VectorcraftApp, egui::Context) {
+    let (mut app, ctx) = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "global": true, "spot": spot})).unwrap();
+    (app, ctx)
+}
+
+/// OK with the color left as it opened keeps a fill's or stroke's global or spot swatch, its tint
+/// and the document's undo history, and the paint still follows its swatch.
+#[test]
+fn unchanged_picker_ok_keeps_the_swatch_link_and_tint() {
+    for (spot, stroke, tint) in [(false, false, 100), (false, true, 40), (true, false, 40), (true, true, 100)] {
+        let (mut app, ctx) = app_with_ink(spot);
+        app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": tint})).unwrap();
+        let (paint, before) = (paint_of(&app, stroke), undo_len(&app));
+        assert!(matches!(&paint, Paint::Solid { swatch: Some(n), .. } if n == "Ink"));
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, stroke), paint, "spot {spot} stroke {stroke} tint {tint}");
+        assert_eq!(undo_len(&app), before);
+        assert_eq!(app.ui.color_guide_spot.is_some(), spot, "the Color Guide's base is the spot color's tint");
+        app.run("swatch.edit", json!({"name": "Ink", "color": "#cc2200"})).unwrap();
+        assert_ne!(paint_of(&app, stroke).color(), paint.color(), "the paint follows its swatch");
+    }
+}
+
+/// OK with the color left as it opened keeps an unlinked paint's own color model: gray, and RGB in
+/// a CMYK document.
+#[test]
+fn unchanged_picker_ok_keeps_the_color_model() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        for color in [Color::gray(0.4), Color::rgb(1.0, 0.5, 0.0)] {
+            app.run(set_cmd(stroke), json!({"color": color_json(&color), "keepModel": true})).unwrap();
+            assert_eq!(paint_of(&app, stroke), Paint::solid(color));
+            let before = undo_len(&app);
+            app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+            frame(&mut app, &ctx);
+            ok(&mut app, &ctx);
+            assert_eq!(paint_of(&app, stroke), Paint::solid(color), "stroke {stroke}");
+            assert_eq!(undo_len(&app), before);
+        }
+    }
+}
+
+/// A color changed and then set back to the one the picker opened with is unchanged: OK rolls the
+/// preview back, and the swatch link of the fill, the stroke or the gradient stop stays.
+#[test]
+fn a_color_set_back_before_ok_keeps_the_swatch_link() {
+    let gradient = json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]}});
+    for (stroke, params) in [(false, json!({"swatch": "Ink"})), (true, json!({"swatch": "Ink"})), (false, gradient)] {
+        let (mut app, ctx) = app_with_ink(true);
+        app.run(set_cmd(stroke), params).unwrap();
+        let (paint, before) = (paint_of(&app, stroke), undo_len(&app));
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        set_hex(&mut app, &ctx, "#ff0000");
+        assert_ne!(paint_of(&app, stroke), paint, "the preview shows the new color");
+        set_hex(&mut app, &ctx, "#0066cc");
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, stroke), paint);
+        assert_eq!(undo_len(&app), before);
+        assert!(!app.session.in_interaction());
+    }
+}
+
+/// CMYK inks picked over an RGB fill are a change, also when they show the fill's own color.
+#[test]
+fn ok_writes_inks_that_show_the_color_it_opened_with() {
+    let (mut app, ctx) = app();
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let (id, start) = (id(&app), app.color_dialogs.pickers.last().unwrap().start);
+    let inks = PickedColor::cmyk(start, [0.0, 0.0, 0.0, 100.0]);
+    app.dialogs().unwrap().with(|h| h.get_mut_by_id::<ColorPickerDialog>(id).unwrap().set_color(inks));
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false).color(), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+}
+
+/// With several objects of different fills, OK on the color shown gives them all that paint, its
+/// swatch and tint included.
+#[test]
+fn unchanged_picker_ok_gives_a_mixed_selection_the_whole_paint() {
+    let (mut app, ctx) = app_with_ink(true);
+    let a = app.session.doc().unwrap().selection.objects[0];
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let paint = paint_of(&app, false);
+    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
+    let b = app.session.doc().unwrap().selection.objects[0];
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(paint_of(&app, false), paint, "the proxy shows the first object's fill");
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    ok(&mut app, &ctx);
+    let doc = &app.session.doc().unwrap().doc;
+    for id in [a, b] {
+        assert_eq!(doc.node(id).unwrap().appearance.paint_at(None, true), Some(&paint));
+    }
+}
+
 #[test]
 fn unchanged_gradient_picker_ok_leaves_gradient_unchanged() {
     let (mut app, ctx) = app();

@@ -779,6 +779,37 @@ impl Session {
         let (fill, stroke) = self.active().map_or((false, false), |st| st.proxy_mixed_with(self.appearance_item(), &self.fill_mesh_points()));
         (fill && !self.tool_paints(false), stroke && !self.tool_paints(true))
     }
+
+    /// Whether the fill proxy (the stroke proxy, with `stroke`) shows the paint of everything that a
+    /// fill (stroke) command naming no objects would paint: the selected objects' paints do not
+    /// differ ([`Session::proxy_mixed`]), no characters are selected with the Type tool, and each
+    /// selected type object has one paint, since the proxy shows its first run's.
+    pub fn proxy_shows_all(&self, stroke: bool) -> bool {
+        if self.tool_paints(stroke) {
+            return true;
+        }
+        let mixed = self.proxy_mixed();
+        if (if stroke { mixed.1 } else { mixed.0 }) || super::textedit::selected_range(self).is_some_and(|(_, a, b)| a != b) {
+            return false;
+        }
+        let Some(st) = self.active().filter(|st| st.selection.symbol_part.is_none()) else { return true };
+        // An active Appearance row stands for the rows equal to it, not for characters.
+        let first = st.selection.objects.first().and_then(|id| st.doc.node(*id));
+        if first.is_some_and(|n| n.appearance.item_of_kind(self.appearance_item(), !stroke).is_some()) {
+            return true;
+        }
+        let mut leaves = vec![];
+        for n in st.doc.nodes_in_order(st.selection.objects.iter().copied()) {
+            painted(n, true, stroke, &mut leaves);
+        }
+        leaves.iter().all(|n| match &n.kind {
+            NodeKind::Text(t) => {
+                let mut paints = t.runs.iter().map(|r| if stroke { &r.style.stroke } else { &r.style.fill });
+                paints.next().is_none_or(|first| paints.all(|p| same_in_proxy(first, p)))
+            }
+            _ => true,
+        })
+    }
 }
 
 fn proxies(s: &mut Session, _: &Value) -> Result<Value> {
