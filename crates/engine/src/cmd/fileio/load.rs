@@ -28,6 +28,13 @@ pub struct Loaded {
     /// A PDF, or a `.ai` or `.ait` that holds a PDF, read through the editor's own copy of its art
     /// that it carries (its layers), not from its PDF part alone.
     pub editing_data: bool,
+    /// A PDF, `.ai` or `.ait` that carries the editor's own copy of its art or a VectorCraft
+    /// document ([`super::carries_copy`]), whether it was read or not: its text follows `textAs`
+    /// only, not `textAsDefault`.
+    pub editor_copy: bool,
+    /// What a PDF's text became: `textAs`, or `textAsDefault` where it applies
+    /// ([`LoadOptions::text_as_for`]); other formats keep `textAs` as given.
+    pub text_as: vectorcraft_pdf::TextAs,
     /// Whether the native source declared a PDF; other formats carry no native save preference.
     pub native_pdf_compatible: Option<bool>,
     /// A native EPS was explicitly saved with an editing copy for other applications.
@@ -450,6 +457,8 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut converted = false;
     let mut preview_only = false;
     let mut editing_data = false;
+    let mut editor_copy = false;
+    let mut text_as = opts.text_as;
     let mut native_pdf_compatible = None;
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
@@ -490,6 +499,19 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             // The file is read and checked once, for the document it carries, its pages, the
             // editor's copy and its File Info.
             let opened = vectorcraft_pdf::open_pdf(bytes, opts.password.as_deref());
+            editor_copy = opened.as_ref().is_ok_and(super::carries_copy);
+            let recovery_opts = opts;
+            // Without `textAs`, `textAsDefault` decides the text of a PDF that carries neither an
+            // editor's copy of its art nor a VectorCraft document ([`LoadOptions::text_as_for`]).
+            let with_default;
+            let opts = match opts.text_as_for(format.id, editor_copy) {
+                t if t != opts.text_as => {
+                    with_default = LoadOptions { text_as: t, ..opts.clone() };
+                    &with_default
+                }
+                _ => opts,
+            };
+            text_as = opts.text_as;
             // Restore the preserved document when opening all pages at their original size.
             let editing = (opts.pages.is_none() && opts.native && !opts.explicit_crop_box)
                 .then(|| opened.as_ref().ok().and_then(|o| o.editing()))
@@ -547,7 +569,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         let (doc, warnings, read) = match alone {
                             Some((doc, warnings)) => (doc, warnings, true),
                             None => {
-                                let layers = layers.or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())));
+                                let layers = layers
+                                    .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
+                                    .map(|layers| layers.with_bounding_source(r.bounding_source));
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)
                             }
                         };
@@ -565,7 +589,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         .inspect(|_| editing_data = true),
                     // A PDF part that can't be read (a stream the import refuses): the editing copy
                     // alone where it reads, else the error.
-                    Err(e) => without_pdf_part(bytes, opts, e).inspect(|_| editing_data = true),
+                    Err(e) => without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
+                        editing_data = true;
+                        editor_copy = true;
+                        text_as = recovery_opts.text_as;
+                    }),
                 }
             })?;
             // The File Info of a file read from its pages or its editing copy.
@@ -696,7 +724,19 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
-    Ok(Loaded { doc, format, warnings, restored, converted, preview_only, editing_data, native_pdf_compatible, native_editable_eps })
+    Ok(Loaded {
+        doc,
+        format,
+        warnings,
+        restored,
+        converted,
+        preview_only,
+        editing_data,
+        editor_copy,
+        text_as,
+        native_pdf_compatible,
+        native_editable_eps,
+    })
 }
 
 /// Import SVG text, reading the files its images link to (relative links from `folder`, the SVG's
@@ -841,6 +881,8 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         converted: false,
         preview_only: false,
         editing_data: false,
+        editor_copy: false,
+        text_as: opts.text_as,
         native_pdf_compatible: None,
         native_editable_eps: false,
     })
@@ -1014,6 +1056,8 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         converted: false,
         preview_only: false,
         editing_data: false,
+        editor_copy: false,
+        text_as: opts.text_as,
         native_pdf_compatible: None,
         native_editable_eps: false,
     })
@@ -1059,8 +1103,9 @@ fn open_loaded(
     as_template: bool,
     policy_changed: bool,
 ) -> Result<Value> {
-    let Loaded { mut doc, format, warnings, restored, converted, native_pdf_compatible, native_editable_eps, .. } =
-        loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let Loaded {
+        mut doc, format, warnings, restored, converted, native_pdf_compatible, native_editable_eps, editing_data, editor_copy, text_as, ..
+    } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
     // fallbacks must ask before overwriting the richer source they could not fully read. Every
     // warning of a `.cdr` drawing or a `.cmx` file names content the import left out or changed.
@@ -1122,6 +1167,10 @@ fn open_loaded(
     st.imported_from = source_path;
     st.import_losses = losses;
     st.links_from = read_from;
+    st.opened_text_as = text_as;
+    // Pages opened as links show the file's own text, and a PDF part that can't be read may leave
+    // the editor's copy alone.
+    st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy && !opts.link_pages;
     let opened = &s.documents()[index];
     let (title, file_info_title, uid) = (opened.title(), opened.doc.info_title().to_string(), opened.uid);
     s.note_plugin_event(vectorcraft_plugins::Event::DocumentOpened, uid);
@@ -1269,7 +1318,9 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// PNG keeps its gray or RGB samples at 8 or 16 bits, and the gray or RGB ICC profile they are in;
 /// other samples become 8-bit RGBA. A PSD/PSB composite's stored image keeps its imported
 /// clipping path ([`image_clip`]), and a PNG or TIFF that keeps such a path (as Unembed writes
-/// it) is read with that path. A `.pcraft` document is read by [`super::pcraftread::image`].
+/// it) is read with that path. An opaque RGB TIFF can recover transparency from a single
+/// Photoshop layer when that layer reproduces its stored composite over white.
+/// A `.pcraft` document is read by [`super::pcraftread::image`].
 pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
@@ -1362,7 +1413,19 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
                 if pixels.saturating_mul(per_pixel) > MAX_RASTER_ALLOC || pixels * 4 > MAX_RASTER_ALLOC {
                     return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
                 }
-                let (img, profile) = vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?;
+                let (img, profile) = if f.id == "tiff" {
+                    let ((img, profile), photoshop) =
+                        vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+                    let restored = match (&img, photoshop.as_ref()) {
+                        (image::DynamicImage::ImageRgb8(flat), Some(photoshop)) => {
+                            psdread::tiff_layer_transparency(flat, &photoshop.layers, photoshop.image_resources.as_deref(), MAX_RASTER_ALLOC)
+                        }
+                        _ => None,
+                    };
+                    (restored.map_or(img, image::DynamicImage::ImageRgba8), profile)
+                } else {
+                    vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?
+                };
                 // A profile the decoder can't read leaves the image without one. A TIFF's profile is
                 // read by the TIFF reader, as before.
                 icc = match f.id {
