@@ -1755,8 +1755,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 app.status(super::color_picker::rows_changed());
                 return;
             }
-            // A colour picked as RGB keeps the model of the row's new colour (CMYK in a CMYK document).
-            let picked = Color::rgb(c.r, c.g, c.b);
+            // The picker answers display sRGB: the same colour in the working RGB space. A colour picked as RGB
+            // keeps the model of the row's new colour (CMYK in a CMYK document).
+            let picked = crate::screen_color::sampled(&vectorcraft_color::cms::active(), [c.r, c.g, c.b]);
             let was = rows(&d.fields).get(row).and_then(to_color);
             let in_model = was.map_or(picked, |was| keep_model(was, picked));
             // A colour picked from a global or spot swatch is that swatch, in its own colour model; one
@@ -4833,6 +4834,162 @@ mod tests {
         rc.frame();
         let r = rc.rows()[0].clone();
         assert_eq!(r[SWATCH], json!({"name": "Ink", "library": "document"}), "an unchanged row takes the answer: {r}");
+    }
+
+    /// A Color Picker reopened over a row picked from a spot swatch answers the color it opened with
+    /// and no swatch after Reset: the row keeps its swatch, tint and CMYK color. Another color still
+    /// drops the swatch.
+    #[test]
+    fn reset_in_a_reopened_picker_keeps_the_rows_spot_swatch() {
+        use craft::color_ui::ui::ColorPickerDialog;
+        let rows = json!([{"from": ["rgb 128 128 128"], "to": "cmyk 0 100 0 0", "swatch": {"name": "Ink", "library": "document"}, "tint": 40.0}]);
+        let mut rc = gray_with_ink(rows);
+        let was = rc.rows()[0].clone();
+        let opened = srgba(&to_color(&was).unwrap());
+        rc.with_dialog(|_, d| d.color_request = Some(ColorRequest::new("0", opened))).unwrap();
+        rc.frame().frame();
+        let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().unwrap();
+        rc.frame_with(vec![], egui::Modifiers::ALT);
+        let at = rc.by_label("Reset").unwrap().rect.center();
+        for pressed in [true, false] {
+            rc.frame_with(
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::ALT }],
+                egui::Modifiers::ALT,
+            );
+        }
+        rc.frame_with(vec![], egui::Modifiers::NONE);
+        assert!(rc.host(|host, ctx| host.confirm_by_id(ctx, id)).unwrap());
+        rc.frame().frame();
+        assert_eq!(rc.rows()[0], was, "the row is unchanged");
+        rc.with_dialog(|_, d| d.answer_color("0", Srgba { r: 0.0, g: 1.0, b: 0.0, a: 1.0 })).unwrap();
+        rc.frame();
+        let r = rc.rows()[0].clone();
+        assert!(r.get(SWATCH).is_none(), "another color drops the swatch: {r}");
+    }
+
+    #[test]
+    fn reset_after_a_profile_change_keeps_the_rows_spot_swatch() {
+        use craft::color_ui::ui::ColorPickerDialog;
+        use vectorcraft_color::cms;
+        const CHILD: &str = "VECTORCRAFT_TEST_RECOLOR_RESET_PROFILE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "dialogs::recolor::tests::reset_after_a_profile_change_keeps_the_rows_spot_swatch", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        cms::set_active(&cms::ColorSettings::default()).unwrap();
+        let mut app = app(100);
+        app.run("swatch.new", json!({"name": "Ink", "color": "rgb 80 140 60", "spot": true})).unwrap();
+        square(&mut app, 10.0, "#808080");
+        app.run("select.all", json!({})).unwrap();
+        let mut rc = opened(app, json!({"colors": 1}));
+        rc.settled();
+        rc.set("rows", json!([{"from": ["rgb 128 128 128"], "to": "rgb 80 140 60", "swatch": {"name": "Ink", "library": "document"}, "tint": 40.0}]))
+            .unwrap();
+        rc.settled();
+        let was = rc.rows()[0].clone();
+        let start = srgba(&to_color(&was).unwrap());
+        rc.with_dialog(|_, d| d.color_request = Some(ColorRequest::new("0", start))).unwrap();
+        rc.frame().frame();
+        let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().unwrap();
+        cms::set_active(&cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() }).unwrap();
+        assert_ne!(srgba(&to_color(&was).unwrap()), start);
+        rc.host(|host, ctx| host.set_json_field(ctx, id, "color", json!("#00ff00"))).unwrap().unwrap();
+        rc.frame_with(vec![], egui::Modifiers::ALT);
+        let at = rc.by_label("Reset").unwrap().rect.center();
+        for pressed in [true, false] {
+            rc.frame_with(
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::ALT }],
+                egui::Modifiers::ALT,
+            );
+        }
+        rc.frame_with(vec![], egui::Modifiers::NONE);
+        assert!(rc.host(|host, _| host.get_by_id::<ColorPickerDialog>(id).is_some()).unwrap());
+        assert!(rc.host(|host, ctx| host.confirm_by_id(ctx, id)).unwrap());
+        cms::set_active(&cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() }).unwrap();
+        let ctx = rc.host(|_, ctx| ctx.clone()).unwrap();
+        super::super::color_picker::pump(&mut rc.app(), &ctx);
+        super::pump(&mut rc.app(), &ctx);
+        assert_eq!(rc.rows()[0], was);
+        let reopened = srgba(&to_color(&was).unwrap());
+        rc.with_dialog(|_, d| d.color_request = Some(ColorRequest::new("0", reopened))).unwrap();
+        rc.frame().frame();
+        let next = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().unwrap();
+        rc.host(|host, ctx| host.set_json_field(ctx, next, "color", json!("#0000ff"))).unwrap().unwrap();
+        assert!(rc.host(|host, ctx| host.confirm_by_id(ctx, next)).unwrap());
+        rc.frame().frame();
+        let changed = rc.rows()[0].clone();
+        assert_ne!(changed, was, "a later picker edit is applied");
+        assert!(changed.get(SWATCH).is_none(), "a later color drops the swatch");
+        assert_eq!(changed.get("from"), was.get("from"));
+    }
+
+    /// The Color Picker answers a row with a display color: in a wide working RGB space the row's new color is that
+    /// color in the working space, so it shows as picked, not as the same numbers read in the wider space. Color
+    /// settings are process-wide, so it runs alone.
+    #[test]
+    fn a_picked_row_color_shows_as_picked_in_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        const CHILD: &str = "VECTORCRAFT_TEST_RECOLOR_PICK_WIDE_WORKING_SPACE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "dialogs::recolor::tests::a_picked_row_color_shows_as_picked_in_a_wide_working_space", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+                "isolated recolor pick test failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let picked = Srgba::rgb(0.2, 0.6, 0.3);
+        // The new color of a row whose new color is `to`, after the picker answers it; `plain_swatch` picks it from a
+        // swatch that is neither global nor spot.
+        let pick = |profile: &str, to: &str, plain_swatch: bool| {
+            cms::set_active(&cms::ColorSettings { rgb: profile.into(), ..Default::default() }).unwrap();
+            let mut rc = gray_with_ink(json!([{"from": ["rgb 128 128 128"], "to": to}]));
+            rc.with_dialog(|_, d| {
+                d.answer_color("0", picked);
+                if plain_swatch {
+                    d.picked_swatch = Some((0, None));
+                }
+            })
+            .unwrap();
+            rc.frame();
+            let row = rc.rows()[0].clone();
+            assert!(row.get(SWATCH).is_none(), "{profile}: {row}");
+            to_color(&row).unwrap_or_else(|| panic!("{profile}: no new color in {row}"))
+        };
+        let Color::Cmyk { c, m, y, k } = pick(cms::SRGB, "cmyk 0 100 0 0", false) else { panic!("a CMYK row stays CMYK") };
+        let in_srgb = [c, m, y, k];
+        for profile in [cms::DISPLAY_P3, cms::PROPHOTO_RGB] {
+            // A CMYK row converts the picked color itself, so it takes the inks it takes in sRGB.
+            let color = pick(profile, "cmyk 0 100 0 0", false);
+            let Color::Cmyk { c, m, y, k } = color else { panic!("{profile}: a CMYK row stays CMYK, got {color:?}") };
+            for (wide, srgb) in [c, m, y, k].into_iter().zip(in_srgb) {
+                assert!((wide - srgb).abs() < 0.02, "{profile}: {color:?}, in sRGB {in_srgb:?}");
+            }
+            for plain_swatch in [false, true] {
+                let color = pick(profile, "rgb 128 128 128", plain_swatch);
+                let Color::Rgb { r, g, b } = color else { panic!("{profile}: expected RGB, got {color:?}") };
+                assert_ne!([r, g, b], [picked.r, picked.g, picked.b], "{profile}: the picked numbers are converted into the working space");
+                for (shown, want) in color.to_rgb().into_iter().zip([picked.r, picked.g, picked.b]) {
+                    assert!((shown - want).abs() < 2.0 / 255.0, "{profile}: {color:?} shows {:?}, picked {picked:?}", color.to_rgb());
+                }
+            }
+        }
     }
 
     /// An excluded row keeps its picked spot swatch and tint, but `recolor.apply` skips its art, so

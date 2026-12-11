@@ -101,10 +101,12 @@ pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
 pub use mesh3d::{DEFAULT_FORMAT_3D, FORMATS_3D, draws_textures, format_3d_label};
 pub(crate) use mesh3d::{TEXTURE_SIZE, TEXTURE_SIZES, image_maps, mesh_file_names, mesh_files, textures};
 pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, render as render_file_name};
+#[cfg(test)]
 pub(crate) use native::preview_png;
+pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
 pub(crate) use pdfimport::opened_page_document;
-pub use pdfimport::{LoadOptions, page_document, pages_can_link};
+pub use pdfimport::{LoadOptions, carries_copy, page_document, pages_can_link};
 pub(crate) use psdlayers::import_active as psd_layers;
 pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_MERGED_WARNING, PsdInfo, info as psd_info};
 pub(crate) use psdslices::over as psd_slices;
@@ -173,7 +175,7 @@ pub(crate) use access::{drive_share_path, share_path, touched};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{may_read, may_write};
 pub use commands::specs;
-pub use export_names::{artboard_file_names, with_black_output};
+pub use export_names::{artboard_file_names, in_document_portal, portal_grants_only, with_black_output};
 pub(crate) use export_names::{artboard_file_names_keeping_dots, default_name, merge, unique_file_names_keeping_dots, write_or_return};
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};

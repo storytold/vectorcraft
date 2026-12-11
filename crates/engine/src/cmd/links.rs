@@ -133,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Link Info",
             [],
             None,
-            "{id?} an image's or placed document's Link Info (default: the one selected) → image.info's fields (id, name, linked, link, colorMode, pixelWidth, pixelHeight, width, height) and status: ok|modified|missing|embedded, format, ppi: [x, y] (the file's), effectivePpi: [x, y] (at its placed size), scale: [x%, y%] (of its 100% size), rotation (degrees, counter-clockwise), placement: {preserve, align, clip}; linked images also fileName, location (its folder), page?, fileSize? (bytes), modified?, created? (ms since the Unix epoch), refused? (why the path is not followed); a placed document has document: true, pageWidth and pageHeight (pt) instead of pixels, ppi and colorMode, and its scale is of its artboard's or page's 100% size; under automation read roots, a link whose file is outside the roots has no link, path or location, and fileSize and modified come only from the file",
+            "{id?, metadataOnly?: false} an image's or placed document's Link Info (default: the one selected) → image.info's fields (id, name, linked, link, colorMode, pixelWidth, pixelHeight, width, height) and status: ok|modified|missing|embedded, format, ppi: [x, y] (the file's), effectivePpi: [x, y] (at its placed size), scale: [x%, y%] (of its 100% size), rotation (degrees, counter-clockwise), placement: {preserve, align, clip}; linked images also fileName, location (its folder), page?, fileSize? (bytes), modified?, created? (ms since the Unix epoch), refused? (why the path is not followed); a placed document has document: true, pageWidth and pageHeight (pt) instead of pixels, ppi and colorMode, and its scale is of its artboard's or page's 100% size; under automation read roots, a link whose file is outside the roots has no link, path or location, and fileSize and modified come only from the file. With metadataOnly: true, the reply contains only a placed document's stored id, fileName, format, document: true, pageWidth, pageHeight and optional page. It does not read or check the source file. metadataOnly must be true or false, and true requires a placed document.",
             has_doc,
             info
         ),
@@ -3444,12 +3444,20 @@ fn scale_rotation(xf: Affine, (px, py): (f64, f64)) -> (Value, Value) {
 
 /// Link Info of placed document `id` (looked up in `doc`, the document of `st` as
 /// [`with_brush_art`] gives it).
-fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId) -> Result<Value> {
+fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId, metadata_only: bool) -> Result<Value> {
     let n = stored(doc, id).ok_or(crate::EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(pl) = &n.kind else { return Err(bad("links.info", format!("object {} is not a placed document", id.0))) };
+    let mut out = document_row(doc, pl);
+    if metadata_only {
+        out["id"] = json!(id.0);
+        out["fileName"] = json!(pl.link.name());
+        if let Some(page) = pl.link.page {
+            out["page"] = json!(page);
+        }
+        return Ok(out);
+    }
     let size = n.geometric_bounds().unwrap_or_default();
     let (scale, rotation) = scale_rotation(pl.xf, (1.0, 1.0));
-    let mut out = document_row(doc, pl);
     let fields = [
         ("id", json!(id.0)),
         ("name", json!(n.display_name())),
@@ -3470,12 +3478,19 @@ fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId) -> Result<Value
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.info";
+    let metadata_only = match p.get("metadataOnly") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(C, "`metadataOnly` must be true or false"))?,
+    };
     let id = {
         let st = s.doc()?;
         let doc = with_brush_art(&st.doc);
         let id = linked_param(st, &doc, p, C)?;
         if image_of(&doc, id).is_none() {
-            return placed_info(st, &doc, id);
+            return placed_info(st, &doc, id, metadata_only);
+        }
+        if metadata_only {
+            return Err(bad(C, "`metadataOnly` requires a placed document"));
         }
         id
     };

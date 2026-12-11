@@ -20,8 +20,10 @@ impl Folder {
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
+    /// The path of `name` (a relative path written with `/`) in this folder, with the system's own
+    /// separators, as the engine writes the paths it builds.
     pub(crate) fn file(&self, name: &str) -> String {
-        self.0.join(name).to_string_lossy().into_owned()
+        name.split('/').fold(self.0.clone(), |path, part| path.join(part)).to_string_lossy().into_owned()
     }
 }
 
@@ -129,6 +131,47 @@ pub(crate) fn save(s: &mut Session, path: &str) {
 
 pub(crate) fn open(s: &mut Session, path: &str) -> Value {
     s.execute("document.open", &json!({"path": path})).unwrap()
+}
+
+#[test]
+fn placed_document_metadata_does_not_probe_changed_files() {
+    use crate::cmd::fileio::touched;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let dir = Folder::new("placed-document-metadata");
+    let path = dir.file("flyer.pdf");
+    write(&path, &pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 100 50 re f")], None));
+    let mut s = session();
+    let id = s.execute("file.place", &json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    write(&path, b"The source PDF changed after it was placed.");
+
+    let reads_source = |seen: &[String]| seen.iter().any(|read| Path::new(read) == Path::new(&path));
+    for params in [json!({"id": id}), json!({"id": id, "metadataOnly": false})] {
+        let (checked, seen) = touched(|| s.execute("links.info", &params).unwrap());
+        assert_eq!(checked["status"], "modified");
+        assert!(reads_source(&seen), "normal Link Info reads the changed source: {seen:?}");
+    }
+
+    for params in [json!({"id": id, "metadataOnly": true}), json!({"metadataOnly": true})] {
+        let (info, seen) = touched(|| s.execute("links.info", &params).unwrap());
+        assert!(!reads_source(&seen), "stored metadata must not read the changed source: {seen:?}");
+        assert_eq!(info["id"], id);
+        assert_eq!((info["fileName"].as_str(), info["format"].as_str()), (Some("flyer.pdf"), Some("PDF")));
+        assert_eq!(info["page"], 1);
+        for field in ["status", "path", "link", "location", "fileSize", "modified", "created"] {
+            assert!(info.get(field).is_none(), "{field}: {info}");
+        }
+    }
+    for value in [Value::Null, json!(0), json!("true"), json!([]), json!({})] {
+        let (result, seen) = touched(|| s.execute("links.info", &json!({"id": id, "metadataOnly": value})));
+        assert!(result.is_err());
+        assert!(!reads_source(&seen), "an invalid flag must not read the source: {seen:?}");
+    }
+    let image = dir.file("picture.png");
+    write(&image, &png(8, 8, RED));
+    let image = place(&mut s, &image);
+    assert!(s.execute("links.info", &json!({"id": image.0, "metadataOnly": true})).is_err());
 }
 
 #[test]

@@ -951,13 +951,28 @@ fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
     });
 }
 
-/// Embed images `ids` (`links.embed`).
+/// Embed images and placed documents `ids` (`links.embed`). The status names them images while
+/// none is a placed document, and linked files otherwise.
 pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
+    let documents = app.session.active().is_some_and(|st| {
+        ids.iter().any(|id| st.doc.node(vectorcraft_doc::NodeId(*id)).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_))))
+    });
     let r = app.run("links.embed", json!({ "ids": ids }));
     report(app, r, |v| {
         let missing = v["missing"].as_array().map_or(0, Vec::len);
         let n = v["embedded"].as_array().map_or(0, Vec::len);
-        if missing == 0 {
+        if documents {
+            if missing == 0 {
+                crate::i18n::msg_n(n as u64, "Embedded {n} linked file", "Embedded {n} linked files", &[])
+            } else {
+                crate::i18n::msg_n(
+                    n as u64,
+                    "Embedded {n} linked file; {missing} missing: relink or update them first",
+                    "Embedded {n} linked files; {missing} missing: relink or update them first",
+                    &[("missing", &missing.to_string())],
+                )
+            }
+        } else if missing == 0 {
             crate::i18n::msg_n(n as u64, "Embedded {n} image", "Embedded {n} images", &[])
         } else {
             crate::i18n::msg_n(

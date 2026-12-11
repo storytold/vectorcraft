@@ -198,7 +198,10 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                 None => fileio::encode_all(&doc, f.id, &params).map_err(|e| e.to_string())?,
             };
             cancel::check().map_err(|e| e.to_string())?;
-            let replaced = replaced_files(exists.as_ref(), &path, &allowed, enc.named(&doc, &path).iter().map(|(p, _)| p.as_str()));
+            let named = enc.named(&doc, &path);
+            // The document portal keeps only the answered file: refused before the replace question.
+            fileio::portal_grants_only(&path, named.iter().map(|(p, _)| p.as_str())).map_err(|e| e.to_string())?;
+            let replaced = replaced_files(exists.as_ref(), &path, &allowed, named.iter().map(|(p, _)| p.as_str()));
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
