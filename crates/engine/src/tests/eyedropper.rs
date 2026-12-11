@@ -1451,3 +1451,69 @@ fn a_sampled_color_goes_to_the_active_fill_row_of_type() {
     assert_eq!(fill_hex(&n, Some(row)), "#ff0000");
     assert_eq!(character_fill(&n), "#000000");
 }
+
+/// Exercise both active-row kinds against stacks whose rows differ from the selection anchor.
+fn check_focal_pick_kind(active_fill: bool, active_index: usize, layout: &[(bool, &str)], focal_index: usize) {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+
+    let mut s = session();
+    let src = rect(&mut s, 300.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    let anchor = rect(&mut s, 10.0);
+    let dst = rect(&mut s, 80.0);
+    let row = |fill: bool, hex: &str| {
+        let paint = Paint::solid(Color::from_hex(hex).unwrap());
+        if fill { AppearanceItem::Fill(FillLayer::new(paint)) } else { AppearanceItem::Stroke(StrokeLayer::new(paint, 2.0)) }
+    };
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(anchor).unwrap().appearance.items =
+        vec![row(active_fill, "#00ff00"), row(!active_fill, "#000000"), row(active_fill, "#00ffff"), row(!active_fill, "#777777")];
+    d.node_mut(dst).unwrap().appearance.items = layout.iter().map(|(fill, hex)| row(*fill == active_fill, hex)).collect();
+    s.execute("select.set", &json!({"ids": [anchor.0, dst.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": active_index})).unwrap();
+    let pick = json!({"source": src.0, "pickUp": {"appearance": {"stroke": {"weight": false}}}});
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+    // A refused pick must leave all selected stacks and the active row intact.
+    let mut invalid = pick.clone();
+    invalid["source"] = json!(u64::MAX);
+    assert!(s.execute("appearance.copyFrom", &invalid).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.appearance_item(), Some(active_index));
+    assert_eq!(undo_len(&s), undo);
+
+    let mut expected = (*node(&s, dst).appearance).clone();
+    let source = node(&s, src);
+    expected.set_fill_at(active_fill.then_some(focal_index), source.appearance.fill_paint());
+    expected.set_stroke_at((!active_fill).then_some(focal_index), source.appearance.stroke_paint());
+    s.execute("appearance.copyFrom", &pick).unwrap();
+    assert_eq!(*node(&s, dst).appearance, expected, "active fill: {active_fill}, layout: {layout:?}");
+    let mut anchor_expected = (*before.node(anchor).unwrap().appearance).clone();
+    anchor_expected.set_fill_at(active_fill.then_some(active_index), source.appearance.fill_paint());
+    anchor_expected.set_stroke_at((!active_fill).then_some(active_index), source.appearance.stroke_paint());
+    assert_eq!(*node(&s, anchor).appearance, anchor_expected);
+    assert_eq!(undo_len(&s), undo + 1);
+}
+
+#[test]
+fn a_partial_pick_with_an_opposite_kind_at_the_mapped_row_uses_topmost_rows() {
+    for fill in [true, false] {
+        check_focal_pick_kind(fill, 0, &[(false, "#00ff00"), (true, "#ffff00"), (false, "#777777"), (true, "#ffffff")], 3);
+    }
+}
+
+#[test]
+fn a_partial_pick_keeps_a_same_kind_fallback_or_a_shifted_equal_row() {
+    for fill in [true, false] {
+        check_focal_pick_kind(fill, 0, &[(true, "#ffff00"), (false, "#00ff00"), (true, "#ffffff"), (false, "#777777")], 0);
+        check_focal_pick_kind(fill, 0, &[(false, "#ffff00"), (true, "#00ff00"), (true, "#ffffff"), (false, "#777777")], 1);
+    }
+}
+
+#[test]
+fn a_partial_pick_with_a_missing_mapped_row_uses_topmost_rows() {
+    for fill in [true, false] {
+        check_focal_pick_kind(fill, 2, &[(true, "#ffff00"), (false, "#00ff00")], 0);
+    }
+}

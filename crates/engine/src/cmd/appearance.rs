@@ -2255,9 +2255,10 @@ struct Focal {
 
 /// The focal rows of each of `roots` (the selected objects): the Appearance panel's active row is the focal row of its
 /// kind in the first selected object's stack, and in each other root the row equal to it there, else the row at the
-/// same place ([`ItemTarget::per_target`]). A root whose matching row is of the other kind, and every root while no row is
-/// active, is left out: its focal rows are its topmost ones. So is a part of a graph (a path directly in a series, an
-/// axis line, tick mark or radar ring, a label), whose topmost rows the graph keeps.
+/// same place ([`ItemTarget::per_target`]). The other kind keeps its topmost row. A root without a matching row of the
+/// active kind, and every root while no row is active, is left out: its focal rows are its topmost ones. So is a part
+/// of a graph (a path directly in a series, an axis line, tick mark or radar ring, a label), whose topmost rows the
+/// graph keeps.
 fn focal_rows(s: &Session, p: &Value, roots: &[NodeId]) -> Result<HashMap<NodeId, Focal>> {
     const C: &str = "appearance.copyFrom";
     // The command has no `item` param: only the panel's active row counts.
@@ -2272,13 +2273,19 @@ fn focal_rows(s: &Session, p: &Value, roots: &[NodeId]) -> Result<HashMap<NodeId
     let d = &s.doc()?.doc;
     let in_series = |id: NodeId| d.parent_of(id).and_then(|g| d.node(g)).is_some_and(|g| super::graph::is_series_group(d, g));
     let labels = super::graph::graph_labels_among(d, roots);
+    let active_fill = item.of_kind(s, true) != ItemTarget::Top;
     let mut out = HashMap::new();
     for (id, at) in roots.iter().zip(item.per_target(s, roots)) {
         if in_series(*id) || super::graph::is_graph_line(d, *id) || labels.contains(id) {
             continue;
         }
         let (Some(n), Some(at)) = (d.node(*id), at) else { continue };
-        let focal = Focal { fill: at.resolve(&n.appearance, true, C)?, stroke: at.resolve(&n.appearance, false, C)? };
+        // A mapped index belongs only to the anchor row's kind, even when the target has another kind there.
+        let focal = if active_fill {
+            Focal { fill: at.resolve(&n.appearance, true, C)?, ..Focal::default() }
+        } else {
+            Focal { stroke: at.resolve(&n.appearance, false, C)?, ..Focal::default() }
+        };
         if focal != Focal::default() {
             out.insert(*id, focal);
         }
