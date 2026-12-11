@@ -1889,6 +1889,30 @@ fn a_canceled_ink_frequency_or_angle_restores_the_ink() {
     }
 }
 
+/// A section's notes start where its controls start: under Rendering intent, the note's text starts where the menu's
+/// text does.
+#[test]
+fn a_note_starts_at_the_controls_of_its_section() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, _) = app();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1600.0, 1200.0));
+    panel.app().run("file.print", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "section", json!("Color Management"));
+    panel.frame();
+    panel.frame();
+    let intent = panel.value_role("Rendering intent", Role::COMBO_BOX).expect("the menu's value");
+    let menu = panel.painted(&intent);
+    let menu = menu.first().unwrap_or_else(|| panic!("the menu's {intent:?} is painted: {:?}", panel.texts()));
+    let note = panel.painted("How colours outside the press's gamut are separated.");
+    let note = note.first().unwrap_or_else(|| panic!("the note is painted: {:?}", panel.texts()));
+    assert!((note.left() - menu.left()).abs() <= 1.0, "the note {note:?} starts at the menu's text {menu:?}");
+}
+
 #[test]
 fn print_past_max_pages_neither_prints_nor_saves() {
     // Three artboards × 2 copies is 6 pages: a limit of 5 sends no job.

@@ -21,7 +21,7 @@ use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::display::Text;
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
@@ -263,7 +263,8 @@ impl StackDialog for RearrangeArtboardsDialog {
         let selected = self.selected.is_some();
         let title = if selected { tl!("Rearrange") } else { tl!("Rearrange All Artboards") };
         let shown = FormDialog::new(title, Bind::bound(&mut self.values)).opened(Bind::bound(&mut self.open)).show(ui, |ui, _, v| {
-            body(ui, v, artboards, selected, lengths);
+            // The labels share one column, so the controls start at one x.
+            FieldGroup::new(title).show(ui, |ui, _| body(ui, v, artboards, selected, lengths));
             true
         });
         match (shown.accepted, shown.closed) {
@@ -732,6 +733,24 @@ mod tests {
             })
             .collect();
         assert_eq!(starts, [Point::new(500.0, 300.0), Point::new(610.0, 300.0)]);
+    }
+
+    /// The labels share one column, so every control starts at one x whatever the length of its own label.
+    #[test]
+    fn the_controls_start_at_one_left_edge() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        let mut panel = Panel::new(app(4), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        open_from_menu(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        let columns = panel.rect_role("Columns:", Role::SPIN_BUTTON);
+        for (name, role) in [("Spacing:", Role::SPIN_BUTTON), ("Options:", Role::CHECK_BOX)] {
+            let rect = panel.rect_role(name, role);
+            assert!((rect.left() - columns.left()).abs() <= 0.5, "{name} starts at {rect:?}, Columns: at {columns:?}");
+        }
     }
 
     /// Leaving Columns or Spacing on text that is not a number cancels the typing, and the field goes back to the value

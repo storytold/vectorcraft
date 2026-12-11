@@ -1052,8 +1052,9 @@ fn flag(key: &str, label: &'static str) -> Param {
     Param::new(key, label, ParamKind::bool(false))
 }
 
+/// A note under the row before it, starting where the section's controls start.
 fn note(key: &str, text: &'static str) -> Param {
-    Param::read_only_text(key, "", text).full_width()
+    Param::read_only_text(key, "", text)
 }
 
 /// A length stored in points and shown in `units` (the document's General unit).
