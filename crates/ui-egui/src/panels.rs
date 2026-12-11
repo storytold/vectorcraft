@@ -1354,10 +1354,11 @@ pub(crate) fn label_or_name(s: &str, built_in: bool) -> &str {
 /// The Session's recent colors (which every paint command feeds) as a wrapping row of swatch cells named
 /// "Recent Colors", at the cell size of the panel's swatch grid, `per_row` cells to a row where the caller takes its
 /// width from its content (a popover) and as many as the width holds otherwise; returns the one clicked, for the caller
-/// to apply. A cell drags its color as a solid paint, which the Swatches panel makes a swatch of.
+/// to apply. A cell is named by its color's values in the color's own model ([`libraries::own_value`]), also in its
+/// tooltip, and drags its color as a solid paint, which the Swatches panel makes a swatch of.
 pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<usize>) -> Option<Color> {
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
-    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(c.to_hex()), srgba(c))).collect();
+    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(libraries::own_value(c)), srgba(c))).collect();
     let dragged = stored.clone();
     // The row holds no selection between frames, so every click is a pick.
     let mut current = Selection::default();

@@ -1269,7 +1269,7 @@ fn a_recent_color_chip_paints_its_own_color_when_another_chip_draws_the_same() {
     assert_eq!(app.session.recent_colors[..2], [Color::from_hex(&hex).unwrap(), cmyk], "two chips of one drawn color");
     app.run("select.set", json!({"ids": [id]})).unwrap();
     let mut panel = Panel::new(app, show);
-    panel.click_role_nth(&hex, Role::LIST_BOX_OPTION, 1);
+    panel.click_role("C 10% M 60% Y 20% K 5%", Role::LIST_BOX_OPTION);
     assert_eq!(fill_of(&panel.app(), vectorcraft_doc::NodeId(id)), Some(Paint::solid(cmyk)), "the second chip's CMYK color");
 }
 
@@ -1282,7 +1282,7 @@ fn a_secondary_click_on_a_recent_color_chip_paints_its_color() {
     let (id, cmyk) = art_with_two_recent_colors(&mut app);
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
     let mut panel = Panel::new(app, show);
-    panel.secondary_click(&cmyk.to_hex());
+    panel.secondary_click("C 10% M 60% Y 20% K 5%");
     assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "the chip's CMYK color");
 }
 
