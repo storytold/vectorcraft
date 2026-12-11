@@ -1359,9 +1359,9 @@ mod tests {
         let region = Rect::new(0.0, 0.0, 24.0, 24.0);
         let samples = Samples::new(px, (n, n), region, scale, true, false).unwrap();
         let screen = Screen { paint: Color::BLACK, angle: 0.0, channel: 0 };
-        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging);
+        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging, None, false);
         assert!(dots.len() >= 30, "{}", dots.len());
-        for (dot, c) in &dots {
+        for (dot, c, _) in &dots {
             assert!(!dot.is_empty(), "an empty dot at {c:?}");
         }
     }
