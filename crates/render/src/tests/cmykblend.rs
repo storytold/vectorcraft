@@ -78,7 +78,7 @@ fn black_blends_on_its_own_plane() {
 }
 
 #[test]
-fn rgb_documents_and_opaque_cmyk_documents_keep_screen_colours() {
+fn rgb_documents_keep_screen_colours() {
     let rgb = |c: &Color| {
         let [r, g, b] = c.to_rgb();
         Color::rgb(r, g, b)
@@ -88,39 +88,44 @@ fn rgb_documents_and_opaque_cmyk_documents_keep_screen_colours() {
     let (c, m) = (CYAN.to_rgb(), MAGENTA.to_rgb());
     let want = [0, 1, 2].map(|i| (c[i] * m[i] * 255.0).round() as u8);
     assert!(near(got, [want[0], want[1], want[2], 255], 1), "{got:?} ≠ {want:?}");
-    // A CMYK document without transparency paints each colour as it is.
-    let d = doc(ColorMode::Cmyk, Some(MAGENTA), CYAN, Blend::Normal, 1.0);
-    assert!(!Renderer::new().blends_in_cmyk(&d, &RenderOptions::default()));
-    assert_eq!(centre(&d), CYAN.to_rgba8(1.0));
+    assert!(!Renderer::blends_in_cmyk(&doc(ColorMode::Rgb, None, CYAN, Blend::Normal, 0.5), &RenderOptions::default()));
 }
 
-/// Whether a document shows transparency is found once for its layers, symbol art and pattern
-/// art, and kept while the document holds the same art: an edit, or a new symbol, finds it again.
+/// A CMYK document is drawn by ink planes with or without transparency (#1503, #1978): a Gray
+/// fill, an RGB fill and a gradient show the same pixels whether a translucent object elsewhere
+/// on the page, or a translucent symbol placed nowhere, is there or not.
 #[test]
-fn the_transparency_test_is_kept_while_the_art_stays_the_same() {
-    let frame = |r: &mut Renderer, d: &Document| r.render_region(d, d.artboards[0].rect, 1.0, true).pixels;
-    let kept = |r: &Renderer| r.transparency.as_ref().map(|(art, shows)| (art.as_ptr(), *shows));
-    // The ink planes show a Gray fill lighter than screen colors do, so a frame drawn the other
-    // way differs.
-    let d = doc(ColorMode::Cmyk, Some(Color::gray(0.9)), CYAN, Blend::Normal, 0.5);
-    let mut r = Renderer::new();
-    let first = frame(&mut r, &d);
-    let found = kept(&r);
-    assert_eq!(found.map(|(_, shows)| shows), Some(true));
-    assert!(frame(&mut r, &d) == first);
-    assert_eq!(kept(&r), found, "the same art was tested again");
-    // The top object made opaque: the frame paints screen colors.
-    let mut e = d.clone();
-    let top = e.layers[0].children().unwrap()[1].id;
-    e.node_mut(top).unwrap().opacity = 1.0;
-    assert!(frame(&mut r, &e) == frame(&mut Renderer::new(), &e));
-    assert_eq!(kept(&r).map(|(_, shows)| shows), Some(false));
-    // A symbol whose art shows transparency, placed nowhere, makes the page draw by ink planes again.
-    let mut art = rect(&mut e, Rect::new(0.0, 0.0, 5.0, 5.0), CYAN);
-    art.opacity = 0.5;
-    e.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
-    assert!(frame(&mut r, &e) == frame(&mut Renderer::new(), &e));
-    assert_eq!(kept(&r).map(|(_, shows)| shows), Some(true));
+fn unrelated_transparency_leaves_cmyk_colours_as_they_are() {
+    let mut d = Document::new_with_mode(40.0, 10.0, ColorMode::Cmyk);
+    let grey = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::gray(0.9));
+    add(&mut d, grey);
+    let red = rect(&mut d, Rect::new(10.0, 0.0, 20.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
+    add(&mut d, red);
+    let stops = vec![GradientStop::new(0.0, Color::rgb(0.0, 0.8, 0.2)), GradientStop::new(1.0, Color::gray(0.6))];
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::basic(ramp, Paint::None, 0.0));
+    add(&mut d, n);
+    assert!(Renderer::blends_in_cmyk(&d, &RenderOptions::default()), "an opaque CMYK document is drawn by ink planes");
+    let pixels = |d: &Document| {
+        let r = Renderer::new().render_region(d, d.artboards[0].rect, 1.0, true);
+        [(5, 5), (15, 5), (25, 5)].map(|(x, y)| r.pixel(x, y))
+    };
+    let opaque = pixels(&d);
+    // The Gray fill shows as its black ink.
+    assert!(near(opaque[0], shown([0.0, 0.0, 0.0, 0.9]), 2), "{:?}", opaque[0]);
+    let mut veiled = d.clone();
+    let mut veil = rect(&mut veiled, Rect::new(32.0, 2.0, 38.0, 8.0), CYAN);
+    veil.opacity = 0.5;
+    add(&mut veiled, veil);
+    assert_eq!(pixels(&veiled), opaque, "a translucent object beside them");
+    let mut symbol = d.clone();
+    let mut art = rect(&mut symbol, Rect::new(0.0, 0.0, 5.0, 5.0), CYAN);
+    art.blend = Blend::Multiply;
+    symbol.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    assert_eq!(pixels(&symbol), opaque, "a symbol with a blend mode, placed nowhere");
+    // Outline view and Separations Preview still paint without the ink planes.
+    let outline = RenderOptions { outline: true, ..Default::default() };
+    assert!(!Renderer::blends_in_cmyk(&d, &outline));
 }
 
 /// A 200 × 150 pt CMYK page drawn by ink planes: a Gray background, translucent ellipses in each
@@ -267,8 +272,7 @@ fn placed_images_are_separated_not_blackened() {
 }
 
 /// Appearance of Black's Rich Black (`rich_black`, #394): pure CMYK black (black ink alone at
-/// 100%) shows as RGB black, in an opaque CMYK document (screen colours) and in one drawn by ink
-/// planes (Multiply); a rich black, a black tint and placed images show as they do without it.
+/// 100%) shows as RGB black, painted with Normal and with Multiply; a rich black, a black tint and placed images show as they do without it.
 #[test]
 fn rich_black_shows_black_ink_alone_as_rgb_black() {
     let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);

@@ -3,7 +3,7 @@
 //! In a CMYK document blend modes and opacity composite inks, not screen colours: Multiply of cyan
 //! over magenta prints both inks (blue, C100 M100 through the CMYK profile), where screen RGB would
 //! give the product of the two display colours. The renderer composites additive values, so a CMYK
-//! document that shows transparency is drawn twice, once per ink plane
+//! document is drawn twice, once per ink plane
 //! ([`vectorcraft_color::blend::cmyk_planes`]): every colour painted as its complemented C, M and
 //! Y ([`Ink::Cmy`]), then as its complemented K, a grey ([`Ink::K`]). Blend modes, opacity,
 //! groups, knockouts and effects composite the planes exactly as they composite RGB, which is CMYK
@@ -11,10 +11,11 @@
 //! profile (a cached 4-D lookup table). Opacity masks keep taking their luminance from screen
 //! colours; RGB colours and placed images are separated into the working CMYK space first.
 //!
-//! RGB documents, and CMYK documents without transparency, draw screen colours ([`Ink::Display`]).
-//! A proof that preserves the colors' numbers draws each screen colour as the proof shows it
-//! ([`Ink::Proofed`]); a CMYK document that blends in CMYK keeps its ink planes, and [`compose`]
-//! shows their inks through the proof.
+//! A CMYK document is drawn by ink planes whether or not it shows transparency, so a colour shows
+//! the same inks wherever it is and whatever else the page holds. RGB documents, and CMYK documents
+//! in Outline view or Separations Preview, draw screen colours ([`Ink::Display`]). A proof that
+//! preserves the colors' numbers draws each screen colour as the proof shows it ([`Ink::Proofed`]);
+//! a CMYK document keeps its ink planes, and [`compose`] shows their inks through the proof.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -279,29 +280,10 @@ fn is_pure_black([c, m, y, k]: [f32; 4]) -> bool {
 }
 
 impl Renderer {
-    /// Whether `doc` is drawn by ink planes: a CMYK document that shows transparency, unless drawn
-    /// in Outline view or Separations Preview (which paints plates).
-    pub(crate) fn blends_in_cmyk(&mut self, doc: &Document, opts: &RenderOptions) -> bool {
-        doc.color_mode == ColorMode::Cmyk
-            && !opts.outline
-            && opts.proof.as_ref().is_none_or(|p| p.separations.is_none())
-            && self.shows_transparency(doc)
-    }
-
-    /// Whether `doc`'s layers, symbol art or pattern art show transparency
-    /// ([`vectorcraft_doc::Node::shows_transparency`]). The answer is kept with that art (see
-    /// [`Self::transparency`]) and found again only when the document holds other art.
-    fn shows_transparency(&mut self, doc: &Document) -> bool {
-        let art = || doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
-        if let Some((held, shows)) = &self.transparency
-            && held.len() == art().count()
-            && held.iter().zip(art()).all(|(h, a)| std::ptr::eq(h.as_ptr(), Arc::as_ptr(a)))
-        {
-            return *shows;
-        }
-        let shows = art().any(|a| a.shows_transparency());
-        self.transparency = Some((art().map(Arc::downgrade).collect(), shows));
-        shows
+    /// Whether `doc` is drawn by ink planes: a CMYK document, with or without transparency, unless
+    /// drawn in Outline view or Separations Preview (which paints plates).
+    pub(crate) fn blends_in_cmyk(doc: &Document, opts: &RenderOptions) -> bool {
+        doc.color_mode == ColorMode::Cmyk && !opts.outline && opts.proof.as_ref().is_none_or(|p| p.separations.is_none())
     }
 }
 
