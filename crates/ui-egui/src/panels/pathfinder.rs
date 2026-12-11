@@ -38,7 +38,7 @@ pub const PATHFINDERS: [(&str, &str, &str); 6] = [
 
 /// Returns the minimum number of operands required by a Pathfinder operation.
 pub(crate) fn minimum_operands(op: &str) -> usize {
-    if matches!(op, "outline" | "divide") { 1 } else { 2 }
+    if matches!(op, "unite" | "outline" | "divide") { 1 } else { 2 }
 }
 
 /// The panel name for one of the ten repeatable Shape Mode or Pathfinder operations.
@@ -57,7 +57,7 @@ pub fn repeat(app: &mut VectorcraftApp) -> Result<Value, String> {
         Some(op) => {
             let min = minimum_operands(&op);
             if operands(app) < min {
-                return Err("Select two or more objects, or a group".into());
+                return Err(selection_hint(min).into());
             }
             app.run(&format!("object.pathfinder.{op}"), json!({}))
         }
@@ -65,14 +65,11 @@ pub fn repeat(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
 }
 
-/// How many objects the selection gives an operation: a group selected alone counts as the shapes
-/// the operation takes from it, nested groups included (#1450, #1635).
+/// How many operands the selection gives an operation. A single object contributes the shapes
+/// the operation takes from it, including the leaves of nested groups (#1450, #1635).
 pub(crate) fn operands(app: &VectorcraftApp) -> usize {
     let alone = app.session.active().filter(|d| d.selection.len() == 1).and_then(|d| d.doc.node(*d.selection.objects.first()?));
-    match alone.filter(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. })) {
-        Some(group) => vectorcraft_engine::cmd::shape_count(group),
-        None => selection_len(app),
-    }
+    alone.map_or_else(|| selection_len(app), vectorcraft_engine::cmd::shape_count)
 }
 
 /// A Shape Mode's icon. While `mixed` (the selected members' modes differ) a question mark sits on a
@@ -101,8 +98,12 @@ impl Glyph for ShapeModeGlyph {
 }
 
 /// The tooltip of an operation button: its name, and what it needs while it is off.
-fn tip(label: &str) -> TooltipSpec {
-    TooltipSpec::new(tl!(label).to_string()).disabled_text(tl!("Select two or more objects, or a group").to_string())
+fn tip(label: &str, minimum: usize) -> TooltipSpec {
+    TooltipSpec::new(tl!(label).to_string()).disabled_text(tl!(selection_hint(minimum)).to_string())
+}
+
+fn selection_hint(minimum: usize) -> &'static str {
+    if minimum == 1 { "Select Art" } else { "Select two or more objects, or a group" }
 }
 
 /// A Shape Mode button activated: Alt makes a compound shape of the selection in `mode`; with
@@ -132,6 +133,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mixed = !modes.is_empty() && shared.is_none();
     // Selected members can always take a mode.
     let count = if modes.is_empty() { n } else { n.max(2) };
+    let makes_compound = ui.input(|input| input.modifiers.alt) != app.ui.shape_modes_compound;
     crate::panels::subheading(tl!("Shape Modes:")).show(ui, |ui, _| {
         Row::new().gap(Gap::Item).show(ui, |ui, _| {
             for ((icon, label, op), mode) in SHAPE_MODES.into_iter().zip(ShapeMode::ALL) {
@@ -140,11 +142,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 // keep the buttons on). Otherwise the button paints the set icon, dimmed while it is off.
                 let spec = if mixed { IconSpec::glyph(&glyph) } else { IconSpec::svg(IconId::new(icon)) };
                 let value = if mixed { Mixed::Mixed } else { Mixed::Same(shared == Some(mode)) };
+                let minimum = if makes_compound { 2 } else { minimum_operands(op) };
                 let out = ToggleButton::new(tl!(label).to_string(), Bind::given(value))
                     .icon(spec)
                     .icon_only()
-                    .enabled(count >= 2)
-                    .tooltip(tip(label))
+                    .enabled(count >= minimum)
+                    .tooltip(tip(label, minimum))
                     .show(ui);
                 if !out.events.is_empty() {
                     shape_mode(app, op, mode, !modes.is_empty(), out.activation_mods.alt);
@@ -160,7 +163,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Row::new().gap(Gap::Item).show(ui, |ui, _| {
             for (icon, label, op) in PATHFINDERS {
                 IconButton::command(IconSpec::svg(IconId::new(icon)), CommandRef::new(format!("object.pathfinder.{op}")))
-                    .tooltip(tip(label))
+                    .tooltip(tip(label, minimum_operands(op)))
                     .show(ui);
             }
         });
@@ -274,6 +277,30 @@ mod tests {
         assert_eq!(p.toggled("Minus Front"), LIT, "the member's mode");
         assert!(p.enabled("Unite"), "a member takes another mode");
         assert_ne!(p.toggled("Unite"), LIT);
+    }
+
+    #[test]
+    fn unite_cleans_up_overlaps_in_one_path() {
+        for makes_compound in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({})).unwrap();
+            app.run("path.create", json!({"d": "M 10 10 H 70 V 70 H 10 Z M 40 10 H 100 V 70 H 40 Z"})).unwrap();
+            app.ui.shape_modes_compound = makes_compound;
+            let mut panel = Panel::new(app, show);
+            panel.frame();
+            assert_eq!(panel.enabled("Unite"), !makes_compound, "one editable path can use permanent Unite");
+            assert!(!panel.enabled("Minus Front"), "subtraction still needs a second shape");
+            let undo_len = panel.app().session.doc().unwrap().history.undo.len();
+
+            panel.click_with("Unite", if makes_compound { Modifiers::ALT } else { Modifiers::NONE });
+
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            let result = st.doc.node(st.selection.objects[0]).unwrap();
+            assert_eq!(result.path_data().unwrap().subpaths.len(), 1);
+            assert_eq!(st.history.undo.len(), undo_len + 1);
+            assert!(crate::menus::enabled(&app, "pathfinder.repeat"));
+        }
     }
 
     /// Two overlapping squares, the first at (`x`, 10), made into a Unite compound shape, which is
@@ -545,18 +572,18 @@ mod tests {
         assert_eq!(repeat_row(&p), Some(CommandState::new().enabled(true).title("Repeat Minus Front")));
     }
 
-    /// One selected path cannot supply the operands for Unite; the command reports the failure.
+    /// One selected path cannot supply the operands for Minus Front; the command reports the failure.
     #[test]
     fn repeat_with_one_path_keeps_art_and_history() {
         let mut p = Panel::new(two_squares(), show);
-        p.click("Unite");
+        p.click("Minus Front");
         let before = objects(&p.app());
         assert_eq!(before.len(), 1);
         assert!(!crate::menus::enabled(&p.app(), "pathfinder.repeat"));
         press_repeat(&mut p.app());
         assert_eq!(objects(&p.app()), before);
         assert!(!p.app().ui.status.is_empty(), "the status says why");
-        assert_eq!(p.app().last_pathfinder.as_deref(), Some("unite"));
+        assert_eq!(p.app().last_pathfinder.as_deref(), Some("minusFront"));
     }
 
     /// A direct command replaces the panel's previous operation and supplies the menu name.
