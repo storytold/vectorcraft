@@ -177,11 +177,12 @@ pub(crate) fn cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8
 }
 
 /// The palette of an Indexed image whose base is CMYK.
-struct CmykPalette {
+struct CmykPalette<'a> {
     /// Four ink bytes for each entry, as many entries as the color space's `hival` + 1.
     inks: Vec<u8>,
-    /// The CMYK profile of a four-component `ICCBased` base ([`cmyk_profile`]).
-    icc: Option<Vec<u8>>,
+    /// The profile stream of a four-component `ICCBased` base, read ([`cmyk_profile`]) only once
+    /// the image's samples are in CMYK.
+    profile: Option<Stream<'a>>,
     /// Whether the base is DeviceCMYK, which a PDF/X output intent describes.
     device: bool,
 }
@@ -197,7 +198,7 @@ const MAX_CMYK_PALETTE: usize = 256 * 4;
 /// as before, for any other color space, a `hival` outside 0 to 255 (a real one truncated, as the
 /// interpreter reads it), a lookup that can't be read or is longer than the largest palette, and
 /// one shorter than `hival` + 1 entries.
-fn cmyk_palette(d: &Dict<'_>) -> Option<CmykPalette> {
+fn cmyk_palette<'a>(d: &Dict<'a>) -> Option<CmykPalette<'a>> {
     let a = d.get::<Array<'_>>(key(d, b"ColorSpace", b"CS"))?;
     let mut it = a.flex_iter();
     if !matches!(it.next::<Name<'_>>()?.as_ref(), b"Indexed" | b"I") {
@@ -239,9 +240,7 @@ fn cmyk_palette(d: &Dict<'_>) -> Option<CmykPalette> {
         return None;
     }
     let inks = table.get(..entries * 4)?.to_vec();
-    // The profile is read last, so that a palette refused above doesn't decode it.
-    let icc = profile.as_ref().and_then(cmyk_profile);
-    Some(CmykPalette { inks, icc, device })
+    Some(CmykPalette { inks, profile, device })
 }
 
 /// An Indexed image whose palette is CMYK ([`cmyk_palette`]) in CMYK: each pixel its palette
@@ -292,7 +291,8 @@ fn indexed_cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8]>)
             inks.extend_from_slice(palette.inks.get(index * 4..index * 4 + 4).unwrap_or(&[0; 4]));
         }
     }
-    let icc = palette.icc.or_else(|| intent.filter(|_| palette.device).map(<[u8]>::to_vec));
+    // The base's profile is read last, so that an image refused above doesn't decode it.
+    let icc = palette.profile.as_ref().and_then(cmyk_profile).or_else(|| intent.filter(|_| palette.device).map(<[u8]>::to_vec));
     Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff_with_icc(&i, icc.as_deref())).map(Some).ok_or(UNREAD)
 }
 
