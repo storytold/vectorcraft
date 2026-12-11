@@ -568,16 +568,17 @@ fn area_frame_controls_read_and_edit_the_frame_through_a_preview_and_commit() {
     let mut s = session();
     let id = pick_painted_frame(&mut s);
     let characters = text(&s, id).runs;
-    let opacity = 0.5;
+    // Paint commands take percentages, while the proxy reports a fraction.
+    let percent = 50.0;
     s.begin_interaction("Fill opacity").unwrap();
-    for value in [0.75, opacity] {
+    for value in [75.0, percent] {
         s.preview("paint.setFill", &json!({"opacity": value})).unwrap();
-        assert_eq!(s.proxy_opacity(false), Some(value));
+        assert_eq!(s.proxy_opacity(false), Some(value / 100.0));
     }
     s.commit_interaction().unwrap();
-    s.execute("paint.setStroke", &json!({"opacity": opacity / 2.0})).unwrap();
-    assert_eq!(s.proxy_opacity(false), Some(opacity));
-    assert_eq!(s.proxy_opacity(true), Some(opacity / 2.0));
+    s.execute("paint.setStroke", &json!({"opacity": percent / 2.0})).unwrap();
+    assert_eq!(s.proxy_opacity(false), Some(0.5));
+    assert_eq!(s.proxy_opacity(true), Some(0.25));
 
     s.begin_interaction("Stroke Weight").unwrap();
     for weight in [3.0, 6.0] {
