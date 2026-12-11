@@ -1867,6 +1867,25 @@ fn create_gradient_mesh_keeps_the_inks_of_freeform_points() {
     }
 }
 
+/// In a CMYK document, Create Gradient Mesh mixes freeform points in different models as inks, as
+/// the canvas draws them: cyan and a Gray (black ink) give mesh points of cyan and black ink only,
+/// with both inks in the middle.
+#[test]
+fn create_gradient_mesh_mixes_points_in_different_models_as_inks() {
+    let mut s = cmyk_session();
+    let (cyan, gray) = (json!({"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}), json!({"gray": 0.5}));
+    let id = freeform_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), [cyan.clone(), cyan, gray.clone(), gray]);
+    run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2}));
+    let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!() };
+    assert!(!m.points.is_empty());
+    let mixed = m.points.iter().map(|p| inks(p.color)).filter(|[c, _, _, k]| *c > 0.05 && *k > 0.05).count();
+    assert!(mixed > 0, "a point between cyan and the Gray carries both inks");
+    for p in &m.points {
+        let [_, m, y, _] = inks(p.color);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "{:?}", p.color);
+    }
+}
+
 #[test]
 fn expanded_colours_keep_the_stops_colour_model() {
     let mut s = session();
@@ -1928,12 +1947,14 @@ fn a_freeform_gradient_expands_with_the_inks_of_its_points() {
     for c in expanded(&mut s, 1.0) {
         assert!(close_inks(inks(c), [0.5, 0.2, 0.0, 0.1]), "{c:?}");
     }
-    // Points in different models mix in display RGB, stored in a CMYK document as CMYK.
+    // Points in different models in a CMYK document mix as inks, as the canvas draws them: cyan and
+    // a Gray (black ink) give cyan and black ink only.
     let (cyan, gray) = (ink(1.0, 0.0, 0.0, 0.0), json!({"gray": 0.5}));
     let mut s = cmyk_session();
     freeform_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), [cyan.clone(), cyan, gray.clone(), gray]);
     for c in expanded(&mut s, 2.5) {
-        inks(c);
+        let [_, m, y, _] = inks(c);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "{c:?}");
     }
 }
 
