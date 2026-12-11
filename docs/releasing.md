@@ -117,8 +117,16 @@ so neither the MSI nor the portable zip needs the Visual C++ redistributable. Th
 to the target triple, so host build scripts aren't affected.
 
 - Before packaging, the script checks each binary's PE machine type against `-Arch` (an x64 build
-  can never ship labelled arm64), that `vectorcraft.exe` is a GUI program (no console window) and
-  that `vectorcraft-cli.exe` is a console program.
+  can never ship labelled arm64), that `vectorcraft.exe` is a GUI program (no console window),
+  that `vectorcraft-cli.exe` is a console program and that `vectorcraft_thumbnail_handler.dll` is
+  a DLL. When the packaging process has the package's architecture, it also loads the DLL and
+  checks its four COM exports.
+- **Thumbnail handler:** both packages put `vectorcraft_thumbnail_handler.dll` (the Explorer
+  thumbnail handler for `.vectorcraft`, `.drawcraft` and `.vctemplate` files) next to
+  `vectorcraft-cli.exe`, which it runs from its own folder. The MSI writes the handler's
+  registration under `Software\Classes` in the installation's scope and removes it on uninstall;
+  in the portable folder, `regsvr32 vectorcraft_thumbnail_handler.dll` registers it for the
+  current user.
 - **Portable zip:** it ships `packaging/windows/portable.txt` beside `vectorcraft.exe`. That
   marker (or a `VectorCraft.portable` file) switches on portable mode, as in PhotoCraft: `ui.json`
   and the folders next to it (Swatches, Graphic Styles, Fonts, Data Recovery, logs…) go to

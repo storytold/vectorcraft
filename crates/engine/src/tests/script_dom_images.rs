@@ -287,11 +287,11 @@ fn a_file_that_is_not_an_image_is_refused_before_placing() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// How many times the engine read the file at `path` on this thread since the last call.
+/// How many times the engine read the file at `path` on this thread since the last call. The
+/// paths are compared by their components, so `\` and `/` match on Windows.
 #[cfg(not(target_arch = "wasm32"))]
 fn reads_of(path: &Path) -> usize {
-    let path = path.to_string_lossy();
-    crate::cmd::fileio::FILES_READ.with(|r| r.take().iter().filter(|p| plain_path(p) == path).count())
+    crate::cmd::fileio::FILES_READ.with(|r| r.take().iter().filter(|p| Path::new(&plain_path(p)) == path).count())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -338,7 +338,9 @@ fn placed_items_add_is_bounded() {
 #[test]
 fn relink_denied_path_preserves_old_link() {
     let base = folder("relink");
-    let (a, b, c) = (base.join("main/a.png"), base.join("main/b.png"), base.join("outside/c.png"));
+    // The engine stores the path a script relinks to with the system's own separators, so each
+    // name is joined separately.
+    let (a, b, c) = (base.join("main").join("a.png"), base.join("main").join("b.png"), base.join("outside").join("c.png"));
     std::fs::write(&a, gray_png(10, 10)).unwrap();
     std::fs::write(&b, gray_png(20, 10)).unwrap();
     std::fs::write(&c, gray_png(30, 10)).unwrap();

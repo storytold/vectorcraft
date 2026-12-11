@@ -209,7 +209,41 @@ const SIZES: &[u8] = br#"{
 /// new value each frame would resolve the tokens again each frame.
 pub fn app_sizes() -> Arc<AppSizes> {
     static SHARED: LazyLock<Arc<AppSizes>> = LazyLock::new(|| Arc::new(AppSizes::parse_or_default(SIZES)));
+    #[cfg(test)]
+    if let Some(sizes) = SIZES_IN_TEST.with(|sizes| sizes.borrow().clone()) {
+        return sizes;
+    }
     Arc::clone(&SHARED)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The sizes [`app_sizes`] gives on this thread while [`with_comfortable_gaps`] runs.
+    static SIZES_IN_TEST: std::cell::RefCell<Option<Arc<AppSizes>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `test` with [`app_sizes`] giving the app's sizes with the compact set's gaps between items on a line
+/// (`space.gap.inline`) and between stacked rows (`space.gap.stack`) at the framework's comfortable values, so a
+/// layout test checks that a dialog or a panel still shows its labels whole and its controls in reach with the wider
+/// gaps. The sizes in force before the call come back when `test` returns or panics.
+#[cfg(test)]
+pub(crate) fn with_comfortable_gaps<R>(test: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<AppSizes>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            SIZES_IN_TEST.with(|sizes| *sizes.borrow_mut() = before);
+        }
+    }
+    let comfortable = craft::theme::sizes::builtin(craft::theme::Size::Comfortable).base.space.gap;
+    let mut sizes: serde_json::Value = serde_json::from_slice(SIZES).unwrap_or_default();
+    if let Some(compact) = sizes.get_mut("compact").and_then(serde_json::Value::as_object_mut) {
+        compact.insert("space.gap.inline".into(), serde_json::json!(comfortable.inline));
+        compact.insert("space.gap.stack".into(), serde_json::json!(comfortable.stack));
+    }
+    let sizes = Arc::new(AppSizes::parse_or_default(&serde_json::to_vec(&sizes).unwrap_or_default()));
+    let _restore = Restore(SIZES_IN_TEST.with(|cell| cell.borrow_mut().replace(sizes)));
+    test()
 }
 
 pub fn semibold(size: f32) -> FontId {
@@ -342,6 +376,33 @@ mod tests {
         let (comfortable, ..) = gap(Arc::new(AppSizes::default()), Size::Comfortable);
         assert!(comfortable > 0.0, "the comfortable rows stand apart: {comfortable}");
         assert!(row >= comfortable - 0.01, "compact rows {row} apart, the framework's comfortable rows {comfortable}: {width:?} {height:?}");
+    }
+
+    /// While a test runs in [`with_comfortable_gaps`], the compact set's inline and stack gaps are the framework's
+    /// comfortable ones and its other sizes stay the app's. The sizes in force before the call come back afterwards,
+    /// after a nested call and after a panic too.
+    #[test]
+    fn comfortable_gaps_widen_only_the_compact_gaps_while_the_test_runs() {
+        use craft::theme::{Size, SizeValue};
+        let comfortable = craft::theme::sizes::builtin(Size::Comfortable).base.space.gap;
+        let own = app_sizes();
+        let (wide, after_nested) = with_comfortable_gaps(|| {
+            let wide = app_sizes();
+            with_comfortable_gaps(|| ());
+            (wide, app_sizes())
+        });
+        assert_eq!(wide.compact.get("space.gap.inline"), Some(&SizeValue::Number(comfortable.inline)));
+        assert_eq!(wide.compact.get("space.gap.stack"), Some(&SizeValue::Number(comfortable.stack)));
+        let mut rest = wide.compact.clone();
+        rest.remove("space.gap.inline");
+        rest.remove("space.gap.stack");
+        assert_eq!(rest, own.compact, "the other compact sizes stay the app's");
+        assert_eq!((&wide.all, &wide.comfortable), (&own.all, &own.comfortable), "the other sets stay the app's");
+        assert!(Arc::ptr_eq(&after_nested, &wide), "a nested call gives back the outer call's sizes");
+        assert!(Arc::ptr_eq(&app_sizes(), &own), "the app's sizes come back after the test");
+        let panicked = std::panic::catch_unwind(|| with_comfortable_gaps(|| panic!("a failing layout test")));
+        assert!(panicked.is_err());
+        assert!(Arc::ptr_eq(&app_sizes(), &own), "the app's sizes come back after a panic");
     }
 
     /// Home's margin and gaps are the framework's page tokens: no size set gives them points of its own, so they follow

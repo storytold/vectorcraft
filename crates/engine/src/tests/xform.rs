@@ -1396,6 +1396,46 @@ fn distort_refuses_type_being_edited_flat() {
     assert_eq!(undo_len(&s), undo + 1);
 }
 
+/// An unplaced gradient in a fill of its own, added to a type object or a symbol instance that a
+/// distort already put in perspective, is fixed to the object's flat box by the next distort or
+/// turn: its art is drawn flat and then projected, so the gradient is placed where the art is.
+#[test]
+fn distort_and_turn_pin_the_gradient_of_type_and_symbol_instances_in_perspective_to_their_flat_box() {
+    let fill_geom = |s: &Session, id: NodeId| match s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => g.geom,
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    for symbol in [false, true] {
+        for turn in [false, true] {
+            let mut s = session();
+            let id = type_or_instance(&mut s, symbol);
+            let b = bounds(&s, id);
+            let quad = [(0.1, 0.05), (0.9, 0.0), (1.2, 1.1), (0.0, 1.0)].map(|(u, v)| [b.x0 + u * b.width(), b.y0 + v * b.height()]);
+            s.execute("object.distort", &json!({ "corners": quad })).unwrap();
+            s.execute("appearance.addFill", &json!({})).unwrap();
+            s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+            assert!(fill_geom(&s, id).is_none(), "the new gradient is unplaced");
+            let mut flat = s.doc().unwrap().doc.node(id).unwrap().clone();
+            flat.extras_mut().perspective = None;
+            let flat = flat.geometric_bounds().unwrap();
+            assert!((bounds(&s, id).width() - flat.width()).abs() > 1.0, "the drawn box is not the flat one");
+            if turn {
+                s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+                let g = fill_geom(&s, id).expect("placed by the turn");
+                assert!((g.length() - flat.width()).abs() < 1e-6, "{g:?} against the flat box {flat:?}");
+            } else {
+                let b = bounds(&s, id);
+                let quad = [(0.0, 0.0), (1.0, 0.1), (0.9, 1.0), (0.1, 0.9)].map(|(u, v)| [b.x0 + u * b.width(), b.y0 + v * b.height()]);
+                s.execute("object.distort", &json!({ "corners": quad })).unwrap();
+                let g = fill_geom(&s, id).expect("placed by the distort");
+                let want = vectorcraft_color::GradientGeom::fit(vectorcraft_color::GradientKind::Linear, flat, 0.0);
+                assert!(g.start.distance(want.start) < 1e-6 && g.end.distance(want.end) < 1e-6, "{g:?} against {want:?}");
+            }
+        }
+    }
+}
+
 /// Image info gives a distorted image's resolution at its middle, not the resolution it had
 /// before the distort.
 #[test]
