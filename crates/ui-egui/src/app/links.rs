@@ -73,11 +73,15 @@ impl VectorcraftApp {
     /// Linked files another app changed while their document is open: every two seconds, and as
     /// soon as the window comes back to the front, stamp the active document's linked files on a
     /// worker thread and act on the changed ones as Preferences › File Handling › Update Links
-    /// says ([`vectorcraft_engine::link_watch`]). No look starts while a dialog or popup is open, so
-    /// an Ask When Modified question never goes unseen. A panel in an icon column's flyout does not
-    /// count ([`Self::dialog_has_keys`]).
+    /// says ([`vectorcraft_engine::link_watch`]). Completed scans wait and no new scan starts while a dialog or popup is
+    /// open, so an Ask When Modified question never replaces another confirmation. A panel in an icon column's flyout
+    /// does not count ([`Self::dialog_has_keys`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn tick_link_updates(&mut self, ctx: &egui::Context, now: f64) {
+        // A scan can finish after another confirmation opens. Keep its result until that dialog or popup closes.
+        if self.dialog_has_keys() {
+            return;
+        }
         if let Some(r) = self.session.poll_link_scan() {
             match r {
                 Ok(r) => {
@@ -104,6 +108,7 @@ impl VectorcraftApp {
         let focused = ctx.input(|i| i.focused);
         let was_focused: bool = ctx.data(|d| d.get_temp(focus_key)).unwrap_or(focused);
         ctx.data_mut(|d| d.insert_temp(focus_key, focused));
+        // Applying a completed scan can itself open a question.
         if self.dialog_has_keys() || self.session.active().is_none() {
             return;
         }
