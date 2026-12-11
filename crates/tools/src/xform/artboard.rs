@@ -10,7 +10,7 @@
 //! the pasteboard is a marquee: the artboards it touches leave the selection or join it. Drag inside
 //! moves it (with its artwork when the `moveArt` option is on; Alt moves a copy and
 //! leaves the artboard where it was; Shift held once the drag is under way keeps the move or copy
-//! to the level, upright or 45° line, counted from General › Constrain Angle), drag a handle resizes it
+//! to the level, upright or 45° line, counted from General › Constrain Angle), drag a handle or edge resizes it
 //! (Shift proportional, Alt from centre; with the `scaleArt` option on, Scale Artwork with Artboard,
 //! always proportional, and the art on it scales with it, as a move takes it), drag on the pasteboard draws a new artboard, Delete removes
 //! the active one (Copy, Cut and Paste take it with its art: `artboard.copy`), the arrow keys move the
@@ -61,6 +61,8 @@ enum Drag {
         handle: Handle,
         rect: Rect,
         grab: Vec2,
+        /// A press off the visible handles can still be an ordinary click.
+        edge: bool,
         began: bool,
     },
     Create {
@@ -366,6 +368,40 @@ impl ArtboardTool {
     fn edge_button_at(&self, cx: &ToolContext, p: Point) -> Option<ArtboardSide> {
         self.edge_buttons(cx).into_iter().find(|(_, at)| at.distance(p) <= cx.tol(EDGE_BUTTON_RADIUS)).map(|(side, _)| side)
     }
+
+    /// Give existing handles priority, then allow a plain press along the active artboard's edges.
+    /// The extra hit area must not steal a press from the artboard that owns the pointer.
+    fn resize_hit(&self, cx: &ToolContext, r: Rect, p: Point, mods: Mods) -> Option<(Handle, bool)> {
+        let tol = cx.tol(5.0);
+        if let Some(handle) = hit_handle(r, p, tol) {
+            return Some((handle, false));
+        }
+        if mods != Mods::default() || cx.doc.artboard_at(p).is_some_and(|index| index != self.active) {
+            return None;
+        }
+        let in_width = (r.x0..=r.x1).contains(&p.x);
+        let in_height = (r.y0..=r.y1).contains(&p.y);
+        [
+            (Handle::Top, (p.y - r.y0).abs(), in_width),
+            (Handle::Right, (p.x - r.x1).abs(), in_height),
+            (Handle::Bottom, (p.y - r.y1).abs(), in_width),
+            (Handle::Left, (p.x - r.x0).abs(), in_height),
+        ]
+        .into_iter()
+        .filter(|&(_, distance, within)| within && distance <= tol)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(handle, _, _)| (handle, true))
+    }
+
+    fn begin_resize(&mut self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
+        let Some(rect) = self.resizable_rect(cx) else { return false };
+        let Some((handle, edge)) = self.resize_hit(cx, rect, p, mods) else { return false };
+        if edge {
+            self.click_art = fittable_bounds(cx, p).map(|bounds| (p, bounds));
+        }
+        self.drag = Some(Drag::Resize { index: self.active, handle, rect, grab: handle.pos(rect) - p, edge, began: false });
+        true
+    }
 }
 
 /// The grid's snapping step (gridline spacing over subdivisions), as `guides::snap_draw` uses.
@@ -406,10 +442,7 @@ impl Tool for ArtboardTool {
                     };
                     return vec![Action::Exec(id.into(), v), Action::Notify("created".into())];
                 }
-                if let Some(r) = self.resizable_rect(cx)
-                    && let Some(handle) = hit_handle(r, p, cx.tol(5.0))
-                {
-                    self.drag = Some(Drag::Resize { index: self.active, handle, rect: r, grab: handle.pos(r) - p, began: false });
+                if self.begin_resize(cx, p, m) {
                     return vec![];
                 }
                 if m == Mods::default() {
@@ -478,13 +511,18 @@ impl Tool for ArtboardTool {
                 out.push(Action::Preview("artboard.move".into(), v));
                 out
             }
-            (PointerKind::Drag, Some(Drag::Resize { index, handle, rect, grab, began })) => {
+            (PointerKind::Drag, Some(Drag::Resize { handle, rect, grab, edge: true, began: false, .. }))
+                if p.distance(handle.pos(rect) - grab) < cx.tol(3.0) =>
+            {
+                vec![]
+            }
+            (PointerKind::Drag, Some(Drag::Resize { index, handle, rect, grab, edge, began })) => {
                 let mut out = vec![];
                 if !began {
                     out.push(Action::Begin("Resize Artboard".into()));
                     self.begin_snapping(cx, index, &[index], self.scale_art);
                 }
-                self.drag = Some(Drag::Resize { index, handle, rect, grab, began: true });
+                self.drag = Some(Drag::Resize { index, handle, rect, grab, edge, began: true });
                 let proportional = m.shift || self.scale_art;
                 let scale = if proportional && handle.is_corner() {
                     let scale = scale_for_drag(rect, handle, p + grab, proportional, m.alt);
@@ -748,10 +786,12 @@ impl Tool for ArtboardTool {
         if self.edge_button_at(cx, p).is_some() {
             return Cursor::Arrow;
         }
-        if let Some(r) = self.resizable_rect(cx)
-            && let Some(h) = hit_handle(r, p, cx.tol(5.0))
-        {
-            return match h {
+        let resize = match self.drag {
+            Some(Drag::Resize { handle, edge: true, .. }) => Some(handle),
+            _ => self.resizable_rect(cx).and_then(|r| self.resize_hit(cx, r, p, m).map(|(handle, _)| handle)),
+        };
+        if let Some(handle) = resize {
+            return match handle {
                 Handle::Top | Handle::Bottom => Cursor::ResizeV,
                 Handle::Left | Handle::Right => Cursor::ResizeH,
                 Handle::TopLeft | Handle::BottomRight => Cursor::ResizeNwSe,

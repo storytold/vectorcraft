@@ -618,6 +618,29 @@ fn a_click_on_an_artboards_right_or_bottom_edge_selects_it() {
     }
 }
 
+#[test]
+fn edge_resize_cursor_and_press_respect_the_active_board_and_its_neighbor() {
+    let mut d = two_boards();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 500.0, 500.0);
+    d.artboards[1].rect = Rect::new(503.0, 0.0, 703.0, 200.0);
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+    let mut t = ArtboardTool::default();
+
+    for (at, expected) in [
+        (Point::new(500.0, 70.0), Cursor::ResizeH),
+        (Point::new(504.0, 70.0), Cursor::Move),
+        (Point::new(506.0, 300.0), Cursor::Crosshair),
+        (Point::new(470.0, 70.0), Cursor::Move),
+        (Point::new(500.0, 0.0), Cursor::ResizeNeSw),
+    ] {
+        assert_eq!(t.cursor(&c, at, Mods::default()), expected, "{at:?}");
+    }
+    t.pointer(&c, &ev(PointerKind::Down, 504.0, 70.0));
+    let actions = t.pointer(&c, &ev(PointerKind::Drag, 529.0, 70.0));
+    assert!(matches!(actions.last(), Some(Action::Preview(id, args)) if id == "artboard.move" && args["index"] == json!(1)));
+}
+
 /// A proportional resize never asks for a side under 1 pt, which the command would lengthen
 /// alone (scaling the art unevenly): both sides grow by one factor instead.
 #[test]

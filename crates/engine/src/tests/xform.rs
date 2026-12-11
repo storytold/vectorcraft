@@ -1716,6 +1716,31 @@ fn artboard_resize_via_handle_and_move_command() {
     assert!(s.execute("artboard.move", &json!({"index": 7, "dx": 1})).is_err());
 }
 
+#[test]
+fn artboard_edge_drags_match_midpoint_handles_in_one_undo() {
+    for (start, delta, expected) in [
+        ((800.0, 300.0), (50.0, 15.0), Rect::new(0.0, 0.0, 850.0, 600.0)),
+        ((800.0, 120.0), (50.0, 15.0), Rect::new(0.0, 0.0, 850.0, 600.0)),
+        ((400.0, 0.0), (15.0, -50.0), Rect::new(0.0, -50.0, 800.0, 600.0)),
+        ((190.0, 0.0), (15.0, -50.0), Rect::new(0.0, -50.0, 800.0, 600.0)),
+        ((800.0, 600.0), (50.0, 40.0), Rect::new(0.0, 0.0, 850.0, 640.0)),
+    ] {
+        let mut s = session();
+        let original = s.doc().unwrap().doc.artboards[0].rect;
+        let history = undo_len(&s);
+        gesture(&mut s, "artboard", &[start, start], Mods::default());
+        assert_eq!(undo_len(&s), history, "click at {start:?}");
+        let end = (start.0 + delta.0, start.1 + delta.1);
+        gesture(&mut s, "artboard", &[start, end, end], Mods::default());
+        let actual = s.doc().unwrap().doc.artboards[0].rect;
+        assert!(close(actual, expected), "drag from {start:?}: {actual:?}");
+        assert_eq!(undo_len(&s), history + 1);
+        assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Resize Artboard");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.artboards[0].rect, original);
+    }
+}
+
 /// Alt-dragging an artboard with the Artboard tool leaves it and its art in place and moves
 /// copies of both.
 #[test]
