@@ -3420,7 +3420,7 @@ through `$`:
   and delete nothing. If these checks pass, `remove()` on a tracing's shown, unlocked source image that is not on a
   locked artboard throws `a tracing's source image cannot leave its tracing` and deletes nothing. `remove()`, the document's `pageItems.removeAll()` and any `textFrames.removeAll()` that
   delete the clipping path of a clip group or clipping layer also release that clipping mask in the same undo step,
-  so the object above the clipping path does not become the new clipping path; a deletion that leaves the clipping
+  so no other member becomes the new clipping path; a deletion that leaves the clipping
   path keeps the mask. When the released group is named `Image Trace` and an image would be left at its bottom, they
   throw `Only Image Trace can make a tracing` and delete nothing. `textFrames.removeAll()` and the `removeAll()` of a
   group's `pageItems`, `groupItems` or `compoundPathItems` throw the same error and delete nothing when they would
@@ -12587,7 +12587,7 @@ object drawn into (its clip group, made on the first paste), whatever Paste Reme
 `edit.pasteInBack` ignore the drawing mode. In Draw Behind, an Alt-drag (Option-drag on macOS) of whole objects with
 the Selection or Direct Selection tool puts each copy directly below its own original, in the original's group or layer,
 and selects the copies: the tools send `object.transform` with `copy` and `drawBehind: true`. The copy of the clipping
-path of a clip group or a clipping layer goes directly above it, so the clipping path stays the bottom object. Without `drawBehind`, and
+path of a clip group or a clipping layer goes directly below it as plain art, and the clipping path keeps clipping. Without `drawBehind`, and
 in Draw Normal and Draw Inside, the copies go directly above; `object.move` and the transform dialogs' Copy,
 `edit.duplicate` and `object.transformAgain` put them above in every drawing mode. When the object drawn into is the one isolation mode isolates (`object.isolate`,
 or a double-click on it with the Selection tool), art drawn or pasted inside it takes isolation mode into its clip group,

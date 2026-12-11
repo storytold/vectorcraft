@@ -2435,7 +2435,7 @@ fn place_and_break_link_round_trip_geometry() {
 }
 
 /// In Draw Behind, Place Symbol Instance puts the instance directly below the bottommost selected
-/// object (beside the compound path that holds a selected path, above a clipping path), or at the
+/// object (beside the compound path that holds a selected path, below a clipping path too), or at the
 /// bottom of the current layer with nothing selected, selected and in one undo step. Draw Normal
 /// and Draw Inside keep it on top, and a locked layer refuses it with no edit.
 #[test]
