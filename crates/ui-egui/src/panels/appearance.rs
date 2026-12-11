@@ -198,6 +198,8 @@ pub(crate) struct AppearancePanel {
     pub(crate) popup_row: Option<RowKey>,
     /// The fill/stroke row whose swatch shows the document's swatches.
     pub(crate) swatches_for: Option<RowKey>,
+    /// Reveal the current swatch on the next opening, without pinning subsequent scrolling.
+    reveal_swatch: bool,
     /// The row whose context menu the list last asked for.
     pub(crate) menu: Option<RowKey>,
     /// The Rasterize effect whose inline editor has Other picked as its Resolution.
@@ -1478,6 +1480,7 @@ fn swatch_pressed(app: &mut VectorcraftApp, key: RowKey, painted: Painted, shift
             select_row(app, Sel::Contents);
             // A second click still opens the same swatches, including when used as a double-click.
             let panel = &mut app.ui.appearance_panel;
+            panel.reveal_swatch = panel.swatches_for != Some(key) || panel.characters_swatch_target != Some(painted);
             panel.swatches_for = Some(key);
             panel.characters_swatch_target = Some(painted);
             return;
@@ -1485,6 +1488,7 @@ fn swatch_pressed(app: &mut VectorcraftApp, key: RowKey, painted: Painted, shift
         _ if !shift => {
             let panel = &mut app.ui.appearance_panel;
             panel.swatches_for = (panel.swatches_for != Some(key)).then_some(key);
+            panel.reveal_swatch = panel.swatches_for.is_some();
             return;
         }
         Painted::Item(i) => select_row(app, Sel::Item(i)),
@@ -1543,10 +1547,11 @@ fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey,
         app.ui.appearance_panel.swatches_for = None;
         return;
     };
+    let reveal = std::mem::take(&mut panel.reveal_swatch);
     let mut open = true;
     let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open))
         .opened_by(opener)
-        .show(ui, |ui, _| swatch_picker(app, ui, *target, current.as_deref()))
+        .show(ui, |ui, _| swatch_picker(app, ui, *target, current.as_deref(), reveal))
         .inner;
     if !open || picked == Some(true) {
         app.ui.appearance_panel.swatches_for = None;
@@ -1598,8 +1603,8 @@ fn doc_swatches(doc: &Document) -> impl Iterator<Item = (&String, &Paint)> {
 }
 
 /// The document's swatches (its own, then its groups') as chips, with `current` (the swatch the target's paint comes
-/// from) chosen; a pick paints `target`. Whether a swatch was picked.
-fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current: Option<&str>) -> bool {
+/// from) chosen and revealed when `reveal` requests it; a pick paints `target`. Whether a swatch was picked.
+fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current: Option<&str>, reveal: bool) -> bool {
     // The source borrows the document until it drops, before the pick runs its command.
     let (name, none) = {
         let Some(st) = app.session.active() else { return false };
@@ -1612,14 +1617,17 @@ fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current
         });
         let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc }, fns);
         let chosen = current.map(str::to_owned).map_or_else(Selection::default, Selection::single);
-        let out = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
+        let mut browser = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
             .selection(Bind::given(chosen))
             .tiles(PresetTiles::Chips)
             .view_lock(PresetView::Grid)
             .row_menu(PresetRowMenu::Off)
             .columns(SWATCH_COLUMNS)
-            .max_rows(SWATCH_ROWS)
-            .show(ui);
+            .max_rows(SWATCH_ROWS);
+        if let Some(name) = current.filter(|_| reveal) {
+            browser = browser.reveal(name.to_owned());
+        }
+        let out = browser.show(ui);
         let picked = out.events.into_iter().find_map(|event| match event {
             PresetEvent::Select { key, .. } | PresetEvent::Activate { key, .. } => Some(key),
             _ => None,

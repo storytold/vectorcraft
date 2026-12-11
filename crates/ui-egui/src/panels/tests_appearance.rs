@@ -1057,6 +1057,9 @@ fn a_rows_swatches_choose_nothing_for_a_paint_no_swatch_holds() {
     panel.frame();
     assert!(panel.shows("Black"), "the swatches are open");
     assert!(!panel.selected("Black") && !panel.selected("White") && !panel.selected("[None]"), "no swatch is chosen");
+    panel.click("Black");
+    panel.click(&chip_of("Fill:"));
+    assert!(panel.selected("Black"), "a picker with no matching swatch still applies a pick");
 }
 
 /// The Characters fill swatch of a type object shows the characters' swatch chosen.
@@ -1073,7 +1076,7 @@ fn the_characters_swatches_show_the_characters_swatch_chosen() {
     assert!(panel.selected("Orange") && !panel.selected("Black"), "the characters' swatch is chosen");
 }
 
-/// With more swatches than the popover shows at once, opening it scrolls the row's swatch into view.
+/// A long picker reveals the current swatch on each opening and lets the user scroll away between openings.
 #[test]
 fn a_rows_swatches_open_scrolled_to_its_current_swatch() {
     let mut app = app_with_rect();
@@ -1085,8 +1088,47 @@ fn a_rows_swatches_open_scrolled_to_its_current_swatch() {
     panel.click(&chip_of("Fill:"));
     panel.frame();
     panel.frame();
-    assert!(panel.shows("Ink 199") && panel.in_view("Ink 199"), "the last swatch is in view");
-    assert!(panel.selected("Ink 199"), "and chosen");
+    assert!(panel.selected("Ink 199"), "the current swatch is chosen");
+    assert!(panel.rect("Swatches").contains_rect(panel.rect("Ink 199")), "the current chip is inside the picker viewport");
+    let revealed = panel.rect("Ink 199");
+    panel.scroll_at(revealed.center(), 2000.0);
+    panel.frame();
+    assert!(panel.rect("Swatches").contains_rect(panel.rect("Ink 0")), "scrolling to the start is preserved");
+    panel.click(&chip_of("Fill:"));
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    panel.frame();
+    assert!(panel.rect("Swatches").contains_rect(panel.rect("Ink 199")), "reopening reveals the current swatch again");
+    panel.click("Ink 199");
+    assert!(!panel.shows("Ink 199"), "the revealed chip takes a click and closes the picker");
+}
+
+/// Repeated activation of an open Characters picker preserves scrolling; closing and reopening reveals again.
+#[test]
+fn the_characters_swatches_reveal_only_on_open() {
+    let mut app = app_with_rect();
+    let t = run(&mut app, "text.create", json!({"x": 0, "y": 60, "text": "Hi"}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [t]}));
+    for i in 0..200 {
+        run(&mut app, "swatch.new", json!({"name": format!("Ink {i}"), "color": format!("#{:02x}{:02x}40", i % 256, (i * 7) % 256)}));
+    }
+    run(&mut app, "paint.setFill", json!({"swatch": "Ink 199", "target": "contents", "id": t}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click("Characters fill swatch");
+    panel.frame();
+    panel.frame();
+    let revealed = panel.rect("Ink 199");
+    assert!(panel.rect("Swatches").contains_rect(revealed), "the Characters picker reveals its current chip");
+    panel.scroll_at(revealed.center(), 2000.0);
+    panel.click("Characters fill swatch");
+    assert!(panel.rect("Swatches").contains_rect(panel.rect("Ink 0")), "another activation preserves the scroll to the start");
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!panel.shows("Ink 199"), "Escape closes the picker");
+    panel.click("Characters fill swatch");
+    panel.frame();
+    panel.frame();
+    panel.click("Ink 199");
+    assert!(!panel.shows("Ink 199"), "reopening reveals a chip that can be picked");
 }
 
 /// "weight target": the stroke row's weight is the same field with or without a selection: typed in,
