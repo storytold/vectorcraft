@@ -499,6 +499,11 @@ impl Panel {
         self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
     }
 
+    /// The full texts of the runs the latest frame painted cut, with an ellipsis.
+    pub(crate) fn cut_texts(&self) -> Vec<String> {
+        self.fixture.texts().iter().filter(|t| t.elided).map(|t| t.text.clone()).collect()
+    }
+
     /// The clip rects the latest frame painted `text` under, one for each whole run.
     pub(crate) fn painted_clips(&self, text: &str) -> Vec<Rect> {
         self.fixture.texts().iter().filter(|t| t.text == text).map(|t| t.clip).collect()
