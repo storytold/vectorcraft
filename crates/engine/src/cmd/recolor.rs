@@ -1111,7 +1111,7 @@ fn paints<'a>(m: &'a Node, count: &mut impl FnMut(&Color, Option<&str>, Option<f
         }
     }
     if let NodeKind::Mesh(mesh) = &m.kind {
-        mesh.points.iter().for_each(|p| count(&p.color, None, None, false));
+        mesh.points.iter().for_each(|p| count(&p.color, p.swatch.as_deref(), p.swatch.is_some().then_some(p.tint), false));
     }
 }
 

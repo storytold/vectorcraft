@@ -1164,13 +1164,13 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             return Ok(());
         }
         if index.is_none()
-            && let Paint::Solid { color, .. } = paint
+            && matches!(paint, Paint::Solid { .. })
             && let Some((_, points)) = mesh_points.iter().find(|(id, _)| *id == n.id)
             && let NodeKind::Mesh(m) = &mut n.kind
         {
             for i in points {
                 if let Some(q) = m.points.get_mut(*i) {
-                    q.color = *color;
+                    q.set_paint(paint);
                 }
             }
             return Ok(());

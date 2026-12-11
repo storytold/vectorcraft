@@ -579,25 +579,47 @@ impl Exporter<'_> {
     /// 8.7.4.5.7): each patch blends its corner colours bilinearly, as the canvas draws it, and
     /// the viewer or RIP does so smoothly at its own resolution. Cutting the mesh into flat quads
     /// instead banded, left seams between them, and made files with many meshes very large.
-    /// Corner colours are written as [`Self::page_color`] writes any colour; RGB among other
+    /// Corner colours linked to spot swatches are written in their inks ([`Self::mesh_spots`]).
+    /// Others are written as [`Self::page_color`] writes any colour; RGB among other
     /// models goes through RGB, as the writer needs one colour space a shading (ink-based ones:
     /// CMYK and grey, merge). `false` when it isn't written so: the caller draws it expanded.
     /// That is a mesh with see-through points (their opacities would be a soft mask of another
     /// patch shading, which a common viewer, Poppler, draws with gaps and too opaque; the quads
     /// carry their own opacity), an invalid mesh, or one beyond the coordinates a file holds.
     fn mesh(&mut self, s: &mut Surface, m: &vectorcraft_doc::live::GradientMesh) -> bool {
-        if !m.is_valid() || !m.points.iter().all(|p| p.opacity >= 1.0) {
+        if !m.is_valid() {
+            return false;
+        }
+        if !m.points.iter().all(|p| p.opacity >= 1.0) {
+            let prints_spot = |i: usize| {
+                let p = &m.points[i];
+                p.tint > 0.0
+                    && p.swatch
+                        .as_deref()
+                        .is_some_and(|name| name == vectorcraft_color::swatch::REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot))
+            };
+            let loses_spot = m.points.iter().any(|p| p.opacity < 1.0)
+                && (0..m.rows as usize).any(|r| {
+                    (0..m.cols as usize).any(|c| {
+                        [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)].into_iter().any(prints_spot)
+                            && matches!(m.paint_at(r, c, 0.5, 0.5).0, Paint::Solid { swatch: None, .. })
+                    })
+                });
+            if loses_spot {
+                self.warn("gradient meshes with see-through points that mix a spot color with other colors are exported without the spot ink there");
+            }
             return false;
         }
         let Some(bounds) = m.bounds() else { return false };
         if !writable(s, Affine::IDENTITY, bounds) {
             return false;
         }
-        let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
-        let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
-        let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
-        let colors: Vec<krilla::color::Color> =
-            page.iter().map(|c| if mixed && rgb { color(&c.in_model(vectorcraft_color::cms::Model::Rgb)) } else { color(c) }).collect();
+        let colors: Vec<krilla::color::Color> = self.mesh_spots(m).unwrap_or_else(|| {
+            let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
+            let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
+            let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
+            page.iter().map(|c| if mixed && rgb { color(&c.in_model(vectorcraft_color::cms::Model::Rgb)) } else { color(c) }).collect()
+        });
         let pt = |p: craft_geom::Point| (p.x as f32, p.y as f32);
         let mut patches = Vec::with_capacity(m.rows as usize * m.cols as usize);
         for r in 0..m.rows as usize {

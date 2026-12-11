@@ -2,7 +2,8 @@
 //! paint read from the document and sent back through a command arrives unchanged.
 
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Freeform, FreeformPoint, GradientPaint, GradientStop};
+use vectorcraft_color::{Color, Freeform, FreeformPoint, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::Document;
 
 /// A colour as a `color` param in its own model: `[r,g,b]`, `{c,m,y,k}`, `{gray}` or `{l,a,b}`.
 pub fn color_json(c: &Color) -> Value {
@@ -11,6 +12,23 @@ pub fn color_json(c: &Color) -> Value {
         Color::Cmyk { c, m, y, k } => json!({"c": c, "m": m, "y": y, "k": k}),
         Color::Gray { k } => json!({"gray": k}),
         Color::Lab { l, a, b } => json!({"l": l, "a": a, "b": b}),
+    }
+}
+
+/// Add solid `paint` to the `params` of a command that colors gradient mesh points: the `swatch`
+/// of `doc` it is linked to and its `tint` %, or its `color` as it is when it has no link or shows
+/// another color than the swatch. Adds nothing for any other paint.
+pub fn add_point_paint(params: &mut Value, doc: &Document, paint: &Paint) {
+    let Paint::Solid { color, swatch, tint } = paint else { return };
+    match swatch.as_deref().filter(|name| doc.tint_paint(name, *tint).as_ref() == Some(paint)) {
+        Some(name) => {
+            params["swatch"] = json!(name);
+            params["tint"] = json!(f64::from(*tint) * 100.0);
+        }
+        None => {
+            params["color"] = color_json(color);
+            params["keepModel"] = json!(true);
+        }
     }
 }
 

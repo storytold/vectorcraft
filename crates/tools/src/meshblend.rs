@@ -18,7 +18,6 @@
 
 use craft_geom::Point;
 use serde_json::json;
-use vectorcraft_color::Paint;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -299,19 +298,14 @@ impl Tool for MeshTool {
                 }
                 self.edit.unfocus();
                 let Some((top, leaf)) = hit_top(cx, p) else { return vec![] };
-                let color = match (&cx.paint.fill, ev.mods.shift) {
-                    (Paint::Solid { color, .. }, false) => Some(crate::params::color_json(color)),
-                    _ => None,
-                };
                 // A click that hits an edge from just outside adds the lines at the edge.
                 let tol = cx.hit_options().tol;
                 for id in [leaf, top] {
                     match cx.doc.node(id).map(|n| &n.kind) {
                         Some(NodeKind::Mesh(_)) => {
                             let mut params = json!({"id": id.0, "x": p.x, "y": p.y, "tolerance": tol});
-                            if let Some(c) = &color {
-                                params["color"] = c.clone();
-                                params["keepModel"] = json!(true);
+                            if !ev.mods.shift {
+                                crate::params::add_point_paint(&mut params, cx.doc, &cx.paint.fill);
                             }
                             return vec![Action::Exec("object.mesh.addLine".into(), params)];
                         }

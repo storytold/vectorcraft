@@ -87,6 +87,39 @@ impl Exporter<'_> {
         }
     }
 
+    /// The colors of the points of a gradient mesh that prints spot inks, as [`Self::spot_stops`]
+    /// writes the stops of a gradient: tints of one ink, or with other inks in a DeviceN space. A
+    /// mesh of Registration tints and paper white is written on every plate. If a mesh mixes a
+    /// positive Registration tint with other colors, the exporter warns that Registration will be
+    /// omitted from spot plates. `None` when no point prints a spot ink, and, with a warning, when
+    /// the points can't share such a space: their colors are then written as they show.
+    pub(super) fn mesh_spots(&mut self, m: &vectorcraft_doc::live::GradientMesh) -> Option<Vec<krilla::color::Color>> {
+        use vectorcraft_color::{Gradient, GradientStop, swatch::REGISTRATION};
+        if m.points.iter().all(|p| p.swatch.is_none()) {
+            return None;
+        }
+        // Paper white points print 0% of Registration.
+        let registration = |p: &vectorcraft_doc::live::MeshPoint| match &p.swatch {
+            Some(name) => (name == REGISTRATION).then_some(p.tint),
+            None => paper(&p.color).then_some(0.0),
+        };
+        if let Some(tints) = m.points.iter().map(registration).collect::<Option<Vec<f32>>>() {
+            return Some(tints.into_iter().map(|t| self.solid(&Color::BLACK, Some(REGISTRATION), t)).collect());
+        }
+        if m.points.iter().any(|p| p.swatch.as_deref() == Some(REGISTRATION) && p.tint > 0.0) {
+            self.warn("gradient meshes that mix Registration with other colors are exported without it on the spot plates");
+        }
+        // One stop a point, each apart from the next so that every stop draws.
+        let stops = m
+            .points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| GradientStop { swatch: p.swatch.clone(), tint: p.tint, ..GradientStop::new(i as f32, p.color) })
+            .collect();
+        let stops = self.spot_stops(&Gradient { stops, ..Default::default() })?;
+        Some(stops.into_iter().map(|(_, color, _)| color).collect())
+    }
+
     /// The stops of a gradient whose every stop is a tint of one spot ink (or paper white, 0% of
     /// it) as tints of that ink — a Separation shading — with midpoints as explicit stops (the
     /// tint and opacity there are halfway). A gradient that mixes a spot ink with other colors

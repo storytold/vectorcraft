@@ -488,6 +488,9 @@ fn without_links(mut n: Node, same: &HashMap<String, String>) -> Node {
             _ => {}
         }
     }
+    if let NodeKind::Mesh(m) = &mut n.kind {
+        m.points.iter_mut().for_each(|p| (p.swatch, p.tint) = (None, 1.0));
+    }
     if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
             *c = Arc::new(without_links((**c).clone(), same));

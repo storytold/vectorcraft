@@ -539,6 +539,11 @@ fn a_color_dropped_on_a_selected_mesh_recolors_the_point_or_patch_under_it() {
     let n = undo_len(&app);
     drop(&mut app, blue, patch);
     assert_eq!(undo_len(&app), n, "the same color records no step");
+    // A spot color stays linked to its swatch.
+    app.run("swatch.new", json!({"name": "Gold", "color": "#c8a028", "spot": true})).unwrap();
+    let gold = app.session.active().unwrap().doc.tint_paint("Gold", 0.4).unwrap();
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint(gold.clone())), m.points[4].p, DropOperation::Move).unwrap();
+    assert_eq!(mesh(&app).unwrap().points[4].paint(), gold);
 }
 
 /// Carried artwork dropped in another document is copied there and the source stays; a source edited since the carry

@@ -408,7 +408,7 @@ pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
         .into_iter()
         .map(|q| {
             let mut ap = Appearance::default();
-            let mut fl = FillLayer::new(Paint::solid(q.color));
+            let mut fl = FillLayer::new(q.paint);
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
             Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap)

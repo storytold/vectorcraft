@@ -5,7 +5,7 @@
 use craft::pdf::syntax::content::{TypedIter, ops::TypedInstruction};
 use craft::pdf::syntax::object::{Name, Object};
 use craft_geom::{Rect, shapes};
-use vectorcraft_color::Color;
+use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
@@ -139,6 +139,33 @@ fn a_gradient_mesh_is_written_as_a_smooth_patch_shading() {
     assert_similar(&render_artboard(&d), &render_artboard(&back), 6.0, 0.01);
 }
 
+/// A mesh of Registration tints and paper white prints on every plate, and stays a shading.
+#[test]
+fn a_registration_mesh_is_written_on_every_plate() {
+    let mut d = doc(|_, _| Color::WHITE, 1.0);
+    d.color_mode = ColorMode::Cmyk;
+    let l = d.layers[0].id;
+    let id = d.node(l).unwrap().children().unwrap()[0].id;
+    let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+    for p in &mut m.points[1..] {
+        p.set_paint(&vectorcraft_color::Paint::registration());
+    }
+    let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let text = String::from_utf8_lossy(&report.bytes).into_owned();
+    assert!(text.contains("/Separation/All") || text.contains("/Separation /All"));
+    assert!(text.contains("/ShadingType 6"));
+
+    let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+    m.points[0].color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
+    let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    assert!(
+        report.warnings.iter().any(|w| w == "gradient meshes that mix Registration with other colors are exported without it on the spot plates"),
+        "{:?}",
+        report.warnings
+    );
+}
+
 #[test]
 fn a_cmyk_mesh_is_written_smooth_in_its_inks() {
     let cmyk = |r: usize, c: usize| Color::Cmyk { c: r as f32 / 2.0, m: c as f32 / 2.0, y: 0.2, k: 0.0 };
@@ -166,6 +193,27 @@ fn a_see_through_mesh_is_still_written_as_quads() {
     assert_eq!(kinds(&back).0, 0);
     // The seams between quads, as before.
     assert_similar(&render_artboard(&d), &render_artboard(&back), 6.0, 0.05);
+}
+
+#[test]
+fn a_see_through_mesh_warns_when_spot_ink_is_lost() {
+    let mut d = doc(rgb, 0.5);
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+    let tint_paint = |tint| Paint::Solid { color: gold.tinted(tint), swatch: Some("Gold".into()), tint };
+    let l = d.layers[0].id;
+    let id = d.node(l).unwrap().children().unwrap()[0].id;
+    let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+    for p in &mut m.points[1..] {
+        p.set_paint(&tint_paint(0.75));
+    }
+    let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("exported without the spot ink there")), "{:?}", report.warnings);
+
+    let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+    m.points[0].set_paint(&tint_paint(0.25));
+    let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 }
 
 #[test]

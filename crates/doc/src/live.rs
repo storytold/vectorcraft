@@ -889,7 +889,7 @@ mod tests {
         let big = mesh(150).quads(64);
         assert!(big.len() <= GradientMesh::MAX_QUADS && big.len() >= 22_500, "{} quads", big.len());
         // More patches than the budget has quads is malformed, as a point count that doesn't fit is.
-        let point = MeshPoint { p: Point::ZERO, color: Color::rgb(0.0, 0.0, 0.0), opacity: 1.0, handles: [Vec2::ZERO; 4] };
+        let point = MeshPoint::new(Point::ZERO, Color::rgb(0.0, 0.0, 0.0), 1.0, [Vec2::ZERO; 4]);
         let huge = GradientMesh { rows: 2000, cols: 2000, points: vec![point; 2001 * 2001] };
         assert!(!huge.is_valid());
         assert!(huge.quads(1).is_empty());
@@ -1299,11 +1299,59 @@ mod tests {
         assert_eq!(m.points[m.idx(1, 1)].color.to_hex(), "#ffffff");
     }
 
+    /// A mesh of a swatch's tint keeps the link: the highlight lightens it to a lighter tint, a new
+    /// line's points and the flat pieces take the tint between their corners, and a corner linked
+    /// to another swatch (unlike a paper white one) leaves them unlinked.
+    #[test]
+    fn a_mesh_of_a_swatch_tint_keeps_its_link() {
+        let ink = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+        let linked = |name: &str, tint: f32| Paint::Solid { color: ink.tinted(tint), swatch: Some(name.into()), tint };
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mesh = |n, app| GradientMesh::for_path_painted(&square, n, n, &linked("Spot", 0.4), app, 50.0).unwrap();
+        let m = mesh(2, MeshAppearance::ToCenter);
+        assert_eq!(m.points[0].paint(), linked("Spot", 0.4));
+        let centre = &m.points[m.idx(1, 1)];
+        assert_eq!(centre.swatch.as_deref(), Some("Spot"));
+        assert!((centre.tint - 0.2).abs() < 1e-6, "{}", centre.tint);
+
+        let mut m = mesh(1, MeshAppearance::Flat);
+        m.points[1].set_paint(&linked("Spot", 0.8));
+        m.points[3].set_paint(&Paint::solid(Color::WHITE));
+        let halfway = |m: &GradientMesh| match m.paint_at(0, 0, 0.5, 0.5).0 {
+            Paint::Solid { swatch, tint, .. } => (swatch, tint),
+            p => panic!("{p:?}"),
+        };
+        let (swatch, tint) = halfway(&m);
+        assert_eq!(swatch.as_deref(), Some("Spot"));
+        assert!((tint - 0.4).abs() < 1e-6, "{tint}");
+        let mut split = m.clone();
+        let i = split.add_lines_at(Point::new(50.0, 50.0), 0.0).unwrap();
+        assert_eq!(split.points[i].swatch.as_deref(), Some("Spot"));
+        assert!((split.points[i].tint - 0.4).abs() < 1e-6, "{}", split.points[i].tint);
+        for n in [1, 4] {
+            assert!(m.pieces(n).iter().all(|q| matches!(&q.paint, Paint::Solid { swatch: Some(s), .. } if s == "Spot")), "{n}");
+        }
+
+        // A Lab swatch's tints mix in Lab.
+        let lab = Color::Lab { l: 60.0, a: 40.0, b: -20.0 };
+        let mut l = mesh(1, MeshAppearance::Flat);
+        for (q, tint) in l.points.iter_mut().zip([1.0, 0.0, 0.5, 0.5]) {
+            q.set_paint(&Paint::Solid { color: lab.tinted(tint), swatch: Some("Lab".into()), tint });
+        }
+        let (color, _) = l.color_at(0, 0, 0.5, 0.5);
+        let Paint::Solid { color: mixed @ Color::Lab { l, a, b }, tint, .. } = l.paint_at(0, 0, 0.5, 0.5).0 else { panic!("mixed out of Lab") };
+        assert_eq!(color, mixed);
+        assert!((l - 80.0).abs() < 1e-3 && (a - 20.0).abs() < 1e-3 && (b + 10.0).abs() < 1e-3 && (tint - 0.5).abs() < 1e-6, "{l} {a} {b} {tint}");
+
+        m.points[2].set_paint(&linked("Other", 1.0));
+        assert_eq!(halfway(&m), (None, 1.0));
+    }
+
     /// Alt-clicking a point of a mesh from a file with fewer points than its rows and columns need
     /// deletes nothing (it indexed past the points, a panic).
     #[test]
     fn mesh_lines_of_a_malformed_mesh_stay() {
-        let point = |i: u32| MeshPoint { p: Point::new(f64::from(i), 0.0), color: Color::BLACK, opacity: 1.0, handles: [Vec2::ZERO; 4] };
+        let point = |i: u32| MeshPoint::new(Point::new(f64::from(i), 0.0), Color::BLACK, 1.0, [Vec2::ZERO; 4]);
         // An interior row's point and an interior column's point, each with 3 of the 6 points.
         for (rows, cols, index) in [(2, 1, 2), (1, 2, 1)] {
             let mut m = GradientMesh { rows, cols, points: (0..3).map(point).collect() };

@@ -1781,3 +1781,122 @@ fn cmyk_mesh_point_colour_keeps_k() {
     assert!(fills.iter().all(|f| f.len() == 4 && f[0] < 1.5 / 255.0), "no cyan from a CMY black: {fills:?}");
     assert!(fills.iter().any(|f| f[3] > 0.8), "the black corner prints on K: {fills:?}");
 }
+
+/// A CMYK document with spot swatch `Gold` and a 1 × 1 mesh made from a 37% tint of it.
+fn gold_mesh() -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 226.77, "height": 170.08, "colorMode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Gold", "color": {"c": 0, "m": 20, "y": 80, "k": 10}, "spot": true})).unwrap();
+    let a = rect(&mut s, 28.35, 28.35, 170.08, 113.39);
+    s.execute("paint.setStroke", &json!({"ids": [a.0], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": "Gold", "tint": 37})).unwrap();
+    s.execute("object.mesh.create", &json!({"ids": [a.0], "rows": 1, "cols": 1})).unwrap();
+    (s, a)
+}
+
+/// The spot swatch `gold_mesh`'s mesh keeps, from its first point.
+fn mesh_link(s: &Session, a: NodeId) -> (Color, Option<String>, f32) {
+    let q = mesh_of(s, a).points[0].clone();
+    (q.color, q.swatch, q.tint)
+}
+
+/// Whether `document.exportPdf` writes a `Gold` plate (with no warnings).
+fn pdf_has_gold(s: &mut Session) -> bool {
+    let v = s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap();
+    assert_eq!(v["warnings"], json!([]));
+    let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    text.contains("/Separation/Gold") || text.contains("/Separation /Gold")
+}
+
+/// A mesh made from a tint of a spot swatch stays linked to it: an edit of the swatch recolors
+/// the points at their tint, and the PDF writes them on the swatch's own plate.
+#[test]
+fn a_mesh_of_a_spot_tint_follows_its_swatch_and_prints_on_its_plate() {
+    let (mut s, a) = gold_mesh();
+    let base = s.doc().unwrap().doc.global_color("Gold").unwrap();
+    assert_eq!(mesh_link(&s, a), (base.tinted(0.37), Some("Gold".into()), 0.37));
+    assert!(pdf_has_gold(&mut s));
+    let (inks, _) = pdf_fill_colours(&mut s);
+    let Color::Cmyk { m, y, k, .. } = base.tinted(0.37) else { panic!("{base:?}") };
+    assert!(inks.iter().any(|f| f.len() == 4 && (f[1] - m).abs() < 0.01 && (f[2] - y).abs() < 0.01 && (f[3] - k).abs() < 0.01), "{inks:?}");
+
+    let r = s.execute("swatch.edit", &json!({"name": "Gold", "color": {"c": 90, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(r["relinked"], 4, "each of the mesh's points");
+    let base = s.doc().unwrap().doc.global_color("Gold").unwrap();
+    assert_eq!(mesh_link(&s, a), (base.tinted(0.37), Some("Gold".into()), 0.37));
+    assert!(pdf_has_gold(&mut s));
+
+    // See-through points, and Expand, are written as flat pieces on the same plate.
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "opacity": 0.5})).unwrap();
+    assert_eq!(mesh_link(&s, a).1.as_deref(), Some("Gold"), "an opacity leaves the color");
+    assert!(pdf_has_gold(&mut s));
+    sel(&mut s, &[a]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    assert!(pdf_has_gold(&mut s));
+}
+
+/// The colors a spot mesh's separations read carry the swatch link, a deleted swatch unlinks
+/// them, and a pasted mesh brings its swatch along.
+#[test]
+fn a_spot_meshs_link_reaches_separations_paste_and_delete_swatch() {
+    let (mut s, a) = gold_mesh();
+    let mut links = vec![];
+    let mut n = node(&s, a);
+    vectorcraft_doc::inks::map_node_colors(&mut n, &mut |c, link| {
+        links.push(link.map(|(name, tint)| (name.to_string(), tint)));
+        *c
+    });
+    assert!(links.len() >= 4 && links.iter().all(|l| *l == Some(("Gold".into(), 0.37))), "{links:?}");
+
+    sel(&mut s, &[a]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Gold").is_some_and(|w| w.spot), "the swatch came along");
+    let pasted = s.doc().unwrap().selection.objects[0];
+    assert_eq!(mesh_link(&s, pasted).1.as_deref(), Some("Gold"));
+
+    let before = mesh_link(&s, pasted).0;
+    s.execute("swatch.delete", &json!({"names": ["Gold"]})).unwrap();
+    assert_eq!(mesh_link(&s, pasted), (before, None, 1.0));
+}
+
+/// Mesh points take a swatch's link from `paint.setFill` and from the `swatch` of
+/// `object.mesh.setPointColor` and `object.mesh.addLine`; a plain color drops it.
+#[test]
+fn mesh_points_take_and_drop_swatch_links() {
+    let (mut s, a) = gold_mesh();
+    let links = |s: &Session| mesh_of(s, a).points.iter().map(|q| q.swatch.clone().map(|n| (n, q.tint))).collect::<Vec<_>>();
+    let gold = |t: f32| Some(("Gold".to_string(), t));
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(links(&s), [None, gold(0.37), gold(0.37), gold(0.37)]);
+    // A spot ink next to a process ink: both go in one DeviceN space.
+    let v = s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap();
+    assert_eq!(v["warnings"], json!([]));
+    let text = String::from_utf8_lossy(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()).into_owned();
+    assert!(text.contains("/DeviceN [/Cyan /Gold]") || text.contains("/DeviceN[/Cyan/Gold]"), "no DeviceN space of Cyan and Gold");
+
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "swatch": "Gold", "tint": 80})).unwrap();
+    assert_eq!(links(&s), [gold(0.8), gold(0.37), gold(0.37), gold(0.37)]);
+    for bad in [json!({"tint": 80}), json!({"swatch": "None such"}), json!({"swatch": 3}), json!({"swatch": "Gold", "tint": "80"})] {
+        let mut p = json!({"id": a.0, "index": 0});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.execute("object.mesh.setPointColor", &p).is_err(), "{bad}");
+    }
+    let r = s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 100, "y": 80, "swatch": "Gold", "tint": 10})).unwrap();
+    let i = r["index"].as_u64().unwrap() as usize;
+    assert_eq!(links(&s)[i], gold(0.1));
+    assert!(links(&s).iter().all(Option::is_some), "the new lines' points keep the ink: {:?}", links(&s));
+
+    // The point picked with the Mesh tool.
+    sel(&mut s, &[a]);
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let q = mesh_of(&s, a).points[0].p;
+    for kind in [vectorcraft_tools::PointerKind::Down, vectorcraft_tools::PointerKind::Up] {
+        s.pointer(&vectorcraft_tools::PointerEvent::new(kind, q.x, q.y), v).unwrap();
+    }
+    s.execute("paint.setFill", &json!({"swatch": "Gold", "tint": 60})).unwrap();
+    assert_eq!(links(&s)[0], gold(0.6));
+}

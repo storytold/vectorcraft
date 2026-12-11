@@ -109,10 +109,8 @@ fn each_symbol_is_a_head_pointing_right_with_its_tip_at_the_registration_point()
     add_symbol(&mut d, "Gradient Band", band);
     // An 8 × 4 mesh of two patches whose right one is fully transparent: a 4 × 4 head.
     let corners = vectorcraft_doc::live::grid_points(craft_geom::Rect::new(0.0, 0.0, 8.0, 4.0), 1, 2);
-    let points = corners
-        .iter()
-        .map(|&p| vectorcraft_doc::MeshPoint { p, color: Color::BLACK, opacity: if p.x > 1.0 { 0.0 } else { 1.0 }, handles: Default::default() })
-        .collect();
+    let points =
+        corners.iter().map(|&p| vectorcraft_doc::MeshPoint::new(p, Color::BLACK, if p.x > 1.0 { 0.0 } else { 1.0 }, Default::default())).collect();
     let mesh = vectorcraft_doc::GradientMesh { rows: 1, cols: 2, points };
     add_symbol(&mut d, "Half Mesh", Node::new(NodeId(0), NodeKind::Mesh(mesh)));
     // An effect on the file's layer is not part of any symbol.

@@ -367,11 +367,13 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
             run(app, "pattern.placeArt", json!({"name": pattern, "x": at.x, "y": at.y}))
         }
         Payload::Panel(drag @ PanelDrag::Paint { params, paint, rows, .. }) if !params.is_null() => {
-            if let Some(color) = paint.color()
+            if paint.color().is_some()
                 && crate::panels::proxy_cmd(app, false) == "paint.setFill"
                 && let Some((id, points)) = selected_mesh_drop(app, at, zoom)
+                && let Some(st) = app.session.active()
             {
-                let params = json!({"id": id.0, "points": points, "color": crate::panels::color_json(&color), "keepModel": true});
+                let mut params = json!({"id": id.0, "points": points});
+                vectorcraft_tools::params::add_point_paint(&mut params, &st.doc, paint);
                 return run(app, "object.mesh.setPointColor", params);
             }
             let Some(hit) = hit() else { return Ok(()) };
