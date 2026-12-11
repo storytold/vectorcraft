@@ -108,8 +108,6 @@ pub(crate) struct Unsaved {
     message: Option<String>,
     /// The message has been shown.
     shown: bool,
-    /// The engine preferences at the last sample with a message.
-    prefs: Option<serde_json::Value>,
     /// When [`save_tick`] last sampled the settings.
     sampled: Option<Instant>,
 }
@@ -147,7 +145,7 @@ impl Unsaved {
 
     /// The file took the changes: the message leaves the status bar. Says whether it was there.
     fn saved(&mut self, app: &mut VectorcraftApp) -> bool {
-        (self.shown, self.prefs) = (false, None);
+        self.shown = false;
         let was_up = self.message.take().is_some_and(|message| message == app.ui.status);
         if was_up {
             app.status("");
@@ -155,13 +153,9 @@ impl Unsaved {
         was_up
     }
 
-    /// Whether the engine preferences in `sample` differ from the last sample's.
-    fn changed(&mut self, sample: &AppSettings) -> bool {
-        let prefs = &sample.ui.engine_prefs;
-        if self.message.is_none() || self.prefs.as_ref() == Some(prefs) {
-            return false;
-        }
-        self.prefs.replace(prefs.clone()).is_some()
+    /// Whether, while changes are not being saved, `sample` holds a setting the user changed since `last`.
+    fn changed(&self, last: &AppSettings, sample: &AppSettings) -> bool {
+        self.message.is_some() && chosen_settings(last) != chosen_settings(sample)
     }
 
     /// Shows the message when a change was made that is not saved (`now`), or once when the status
@@ -176,6 +170,42 @@ impl Unsaved {
     }
 }
 
+/// The keys, at any depth of the saved settings, that hold what the app records as the user works (recent
+/// files, documents, fonts, glyphs, commands and tools, tutorial progress) rather than settings the user chose.
+const RECORDED_KEYS: [&str; 12] = [
+    "recent_files",
+    "recentNewDocs",
+    "last_folders",
+    "recent_fonts",
+    "recent",
+    "recent_commands",
+    "command_uses",
+    "learn_progress",
+    "group_tool",
+    "tools_last_used",
+    "toolsLastUsed",
+    "last_used",
+];
+
+/// `settings` as they are saved, without the [`RECORDED_KEYS`].
+fn chosen_settings(settings: &AppSettings) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(settings).ok()?;
+    remove_recorded(&mut value);
+    Some(value)
+}
+
+/// Removes the [`RECORDED_KEYS`] inside `value`.
+fn remove_recorded(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|key, _| !RECORDED_KEYS.contains(&key.as_str()));
+            map.values_mut().for_each(remove_recorded);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(remove_recorded),
+        _ => {}
+    }
+}
+
 /// How often [`save_tick`] samples the UI state for changes.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 
@@ -187,6 +217,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// due: `now` to draw that report, later to write what waits in the store.
 pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved, now: Instant) -> Option<Instant> {
     let confirmed = app.take_prefs_changed();
+    // The app puts what it loaded in order, so the first sample is not compared with the file.
+    let first = unsaved.sampled.is_none();
     let sample = confirmed || unsaved.sampled.is_none_or(|t| now.duration_since(t) >= SAVE_EVERY);
     if sample {
         unsaved.sampled = Some(now);
@@ -195,7 +227,8 @@ pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSett
     let mut changed = confirmed;
     if sample && store.is_persistent() {
         let settings = from_app(app);
-        changed |= unsaved.changed(&settings);
+        // The store holds the last sample, saved or not.
+        changed |= !first && unsaved.changed(store.get(), &settings);
         store.set(settings);
     }
     let tick = store.tick(now);
@@ -326,6 +359,60 @@ mod tests {
         now = later(now);
         save_tick(&mut app, &store, &mut unsaved, now);
         assert_eq!(app.ui.status, "Saved", "reported once");
+    }
+
+    /// A setting outside the engine preferences brings the notice back when it changes; a recent file or
+    /// glyph does not.
+    #[test]
+    fn a_changed_interface_setting_says_that_changes_are_not_saved() {
+        let dir = temp();
+        std::fs::write(dir.path().join("config.toml"), "schema_version = 999\n").unwrap();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut now = Instant::now();
+        app.ui.status.clear();
+        save_tick(&mut app, &store, &mut unsaved, now);
+        let notice = app.ui.status.clone();
+        assert!(notice.contains("not saved"), "{notice}");
+        app.ui.recent_files.push("drawing.svg".to_string());
+        app.ui.status = "Opened".to_string();
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, "Opened", "a recent file is not a preference");
+        app.ui.glyphs_panel.recent.push("A".to_string());
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, "Opened", "a recent glyph is not a preference");
+        app.run("window.helpBar", serde_json::Value::Null).unwrap();
+        app.ui.status = "Opened".to_string();
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, notice);
+    }
+
+    /// The first preference changed after a save began to fail brings the message back.
+    #[test]
+    fn the_first_change_after_a_failed_save_is_reported() {
+        let dir = temp();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.status.clear();
+        let later = |now: Instant| now + Duration::from_secs(3600);
+        let mut now = later(Instant::now());
+        save_tick(&mut app, &store, &mut unsaved, now);
+        std::fs::write(dir.path().join("config.toml"), "schema_version = 999\n").unwrap();
+        app.ui.status_bar = !app.ui.status_bar;
+        now = later(now);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        let notice = std::mem::take(&mut app.ui.status);
+        assert!(notice.contains("not being saved"), "{notice}");
+        app.run("prefs.set", serde_json::json!({"key": "showToolTips", "value": false})).unwrap();
+        app.ui.status = "Saved".to_string();
+        now = later(now);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, notice);
     }
 
     /// A change that waits in the store for its quiet period asks for the frame that writes it.
