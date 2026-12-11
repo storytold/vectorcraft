@@ -170,7 +170,7 @@ fn save_then_close(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Re
 
 /// Closes document `i` after the save that replied `r`, once its file is written. `false` while the
 /// save waits on a dialog. A background save is waited for first. A document that is still
-/// modified afterwards stays open, with its recovery copy, and the reply is an error whatever the
+/// modified afterwards stays open, with any existing recovery copy, and the reply is an error whatever the
 /// save answered: closing it would lose its changes.
 fn close_if_saved(app: &mut VectorcraftApp, i: usize, front: Option<u64>, r: &Value) -> Result<bool, String> {
     if r.get("pending").is_some() {
