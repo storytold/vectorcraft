@@ -111,6 +111,14 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         cp("RGB Color", "file.documentColorMode", json!({"mode": "rgb"})),
                     ],
                 ),
+                // The New Document profiles, in New Document's order: each gives the open document its default fill,
+                // stroke and font.
+                sub(
+                    "Use Profile Defaults",
+                    vectorcraft_engine::cmd::newdoc::profile_names()
+                        .map(|name| cp(name, "file.newProfiles.applyDefaults", json!({ "name": name })))
+                        .collect(),
+                ),
                 c("File Info…", "file.info"),
                 Sep,
                 c("Print…", "file.print"),

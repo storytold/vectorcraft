@@ -75,6 +75,9 @@ mod tests {
 
     const HINDI: &str = "हिन्दी क्षि त्रि क्रि प्रिंट फ़ाइल लेयर RGB 123";
     const JAPANESE: &str = "日本語の文字";
+    /// Every Hebrew-block character the Hebrew interface strings use (letters with their final
+    /// forms, maqaf, geresh and gershayim), in words, plus a word with points.
+    const HEBREW: &str = "עברית קובץ שכבות גזור הדבק ־ ט״ו צ׳ ךםןףץ אבגדהוזחטיכלמנסעפצקרשת שָׁלוֹם";
 
     fn embeds(script: &str) -> bool {
         vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script))
@@ -148,6 +151,39 @@ mod tests {
             .collect();
         assert!(!served.is_empty(), "the web serves a Lao face (a `demand` line of web-fonts.txt)");
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("lo", "Lao", "ພາສາລາວ ເປີດ ບັນທຶກ ໄຟລ໌")]);
+    }
+
+    /// With the interface in Hebrew, the desktop stack draws Hebrew with the craft faces alone: no
+    /// installed font is looked up for it.
+    #[test]
+    fn hebrew_ui_draws_hebrew_with_the_craft_faces() {
+        if !embeds("Hebr") {
+            eprintln!("skipped: built without craft-fonts, or one without a Hebrew face");
+            return;
+        }
+        let stack = ui_fonts().ui_language("he").stack();
+        assert!(stack.covers_language("he", false));
+        assert_covers(&stack, [Sample::new("he", "Hebrew", HEBREW)]);
+    }
+
+    /// The web serves a Hebrew face on demand (a `demand` line of `crates/text/web-fonts.txt`), and it
+    /// draws Hebrew letters, final forms and points on its own, as on the web, which has no other
+    /// Hebrew face.
+    #[test]
+    fn web_hebrew_face_draws_hebrew_text() {
+        if !embeds("Hebr") {
+            eprintln!("skipped: built without craft-fonts, or one without a Hebrew face");
+            return;
+        }
+        let served: Vec<_> = vectorcraft_text::CRAFT_FONTS
+            .iter()
+            .filter(|f| {
+                vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Hebr") && w.family == f.family && w.style == f.style)
+            })
+            .copied()
+            .collect();
+        assert!(!served.is_empty(), "the web serves a Hebrew face (a `demand` line of web-fonts.txt)");
+        assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("he", "Hebrew", HEBREW)]);
     }
 
     #[test]

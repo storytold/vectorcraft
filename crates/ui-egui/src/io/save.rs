@@ -25,6 +25,7 @@ use super::{
     background, dialogs, fileio, json, progress, svg_options,
 };
 use crate::file_asks::{self, Owner};
+use crate::panels::actions::WriteSnapshot;
 
 /// What runs once a save is written, failed or cancelled.
 #[cfg(not(target_arch = "wasm32"))]
@@ -138,6 +139,8 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
+    /// The original snapshot for the export command a confirmation runs again.
+    pub(super) export_retry: Option<WriteSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
     done: HashMap<u64, SaveDone>,
 }
@@ -167,6 +170,7 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
+            export_retry: None,
             #[cfg(not(target_arch = "wasm32"))]
             done: HashMap::new(),
         }
@@ -708,6 +712,9 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     let uid = st.uid;
     let template = s.mode == SaveMode::Template;
     let id = first.format.id;
+    // A Save whose plan names no file asks where to save, as Save As does: a converted or recovered
+    // document, or one saved in another format, keeps the file it was read from (#11305).
+    let target = if s.target == SaveTarget::InPlace && first.path.is_none() { SaveTarget::As } else { s.target };
     let document = SaveDocument {
         key: uid,
         name: s.name.clone(),
@@ -722,13 +729,13 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     let compare = compare_for(st.path.as_deref());
     let filters = document.filters.clone();
     // A save of the document's own file in place compares it first; while it does, the flow's step is Picking.
-    let compares = s.target == SaveTarget::InPlace && document.path.as_deref().is_some_and(|p| !is_mail_temp_copy(p));
+    let compares = target == SaveTarget::InPlace && document.path.as_deref().is_some_and(|p| !is_mail_temp_copy(p));
     let own = document.path.clone();
     let ui = app.ui_ctx.clone();
-    let mut step = app.saves.start(app.host.files(), document.clone(), (s.target, compare), ui.clone());
+    let mut step = app.saves.start(app.host.files(), document.clone(), (target, compare), ui.clone());
     if matches!(step, SaveStep::Busy) && app.background.busy_with(uid) {
         background::wait_all(app);
-        step = app.saves.start(app.host.files(), document, (s.target, compare), ui);
+        step = app.saves.start(app.host.files(), document, (target, compare), ui);
     }
     if matches!(step, SaveStep::Busy) {
         return Err(SAVE_IN_PROGRESS.english.into());
@@ -775,6 +782,9 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
 
 /// The status once a save running in the background was canceled.
 pub const SAVE_CANCELED: &str = "Save canceled";
+
+/// The error of a save that names no file to write, outside the web.
+pub(crate) const NO_FILE_TO_SAVE: &str = "no file to save to: choose one with Save As";
 
 /// File › Cancel Save (the progress window's Cancel): every save running in the background stops
 /// before it replaces its file. The file stays as it was, and the document keeps its file, format
@@ -950,25 +960,10 @@ fn ask_path(
     }))
 }
 
-/// Whether `path` is a file in a folder of the document portal (`/run/user/<uid>/doc/<id>/` or
-/// `/run/flatpak/doc/<id>/`), where the save panel's answers point in a Flatpak sandbox. The portal
-/// puts only the name the panel answered into the folder picked in it: a file written there under
-/// another name is written without an error, and the folder gets no file.
-fn in_document_portal(path: &str) -> bool {
-    let rest = path.strip_prefix("/run/flatpak/doc/").or_else(|| {
-        let (uid, rest) = path.strip_prefix("/run/user/")?.split_once('/')?;
-        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        rest.strip_prefix("doc/")
-    });
-    rest.and_then(|r| r.split_once('/')).is_some_and(|(id, name)| !id.is_empty() && !name.is_empty() && !name.contains('/'))
-}
-
 /// Whether the save panel's answer `picked` was made into another name, `path`, in a folder of the
-/// document portal ([`in_document_portal`]).
+/// document portal ([`fileio::in_document_portal`]).
 fn portal_renamed(picked: &str, path: &str) -> bool {
-    path != picked && in_document_portal(picked)
+    path != picked && fileio::in_document_portal(picked)
 }
 
 /// The file name of `path`, for the save panel to ask with again in place of the answer `picked`;
@@ -1384,17 +1379,28 @@ fn acknowledged(p: &Value) -> Value {
 /// out (hidden text, art or layers VectorCraft can't read yet): asks first, and OK runs `command`
 /// with `params` and `acknowledgeLoss` → `{pending}` while it asks, `None` when nothing is lost.
 pub(crate) fn ask_before_losing(app: &mut VectorcraftApp, path: &str, command: &str, params: &Value) -> Option<Value> {
+    ask_before_losing_with(app, path, params, |app, message, detail, mut params| {
+        if command != "file.save" {
+            params["path"] = json!(path);
+        }
+        dialogs::confirm::ask_in_document(app, message, detail, command, params);
+    })
+}
+
+/// Ask before overwriting a file that opened with losses, passing the acknowledged params to the prompt.
+pub(super) fn ask_before_losing_with(
+    app: &mut VectorcraftApp,
+    path: &str,
+    params: &Value,
+    ask: impl FnOnce(&mut VectorcraftApp, &str, &str, Value),
+) -> Option<Value> {
     let st = app.session.active()?;
     let what = fileio::losses_summary(fileio::overwrite_losses(st, path, params)?);
     // The question's Cancel has no step of the flow to answer: the OK runs the command again.
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(st.uid);
     let (message, detail) = losing_question(path, &what);
-    let mut params = acknowledged(params);
-    if command != "file.save" {
-        params["path"] = json!(path);
-    }
-    dialogs::confirm::ask_in_document(app, &message, &detail, command, params);
+    ask(app, &message, &detail, acknowledged(params));
     Some(json!({ "pending": dialogs::confirm::KIND }))
 }
 
@@ -1557,6 +1563,12 @@ fn write_plan(
     retry: Option<super::read_only_save::Retry>,
 ) -> Result<Value, String> {
     let uid = app.session.active().ok_or("no document")?.uid;
+    // Only the web writes a save that names no file, as a download; elsewhere such a save would
+    // write nothing and leave the document modified (#11305).
+    if plan.path.is_none() && !is_web(app) {
+        report_write_error(app, false, &plan.name, NO_FILE_TO_SAVE);
+        return Err(NO_FILE_TO_SAVE.into());
+    }
     // Saves of one document finish in order.
     if app.background.busy_with(uid) {
         background::wait_all(app);
@@ -1583,12 +1595,40 @@ fn write_plan(
     })?;
     let (retargets, target) = (job.plan().retargets(), job.plan().path.clone());
     let (format, warnings) = (job.plan().format.id, job.known_warnings());
+    // Only writes to a file can be played again. Fixed destinations keep the resolved format and
+    // options. An in-place Save plays with the active document's own file, format and options.
+    let recorded = if let Some(path) = target.as_deref().filter(|_| !is_web(app)) {
+        let id = if again.0 == "file.save" { "document.save" } else { again.0 };
+        let in_place = id == "document.save"
+            && app.session.active().is_some_and(|st| !st.converted && !st.recovered && st.path.as_deref() == Some(path) && st.format == format);
+        let mut params = json!({"path": path, "format": format, "options": job.recording_options()});
+        if !in_place {
+            params["useRememberedOptions"] = json!(false);
+            if job.records_compression_for_write_only() {
+                params["rememberCompression"] = json!(false);
+            }
+        }
+        if let Some(modified) = again.1.get("modified") {
+            params["modified"] = modified.clone();
+        }
+        match crate::panels::actions::WrittenStep::save(app, id, params, in_place) {
+            Ok(step) => Some(step),
+            Err(e) => {
+                app.status(e.clone());
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let label = match &target {
         Some(path) => format!("Saving {}", fileio::file_name(path)),
         None => "Saving".into(),
     };
-    // Without a path the bytes come back to the caller: nothing to do in the background.
-    let enabled = app.session.prefs.background_save && target.is_some();
+    // Without a path the bytes come back to the caller: nothing to do in the background. While an
+    // action records, the file is written before the command returns, so its step comes before the
+    // edits that follow it, from the document it wrote.
+    let enabled = app.session.prefs.background_save && target.is_some() && app.ui.recording.is_none();
     // The work writes the file; the copy makes it the document's own afterwards.
     let done = job.clone();
     // Capture the caller before background work leaves the request: it must never open a panel
@@ -1734,6 +1774,10 @@ fn write_plan(
         if owned {
             app.background.save_cancel_line = Some(app.ui.status_sets);
         }
+        // After the status: a recording whose steps no longer fit names its limit there.
+        if let Some(step) = recorded {
+            step.journal(app);
+        }
         Ok(r)
     };
     let then = move |app: &mut VectorcraftApp, r: Result<Value, String>| {
@@ -1755,4 +1799,31 @@ fn write_plan(
         r["warnings"] = json!(warnings);
     }
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use vectorcraft_engine::Session;
+
+    use super::{NO_FILE_TO_SAVE, SaveMode, plan, write_plan};
+    use crate::{Services, VectorcraftApp};
+
+    /// Outside the web, a save that names no file is refused: nothing is written and the document
+    /// stays modified (#11305).
+    #[test]
+    fn a_save_that_names_no_file_is_refused_outside_the_web() {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let st = app.session.active_mut().unwrap();
+        st.path = Some("/art/poster.vectorcraft".into());
+        st.converted = true;
+        let pathless = plan(&app, SaveMode::Save, &json!({})).unwrap();
+        assert_eq!(pathless.path, None);
+        assert_eq!(write_plan(&mut app, pathless, ("file.save", json!({})), None), Err(NO_FILE_TO_SAVE.to_string()));
+        assert!(picker.written().is_empty());
+        assert!(app.session.active().unwrap().is_dirty());
+    }
 }

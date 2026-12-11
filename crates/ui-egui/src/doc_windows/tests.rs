@@ -437,6 +437,24 @@ fn cascade_floats_every_document_and_stacks_the_windows() {
 }
 
 #[test]
+fn cascade_in_a_right_to_left_interface_stacks_from_the_upper_right() {
+    let mut app = app_with(3);
+    app.session.prefs.ui_direction = "rtl".to_owned();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    app.run("window.arrange.cascade", json!({})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let area = app.canvas.windows.area.unwrap();
+    let places: Vec<egui::Rect> = app.ui.floating.iter().map(|w| w.place).collect();
+    assert_eq!(places.len(), 3);
+    assert!(places.iter().all(|p| area.contains_rect(*p)), "every window is inside the document area: {places:?}");
+    assert!(area.right() - places[0].right() < places[0].left() - area.left(), "the first window is nearer the right edge: {places:?}");
+    for pair in places.windows(2) {
+        assert!(pair[1].max.x < pair[0].max.x && pair[1].min.y > pair[0].min.y, "each window is below and left of the one before: {places:?}");
+    }
+}
+
+#[test]
 fn float_all_in_windows_floats_the_tabbed_documents_and_consolidate_brings_them_back() {
     let mut app = app_with(3);
     let ctx = crate::testing::ui_context();
@@ -602,8 +620,8 @@ fn a_document_made_current_in_presentation_mode_comes_to_the_front_after_it() {
 /// A stand-in for the window system of the documents' OS windows: it runs each one's frame and asks
 /// each to close while `close` is set. Each
 /// window is 500 × 400 points with its top-left corner at `origin` on the screen, and its next
-/// frame takes `events`. `commands` gathers the commands the windows' frames sent, and `strip` is where the last
-/// window drew its tab strip, in its own points.
+/// frame takes `events`. `commands` gathers the commands the windows' frames sent, `strip` and `tab` are where the
+/// last window drew its tab strip and its first tab, in its own points, and `last` is that window's viewport.
 #[derive(Default)]
 struct Host {
     close: bool,
@@ -611,6 +629,8 @@ struct Host {
     events: Vec<egui::Event>,
     commands: Vec<egui::ViewportCommand>,
     strip: Option<egui::Rect>,
+    tab: Option<egui::Rect>,
+    last: Option<egui::ViewportId>,
 }
 
 fn native_host() -> std::rc::Rc<std::cell::RefCell<Host>> {
@@ -642,12 +662,16 @@ fn native_host() -> std::rc::Rc<std::cell::RefCell<Host>> {
         let mut full = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
         full.textures_delta.clear();
         let mut shared = shared.borrow_mut();
+        shared.last = Some(id);
         shared.commands.extend(full.viewport_output.values().flat_map(|out| out.commands.iter().cloned()));
         let nodes = full.platform_output.accesskit_update.as_ref().map_or(&[][..], |u| &u.nodes[..]);
         let strip =
             nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::TabList && n.label() == Some("Window")).and_then(|(_, n)| n.bounds());
         if let Some(b) = strip {
             shared.strip = Some(egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
+        }
+        if let Some(b) = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Tab).and_then(|(_, n)| n.bounds()) {
+            shared.tab = Some(egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
         }
     });
     host
@@ -680,13 +704,19 @@ fn closing_an_os_window_keeps_it_while_its_unsaved_document_stays_open() {
 /// [`crate::testing::ui_context`] with the frame the desktop host gives a window on Windows: no OS title bar, so the
 /// app draws the title bar and its caption buttons.
 fn integrated_frame_context() -> egui::Context {
-    use craft::window::policy::{Backend, Desktop, Os, Runtime, TitleBarPref, WindowKind, decide};
+    app_frame_context(craft::window::policy::Os::Windows)
+}
+
+/// [`crate::testing::ui_context`] with the frame the desktop host gives a window on `os` when the app draws the title
+/// bar: on Windows the bar and its caption buttons, on macOS the bar under the OS window buttons.
+fn app_frame_context(os: craft::window::policy::Os) -> egui::Context {
+    use craft::window::policy::{Backend, Desktop, Runtime, TitleBarPref, WindowKind, decide};
     let desktop = Desktop::detect(Backend::X11);
-    let decision = decide(Os::Windows, Runtime::Native, Backend::X11, &desktop, WindowKind::Main, TitleBarPref::Integrated, None);
-    assert!(matches!(decision.frame, Frame::Integrated(_)), "{:?}", decision.frame);
+    let decision = decide(os, Runtime::Native, Backend::X11, &desktop, WindowKind::Main, TitleBarPref::Integrated, None);
+    assert!(!matches!(decision.frame, Frame::Native), "{:?}", decision.frame);
     let ctx = egui::Context::default();
     craft::ui::shell::embed::install(&ctx, craft::ui::testing::install_spec().frame(decision), &crate::ui_fonts()).expect("the runtime installs");
-    craft::ui::testing::windows::set_os(&ctx, Os::Windows);
+    craft::ui::testing::windows::set_os(&ctx, os);
     let prefs = vectorcraft_engine::Prefs::default();
     let print = crate::state::print_ppi(prefs.display_print_size, None);
     craft::ui::runtime::frame::set_input(&ctx, craft::ui::runtime::frame::FrameInput::new(crate::app::root_env(&prefs, 1.0, print)));
@@ -709,10 +739,17 @@ fn a_floating_os_window_without_an_os_title_bar_moves_by_the_bar_of_its_tab() {
     app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
     frame(&mut app, &ctx, vec![]);
     frame(&mut app, &ctx, vec![]);
-    host.borrow_mut().commands.clear();
     // Just right of the tab strip, on the bar's free band, in the window's own points.
     let strip = host.borrow().strip.expect("the window drew its tab strip");
-    let at = pos2(strip.right() + 8.0, strip.center().y);
+    let commands = drag_in_window(&mut app, &ctx, &host, pos2(strip.right() + 8.0, strip.center().y));
+    assert!(commands.contains(&egui::ViewportCommand::StartDrag), "the drag moves the window: {commands:?}");
+    assert!(is_floating(&app, 1), "the document still floats");
+}
+
+/// Drags from `at` in the floating window [`native_host`] runs, in its own points, 30 points across and 12 down, and
+/// releases → the commands the main window's and the floating window's frames sent meanwhile.
+fn drag_in_window(app: &mut VectorcraftApp, ctx: &egui::Context, host: &std::cell::RefCell<Host>, at: Pos2) -> Vec<egui::ViewportCommand> {
+    host.borrow_mut().commands.clear();
     let mut commands = Vec::new();
     for events in [
         vec![egui::Event::PointerMoved(at)],
@@ -722,12 +759,60 @@ fn a_floating_os_window_without_an_os_title_bar_moves_by_the_bar_of_its_tab() {
         vec![button(at + vec2(30.0, 12.0), false)],
     ] {
         host.borrow_mut().events = events;
-        let out = run_frame(&mut app, &ctx, vec![]);
+        let out = run_frame(app, ctx, vec![]);
         commands.extend(out.viewport_output.values().flat_map(|v| v.commands.iter().cloned()));
     }
     commands.append(&mut host.borrow_mut().commands);
-    assert!(commands.contains(&egui::ViewportCommand::StartDrag), "the drag moves the window: {commands:?}");
-    assert!(is_floating(&app, 1), "the document still floats");
+    commands
+}
+
+/// A floating document's OS window whose bar the app draws moves when the room of its tab strip past the tab is
+/// dragged, on Windows (where the window system asks the app what lies under the pointer) and on macOS. A drag of the
+/// tab itself does not move the window.
+#[test]
+fn a_floating_os_window_moves_by_the_room_past_its_tab() {
+    use craft::window::policy::Os;
+    for os in [Os::Windows, Os::Mac] {
+        let host = native_host();
+        let ctx = app_frame_context(os);
+        ctx.set_embed_viewports(false);
+        let mut app = app_with(2);
+        if !WindowHost::of(&ctx).viewports_available() {
+            // Wayland: the windows are inside the main window, where the layer's title row moves them.
+            return;
+        }
+        frame(&mut app, &ctx, vec![]);
+        app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        // The Windows host answers the window's hit test from the parts the app declares.
+        let window = host.borrow().last.expect("the document opened its own window");
+        let _sink = (os == Os::Windows).then(|| WindowHost::of(&ctx).install_hit_sink(window));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let (strip, tab) = {
+            let host = host.borrow();
+            (host.strip.expect("the window drew its tab strip"), host.tab.expect("the window drew its tab"))
+        };
+        assert!(tab.right() < strip.right(), "{os:?}: the strip has room past its tab: {tab:?} in {strip:?}");
+        let room = pos2((tab.right() + strip.right()) / 2.0, strip.center().y);
+        for (at, starts_move) in [(room, os == Os::Mac), (tab.center(), false)] {
+            host.borrow_mut().events = vec![egui::Event::PointerMoved(at)];
+            frame(&mut app, &ctx, vec![]);
+            host.borrow_mut().commands.clear();
+            host.borrow_mut().events = vec![button(at, true)];
+            let out = run_frame(&mut app, &ctx, vec![]);
+            let mut commands = std::mem::take(&mut host.borrow_mut().commands);
+            commands.extend(out.viewport_output.values().flat_map(|v| v.commands.iter().cloned()));
+            assert_eq!(commands.contains(&egui::ViewportCommand::StartDrag), starts_move, "{os:?}: press at {at:?}: {commands:?}");
+            host.borrow_mut().events = vec![button(at, false)];
+            frame(&mut app, &ctx, vec![]);
+        }
+        let commands = drag_in_window(&mut app, &ctx, &host, room);
+        assert!(commands.contains(&egui::ViewportCommand::StartDrag), "{os:?}: the drag of the room moves the window: {commands:?}");
+        let commands = drag_in_window(&mut app, &ctx, &host, tab.center());
+        assert!(!commands.contains(&egui::ViewportCommand::StartDrag), "{os:?}: the drag of the tab does not move the window: {commands:?}");
+        assert!(is_floating(&app, 1), "{os:?}: the document still floats");
+    }
 }
 
 /// A floating document's tab keeps its close button: a middle click on it, as on a tab under the main strip, closes

@@ -1958,6 +1958,37 @@ fn a_pattern_fill_of_too_many_tiles_is_written_gray() {
     assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
 }
 
+/// A pattern fill written as its tiles whose art lies far from its tile (as images in the tiles of
+/// some .ai files come in) is written as the tiles whose art or tile reaches the shape, not as
+/// every position between the tile and the art.
+#[test]
+fn a_pattern_fill_of_art_far_from_its_tile_writes_only_the_tiles_it_shows() {
+    let program_for = |at: f64| {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        // A 3 × 2 image scaled to the tile's width.
+        let dot = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::translate((at, at)) * Affine::scale(10.0 / 3.0), None);
+        // Not a grid, so the fill is written as its tiles.
+        let def = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 10.0, 10.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Far", vec![Arc::new(dot)])
+        };
+        doc.patterns.push(def);
+        let filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(50.0, 50.0, 100.0, 100.0)),
+            Appearance::basic(Paint::Pattern { pattern: "Far".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+        export_ai_editing(&doc, &opts()).unwrap().program
+    };
+    let (near, far) = (program_for(0.0), program_for(-2000.0));
+    let images = |p: &[u8]| p.windows(16).filter(|w| *w == b"%AI5_BeginRaster").count();
+    assert!(images(&near) > 0 && images(&far) > 0, "{} images vs {}", images(&far), images(&near));
+    assert!(images(&far) <= 2 * images(&near), "{} images vs {}", images(&far), images(&near));
+}
+
 /// An artboard's center mark, cross hairs and video safe areas are written as the bits of its
 /// `DisplayMark` and read back.
 #[test]
@@ -3459,6 +3490,162 @@ fn a_pattern_fill_in_a_pattern_tile_is_written_as_its_tiles() {
     assert!(all.iter().any(|p| paint(p.appearance.items[0].paint()) == paint(&solid(Color::rgb(1.0, 0.0, 0.0)))));
 }
 
+/// A 300 × 200 document with a rectangle filled with each pattern of `names` in turn, a pattern
+/// swatch of each named after it, the None swatch and `more` swatches before them.
+fn named_patterns(names: &[&str], more: Vec<Swatch>) -> Document {
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut swatches: Vec<Swatch> = doc.swatches.iter().filter(|s| matches!(s.paint, Paint::None)).cloned().chain(more).collect();
+    doc.swatch_groups = Default::default();
+    for (i, name) in names.iter().enumerate() {
+        let dot = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+        let mut def = vectorcraft_doc::PatternDef::new(name, vec![Arc::new(dot)]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(def);
+        let pattern = Paint::Pattern { pattern: (*name).into(), xf: Affine::IDENTITY };
+        swatches.push(Swatch { name: (*name).into(), paint: pattern.clone(), global: false, spot: false });
+        let x = 10.0 + 30.0 * i as f64;
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 40.0)), vec![AppearanceItem::Fill(FillLayer::new(pattern))]);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    doc.swatches = swatches.into();
+    doc
+}
+
+/// The names in `text`'s pattern definitions, the pattern names its art's fills are set to, and
+/// the pattern names its swatches' paints are set to, each in order.
+fn written_pattern_names(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let unquote = |s: &str| s.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(s).to_string();
+    let defined = text.lines().filter_map(|l| l.strip_prefix("%AI3_BeginPattern: ")).map(unquote).collect();
+    let palette = text.split("%AI5_BeginPalette").nth(1).and_then(|p| p.split("%AI5_EndPalette").next()).unwrap_or_default();
+    let painted = |part: &str| -> Vec<String> {
+        part.lines().filter(|l| l.ends_with(" p")).filter_map(|l| l.split(" 0 0 1 1 0 0 0 0 0 [").next()).map(unquote).collect()
+    };
+    let art = text.split("%AI5_BeginLayer").skip(1).collect::<Vec<_>>().join("\n");
+    (defined, painted(&art), painted(palette))
+}
+
+/// Pattern names longer than 31 bytes are written cut to 31 bytes, and the definition, the art's
+/// fills and the pattern swatches all use the cut name; shorter names are written as they are. The
+/// art reads back filled with the patterns it was written with.
+#[test]
+fn long_pattern_names_are_written_cut_to_31_bytes() {
+    let names = ["p", "abcdefghijabcdefghijabcdefghija", "abcdefghijabcdefghijabcdefghijab", "ian_symbols_648e0e624a074074cd57a71a629a9338"];
+    let long64 = "x".repeat(64);
+    let names: Vec<&str> = names.into_iter().chain([long64.as_str()]).collect();
+    let doc = named_patterns(&names, vec![]);
+    let (defined, art, palette) = written_pattern_names(&program(&doc));
+    let want = ["p", "abcdefghijabcdefghijabcdefghija", "abcdefghijabcdefghijabcdefghi 2", "ian_symbols_648e0e624a074074cd5", &"x".repeat(31)];
+    assert_eq!(defined, want);
+    assert_eq!(art, want);
+    assert_eq!(palette, want);
+    // test-lint: allow all-unguarded the assert_eq! with `want` above fixes the five names
+    assert!(defined.iter().all(|n| n.len() <= writer::MAX_NAME), "{defined:?}");
+    let back = read_back(&doc);
+    let fills: Vec<String> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| match n.appearance.items[0].paint() {
+            Paint::Pattern { pattern, .. } => pattern.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(fills, want);
+    // test-lint: allow all-unguarded the assert_eq! with `want` above fixes the five fills
+    assert!(fills.iter().all(|f| back.pattern(f).is_some_and(|p| !p.art.is_empty())), "{fills:?}");
+}
+
+/// A cut name is numbered past the names the document gives other patterns and swatches (a
+/// gradient swatch's among them), and past the names other long patterns are written under.
+#[test]
+fn cut_pattern_names_are_numbered_past_names_in_use() {
+    let stem = "abcdefghijabcdefghijabcdefghija";
+    let (a, b, c) = (format!("{stem}_first"), format!("{stem}_second"), format!("{stem}_third"));
+    let glow = ramp(GradientKind::Radial, &[(0.0, Color::rgb(1.0, 1.0, 1.0), 1.0, 0.5), (1.0, Color::rgb(0.1, 0.2, 0.8), 1.0, 0.5)]);
+    let swatch = |name: &str, paint: Paint| Swatch { name: name.into(), paint, global: false, spot: false };
+    // The cut of `a` is a solid swatch's name, and `a` cut and numbered 2 a gradient swatch's.
+    let taken_2 = format!("{} 2", &stem[..29]);
+    let more = vec![swatch(stem, solid(Color::rgb(0.0, 1.0, 0.0))), swatch(&taken_2, gradient_paint(glow, None, None))];
+    let doc = named_patterns(&[a.as_str(), b.as_str(), "Short", c.as_str()], more);
+    let (defined, art, palette) = written_pattern_names(&program(&doc));
+    let want = [format!("{} 3", &stem[..29]), format!("{} 4", &stem[..29]), "Short".into(), format!("{} 5", &stem[..29])];
+    assert_eq!(defined, want);
+    assert_eq!(art, want);
+    assert_eq!(palette, want);
+    // test-lint: allow all-unguarded the assert_eq! with `want` above fixes the four names
+    assert!(defined.iter().all(|n| n.len() <= writer::MAX_NAME), "{defined:?}");
+}
+
+/// A long pattern written before a short one whose name is its cut name, with no swatches, is
+/// numbered: the short one keeps its name.
+#[test]
+fn a_cut_pattern_name_is_numbered_past_a_later_patterns_name() {
+    let stem = "abcdefghijabcdefghijabcdefghija";
+    let long = format!("{stem}_long");
+    let mut doc = named_patterns(&[long.as_str(), stem], vec![]);
+    doc.swatches = doc.swatches.iter().filter(|s| matches!(s.paint, Paint::None)).cloned().collect::<Vec<_>>().into();
+    let (defined, art, _) = written_pattern_names(&program(&doc));
+    let want = [format!("{} 2", &stem[..29]), stem.to_string()];
+    assert_eq!(defined, want);
+    assert_eq!(art, want);
+}
+
+/// A 300 × 200 document with the None swatch, `more` swatches, a gradient swatch of its own ramp
+/// for each of `names` and a rectangle filled with each swatch's gradient, linked to it.
+fn named_gradients(names: &[&str], more: Vec<Swatch>) -> Document {
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut swatches: Vec<Swatch> = doc.swatches.iter().filter(|s| matches!(s.paint, Paint::None)).cloned().chain(more).collect();
+    doc.swatch_groups = Default::default();
+    for (i, name) in names.iter().enumerate() {
+        let g = ramp(GradientKind::Linear, &[(0.0, Color::gray(0.25 * i as f32), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)]);
+        swatches.push(Swatch { name: (*name).into(), paint: gradient_paint(g.clone(), None, None), global: false, spot: false });
+        let x = 10.0 + 30.0 * i as f64;
+        let fill = AppearanceItem::Fill(FillLayer::new(gradient_paint(g, None, Some(*name))));
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 40.0)), vec![fill]);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    doc.swatches = swatches.into();
+    doc
+}
+
+/// Gradient swatches with names longer than 31 bytes keep them: the definition is written under
+/// the swatch's name, and the art reads back linked to the swatch.
+#[test]
+fn long_gradient_swatch_names_are_written_unchanged() {
+    let long = "gradient_swatch_648e0e624a074074cd57a71a629a9338";
+    let doc = named_gradients(&[long], vec![]);
+    let text = program(&doc);
+    let defined: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("%AI5_BeginGradient: ")).collect();
+    assert_eq!(defined, [format!("({long})")]);
+    let back = read_back(&doc);
+    let linked: Vec<Option<String>> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| match n.appearance.items[0].paint() {
+            Paint::Gradient(g) => g.swatch.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(linked, [Some(long.to_string())]);
+    assert!(back.swatch(long).is_some_and(|s| matches!(s.paint, Paint::Gradient(_))));
+}
+
+/// A name is cut at a character boundary, and short names keep theirs.
+#[test]
+fn pattern_names_are_cut_at_a_character_boundary() {
+    let never = |_: &str| false;
+    // 20 two-byte characters: 31 bytes would split the 16th.
+    let accents = "é".repeat(20);
+    assert_eq!(writer::written_name(&accents, never), "é".repeat(15));
+    // Numbered: 29 bytes leave room for " 2", and 14 characters fit in them.
+    assert_eq!(writer::written_name(&accents, |n| n == "é".repeat(15)), format!("{} 2", "é".repeat(14)));
+    assert_eq!(writer::written_name("Dots", |_| true), "Dots");
+    assert_eq!(writer::written_name(&"y".repeat(31), |_| true), "y".repeat(31));
+}
+
 /// A 200 × 100 document with one object of `items` on `path`, and only the None swatch.
 fn one_object(path: PathData, items: Vec<AppearanceItem>) -> Document {
     let mut doc = Document::new(200.0, 100.0);
@@ -4004,6 +4191,93 @@ fn image_node(doc: &mut Document, blob: ImageBlob, (w, h): (u32, u32), xf: Affin
 fn rgb_png() -> Vec<u8> {
     let px = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [12, 34, 56]];
     png_of(image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(3, 2, |x, y| image::Rgb(px[(y * 3 + x) as usize]))))
+}
+
+/// A document with spot swatch "Red Ink" (RGB) and "Navy" (CMYK) and a 3 × 1 grayscale image
+/// (black, mid gray, white; its last pixel half transparent) colorized with `paint`, its color
+/// overprinting with `overprint`.
+fn colorized_image_doc(paint: Paint, overprint: bool) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(Color::rgb(0.835, 0.0, 0.078)), global: true, spot: true });
+    doc.swatches.push(Swatch { name: "Navy".into(), paint: solid(Color::cmyk(1.0, 0.8, 0.0, 0.3)), global: true, spot: true });
+    let gray = image::GrayAlphaImage::from_raw(3, 1, vec![0, 255, 128, 255, 255, 128]).unwrap();
+    let png = png_of(image::DynamicImage::ImageLumaA8(gray));
+    let layer = doc.layers[0].id;
+    let mut im = image_node(&mut doc, ImageBlob::png(png), (3, 1), Affine::translate((10.0, 10.0)) * Affine::scale(10.0), None);
+    im.extras_mut().colorize = Some(Box::new(paint));
+    im.extras_mut().colorize_overprint = overprint;
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    doc
+}
+
+/// The program written from `doc`, its binary samples read as text with replacement characters.
+fn image_program(doc: &Document) -> String {
+    String::from_utf8_lossy(&export_ai_editing(doc, &opts()).unwrap().program).replace("\r\n", "\n")
+}
+
+/// The first image read back from `doc`'s data, and its pixels' gray levels and its opacity
+/// mask's (the alpha channel), when it has one.
+fn colorized_read_back(doc: &Document) -> (Node, Vec<u8>, Option<Vec<u8>>) {
+    let read = read_back(doc);
+    let n = read.layers[0].children().unwrap()[0].as_ref().clone();
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    let gray = |key: &str| read.images[key].rgba().unwrap().2.chunks(4).map(|p| p[0]).collect::<Vec<u8>>();
+    let pixels = gray(&im.key);
+    let mask = n.extras().mask.as_ref().map(|m| match &m.art.kind {
+        NodeKind::Image(a) => gray(&a.key),
+        other => panic!("{other:?}"),
+    });
+    (n, pixels, mask)
+}
+
+/// An image colorized with a spot ink keeps it: it is written in the ink's Separation space
+/// (`XC`) as the ink's tints, marked 3 as files with tints are, and reads back as the same gray
+/// levels colorized by the ink, its alpha channel as its opacity mask and its overprint kept. The
+/// ink's tint scales the tints, which read back at 100 % of the ink.
+#[test]
+fn a_colorized_image_keeps_its_spot_ink() {
+    let red = Paint::Solid { color: Color::rgb(0.835, 0.0, 0.078), swatch: Some("Red Ink".into()), tint: 1.0 };
+    let doc = colorized_image_doc(red, true);
+    let text = image_program(&doc);
+    assert!(text.contains("1 O\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation] XC\n"), "{text}");
+    assert!(text.contains(" 3 1 3 Xh\n"), "{text}");
+    assert!(text.contains(" 0 0 3 1 3 1 8 1 1 16 1 3 4 4 0 0\n"), "{text}");
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let (n, pixels, mask) = colorized_read_back(&doc);
+    let Some(Paint::Solid { swatch: Some(s), tint, .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    assert_eq!((s.as_str(), *tint), ("Red Ink", 1.0));
+    assert!(n.extras().colorize_overprint);
+    assert_eq!(pixels, [0, 128, 255]);
+    assert_eq!(mask.as_deref(), Some(&[255, 255, 128][..]));
+
+    // A CMYK ink at half its tint, not overprinting.
+    let navy = Paint::Solid { color: Color::cmyk(1.0, 0.8, 0.0, 0.3).tinted(0.5), swatch: Some("Navy".into()), tint: 0.5 };
+    let doc = colorized_image_doc(navy, false);
+    let text = image_program(&doc);
+    assert!(text.contains("0 O\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n1 [1 0.8 0 0.3 /DeviceCMYK (Navy) /Separation] XC\n"), "{text}");
+    let (n, pixels, _) = colorized_read_back(&doc);
+    let Some(Paint::Solid { swatch: Some(s), .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    assert_eq!(s, "Navy");
+    assert!(!n.extras().colorize_overprint);
+    assert_eq!(pixels, [127, 191, 255]);
+
+    // Registration prints on every plate.
+    let reg = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let (n, pixels, _) = colorized_read_back(&colorized_image_doc(reg, false));
+    let Some(Paint::Solid { swatch: Some(s), .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    assert_eq!((s.as_str(), pixels), (vectorcraft_color::swatch::REGISTRATION, vec![0, 128, 255]));
+}
+
+/// An image colorized with a process color is written in its own gray levels, as before, with a
+/// warning: the data has no form for it that the reader colorizes again.
+#[test]
+fn a_process_colorized_image_is_written_gray_with_a_warning() {
+    let doc = colorized_image_doc(solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), false);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED]);
+    assert!(image_program(&doc).contains("/DeviceGray XN\n"));
+    let (n, pixels, _) = colorized_read_back(&doc);
+    assert!(n.extras().colorize.is_none());
+    assert_eq!(pixels, [0, 128, 255]);
 }
 
 /// A 200 × 100 document of images: on a layer `Pictures`, an RGB image `Photo` turned, scaled and
@@ -13453,6 +13727,67 @@ fn an_envelope_of_type_is_read_back_live_with_its_type() {
                 envelope = (**back).clone();
             }
         }
+    }
+}
+
+/// Type in an envelope's contents bound to a text variable keeps its binding: written live, with
+/// Edit Contents off and on, the envelope opens live again with the variable binding its type, and
+/// again when saved as it opened.
+#[test]
+fn type_in_an_envelope_keeps_its_text_variable() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let typed = |n: &Node| match &n.kind {
+            NodeKind::Envelope { content, .. } => content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        for round in ["saved", "saved again"] {
+            let what = format!("editing {editing}, {round}");
+            let mut doc = alone(envelope.clone());
+            doc.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+            for id in typed(&envelope) {
+                doc.variables.bind(id, "name");
+            }
+            let (p, warnings) = private_data(&doc, &opts()).unwrap();
+            assert!(!warnings.iter().any(|w| w == writer::ENVELOPES || w == writer::BINDINGS), "{what}: {warnings:?}");
+            let mut page = doc.clone();
+            let ids: Vec<vectorcraft_doc::NodeId> = page.layers[0].children().into_iter().flatten().map(|n| n.id).collect();
+            for id in ids {
+                if let Some(n) = page.node_mut(id) {
+                    *n = vectorcraft_effects::expand_live_deep(Some(&doc), n);
+                }
+            }
+            let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0);
+            assert!(layers, "{what}: {notes:?}");
+            let top = read.layers[0].children().cloned().unwrap_or_default();
+            let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+            let bound = typed(back);
+            assert_eq!(bound.len(), 1, "{what}: {back:#?} {notes:?}");
+            assert_eq!(read.variables.objects_of("name"), bound, "{what}: {notes:?}");
+            envelope = (**back).clone();
+        }
+    }
+}
+
+#[test]
+fn type_grouped_inside_an_envelope_warns_that_its_binding_is_omitted() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        let text = content.pop().expect("the envelope contains a text object");
+        let text_id = text.id;
+        content.push(Arc::new(Node::group(doc.alloc_id(), vec![text])));
+        let mut doc = alone(envelope);
+        doc.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+        doc.variables.bind(text_id, "name");
+
+        let (_, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(!warnings.iter().any(|warning| warning == writer::ENVELOPES), "editing {editing}: {warnings:?}");
+        assert!(warnings.iter().any(|warning| warning == writer::BINDINGS), "editing {editing}: {warnings:?}");
     }
 }
 

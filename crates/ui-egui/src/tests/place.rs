@@ -1437,6 +1437,32 @@ fn browser_place_same_named_pdfs_keep_each_click_at_full_size() {
     }
 }
 
+/// A browser HP-GL cursor click keeps native size with import options turned off.
+#[test]
+fn browser_place_hpgl_click_keeps_native_size_without_import_options() {
+    let mut app = app();
+    let ctx = window(&app);
+    let picker = scripted(&mut app);
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    app.run("file.place", json!({})).unwrap();
+    // Two files load the cursor (one file is placed at once).
+    picker.answer_contents(&[("pages.plt", pages.as_bytes()), ("line.plt", b"IN;SP1;PA0,0;PD1016,0;PU;")]);
+    poll(&mut app, &ctx);
+    answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
+    assert_eq!(app.session.tool_options()["count"], 2);
+    click(&mut app);
+    let st = app.session.active().unwrap();
+    let group = st.doc.node(st.selection.objects[0]).unwrap();
+    let children = group.children().unwrap();
+    assert_eq!(children.len(), 25);
+    for child in children {
+        let b = child.visual_bounds().unwrap();
+        assert!((b.width() - 708_661.0).abs() < 2.0, "{b:?}");
+        assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD));
+    }
+    assert!(app.ui.status.contains("don't fit on the canvas"), "{}", app.ui.status);
+}
+
 /// A deliberate drag keeps its box even when it equals that source's queued dimensions.
 #[test]
 fn browser_place_same_named_pdfs_keep_an_exact_size_drag_box() {

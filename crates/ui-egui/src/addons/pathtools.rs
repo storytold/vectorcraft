@@ -295,7 +295,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Tools whose options the dialog edits.
 pub fn has_options(tool: &str) -> bool {
-    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID].contains(&tool)
+    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID, trim::ID].contains(&tool)
 }
 
 /// The dialog's values from a tool's options object.
@@ -321,6 +321,9 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
     if tool == extend_path::ID {
         let modes = EXTEND_MODES.iter().map(|(value, label)| ((*value).to_owned(), tl!(*label).into())).collect();
         return vec![Param::new("mode", tl!("Mode"), ParamKind::choice(modes, Some("straight".into())))];
+    }
+    if tool == trim::ID {
+        return vec![Param::new("join", tl!("Join"), ParamKind::bool(true))];
     }
     if tool == tangent_circle_tool::ID {
         let (lo, hi) = tangent_circle_tool::RADIUS_RANGE;

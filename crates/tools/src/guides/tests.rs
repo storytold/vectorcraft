@@ -108,7 +108,7 @@ fn scale_snap_lands_the_moved_edges_on_targets() {
     assert_eq!(nr, Rect::new(250.0, 100.0, 330.0, 200.0));
     assert_eq!(lines(&ov), 1);
     // Proportional: the snapped axis carries the other one.
-    let (nr, _) = snap(Handle::BottomRight, Point::new(340.0, 198.0), true, false);
+    let (nr, _) = snap(Handle::BottomRight, Point::new(347.0, 198.0), true, false);
     assert_eq!(nr, Rect::new(250.0, 100.0, 350.0, 200.0));
     // From the centre the dragged edge still lands on the target.
     let (nr, _) = snap(Handle::Bottom, Point::new(275.0, 198.0), false, true);

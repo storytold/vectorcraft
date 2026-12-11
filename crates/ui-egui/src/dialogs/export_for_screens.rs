@@ -35,8 +35,8 @@ use craft::host::PickRequest;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SpaceAction, SweepApply,
-    SweepStep, ToggleColumn,
+    Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SpaceAction,
+    SweepApply, SweepStep, ToggleColumn,
 };
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
@@ -45,7 +45,7 @@ use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize, ToggleCell, ToggleS
 use craft::ui::patterns::form_dialogs::{FormDialog, PathRow};
 use craft::ui::primitives::{ContentPainterCx, fit_rect};
 use craft::ui::runtime::env::Label;
-use craft::ui::runtime::focus::Initial;
+use craft::ui::runtime::focus::{FocusRequest, Initial};
 use craft::ui::style::SurfaceKind;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
@@ -220,6 +220,9 @@ pub fn open(app: &mut VectorcraftApp) {
         pdf_presets: pdf::presets(&app.session),
         pending: None,
         renaming_in: None,
+        tab_shown: None,
+        items_view_rect: None,
+        items_focus: None,
         rename: None,
         leads: Default::default(),
         held: HeldAnswer::new(),
@@ -563,6 +566,12 @@ pub(crate) struct ExportForScreensDialog {
     pending: Option<PresetPick>,
     /// The document an artboard or asset rename began in, while it runs.
     renaming_in: Option<(u64, u64)>,
+    /// The tab the last pass showed (its index in [`TABS`]); `None` before the first pass.
+    tab_shown: Option<usize>,
+    /// The bounds of the grid or list the last pass showed.
+    items_view_rect: Option<egui::Rect>,
+    /// The focused shelf widget, including an item or rename editor scrolled out of view.
+    items_focus: Option<egui::Id>,
     /// A committed artboard or asset name: ((document uid, reverts), what it names, name), for the pump to run.
     rename: Option<((u64, u64), Renamed, String)>,
     /// The lead and anchor of the Artboards and the Assets view, by tab.
@@ -579,12 +588,21 @@ impl ExportForScreensDialog {
     /// The left pane: the tabs, the artboards or assets, the view switch, Clear Selection and the prefix.
     fn items_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let tab = TABS.iter().position(|k| *k == text(fields, "tab")).unwrap_or(0);
+        // A tab set from the fields (`ui.dialog.set`) while the keyboard focus is on the grid or list of the tab shown
+        // last (an item or its rename editor) takes away the editor or the item: the tab strip takes the keyboard focus,
+        // so the next Enter goes to the strip and not to Export or Download. Focus that has already moved out of the
+        // grid or list stays where it is.
+        let interrupted = self.tab_shown.is_some_and(|shown| shown != tab)
+            && ui.ctx().memory(|m| m.focused()).is_some_and(|id| {
+                self.items_focus == Some(id)
+                    || self.items_view_rect.is_some_and(|rect| ui.ctx().read_response(id).is_some_and(|r| rect.contains(r.rect.center())))
+            });
         let titles = Items(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
-        let strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(tab).natural_height(true).show_items(
-            ui,
-            &titles,
-            &mut |k, _| Tab::new(titles.name(*k)).id_salt(("efs-tab", *k)),
-        );
+        let mut strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(tab).natural_height(true);
+        if interrupted {
+            strip = strip.request_focus(FocusRequest::Take);
+        }
+        let strip = strip.show_items(ui, &titles, &mut |k, _| Tab::new(titles.name(*k)).id_salt(("efs-tab", *k)));
         let picked = strip.response.events.into_iter().find_map(|e| match e {
             CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
             _ => None,
@@ -592,6 +610,8 @@ impl ExportForScreensDialog {
         if let Some(k) = picked.and_then(|k| TABS.get(k)) {
             fields.insert("tab".into(), json!(k));
         }
+        self.tab_shown = TABS.iter().position(|k| *k == text(fields, "tab")).or(Some(0));
+        self.items_view_rect = None;
         if text(fields, "tab") == "assets" {
             self.asset_items(ui, fields);
         } else {
@@ -640,9 +660,17 @@ impl ExportForScreensDialog {
             }
         };
         let checked = |at: usize| on.get(at).copied().unwrap_or(false);
-        let shelf =
-            Shelf { items: &items, enabled: text(fields, "select") != "full", reveal: None, caption: &caption, checked: &checked, paint: &paint };
-        let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[0]);
+        let shelf = Shelf {
+            tab: "artboards",
+            items: &items,
+            enabled: text(fields, "select") != "full",
+            reveal: None,
+            caption: &caption,
+            checked: &checked,
+            paint: &paint,
+        };
+        let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[0], &mut self.items_focus);
+        self.items_view_rect = picks.view_rect;
         for key in picks.toggled {
             if let Some(b) = items.index_of(&key).and_then(|at| on.get_mut(at)) {
                 *b ^= true;
@@ -680,8 +708,9 @@ impl ExportForScreensDialog {
         };
         let checked = |at: usize| items.0.get(at).is_some_and(|(id, _)| on.contains(id));
         let reveal = fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some());
-        let shelf = Shelf { items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
-        let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1]);
+        let shelf = Shelf { tab: "assets", items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
+        let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1], &mut self.items_focus);
+        self.items_view_rect = picks.view_rect;
         if picks.rename_began {
             self.renaming_in = Some((key.0, reverts));
         }
@@ -739,6 +768,8 @@ struct Picks {
     toggled: Vec<u64>,
     /// A rename began.
     rename_began: bool,
+    /// The bounds of the grid or list shown in this pass.
+    view_rect: Option<egui::Rect>,
     /// A committed rename: the item and the name typed.
     renamed: Option<(u64, String)>,
 }
@@ -747,6 +778,9 @@ struct Picks {
 /// (`paint`), caption and check box, by display position.
 #[derive(Clone, Copy)]
 struct Shelf<'a> {
+    /// The tab the items are on (its `tab` value): the grid and the list of each tab keep their own rename editor and
+    /// scroll position.
+    tab: &'static str,
     items: &'a Items<u64>,
     enabled: bool,
     /// The item to scroll to.
@@ -760,16 +794,17 @@ impl Shelf<'_> {
     /// Shows the items as a list of rows (`list`) or a grid of tiles in a sunken frame, with the checked items
     /// selected → what the user did to them. `lead` holds the selection's lead and anchor from pass to pass; its
     /// items are the checked ones.
-    fn show(self, ui: &mut Ui, list: bool, lead: &mut Selection<u64>) -> Picks {
-        let Shelf { items, enabled, reveal, caption, checked, paint } = self;
+    fn show(self, ui: &mut Ui, list: bool, lead: &mut Selection<u64>, focus: &mut Option<egui::Id>) -> Picks {
+        let Shelf { tab, items, enabled, reveal, caption, checked, paint } = self;
         let mut picks = Picks::default();
         let at = |key: &u64| items.index_of(key).unwrap_or(usize::MAX);
         let state = |at: usize| if checked(at) { ToggleState::On } else { ToggleState::Off };
         let mut selection = Selection::new((0..items.len()).filter(|at| checked(*at)).map(|at| items.key(at)).collect(), lead.lead, lead.anchor);
-        if list {
+        let view_rect = if list {
             let columns =
                 vec![ColumnSpec::toggle(CHECK, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
             let view = List::<u64>::new(tl!("Export for Screens"))
+                .id_salt(("efs-items", tab, "list"))
                 .surface(SurfaceKind::Sunken)
                 .pad(Pad::Control)
                 .header(false)
@@ -799,8 +834,10 @@ impl Shelf<'_> {
                     other => picks.rename(&other),
                 }
             }
+            out.response.rect
         } else {
             let mut grid = TileGrid::<u64>::new(tl!("Export for Screens"))
+                .id_salt(("efs-items", tab, "grid"))
                 .surface(SurfaceKind::Sunken)
                 .pad(Pad::Control)
                 .checks(true)
@@ -822,7 +859,12 @@ impl Shelf<'_> {
                     other => picks.rename(&other),
                 }
             }
-        }
+            out.response.response.rect
+        };
+        picks.view_rect = Some(view_rect);
+        *focus = ui.ctx().memory(|m| m.focused()).filter(|id| {
+            *focus == Some(*id) || picks.rename_began || ui.ctx().read_response(*id).is_some_and(|r| view_rect.contains(r.rect.center()))
+        });
         // A click picks the item it lands on as the lead; the checks alone say which items are selected.
         (lead.lead, lead.anchor) = (selection.lead, selection.anchor);
         // Space on a selected item flips that item first and then the other selected items to the same value. The
@@ -1023,7 +1065,9 @@ impl StackDialog for ExportForScreensDialog {
         let shown = dialog.show(ui, |ui, _, fields| {
             Row::new().show(ui, |ui, _| {
                 Stack::new().show(ui, |ui, _| self.items_pane(ui, fields));
-                Stack::new().show(ui, |ui, _| self.options_pane(ui, fields));
+                // The options column is at least as wide as a dock column, so the Save Preset row stays above the file
+                // count when the gaps between items and rows are wider.
+                Stack::new().least_width(LeastWidth::DockColumn).show(ui, |ui, _| self.options_pane(ui, fields));
             });
             let (picked, files) = counts(doc.as_deref(), fields);
             let status = crate::i18n::fmt(

@@ -20,6 +20,7 @@ use craft::color_ui::ui::{
     ColorPanel, ColorPanelLayout, ColorPanelMode, ColorPanelOutput, ColorPanelShown, ColorPanelState, ColorPanelWords, DropperButton, PickedColor,
     SwatchPalette,
 };
+use craft::keymap::CommandRef;
 use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
@@ -39,14 +40,14 @@ use craft_geom::{Point, Rect};
 use egui::{Pos2, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::move_stop;
-use vectorcraft_color::{Color, FreeformPoint, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{Color, FreeformPoint, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::GradientEditPaints;
 use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
 use crate::panels::color::model_values;
-use crate::panels::gradient::{edit_point, edits_points, set_stops, set_stops_keeping_models, shown_points};
+use crate::panels::gradient::{edit_point, edit_stop, edits_points, select_stop, shown_points};
 use crate::panels::{Live, active_paint, c32};
 
 /// The dialog kind of the gradient stop popover.
@@ -146,9 +147,8 @@ enum OwnModeNow {
 }
 
 impl OwnMode {
-    /// What the command has done by this pass, with the document at history `step` and the Color panel showing
-    /// `shown_mode`. The first new history step after it is its own edit. Once the panel shows the picked mode, one
-    /// more pass with no new step means it changed nothing.
+    /// A queued command owns the first new history step. Two updates showing its mode without a new step mark it
+    /// unchanged.
     fn now(&mut self, step: Option<(u64, u64)>, shown_mode: ColorPanelMode) -> OwnModeNow {
         if step != Some(self.from) {
             return OwnModeNow::Edited;
@@ -260,6 +260,14 @@ impl Target {
             Target::Point(_, p, _) => p.spread,
         }
     }
+
+    /// The stop or point as what the embedded Color panel edits and shows.
+    fn panel_target(&self, app: &VectorcraftApp) -> crate::panels::color::Target {
+        match self {
+            Target::Stop(paint, i) => crate::panels::color::Target::stop(app, Paint::Gradient(paint.clone()), *i),
+            Target::Point(_, p, i) => crate::panels::color::Target::Point { index: *i, color: p.color },
+        }
+    }
 }
 
 fn selected(app: &VectorcraftApp) -> Option<Target> {
@@ -274,10 +282,49 @@ fn selected(app: &VectorcraftApp) -> Option<Target> {
     Some(Target::Stop(g, i))
 }
 
-/// `stops` with stop `i` given `color`, linked to `link` (a global swatch and tint) or unlinked.
-fn recolor(mut stops: Vec<GradientStop>, i: usize, color: Color, link: Option<(String, f32)>) -> Vec<GradientStop> {
-    stops[i].set_color(color, link);
-    stops
+pub(crate) fn mode_target(app: &VectorcraftApp, mode: ColorPanelMode) -> Result<crate::panels::color::Target, String> {
+    let target = selected(app).ok_or_else(|| tl!("A gradient stop or point must be selected").to_string())?;
+    let step = app.session.active().map(|st| st.history.step());
+    let accepted = app.dialogs().is_some_and(|dialogs| {
+        dialogs.with(|host| {
+            let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)) else { return false };
+            if !popover.target.matches(app, &target) {
+                popover.own_mode = None;
+                popover.filed.mode_command = None;
+                return false;
+            }
+            popover.own_mode = step.map(|from| OwnMode { from, mode, shown: false });
+            true
+        })
+    });
+    if !accepted {
+        return Err(tl!("The gradient stop popover target has changed").into());
+    }
+    Ok(target.panel_target(app))
+}
+
+/// The popover records the paint produced by its mode command.
+pub(crate) fn finish_mode_command(app: &VectorcraftApp, succeeded: bool) {
+    let Some(dialogs) = app.dialogs() else { return };
+    let updated = if succeeded { selected(app).zip(app.session.gradient_edit_paints(!app.session.fill_active).ok()) } else { None };
+    let step = app.session.active().map(|state| state.history.step());
+    let adopted = dialogs.with(|host| {
+        let popover = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND))?;
+        popover.own_mode = None;
+        popover.filed.mode_command = None;
+        let (target, edited) = updated?;
+        if !popover.target.key.matches(app, &target) {
+            return None;
+        }
+        if popover.target.paints.shown != *target.paint() || popover.target.paints.edited != edited {
+            let key = popover.target.key.clone();
+            popover.target.adopt(Arc::new(TargetPaints { shown: target.paint().clone(), edited }), key, step);
+        }
+        Some(target)
+    });
+    if let (Some(target), Some(ctx)) = (adopted, &app.ui_ctx) {
+        refresh(app, ctx, dialog_id(KIND), &target);
+    }
 }
 
 /// Solid colors of the document's swatches (groups included), with their names, and the entry the target's color
@@ -383,10 +430,11 @@ struct Filed {
     /// Whether the pending swatch pick applies paint.
     swatch_changes_paints: bool,
     eyedropper: bool,
+    color_picker: bool,
     panels: Vec<ColorPanelOutput>,
-    /// Only an actual Shift-cycle changes this; an unchanged local snapshot must not overwrite a menu command.
+    /// A local mode choice: a Shift-cycle, or the point's Color mode menu.
     mode: Option<ColorPanelMode>,
-    /// The mode whose row of the popover's Color mode menu ran its command this pass.
+    /// The mode whose row of the linear stop's Color mode menu ran its command this pass.
     mode_command: Option<ColorPanelMode>,
 }
 
@@ -519,9 +567,13 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
             };
             filed.eyedropper |= DropperButton::new(tip.to_owned(), Bind::given(false)).show(ui).edit.value() == Some(&true);
             if *tab == Tab::Color {
-                let (closed, picked) = mode_menu(ui, &feed.shown, panel.mode);
+                let (closed, picked) = mode_menu(ui, &feed.shown, panel.mode, feed.point);
                 outside |= closed;
-                filed.mode_command = picked.or(filed.mode_command);
+                if feed.point {
+                    filed.mode = picked.or(filed.mode);
+                } else {
+                    filed.mode_command = picked.or(filed.mode_command);
+                }
             }
         });
         match *tab {
@@ -540,6 +592,7 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
                 if panel.mode != before {
                     filed.mode = Some(panel.mode);
                 }
+                filed.color_picker |= Button::new(tl!("Color Picker...")).show(ui).clicked();
             }
             Tab::Swatches => swatches(ui, feed, filed),
         }
@@ -552,10 +605,10 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
     outside
 }
 
-/// The Color panel's existing five mode commands. Native menu ownership keeps its parent popover
-/// open on a pick and gives the child the first Escape, including rows outside the parent bounds. Returns whether
-/// an outside press closed the menu, and the mode whose row ran its command.
-fn mode_menu(ui: &mut Ui, shown: &ColorPanelShown, fallback: ColorPanelMode) -> (bool, Option<ColorPanelMode>) {
+/// The Color panel's five modes. A freeform point's rows report the choice to the owning popover;
+/// the linear stop's rows still fire their Color panel commands. Native menu ownership keeps the
+/// parent open on a pick and gives the menu the first Escape, even when its rows extend outside the parent.
+fn mode_menu(ui: &mut Ui, shown: &ColorPanelShown, fallback: ColorPanelMode, point: bool) -> (bool, Option<ColorPanelMode>) {
     let words = Env::of(ui).words::<ColorPanelWords>();
     let label = match shown {
         ColorPanelShown::Mode(mode) => mode.label(&words),
@@ -566,13 +619,22 @@ fn mode_menu(ui: &mut Ui, shown: &ColorPanelShown, fallback: ColorPanelMode) -> 
     let mut picked = None;
     let menu = Menu::new(tl!("Color mode")).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
         for mode in ColorPanelMode::FILL_STROKE {
-            if MenuItem::command(mode.command()).show(ui).ran {
+            let checked = matches!(shown, ColorPanelShown::Mode(current) if *current == mode);
+            let item =
+                if point { MenuItem::new(mode.label(&words)).check(checked) } else { MenuItem::command(mode_command(mode)).radio_mark(checked) };
+            if item.show(ui).ran {
                 picked = Some(mode);
             }
         }
     });
     // The child absorbs an outside press before its parent sees it. Close both for that event only.
     (menu.output.closed == Some(CloseReason::Outside), picked)
+}
+
+fn mode_command(mode: ColorPanelMode) -> CommandRef {
+    let mut command = CommandRef::from(mode.command());
+    command.params = json!({"target": "gradientStop"});
+    command
 }
 
 /// Document swatches as tiles: a pick gives the stop (or point) that colour.
@@ -614,22 +676,25 @@ fn selection_on_screen(app: &VectorcraftApp, quad: impl Fn(Rect) -> [Pos2; 4]) -
     Some(egui::Rect::from_points(&quad(b)))
 }
 
-/// Where the popover opened from a stop's chip at `chip` goes: beside the selected `art` on the
-/// first side of it with room for a popover of `size` in `room` (right, left, below, above), so
-/// the art it recolours stays in view (#862); else beside the chip.
-fn beside_art(chip: egui::Pos2, art: egui::Rect, size: egui::Vec2, room: egui::Rect) -> egui::Pos2 {
+/// Where the popover opened from a stop's chip at `chip` hangs: beside the selected `art` on the
+/// first side of it with room for a popover of `size` in `room` (the end side, the start side,
+/// below, above), so the art it recolors stays in view (#862); else beside the chip. The popover
+/// hangs from its top corner on the start side: the top left, or the top right when `rtl`.
+fn beside_art(chip: egui::Pos2, art: egui::Rect, size: egui::Vec2, room: egui::Rect, rtl: bool) -> egui::Pos2 {
     const GAP: f32 = 12.0;
     let x = (chip.x - size.x / 2.0).clamp(room.left(), (room.right() - size.x).max(room.left()));
     let y = (chip.y - size.y / 2.0).clamp(room.top(), (room.bottom() - size.y).max(room.top()));
-    [
-        egui::pos2(art.right() + GAP, y),
-        egui::pos2(art.left() - GAP - size.x, y),
-        egui::pos2(x, art.bottom() + GAP),
-        egui::pos2(x, art.top() - GAP - size.y),
-    ]
-    .into_iter()
-    .find(|p| room.contains_rect(egui::Rect::from_min_size(*p, size)))
-    .unwrap_or(chip + vec2(14.0, 14.0))
+    let (right, left) = (egui::pos2(art.right() + GAP, y), egui::pos2(art.left() - GAP - size.x, y));
+    let (end, start) = if rtl { (left, right) } else { (right, left) };
+    [end, start, egui::pos2(x, art.bottom() + GAP), egui::pos2(x, art.top() - GAP - size.y)]
+        .into_iter()
+        .find(|p| room.contains_rect(egui::Rect::from_min_size(*p, size)))
+        .map_or_else(|| beside_chip(chip, rtl), |p| if rtl { p + vec2(size.x, 0.0) } else { p })
+}
+
+/// Where the popover hangs from with no art to go beside: down and toward the end side of `chip`.
+fn beside_chip(chip: egui::Pos2, rtl: bool) -> egui::Pos2 {
+    chip + vec2(if rtl { -14.0 } else { 14.0 }, 14.0)
 }
 
 /// The screen rect the popover hangs from: its opener's rect, else an empty rect at the point beside the art.
@@ -640,7 +705,8 @@ fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> egui::Rec
         Anchor::Chip(chip) => match app.canvas_view() {
             Some(view) => {
                 let at = view.to_screen(chip);
-                selection_on_screen(app, |b| view.quad(b)).map_or(at + vec2(14.0, 14.0), |art| beside_art(at, art, POPOVER_SIZE, view.rect))
+                let rtl = app.ui_direction().is_rtl();
+                selection_on_screen(app, |b| view.quad(b)).map_or(beside_chip(at, rtl), |art| beside_art(at, art, POPOVER_SIZE, view.rect, rtl))
             }
             None => ctx.content_rect().center(),
         },
@@ -651,7 +717,7 @@ fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> egui::Rec
 /// `target`'s values, the document's swatches with the one `picked` for it selected, and what the Color panel shows,
 /// for the popover's body.
 fn feed(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) -> Feed {
-    let shown = crate::panels::color::shown(app, &crate::panels::color::target_now(app));
+    let shown = crate::panels::color::shown(app, &target.panel_target(app));
     let (swatches, selected_swatch) = swatch_colors(app, target, picked);
     Feed {
         point: matches!(target, Target::Point(..)),
@@ -765,7 +831,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let shown_mode = app.ui.color_panel.mode;
     let Some((mut owner, own_mode)) = dialogs.with(|host| {
         host.get_mut_by_id::<GradientStopPopover>(id).map(|popover| {
-            if let Some(mode) = popover.filed.mode_command.take() {
+            if let Some(mode) = popover.filed.mode_command.take()
+                && popover.own_mode.is_none()
+            {
                 popover.own_mode = step.map(|from| OwnMode { from, mode, shown: false });
             }
             let own = popover.own_mode.as_mut().map_or(OwnModeNow::None, |pending| pending.now(step, shown_mode));
@@ -798,10 +866,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if filed.fields != PopoverFields::default() {
         apply(app, &target, &filed.fields);
     }
-    if filed.fields.location.is_some()
-        && !owner.key.point
-        && let Some(index) = app.session.selected_stop()
-    {
+    if filed.fields.location.is_some() && !owner.key.point {
+        let Some(index) = app.session.selected_stop() else {
+            dialogs.with(|host| host.cancel_by_id(ctx, id));
+            return;
+        };
         // The stop can cross its neighbor when its location changes. A swatch picked for it moves with it.
         let moved = owner.key.clone();
         owner.key.index = index;
@@ -828,19 +897,29 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
         });
     }
+    // The panel edits the popover's stop or point as it is after the edits before it, never the active proxy's paint.
     for output in &filed.panels {
-        // PLAN: assumed `panels::color::apply_output(app, &ColorPanelOutput)` (color-w9's decision).
-        crate::panels::color::apply_output(app, output);
+        let Some(target) = selected(app).filter(|now| owner.key.matches(app, now)) else { break };
+        crate::panels::color::apply_output(app, &target.panel_target(app), output);
     }
-    if let Some(mode) = filed.mode {
-        let target = crate::panels::color::target_now(app);
-        crate::panels::color::set_mode(app, &target, mode);
+    if let Some(mode) = filed.mode
+        && let Some(target) = selected(app).filter(|now| owner.key.matches(app, now))
+    {
+        let _ = crate::panels::color::set_mode(app, &target.panel_target(app), mode);
     }
     if filed.eyedropper {
         dialogs.with(|host| host.cancel_by_id(ctx, id));
         match target {
             Target::Stop(..) => crate::panels::gradient::stop_eyedropper(app),
             Target::Point(..) => crate::panels::gradient::point_eyedropper(app),
+        }
+        return;
+    }
+    if filed.color_picker {
+        let stroke = !owner.key.fill;
+        dialogs.with(|host| host.cancel_by_id(ctx, id));
+        if let Err(e) = super::color_picker::open(app, &json!({ "stroke": stroke })) {
+            app.status(e);
         }
         return;
     }
@@ -866,9 +945,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// swatch's color keeps its model.
 fn pick_swatch(app: &mut VectorcraftApp, target: &Target, name: &str, color: Color) {
     match target {
-        Target::Stop(paint, i) => {
-            let link = crate::panels::gradient::dropped_link(app, &json!({ "swatch": name }));
-            set_stops_keeping_models(app, &recolor(paint.gradient.stops.clone(), *i, color, link), Some(*i), Live::Released);
+        Target::Stop(_, i) => {
+            let _ = edit_stop(app, *i, json!({"swatch": name}), true, Some(*i), Live::Released);
         }
         Target::Point(_, _, i) => {
             edit_point(app, "paint.freeform.setPoint", json!({ "index": i, "color": color_json(&color), "keepModel": true }));
@@ -876,24 +954,48 @@ fn pick_swatch(app: &mut VectorcraftApp, target: &Target, name: &str, color: Col
     }
 }
 
+fn common_moved_index(app: &VectorcraftApp, paint: &GradientPaint, index: usize, offset: f32) -> Option<usize> {
+    let moved_index = |paint: &GradientPaint| {
+        let stops = &paint.gradient.stops;
+        stops.get(index).map(|stop| if stop.offset == offset { index } else { move_stop(stops, index, offset).1 })
+    };
+    let shown = moved_index(paint)?;
+    let edited = app.session.gradient_edit_paints(!app.session.fill_active).ok()?;
+    edited
+        .all_paints_match(|paint| match paint {
+            Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform => match moved_index(g) {
+                Some(index) => index == shown,
+                None => g.gradient.stops.get(shown).is_none(),
+            },
+            _ => true,
+        })
+        .then_some(shown)
+}
+
 /// Apply the `color`, `opacity` and `location` or `spread` (percentages) set in `f` to the target as one edit.
 fn apply(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields) {
+    if f == &PopoverFields::default() {
+        return;
+    }
     let pct = |v: Option<f64>| v.map(|v| (v / 100.0).clamp(0.0, 1.0));
     match target {
         Target::Stop(paint, i) => {
-            let (mut stops, mut i) = (paint.gradient.stops.clone(), *i);
+            let mut patch = json!({});
             if let Some(c) = f.color {
-                stops = recolor(stops, i, c, None);
+                patch["color"] = color_json(&c);
             }
-            if let Some(o) = pct(f.opacity)
-                && let Some(stop) = stops.get_mut(i)
-            {
-                stop.opacity = o as f32;
+            if let Some(o) = pct(f.opacity) {
+                patch["opacity"] = json!(o);
             }
+            let mut select = Some(*i);
             if let Some(l) = f.location {
-                (stops, i) = move_stop(&stops, i, (l / 100.0) as f32);
+                let offset = (l / 100.0).clamp(0.0, 1.0) as f32;
+                patch["offset"] = json!(offset);
+                select = common_moved_index(app, paint, *i, offset);
             }
-            set_stops(app, &stops, Some(i), Live::Released);
+            if edit_stop(app, *i, patch, false, select, Live::Released).is_ok() && select.is_none() {
+                select_stop(app, None);
+            }
         }
         Target::Point(_, _, i) => {
             let mut p = json!({ "index": i });
@@ -915,6 +1017,7 @@ mod tests {
     use craft::behavior::{EditEvent, GestureId, Mixed};
     use std::cell::RefCell;
     use std::rc::Rc;
+    use vectorcraft_color::{GradientKind, GradientStop};
 
     use craft::color_ui::ui::PanelTarget;
     use craft::ui::runtime::access::Role;
@@ -957,6 +1060,14 @@ mod tests {
         app.dialogs().unwrap().with(|host| host.is_open::<GradientStopPopover>())
     }
 
+    fn file_fields(app: &VectorcraftApp, fields: PopoverFields) {
+        app.dialogs().unwrap().with(|host| {
+            if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)) {
+                popover.filed.fields = fields;
+            }
+        });
+    }
+
     fn set(app: &VectorcraftApp, field: &str, value: Value) -> Result<(), String> {
         app.dialogs().unwrap().with(|host| host.set_json_field(&ctx(app), dialog_id(KIND), field, value))
     }
@@ -973,7 +1084,7 @@ mod tests {
     fn the_popover_goes_beside_the_art_it_edits() {
         let room = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
         let size = egui::vec2(272.0, 360.0);
-        let place = |art: egui::Rect| egui::Rect::from_min_size(beside_art(art.center(), art, size, room), size);
+        let place = |art: egui::Rect| egui::Rect::from_min_size(beside_art(art.center(), art, size, room, false), size);
         // Room on the right.
         let art = egui::Rect::from_min_max(egui::pos2(300.0, 300.0), egui::pos2(500.0, 450.0));
         assert!(place(art).left() > art.right() && room.contains_rect(place(art)));
@@ -987,7 +1098,45 @@ mod tests {
         assert!(place(art).bottom() < art.top());
         // Nowhere to go: beside the chip, as before.
         let art = room.shrink(10.0);
-        assert_eq!(beside_art(art.center(), art, size, room), art.center() + egui::vec2(14.0, 14.0));
+        assert_eq!(beside_art(art.center(), art, size, room, false), art.center() + egui::vec2(14.0, 14.0));
+    }
+
+    /// The popover opened from a stop's chip on the canvas, drawn in an interface laid out left to right and in one
+    /// laid out right to left: beside the art on the end side (right, then left), clear of the art it recolors.
+    #[test]
+    fn the_popover_from_a_chip_goes_beside_the_art_on_the_end_side() {
+        for rtl in [false, true] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            app.session.prefs.ui_direction = if rtl { "rtl" } else { "ltr" }.to_owned();
+            app.run("file.new", json!({"width": 1200, "height": 800})).unwrap();
+            app.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 100, "height": 100})).unwrap();
+            let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 1, "color": "#000000"}]);
+            app.run("paint.setFill", json!({"gradient": {"stops": stops, "start": [500, 350], "end": [600, 350]}})).unwrap();
+            app.select_tool("gradient");
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+                app.dialogs().unwrap().with(|host| host.run(ui));
+                host::pump(app, ui.ctx());
+            });
+            let window = vec2(2000.0, 900.0);
+            panel.room(window);
+            panel.app().view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, window);
+            let view = panel.app().canvas_view().expect("the canvas view");
+            let art = selection_on_screen(&panel.app(), |b| view.quad(b)).expect("the art on the screen");
+            // Room for the popover as drawn, which is wider than POPOVER_SIZE, on both sides.
+            let room = 2.0 * POPOVER_SIZE.x;
+            assert!(art.left() > room && art.right() + room < window.x, "the art {art:?} leaves room for the popover on both sides");
+            open_at(&mut panel.app(), 1, Anchor::Chip(Point::new(550.0, 350.0)));
+            panel.frame();
+            panel.frame();
+            let popover = panel.rect("Gradient stop");
+            assert!(!popover.intersects(art.shrink(1.0)), "rtl {rtl}: the popover {popover:?} is clear of the art {art:?}");
+            if rtl {
+                assert!(popover.right() <= art.left(), "rtl: the popover {popover:?} is left of the art {art:?}");
+            } else {
+                assert!(popover.left() >= art.right(), "ltr: the popover {popover:?} is right of the art {art:?}");
+            }
+        }
     }
 
     fn stops(app: &VectorcraftApp) -> Vec<GradientStop> {
@@ -1552,6 +1701,38 @@ mod tests {
     }
 
     #[test]
+    fn committing_an_unchanged_location_keeps_the_popover_on_its_coincident_stop() {
+        let mut app = app();
+        let coincident = json!([
+            {"offset": 0, "color": "#ffffff"},
+            {"offset": 0.37, "color": "#00ff00"},
+            {"offset": 0.37, "color": "#0000ff"},
+            {"offset": 1, "color": "#000000"}
+        ]);
+        app.run("paint.setFill", json!({"gradient": {"stops": coincident, "start": [100, 150], "end": [200, 150]}})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        open_popover(&mut app);
+        let before = stops(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let ctx = ctx(&app);
+        let commit = |app: &mut VectorcraftApp, fields: PopoverFields| {
+            app.dialogs().unwrap().with(|host| host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.fields = fields);
+            host::pump(app, &ctx);
+        };
+
+        commit(&mut app, PopoverFields { location: Some(37.0), ..Default::default() });
+        assert_eq!(stops(&app), before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        commit(&mut app, PopoverFields { opacity: Some(25.0), ..Default::default() });
+        let edited = stops(&app);
+        assert_eq!(edited[1].opacity, 0.25, "the opacity edit reaches the selected green stop");
+        assert_eq!(edited[2], before[2], "the coincident blue stop is unchanged");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(stops(&app), before);
+    }
+
+    #[test]
     fn undo_after_a_stop_crosses_its_neighbor_does_not_edit_the_neighbor() {
         let mut app = app();
         open_at(&mut app, 0, opener());
@@ -1729,6 +1910,122 @@ mod tests {
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
     }
 
+    fn preview_popover_color(app: &mut VectorcraftApp) {
+        let ctx = ctx(app);
+        let dialogs = app.dialogs().unwrap();
+        let picked = PickedColor::rgb(Srgba::from_hex("#ff0000").unwrap());
+        ctx.run_ui(Default::default(), |ui| {
+            let mut state = ColorPanelState::default();
+            let mut output = ColorPanel::new(Bind::bound(&mut state), [picked.color; 2]).show(ui);
+            output.edits.push((PanelTarget::Foreground, EditEvent::update(GestureId::new(1), picked)));
+            dialogs.with(|host| {
+                host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.panels.push(output);
+            });
+        })
+        .textures_delta
+        .clear();
+        host::pump(app, &ctx);
+        assert!(is_open(app));
+        assert!(app.session.in_interaction());
+        assert_eq!(selected(app).unwrap().color().to_hex(), "#ff0000");
+    }
+
+    #[test]
+    fn color_preview_survives_location_confirm() {
+        let mut app = distinct_gradients();
+        let before = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        open_popover(&mut app);
+        preview_popover_color(&mut app);
+        let mut expected = fills(&app);
+        for paint in &mut expected {
+            let Paint::Gradient(paint) = paint else { panic!("expected a gradient") };
+            paint.gradient.stops[1].offset = 0.25;
+        }
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "location", "value": 25}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(fills(&app), expected);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), before);
+    }
+
+    fn assert_mode_converts_preview(app: &mut VectorcraftApp) {
+        let before = fills(app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        assert_ne!(selected(app).unwrap().color().to_hex(), "#ff0000");
+        preview_popover_color(app);
+        let command = mode_command(ColorPanelMode::GrayscaleSlider);
+        let reply = crate::testing::control_reply(app, "ui.menu.invoke", json!({"command": command.id, "params": command.params}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(selected(app).unwrap().color(), Color::gray(0.7));
+        assert_eq!(app.ui.color_panel.mode, ColorPanelMode::GrayscaleSlider);
+        assert!(is_open(app));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(app), before);
+    }
+
+    #[test]
+    fn color_preview_is_used_for_stop_mode_command() {
+        let mut app = app();
+        open_popover(&mut app);
+        assert_mode_converts_preview(&mut app);
+    }
+
+    #[test]
+    fn color_preview_is_used_for_point_mode_command() {
+        let mut app = app();
+        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+        app.run("paint.freeform.addPoint", json!({"at": [150, 150], "color": "#0000ff"})).unwrap();
+        let Some(Target::Point(_, point, index)) = selected(&app) else { panic!("expected a freeform point") };
+        open_at(&mut app, index, Anchor::Chip(point.at));
+        assert_mode_converts_preview(&mut app);
+    }
+
+    #[test]
+    fn color_preview_survives_point_properties_and_subsequent_edit() {
+        let mut app = distinct_gradients();
+        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        let before = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        open_at(&mut app, 0, opener());
+        preview_popover_color(&mut app);
+        let mut expected = fills(&app);
+        for paint in &mut expected {
+            let Paint::Gradient(paint) = paint else { panic!("expected a gradient") };
+            let mut freeform = shown_points(paint).into_owned();
+            freeform.points[0].opacity = 0.25;
+            freeform.points[0].spread = 0.6;
+            paint.set_freeform(freeform);
+        }
+        for (field, value) in [("opacity", 25), ("spread", 60)] {
+            let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(fills(&app), expected);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        open_at(&mut app, 0, opener());
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "opacity", "value": 75}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let Some(Target::Point(_, point, _)) = selected(&app) else { panic!("expected a freeform point") };
+        assert!(point.opacity > 0.25);
+        assert_eq!(point.color.to_hex(), "#ff0000");
+        assert_eq!(point.spread, 0.6);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 2);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), expected);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), before);
+    }
+
     #[test]
     fn the_popover_keeps_editing_the_stop_after_moving_it() {
         let mut app = app();
@@ -1766,6 +2063,132 @@ mod tests {
         let (p, _) = point(&app);
         assert_eq!((p.color.to_hex(), p.opacity, p.spread), ("#ff0000".to_string(), 0.4, 0.25));
         assert!(!is_open(&app));
+    }
+
+    #[test]
+    fn a_freeform_point_popover_recolors_the_point_across_mixed_fills() {
+        let mut app = app();
+        let first = app.session.active().unwrap().selection.objects[0];
+        let second = app.run("shape.rectangle", json!({"x": 160, "y": 100, "width": 80, "height": 90})).unwrap();
+        let second = NodeId(second["id"].as_u64().unwrap());
+        let ids = [first, second];
+        for (id, x, neighbor) in [(first, 100.0, "#ffdf90"), (second, 160.0, "#f08030")] {
+            let points = json!([
+                {"at": [x + 10.0, 112.0], "color": neighbor},
+                {"at": [x + 70.0, 170.0], "color": "#663399"}
+            ]);
+            app.run("paint.setFill", json!({"id": id.0, "keepModel": true, "gradient": {"kind": "freeform", "freeform": {"points": points}}}))
+                .unwrap();
+        }
+        app.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
+        app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+        // Adding a point also refreshes the stops used by the proxy's mixed-paint comparison.
+        let added = app
+            .run("paint.freeform.addPoint", json!({"at": [180, 145], "color": "#006633", "keepModel": true, "opacity": 0.7, "spread": 0.25}))
+            .unwrap();
+        let index = 2;
+        assert_eq!(added["index"], json!(index));
+        assert_eq!(app.session.selected_freeform_point(), Some(index));
+        let before = ids.map(|id| node_fill(&app, id));
+        assert_ne!(before[0], before[1], "the two gradients differ in color and placement");
+        assert_eq!(app.session.proxy_mixed(), (true, false));
+        assert!(matches!(crate::panels::color::target_now(&app), crate::panels::color::Target::Paint(None, None)));
+        let undo = app.session.active().unwrap().history.undo.len();
+        open_at(&mut app, index, opener());
+        assert!(is_open(&app));
+
+        let ctx = ctx(&app);
+        let dialogs = app.dialogs().unwrap();
+        let gesture = GestureId::new(1);
+        let pick = |hex| PickedColor::rgb(Srgba::from_hex(hex).unwrap());
+        let original = pick("#006633");
+        let output = |event| {
+            let mut event = Some(event);
+            let mut output = None;
+            ctx.run_ui(Default::default(), |ui| {
+                let Some(event) = event.take() else { return };
+                let mut state = ColorPanelState::default();
+                let mut panel = ColorPanel::new(Bind::bound(&mut state), [original.color; 2]).show(ui);
+                panel.edits.push((PanelTarget::Foreground, event));
+                output = Some(panel);
+            })
+            .textures_delta
+            .clear();
+            output.unwrap()
+        };
+        let with_point_color = |color| {
+            before.clone().map(|mut paint| {
+                let Paint::Gradient(gradient) = &mut paint else { panic!("the original fill must be a gradient") };
+                let mut freeform = gradient.freeform.clone().unwrap();
+                assert_eq!(freeform.points.len(), 3);
+                freeform.points[index].color = color;
+                gradient.set_freeform(freeform);
+                paint
+            })
+        };
+        for (edit, color) in [
+            (EditEvent::update(gesture, pick("#ff0000")), Color::rgb8(255, 0, 0)),
+            (EditEvent::commit(gesture, Mixed::Same(original), pick("#0000ff")), Color::rgb8(0, 0, 255)),
+        ] {
+            let panel = output(edit);
+            dialogs.with(|host| {
+                host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.panels.push(panel);
+            });
+            host::pump(&mut app, &ctx);
+            assert_eq!(ids.map(|id| node_fill(&app, id)), with_point_color(color), "only the same point's color changes on each gradient");
+            assert!(is_open(&app));
+            assert_eq!(app.session.selected_freeform_point(), Some(index));
+        }
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        host::pump(&mut app, &ctx);
+        assert_eq!(ids.map(|id| node_fill(&app, id)), before);
+        assert_eq!(app.session.selected_freeform_point(), Some(index));
+        assert!(is_open(&app));
+
+        let [c, m, y, k] = Color::rgb8(0, 102, 51).to_cmyk();
+        let converted = with_point_color(Color::cmyk(c, m, y, k));
+        assert_ne!(converted, before, "the expected change includes the stored color model");
+
+        // A shift-cycle files a local mode choice.
+        dialogs.with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.mode = Some(ColorPanelMode::CmykSliders);
+        });
+        host::pump(&mut app, &ctx);
+        assert_eq!(ids.map(|id| node_fill(&app, id)), converted);
+        assert!(is_open(&app));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        host::pump(&mut app, &ctx);
+        assert_eq!(ids.map(|id| node_fill(&app, id)), before);
+
+        // The actual mode menu files the same local choice, without dispatching a whole-fill command.
+        dialogs.with(|host| host.cancel_by_id(&ctx, dialog_id(KIND)));
+        app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+        let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+            app.dialogs().unwrap().with(|host| host.run(ui));
+            host::pump(app, ui.ctx());
+        });
+        open_at(&mut panel.app(), index, opener());
+        panel.frame();
+        panel.click("RGB Sliders");
+        panel.click_role("CMYK Sliders", Role::MENU_ITEM_CHECK_BOX);
+        assert_eq!(ids.map(|id| node_fill(&panel.app(), id)), converted);
+        assert_eq!(panel.app().session.selected_freeform_point(), Some(index));
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+        assert!(is_open(&panel.app()));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(ids.map(|id| node_fill(&panel.app(), id)), before);
+        assert!(is_open(&panel.app()));
+
+        // The standalone Color panel's mixed target still sets whole fills.
+        let mut app = panel.app();
+        app.dialogs().unwrap().with(|host| host.cancel_by_id(panel.ctx(), dialog_id(KIND)));
+        let edit = output(EditEvent::commit(GestureId::new(2), Mixed::Mixed, pick("#ff0000")));
+        let proxy = crate::panels::color::target_now(&app);
+        crate::panels::color::apply_output(&mut app, &proxy, &edit);
+        assert_eq!(ids.map(|id| node_fill(&app, id)), [Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(255, 0, 0))]);
     }
 
     fn point_sampling_panel() -> (crate::tests::panel_harness::Panel, NodeId, NodeId, usize) {
@@ -1877,7 +2300,8 @@ mod tests {
             let mut filed = Filed::default();
             body(ui, &feed, &mut tab, &mut panel, &mut filed);
             for output in &filed.panels {
-                crate::panels::color::apply_output(&mut app, output);
+                let Some(target) = selected(&app).map(|t| t.panel_target(&app)) else { break };
+                crate::panels::color::apply_output(&mut app, &target, output);
             }
         });
         fx.room(vec2(320.0, 640.0)).settle();
@@ -1924,6 +2348,23 @@ mod tests {
         assert!(y > 0.5, "the drag moved Yellow: {y}");
     }
 
+    #[test]
+    fn color_picker_button_closes_popover_and_opens_full_picker_for_stop() {
+        let mut app = app();
+        open_popover(&mut app);
+        let ctx = ctx(&app);
+        {
+            let dialogs = app.dialogs().unwrap();
+            dialogs.with(|host| {
+                let popover = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap();
+                popover.filed.color_picker = true;
+            });
+        }
+        host::pump(&mut app, &ctx);
+        assert!(!is_open(&app), "the popover closes when opening the full Color Picker");
+        assert!(super::super::color_picker::open_picker(&app).is_some(), "the full Color Picker opens");
+    }
+
     /// The Gradient panel with the dialog host over `app`, drawn and pumped each frame as the window does.
     fn gradient_panel(app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
         crate::tests::panel_harness::Panel::new(app, |app, ui| {
@@ -1957,5 +2398,495 @@ mod tests {
         let Color::Cmyk { k, .. } = color else { panic!("the stop keeps its CMYK model: {color:?}") };
         assert!(k < 0.5, "the drag lightened the black stop: {color:?}");
         assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
+    }
+
+    /// The fill of each object in the selection.
+    fn fills(app: &VectorcraftApp) -> Vec<Paint> {
+        let st = app.session.active().unwrap();
+        st.selection.objects.iter().map(|id| st.doc.node(*id).unwrap().appearance.paint_at(None, true).unwrap().clone()).collect()
+    }
+
+    /// Drags the popover's Black slider most of the way down, lightening the color it edits.
+    fn drag_black(panel: &mut crate::tests::panel_harness::Panel) {
+        let black = panel.rect_role("Black", craft::ui::contract::Role::SLIDER);
+        let along = |f: f32| egui::pos2(black.left() + f * black.width(), black.center().y);
+        panel.drag_between(along(0.95), along(0.05), Modifiers::NONE);
+        panel.frame();
+    }
+
+    fn distinct_gradients() -> VectorcraftApp {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#003399", "spot": true})).unwrap();
+        let first = app.session.active().unwrap().selection.objects[0];
+        app.run(
+            "paint.editGradient",
+            json!({"stops": [
+                {"offset": 0, "swatch": "Ink", "tint": 35, "opacity": 0.4, "midpoint": 0.3, "plates": [0.1, 0.2, 0.3, 0.4]},
+                {"offset": 0.3, "color": "#ff0000", "opacity": 0.6, "midpoint": 0.7},
+                {"offset": 1, "color": "#00ff00", "opacity": 0.8}
+            ]}),
+        )
+        .unwrap();
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 60, "height": 100})).unwrap()["id"].clone();
+        app.run(
+            "paint.setFill",
+            json!({"gradient": {"kind": "radial", "stops": [
+                {"offset": 0, "color": "#ffff00", "opacity": 0.7, "midpoint": 0.6},
+                {"offset": 0.7, "color": "#0000ff", "opacity": 0.2, "midpoint": 0.4},
+                {"offset": 1, "swatch": "Ink", "tint": 75, "opacity": 0.3}
+            ]}}),
+        )
+        .unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app
+    }
+
+    fn assert_only_stop_colors_changed(before: &[Paint], after: &[Paint]) {
+        for (before, after) in before.iter().zip(after) {
+            let (Paint::Gradient(was), Paint::Gradient(now)) = (before, after) else { panic!("expected gradients") };
+            assert_ne!(was.gradient.stops[1].color, now.gradient.stops[1].color);
+            let mut expected = was.clone();
+            expected.gradient.stops[1].set_color(now.gradient.stops[1].color, None);
+            expected.swatch = None;
+            assert_eq!(now, &expected, "each gradient keeps every unrelated field");
+        }
+    }
+
+    #[test]
+    fn mixed_stop_drag_preserves_each_gradient_and_undo() {
+        let app = distinct_gradients();
+        let before = fills(&app);
+        let mut panel = gradient_panel(app);
+        panel.double_click("Color stop 2 of 3");
+        panel.frame();
+        assert!(is_open(&panel.app()), "the stop's popover opened");
+        assert_eq!(panel.app().session.selected_stop(), Some(1));
+        let undo = panel.app().session.active().unwrap().history.undo.len();
+        let black = panel.rect_role("Black", craft::ui::contract::Role::SLIDER);
+        let along = |f: f32| egui::pos2(black.left() + f * black.width(), black.center().y);
+        panel.drag_between(along(0.05), along(0.95), Modifiers::NONE);
+        panel.frame();
+        assert_only_stop_colors_changed(&before, &fills(&panel.app()));
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&panel.app()), before);
+    }
+
+    #[test]
+    fn mixed_stop_swatch_preserves_each_gradient_and_undo() {
+        let mut app = distinct_gradients();
+        let before = fills(&app);
+        let ink = app.session.active().unwrap().doc.global_color("Ink").unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let target = selected(&app).unwrap();
+        pick_swatch(&mut app, &target, "Ink", Color::BLACK);
+        for (was, now) in before.iter().zip(fills(&app)) {
+            let (Paint::Gradient(was), Paint::Gradient(now)) = (was, now) else { panic!("expected gradients") };
+            let mut expected = was.clone();
+            expected.gradient.stops[1].set_color(ink, Some(("Ink".into(), 1.0)));
+            assert_eq!(now.gradient.stops[1].swatch.as_deref(), Some("Ink"));
+            assert_eq!(now.gradient.stops[1].offset, was.gradient.stops[1].offset);
+            assert_eq!(now.gradient.stops[1].opacity, was.gradient.stops[1].opacity);
+            assert_eq!(now, expected);
+        }
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), before);
+    }
+
+    #[test]
+    fn mixed_stop_fields_preserve_each_gradient_and_undo() {
+        let mut app = distinct_gradients();
+        let before = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let target = selected(&app).unwrap();
+        apply(&mut app, &target, &PopoverFields { opacity: Some(25.0), location: Some(80.0), ..Default::default() });
+        for (was, now) in before.iter().zip(fills(&app)) {
+            let Paint::Gradient(mut expected) = was.clone() else { panic!("the fixture must contain a gradient") };
+            expected.gradient.stops[1].opacity = 0.25;
+            expected.gradient.stops[1].offset = 0.8;
+            expected.swatch = None;
+            assert_eq!(now, Paint::Gradient(expected));
+        }
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), before);
+    }
+
+    #[test]
+    fn review_11354_move_keeps_the_popover_only_for_aligned_stop_indices() {
+        for (second_neighbor, aligned) in [(0.75, true), (0.95, false)] {
+            let mut app = distinct_gradients();
+            let ids = app.session.active().unwrap().selection.objects.clone();
+            for (id, offset, neighbor) in [(ids[0], 0.3, 0.4), (ids[1], 0.7, second_neighbor)] {
+                app.run(
+                    "paint.editGradient",
+                    json!({"id": id.0, "stops": [
+                        {"offset": 0, "color": "#ffffff"},
+                        {"offset": offset, "color": "#ff0000"},
+                        {"offset": neighbor, "color": "#0000ff"},
+                        {"offset": 1, "color": "#000000"}
+                    ]}),
+                )
+                .unwrap();
+            }
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            open_popover(&mut app);
+            let before = fills(&app);
+            let undo = app.session.active().unwrap().history.undo.len();
+            let context = ctx(&app);
+            file_fields(&app, PopoverFields { location: Some(80.0), ..Default::default() });
+            host::pump(&mut app, &context);
+            let moved = fills(&app);
+            for (i, index) in [2, if aligned { 2 } else { 1 }].into_iter().enumerate() {
+                let (Paint::Gradient(was), Paint::Gradient(now)) = (&before[i], &moved[i]) else { panic!("expected gradients") };
+                assert_eq!(now.gradient.stops[index].offset, 0.8);
+                assert_eq!(now.gradient.stops[index].color, was.gradient.stops[1].color);
+            }
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+            file_fields(&app, PopoverFields { opacity: Some(25.0), ..Default::default() });
+            host::pump(&mut app, &context);
+            if aligned {
+                for paint in fills(&app) {
+                    let Paint::Gradient(g) = paint else { panic!("expected gradient") };
+                    assert_eq!(g.gradient.stops[2].opacity, 0.25);
+                    assert_eq!(g.gradient.stops[1].opacity, 1.0);
+                }
+                assert_eq!(app.session.selected_stop(), Some(2));
+                assert!(is_open(&app));
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(fills(&app), moved);
+            } else {
+                assert_eq!(fills(&app), moved, "a later popover edit must leave the unrelated stop untouched");
+                assert_eq!(app.session.selected_stop(), None);
+                assert!(!is_open(&app));
+            }
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(fills(&app), before);
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        }
+    }
+
+    #[test]
+    fn moving_a_stop_does_not_retarget_a_gradient_that_lacked_it() {
+        for (location, keep_open) in [(10.0, false), (45.0, true)] {
+            let mut app = distinct_gradients();
+            let ids = app.session.active().unwrap().selection.objects.clone();
+            app.run(
+                "paint.editGradient",
+                json!({"id": ids[0].0, "stops": [
+                    {"offset": 0, "color": "#ffffff"},
+                    {"offset": 0.3, "color": "#ff0000"},
+                    {"offset": 0.6, "color": "#00ff00"},
+                    {"offset": 1, "color": "#0000ff"}
+                ]}),
+            )
+            .unwrap();
+            app.run("paint.editGradient", json!({"id": ids[1].0, "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}))
+                .unwrap();
+            open_at(&mut app, 3, opener());
+            assert!(is_open(&app));
+            assert_eq!(app.session.selected_stop(), Some(3));
+            let before = fills(&app);
+            let undo = app.session.active().unwrap().history.undo.len();
+            let ctx = ctx(&app);
+            file_fields(&app, PopoverFields { location: Some(location), ..Default::default() });
+            host::pump(&mut app, &ctx);
+            let moved = fills(&app);
+            assert_eq!(moved[1], before[1]);
+            let Paint::Gradient(long) = &moved[0] else { panic!("expected a gradient") };
+            let index = if keep_open { 2 } else { 1 };
+            assert_eq!(long.gradient.stops[index].offset, (location / 100.0) as f32);
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+
+            file_fields(&app, PopoverFields { opacity: Some(25.0), ..Default::default() });
+            host::pump(&mut app, &ctx);
+            assert_eq!(fills(&app)[1], before[1], "the later edit must leave the skipped gradient untouched");
+            assert_eq!(is_open(&app), keep_open);
+            assert_eq!(app.session.selected_stop(), keep_open.then_some(index));
+            if keep_open {
+                let Paint::Gradient(long) = &fills(&app)[0] else { panic!("expected a gradient") };
+                assert_eq!(long.gradient.stops[index].opacity, 0.25);
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(fills(&app), moved);
+            } else {
+                assert_eq!(fills(&app), moved);
+            }
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(fills(&app), before);
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        }
+    }
+
+    #[test]
+    fn review_11354_stop_popover_skips_a_secondary_freeform_gradient() {
+        let mut app = distinct_gradients();
+        let id = app.session.active().unwrap().selection.objects[1];
+        app.run("paint.editGradient", json!({"id": id.0, "kind": "freeform"})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        open_popover(&mut app);
+        let before = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let direct = app.run("paint.editGradient", json!({"id": id.0, "stop": {"index": 1, "opacity": 0.25}}));
+        assert!(direct.unwrap_err().contains("freeform points on art require paint.freeform.setPoint"));
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.fields.opacity = Some(25.0);
+        });
+        let context = ctx(&app);
+        host::pump(&mut app, &context);
+        let after = fills(&app);
+        let Paint::Gradient(mut expected) = before[0].clone() else { panic!("expected gradient") };
+        expected.gradient.stops[1].opacity = 0.25;
+        assert_eq!(after[0], Paint::Gradient(expected), "the linear stop edit must succeed");
+        assert_eq!(after[1], before[1]);
+        assert!(is_open(&app));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), before);
+    }
+
+    #[test]
+    fn review_11354_missing_freeform_point_returns_the_conversion_error() {
+        let mut app = distinct_gradients();
+        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+        let ids = app.session.active().unwrap().selection.objects.clone();
+        let point = app.run("paint.freeform.addPoint", json!({"id": ids[0].0, "at": [130, 130], "color": "#ff0000"})).unwrap()["index"]
+            .as_u64()
+            .unwrap() as usize;
+        let Paint::Gradient(second) = &fills(&app)[1] else { panic!("expected gradient") };
+        for index in (point..shown_points(second).points.len()).rev() {
+            app.run("paint.freeform.deletePoint", json!({"id": ids[1].0, "index": index})).unwrap();
+        }
+        app.run("paint.freeform.selectPoint", json!({"index": point})).unwrap();
+        open_at(&mut app, point, opener());
+        assert!(is_open(&app));
+        let before = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let command = mode_command(ColorPanelMode::GrayscaleSlider);
+        app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.mode_command = Some(ColorPanelMode::GrayscaleSlider);
+        });
+        let result = app.run(&command.id, command.params);
+        assert_eq!(fills(&app), before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        app.dialogs().unwrap().with(|host| {
+            let popover = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap();
+            assert!(popover.own_mode.is_none());
+            assert!(popover.filed.mode_command.is_none());
+        });
+        assert!(result.unwrap_err().contains(&format!("no point {point}")));
+        assert_eq!(app.ui.color_panel.mode, ColorPanelMode::RgbSliders);
+
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.mode = Some(ColorPanelMode::GrayscaleSlider);
+        });
+        let context = ctx(&app);
+        host::pump(&mut app, &context);
+        assert_eq!(fills(&app), before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        assert_eq!(app.ui.color_panel.mode, ColorPanelMode::RgbSliders);
+    }
+
+    #[test]
+    fn review_11354_rendered_stop_mode_menu_uses_popover_target_and_undo() {
+        let mut app = distinct_gradients();
+        let before = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let bare = CommandRef::from(ColorPanelMode::GrayscaleSlider.command());
+        app.run(&bare.id, json!({})).unwrap();
+        assert_eq!(fills(&app), before, "the real Color panel keeps its mixed-proxy semantics");
+        let mut panel = gradient_panel(app);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open_popover(&mut panel.app());
+        panel.click("CMYK Sliders");
+        panel.click("Grayscale Slider");
+        let mut app = panel.app();
+        let context = ctx(&app);
+        host::pump(&mut app, &context);
+        let after = fills(&app);
+        assert_only_stop_colors_changed(&before, &after);
+        for paint in &after {
+            let Paint::Gradient(g) = paint else { panic!("the fixture must contain a gradient") };
+            assert!(matches!(g.gradient.stops[1].color, Color::Gray { .. }));
+        }
+        assert_ne!(after[0], after[1]);
+        let gray = |paint: &Paint| match paint {
+            Paint::Gradient(g) => g.gradient.stops[1].color,
+            _ => panic!("the fixture must contain a gradient"),
+        };
+        assert_ne!(gray(&after[0]), gray(&after[1]), "conversion uses each stop's own color");
+        assert!(is_open(&app));
+        assert_eq!(app.ui.color_panel.mode, ColorPanelMode::GrayscaleSlider);
+        let target = selected(&app).unwrap();
+        assert!(matches!(feed(&app, &target, None).shown, ColorPanelShown::Mode(ColorPanelMode::GrayscaleSlider)));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run(&bare.id, json!({"target": KIND})).unwrap();
+        assert_eq!(fills(&app), after);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), before);
+        app.dialogs().unwrap().with(|host| host.cancel_by_id(&context, dialog_id(KIND)));
+        host::pump(&mut app, &context);
+        let mode = app.ui.color_panel.mode;
+        let stale = mode_command(ColorPanelMode::RgbSliders);
+        assert!(app.run(&stale.id, stale.params).is_err());
+        assert_eq!(app.ui.color_panel.mode, mode);
+        assert_eq!(fills(&app), before);
+        open_popover(&mut app);
+        let command = mode_command(ColorPanelMode::GrayscaleSlider);
+        app.run(&command.id, command.params).unwrap();
+        app.run("paint.editGradient", json!({"angle": 45})).unwrap();
+        let replacement = fills(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        host::pump(&mut app, &context);
+        assert!(!is_open(&app), "the mode command does not own a later gradient edit");
+        assert_eq!(fills(&app), replacement);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    }
+
+    #[test]
+    fn mixed_stop_mode_command_preserves_each_freeform_gradient_and_undo() {
+        let mut app = distinct_gradients();
+        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+        let ids = app.session.active().unwrap().selection.objects.clone();
+        app.run("select.set", json!({"ids": [ids[0].0]})).unwrap();
+        app.run("paint.freeform.setPoint", json!({"index": 0, "color": color_json(&Color::gray(0.5)), "keepModel": true})).unwrap();
+        let mut preset = crate::panels::swatch_paint_params(&fills(&app)[0]);
+        preset["name"] = json!("Point preset");
+        app.run("swatch.new", preset).unwrap();
+        app.run("paint.setFill", json!({"swatch": "Point preset"})).unwrap();
+        app.run("select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        let before = fills(&app);
+        let Paint::Gradient(first) = &before[0] else { panic!("the fixture must contain a gradient") };
+        assert_eq!(first.swatch.as_deref(), Some("Point preset"));
+        assert!(matches!(shown_points(first).points[0].color, Color::Gray { .. }));
+        open_at(&mut app, 0, opener());
+        assert!(is_open(&app));
+        let undo = app.session.active().unwrap().history.undo.len();
+        let command = mode_command(ColorPanelMode::GrayscaleSlider);
+        app.run(&command.id, command.params).unwrap();
+        let context = ctx(&app);
+        host::pump(&mut app, &context);
+        let after = fills(&app);
+        let mut colors = Vec::new();
+        for (was, now) in before.iter().zip(&after) {
+            let (Paint::Gradient(was), Paint::Gradient(now)) = (was, now) else { panic!("the fixture must contain gradients") };
+            let color = shown_points(now).points[0].color;
+            assert!(matches!(color, Color::Gray { .. }));
+            let mut expected = was.clone();
+            let mut freeform = shown_points(was).into_owned();
+            let changed = freeform.points[0].color != color;
+            if changed {
+                freeform.points[0].color = color;
+                expected.set_freeform(freeform);
+                expected.swatch = None;
+            }
+            assert_eq!(now, &expected);
+            colors.push(color);
+        }
+        assert_ne!(colors[0], colors[1], "conversion uses each point's own color");
+        assert!(is_open(&app));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&app), before);
+    }
+
+    /// With two objects whose freeform gradients differ selected (the proxy shows "?"), a color dragged in the popover
+    /// of the selected point recolors that point on each object: both keep their freeform gradients, in one undo step.
+    #[test]
+    fn a_point_color_on_two_different_freeform_gradients_keeps_both_gradients() {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        let first = app.session.active().unwrap().selection.objects[0];
+        app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+        app.run("paint.freeform.addPoint", json!({"at": [150, 150], "color": "#0000ff"})).unwrap();
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 60, "height": 100})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+        app.run("paint.freeform.addPoint", json!({"at": [250, 180], "color": "#ff0000"})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        let before = fills(&app);
+        assert_ne!(before[0], before[1], "the two gradients differ");
+        let point = |paint: &Paint| match paint {
+            Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform => shown_points(g).points[0],
+            other => panic!("a freeform gradient, not {other:?}"),
+        };
+        let mut panel = gradient_panel(app);
+        panel.click("Edit the point");
+        panel.frame();
+        assert!(is_open(&panel.app()), "the point's popover opened");
+        let undo = panel.app().session.active().unwrap().history.undo.len();
+        drag_black(&mut panel);
+        let after = fills(&panel.app());
+        for (was, now) in before.iter().zip(&after) {
+            let (Paint::Gradient(was_gradient), Paint::Gradient(now_gradient)) = (was, now) else { panic!("the fixture must contain gradients") };
+            let mut expected = was_gradient.clone();
+            let mut freeform = expected.freeform.clone().unwrap();
+            freeform.points[0].color = point(now).color;
+            expected.set_freeform(freeform);
+            expected.swatch = None;
+            assert_eq!(now_gradient, &expected, "each freeform gradient keeps its other points and fields");
+            let (was, now) = (point(was), point(now));
+            assert_ne!(now.color, was.color, "the point took the dragged color");
+            assert_eq!(now.at, was.at, "the point stays where it was");
+        }
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&panel.app()), before);
+    }
+
+    /// With two objects whose linear gradients differ selected, a color dragged in the popover of the selected stop
+    /// recolors the stop and leaves both objects with linear gradients, not a solid fill.
+    #[test]
+    fn a_stop_color_on_two_different_gradients_keeps_them_gradients() {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        let first = app.session.active().unwrap().selection.objects[0];
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 60, "height": 100})).unwrap()["id"].clone();
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#000000"}, {"offset": 1, "color": "#0000ff"}]);
+        app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fills(&app);
+        assert_ne!(before[0], before[1], "the two gradients differ");
+        let mut panel = gradient_panel(app);
+        panel.double_click("Color stop 2 of 3");
+        panel.frame();
+        assert!(is_open(&panel.app()), "the stop's popover opened");
+        drag_black(&mut panel);
+        for paint in fills(&panel.app()) {
+            let Paint::Gradient(g) = paint else { panic!("the object keeps a gradient fill: {paint:?}") };
+            assert_eq!(g.gradient.kind, GradientKind::Linear);
+            assert_ne!(g.gradient.stops[1].color.to_hex(), "#000000", "the stop took the dragged color");
+        }
+    }
+
+    /// With two objects whose linear gradients differ selected, a color mode picked in the popover converts the
+    /// selected stop to that mode and leaves both objects with linear gradients.
+    #[test]
+    fn a_color_mode_on_two_different_gradients_converts_the_stop() {
+        let mut app = app();
+        let first = app.session.active().unwrap().selection.objects[0];
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 60, "height": 100})).unwrap()["id"].clone();
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#0000ff"}, {"offset": 1, "color": "#000000"}]);
+        app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        let before = fills(&app);
+        assert_ne!(before[0], before[1], "the two gradients differ");
+        open_popover(&mut app);
+        let ctx = ctx(&app);
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.mode = Some(ColorPanelMode::GrayscaleSlider);
+        });
+        host::pump(&mut app, &ctx);
+        for paint in fills(&app) {
+            let Paint::Gradient(g) = paint else { panic!("the object keeps a gradient fill: {paint:?}") };
+            assert_eq!(g.gradient.kind, GradientKind::Linear);
+            assert!(matches!(g.gradient.stops[1].color, Color::Gray { .. }), "the stop is now gray: {:?}", g.gradient.stops[1].color);
+        }
     }
 }

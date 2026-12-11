@@ -804,6 +804,36 @@ fn new_files_never_replace_a_file() {
 }
 
 #[test]
+fn native_save_defaults_ignore_remembered_pdf_and_compression() {
+    let dir = tmp_dir("native-save-defaults");
+    let mut s = session(200.0, 100.0, 1);
+    s.prefs.use_compression = true;
+    let original = dir.join("Original.vectorcraft");
+    s.execute("document.save", &json!({"path": original, "pdfCompatible": false})).unwrap();
+    let save_copy = |s: &mut Session, name: &str, mut params: Value| {
+        let path = dir.join(name);
+        params["path"] = json!(path);
+        s.execute("file.saveCopy", &params).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+        let bytes = std::fs::read(path).unwrap();
+        (vectorcraft_format::pdf_content(&bytes).is_some(), bytes.starts_with(&[0x1f, 0x8b]))
+    };
+    assert_eq!(save_copy(&mut s, "Remembered.vectorcraft", json!({})), (false, true));
+    assert_eq!(save_copy(&mut s, "Defaults.vectorcraft", json!({"useRememberedOptions": false})), (true, false));
+    assert_eq!(
+        save_copy(&mut s, "Explicit.vectorcraft", json!({"useRememberedOptions": false, "pdfCompatible": false, "compress": true})),
+        (false, true)
+    );
+    let defaults = dir.join("DocumentSave.vectorcraft");
+    s.execute("document.save", &json!({"path": defaults, "useRememberedOptions": false})).unwrap();
+    assert!(std::fs::metadata(&defaults).unwrap().len() < 1024 * 1024);
+    let bytes = std::fs::read(defaults).unwrap();
+    assert!(vectorcraft_format::pdf_content(&bytes).is_some());
+    assert!(!bytes.starts_with(&[0x1f, 0x8b]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_native_save_streams_the_bytes_the_encoder_makes() {
     let d = tmp_dir("stream");
     let mut s = session(200.0, 100.0, 1);

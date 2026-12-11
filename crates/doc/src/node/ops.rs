@@ -248,20 +248,24 @@ impl Node {
     pub fn stroke_path(&self) -> Option<craft_geom::BezPath> {
         match &self.kind {
             NodeKind::Path { path, .. } => Some(path.to_bezpath()),
-            NodeKind::Compound { children, .. } => {
-                // Sized up front: grown by doubling, the path of a compound path of hundreds of
-                // thousands of anchors is copied into ever larger buffers, up to tens of MB, on
-                // every call.
-                let subpaths = || children.iter().filter_map(|c| c.path_data()).flat_map(|pd| &pd.subpaths);
-                let elements = subpaths().filter(|sp| !sp.anchors.is_empty()).map(|sp| 1 + sp.segment_count() + usize::from(sp.closed)).sum();
-                let mut bp = craft_geom::BezPath::from_vec(Vec::with_capacity(elements));
-                subpaths().for_each(|sp| sp.to_bezpath_into(&mut bp));
-                Some(bp)
-            }
+            NodeKind::Compound { children, .. } => Some(presized_bezpath(children.iter().filter_map(|c| c.path_data()))),
             _ => None,
         }
     }
+}
 
+/// Build one [`craft_geom::BezPath`] from `paths`, pre-allocating its element buffer up front.
+pub(crate) fn presized_bezpath<'a>(paths: impl Iterator<Item = &'a PathData> + Clone) -> craft_geom::BezPath {
+    // Sized up front: grown by doubling, the path of a compound path of hundreds of thousands of
+    // anchors is copied into ever larger buffers, up to tens of MB, on every call.
+    let subpaths = || paths.clone().flat_map(|pd| &pd.subpaths);
+    let elements = subpaths().filter(|sp| !sp.anchors.is_empty()).map(|sp| 1 + sp.segment_count() + usize::from(sp.closed)).sum();
+    let mut bp = craft_geom::BezPath::from_vec(Vec::with_capacity(elements));
+    subpaths().for_each(|sp| sp.to_bezpath_into(&mut bp));
+    bp
+}
+
+impl Node {
     /// A quick box round everything the object can paint, for culling clicks: paths and compound
     /// paths grow their geometric bounds by the farthest their strokes can reach from any path
     /// ([`Appearance::outset`]) instead of measuring along their shape. A clip group's or a
@@ -821,12 +825,24 @@ impl Node {
     }
 
     /// Fix this node's unplaced gradients to their fit on its current bounds (before a transform
-    /// or warp that refitting wouldn't reproduce). Descendants pin their own when transformed.
+    /// or warp that refitting wouldn't reproduce). Type and symbol instances in perspective fit
+    /// them to their flat bounds, as their art is drawn flat and then projected. Descendants pin
+    /// their own when transformed.
     pub fn pin_gradients(&mut self) {
         if self.appearance.has_unplaced_gradient()
-            && let Some(b) = self.geometric_bounds()
+            && let Some(b) = self.flat_geometric_bounds()
         {
             self.appearance.pin_gradients(b);
+        }
+    }
+
+    /// [`Node::geometric_bounds`], with type and symbol instances measured flat, before any
+    /// projection they are drawn through.
+    fn flat_geometric_bounds(&self) -> Option<Rect> {
+        match &self.kind {
+            NodeKind::Text(t) => t.bounds(),
+            NodeKind::SymbolInstance { xf, .. } => Some(xf.transform_rect_bbox(SYMBOL_SQUARE)),
+            _ => self.geometric_bounds(),
         }
     }
 

@@ -520,7 +520,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                     SwatchKey::Swatch(name) => row_icons(shown_app, &index, name),
                     _ => vec![],
                 })
-                .row_items(|key| row_items(shown_app, key))
+                .row_items(|key| row_items(shown_app, &index, key))
                 .takes_drop::<PanelDrag>(DropPlace::Between, |drag, _| dnd::accepts(drag, document, reverts))
                 .takes_drop::<PanelDrag>(DropPlace::Onto, |drag, _| dnd::accepts(drag, document, reverts))
                 .host_version(host)
@@ -597,27 +597,47 @@ fn activate(app: &mut VectorcraftApp, key: &SwatchKey) {
     }
 }
 
-/// The row menu's items for `key`: item actions target the clicked swatch, independently of the paint or other
-/// selected chips. A swatch can be deleted while its menu is open, so the document is asked each pass.
-fn row_items(app: &VectorcraftApp, key: &SwatchKey) -> Vec<Entry<String>> {
-    let SwatchKey::Swatch(name) = key else { return vec![] };
-    let enabled = app.session.active().and_then(|st| st.doc.swatch(name)).is_some_and(|s| !s.is_reserved());
-    [("options", tl!("Swatch Options…")), ("duplicate", tl!("Duplicate Swatch")), ("delete", tl!("Delete Swatch"))]
-        .into_iter()
-        .map(|(id, label)| Entry::new(id.to_string(), label).enabled(enabled))
-        .collect()
+/// The row menu's items for `key`: item actions target the clicked swatch or color group, independently of the paint
+/// or other selected rows. A swatch or group can be deleted while its menu is open, so the document is asked each pass.
+/// `index` holds the active document's names.
+fn row_items(app: &VectorcraftApp, index: &SwatchIndex, key: &SwatchKey) -> Vec<Entry<String>> {
+    let (items, enabled) = match key {
+        SwatchKey::Swatch(name) => (
+            vec![("options", tl!("Swatch Options…")), ("duplicate", tl!("Duplicate Swatch")), ("delete", tl!("Delete Swatch"))],
+            app.session.active().and_then(|st| st.doc.swatch(name)).is_some_and(|s| !s.is_reserved()),
+        ),
+        SwatchKey::Group(group) => (
+            vec![
+                ("editGroup", tl!("Edit or Apply Color Group…")),
+                ("groupOptions", tl!("Color Group Options…")),
+                ("ungroup", tl!("Ungroup Color Group")),
+                ("deleteGroup", tl!("Delete Swatch")),
+            ],
+            app.session.active().is_some_and(|st| index.is_group(&st.doc, group)),
+        ),
+        _ => return vec![],
+    };
+    items.into_iter().map(|(id, label)| Entry::new(id.to_string(), label).enabled(enabled)).collect()
 }
 
+/// Runs row menu item `command` on the clicked row `key`.
 fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
-    let name = name_of(key);
-    match command {
-        "options" => {
+    match (key, command) {
+        (SwatchKey::Swatch(name), "options") => {
             app.run("ui.swatchOptions", json!({"name": name})).ok();
         }
-        "duplicate" => {
+        (SwatchKey::Swatch(name), "duplicate") => {
             app.run("swatch.duplicate", json!({"name": name})).ok();
         }
-        "delete" => actions::delete(app, vec![name.to_string()], false),
+        (SwatchKey::Swatch(name), "delete") => actions::delete(app, vec![name.clone()], false),
+        (SwatchKey::Group(group), "editGroup") => actions::edit_group(app, group),
+        (SwatchKey::Group(group), "groupOptions") => {
+            app.run("ui.colorGroupOptions", json!({"group": group})).ok();
+        }
+        (SwatchKey::Group(group), "ungroup") => {
+            app.run("swatch.ungroup", json!({"name": group})).ok();
+        }
+        (SwatchKey::Group(group), "deleteGroup") => actions::delete(app, vec![group.clone()], false),
         _ => {}
     }
 }

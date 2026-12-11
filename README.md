@@ -213,16 +213,22 @@ Wayland). For a pen attached later, set the same preference to **X11 (XWayland)*
 
 ### Use it from Claude Code and other agents
 
-Register the MCP server with Claude Code:
+The MCP client starts `vectorcraft-cli` itself; register it by its absolute path (`cargo install --path
+apps/vectorcraft-cli --locked` from the repository root puts it in Cargo's `bin` folder, and release packages
+ship it beside the app).
+
+To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
+(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:
 
 ```sh
-claude mcp add vectorcraft -- /path/to/vectorcraft-cli mcp
+claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
 ```
 
-To keep an agent to one project's files, give it folders to read and write (the same flags as PhotoCraft):
+To run without a window and keep the agent to one project's files, give both folders, as existing absolute
+paths:
 
 ```sh
-claude mcp add vectorcraft -- /path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project
+claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 The details are in [`docs/mcp.md`](docs/mcp.md) and [`docs/control-protocol.md`](docs/control-protocol.md).
@@ -292,6 +298,12 @@ For 32-bit Windows, [VectorCraft v0.22.0](https://github.com/storytold/vectorcra
 was the last release with both an x86 MSI and portable ZIP.
 
 Installers and executables are code-signed.
+
+The installer registers a thumbnail handler, so Explorer shows a preview of `.vectorcraft`,
+`.drawcraft` and `.vctemplate` files. In the portable folder, run
+`regsvr32 vectorcraft_thumbnail_handler.dll` to register it for your account (no administrator
+rights needed) and `regsvr32 /u vectorcraft_thumbnail_handler.dll` to remove it. Both use the same
+registration, so register the portable copy only when the installer's copy is not installed.
 
 ### macOS
 

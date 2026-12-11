@@ -1,7 +1,7 @@
 use craft::behavior::IconId;
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
+use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
@@ -22,11 +22,11 @@ use crate::panels::stroke as stroke_panel;
 pub(crate) mod rank {
     /// The Select Similar button and its menu: the first to leave.
     pub const SELECT_SIMILAR: u8 = 1;
-    /// The inline X/Y/W/H fields and the Snapping menu.
-    pub const FIELDS: u8 = 2;
+    /// The Snapping menu.
+    pub const SNAPPING: u8 = 2;
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar, Snapping and the X/Y/W/H fields and before every other member, so Opacity,
-    /// the Style picker and Recolor Artwork show while type is selected.
+    /// they leave after Select Similar and Snapping and before every other member, so Opacity, the Style picker,
+    /// Recolor Artwork and the X/Y/W/H fields show while type is selected.
     pub const TYPE: u8 = 3;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original.
@@ -34,8 +34,11 @@ pub(crate) mod rank {
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and picker after them
     /// can show without them.
     pub const OPACITY: u8 = 5;
+    /// The inline X/Y/W/H fields of an object or an artboard: they leave after every member above and before the
+    /// groups, so a selected path keeps them as long as a group does.
+    pub const FIELDS: u8 = 6;
     /// Every other member of the bar.
-    pub const GROUP: u8 = 6;
+    pub const GROUP: u8 = 7;
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
@@ -169,7 +172,7 @@ fn command_rows(ui: &mut Ui, rows: &[CommandRow]) -> Option<(&'static str, Value
 fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
     let label = tl!("Snapping");
     let mut ran = None;
-    ranked(ui, rank::FIELDS, |ui| {
+    ranked(ui, rank::SNAPPING, |ui| {
         let button = Button::new(label).trailing_icon(IconId::new("chevron-down")).show(ui);
         Menu::new(label).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
             ran = snapping_menu_contents(app, ui);
@@ -579,12 +582,12 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     if object_options {
         isolation_button(app, ui);
     }
-    // An image or an Image Trace object shows its own controls in place of Fill and Stroke,
-    // and leaves Fill and Stroke out while the Image Options group is off too.
+    // An image, a placed document or an Image Trace object shows its own controls in place of
+    // Fill and Stroke, and leaves Fill and Stroke out while the Image Options group is off too.
     let image = if group_on(app, "imageOptions") {
         crate::place::control_bar_details(app, ui) || crate::panels::image_trace::control_bar(app, ui)
     } else {
-        crate::place::selected_image_info(app).is_some() || crate::panels::image_trace::selected_trace(app).is_some()
+        crate::place::selected_file(app).is_some() || crate::panels::image_trace::selected_trace(app).is_some()
     };
     if group_on(app, "toolOptions") {
         crate::toolbar::control_bar_options(app, ui);
@@ -671,7 +674,7 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut picked = None;
     // PLAN: Crop Image's Apply and Cancel are `Bar::commit_cancel`, but chrome-w10's `control_bar_options(app, ui)`
     // takes no bar to put them on; chrome-w10 draws them as members.
-    let mut bar = Bar::new(tl!("Control"), BarKind::Options).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
+    let mut bar = Bar::new(tl!("Control"), BarKind::Options).gap(Gap::Tight).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
     if floating {
         bar = bar.surface(SurfaceKind::Floating);
     }

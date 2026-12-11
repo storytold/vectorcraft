@@ -437,7 +437,12 @@ fn selected_spec(s: &Session) -> Option<(NodeId, BlendSpec, Vec<NodeId>)> {
 pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.options";
     let id = crate::cmd::object_param(p, "id", C)?;
+    let defaults = switch_or(p, "defaults", false, C)?;
+    if defaults && id.is_some() {
+        return Err(bad(C, "`defaults` sets the options new blends start with and takes no `id`"));
+    }
     let target = match id {
+        _ if defaults => None,
         Some(id) => {
             let doc = &s.doc()?.doc;
             match doc.node(id).map(|n| &n.kind) {

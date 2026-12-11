@@ -455,7 +455,7 @@ impl Renderer {
             return;
         }
         if f.opts.outline {
-            self.hairline(ctx, f, g, [0, 0, 0, 255]);
+            self.outline_shape(ctx, f, g, rule);
             return;
         }
         let gctx = GeomContext { doc: Some(f.symbols.document()), ..GeomContext::of(paints) };
@@ -487,6 +487,16 @@ impl Renderer {
             let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite { blend: a.blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_object_fx_art(c, fr, a, cache));
+        } else if f.opts.outline {
+            // In Outline view, the glyph outlines that effects make of the live type in `a` draw
+            // filled, as the type does ([`Self::draw_node`]).
+            let outer = self.outline_type_ids.len();
+            // A copy whose converted type is marked as such is made, and its art evaluated, again
+            // each frame.
+            let retagged = outline_type_art(f.symbols, a, &mut self.outline_type_ids);
+            let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
+            self.draw_object_fx_art(ctx, f, a, cache);
+            self.outline_type_ids.truncate(outer);
         } else {
             self.draw_object_fx_art(ctx, f, a, cache);
         }
@@ -745,7 +755,9 @@ impl Renderer {
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;
         let symbol = match &a.kind {
-            NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol).map(|s| crate::brush_fx::instance_art(&s.art, a)),
+            NodeKind::SymbolInstance { symbol, .. } => {
+                symbols.symbol(symbol).map(|s| converted_type_marked(symbols, crate::brush_fx::instance_art(&s.art, a)))
+            }
             _ => None,
         };
         let container = is_container(a);
@@ -1124,6 +1136,104 @@ pub(super) fn carried(n: &Node, carry: &effects::Carry) -> Option<Arc<Node>> {
         carry.hide_skipped(&mut m.appearance.effects);
         Arc::new(m)
     })
+}
+
+/// Add to `out` the ids of the live type in `n`, its members and the art of the symbols its
+/// instances show, and return the object to draw for `n` in Outline view. Generated art (an
+/// Intertwine group's copies, a symbol's art) can give live type and a group of type converted to
+/// outlines the same id. The groups of converted type in `n` and its members that share an id
+/// with live type are then marked as converted type ([`vectorcraft_doc::NodeExtras::converted_type`])
+/// in a copy of `n` that is returned: they draw hollow, while the glyph outlines that effects make
+/// of the live type draw filled. Every object keeps its id, so the random moves and other results
+/// that effects seed with an object's id stay as they are in Preview. When `n` is a symbol
+/// instance, its symbol's art is marked in the copy that its effects are made from
+/// ([`converted_type_marked`]), and `None` is returned. Live type whose id a group of converted
+/// type in the art of another symbol also has is left out of `out`, and its glyph outlines draw
+/// hollow.
+pub(crate) fn outline_type_art(symbols: &SymbolBoxes<'_>, n: &Arc<Node>, out: &mut Vec<vectorcraft_doc::NodeId>) -> Option<Arc<Node>> {
+    let mut ids = TypeIds::default();
+    let shown = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol),
+        _ => None,
+    };
+    match shown {
+        Some(s) => {
+            ids.seen.insert(s.name.as_str());
+            type_ids(symbols, &s.art, false, &mut ids);
+        }
+        None => type_ids(symbols, n, false, &mut ids),
+    }
+    out.extend(ids.live.iter().copied().filter(|id| !ids.outlined_in_symbols.contains(id)));
+    if shown.is_some() || !ids.live.iter().any(|id| ids.outlined.contains(id)) {
+        return None;
+    }
+    let live: std::collections::HashSet<_> = ids.live.iter().copied().collect();
+    let mut art = (**n).clone();
+    mark_converted_type(&mut art, &live);
+    Some(Arc::new(art))
+}
+
+/// `art`, a symbol instance's copy of its symbol's art, with the groups of converted type in it
+/// that share an id with live type in it marked as converted type ([`outline_type_art`]). The
+/// marks are read only in Outline view.
+pub(crate) fn converted_type_marked(symbols: &SymbolBoxes<'_>, mut art: Node) -> Node {
+    let mut ids = TypeIds::default();
+    type_ids(symbols, &art, false, &mut ids);
+    if ids.live.iter().any(|id| ids.outlined.contains(id)) {
+        let live: std::collections::HashSet<_> = ids.live.iter().copied().collect();
+        mark_converted_type(&mut art, &live);
+    }
+    art
+}
+
+/// Mark the groups of converted type in `n` and its members whose id is in `live` as converted
+/// type ([`outline_type_art`]).
+fn mark_converted_type(n: &mut Node, live: &std::collections::HashSet<vectorcraft_doc::NodeId>) {
+    if matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) {
+        return;
+    }
+    if n.extras().type_outlines && live.contains(&n.id) {
+        n.extras_mut().converted_type = true;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        mark_converted_type(Arc::make_mut(c), live);
+    }
+}
+
+/// The ids [`outline_type_art`] reads.
+#[derive(Default)]
+struct TypeIds<'a> {
+    /// Live type.
+    live: Vec<vectorcraft_doc::NodeId>,
+    /// Groups of type converted to outlines ([`vectorcraft_doc::NodeExtras::type_outlines`]) in
+    /// the object and its members.
+    outlined: std::collections::HashSet<vectorcraft_doc::NodeId>,
+    /// Groups of type converted to outlines in the art of the symbols the object's instances show.
+    outlined_in_symbols: std::collections::HashSet<vectorcraft_doc::NodeId>,
+    /// The symbols whose art has been read: each is read once.
+    seen: std::collections::HashSet<&'a str>,
+}
+
+/// Add the ids of `n` to `ids`, `in_symbol` when `n` is in a symbol's art.
+fn type_ids<'a>(symbols: &SymbolBoxes<'a>, n: &Node, in_symbol: bool, ids: &mut TypeIds<'a>) {
+    match &n.kind {
+        NodeKind::Text(_) => ids.live.push(n.id),
+        NodeKind::SymbolInstance { symbol, .. } => {
+            if let Some(s) = symbols.symbol(symbol)
+                && ids.seen.insert(s.name.as_str())
+            {
+                type_ids(symbols, &s.art, true, ids);
+            }
+        }
+        _ => {
+            if n.extras().type_outlines {
+                if in_symbol { &mut ids.outlined_in_symbols } else { &mut ids.outlined }.insert(n.id);
+            }
+            for c in n.children().into_iter().flatten() {
+                type_ids(symbols, c, in_symbol, ids);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

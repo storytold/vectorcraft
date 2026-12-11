@@ -1219,12 +1219,13 @@ fn a_handle_drag_keeps_the_opposite_visual_edge_of_a_stroked_path() {
     // opposite edge of the visual box stays and the dragged edge goes to the pointer, with Shift in
     // proportion, with Alt about the center.
     let make = |s: &mut Session| rect(s, 100.0, 100.0, 20.0);
+    let projected_scale = 344.0 / 193.0;
     assert_handle_drags(
         make,
         [
             ((210.0, 125.0), (310.0, 125.0), Mods::default(), Rect::new(90.0, 90.0, 310.0, 160.0)),
             ((210.0, 160.0), (260.0, 200.0), Mods::default(), Rect::new(90.0, 90.0, 260.0, 200.0)),
-            ((210.0, 160.0), (330.0, 170.0), SHIFT, Rect::new(90.0, 90.0, 330.0, 230.0)),
+            ((210.0, 160.0), (330.0, 170.0), SHIFT, Rect::new(90.0, 90.0, 90.0 + 120.0 * projected_scale, 90.0 + 70.0 * projected_scale)),
             ((210.0, 125.0), (260.0, 125.0), ALT, Rect::new(40.0, 90.0, 260.0, 160.0)),
         ],
     );
@@ -1295,7 +1296,7 @@ fn a_handle_drag_keeps_the_opposite_edge_of_the_offset_shape() {
         [
             ((210.0, 150.0), (310.0, 150.0), Mods::default(), Rect::new(90.0, 90.0, 310.0, 210.0)),
             ((210.0, 210.0), (260.0, 250.0), Mods::default(), Rect::new(90.0, 90.0, 260.0, 250.0)),
-            ((210.0, 210.0), (330.0, 220.0), SHIFT, Rect::new(90.0, 90.0, 330.0, 330.0)),
+            ((210.0, 210.0), (330.0, 220.0), SHIFT, Rect::new(90.0, 90.0, 275.0, 275.0)),
             ((210.0, 150.0), (260.0, 150.0), ALT, Rect::new(40.0, 90.0, 260.0, 210.0)),
         ],
     );

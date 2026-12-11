@@ -2206,8 +2206,8 @@ fn every_action_the_bar_offers_can_be_turned_off() {
     }
 }
 
-/// The bar is outlined in the accent border color on the floating surface's corners, on the same rect where the surface
-/// paints its own border.
+/// The bar's edge is the framework's accent edge: one outline in the accent border color on the floating surface's
+/// corners, in place of the surface's own border.
 #[test]
 fn the_bar_is_outlined_in_the_accent_on_its_surface() {
     use craft::theme::Tokens;
@@ -2242,8 +2242,10 @@ fn the_bar_is_outlined_in_the_accent_on_its_surface() {
     assert!(corners.nw > 0, "the floating surface has rounded corners: {corners:?}");
     let edged = outlines.iter().find(|o| o.1 == accent).unwrap_or_else(|| panic!("the bar at {bar:?} has an accent outline: {outlines:?}"));
     assert_eq!(edged.2, corners, "the accent outline takes the floating surface's corners");
-    let surface = outlines.iter().find(|o| o.1 != accent).unwrap_or_else(|| panic!("the surface paints its own border: {outlines:?}"));
-    assert_eq!(edged.0, surface.0, "the accent outline lies on the surface's own border");
+    // The outline lies on the bar's surface rect, which the surface rounds to whole pixels.
+    let off = (edged.0.min - bar.min).abs().max_elem().max((edged.0.max - bar.max).abs().max_elem());
+    assert!(off <= 0.5, "the accent outline {:?} lies on the bar's surface {bar:?}, off by {off}", edged.0);
+    assert_eq!(outlines.len(), 1, "the accent outline replaces the surface's own border, so the bar has one edge: {outlines:?}");
 }
 
 /// The Contextual Task Bar's Shape Properties popover anchors to its Shape Properties button rather than opening

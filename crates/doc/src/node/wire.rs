@@ -486,6 +486,7 @@ impl From<NodeWire> for Node {
             series_index: w.series_index,
             graph_design_art: w.graph_design_art,
             type_outlines: w.type_outlines,
+            converted_type: false,
             pixelated: w.pixelated,
             shaper: w.shaper,
             graphic_style: w.graphic_style,

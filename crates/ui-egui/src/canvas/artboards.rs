@@ -187,7 +187,7 @@ pub(super) fn artboard_paper(ab: &vectorcraft_doc::Artboard, paper: Color32) -> 
 
 /// The transparency grid covers the artboards of document `st`: it is shown, and the Background
 /// Contents are transparent.
-pub(super) fn shows_transparency_grid(st: &vectorcraft_engine::DocState) -> bool {
+pub(crate) fn shows_transparency_grid(st: &vectorcraft_engine::DocState) -> bool {
     st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent
 }
 
