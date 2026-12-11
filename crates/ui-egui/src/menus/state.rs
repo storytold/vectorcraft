@@ -397,6 +397,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         }
         id if saved_selection_slot(id).is_some() => saved_selection_name(app, id).is_some(),
         id if saved_view_slot(id).is_some() => saved_view(app, id).is_some(),
+        "ui.livePaintGapOptions" => crate::dialogs::live_paint_gaps::can_open(app),
         "effect.dialog" | "ui.recolorDialog" | "ui.effectGalleryDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.cropImage" => selected_image(app, |_| true),
         crate::panels::concept_vector::OPEN => crate::panels::concept_vector::eligible(app).is_ok(),
