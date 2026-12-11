@@ -584,6 +584,8 @@ fn structured_junk() {
         ("path.create", json!({"d": "M 0 0 L"})),
         ("path.create", json!({"d": "M0 0 C 1e308 1e308 -1e308 -1e308 0 0 Z"})),
         ("path.create", json!({"d": "Z Z Z m 1 1 z"})),
+        ("path.create", json!({"d": "M0 0A1 1 0 0 1 1e60 0"})),
+        ("path.create", json!({"d": "M-1e308 0A1e-4 1e306 0 1 1 1e308 1e308a1e308 1e308 90 1 0 -1e308 -1e308"})),
         ("path.setAnchors", json!({"id": 2, "subpaths": [{"anchors": [], "closed": true}]})),
         ("path.setAnchors", json!({"id": 1, "subpaths": [{"anchors": [{"x": 0, "y": 0}], "closed": true}]})),
         ("path.insertAnchor", json!({"id": 2, "subpath": 0, "segment": 99, "t": 5})),

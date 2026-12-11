@@ -156,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Path",
             [],
             None,
-            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), closed?: bool, d?: SVG path data} → {id}",
+            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), closed?: bool, d?: SVG path data (validated rather than read up to a mistake: refused for a byte that is not a command, number or separator, a comma anywhere but alone between two numbers, a number after Z, a number or coordinate out of range, or more than 1000000 anchors; an arc is one cubic per quarter turn, more for a large radius to stay within 0.1 of the ellipse, at most 64, and one to its own start is left out; S reflects only a C or S and T only a Q or T, as SVG says, else the first control point is the current point; S, T and the joins inside an arc are smooth anchors)} → {id}",
             has_doc,
             path_create
         ),
@@ -986,8 +986,7 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked with `d` too, where the path data alone decides whether the path is closed.
     let closed = switch_or(p, "closed", false, "path.create")?;
     let path = if let Some(d) = str_param(p, "d") {
-        let bp = craft_geom::BezPath::from_svg(d).map_err(|e| bad("path.create", format!("bad path data: {e}")))?;
-        PathData::from_bezpath(&bp)
+        super::path_data::read(d).map_err(|e| bad("path.create", format!("bad path data: {e}")))?
     } else {
         let anchors: Vec<Anchor> = p
             .get("anchors")

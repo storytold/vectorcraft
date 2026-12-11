@@ -73,6 +73,7 @@ mod paint;
 mod panelcmds;
 pub mod params;
 mod path;
+mod path_data;
 pub(crate) mod pathops;
 mod patterncmds;
 pub mod patternlib;
