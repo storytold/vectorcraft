@@ -240,19 +240,10 @@ pub(crate) fn import_finding(
     // usvg wraps everything in an id-less group carrying the viewBox transform when needed.
     let mut top = tree.root();
     let mut base = Affine::scale(k) * aff(top.transform());
-    // The root's user space → document points. Without a `viewBox` that maps to other units,
-    // usvg adds no group of its own, so a wrapper group is the file's art and its transform
-    // moves the art only.
-    let mut user = base;
-    let view_box_moves = xml.root_element().attribute("viewBox").and_then(|v| svgtypes::ViewBox::from_str(v).ok()).is_some_and(|vb| {
-        let (w, h) = (f64::from(size.width()), f64::from(size.height()));
-        vb.x != 0.0 || vb.y != 0.0 || (vb.w - w).abs() > 1e-9 * w.max(1.0) || (vb.h - h).abs() > 1e-9 * h.max(1.0)
-    });
+    // Root metadata uses the viewport mapping, independently of any anonymous art group.
+    let user = Affine::scale(k) * layers::root_viewport(xml.root_element(), size);
     if let Some(g) = im.wrapper(top) {
         base *= aff(g.transform());
-        if view_box_moves {
-            user = base;
-        }
         top = g;
     }
     if let Some(boards) = inkscape_pages(&xml, user) {

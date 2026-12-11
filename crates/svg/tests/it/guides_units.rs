@@ -78,6 +78,7 @@ fn a_transformed_art_group_leaves_the_guides_in_place() {
     for (root, scale) in [
         (r#"width="100" height="100""#, 1.0),
         (r#"width="100" height="100" viewBox="0 0 100 100""#, 1.0),
+        (r#"width="100.1" height="100.1" viewBox="0 0 100.1 100.1""#, 1.0),
         (r#"width="200" height="200" viewBox="0 0 100 100""#, 2.0),
     ] {
         let svg = format!(
@@ -89,6 +90,47 @@ fn a_transformed_art_group_leaves_the_guides_in_place() {
         let d = import(&svg).unwrap();
         let guides: Vec<_> = d.ruler_guides().iter().map(|g| (g.vertical, (g.pos * 1000.0).round() / 1000.0)).collect();
         assert_eq!(guides, vec![(true, 12.0 * scale)], "{root}");
+    }
+}
+
+/// Guides and a shape at the same root coordinates share the viewport mapping, regardless
+/// of alignment, stretching, a malformed attribute, or a rejected view box.
+#[test]
+fn settings_guides_follow_the_root_viewport_mapping() {
+    for view_box in ["", "0 0 0 100", "0 0 -100 100", "0 0 1e300 100", "invalid", "10.1 20.2 100.1 80.2"] {
+        for aspect in [
+            "none", "xMinYMin", "xMidYMin", "xMaxYMin", "xMinYMid", "xMidYMid", "xMaxYMid", "xMinYMax", "xMidYMax", "xMaxYMax", "invalid",
+        ] {
+            for mode in ["meet", "slice"] {
+                let svg = format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160" viewBox="{view_box}" preserveAspectRatio="{aspect} {mode}">
+  <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+    <vc:guide orientation="vertical" position="40"/>
+    <vc:guide orientation="horizontal" position="50"/>
+  </vc:settings></metadata>
+  <s:namedview xmlns:s="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:i="http://www.inkscape.org/namespaces/inkscape">
+    <i:page x="40" y="50" width="10" height="10"/>
+  </s:namedview>
+  <g transform="translate(20 30)"><rect x="20" y="20" width="10" height="10"/></g>
+</svg>"#
+                );
+                let d = import(&svg).unwrap();
+                let mut bounds = None;
+                d.walk(|n| {
+                    if n.path_data().is_some() {
+                        bounds = n.geometric_bounds();
+                    }
+                });
+                let bounds = bounds.unwrap();
+                let page = d.artboards[0].rect;
+                assert!((page.x0 - bounds.x0).abs() < 1e-4 && (page.y0 - bounds.y0).abs() < 1e-4, "{page:?}, {bounds:?}");
+                let guides = d.ruler_guides();
+                assert_eq!(guides.len(), 2, "{view_box}, {aspect} {mode}");
+                for (guide, edge) in guides.iter().zip([bounds.x0, bounds.y0]) {
+                    assert!((guide.pos - edge).abs() < 1e-4, "{view_box}, {aspect} {mode}: {guides:?}, {bounds:?}");
+                }
+            }
+        }
     }
 }
 

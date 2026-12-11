@@ -94,6 +94,38 @@ impl RootUnits {
     }
 }
 
+/// Root user units → viewport coordinates. Use the same f32 rectangle validation and
+/// arithmetic as usvg, including rounded rectangle edges, so metadata and art share a mapping.
+/// Missing or invalid view boxes use the viewport itself and therefore the identity mapping.
+pub(super) fn root_viewport(root: XNode, size: usvg::Size) -> Affine {
+    let rect = root.attribute("viewBox").and_then(|v| svgtypes::ViewBox::from_str(v).ok()).and_then(|v| {
+        usvg::tiny_skia_path::NonZeroRect::from_xywh(v.x as f32, v.y as f32, v.w as f32, v.h as f32)
+    });
+    let Some(rect) = rect else { return Affine::IDENTITY };
+    let aspect = root.attribute("preserveAspectRatio").and_then(|v| svgtypes::AspectRatio::from_str(v).ok()).unwrap_or_default();
+    use svgtypes::Align;
+    let mut scale = [size.width() / rect.width(), size.height() / rect.height()];
+    if aspect.align != Align::None {
+        let uniform = if aspect.slice { scale[0].max(scale[1]) } else { scale[0].min(scale[1]) };
+        scale = [uniform; 2];
+    }
+    let extra_x = size.width() - rect.width() * scale[0];
+    let extra_y = size.height() - rect.height() * scale[1];
+    let offset_x = match aspect.align {
+        Align::XMidYMin | Align::XMidYMid | Align::XMidYMax => extra_x / 2.0,
+        Align::XMaxYMin | Align::XMaxYMid | Align::XMaxYMax => extra_x,
+        _ => 0.0,
+    };
+    let offset_y = match aspect.align {
+        Align::XMinYMid | Align::XMidYMid | Align::XMaxYMid => extra_y / 2.0,
+        Align::XMinYMax | Align::XMidYMax | Align::XMaxYMax => extra_y,
+        _ => 0.0,
+    };
+    let tx = -rect.x() * scale[0] + offset_x;
+    let ty = -rect.y() * scale[1] + offset_y;
+    super::convert::aff(usvg::Transform::from_row(scale[0], 0.0, 0.0, scale[1], tx, ty))
+}
+
 /// `'id' (feA, feB)` for each filter: its id and the primitives it uses, for warnings.
 pub(super) fn filter_names(filters: &[Arc<usvg::filter::Filter>]) -> String {
     use craft_svg::tree::usvg::filter::Kind as K;
