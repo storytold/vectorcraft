@@ -2277,7 +2277,7 @@ fn the_first_view_reports_the_plug_in_effects_it_deferred() {
 /// The render worker's side of a controlled worker: the test thread renders the jobs the canvas
 /// queues, with [`crate::render_worker::render`] and the worker's own renderer and last frame.
 struct WorkerSide {
-    jobs: std::sync::mpsc::Receiver<crate::render_worker::Job>,
+    jobs: crate::render_worker::Jobs,
     done: std::sync::mpsc::Sender<crate::render_worker::Done>,
     renderer: vectorcraft_render::Renderer,
     kept: Option<crate::canvas::KeptFrame>,
@@ -2294,7 +2294,7 @@ impl WorkerSide {
     /// 50 ms: the canvas then keeps sending the document's frames to the worker. False when no job
     /// is queued.
     fn render(&mut self) -> bool {
-        let Some(job) = self.jobs.try_iter().last() else { return false };
+        let Ok(job) = self.jobs.try_recv() else { return false };
         let done = crate::render_worker::render(&mut self.renderer, &mut self.kept, job);
         self.done.send(crate::render_worker::Done { ms: 50.0, ..done }).is_ok()
     }
@@ -2633,7 +2633,7 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
     // on the worker too.
     app.canvas.whole_frames = true;
     drag(&mut app);
-    let job = side.jobs.try_iter().last().expect("the move is on the worker");
+    let job = side.jobs.try_recv().expect("the move is on the worker");
     let done = crate::render_worker::render(&mut side.renderer, &mut side.kept, job);
     side.done.send(crate::render_worker::Done { ms: 50.0, view_sized: true, ..done }).unwrap();
     drag(&mut app);
@@ -3059,7 +3059,7 @@ fn a_pan_fills_the_area() {
     app.view_mut().unwrap().outline = true;
     app.view_mut().unwrap().center = Point::new(400.0, 150.0);
     frame(&mut app);
-    assert!(jobs.try_iter().last().is_some_and(|j| j.key.outline), "the outline frame is on the worker");
+    assert!(jobs.try_recv().is_ok_and(|j| j.key.outline), "the outline frame is on the worker");
     assert!(fill_jobs.try_recv().is_err() && app.canvas.fill.is_none(), "no fill");
     app.canvas.worker = None;
     app.canvas.fill_worker = None;
@@ -7766,6 +7766,52 @@ fn the_render_worker_thread_copies_a_pan() {
     assert!(wait(&mut worker).reused);
 }
 
+/// While a frame renders, a newer job takes the place of the one waiting: the document of every
+/// job in between is freed at once, and the worker gets only the newest job.
+#[test]
+fn a_newer_job_frees_the_document_of_the_one_waiting() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+    let mut submit = |revision: u64| {
+        let doc = std::sync::Arc::new((*doc).clone());
+        let snapshot = std::sync::Arc::downgrade(&doc);
+        let key = CacheKey { revision, ..key.clone() };
+        assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))), "revision {revision} is queued");
+        snapshot
+    };
+    let running = submit(1000);
+    // The frame that renders, not finished while the document goes on changing.
+    let first = jobs.try_recv().expect("the first job starts");
+    let edits: Vec<_> = (1001..1101).map(&mut submit).collect();
+    let kept: Vec<usize> = (0..edits.len()).filter(|i| edits[*i].upgrade().is_some()).collect();
+    assert_eq!(kept, [99], "only the newest job that waits keeps its document");
+    assert!(running.upgrade().is_some(), "and the job that renders");
+    drop(first);
+    assert_eq!(jobs.try_recv().map(|j| j.key.revision).ok(), Some(1100), "the newest job is next");
+    assert!(jobs.try_recv().is_err(), "nothing waits after it");
+    assert!(edits[99].upgrade().is_none(), "nothing keeps its document once it is done");
+}
+
+/// A worker that stops frees the document of the job that waits, and one that has stopped keeps no
+/// document: the canvas is told its job was not queued.
+#[test]
+fn a_stopped_render_worker_keeps_no_document() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+    let mut submit = |dx: f64| {
+        let edited = std::sync::Arc::new((*doc).clone());
+        let snapshot = std::sync::Arc::downgrade(&edited);
+        (worker.submit(pan_job(&edited, &key, (dx, 0.0))), snapshot)
+    };
+    let (queued, waiting) = submit(0.0);
+    assert!(queued && waiting.upgrade().is_some(), "the job waits");
+    drop(jobs);
+    assert!(waiting.upgrade().is_none(), "the worker frees the document of the job that waits");
+    let (queued, late) = submit(10.0);
+    assert!(!queued, "not queued");
+    assert!(late.upgrade().is_none(), "its document is freed");
+}
+
 /// #4155: a document's first frame renders on the render worker, not on the UI thread, where a
 /// heavy one froze the window for seconds while it opened. The canvas shows the document's paper
 /// meanwhile, does not queue the frame again while it renders, and shows it once it lands.
@@ -8052,7 +8098,7 @@ struct WorkerCanvas {
     app: VectorcraftApp,
     group: serde_json::Value,
     square: serde_json::Value,
-    jobs: std::sync::mpsc::Receiver<crate::render_worker::Job>,
+    jobs: crate::render_worker::Jobs,
     done: std::sync::mpsc::Sender<crate::render_worker::Done>,
 }
 
@@ -8061,7 +8107,7 @@ struct WorkerCanvas {
 fn finish_worker_frames(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
-    jobs: &std::sync::mpsc::Receiver<crate::render_worker::Job>,
+    jobs: &crate::render_worker::Jobs,
     done: &std::sync::mpsc::Sender<crate::render_worker::Done>,
 ) {
     for _ in 0..8 {
