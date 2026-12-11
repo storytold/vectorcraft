@@ -127,6 +127,9 @@ pub struct Prefs {
     /// Seconds a key with a hold shortcut must stay down before the hold shortcut runs (Hold
     /// Shortcut Delay, 0.2 to 1.0). VectorCraft's own default, 0.35.
     pub key_hold_delay: f64,
+    /// Escape Deselects (VectorCraft's own, off by default): a plain Escape that has nothing else
+    /// to end (a tool's edit, a drag, a mode, a rotated view or a full screen mode) deselects.
+    pub escape_deselects: bool,
     /// With View › Show Bounding Box on, the bounding box stays visible while a drag moves the
     /// selection, and the shape tools that show it draw it around the shape being drawn. Off (the
     /// default), it hides during a move and while a shape is drawn, except that a Selection tool
@@ -328,10 +331,12 @@ pub struct Prefs {
     /// raster; while it does, `anti_aliased_bitmaps` applies.
     pub smooth_bitmaps: bool,
     pub update_links: String,
-    /// PDF Text: what the text of a PDF, `.ai` or `.ait` file opened or placed from the app
-    /// becomes when the open or place does not say (`text`: editable type in the file's fonts;
-    /// `outlines`: the glyph outlines the file draws). The Import PDF dialog starts from it and
-    /// keeps the choice it confirms.
+    /// PDF Text: what the text of a PDF opened, or placed embedded, from the app becomes when the
+    /// open or place does not say (`text`: editable type in the file's fonts; `outlines`: the glyph
+    /// outlines the file draws). The app sends it as `textAsDefault`, which does not apply to `.ai`
+    /// or `.ait` files, to a PDF saved with an editor's copy of its art or with Preserve Editing, or
+    /// to a linked page. The Import PDF dialog starts from it for a PDF and keeps a choice the user
+    /// picked there.
     pub pdf_text_as: String,
     // Clipboard Handling
     pub copy_as_svg: bool,
@@ -624,6 +629,7 @@ impl Default for Prefs {
             hold_tool_keys: true,
             hold_shortcuts: false,
             key_hold_delay: KEY_HOLD_DELAY,
+            escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,

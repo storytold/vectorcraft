@@ -1962,6 +1962,59 @@ fn losses_are_warned() {
     assert!(matches!(&last.kind, NodeKind::Group { children, .. } if children.len() == 1), "{:?}", last.kind);
 }
 
+/// Fills, strokes, objects and layers at opacity 0 draw nothing, and the format has no opacity:
+/// none of them is painted (a path's own fill and stroke, an object in a group, the opaque art of
+/// a group at opacity 0, a layer's art), the opaque square beside them is, and the file prints as
+/// the canvas draws the document ([`write`] runs it).
+#[test]
+fn art_at_opacity_0_is_not_painted() {
+    let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), red(), Paint::None);
+    let mut items = shape(&mut doc, shapes::rectangle(Rect::new(60.0, 10.0, 90.0, 40.0)), green(), green());
+    for item in &mut items.appearance.items {
+        match item {
+            AppearanceItem::Fill(f) => f.opacity = 0.0,
+            AppearanceItem::Stroke(s) => s.opacity = 0.0,
+        }
+    }
+    let mut object = shape(&mut doc, shapes::rectangle(Rect::new(110.0, 10.0, 140.0, 40.0)), green(), Paint::None);
+    object.opacity = 0.0;
+    let group = Node::group(doc.alloc_id(), vec![Arc::new(object)]);
+    let opaque = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 50.0, 40.0, 80.0)), green(), Paint::None);
+    let mut clear_group = Node::group(doc.alloc_id(), vec![Arc::new(opaque)]);
+    clear_group.opacity = 0.0;
+    for n in [square, items, group, clear_group] {
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let clear = doc.add_layer(Some("Clear"));
+    let on_clear = shape(&mut doc, shapes::rectangle(Rect::new(160.0, 10.0, 190.0, 40.0)), green(), Paint::None);
+    doc.insert(Some(clear), usize::MAX, on_clear).unwrap();
+    if let Some(l) = doc.layers.iter_mut().find(|l| l.id == clear) {
+        Arc::make_mut(l).opacity = 0.0;
+    }
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    assert!(text.contains("1 0 0 Xa\n"), "the opaque square is painted: {text}");
+    assert!(!text.contains("0 1 0 Xa") && !text.contains("0 1 0 XA"), "nothing at opacity 0 is painted: {text}");
+}
+
+/// A paint that isn't a color is written as a color, not black: a gradient as its stops' average
+/// color, a pattern and a gradient without stops as a middle gray.
+#[test]
+fn paints_that_are_not_colors_are_written_as_their_nearest_colors() {
+    let doc = Document::new(100.0, 100.0);
+    let w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+    let gradient = |stops| w.ink(&Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+    let purple = gradient(vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))]);
+    assert!(
+        matches!(purple, encoding::Ink::Rgb(_, [r, g, b]) if (r - 0.5).abs() < 0.01 && g < 0.01 && (b - 0.5).abs() < 0.01),
+        "red and blue stops average to purple: {purple:?}"
+    );
+    assert_eq!(gradient(vec![]), encoding::Ink::Gray(0.5));
+    assert_eq!(w.ink(&Paint::Pattern { pattern: "none".into(), xf: Affine::IDENTITY }), encoding::Ink::Gray(0.5));
+}
+
 #[test]
 fn several_fills_and_odd_strokes_become_objects() {
     let mut doc = Document::new(100.0, 100.0);

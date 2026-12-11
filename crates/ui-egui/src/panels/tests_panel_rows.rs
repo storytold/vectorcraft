@@ -29,10 +29,12 @@ fn the_color_themes_hex_row_stays_inside_a_narrow_panel() {
     }
 }
 
-/// The controls named `names` (catalog strings, shown in `lang`) that reach past either side of panel `panel`,
-/// floated at the narrowest panel width in the whole app window, each with its rect.
-fn past_a_narrow_panel(panel: &str, lang: &str, names: &[&str]) -> Vec<String> {
-    floated(app_with_rect(), panel, lang, Place::Floating(PANEL_MIN_WIDTH), names).past_named(names)
+/// The controls named `names` (catalog strings, shown in `lang`) that panel `panel`, floated at the narrowest panel
+/// width in the whole app window, cuts off ([`crate::tests::panel_harness::Shown::cut_off`]) compared with the same
+/// panel floated 600 pt wide.
+fn cut_off_in_a_narrow_panel(panel: &str, lang: &str, names: &[&str]) -> Vec<String> {
+    let wide = floated(app_with_rect(), panel, lang, Place::Floating(600.0), names);
+    floated(app_with_rect(), panel, lang, Place::Floating(PANEL_MIN_WIDTH), names).cut_off(&wide, names)
 }
 
 #[test]
@@ -46,32 +48,32 @@ fn the_profile_row_stays_on_one_line_in_a_wide_stroke_panel() {
 
 #[test]
 fn the_profile_row_wraps_in_a_narrow_stroke_panel() {
-    let past = past_a_narrow_panel("stroke", "en", &["Profile", "Flip Along", "Flip Across"]);
-    assert!(past.is_empty(), "past the panel: {past:?}");
+    let cut = cut_off_in_a_narrow_panel("stroke", "en", &["Profile", "Flip Along", "Flip Across"]);
+    assert!(cut.is_empty(), "cut off: {cut:?}");
 }
 
 #[test]
 fn the_attributes_rows_wrap_in_a_narrow_panel() {
-    let past = past_a_narrow_panel("attributes", "en", &["Fill Rule", "Image Map", "Browser", "URL"]);
-    assert!(past.is_empty(), "past the panel: {past:?}");
+    let cut = cut_off_in_a_narrow_panel("attributes", "en", &["Fill Rule", "Image Map", "Browser", "URL"]);
+    assert!(cut.is_empty(), "cut off: {cut:?}");
 }
 
 #[test]
 fn the_variables_footer_wraps_in_a_narrow_panel() {
-    let past = past_a_narrow_panel("variables", "en", &["Delete Variable", "Lock Variables"]);
-    assert!(past.is_empty(), "past the panel: {past:?}");
+    let cut = cut_off_in_a_narrow_panel("variables", "en", &["Delete Variable", "Lock Variables"]);
+    assert!(cut.is_empty(), "cut off: {cut:?}");
 }
 
 #[test]
 fn the_align_row_wraps_in_a_narrow_properties_panel() {
-    let past = past_a_narrow_panel("properties", "en", &["Vertical Align Bottom", "More Align options"]);
-    assert!(past.is_empty(), "past the panel: {past:?}");
+    let cut = cut_off_in_a_narrow_panel("properties", "en", &["Vertical Align Bottom", "More Align options"]);
+    assert!(cut.is_empty(), "cut off: {cut:?}");
 }
 
 #[test]
 fn the_document_info_rows_wrap_in_a_narrow_panel_in_german() {
-    let past = past_a_narrow_panel("docInfo", "de", &["Flattener Preset"]);
-    assert!(past.is_empty(), "past the panel: {past:?}");
+    let cut = cut_off_in_a_narrow_panel("docInfo", "de", &["Flattener Preset"]);
+    assert!(cut.is_empty(), "cut off: {cut:?}");
 }
 
 #[test]
@@ -184,19 +186,11 @@ fn a_rule_parts_distribute_spacing_and_align_to_in_a_wide_align_panel() {
 /// The last control of each Align panel row.
 const ALIGN_ROW_ENDS: [&str; 4] = ["Vertical Align Bottom", "Horizontal Distribute Right", "Distribute Spacing", "Align to Artboard"];
 
-/// The controls of [`ALIGN_ROW_ENDS`] that the Align panel at `place` cuts off: past its body, or clipped narrower than
-/// a 600 pt floating panel shows them, each with its rect.
+/// The controls of [`ALIGN_ROW_ENDS`] that the Align panel at `place` cuts off compared with a 600 pt floating panel
+/// ([`crate::tests::panel_harness::Shown::cut_off`]).
 fn align_controls_cut_off(place: Place) -> Vec<String> {
     let wide = floated(app_with_rect(), "align", "en", Place::Floating(600.0), &ALIGN_ROW_ENDS);
-    let shown = floated(app_with_rect(), "align", "en", place, &ALIGN_ROW_ENDS);
-    let mut cut = shown.past_named(&ALIGN_ROW_ENDS);
-    for name in ALIGN_ROW_ENDS {
-        let full = wide.rects(name).first().map_or(0.0, |r| r.width());
-        cut.extend(
-            shown.rects(name).into_iter().filter(|r| r.width() < full - 0.5).map(|r| format!("{name} at {r:?}, {full} pt wide in a wide panel")),
-        );
-    }
-    cut
+    floated(app_with_rect(), "align", "en", place, &ALIGN_ROW_ENDS).cut_off(&wide, &ALIGN_ROW_ENDS)
 }
 
 #[test]

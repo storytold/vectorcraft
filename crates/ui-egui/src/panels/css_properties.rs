@@ -172,7 +172,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         })
         .show(ui, |ui, _| {
-            Stack::new().label(tl!("CSS Properties")).fill().surface(SurfaceKind::Well).scroll(Scroll::both()).show(ui, |ui, _| {
+            // The code scrolls both ways; an empty state scrolls only down, so its notice wraps at the well's width.
+            let scroll = if shown.rules > 0 { Scroll::both() } else { Scroll::vertical() };
+            Stack::new().label(tl!("CSS Properties")).fill().surface(SurfaceKind::Well).scroll(scroll).show(ui, |ui, _| {
                 let globe = NoticeIcon::Custom(IconSpec::svg(IconId::new("globe")));
                 if shown.rules > 0 {
                     SelectableText::spans(tl!("CSS code"), spans(&shown.text)).mono().multiline().show(ui);
