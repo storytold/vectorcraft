@@ -4714,6 +4714,8 @@ fn a_press_on_type_in_a_missing_font_keeps_an_open_dialog() {
     assert_eq!(app.session.tool_options()["editing"], json!(null));
 }
 
+/// Double-clicks still reach the text inside an isolated group when the task bar disappears.
+/// Escape then ends editing before a second Escape leaves isolation.
 #[test]
 fn escape_while_editing_in_isolation_returns_to_selection_tool_and_keeps_isolation_until_second_escape() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
