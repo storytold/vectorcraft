@@ -23,8 +23,8 @@
 //!   `{dialog, result}`: the dialog as the set left it, and the reply to its confirm or cancel. A confirm, or a set with
 //!   `action: "confirm"`, of a dialog that holds its OK replies once the app accepts it, or with the app's
 //!   refusal as its error
-//! - `ui.resize {width, height}`, `ui.focus`, `ui.screenshot {path?, focus?}` (without a path the
-//!   PNG comes back in the reply)
+//! - `ui.resize {width, height}`, `ui.focus`, `ui.screenshot {path?, focus?, viewport?}` (without a path the
+//!   PNG comes back in the reply; `viewport` is `"main"`, the default, `"preferences"` or a floating panel's id)
 //! - `ui.render {path?, scale?, artboard?, data?, traceViews?}`: render an artboard headlessly
 //!   (`artboard`: its 0-based index, default the first; PNG with the pixels of a PNG export on
 //!   white; `traceViews: true` draws Image Trace objects in their View, as the canvas does; without
@@ -1171,6 +1171,22 @@ fn coord(p: &Value, key: &str, default: f32) -> Result<f32, String> {
     crate::menus::opt_number(p, key).map(|n| n.map_or(default, |n| n as f32))
 }
 
+/// The OS window a `ui.screenshot` captures, from its `viewport` param: `"main"` (also when omitted or null) for the
+/// main window, `"preferences"` for the Preferences window, or the id of a panel in a floating window for that window
+/// (as `ui.docking` lists them). A window that is not open is an error.
+fn screenshot_viewport(app: &VectorcraftApp, p: &Value) -> Result<egui::ViewportId, String> {
+    let name = match p.get("viewport") {
+        None | Some(Value::Null) => return Ok(egui::ViewportId::ROOT),
+        Some(v) => v.as_str().ok_or("`viewport` must be a string")?,
+    };
+    let viewport = match name {
+        "main" => Some(egui::ViewportId::ROOT),
+        "preferences" => crate::prefs_dialog::viewport(app),
+        panel => crate::panel_docking::window_viewport(app, panel),
+    };
+    viewport.ok_or_else(|| format!("`viewport`: no `{name}` window is open"))
+}
+
 /// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
 fn packet_mods(value: Option<&Value>) -> Result<Option<Mods>, String> {
     match value {
@@ -1682,17 +1698,17 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Some(Err(e)) = s("path").map(vectorcraft_engine::file_access::check_write) {
                 return err(e);
             }
-            let focus = match crate::menus::opt_bool(p, "focus") {
-                Ok(focus) => focus,
+            let (focus, viewport) = match crate::menus::opt_bool(p, "focus").and_then(|focus| Ok((focus, screenshot_viewport(app, p)?))) {
+                Ok(given) => given,
                 Err(e) => return err(e),
             };
             if focus.unwrap_or(true) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
             }
             ctx.request_repaint();
             let mut shot = ScreenshotParams::default();
             shot.path = s("path").map(str::to_string);
-            Reply::screenshot(next_token(), shot, egui::ViewportId::ROOT)
+            Reply::screenshot(next_token(), shot, viewport)
         }
         "ui.render" => {
             let given = (|| {

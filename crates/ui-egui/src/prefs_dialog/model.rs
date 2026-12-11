@@ -513,6 +513,8 @@ impl PreferencesModel for Live<'_> {
     }
 
     fn nested(&mut self, ui: &mut egui::Ui) {
+        // Called each pass from the window's body, so `ui` is in the window's viewport.
+        self.w.viewport = Some(ui.ctx().viewport_id());
         self.w.nested.run(ui);
         self.take_answers();
     }

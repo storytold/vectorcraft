@@ -1371,7 +1371,7 @@ impl DockPanels<String> for Panels<'_> {
 }
 
 /// The OS window the floating window holding `panel` showed in last pass.
-fn window_viewport(app: &VectorcraftApp, panel: &str) -> Option<egui::ViewportId> {
+pub(crate) fn window_viewport(app: &VectorcraftApp, panel: &str) -> Option<egui::ViewportId> {
     let first = floating_window(layout_of(&app.ui), panel)?.panels().next()?;
     app.dock_rt.windows.iter().find(|(p, _)| p == first).map(|(_, viewport)| *viewport)
 }

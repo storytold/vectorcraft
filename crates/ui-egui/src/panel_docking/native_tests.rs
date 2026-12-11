@@ -32,6 +32,8 @@ struct Window {
     visible: bool,
     /// Whether the OS reports the window minimized.
     minimized: bool,
+    /// How many `Focus` commands the window was sent.
+    focus_requests: usize,
     frames: usize,
     /// The texts its last frame drew, with their rects in the window.
     texts: Vec<(String, Rect)>,
@@ -81,6 +83,7 @@ impl Host {
                     ViewportCommand::InnerSize(size) => window.rect = Rect::from_min_size(window.rect.min, *size),
                     ViewportCommand::CancelClose => window.close_requested = false,
                     ViewportCommand::Visible(visible) => window.visible = *visible,
+                    ViewportCommand::Focus => window.focus_requests += 1,
                     _ => {}
                 }
             }
@@ -104,6 +107,7 @@ impl Host {
                 close_requested: false,
                 visible: builder.visible != Some(false),
                 minimized: false,
+                focus_requests: 0,
                 frames: 0,
                 texts: Vec::new(),
                 nodes: Vec::new(),
@@ -260,6 +264,55 @@ fn floating_palettes_request_tool_window_style_and_keep_their_geometry() {
     h.app.run("window.panel.dock", json!({"panel": "swatches"})).unwrap();
     h.frames(3);
     assert!(layout_of(&h.app.ui).floating.iter().all(|window| !window.panels().any(|panel| panel == "swatches")));
+}
+
+/// `ui.screenshot`'s `viewport` aims the capture, and its focus, at the window it names: the main window, a floating
+/// panel's OS window by the id of a panel in it, or the Preferences window's. A window that is not open is an error.
+#[test]
+fn a_screenshot_captures_the_window_its_viewport_names() {
+    let shot = |h: &mut Harness, params: serde_json::Value| {
+        let (req, _) = craft::automation::ControlRequest::new("ui.screenshot", params);
+        crate::control::handle(&mut h.app, &h.ctx, &req)
+    };
+    let aimed_at = |reply: craft::automation::Reply| match reply {
+        craft::automation::Reply::Screenshot { viewport, .. } => viewport,
+        craft::automation::Reply::Done(r) => panic!("the capture was refused: {r}"),
+        _ => panic!("a screenshot reply"),
+    };
+    let refused = |reply: craft::automation::Reply| match reply {
+        craft::automation::Reply::Done(r) => {
+            assert_eq!(r["ok"], false, "{r}");
+            r["error"].as_str().unwrap_or_default().to_string()
+        }
+        _ => panic!("the capture was admitted"),
+    };
+    let mut h = Harness::new();
+    let swatches = h.float("swatches");
+    assert_eq!(aimed_at(shot(&mut h, json!({"focus": false}))), ViewportId::ROOT, "the main window by default");
+    assert_eq!(aimed_at(shot(&mut h, json!({"viewport": "main", "focus": false}))), ViewportId::ROOT);
+    assert_eq!(aimed_at(shot(&mut h, json!({"viewport": "swatches", "focus": false}))), swatches, "the floating panel's window");
+    // The focus goes to the window that is captured.
+    let asked = |h: &Harness| h.host.borrow().windows[&swatches].focus_requests;
+    let before = asked(&h);
+    assert_eq!(aimed_at(shot(&mut h, json!({"viewport": "swatches"}))), swatches);
+    let full = h.main_frame(vec![]);
+    assert_eq!(asked(&h), before + 1, "the panel's window takes the focus");
+    let root = full.viewport_output.get(&ViewportId::ROOT).map_or(&[][..], |o| &o.commands[..]);
+    assert!(!root.iter().any(|c| matches!(c, ViewportCommand::Focus)), "the main window does not");
+    for (params, key) in [
+        (json!({"viewport": "layers"}), "layers"),
+        (json!({"viewport": "preferences"}), "preferences"),
+        (json!({"viewport": "no such window"}), "no such window"),
+    ] {
+        let error = refused(shot(&mut h, params.clone()));
+        assert!(error.contains(&format!("`{key}`")), "{params}: {error}");
+    }
+    assert!(refused(shot(&mut h, json!({"viewport": 1}))).contains("`viewport`"), "a name that is not a string");
+    crate::prefs_dialog::open(&mut h.app, None);
+    h.frames(3);
+    let prefs = aimed_at(shot(&mut h, json!({"viewport": "preferences", "focus": false})));
+    assert_ne!(prefs, ViewportId::ROOT, "the Preferences window shows in a window of its own");
+    assert!(h.host.borrow().windows.get(&prefs).is_some_and(|w| w.frames > 0), "the capture is aimed at the window it drew in");
 }
 
 /// `window.panel.float` with a rect moves an OS window the panel already has, in each of the modes

@@ -320,6 +320,61 @@ fn window_captures_take_max_side() {
     assert!(r["content"][0]["text"].as_str().unwrap().contains("`scale`"), "{r}");
 }
 
+/// An app whose window capture is `png`, keeping the params of each `ui.screenshot` it is sent.
+struct SeenWindow {
+    png: Vec<u8>,
+    sent: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+}
+impl Backend for SeenWindow {
+    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        if method != "ui.screenshot" {
+            return Err(format!("unexpected {method}"));
+        }
+        self.sent.lock().unwrap().push(p);
+        Ok(json!({"pngBase64": vectorcraft_format::base64_encode(&self.png), "width": 1, "height": 1}))
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "window".into()
+    }
+}
+
+/// `ui_screenshot` and `screenshot {window: true}` pass `viewport` on to `ui.screenshot`, and send none when it is
+/// omitted. A `viewport` that is not a string, or one given to an artboard render, is an error and captures nothing.
+#[test]
+fn window_captures_pass_the_viewport_on() {
+    let raw =
+        craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![0; 4]).unwrap();
+    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut s = Server::new(Box::new(SeenWindow { png, sent: sent.clone() }));
+    let last = || sent.lock().unwrap().last().cloned();
+    for (name, args) in [("ui_screenshot", json!({})), ("screenshot", json!({"window": true}))] {
+        let r = call(&mut s, name, args.clone());
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        assert!(last().is_some_and(|p| p.get("viewport").is_none()), "{name}: {:?}", last());
+        let mut with = args.clone();
+        with["viewport"] = json!("swatches");
+        let r = call(&mut s, name, with);
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        assert_eq!(last().map(|p| p["viewport"].clone()), Some(json!("swatches")), "{name}");
+        let count = sent.lock().unwrap().len();
+        let mut bad = args.clone();
+        bad["viewport"] = json!(2);
+        let r = call(&mut s, name, bad);
+        assert_eq!(r["isError"], true, "{name}: {r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("`viewport`"), "{name}: {r}");
+        assert_eq!(sent.lock().unwrap().len(), count, "{name}: nothing is captured");
+    }
+    let count = sent.lock().unwrap().len();
+    let r = call(&mut s, "screenshot", json!({"viewport": "preferences"}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("`window: true`"), "{r}");
+    assert_eq!(sent.lock().unwrap().len(), count, "nothing is captured");
+}
+
 /// The path an app from before `ui.screenshot {data}` was sent, with the mode of the folder holding
 /// it on unix (`None` elsewhere).
 type SeenPaths = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<u32>)>>>;

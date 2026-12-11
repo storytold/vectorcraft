@@ -58,6 +58,8 @@ pub struct PrefsWindow {
     touched: std::collections::BTreeSet<String>,
     /// The colour picker and the Reset question, drawn in the window's own viewport.
     nested: DialogHost,
+    /// The viewport the window drew in last pass: its own OS window, or the main window where it shows as a layer.
+    viewport: Option<egui::ViewportId>,
     reset_asked: Option<DialogId>,
     /// The draft's text and choice values, which the model's rows borrow (the draft hands out owned values only).
     strings: std::collections::BTreeMap<String, String>,
@@ -248,6 +250,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         reset_units: None,
         touched: Default::default(),
         nested: DialogHost::new(),
+        viewport: None,
         reset_asked: None,
         strings: Default::default(),
         script_access,
@@ -301,6 +304,11 @@ pub(crate) fn cancel(app: &mut VectorcraftApp) {
 /// Whether the window is open.
 pub(crate) fn is_open(app: &VectorcraftApp) -> bool {
     app.prefs.is_some()
+}
+
+/// The viewport the open window drew in last pass; `None` while it is closed or before its first pass.
+pub(crate) fn viewport(app: &VectorcraftApp) -> Option<egui::ViewportId> {
+    app.prefs.as_ref().and_then(|w| w.viewport)
 }
 
 /// The English name of the category the window shows.
