@@ -36,9 +36,9 @@
 //! point again (as a double-click there does) draws the circle on the two points. Every option is
 //! on by default except `fromCenter`, which is off, and `color` is blue.
 
+use craft_geom::{Point, Rect, Vec2, shapes};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::MAX_COORD;
-use vectorcraft_geom::{Point, Rect, Vec2, shapes};
 
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -208,7 +208,7 @@ fn circle_for(points: &[Point], centered: bool) -> Option<(Point, f64)> {
 fn drawn_circle(points: &[Point], centered: bool, standard_anchors: bool) -> Option<(Point, f64)> {
     let anchors = if centered { points.get(1..).unwrap_or(&[]) } else { points };
     let fits = |(c, r): &(Point, f64)| {
-        let b = vectorcraft_geom::Shape::bounding_box(&shapes::circle_with_anchors_at(*c, *r, anchors).to_bezpath());
+        let b = craft_geom::Shape::bounding_box(&shapes::circle_with_anchors_at(*c, *r, anchors).to_bezpath());
         [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
     };
     circle_for(points, centered).filter(|c| standard_anchors || fits(c))

@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, ColorMode, Document, LayerColor, LinkInfo, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_pdf::{Choice, CropTo, ImportOptions, PdfError, TextAs};
 
 use super::super::colormgmt::Grays;
@@ -22,6 +22,8 @@ pub struct LoadOptions {
     pub pages: Option<String>,
     /// The box each page's artboard (or placed frame) gets.
     pub crop: CropTo,
+    /// Whether the options explicitly request the crop box.
+    pub explicit_crop_box: bool,
     /// The password of an encrypted PDF.
     pub password: Option<String>,
     /// The colour mode the document opens in, its colours converted as Document Color Mode does
@@ -60,6 +62,9 @@ pub struct LoadOptions {
     /// Each page of a PDF opens as a placed document linked to that page of its file, on an
     /// artboard of its own, instead of as editable art (`linkPages`; see [`linked_pages`]).
     pub link_pages: bool,
+    /// The path of the file read, when it has one: a DXF or DWG drawing's external references are
+    /// found from its folder.
+    pub path: Option<String>,
 }
 
 impl Default for LoadOptions {
@@ -67,6 +72,7 @@ impl Default for LoadOptions {
         Self {
             pages: None,
             crop: CropTo::default(),
+            explicit_crop_box: false,
             password: None,
             color_mode: None,
             grays: Grays::default(),
@@ -81,6 +87,7 @@ impl Default for LoadOptions {
             embedded_fonts: true,
             native: true,
             link_pages: false,
+            path: None,
         }
     }
 }
@@ -147,6 +154,7 @@ impl LoadOptions {
         Ok(Self {
             pages,
             crop,
+            explicit_crop_box: crop == CropTo::Crop && crop_to.or(crop_alias).is_some(),
             password,
             color_mode,
             grays,
@@ -162,6 +170,7 @@ impl LoadOptions {
             // The command's opt-out also skips the embedded VectorCraft document.
             native: editing_data,
             link_pages,
+            path: None,
         })
     }
 
@@ -169,18 +178,24 @@ impl LoadOptions {
     /// box, a password, without its hidden layers, without the VectorCraft document it carries, its
     /// pages linked)? Writing it back would lose the rest, so Save doesn't (it asks for a name).
     pub fn is_partial(&self) -> bool {
-        self.pages.is_some() || self.crop != CropTo::default() || self.password.is_some() || !self.layers || !self.native || self.link_pages
+        self.pages.is_some()
+            || self.crop != CropTo::default()
+            || self.explicit_crop_box
+            || self.password.is_some()
+            || !self.layers
+            || !self.native
+            || self.link_pages
     }
 
-    /// The PDF import options: `pages` resolved against the file's page count. A PDF-compatible
-    /// `.ai`, or a PDF saved with its editing data, asked for its crop box opens on its trim boxes,
-    /// its editor's artboards, with the bleed round them (its crop box takes the bleed in).
+    /// The PDF import options: `pages` resolved against the file's page count. A PDF or PDF-compatible
+    /// `.ai` with Illustrator private data opens on its trim boxes by default,
+    /// with the bleed around them. An explicit crop-box request uses its crop box.
     fn import_options(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> Result<ImportOptions> {
         let pages = match &self.pages {
             None => None,
             Some(range) => Some(parse_range(range, opened.page_count()).map_err(|e| err(format!("pages: {e}")))?),
         };
-        let is_ai = self.crop == CropTo::Crop && opened.has_illustrator_data();
+        let is_ai = !self.explicit_crop_box && self.crop == CropTo::Crop && opened.has_illustrator_data();
         Ok(ImportOptions {
             pages,
             crop: if is_ai { CropTo::Trim } else { self.crop },
@@ -253,7 +268,7 @@ pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
 /// `.ait`) `name`, read from `path`, as a document holding one placed document per page, linked to
 /// that page of the file as File › Place with Link places one ([`document::source`]). Each page
 /// gets an artboard of its `o.crop` box (its art's bounds for `bounding`, a blank page's crop box;
-/// a PDF-compatible `.ai` asked for its crop box gets its trim box, as it opens), in a row from the
+/// a PDF-compatible `.ai` that names no box gets its trim box, as it opens), in a row from the
 /// left with the gap a PDF's artboards open with, and a layer named after the page. On its trim box,
 /// a page shows its bleed box round the artboard, and the document's bleed is the pages' bleed (the
 /// widest on each side); the artboards are then the gap apart plus the bleed on both sides. The document opens
@@ -285,8 +300,9 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
         Some(range) => parse_range(range, count).map_err(|e| err(format!("pages: {e}")))?,
     };
     let bounding = o.crop == CropTo::Bounding;
-    // A PDF-compatible `.ai` asked for its crop box opens on its trim boxes ([`LoadOptions::import_options`]).
-    let crop = if o.crop == CropTo::Crop && opened.has_illustrator_data() { CropTo::Trim } else { o.crop };
+    // A PDF-compatible `.ai` that names no box opens on its trim boxes ([`LoadOptions::import_options`]);
+    // an explicit crop-box request keeps its crop boxes.
+    let crop = if !o.explicit_crop_box && o.crop == CropTo::Crop && opened.has_illustrator_data() { CropTo::Trim } else { o.crop };
     let mut doc = Document::new(1.0, 1.0);
     let board = doc.artboards.first().cloned().ok_or_else(|| err("a new document has no artboard"))?;
     doc.artboards.clear();
@@ -388,7 +404,7 @@ pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
         Err(e) => return Err(err(e)),
     };
     let info = opened.info();
-    let r4 = |r: vectorcraft_geom::Rect| json!([r.x0, r.y0, r.x1, r.y1]);
+    let r4 = |r: craft_geom::Rect| json!([r.x0, r.y0, r.x1, r.y1]);
     let pages: Vec<Value> = info
         .pages
         .iter()

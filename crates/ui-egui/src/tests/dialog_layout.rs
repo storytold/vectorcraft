@@ -2,6 +2,7 @@
 //! every check box and picker shows its name.
 
 use egui::{Pos2, Rect};
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
@@ -11,12 +12,17 @@ type Window = egui_kittest::Harness<'static, VectorcraftApp>;
 
 /// A document with one selected rectangle, in a window that runs whole app frames.
 fn window() -> Window {
+    window_in(egui::vec2(1200.0, 900.0))
+}
+
+/// [`window`] at `size` points.
+fn window_in(size: egui::Vec2) -> Window {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
     app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 120, "height": 90})).unwrap();
     app.run("select.all", json!({})).unwrap();
     let mut fonts = false;
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_ui_state(
+    let mut h = egui_kittest::Harness::builder().with_size(size).build_ui_state(
         move |ui, app: &mut VectorcraftApp| {
             if !std::mem::replace(&mut fonts, true) {
                 crate::testing::install(ui.ctx());
@@ -28,7 +34,7 @@ fn window() -> Window {
         app,
     );
     let root = h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default();
-    root.inner_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 900.0)));
+    root.inner_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
     root.focused = Some(true);
     for _ in 0..2 {
         step(&mut h);
@@ -129,4 +135,133 @@ fn print_range_stands_under_its_choice() {
     let ranges = all(&shown, "Range");
     assert_eq!(ranges.len(), 2, "the choice and the field");
     assert!(ranges.iter().all(|r| r.bottom() <= ignore.top()), "the Range field before Ignore Artboards");
+}
+
+/// Export As's artboard range field is named Range for assistive technology, and the Range choice stays the only Range
+/// drawn.
+#[test]
+fn export_as_names_its_range_field() {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), "file.exportAs", json!({}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let fields: Vec<String> = h
+        .query_all_by_role(egui::accesskit::Role::TextInput)
+        .filter_map(|n| n.accesskit_node().label().map(|l| l.trim_end_matches(':').to_owned()))
+        .collect();
+    assert!(fields.iter().any(|l| l == "Range"), "no text field named Range in {fields:?}");
+    let shown: Vec<(String, Rect)> = crate::tests_labels::text_shapes(h.output())
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().trim().trim_end_matches(':').to_owned(), transform * t.visual_bounding_rect()))
+        .collect();
+    one(&shown, "Range");
+}
+
+/// The texts painted wholly inside their clip and the screen, each with where it was drawn.
+fn seen(h: &Window, screen: Rect) -> Vec<(String, Rect)> {
+    let mut found = vec![];
+    for (shape, transform, clip) in crate::tests_labels::painted_shapes(&h.output().shapes) {
+        let egui::Shape::Text(t) = shape else { continue };
+        let rect = transform * t.visual_bounding_rect();
+        if clip.intersect(screen).expand(0.5).contains_rect(rect) {
+            found.push((t.galley.text().trim().to_owned(), rect));
+        }
+    }
+    found
+}
+
+/// Scroll the wheel down over `at` in small steps, far enough to reach the end of a window; the texts [`seen`] on
+/// the way.
+fn scroll_down(h: &mut Window, screen: Rect, at: Pos2) -> Vec<(String, Rect)> {
+    let mut found = vec![];
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    for _ in 0..400 {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -10.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::default(),
+            source: egui::MouseWheelSource::Unknown,
+        });
+        step(h);
+        found.extend(seen(h, screen));
+    }
+    for _ in 0..4 {
+        step(h);
+    }
+    found.extend(seen(h, screen));
+    found
+}
+
+/// Dialogs whose lists or rows fit themselves to the screen stay on a short screen with every
+/// button and their lists in reach, by scrolling when their lists or rows are at their smallest.
+#[test]
+fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
+    const SET: &str = "/Menus {\n /Edit {\n  /Acme\\ Undo { /Context 0 /Modifiers 11 /Represent 0 /Key 902 }\n }\n}\n";
+    type Open = fn(&mut VectorcraftApp);
+    // A dialog, how it opens, its buttons, text in its lists or rows, screen heights with whether that
+    // text is then in reach, and the text the wheel turns over when the dialog shows it (else the middle of
+    // the screen).
+    type Case = (&'static str, Open, &'static [&'static str], &'static [&'static str], &'static [(f32, bool)], Option<&'static str>);
+    let opens: [Case; 2] = [
+        (
+            "Import Shortcut Set",
+            |app| {
+                let data = vectorcraft_format::base64_encode(SET.as_bytes());
+                app.run("ui.shortcutImportDialog", json!({"name": "Set.kys", "dataBase64": data})).unwrap();
+            },
+            &["Import as New Set", "Cancel Import"],
+            &["Acme Undo"],
+            &[(600.0, true), (400.0, true), (300.0, false)],
+            None,
+        ),
+        (
+            "Transform Each",
+            |app| crate::menus::invoke(app, "object.transformEach", json!({})),
+            &["OK", "Cancel", "Copy"],
+            // The last row, which shows only once the body has scrolled to its end.
+            &["Reference Point"],
+            &[(200.0, true), (150.0, true), (120.0, true), (90.0, false)],
+            // On a 120 pt screen the body starts below the middle of the screen.
+            Some("Horizontal:"),
+        ),
+    ];
+    // The Keyboard Shortcuts window behind Import Shortcut Set lists the language commands in their own
+    // scripts, which need the craft-fonts faces. A craft-fonts checkout without a Gujarati face (the one
+    // CI pins) draws the Gujarati name as a box: this test checks where rows stand, not glyph coverage.
+    let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
+    let mut wrong = vec![];
+    for (name, open, labels, rows, heights, aim) in opens {
+        if name == "Import Shortcut Set" && !has("Deva") {
+            eprintln!("skipped Import Shortcut Set: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+            continue;
+        }
+        for &(height, rows_seen) in heights {
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, height));
+            let mut h = window_in(screen.size());
+            if name == "Import Shortcut Set" && !has("Gujr") {
+                h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            }
+            open(h.state_mut());
+            for _ in 0..6 {
+                step(&mut h);
+            }
+            let top = seen(&h, screen);
+            let at = aim.and_then(|aim| top.iter().find(|(s, _)| s == aim)).map_or(screen.center(), |(_, r)| r.center());
+            let scrolled = scroll_down(&mut h, screen, at);
+            let end = seen(&h, screen);
+            let reached = |label: &str| top.iter().chain(&scrolled).any(|(s, _)| s == label);
+            for label in labels {
+                if !reached(label) {
+                    wrong.push(format!("{name} at {height}: {label} cannot be scrolled into view: {top:?} {end:?}"));
+                }
+            }
+            let row_reached = |row: &str| top.iter().chain(&scrolled).any(|(s, _)| s.contains(row));
+            if rows_seen && !rows.iter().any(|r| row_reached(r)) {
+                wrong.push(format!("{name} at {height}: its lists or rows cannot be scrolled into view: {top:?} {end:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

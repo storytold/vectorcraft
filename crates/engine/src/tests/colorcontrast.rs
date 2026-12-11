@@ -38,6 +38,22 @@ fn black_on_white_is_21_and_grays_fall_either_side_of_aa() {
     assert!((ratio(&fail) - 4.478).abs() < 1e-3 && fail["normalText"]["aa"] == false, "{fail}");
 }
 
+/// A gray of 118.6/255 measures 4.5036:1 on white, but the canvas paints it as #777777 (4.478:1),
+/// so it fails AA for normal text, and the fix is a color that passes as painted.
+#[test]
+fn a_color_that_passes_only_before_8_bit_rounding_fails() {
+    let mut s = Session::new();
+    let gray = 118.6 / 255.0;
+    let r = s.execute("color.contrast", &json!({"color": [gray, gray, gray], "against": "#ffffff"})).unwrap();
+    assert!((ratio(&r) - 4.5036).abs() < 1e-3, "the unrounded ratio is answered: {r}");
+    assert_eq!(r["normalText"], json!({"aa": false, "aaa": false}), "{r}");
+    assert_eq!(r["largeText"], json!({"aa": true, "aaa": false}), "{r}");
+    let fix = r["fix"]["aa"].clone();
+    assert!(!fix.is_null(), "a fix is offered for the AA the color fails: {r}");
+    let fixed = s.execute("color.contrast", &json!({"color": fix, "against": "#ffffff"})).unwrap();
+    assert_eq!(fixed["normalText"]["aa"], true, "{fixed}");
+}
+
 #[test]
 fn the_background_is_the_locked_art_behind_the_selected_type() {
     let mut s = session();
@@ -151,7 +167,7 @@ fn fill_index(s: &Session) -> usize {
 /// The contrast against red of the color the canvas draws at the square's center.
 fn drawn_ratio(s: &Session) -> f64 {
     let doc = &s.doc().unwrap().doc;
-    let img = vectorcraft_render::Renderer::new().render_region(doc, vectorcraft_geom::Rect::new(99.0, 99.0, 101.0, 101.0), 1.0, true);
+    let img = vectorcraft_render::Renderer::new().render_region(doc, craft_geom::Rect::new(99.0, 99.0, 101.0, 101.0), 1.0, true);
     let p = img.pixel(1, 1);
     vectorcraft_color::wcag::contrast_ratio([p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0), [1.0, 0.0, 0.0])
 }
@@ -199,7 +215,7 @@ fn a_translucent_group_draws_the_art_behind_the_object_once() {
     s.active_mut().unwrap().selection.objects = vec![black];
     let r = s.execute("color.contrast", &json!({})).unwrap();
     let doc = &s.doc().unwrap().doc;
-    let img = vectorcraft_render::Renderer::new().render_region(doc, vectorcraft_geom::Rect::new(99.0, 99.0, 101.0, 101.0), 1.0, true);
+    let img = vectorcraft_render::Renderer::new().render_region(doc, craft_geom::Rect::new(99.0, 99.0, 101.0, 101.0), 1.0, true);
     let p = img.pixel(1, 1);
     let behind = vectorcraft_color::Color::from_hex(r["against"].as_str().unwrap()).unwrap().to_rgb_uncalibrated();
     let drawn = vectorcraft_color::wcag::contrast_ratio([p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0), behind);
@@ -210,7 +226,7 @@ fn a_translucent_group_draws_the_art_behind_the_object_once() {
 /// The pixel the canvas draws at (100, 100), and its contrast against the answer's `against`.
 fn canvas_ratio(s: &Session, r: &Value) -> ([u8; 4], f64) {
     let doc = &s.doc().unwrap().doc;
-    let img = vectorcraft_render::Renderer::new().render_region(doc, vectorcraft_geom::Rect::new(99.0, 99.0, 101.0, 101.0), 1.0, true);
+    let img = vectorcraft_render::Renderer::new().render_region(doc, craft_geom::Rect::new(99.0, 99.0, 101.0, 101.0), 1.0, true);
     let p = img.pixel(1, 1);
     let behind = vectorcraft_color::Color::from_hex(r["against"].as_str().unwrap()).unwrap().to_rgb_uncalibrated();
     (p, vectorcraft_color::wcag::contrast_ratio([p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0), behind))
@@ -1160,9 +1176,10 @@ fn a_blend_mode_over_art_of_several_colors_has_no_one_answer() {
     assert!((ratio(&r) - 21.0).abs() < 1e-3, "white minus white is black: {r}");
 }
 
-/// A Difference square over a white square in a 50 % group that isolates its blending, over the
-/// edge between black and white art: the square blends only with the white inside the group, so
+/// A Difference square over a 50 % white square in a 50 % group that isolates its blending, over
+/// the edge between black and white art: the square blends only with the white inside the group, so
 /// the art of two colors outside it, which the group draws over in Normal mode, leaves one answer.
+/// Without isolation the blend also reaches that art, and there is no one answer.
 #[test]
 fn a_blend_mode_inside_an_isolating_group_answers_over_art_of_several_colors() {
     let mut s = session();
@@ -1177,14 +1194,33 @@ fn a_blend_mode_inside_an_isolating_group_answers_over_art_of_several_colors() {
     let back = id(s.execute("shape.rectangle", &json!({"x": 60, "y": 60, "width": 80, "height": 80})).unwrap());
     s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    // Translucent, so that a blend that is not isolated also reaches the art behind the group.
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
     let square = id(s.execute("shape.rectangle", &json!({"x": 70, "y": 70, "width": 60, "height": 60})).unwrap());
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
     s.execute("transparency.set", &json!({"blend": "difference"})).unwrap();
-    s.execute("object.group", &json!({"ids": [back, square]})).unwrap();
+    let group = id(s.execute("object.group", &json!({"ids": [back, square]})).unwrap());
     s.execute("transparency.set", &json!({"opacity": 50, "isolate": true})).unwrap();
     s.execute("select.set", &json!({"ids": [square]})).unwrap();
-    s.execute("color.contrast", &json!({})).unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    let isolated = ratio(&r);
+    assert!(isolated > 1.0, "{r}");
+    assert!(r["against"].as_str().is_some_and(|h| vectorcraft_color::Color::from_hex(h).is_some()), "{r}");
+    // Without isolation the square also blends with the black and white art, so there is no one answer.
+    let set_isolate = |s: &mut Session, on: bool| {
+        s.execute("select.set", &json!({"ids": [group]})).unwrap();
+        s.execute("transparency.set", &json!({"isolate": on})).unwrap();
+        s.execute("select.set", &json!({"ids": [square]})).unwrap();
+    };
+    set_isolate(&mut s, false);
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("is not one color where it is read"), "{e}");
+    set_isolate(&mut s, true);
+    // The Difference mode is applied: in Normal mode the same square gives another answer.
+    s.execute("transparency.set", &json!({"blend": "normal"})).unwrap();
+    let normal = ratio(&s.execute("color.contrast", &json!({})).unwrap());
+    assert!((isolated - normal).abs() > 0.1, "difference {isolated} against normal {normal}");
 }
 
 /// With a fill of None, what a pick would be measured against is still read: the Color Wheel's

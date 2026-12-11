@@ -87,6 +87,15 @@ hotspot = "The arrow's tip."
 look = "ArrowHollow with a plus badge."
 
 [[cursor]]
+id = "SelectByPath"
+group = "Selection"
+shown_when = [
+    "The Select by Path tool at rest and while dragging a selection path across objects.",
+]
+hotspot = "The pointer's tip."
+look = "A hollow notched pointer with a dashed wavy path trailing from it."
+
+[[cursor]]
 id = "SelectionCopy"
 group = "Selection"
 shown_when = [
@@ -130,10 +139,19 @@ hotspot = "The arrow's tip."
 look = "Arrow with a small x badge (nothing to select)."
 
 [[cursor]]
+id = "SelectionMove"
+group = "Selection"
+shown_when = [
+    "The Selection tool over a selected object or its movable source artwork, or over its visible centre point without Cmd/Ctrl held.",
+    "The Selection tool over artwork while Alt is held, before the copy drag begins.",
+]
+hotspot = "The arrow's tip."
+look = "The Selection arrow with a small move badge."
+
+[[cursor]]
 id = "Move"
 group = "Selection"
 shown_when = [
-    "The Selection tool over a selected object, or over any object with Alt held (once an Alt-drag starts, SelectionCopy shows).",
     "The shape tools over a selected object's centre point (Attributes › Show Center), before a press there moves it (while the drag runs the arrow is plain, SelectionCopy with Alt, ArrowHollow while it snaps).",
     "Reshape over a path or while dragging.",
     "Inside the Free Transform and Crop Image boxes.",
@@ -474,7 +492,7 @@ shown_when = [
     "The Smooth tool, and the Pencil or Blob Brush where Alt gives the Smooth tool, when no path is selected that the Smooth tool can act on: a drag changes nothing.",
 ]
 hotspot = "The centre."
-designer = false
+look = "A ring crossed by a diagonal bar."
 
 [[cursor]]
 id = "Busy"
@@ -566,12 +584,12 @@ id = "Width"
 group = "Width, blend, slice and shape builder"
 shown_when = ["The Width tool away from strokes."]
 hotspot = "The arrow's tip."
-look = "ArrowHollow with a lens badge (a stroke that swells in the middle). WidthAdd and WidthPoint build on it."
+look = "Arrow with a wavy tapered-stroke badge and width handle across the swell. WidthAdd and WidthPoint build on it."
 
 [[cursor]]
 id = "WidthAdd"
 group = "Width, blend, slice and shape builder"
-shown_when = ["The Width tool over a stroke, away from its width points (a drag adds one)."]
+shown_when = ["The Width tool over a stroke, away from a width point's centre and handle ends (a drag adds a point; an Alt+Shift-click adds one if that path position does not already have one)."]
 hotspot = "The arrow's tip."
 look = "The Width cursor with a plus."
 
@@ -580,7 +598,7 @@ id = "WidthPoint"
 group = "Width, blend, slice and shape builder"
 shown_when = ["The Width tool over a width point or a handle end, and during any Width drag."]
 hotspot = "The arrow's tip."
-look = "The Width cursor with a mark across the swell (the width being dragged)."
+look = "The Width cursor with a filled diamond on the handle."
 
 [[cursor]]
 id = "Blend"
@@ -743,7 +761,7 @@ id = "Knife"
 group = "Drawing and editing tools"
 shown_when = [
     "The Knife tool: a freehand drag cuts objects along the line.",
-    "The Trim at Crossings Tool: a click removes the stretch of path under the pointer between its crossings, a drag removes every stretch its rectangle touches, and an Alt-drag removes every stretch its freehand line crosses.",
+    "The Trim at Crossings Tool: a click removes the stretch of path under the pointer between its crossings, a freehand drag removes every stretch its line crosses, and an Alt-drag removes every stretch its rectangle touches.",
 ]
 hotspot = "The blade's point."
 look = "A knife pointing down-left: a white blade with a straight back and a curved edge, and a black handle."

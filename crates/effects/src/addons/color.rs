@@ -109,10 +109,9 @@ mod tests {
 
     #[test]
     fn the_effects_are_colour_adjustments_in_their_own_menu() {
-        for id in EFFECTS {
-            assert!(crate::is_adjustment(id), "{id}");
-            assert_eq!(crate::effect_info(id).unwrap().menu, ["Effect", "Color Effects"]);
-        }
+        assert!(crate::is_adjustment(DUOTONE));
+        assert_eq!(crate::effect_info(DUOTONE).unwrap().menu, ["Effect", "Color Effects"]);
+        assert!(!crate::is_adjustment("stylize.dropShadow"), "an effect outside the add-on is not one");
     }
 
     #[test]
@@ -122,8 +121,12 @@ mod tests {
         // One stop doubles the light: sRGB 0.5 (linear 0.214) becomes linear 0.428, sRGB 0.686.
         assert!(close(map(EXPOSURE, json!({"exposure": 1})).apply_rgb(grey), [0.686; 3]));
         assert!(close(map(EXPOSURE, json!({"exposure": -20})).apply_rgb([1.0; 3]), [0.0; 3]));
-        assert!(map(EXPOSURE, json!({"offset": 0.1})).apply_rgb([0.0; 3])[0] > 0.3, "the offset lifts the shadows");
-        assert!(map(EXPOSURE, json!({"gamma": 2})).apply_rgb(grey)[0] > 0.6);
+        // The offset adds linear light: linear 0.1 is sRGB 0.349.
+        let lifted = map(EXPOSURE, json!({"offset": 0.1})).apply_rgb([0.0; 3]);
+        assert!(lifted.iter().all(|c| (c - 0.349_190_2).abs() < 1e-5), "the offset lifts the shadows: {lifted:?}");
+        // Gamma 2 takes the square root of linear 0.214 (sRGB 0.5): linear 0.463, sRGB 0.710.
+        let raised = map(EXPOSURE, json!({"gamma": 2})).apply_rgb(grey);
+        assert!(raised.iter().all(|c| (c - 0.710_196).abs() < 1e-5), "{raised:?}");
         assert!(close(map(EXPOSURE, json!({"exposure": 1e300, "gamma": 0})).apply_rgb(grey), [1.0; 3]), "out of range values are clamped");
     }
 

@@ -149,7 +149,7 @@ pub fn layered_ai_from(
         all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): they come from its PDF part"));
         all
     };
-    let AiLayers { data, structure, alone, mut text, page_widths } = layers;
+    let AiLayers { data, structure, alone, mut text, page_widths, bounding_source } = layers;
     let data = match data {
         Ok(data) => data,
         Err(why) => return (visible, unread(warnings, &why), false),
@@ -172,12 +172,18 @@ pub fn layered_ai_from(
     }
     // The PDF part, its pages placed and named as the editing data's artboards are, when the
     // layers can't be used (`why`).
-    let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, why: &str| {
+    let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, why: &str, layers_read: bool| {
         let mut read = ai::Names::new(names);
         let mut board_names = ai::Names::new(names);
         let (boards, active) = ai::artboards(&data, &mut board_names);
         if place_pages(&boards, active, &mut visible, unit) {
             read.absorb(board_names);
+        }
+        // The editing data's locks, read again only here (and only when its layers could be read):
+        // the layers read below are spent on the editable document, which most files open as.
+        if let Some(layers) = layers_read.then(|| ai::read_over_page(&data, false, names).ok()).flatten() {
+            let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
+            apply_private_layer_locks(&mut visible.layers, &private_layers);
         }
         let have = visible.patterns.len();
         let own_palette = use_palette(&data, &mut visible, &mut read);
@@ -199,9 +205,29 @@ pub fn layered_ai_from(
     // The envelopes of type the page doesn't hold against layers that don't draw as it, and how many
     // envelopes of type the layers had.
     let (mut free, mut count) = (None, 0);
-    let built = structure.unwrap_or_else(|| read().map(Box::new)).and_then(|structure| {
+    let structure = structure.unwrap_or_else(|| read().map(Box::new));
+    let layers_read = structure.is_ok();
+    // Bounding Box changes the output frame. When the original PDF page matches the only
+    // declared artboard, use it for checking the editing copy against the page's artwork.
+    // Keep the cropped PDF document for the normal fallback.
+    let comparison = bounding_source.and_then(|source| {
+        let source = *source;
+        let structure = structure.as_ref().ok()?;
+        let [board] = structure.doc.artboards.as_slice() else { return None };
+        let [page] = visible.artboards.as_slice() else { return None };
+        let declared = structure.to_doc.transform_rect_bbox(structure.artboard?);
+        let matches_source = |rect: Rect| (rect.width() - source.width()).abs() <= 0.5 && (rect.height() - source.height()).abs() <= 0.5;
+        if !matches_source(declared) || !matches_source(board.rect) {
+            return None;
+        }
+        let mut uncropped = visible.clone();
+        uncropped.artboards[0].rect = source;
+        Some((uncropped, page.rect + (board.rect.origin() - source.origin())))
+    });
+    let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
-        build_weighing(*structure, &data, Some(&visible), Page::Artboard, outlined, trust, unit, &mut free, &mut text)
+        let page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
+        build_weighing(*structure, &data, Some(page), Page::Artboard, outlined, trust, unit, &mut free, &mut text)
     });
     // Layers that waited on the page only for their envelopes of type open alone, as they would
     // have without them, unless one opened live with the layers drawing as the page. Alone, each
@@ -226,11 +252,16 @@ pub fn layered_ai_from(
     match built {
         Ok((mut done, notes)) => {
             done.setup.bleed = visible.setup.bleed;
+            if let Some((_, crop)) = comparison
+                && let [board] = done.artboards.as_mut_slice()
+            {
+                board.rect = crop;
+            }
             let mut all = warnings;
             all.extend(notes.into_iter().filter(|n| !all.contains(n)).collect::<Vec<_>>());
             (done, all, true)
         }
-        Err(why) => from_pdf_part(visible, warnings, &why),
+        Err(why) => from_pdf_part(visible, warnings, &why, layers_read),
     }
 }
 
@@ -243,6 +274,78 @@ fn holds_type_envelope(nodes: &[Arc<Node>]) -> bool {
         NodeKind::Envelope { content, .. } => content.iter().any(|c| holds_type(c)),
         _ => n.children().is_some_and(|c| holds_type_envelope(c)),
     })
+}
+
+/// Lightweight lock metadata snapshot of a node hierarchy, preserving names and lock states
+/// without holding `Arc<Node>` references to the artwork tree.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LockTree {
+    pub name: Option<String>,
+    pub locked: bool,
+    pub children: Vec<LockTree>,
+}
+
+impl LockTree {
+    pub fn from_node(node: &Node) -> Self {
+        Self {
+            name: node.name.clone(),
+            locked: node.locked,
+            children: node.children().map(|kids| kids.iter().map(|k| Self::from_node(k)).collect()).unwrap_or_default(),
+        }
+    }
+}
+
+/// Match unique names between visible nodes and private lock trees.
+fn unique_name_pairs<T: std::ops::Deref<Target = Node>>(vis_nodes: &[T], priv_nodes: &[LockTree]) -> Vec<(usize, usize)> {
+    let mut priv_names: std::collections::HashMap<&str, (usize, usize)> = std::collections::HashMap::new();
+    for (i, p) in priv_nodes.iter().enumerate() {
+        if let Some(name) = p.name.as_deref() {
+            let entry = priv_names.entry(name).or_insert((0, i));
+            entry.0 += 1;
+        }
+    }
+
+    let mut vis_names: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for v in vis_nodes.iter() {
+        if let Some(name) = v.name.as_deref() {
+            *vis_names.entry(name).or_insert(0) += 1;
+        }
+    }
+
+    let mut pairs = Vec::new();
+    for (v_idx, vis) in vis_nodes.iter().enumerate() {
+        if let Some(name) = vis.name.as_deref()
+            && vis_names.get(name).copied() == Some(1)
+            && let Some(&(1, p_idx)) = priv_names.get(name)
+        {
+            pairs.push((v_idx, p_idx));
+        }
+    }
+    pairs
+}
+
+/// Apply lock states from private data layers to visible PDF layers.
+pub(crate) fn apply_private_layer_locks(visible_layers: &mut [Arc<Node>], private_layers: &[LockTree]) {
+    // Only layers that are evidently the same one (a name unique on both sides) take its locks: one
+    // layer each is no evidence, since a PDF part without layers comes in on a layer named for its
+    // page, and the editing data it was set aside for may not be the art on it.
+    for (v_idx, p_idx) in unique_name_pairs(visible_layers, private_layers) {
+        apply_node_locks(Arc::make_mut(&mut visible_layers[v_idx]), &private_layers[p_idx]);
+    }
+}
+
+fn apply_node_locks(vis: &mut Node, priv_: &LockTree) {
+    if priv_.locked {
+        vis.locked = true;
+    }
+    let Some(vis_kids) = vis.children_mut() else { return };
+    if vis_kids.is_empty() || priv_.children.is_empty() {
+        return;
+    }
+
+    for (v_idx, p_idx) in unique_name_pairs(vis_kids.as_slice(), &priv_.children) {
+        apply_node_locks(Arc::make_mut(&mut vis_kids[v_idx]), &priv_.children[p_idx]);
+    }
 }
 
 /// The `.ai` whose editing copy is `private` (as [`layered_ai`] takes it) from its layers alone,
@@ -275,15 +378,24 @@ pub fn ai_layers_alone_decoded(
 ) -> Result<(Document, Vec<String>), AiLayers> {
     let data = match decoded {
         Ok(data) => data,
-        Err(why) => return Err(AiLayers { data: Err(why), structure: None, alone: None, text: Box::default(), page_widths }),
+        Err(why) => return Err(AiLayers { data: Err(why), structure: None, alone: None, text: Box::default(), page_widths, bounding_source: None }),
     };
     if !has_layers(&data) {
-        return Err(AiLayers { data: Ok(data), structure: None, alone: None, text: Box::default(), page_widths });
+        return Err(AiLayers { data: Ok(data), structure: None, alone: None, text: Box::default(), page_widths, bounding_source: None });
     }
     // An image past the hard limits is read as an unread box, which the PDF part's art replaces.
     let mut structure = match ai::read_over_page(&data, false, names) {
         Ok(structure) => structure,
-        Err(why) => return Err(AiLayers { data: Ok(data), structure: Some(Err(why)), alone: None, text: Box::default(), page_widths }),
+        Err(why) => {
+            return Err(AiLayers {
+                data: Ok(data),
+                structure: Some(Err(why)),
+                alone: None,
+                text: Box::default(),
+                page_widths,
+                bounding_source: None,
+            });
+        }
     };
     structure.page_widths = page_widths.clone();
     let mut text = Box::<ReadText>::default();
@@ -292,18 +404,19 @@ pub fn ai_layers_alone_decoded(
     // layers open alone as they would have, the envelopes keeping their drawn art ([`layered_ai_from`]).
     if structure.warped_type.has_envelopes() && alone_scale(&structure, &data, pages, unit, &mut text).is_some() {
         let alone = Some((pages.to_vec(), unit));
-        return Err(AiLayers { data: Ok(data), structure: Some(Ok(Box::new(structure))), alone, text, page_widths });
+        return Err(AiLayers { data: Ok(data), structure: Some(Ok(Box::new(structure))), alone, text, page_widths, bounding_source: None });
     }
     match build_without_page(structure, &data, pages, unit, &mut text) {
         Ok(Ok((doc, notes))) => Ok((doc, notes)),
-        Ok(_) => Err(AiLayers { data: Ok(data), structure: None, alone: None, text, page_widths }),
-        Err(structure) => Err(AiLayers { data: Ok(data), structure: Some(Ok(structure)), alone: None, text, page_widths }),
+        Ok(_) => Err(AiLayers { data: Ok(data), structure: None, alone: None, text, page_widths, bounding_source: None }),
+        Err(structure) => Err(AiLayers { data: Ok(data), structure: Some(Ok(structure)), alone: None, text, page_widths, bounding_source: None }),
     }
 }
 
 /// A `.ai`'s editing copy decoded, and its layers read when they were, for [`layered_ai_from`]:
 /// what [`ai_layers_alone`] read isn't decoded or read again.
 pub struct AiLayers {
+    bounding_source: Option<Box<Rect>>,
     /// The editing copy decoded, or why it can't be.
     data: Result<Vec<u8>, String>,
     /// Its layers read with [`ai::read`] as [`layered_ai`] reads them, or why they can't be; `None`
@@ -327,7 +440,13 @@ impl AiLayers {
     /// An editing copy already decoded (`decoded`, as [`decode_ai_private`] gives it, or why it
     /// can't be).
     pub fn decoded(decoded: Result<Vec<u8>, String>) -> Self {
-        Self { data: decoded, structure: None, alone: None, text: Box::default(), page_widths: Default::default() }
+        Self { data: decoded, structure: None, alone: None, text: Box::default(), page_widths: Default::default(), bounding_source: None }
+    }
+
+    /// Keep the original PDF frame available when the output is cropped to painted bounds.
+    pub fn with_bounding_source(mut self, source: Option<Rect>) -> Self {
+        self.bounding_source = source.map(Box::new);
+        self
     }
 
     /// The editing copy with `page_widths`, the widths the file's PDF part gives the characters of
@@ -756,7 +875,7 @@ pub(super) fn closed_where_ends_meet(mut path: PathData) -> PathData {
 #[cfg(test)]
 mod closed_ends_tests {
     use super::{PathData, closed_where_ends_meet};
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
 
     /// A path drawn round to its start (the last anchor on the first) is closed there, its first
     /// anchor taking the last one's incoming handle; one whose ends are apart stays open.

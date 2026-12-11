@@ -1,7 +1,7 @@
+use craft_geom::FillRule;
 use kurbo::{BezPath, Point, Shape, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile};
-use vectorcraft_geom::FillRule;
 
 use super::*;
 
@@ -301,7 +301,9 @@ fn a_spread_gradient_runs_its_stops_along_the_stroke_that_many_times() {
         let mut st = stroke(10.0, mode);
         let g = Gradient { spread, repeats: 3, ..Gradient::default() };
         st.paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
-        for s in slices(&bp, &st) {
+        let pieces = slices(&bp, &st);
+        assert!(!pieces.is_empty(), "{mode:?} {spread:?}: the stroke is painted in slices");
+        for s in pieces {
             let Paint::Gradient(p) = s.paint(&g.unrolled()) else { panic!("a gradient slice") };
             let geom = p.geom.unwrap();
             for u in [0.1, 0.5, 0.9] {

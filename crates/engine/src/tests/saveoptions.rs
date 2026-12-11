@@ -581,7 +581,7 @@ fn format_options_list_the_save_options() {
 }
 
 /// The anchors of the first object in the native file at `path`.
-fn saved_anchors(path: &str) -> Vec<vectorcraft_geom::Point> {
+fn saved_anchors(path: &str) -> Vec<craft_geom::Point> {
     let d = vectorcraft_format::load(&std::fs::read(path).unwrap()).unwrap();
     let NodeKind::Path { path, .. } = &d.layers[0].children().unwrap()[0].kind else { panic!("not a path") };
     path.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect()
@@ -643,6 +643,34 @@ fn precision_is_not_remembered_for_new_documents() {
 }
 
 #[test]
+fn a_new_document_starts_at_the_current_native_version() {
+    let dir = Folder::new("version-preferences");
+    let current = json!(vectorcraft_format::VERSION);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let path = dir.file("old.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path, "version": 3, "preview": true})).unwrap();
+    assert!(!s.prefs.native_save_options.contains_key("version"));
+    // The document saved down keeps its version for its next Save.
+    let own = s.execute("file.formatOptions", &json!({})).unwrap();
+    assert_eq!(own["options"]["version"]["value"], 3);
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap().info.version, 3);
+
+    // A new document gets the other options of that save, at the current version.
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+    assert_eq!(options["options"]["version"]["value"], current);
+    assert_eq!(options["options"]["preview"]["value"], true);
+
+    // Preferences an older release wrote with its version in them.
+    s.prefs.native_save_options = serde_json::from_value(json!({"version": 4, "preview": true})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+    assert_eq!(options["options"]["version"]["value"], current);
+    assert_eq!(options["options"]["preview"]["value"], true);
+}
+
+#[test]
 fn a_ai_file_ignores_precision_as_save_does() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -664,7 +692,7 @@ fn a_ai_file_ignores_precision_as_save_does() {
 }
 
 /// The anchors of every path in `n` and the art it holds.
-fn all_anchors(n: &vectorcraft_doc::Node, out: &mut Vec<vectorcraft_geom::Point>) {
+fn all_anchors(n: &vectorcraft_doc::Node, out: &mut Vec<craft_geom::Point>) {
     if let NodeKind::Path { path, .. } = &n.kind {
         out.extend(path.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)));
     }

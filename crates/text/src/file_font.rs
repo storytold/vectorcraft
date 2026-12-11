@@ -456,7 +456,14 @@ mod tests {
     fn extreme_negative_descent_does_not_overflow() {
         let mut i = info();
         i.descent = -100_000.0;
-        let bytes = build_file_font(&i, &glyphs("a"));
-        assert!(bytes.is_some());
+        let bytes = build_file_font(&i, &glyphs("a")).unwrap();
+        // The descent stops at the lowest value the tables hold, and the Windows descent, its
+        // magnitude, still fits.
+        let font = skrifa::FontRef::new(&bytes).unwrap();
+        let metrics = font.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+        assert_eq!(metrics.descent, f32::from(i16::MIN));
+        assert_eq!(metrics.ascent, 1760.0, "the ascent is the default 0.88 em");
+        use skrifa::raw::TableProvider;
+        assert_eq!(font.os2().unwrap().us_win_descent(), 32_768);
     }
 }

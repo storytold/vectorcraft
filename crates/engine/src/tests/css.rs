@@ -44,6 +44,34 @@ fn a_rounded_rectangle_gives_background_border_and_radius() {
 }
 
 #[test]
+fn round_dots_are_a_dotted_border_without_a_note() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": 120, "height": 60}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut s, "stroke.set", json!({"cap": "round", "dash": [0, 4]}));
+    let r = run(&mut s, "css.selection", json!({}));
+    assert!(css(&r).contains("border: 1px dotted #000000;"), "{}", css(&r));
+    assert!(r["rules"][0].get("unsupported").is_none(), "{r}");
+    // Squares, dots fitted to corners, dots mixed with dashes and unevenly spaced dots are not what
+    // `dotted` draws.
+    let others = [json!({"cap": "projecting"}), json!({"alignDashes": true}), json!({"dash": [0, 4, 6, 4]}), json!({"dash": [0, 4, 0, 40]})];
+    for p in others {
+        run(&mut s, "stroke.set", json!({"cap": "round", "dash": [0, 4], "alignDashes": false}));
+        run(&mut s, "stroke.set", p.clone());
+        let r = run(&mut s, "css.selection", json!({}));
+        assert!(r["rules"][0].get("unsupported").is_some(), "{p}: {r}");
+    }
+    // A gradient border image draws the border whole, without its dots or dashes.
+    run(&mut s, "paint.setStroke", json!({"gradient": {"kind": "linear"}}));
+    for dash in [json!([0, 4]), json!([4, 2])] {
+        run(&mut s, "stroke.set", json!({"cap": "round", "dash": dash, "alignDashes": false}));
+        let r = run(&mut s, "css.selection", json!({}));
+        assert!(css(&r).contains("border-image: linear-gradient("), "{}", css(&r));
+        assert_eq!(r["rules"][0]["unsupported"], json!("dashes or dots on a gradient border"), "{dash}");
+    }
+}
+
+#[test]
 fn type_gives_font_properties_and_gradients_css_gradients() {
     let mut s = session();
     let t = run(&mut s, "text.create", json!({"x": 20, "y": 50, "text": "Title", "size": 24}))["id"].as_u64().unwrap();
@@ -79,6 +107,48 @@ fn gradients_mixed_around_the_hue_wheel_give_css_the_stops_on_their_way() {
     }
 }
 
+/// A round-capped dash that starts with a 0 length is a dotted border, any other dash a dashed
+/// one, and a gradient stroke a border with a `border-image`.
+#[test]
+fn dashed_dotted_and_gradient_strokes_give_border_styles() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": 120, "height": 60}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    let border = |s: &mut Session| {
+        let text = css(&run(s, "css.selection", json!({}))).to_string();
+        let line = text.lines().find(|l| l.trim_start().starts_with("border:")).unwrap_or_else(|| panic!("a border in {text}")).trim().to_string();
+        (line, text)
+    };
+    run(&mut s, "stroke.set", json!({"weight": 1, "cap": "round", "dash": [0, 4]}));
+    let (line, text) = border(&mut s);
+    assert_eq!(line, "border: 1px dotted #000000;", "{text}");
+    run(&mut s, "stroke.set", json!({"cap": "butt", "dash": [6, 3]}));
+    assert_eq!(border(&mut s).0, "border: 1px dashed #000000;");
+    run(&mut s, "stroke.set", json!({"dash": null}));
+    run(&mut s, "paint.setStroke", json!({"gradient": {"kind": "linear"}}));
+    let (line, text) = border(&mut s);
+    assert_eq!(line, "border: 1px solid;", "{text}");
+    let image = text.lines().find(|l| l.trim_start().starts_with("border-image:")).unwrap_or_else(|| panic!("a border-image in {text}"));
+    assert!(image.contains("linear-gradient(") && image.trim_end().ends_with(" 1;"), "{image}");
+}
+
+/// A pen-drawn upright rectangle is written as a rectangle: a background with square corners. The
+/// same path turned is not, and gets the note for a shape CSS cannot draw.
+#[test]
+fn a_drawn_upright_rectangle_is_a_rectangle_and_a_turned_one_is_not() {
+    let mut s = session();
+    let id = run(&mut s, "path.create", json!({"d": "M10 20 H130 V80 H10 Z"}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#3366cc"}));
+    let r = run(&mut s, "css.selection", json!({"ids": [id]}));
+    let text = css(&r);
+    assert!(text.contains("background-color: #3366cc;"), "{text}");
+    assert!(!text.contains("border-radius"), "{text}");
+    assert!(r["rules"][0].get("unsupported").is_none(), "{r}");
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    let r = run(&mut s, "css.selection", json!({"ids": [id]}));
+    assert_eq!(r["rules"][0]["unsupported"], json!("a shape other than a rectangle or an ellipse"), "{r}");
+}
+
 #[test]
 fn generate_covers_the_document_and_an_empty_selection_has_none() {
     let mut s = session();
@@ -103,12 +173,12 @@ fn export_writes_the_sheet_and_rasterized_art() {
     // Without a path: the CSS as data, the pictures as base64.
     let r = run(&mut s, "css.export", json!({"scope": "all", "rasterize": true}));
     let data = r["data"].as_str().unwrap();
-    assert!(data.contains(".rectangle {") && data.contains(".path {\n") && data.contains("background-image: url(path.png);"), "{data}");
+    assert!(data.contains(".rectangle {") && data.contains(".star {\n") && data.contains("background-image: url(star.png);"), "{data}");
     assert!(data.ends_with("}\n"));
     assert_eq!(r["rules"], json!(2));
     let images = r["images"].as_array().unwrap();
     assert_eq!(images.len(), 1, "only the star is rasterized");
-    assert_eq!(images[0]["name"], json!("path.png"));
+    assert_eq!(images[0]["name"], json!("star.png"));
     let png = vectorcraft_format::base64_decode(images[0]["dataBase64"].as_str().unwrap()).unwrap();
     assert!(png.starts_with(b"\x89PNG"));
     // The selection alone (the star, selected last).
@@ -193,9 +263,9 @@ fn export_to_a_path_puts_the_pictures_next_to_the_sheet() {
     let path = dir.join("site.css");
     let r = run(&mut s, "css.export", json!({"path": path.to_string_lossy(), "rasterize": true}));
     let written = std::fs::read_to_string(&path).unwrap();
-    assert!(written.contains("url(path.png)"), "{written}");
+    assert!(written.contains("url(star.png)"), "{written}");
     assert_eq!(r["bytes"], json!(written.len()));
-    let png = dir.join("path.png");
+    let png = dir.join("star.png");
     assert_eq!(r["images"], json!([png.to_string_lossy()]));
     assert!(std::fs::read(&png).unwrap().starts_with(b"\x89PNG"));
     std::fs::remove_dir_all(&dir).ok();

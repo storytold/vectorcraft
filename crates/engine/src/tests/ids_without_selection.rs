@@ -25,10 +25,15 @@ fn ids_stand_in_for_the_selection() {
         ("object.makePixelPerfect", json!({})),
     ] {
         let (mut s, id) = doc_with_rect();
+        assert!(s.execute(cmd, &params).is_err(), "{cmd}: nothing selected and no ids");
+        let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
         let mut p = params;
         p["ids"] = json!([id]);
         let r = s.execute(cmd, &p);
         assert!(r.is_ok(), "{cmd}: {r:?}");
+        let st = s.doc().unwrap();
+        assert_ne!(st.doc, before, "{cmd}: the object given is changed");
+        assert_eq!(st.history.undo.len(), undo + 1, "{cmd}: one undo step");
     }
 }
 
@@ -521,8 +526,10 @@ fn ids_null_takes_the_selection_in_every_command_that_falls_back_to_it() {
         ("addon.arrange.sort", json!({"by": "area", "apply": "x"}), both),
         ("addon.cleanup.simplify", json!({}), rect),
         ("addon.cleanup.deepUngroup", json!({}), rect),
+        ("addon.cleanup.releaseAll", json!({}), rect),
         ("addon.cleanup.rejoin", json!({}), rect),
         ("addon.color.nearestSwatch", json!({}), rect),
+        ("addon.color.randomFill", json!({"seed": 1}), rect),
         ("addon.pathtools.cornerSet", json!({"radius": 2}), rect),
         ("addon.pathtools.cornerRemove", json!({}), rect),
         ("addon.pathtools.shape.convert", json!({}), rect),

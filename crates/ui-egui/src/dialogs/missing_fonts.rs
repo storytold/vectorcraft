@@ -35,6 +35,7 @@ use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 
 use crate::VectorcraftApp;
+use crate::caches::{FontsKey, MissingFontsCache};
 use crate::file_asks::{self, Owner};
 
 /// The dialog's key and kind: the fonts a document opened without.
@@ -225,7 +226,7 @@ impl StackDialog for MissingFontsDialog {
             .ok_label(tl!("Add Fonts"))
             .cancel_label(tl!("Close"))
             .ok_enabled(can_add)
-            .extra_buttons([FooterButton::new(tl!("Find Fonts"), DialogRole::Other)])
+            .extra_buttons([FooterButton::new(tl!("Find Fonts"), DialogRole::Other).stays_open(true)])
             .show(ui, |ui, _, chosen| {
                 Stack::new().show(ui, |ui, _| {
                     Text::new(tl!("These fonts aren't available. Their text shows in another font.")).shade(Shade::Muted).show(ui);
@@ -327,21 +328,48 @@ fn after_open_for(app: &mut VectorcraftApp, r: &Value, web: bool) {
 }
 
 /// Whether an opened document's Missing Fonts dialog waits for the frame's pump to open it.
-pub(crate) fn waiting(app: &VectorcraftApp) -> bool {
-    app.ui.pending_fonts.iter().any(|&uid| dialog_for(app, uid).is_some())
+pub(crate) fn waiting(app: &mut VectorcraftApp) -> bool {
+    let queued = app.ui.pending_fonts.clone();
+    queued.into_iter().any(|uid| missing_rows(app, uid).is_some_and(|fonts| !fonts.is_empty()))
 }
 
 /// The Missing Fonts dialog of the open document `uid`, when fonts it uses aren't available.
-fn dialog_for(app: &VectorcraftApp, uid: u64) -> Option<MissingFontsDialog> {
+fn dialog_for(app: &mut VectorcraftApp, uid: u64) -> Option<MissingFontsDialog> {
+    let fonts = missing_rows(app, uid).filter(|f| !f.is_empty())?;
     let st = app.session.documents().iter().find(|d| d.uid == uid)?;
-    let r = vectorcraft_engine::cmd::fontfiles::missing_fonts_of(st, app.session.search_rules.as_ref());
-    let fonts = r["fonts"].as_array().filter(|f| !f.is_empty())?.clone();
-    let next = r["fontsNextToDocument"].as_str().unwrap_or_default().to_string();
+    let next = vectorcraft_engine::cmd::fontfiles::fonts_next_to_document(st, app.session.search_rules.as_ref()).unwrap_or_default();
     Some(MissingFontsDialog::new(State::new(uid, fonts, next, file_asks::can(app, PickKind::Folder))))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`missing_rows`] worked out a document's missing fonts.
+    static ROW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The `text.missingFonts` rows of the open document `uid` (`None` when it is closed), kept in
+/// [`crate::CanvasCache::missing_fonts`] and worked out again only for another version of its
+/// content or another font generation.
+fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<Vec<Value>> {
+    let st = app.session.documents().iter().find(|d| d.uid == uid)?;
+    // The generation is read first: fonts loaded while the rows are worked out leave the entry
+    // under the older generation, so the next look works them out again.
+    let key = FontsKey { uid, doc: std::sync::Arc::downgrade(&st.doc), generation: vectorcraft_text::FontDb::global().generation() };
+    if let Some(c) = app.canvas.missing_fonts.iter().find(|c| c.key == key) {
+        return Some(c.fonts.clone());
+    }
+    #[cfg(test)]
+    ROW_SCANS.set(ROW_SCANS.get() + 1);
+    let fonts = vectorcraft_engine::cmd::fontfiles::missing_font_rows(&st.doc);
+    let cache = &mut app.canvas.missing_fonts;
+    cache.retain(|c| c.key.uid != uid);
+    cache.push(MissingFontsCache { key, fonts: fonts.clone() });
+    Some(fonts)
+}
+
 /// Once per frame: run what the finished dialog left to do, follow a running search, stop the search
-/// of a dialog that is gone, and with no dialog open open the dialog of the first queued document
+/// of a dialog that is gone, and with no modal dialog or popup open ([`VectorcraftApp::dialog_has_keys`]:
+/// a panel in an icon column's flyout does not count) open the dialog of the first queued document
 /// that is still open and still misses fonts.
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
     let answered = app.dialogs().and_then(|d| d.with(|h| h.take::<MissingFontsDialog>()));
@@ -350,7 +378,7 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
     }
     follow_open(app);
     stop_when_closed(app);
-    while !app.any_dialog_open() && !app.ui.pending_fonts.is_empty() {
+    while !app.dialog_has_keys() && !app.ui.pending_fonts.is_empty() {
         let uid = app.ui.pending_fonts.remove(0);
         let Some(dialog) = dialog_for(app, uid) else { continue };
         let Some(dialogs) = app.dialogs() else { return };
@@ -360,6 +388,9 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
         }
         break;
     }
+    // Only the documents that still wait keep their rows.
+    let queued = &app.ui.pending_fonts;
+    app.canvas.missing_fonts.retain(|c| queued.contains(&c.key.uid));
 }
 
 /// Run what `answer` asks, and open the dialog again when it stays open (a search starts, a search

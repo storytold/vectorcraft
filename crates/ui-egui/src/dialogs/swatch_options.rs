@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms::Model;
 use vectorcraft_color::{Color, GradientPaint, Paint};
 
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
 use crate::panels::color::{color_of_values, gamut, model_values};
 
@@ -179,7 +179,8 @@ pub(super) fn name_row() -> Param {
     Param::new("name", field_label(tl!("Swatch Name:")), ParamKind::text(""))
 }
 
-/// A hosted dialog for the command `key`, whose rows are `rows`: the one way the colour dialogs build theirs.
+/// A hosted dialog for the command `key`, whose rows are `rows`: the one way the colour dialogs build theirs. One
+/// that `previews` does so on `canvas`.
 pub(super) fn hosted(
     ctx: &egui::Context,
     key: &'static str,
@@ -187,10 +188,11 @@ pub(super) fn hosted(
     fields: DialogFields,
     rows: Vec<Param>,
     previews: bool,
+    canvas: Option<egui::Id>,
 ) -> HostedParamDialog {
     let title = title.to_owned();
     HostedParamDialog::new(ctx, key, fields, move |values| {
-        ParamDialog::new(key, title.clone(), rows.clone()).values(Bind::bound(values)).previews(previews)
+        ParamDialog::new(key, title.clone(), rows.clone()).values(Bind::bound(values)).previews_on(previews, canvas)
     })
 }
 
@@ -294,7 +296,7 @@ fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Ve
     let active = app.session.active().ok_or("no drawing")?;
     let document = (active.uid, active.reverts);
     let ctx = app.ui_ctx.clone().ok_or(NO_WINDOW)?;
-    let dialog = hosted(&ctx, KIND, tl!("Swatch Options"), fields, rows, true);
+    let dialog = hosted(&ctx, KIND, tl!("Swatch Options"), fields, rows, true, preview_canvas(app));
     if owns_preview(app) {
         let _ = app.session.cancel_interaction();
     }

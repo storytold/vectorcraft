@@ -1,6 +1,6 @@
+use craft_geom::{Affine, Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::Effect;
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use super::*;
 use crate::{RasterFx, raster_effects};
@@ -12,7 +12,7 @@ fn space(w: usize, h: usize) -> PixelSpace {
         to_doc: Affine::IDENTITY,
         px: 1.0,
         center: Point::new(w / 2.0, h / 2.0),
-        size: vectorcraft_geom::Vec2::new(w, h),
+        size: craft_geom::Vec2::new(w, h),
         channels: Channels::Rgb,
         line: 1.0,
         extent: 0.5 * w.hypot(h),
@@ -152,8 +152,7 @@ fn film_grain_pattern_survives_redraws_moves_resolution_changes_and_tiles() {
     let mut again = src.clone();
     grain.apply(&mut again, w, h, &space(w, h));
     assert_eq!(whole, again);
-    let moved =
-        PixelSpace { to_doc: Affine::translate((17.0, -9.0)), center: space(w, h).center + vectorcraft_geom::Vec2::new(17.0, -9.0), ..space(w, h) };
+    let moved = PixelSpace { to_doc: Affine::translate((17.0, -9.0)), center: space(w, h).center + craft_geom::Vec2::new(17.0, -9.0), ..space(w, h) };
     let mut shifted = src;
     grain.apply(&mut shifted, w, h, &moved);
     assert_eq!(whole, shifted);
@@ -663,17 +662,11 @@ fn radial_blur_turns_about_its_blur_center() {
     // The default center is the object's centre, the same as no center at all.
     assert_eq!(blur(json!({"amount": 60, "centerX": 0.5, "centerY": 0.5}), &space(w, h), &src), blur(json!({"amount": 60}), &space(w, h), &src));
     // Moved 7 pt right and 3 pt down, the object draws the same pixels.
-    let moved =
-        PixelSpace { to_doc: Affine::translate((7.0, 3.0)), center: space(w, h).center + vectorcraft_geom::Vec2::new(7.0, 3.0), ..space(w, h) };
+    let moved = PixelSpace { to_doc: Affine::translate((7.0, 3.0)), center: space(w, h).center + craft_geom::Vec2::new(7.0, 3.0), ..space(w, h) };
     assert_eq!(blur(off.clone(), &moved, &src), d, "the center moves with the object");
     // Drawn at twice the size (two points a pixel), the center lies on the same pixels.
-    let big = PixelSpace {
-        to_doc: Affine::scale(2.0),
-        px: 2.0,
-        center: Point::new(41.0, 41.0),
-        size: vectorcraft_geom::Vec2::new(82.0, 82.0),
-        ..space(w, h)
-    };
+    let big =
+        PixelSpace { to_doc: Affine::scale(2.0), px: 2.0, center: Point::new(41.0, 41.0), size: craft_geom::Vec2::new(82.0, 82.0), ..space(w, h) };
     assert_eq!(blur(off, &big, &src), d, "the center scales with the object");
 }
 
@@ -694,11 +687,6 @@ fn smart_blur_smooths_noise_and_keeps_edges() {
     assert_eq!(at(&all, w, 20, 10)[0], 255, "a 155-level step is still past 100");
 }
 
-/// FNV-1a of `bytes`.
-fn digest(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
-}
-
 #[test]
 fn smart_blur_normal_mode_keeps_its_pixels() {
     let (w, h) = (48, 40);
@@ -706,7 +694,6 @@ fn smart_blur_normal_mode_keeps_its_pixels() {
         let a = if x > 4 && y < 36 { 255 } else { 128 };
         [((x * 5 + y) as u8).min(a), ((y * 6) as u8).min(a), (((x * y) % 97) as u8).min(a), a]
     });
-    let mut sums = Vec::new();
     for p in [json!({}), json!({"radius": 2, "threshold": 10, "quality": "high"}), json!({"radius": 12, "threshold": 40, "quality": "low"})] {
         let mut d = src.clone();
         fx("blur.smart", p.clone()).apply(&mut d, w, h, &space(w, h));
@@ -715,10 +702,127 @@ fn smart_blur_normal_mode_keeps_its_pixels() {
         p["blurMode"] = json!("normal");
         fx("blur.smart", p).apply(&mut normal, w, h, &space(w, h));
         assert_eq!(d, normal);
-        sums.push(digest(&d));
     }
-    // The pixels Smart Blur gave before it had a mode.
-    assert_eq!(sums, [11495339692959753241, 14281410954765351056, 5111933201350526354]);
+}
+
+/// Smart Blur at radius 1 averages each pixel with the neighbours whose channels, alpha included,
+/// all lie within the threshold: grays 100 and 110 average to 105 each, 200 is 90 levels from 110
+/// and stays, and the two grays 100 after it have the same color but alpha 255 and 128, so neither
+/// takes the other.
+#[test]
+fn smart_blur_averages_only_the_neighbours_within_the_threshold() {
+    let (w, h) = (5, 1);
+    let src = image(w, h, |x, _| match x {
+        0 => [100, 100, 100, 255],
+        1 => [110, 110, 110, 255],
+        2 => [200, 200, 200, 255],
+        3 => [100, 100, 100, 255],
+        _ => [100, 100, 100, 128],
+    });
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 1, "threshold": 20})).apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 0, 0), [105, 105, 105, 255]);
+    assert_eq!(at(&d, w, 1, 0), [105, 105, 105, 255]);
+    assert_eq!(at(&d, w, 2, 0), [200, 200, 200, 255]);
+    assert_eq!(at(&d, w, 3, 0), at(&src, w, 3, 0));
+    assert_eq!(at(&d, w, 4, 0), at(&src, w, 4, 0));
+}
+
+/// Smart Blur at radius 12 reads its neighbours from a box-blurred copy. Next to a step from gray
+/// 100 to gray 200 that copy holds values between them, so at threshold 50 the pixel on the dark
+/// side of the step takes in some lighter gray and the pixel on the light side some darker gray,
+/// while pixels more than 15 pixels from the step keep their gray. Medium quality takes in less of
+/// the other gray than low, and at threshold 30 the pixels next to the step keep their gray.
+#[test]
+fn smart_blur_at_a_wide_radius_reads_the_blurred_copy_next_to_an_edge() {
+    let (w, h) = (60, 40);
+    let src = image(w, h, |x, _| grey(if x < 30 { 100 } else { 200 }));
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 50, "quality": "low"})).apply(&mut d, w, h, &space(w, h));
+    let dark = at(&d, w, 29, 20)[0];
+    let light = at(&d, w, 30, 20)[0];
+    assert!((101..=150).contains(&dark), "the dark side takes in some lighter gray: {dark}");
+    assert!((150..=199).contains(&light), "the light side takes in some darker gray: {light}");
+    assert_eq!(at(&d, w, 10, 20), grey(100));
+    assert_eq!(at(&d, w, 50, 20), grey(200));
+    // Medium quality spreads 7 samples instead of 5, read from a copy blurred over 2 pixels instead
+    // of 3, so less of the other gray reaches the pixels next to the step.
+    let mut medium = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 50, "quality": "medium"})).apply(&mut medium, w, h, &space(w, h));
+    let (medium_dark, medium_light) = (at(&medium, w, 29, 20)[0], at(&medium, w, 30, 20)[0]);
+    assert!(100 < medium_dark && medium_dark < dark, "medium {medium_dark}, low {dark}");
+    assert!(light < medium_light && medium_light < 200, "medium {medium_light}, low {light}");
+    // At threshold 30 the blurred values next to the step are too far from both grays, and the
+    // pixels on either side keep their gray.
+    let mut sharp = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 30, "quality": "low"})).apply(&mut sharp, w, h, &space(w, h));
+    assert_eq!(at(&sharp, w, 29, 20), grey(100));
+    assert_eq!(at(&sharp, w, 30, 20), grey(200));
+}
+
+/// Smart Blur at radius 12 and low quality samples offsets 0, 6 and 12 pixels along each axis,
+/// in both directions, within distance 12.5. A one-column gray-200 stripe at x = 30 on gray 100
+/// becomes (6 * 100 + 200) / 7, about 114.29, in the copy box-blurred with radius 3. For the
+/// gray-100 pixel at (24, 20), only the three samples at x = 30 have blurred values above 100.
+/// Their own value 200 is outside threshold 30, so they are excluded and the result stays 100.
+/// Including them would average ten samples of 100 with three of about 114.29 and round to 103.
+#[test]
+fn smart_blur_at_a_wide_radius_rejects_a_stripes_own_value_outside_the_threshold() {
+    let (w, h) = (60, 40);
+    let src = image(w, h, |x, _| grey(if x == 30 { 200 } else { 100 }));
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 30, "quality": "low"})).apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 24, 20), grey(100));
+}
+
+/// Smart Blur at radius 2 reaches two pixels each way: grays 100, 110 and 120 lie within 20 levels
+/// of each other and all average to 110 (at radius 1 the ends would give 105 and 115), 200 and 210
+/// average to 205, and 60 is too far from both groups and stays.
+#[test]
+fn smart_blur_at_radius_two_averages_the_neighbours_two_pixels_away() {
+    let (w, h) = (6, 1);
+    let src = image(w, h, |x, _| grey([100, 110, 120, 200, 210, 60][x]));
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 2, "threshold": 20, "quality": "high"})).apply(&mut d, w, h, &space(w, h));
+    let want = image(w, h, |x, _| grey([110, 110, 110, 205, 205, 60][x]));
+    assert_eq!(d, want);
+}
+
+/// Smart Blur at radius 2 and high quality reads the original pixels within distance 2.5.
+/// The center at (2, 2) is gray 100, one neighbor is gray 120, and the rest are gray 200,
+/// outside threshold 20. A neighbor at (4, 2) is two pixels away, so the center averages
+/// (100 + 120) / 2 = 110. A neighbor at (4, 4) is sqrt(8), about 2.83 pixels away, so it is
+/// excluded and the center stays 100. Reading the whole square would give 110 in both cases.
+#[test]
+fn smart_blur_at_radius_two_keeps_the_neighbours_inside_the_disc() {
+    let (w, h) = (5, 5);
+    for ((nx, ny), want) in [((4, 2), 110), ((4, 4), 100)] {
+        let src = image(w, h, |x, y| match (x, y) {
+            (2, 2) => grey(100),
+            p if p == (nx, ny) => grey(120),
+            _ => grey(200),
+        });
+        let mut d = src.clone();
+        fx("blur.smart", json!({"radius": 2, "threshold": 20, "quality": "high"})).apply(&mut d, w, h, &space(w, h));
+        assert_eq!(at(&d, w, 2, 2), grey(want), "neighbor at ({nx}, {ny})");
+    }
+}
+
+/// Smart Blur's default radius 3 and medium quality (7 samples) read every integer offset
+/// in the 7 by 7 square without prefiltering, keeping offsets within distance 3.5.
+/// The center at (3, 3) is gray 100, its neighbor at (6, 3) is gray 120, and the rest are
+/// gray 200, outside the default threshold 25. The center averages (100 + 120) / 2 = 110.
+/// A search limited to two pixels would leave the center at 100.
+#[test]
+fn smart_blur_default_radius_averages_the_neighbour_three_pixels_away() {
+    let (w, h) = (7, 7);
+    let mut d = image(w, h, |x, y| match (x, y) {
+        (3, 3) => grey(100),
+        (6, 3) => grey(120),
+        _ => grey(200),
+    });
+    fx("blur.smart", json!({})).apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 3, 3), grey(110));
 }
 
 /// Smart Blur's test image: grays 56 and 64 in a checkerboard for x < 3 and 66 and 74 for x in 3..6
@@ -906,7 +1010,7 @@ fn lengths_are_document_units() {
             to_doc: Affine::scale(1.0 / scale as f64),
             px: 1.0 / scale as f64,
             center: Point::ZERO,
-            size: vectorcraft_geom::Vec2::ZERO,
+            size: craft_geom::Vec2::ZERO,
             channels: Channels::Rgb,
             line: 1.0,
             extent: 0.0,
@@ -951,60 +1055,6 @@ fn linear_light_blur_mixes_light_not_values() {
     gaussian_rgba_linear(&mut soft, 30, 30, 2.0);
     for p in soft.as_chunks::<4>().0 {
         assert!(p[0] <= p[3] && p[3] <= 128 && (p[3] < 8 || p[0] + 2 >= p[3]), "{p:?}");
-    }
-}
-
-/// Timings on a 2000 × 2000 raster (`cargo test -p vectorcraft-effects --release -- --ignored
-/// --nocapture pixel_timings`).
-#[test]
-#[ignore]
-fn pixel_timings() {
-    let (w, h) = (2000, 2000);
-    let src = image(w, h, |x, y| [(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8, 255]);
-    let s = PixelSpace {
-        to_doc: Affine::IDENTITY,
-        px: 1.0,
-        center: Point::new(1000.0, 1000.0),
-        size: vectorcraft_geom::Vec2::new(2000.0, 2000.0),
-        channels: Channels::Rgb,
-        line: 1.0,
-        extent: 0.0,
-    };
-    let cases = [
-        ("blur.radial", json!({"quality": "draft"})),
-        ("blur.radial", json!({"quality": "good"})),
-        ("blur.radial", json!({"quality": "best", "method": "zoom"})),
-        ("blur.smart", json!({"quality": "low"})),
-        ("blur.smart", json!({"quality": "high", "radius": 30})),
-        ("sharpen.unsharpMask", json!({"radius": 20})),
-        ("brushStrokes.accentedEdges", json!({"edgeWidth": 14})),
-        ("brushStrokes.angledStrokes", json!({"strokeLength": 50})),
-        ("brushStrokes.crosshatch", json!({"strokeLength": 50, "strength": 3})),
-        ("brushStrokes.darkStrokes", json!({})),
-        ("brushStrokes.inkOutlines", json!({"strokeLength": 50})),
-        ("brushStrokes.spatter", json!({"sprayRadius": 25})),
-        ("brushStrokes.sprayedStrokes", json!({"strokeLength": 20, "sprayRadius": 25})),
-        ("brushStrokes.sumiE", json!({"strokeWidth": 15})),
-        ("pixelate.colorHalftone", json!({"maxRadius": 4})),
-        ("pixelate.crystallize", json!({"cellSize": 3})),
-        ("pixelate.crystallize", json!({"cellSize": 300})),
-        ("pixelate.mezzotint", json!({"type": "grainyDots"})),
-        ("pixelate.pointillize", json!({"cellSize": 3})),
-        ("pixelate.pointillize", json!({"cellSize": 300})),
-        ("texture.craquelure", json!({"crackSpacing": 2})),
-        ("texture.craquelure", json!({"crackSpacing": 100})),
-        ("texture.grain", json!({"grainType": "clumped"})),
-        ("texture.mosaicTiles", json!({"tileSize": 2})),
-        ("texture.patchwork", json!({"squareSize": 0})),
-        ("texture.stainedGlass", json!({"cellSize": 2})),
-        ("texture.texturizer", json!({"texture": "sandstone", "scaling": 50})),
-        ("texture.texturizer", json!({"texture": "burlap"})),
-    ];
-    for (id, p) in cases {
-        let mut d = src.clone();
-        let t = std::time::Instant::now();
-        fx(id, p.clone()).apply(&mut d, w, h, &s);
-        println!("{id} {p}: {:?}", t.elapsed());
     }
 }
 
@@ -1070,11 +1120,42 @@ fn color_halftone_screens_midtones_into_dots_and_keeps_white_and_black() {
     let mut half = image(w, h, |x, _| if x < 32 { grey(160) } else { [0; 4] });
     halftone.apply(&mut half, w, h, &space(w, h));
     assert!((0..h).all(|y| (32..w).all(|x| at(&half, w, x, y) == [0; 4])));
-    // Dots are bigger where the image is brighter.
+    // Brighter areas have fewer dark pixels.
     let mut ramp = image(w, h, |x, _| grey((x * 4) as u8));
     halftone.apply(&mut ramp, w, h, &space(w, h));
     let lit = |x0: usize| (0..h).flat_map(|y| (x0..x0 + 16).map(move |x| (x, y))).filter(|(x, y)| at(&ramp, w, *x, *y)[0] > 127).count();
     assert!(lit(8) < lit(40), "{} < {}", lit(8), lit(40));
+}
+
+#[test]
+fn color_halftone_draws_dark_dots_on_light_rgb() {
+    let (w, h) = (64, 64);
+    let halftone = fx("pixelate.colorHalftone", json!({"maxRadius": 8, "channel1": 0, "channel2": 0, "channel3": 0}));
+    let mut d = image(w, h, |_, _| grey(192));
+    halftone.apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 37, 37), grey(0));
+    assert_eq!(at(&d, w, 32, 32), grey(255));
+}
+
+#[test]
+fn color_halftone_full_coverage_only_overlaps_the_edge_of_an_empty_neighbor() {
+    let (w, h) = (96, 64);
+    let source = image(w, h, |x, _| grey(if x < w / 2 { 0 } else { 255 }));
+    let mut screened = source.clone();
+    fx("pixelate.colorHalftone", json!({"maxRadius": 8, "channel1": 0, "channel2": 0, "channel3": 0})).apply(&mut screened, w, h, &space(w, h));
+    let half_cell = (8.0 * std::f64::consts::SQRT_2 / 2.0) as usize;
+    let (edge, y) = (w / 2, h / 2 + half_cell);
+    assert_eq!(at(&screened, w, edge - half_cell, y), grey(0), "the full cell keeps its center");
+    assert_eq!(at(&screened, w, edge, y), grey(0), "the round dot crosses the straight cell edge");
+    let fringe = at(&screened, w, edge + 2, y)[0];
+    assert!(fringe > 0 && fringe < 255, "the last overlapping column is antialiased: {fringe}");
+    // With an 8 px radius and the grid aligned to this edge, the circle and its antialiasing
+    // can reach only the first three columns of white. Check every row, including cell corners.
+    for y in 0..h {
+        for x in edge + 3..w {
+            assert_eq!(at(&screened, w, x, y), grey(255), "unexpected ink at ({x}, {y})");
+        }
+    }
 }
 
 #[test]

@@ -26,20 +26,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use craft_docpath::PathKind;
+use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
-use vectorcraft_doc::links::{Align, Preserve, hash_bytes};
+use vectorcraft_doc::links::{Align, Preserve, hash_bytes, path_separators};
 use vectorcraft_doc::{
     Appearance, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
 };
-use vectorcraft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 
 use super::fileio::{self, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, ids_param, object_param, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(query "view.showMissingLinks", "Show Missing Links", ["View"], None,
+            "{on?: bool (default: toggle)} show non-printing red outlines and badges on missing linked images and placed documents in the active document; transient view state, no undo step; reads no files (the desktop app scans in the background, links.marked inspects now) → {on}",
+            has_doc, show_missing_links),
+        cmd!(query "links.marked", "Marked Missing Links", [], None,
+            "{} inspect missing links now; only visible image objects and placed documents are marked, and none when the toggle is off; a caller whose read folders do not cover the same files as the document's, or a script command, gets its own answer and the canvas markers stay as they are → {on, images: [{id, bounds: [x0, y0, x1, y1]}]}",
+            has_doc, marked),
         cmd!(
             query "links.check",
             "Check Links",
@@ -126,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Link Info",
             [],
             None,
-            "{id?} an image's or placed document's Link Info (default: the one selected) → image.info's fields (id, name, linked, link, colorMode, pixelWidth, pixelHeight, width, height) and status: ok|modified|missing|embedded, format, ppi: [x, y] (the file's), effectivePpi: [x, y] (at its placed size), scale: [x%, y%] (of its 100% size), rotation (degrees, counter-clockwise), placement: {preserve, align, clip}; linked images also fileName, location (its folder), page?, fileSize? (bytes), modified?, created? (ms since the Unix epoch), refused? (why the path is not followed); a placed document has document: true, pageWidth and pageHeight (pt) instead of pixels, ppi and colorMode, and its scale is of its artboard's or page's 100% size; under automation read roots, a link whose file is outside the roots has no link, path or location, and fileSize and modified come only from the file",
+            "{id?, metadataOnly?: false} an image's or placed document's Link Info (default: the one selected) → image.info's fields (id, name, linked, link, colorMode, pixelWidth, pixelHeight, width, height) and status: ok|modified|missing|embedded, format, ppi: [x, y] (the file's), effectivePpi: [x, y] (at its placed size), scale: [x%, y%] (of its 100% size), rotation (degrees, counter-clockwise), placement: {preserve, align, clip}; linked images also fileName, location (its folder), page?, fileSize? (bytes), modified?, created? (ms since the Unix epoch), refused? (why the path is not followed); a placed document has document: true, pageWidth and pageHeight (pt) instead of pixels, ppi and colorMode, and its scale is of its artboard's or page's 100% size; under automation read roots, a link whose file is outside the roots has no link, path or location, and fileSize and modified come only from the file. With metadataOnly: true, the reply contains only a placed document's stored id, fileName, format, document: true, pageWidth, pageHeight and optional page. It does not read or check the source file. metadataOnly must be true or false, and true requires a placed document.",
             has_doc,
             info
         ),
@@ -135,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Placement Options",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Without options → {placement} of the first image; else one undo step → {ids, placement}",
+            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Without options → {ids, placement} (the images read, and the placement of the first); else one undo step → {ids, placement}",
             has_doc,
             placement_options
         ),
@@ -174,6 +181,11 @@ struct Group {
     document: Option<Shown>,
     /// An image placed from a DCS file: the plate files of their own its plates were read from.
     plate_files: Vec<vectorcraft_doc::separated::PlateFile>,
+    /// The stored relative paths of the group's objects other than `link`'s, each once: objects
+    /// with the same path and content can each keep a relative path of its own.
+    other_relatives: Vec<String>,
+    /// `other_relatives` as a set, looked up for every object added to the group.
+    relatives_seen: std::collections::HashSet<String>,
 }
 
 /// What a placed document shows: whether the art's bounds (not the artboard or page) are shown,
@@ -203,6 +215,32 @@ pub(crate) fn linked_groups(d: &Document) -> Vec<(String, Vec<u64>)> {
     out
 }
 
+/// Every place a linked image or placed document of `d` (a document looking from `base`) is read
+/// from, wherever it is stored, brush art included, whether or not a file is there: each place
+/// [`locate`] looks at, and beside each one the plate files of an image placed from a DCS file,
+/// as its plate-change check finds them. A link's absolute stored and relative paths are listed
+/// too, for the relative path of every object in a group. Document-path restrictions apply before
+/// any filesystem probe.
+pub(crate) fn link_read_places(d: &Document, base: LinkBase) -> Vec<String> {
+    let mut out = vec![];
+    for g in groups(d, None) {
+        let others = g.other_relatives.iter().map(|r| LinkInfo { relative: Some(r.clone()), ..g.link.clone() });
+        for link in std::iter::once(g.link.clone()).chain(others) {
+            let mut mains: Vec<String> = std::iter::once(link.path.as_str())
+                .chain(link.relative.as_deref())
+                .filter(|p| Path::new(p).is_absolute())
+                .filter_map(|p| fileio::document_path(p, base.doc).ok())
+                .collect();
+            mains.extend(places(&link, base));
+            for main in mains {
+                out.extend(g.plate_files.iter().filter_map(|f| super::place::dcs::plate_file_path(&main, &f.name)));
+                out.push(main);
+            }
+        }
+    }
+    out
+}
+
 /// The linked images and placed documents of `d` by file and content, wherever they are stored
 /// (only `ids` when given), in [`Document::visit_stored`] order. An object whose id an object
 /// visited before it has (art being edited on a layer and its definition) counts once, by its
@@ -220,10 +258,26 @@ fn groups(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
                 None => d.images.get(key).map(ImageBlob::plate_files).unwrap_or_default(),
                 Some(_) => vec![],
             };
-            out.push(Group { link: link.clone(), key: key.to_string(), ids: vec![], document, plate_files });
+            out.push(Group {
+                link: link.clone(),
+                key: key.to_string(),
+                ids: vec![],
+                document,
+                plate_files,
+                other_relatives: vec![],
+                relatives_seen: Default::default(),
+            });
             out.len() - 1
         });
-        if let (Some(id), Some(g)) = (id, out.get_mut(i)) {
+        let Some(g) = out.get_mut(i) else { return };
+        if let Some(r) = &link.relative
+            && g.link.relative.as_ref() != Some(r)
+            && !g.relatives_seen.contains(r)
+        {
+            g.relatives_seen.insert(r.clone());
+            g.other_relatives.push(r.clone());
+        }
+        if let Some(id) = id {
             g.ids.push(id);
         }
     };
@@ -396,9 +450,21 @@ fn found_at(path: String) -> Option<Found> {
 
 /// Where the file of `link` (of a document looking from `base`) is: at its path, else at its
 /// relative path from the folder of [`LinkBase::relative`], then from the document's folder, else
-/// by name in the document's folder, then in that of [`LinkBase::relative`]. Only paths
+/// by name in the document's folder, then in that of [`LinkBase::relative`], else after the last
+/// folders of its path ([`path_tails`]) in the document's folder. Only paths
 /// [`fileio::document_path`] follows from the document's own file are looked at.
 fn locate(link: &LinkInfo, base: LinkBase) -> Option<Found> {
+    let mut f = places(link, base).find_map(found_at)?;
+    f.relative = base.relative.map(|from| {
+        let from = absolute_path(from);
+        Path::new(&from).parent().and_then(|dir| relative_path(Path::new(&f.path), dir))
+    });
+    Some(f)
+}
+
+/// The places [`locate`] looks for the file of `link` at, in its order, whether or not a file is
+/// there.
+fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
     let (relative, other) = (link.relative.as_deref(), base.doc != base.relative);
     let stored = [
         (Some(link.path.as_str()), base.doc),
@@ -407,12 +473,98 @@ fn locate(link: &LinkInfo, base: LinkBase) -> Option<Found> {
         (Some(link.name()), base.doc),
         (other.then_some(link.name()), base.relative),
     ];
-    let mut f = stored.into_iter().filter_map(|(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).find_map(found_at)?;
-    f.relative = base.relative.map(|from| {
-        let from = absolute_path(from);
-        Path::new(&from).parent().and_then(|dir| relative_path(Path::new(&f.path), dir))
-    });
-    Some(f)
+    // A file moved with its folders kept (a package's `Links` folder, written by another computer as
+    // an absolute path): the last folders of the stored path, from the document's folder.
+    let tails = path_tails(link).into_iter().filter_map(move |t| follow_from(&t, base.doc, base.doc, fileio::document_path));
+    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).chain(tails)
+}
+
+/// The most folders of a link's stored path that [`path_tails`] keeps with its file name.
+const TAIL_FOLDERS: usize = 3;
+
+/// The URL schemes `craft_docpath` refuses on every system even when the rest of the path does not
+/// look like a URL (its `URL_SCHEMES`, pinned with the dependency's `rev`), compared ignoring ASCII
+/// case. `ms-…` is refused too. A colon-separated path is told from them here, as `craft_docpath`
+/// only does it off Windows.
+const URL_SCHEMES: &[&str] = &[
+    "about",
+    "blob",
+    "data",
+    "file",
+    "ftp",
+    "ftps",
+    "http",
+    "https",
+    "jar",
+    "javascript",
+    "mailto",
+    "news",
+    "nntp",
+    "search-ms",
+    "sftp",
+    "shell",
+    "smb",
+    "sms",
+    "ssh",
+    "tel",
+    "vbscript",
+    "view-source",
+    "webdav",
+    "ws",
+    "wss",
+];
+
+/// Whether the first name of a colon-separated path (`Disk:Work:a.png`) is a URL scheme as
+/// `craft_docpath` reads one: the whole name or one of its `+`-separated parts is in
+/// [`URL_SCHEMES`] or starts with `ms-`, or the path ends in its first colon (`shell:`).
+fn names_url_scheme(p: &str) -> bool {
+    let Some((scheme, rest)) = p.split_once(':') else { return false };
+    rest.is_empty()
+        || scheme.split('+').any(|part| {
+            let part = part.to_ascii_lowercase();
+            part.starts_with("ms-") || URL_SCHEMES.contains(&part.as_str())
+        })
+}
+
+/// Whether the stored path of a link may have its last folders looked for: not a network path, a
+/// device or a URL (`data:` too, without `//`) of another computer. `craft_docpath` follows a local
+/// `file:` URL, so that is ruled out by name. A colon-separated path (a classic Mac one, no slash in
+/// it) is decided by its first name ([`names_url_scheme`]), never by [`craft_docpath::classify`],
+/// which on Windows calls every `name:…` a URL, so it is searched on every system.
+fn tail_candidate(p: &str) -> bool {
+    if p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        return false;
+    }
+    match craft_docpath::classify(p) {
+        PathKind::Network | PathKind::Device => false,
+        PathKind::Url if path_separators(p) == [':'] => !names_url_scheme(p),
+        PathKind::Url => false,
+        _ => true,
+    }
+}
+
+/// The file name of `link` after its last one, two or three folders (`Links/a.png`,
+/// `Art/Links/a.png`), `/`-separated and relative, shortest first. A folder that names a drive or
+/// a place (`C:`, `.`, `..`) or holds a control character ends them: they stay inside the folder
+/// they are looked for from.
+fn path_tails(link: &LinkInfo) -> Vec<String> {
+    if !tail_candidate(link.path.as_str()) {
+        return vec![];
+    }
+    let parts: Vec<&str> = link.path.split(path_separators(&link.path)).filter(|p| !p.is_empty()).collect();
+    let Some((name, folders)) = parts.split_last() else { return vec![] };
+    let usable: Vec<&str> = folders
+        .iter()
+        .rev()
+        .take(TAIL_FOLDERS)
+        .take_while(|f| !matches!(**f, "." | "..") && !f.contains(':') && !f.chars().any(char::is_control))
+        .copied()
+        .collect();
+    (1..=usable.len()).map(|n| usable[..n].iter().rev().chain([name]).copied().collect::<Vec<_>>().join("/")).collect()
+}
+
+pub(crate) fn located_path(link: &LinkInfo, base: LinkBase) -> Option<String> {
+    locate(link, base).map(|f| f.path)
 }
 
 /// The files the links of `d` (a document looking from `base`) lead to now: where [`locate`]
@@ -461,6 +613,8 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 /// the content shown. Its bytes are read only when its size or modification time changed. An image
 /// placed from a DCS file is modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
+    #[cfg(test)]
+    probe_gate::hold(&g.link.path);
     let Some(mut f) = locate(&g.link, base) else { return (Status::Missing, None) };
     let l = &g.link;
     if !g.plate_files.is_empty() && super::place::dcs::plate_files_changed(&g.plate_files, &f.path) {
@@ -477,6 +631,24 @@ fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
     };
     f.bytes = Some(bytes);
     (if same { Status::Ok } else { Status::Modified }, Some(f))
+}
+
+/// Whether [`probe`] would find group `g`'s file missing, without reading or hashing its content.
+/// A changed file is opened to check it can be read, and nothing more: the canvas markers ask only
+/// this, and with Update Links set to Manually a changed file keeps differing from its stored link,
+/// so a full probe would read the whole file again on every look while the markers are on.
+fn missing(g: &Group, base: LinkBase) -> bool {
+    #[cfg(test)]
+    probe_gate::hold(&g.link.path);
+    let Some(f) = locate(&g.link, base) else { return true };
+    let l = &g.link;
+    if !g.plate_files.is_empty() && super::place::dcs::plate_files_changed(&g.plate_files, &f.path) {
+        return false;
+    }
+    if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
+        return false;
+    }
+    fileio::read_file_head(&f.path, 0).is_err()
 }
 
 /// Is image `key` of `d` showing its preview (its file not read)?
@@ -626,13 +798,16 @@ pub(crate) fn files_to_find(st: &crate::DocState, ids: Option<&[NodeId]>) -> Vec
 
 /// Keep `full` (a file's pixels) as image `key` of `d`, unless pixels are there already; a
 /// preview there is kept, and a linked image gets the one `full` carries ([`readable`] makes it
-/// when the file is read). Nothing is decoded here.
+/// when the file is read). A linked image's preview keeps the file's clipping path
+/// ([`fileio::preview_with_clip`]), a preview kept from a document saved without it included.
+/// Nothing is decoded here.
 pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: bool) {
     let made = full.proxy.clone().filter(|_| linked);
     let blob = match d.images.get(key) {
         Some(b) if !b.is_proxy() => ImageBlob { proxy: b.proxy.clone().or(made), ..b.clone() },
         old => ImageBlob { proxy: old.and_then(|b| b.proxy.clone()).or(made), ..full },
     };
+    let blob = if linked { fileio::preview_with_clip(blob) } else { blob };
     d.images.insert(key.to_string(), blob);
 }
 
@@ -754,9 +929,10 @@ type FileClip = (PathData, FillRule);
 
 /// The clipping path the file of image content `blob` draws it through, in its pixel space, as it
 /// was kept when the file was read: a DCS file's ([`ImageBlob::separated_clip`]) or a PSD or PSB
-/// file's ([`fileio::image_clip`]).
+/// file's ([`fileio::image_clip`]). While `blob` is a saved preview, the path is the one it keeps
+/// ([`fileio::preview_with_clip`]).
 fn file_clip(blob: &ImageBlob) -> Option<FileClip> {
-    if let Some(path) = blob.separated_clip() {
+    if let Some(path) = blob.separated_clip().or_else(|| fileio::preview_dcs_clip(blob)) {
         return Some((path, FillRule::NonZero));
     }
     fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd))
@@ -810,7 +986,7 @@ fn clip_path_of(d: &Document, id: NodeId) -> Option<(&PathData, FillRule)> {
 /// Do `a` and `b` have the same subpaths, each closed or open alike, and the same anchors, each
 /// within a thousandth of a point?
 fn same_path(a: &PathData, b: &PathData) -> bool {
-    let near = |p: vectorcraft_geom::Point, q: vectorcraft_geom::Point| p.distance(q) < 1e-3;
+    let near = |p: craft_geom::Point, q: craft_geom::Point| p.distance(q) < 1e-3;
     a.anchor_count() == b.anchor_count()
         && a.subpaths.len() == b.subpaths.len()
         && a.subpaths.iter().zip(&b.subpaths).all(|(x, y)| x.closed == y.closed)
@@ -1316,10 +1492,10 @@ fn refill_distorted(
 /// of it, and one past it to the far side. `None` when a point maps to no finite page point.
 pub(super) fn warped(path: &PathData, map: &Homography) -> Option<PathData> {
     let [[a, b, c], [d, e, f], [g, h, i]] = map.0;
-    let apply = |p: vectorcraft_geom::Point| {
+    let apply = |p: craft_geom::Point| {
         let w = g * p.x + h * p.y + i;
         let w = if w.abs() < 1e-9 { 1e-9_f64.copysign(w) } else { w };
-        let q = vectorcraft_geom::Point::new((a * p.x + b * p.y + c) / w, (d * p.x + e * p.y + f) / w);
+        let q = craft_geom::Point::new((a * p.x + b * p.y + c) / w, (d * p.x + e * p.y + f) / w);
         q.is_finite().then_some(q)
     };
     let mut out = path.clone();
@@ -1967,6 +2143,36 @@ fn set_found_paths(d: &mut Document, base: LinkBase) {
     });
 }
 
+/// Sets each relative link path of `d`, a document read from `base`, whose file is not found to
+/// that path under `base`'s folder, so the link still looks for its file there once the art is
+/// placed into a document in another folder.
+pub(crate) fn anchor_missing_relative(d: &mut Document, base: LinkBase) {
+    if base.doc.is_none() {
+        return;
+    }
+    editing_brush_art(d, |d| {
+        let mut anchored: BTreeMap<String, String> = BTreeMap::new();
+        let mut look = |l: &LinkInfo| {
+            if Path::new(&l.path).is_relative()
+                && !anchored.contains_key(&l.path)
+                && locate(l, base).is_none()
+                && let Ok(path) = fileio::document_path(&l.path, base.doc)
+            {
+                anchored.insert(l.path.clone(), path);
+            }
+        };
+        d.visit_images(|_, im| im.link.iter().for_each(&mut look));
+        d.visit_placed(|_, p| look(&p.link));
+        if !anchored.is_empty() {
+            d.update_links(|l| {
+                if let Some(path) = anchored.get(&l.path) {
+                    l.path = path.clone();
+                }
+            });
+        }
+    });
+}
+
 /// `d`, a document saved at `doc_path`, as a reply to the caller asking now may show it: without
 /// read roots in force, `d` itself; with them, a copy in which each link [`path_shown`] does not
 /// allow names its file alone, without its relative path or the size and date kept of its file,
@@ -2102,6 +2308,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
             editing_brush_art(d, |d| reads.into_iter().try_for_each(|(g, read)| install_read(d, &g.ids, read, None, Some(&g))))
         })?;
     }
+    clear_markers(s, &updated)?;
     let mut out = json!({ "updated": updated, "missing": missing });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -2335,7 +2542,17 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         // Read before it is copied: a file that can't be shown isn't copied.
-        let img = if images.is_empty() { None } else { Some(linked_image(&bytes, Some(&path)).map_err(|e| bad(C, format!("{path}: {e}")))?) };
+        let img = if images.is_empty() {
+            None
+        } else {
+            Some(linked_image(&bytes, Some(&path)).map_err(|e| {
+                // A file in no image format; a damaged image keeps its own error.
+                if s.image_only.get().is_some() && !fileio::is_raster_image(&bytes) && !super::place::dcs::is_dcs(&bytes) {
+                    s.image_only.set(Some(false));
+                }
+                bad(C, format!("{path}: {e}"))
+            })?)
+        };
         // A copy beside the document would point at plate files it can't find there.
         if copy_to.is_some() && img.as_ref().is_some_and(|img| !img.blob.plate_files().is_empty()) {
             return Err(bad(C, format!("{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are")));
@@ -2384,6 +2601,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     not_found.sort();
     not_found.dedup();
+    clear_markers(s, &relinked)?;
     let mut out = json!({ "relinked": relinked, "notFound": not_found });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -2561,6 +2779,68 @@ pub(crate) fn statuses(st: &crate::DocState) -> BTreeMap<NodeId, (Status, Option
         out.extend(g.ids.iter().map(|id| (*id, (status, found.clone(), preview))));
     }
     out
+}
+
+/// Missing placed objects, using the same file resolution as the Links panel. Hidden ones are
+/// included: [`crate::DocState::marked_missing_links`] leaves out what is hidden when it is drawn, so
+/// artwork shown later is marked without another scan. Also used on the link watch worker, away
+/// from the UI thread.
+pub(crate) fn missing_markers(doc: &Document, base: LinkBase) -> Vec<NodeId> {
+    groups(doc, None).iter().filter(|g| !g.ids.is_empty() && missing(g, base)).flat_map(|g| g.ids.iter().copied()).collect()
+}
+
+fn show_missing_links(s: &mut Session, p: &Value) -> Result<Value> {
+    let st = s.doc_mut()?;
+    let on = super::switch_or(p, "on", !st.show_missing_links, "view.showMissingLinks")?;
+    // Never probes files here: a changed linked file is read in full to tell whether it still
+    // matches, which would hold up the caller (the desktop UI thread) on a large or slow file.
+    // Turning the overlay on leaves its markers unscanned; the link watch worker scans them
+    // at once ([`Session::missing_link_scan_due`]) and the canvas repaints from its result.
+    // `links.marked` stays the explicit, synchronous inspection. The web build has no worker
+    // and no files to read: its app marks them in place ([`Session::mark_missing_links_in_place`]).
+    if !on || !st.show_missing_links {
+        st.missing_link_markers = None;
+    }
+    st.show_missing_links = on;
+    Ok(json!({"on": on}))
+}
+
+fn marked(s: &mut Session, _: &Value) -> Result<Value> {
+    let st = s.doc_mut()?;
+    let ids = if st.show_missing_links { missing_markers(&st.doc, LinkBase::of(st)) } else { vec![] };
+    let images: Vec<Value> = ids
+        .iter()
+        .filter(|id| st.doc.is_visible(**id))
+        .filter_map(|id| {
+            let b = st.doc.node(*id)?.geometric_bounds()?;
+            Some(json!({"id": id.0, "bounds": [b.x0, b.y0, b.x1, b.y1]}))
+        })
+        .collect();
+    // The canvas draws the markers the link watch finds with the read roots the document was
+    // opened with ([`Session::start_link_scan`]). An answer found with other read roots stays the
+    // caller's, as is one found by a script command, whose file-read gate the link watch does
+    // not have.
+    let same_roots = !crate::file_access::in_script_command()
+        && match (crate::file_access::current(), &st.opened_by) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, b) || a.same_reads(b),
+            _ => false,
+        };
+    if same_roots {
+        st.missing_link_markers = Some((st.doc.clone(), ids));
+    }
+    Ok(json!({"on": st.show_missing_links, "images": images}))
+}
+
+/// Successful repair clears its decoration even when the file's metadata is unchanged.
+fn clear_markers(s: &mut Session, repaired: &[u64]) -> Result<()> {
+    if !repaired.is_empty()
+        && let Some((_, ids)) = &mut s.doc_mut()?.missing_link_markers
+    {
+        let repaired: std::collections::HashSet<_> = repaired.iter().copied().collect();
+        ids.retain(|id| !repaired.contains(&id.0));
+    }
+    Ok(())
 }
 
 /// The format of the file image `im` of `d` shows: its link's extension, else its pixels' type.
@@ -2904,6 +3184,22 @@ fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str) -> std::result::R
     if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext) }
 }
 
+/// `path` with `.ext` added when it has no extension: the file Unembed writes for a `path` given.
+fn with_unembed_extension(path: &str, ext: &str) -> String {
+    if fileio::extension(path).is_empty() { format!("{path}.{ext}") } else { path.to_string() }
+}
+
+/// The file `links.unembed {id, path}` writes embedded image `id` of the active document to: `path`
+/// with the extension of the format the image is stored in added when `path` has none. `None` when
+/// `id` is not an embedded image there.
+pub fn unembed_path(s: &Session, id: u64, path: &str) -> Option<String> {
+    let st = s.doc().ok()?;
+    let doc = with_brush_art(&st.doc);
+    let im = image_of(&doc, NodeId(id)).filter(|im| im.link.is_none())?;
+    let blob = st.doc.images.get(&im.key)?;
+    Some(with_unembed_extension(path, stored_extension(blob)))
+}
+
 fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.unembed";
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
@@ -2940,7 +3236,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
         let stem = Path::new(&name).file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
         return Ok(json!({ "name": format!("{stem}.{ext}"), "dataBase64": vectorcraft_format::base64_encode(&bytes) }));
     };
-    let path = absolute_path(&if fileio::extension(path).is_empty() { format!("{path}.{ext}") } else { path.to_string() });
+    let path = absolute_path(&with_unembed_extension(path, &ext));
     // Read before writing: pixels that can't be read leave no file behind.
     let img = linked_image(&bytes, Some(&path))?;
     write_file(&path, &bytes)?;
@@ -3148,12 +3444,20 @@ fn scale_rotation(xf: Affine, (px, py): (f64, f64)) -> (Value, Value) {
 
 /// Link Info of placed document `id` (looked up in `doc`, the document of `st` as
 /// [`with_brush_art`] gives it).
-fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId) -> Result<Value> {
+fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId, metadata_only: bool) -> Result<Value> {
     let n = stored(doc, id).ok_or(crate::EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(pl) = &n.kind else { return Err(bad("links.info", format!("object {} is not a placed document", id.0))) };
+    let mut out = document_row(doc, pl);
+    if metadata_only {
+        out["id"] = json!(id.0);
+        out["fileName"] = json!(pl.link.name());
+        if let Some(page) = pl.link.page {
+            out["page"] = json!(page);
+        }
+        return Ok(out);
+    }
     let size = n.geometric_bounds().unwrap_or_default();
     let (scale, rotation) = scale_rotation(pl.xf, (1.0, 1.0));
-    let mut out = document_row(doc, pl);
     let fields = [
         ("id", json!(id.0)),
         ("name", json!(n.display_name())),
@@ -3174,12 +3478,19 @@ fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId) -> Result<Value
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.info";
+    let metadata_only = match p.get("metadataOnly") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(C, "`metadataOnly` must be true or false"))?,
+    };
     let id = {
         let st = s.doc()?;
         let doc = with_brush_art(&st.doc);
         let id = linked_param(st, &doc, p, C)?;
         if image_of(&doc, id).is_none() {
-            return placed_info(st, &doc, id);
+            return placed_info(st, &doc, id, metadata_only);
+        }
+        if metadata_only {
+            return Err(bad(C, "`metadataOnly` requires a placed document"));
         }
         id
     };
@@ -3230,7 +3541,7 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     let first = ids.first().and_then(|id| placement_of(&doc, *id)).unwrap_or_default();
     drop(doc);
     if preserve.is_none() && align.is_none() && clip.is_none() {
-        return Ok(json!({ "placement": placement_json(first) }));
+        return Ok(json!({ "ids": ids_json(&ids), "placement": placement_json(first) }));
     }
     let set = |o: &mut PlacementOptions| {
         o.preserve = preserve.unwrap_or(o.preserve);
@@ -3250,6 +3561,64 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     let mut shown = first;
     set(&mut shown);
     Ok(json!({ "ids": ids_json(&ids), "placement": placement_json(shown) }))
+}
+
+/// Test seam: hold the probe of one linked path until the test releases it, so a test can
+/// tell whether a command returned before the probe finished, and on which thread it ran.
+#[cfg(test)]
+pub(crate) mod probe_gate {
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::time::Duration;
+
+    /// A gated path: (open, entered on thread named, finished), and the condition signalling
+    /// each change.
+    #[derive(Default)]
+    pub struct Gate {
+        state: Mutex<(bool, Option<String>, bool)>,
+        changed: Condvar,
+    }
+
+    static GATES: Mutex<Vec<(String, Arc<Gate>)>> = Mutex::new(Vec::new());
+
+    impl Gate {
+        /// Gate probes of the link stored as `path` until [`Gate::open`].
+        pub fn close(path: &str) -> Arc<Gate> {
+            let g = Arc::new(Gate::default());
+            GATES.lock().unwrap_or_else(PoisonError::into_inner).push((path.to_string(), g.clone()));
+            g
+        }
+        pub fn open(&self) {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).0 = true;
+            self.changed.notify_all();
+        }
+        /// The name of the thread that entered the probe, waiting up to `limit` for one.
+        pub fn entered(&self, limit: Duration) -> Option<String> {
+            let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let (s, _) = self.changed.wait_timeout_while(s, limit, |s| s.1.is_none()).unwrap_or_else(PoisonError::into_inner);
+            s.1.clone()
+        }
+        pub fn finished(&self) -> bool {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).2
+        }
+    }
+
+    /// Called at the start of every probe: blocks while `path` is gated and closed (at most
+    /// ten seconds, so a regression fails the test instead of hanging it).
+    pub(super) fn hold(path: &str) {
+        let gate = GATES.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(p, _)| p == path).map(|(_, g)| g.clone());
+        let Some(g) = gate else { return };
+        let mut s = g.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.1 = Some(std::thread::current().name().unwrap_or("").to_string());
+        g.changed.notify_all();
+        let (mut s, _) = g.changed.wait_timeout_while(s, Duration::from_secs(10), |s| !s.0).unwrap_or_else(PoisonError::into_inner);
+        s.2 = true;
+        g.changed.notify_all();
+    }
+
+    /// Stop gating `path`.
+    pub fn remove(path: &str) {
+        GATES.lock().unwrap_or_else(PoisonError::into_inner).retain(|(p, _)| p != path);
+    }
 }
 
 #[cfg(test)]
@@ -3272,6 +3641,43 @@ mod tests {
         write(&path, &png(40, 20, [1, 2, 3]));
         let c = read();
         assert!(!Arc::ptr_eq(&a.blob.bytes, &c.blob.bytes));
+    }
+
+    /// Many objects of one file and content that each keep a relative path of their own make one
+    /// group, which lists every other relative path once, in the order the objects are stored.
+    #[test]
+    fn a_group_lists_each_other_relative_path_once_in_stored_order() {
+        let mut d = Document::new(612.0, 792.0);
+        let layer = d.default_layer();
+        let relatives: Vec<String> = (0..2_000).map(|i| format!("art/{}/pic.png", i % 1_000)).collect();
+        for r in &relatives {
+            let link = LinkInfo { relative: Some(r.clone()), ..LinkInfo::new("/art/pic.png") };
+            let im = ImageObject {
+                key: "pic".into(),
+                width: 1,
+                height: 1,
+                xf: Affine::IDENTITY,
+                link: Some(link),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let id = d.alloc_id();
+            d.insert(layer, 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        }
+        let groups = groups(&d, None);
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert_eq!(g.ids.len(), 2_000);
+        // Objects inserted at index 0 are stored last to first.
+        let first = g.link.relative.clone().unwrap();
+        let mut expected: Vec<String> = vec![];
+        for r in relatives.iter().rev() {
+            if *r != first && !expected.contains(r) {
+                expected.push(r.clone());
+            }
+        }
+        assert_eq!(expected.len(), 999);
+        assert_eq!(g.other_relatives, expected);
     }
 
     #[test]
@@ -3302,7 +3708,7 @@ mod tests {
     /// past the map's horizon, each mapped as a distort maps a path's point.
     #[test]
     fn points_past_the_horizon_are_mapped_as_a_distort_maps_them() {
-        use vectorcraft_geom::{Anchor, Point, SubPath};
+        use craft_geom::{Anchor, Point, SubPath};
         // w = 1 + x / 100: the horizon is the line x = -100.
         let map = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.01, 0.0, 1.0]]);
         let (at, handle, on) = (Point::new(0.0, 0.0), Point::new(-200.0, 0.0), Point::new(-100.0, 5.0));

@@ -1,18 +1,18 @@
 //! The Stroke panel: weight, cap, join, alignment, dashes, arrowheads, width profiles and brushes.
 //! With type selected it edits the characters' stroke (weight, cap, join, miter limit, dashes).
 
+use craft_geom::PathData;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
     ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, Node, NodeKind, SavedProfile, Scaling, StrokeAlign, StrokeLayer,
     Unit, WidthProfile,
 };
-use vectorcraft_geom::PathData;
 use vectorcraft_tools::builder::is_live_paint;
 
 use super::appearance::{ItemTarget, edit_items, item_target};
 use super::paint::{live_paint_parts_skipped, painted};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, ok, str_param};
+use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, index_opt, ok, str_param};
 use crate::DocState;
 use crate::inspect::{ALIGNS, CAPS, JOINS, StrokeMixed, node_stroke, scale_layer};
 
@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             ["Window", "Stroke"],
             None,
-            "{weight?: pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?, align?: center|inside|outside, dash?: [d,g,…]|null (a 0 dash with a round or projecting cap draws dots or squares; a new pattern keeps the current offset and alignment), dashOffset? (exact dashes only), alignDashes?: bool (true: dashes fitted to corners and path ends, every run between them holding whole periods with a dash centred on each corner and end; false, the default for a new pattern: exact lengths), startArrow?, endArrow?: Arrow|NotchedArrow|ArrowOpen|LineArrow|Barbed|Concave|DoubleArrow|HalfArrowLeft|HalfArrowRight|Chevron|Feather|Swallowtail|Triangle|TriangleOpen|TriangleReverse|TriangleBar|Kite|Leaf|Drop|Circle|CircleOpen|HalfCircle|Oval|Target|Square|SquareOpen|Tag|TagOpen|Diamond|DiamondOpen|Hexagon|HexagonOpen|Star|Cross|Plus|Bar|DoubleBar|DotOnBar|Slash|DoubleSlash|Bracket|Fork|null|{custom: name} (a custom arrowhead of the arrowheads file, stroke.arrowheads.list)|{Custom: {name, path, stop?}} (a custom head with its art, as document.inspect reports one; stop: where the stroke ends under the head, in head units back from the tip, 0..64 (otherwise, or without one, halfway along the head); refused when the path fills no area, parts thinner than a millionth of a head unit counting as none, or has more than 4096 anchors, more than 4096 subpaths or a point more than 64 head units from the tip) (HalfArrowLeft/Right: one barb, left or right of the direction the head points), arrowAlign?: \"extend\" (tip past the end point, default)|\"tip\" (tip on the end point; the stroke is shortened), profile?: \"uniform\"|\"lens\"|\"taperStart\"|\"taperEnd\"|\"pinch\"|\"teardrop\"|\"wave\"|a saved profile's name (stroke.widthProfile.list), widthPoints?, gradientMode? (as document.inspect reports them in strokeOptions, so those read back unchanged; ignored here: a custom profile is set with the Width tool, gradientMode with paint.editGradient), item?: stroke item index|null (omitted: the Appearance panel's active item if it is a stroke, else the top stroke, created when missing), ids?|id?, defaultsOnly?: bool, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} Without a stroke item, type takes weight, cap, join, miterLimit, align (around its glyph outlines; the type stays live) and the dash options as its characters' stroke (every run; text.setRangeStyle `strokeOptions` styles a range), and images and symbol instances (also in groups) are left alone; a Live Paint group takes them on its edges only. With nothing selected (and no ids) they set up the next object drawn (appearance.newArt; weight always does). On a path directly in a graph series, the graph also stores a weight it changes on the topmost visible stroke (docs/mcp.md); on a graph label's stroke row, the graph stores the label's topmost visible fill and stroke rows for every label of its kind, and on its characters the stroke options they take; on a graph's axis line, tick mark or radar ring, the graph stores the paint, weight, opacity and blend mode of its topmost visible fill and stroke rows that the edit changes, and the weight it writes to the topmost visible stroke, for every line of its kind, and not its caps, joins, dashes, alignment or arrowheads. While the Live Paint Bucket is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given (refused with ids, id or item), only the stroke for new art changes (the bucket paints edges with its color and weight) → {objects: how many objects took the stroke options}",
+            "{weight?: pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?, align?: center|inside|outside, dash?: [d,g,…]|null (a 0 dash with a round or projecting cap draws dots or squares; a new pattern keeps the current offset and alignment), dashOffset? (exact dashes only), alignDashes?: bool (true: dashes fitted to corners and path ends, every run between them holding whole periods with a dash centred on each corner and end; false, the default for a new pattern: exact lengths), startArrow?, endArrow?: Arrow|NotchedArrow|ArrowOpen|LineArrow|Barbed|Concave|DoubleArrow|HalfArrowLeft|HalfArrowRight|Chevron|Feather|Swallowtail|Triangle|TriangleOpen|TriangleReverse|TriangleBar|Kite|Leaf|Drop|Circle|CircleOpen|HalfCircle|Oval|Target|Square|SquareOpen|Tag|TagOpen|Diamond|DiamondOpen|Hexagon|HexagonOpen|Star|Cross|Plus|Bar|DoubleBar|DotOnBar|Slash|DoubleSlash|Bracket|Fork|null|{custom: name} (a custom arrowhead of the arrowheads file, stroke.arrowheads.list)|{Custom: {name, path, stop?}} (a custom head with its art, as document.inspect reports one; stop: where the stroke ends under the head, in head units back from the tip, 0..64 (otherwise, or without one, halfway along the head); refused when the path fills no area, parts thinner than a millionth of a head unit counting as none, or has more than 4096 anchors, more than 4096 subpaths or a point more than 64 head units from the tip) (HalfArrowLeft/Right: one barb, left or right of the direction the head points), arrowAlign?: \"extend\" (tip past the end point, default)|\"tip\" (tip on the end point; the stroke is shortened), profile?: \"uniform\"|\"lens\"|\"taperStart\"|\"taperEnd\"|\"pinch\"|\"teardrop\"|\"wave\"|a saved profile's name (stroke.widthProfile.list), widthPoints?, gradientMode? (as document.inspect reports them in strokeOptions, so those read back unchanged; ignored here: a custom profile is set with the Width tool, gradientMode with paint.editGradient), item?: stroke item index|null (omitted: the Appearance panel's active item if it is a stroke, else the top stroke, created when missing), ids?|id?, objectOnly?: bool (requires ids or id; keeps new-art paint, the active proxy and remembered colors), defaultsOnly?: bool, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} Without a stroke item, type takes weight, cap, join, miterLimit, align (around its glyph outlines; the type stays live) and the dash options as its characters' stroke (every run; text.setRangeStyle `strokeOptions` styles a range), and images and symbol instances (also in groups) are left alone; a Live Paint group takes them on its edges only. With nothing selected (and no ids) they set up the next object drawn (appearance.newArt; weight always does). On a path directly in a graph series, the graph also stores a weight it changes on the topmost visible stroke (docs/mcp.md); on a graph label's stroke row, the graph stores the label's topmost visible fill and stroke rows for every label of its kind, and on its characters the stroke options they take; on a graph's axis line, tick mark or radar ring, the graph stores the paint, weight, opacity and blend mode of its topmost visible fill and stroke rows that the edit changes, and the weight it writes to the topmost visible stroke, for every line of its kind, and not its caps, joins, dashes, alignment or arrowheads. While the Live Paint Bucket is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given (refused with ids, id or item), only the stroke for new art changes (the bucket paints edges with its color and weight) → {objects: how many objects took the stroke options}",
             has_doc,
             stroke_set
         ),
@@ -73,13 +73,31 @@ pub fn specs() -> Vec<CommandSpec> {
             profile_delete
         ),
         cmd!(
+            "stroke.widthProfile.rename",
+            "Rename Profile",
+            [],
+            None,
+            "{name: a saved profile's name, to: its new name (trimmed; unique, not a built-in's, and not its current name; a change of case alone is allowed)} rename a saved profile in its place in the Profile list (kept with the preferences, no undo step); built-in profiles can't be renamed, and strokes keep their widths → {name}",
+            has_saved_profiles,
+            profile_rename
+        ),
+        cmd!(
             "stroke.widthProfile.reset",
             "Reset Profiles",
             [],
             None,
-            "{} remove every saved profile, leaving the built-ins → {removed: count}",
-            has_saved_profiles,
+            "{} remove every saved profile, leaving the built-ins in their first order → {removed: count}",
+            can_reset_profiles,
             profile_reset
+        ),
+        cmd!(
+            "stroke.widthProfile.move",
+            "Move Width Profile",
+            [],
+            None,
+            "{name: a profile's id or label (stroke.widthProfile.list; not Uniform, which stays first), to: its new place among the profiles after Uniform (0 = right after Uniform)} reorder the Profile list (kept with the preferences) → {order: the ids after Uniform}",
+            always,
+            profile_move
         ),
         cmd!(
             query "stroke.widthProfile.list",
@@ -288,7 +306,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
                 // The region the outline fills (non-zero rule), down to slivers a millionth of a
                 // head unit thin. Measured only once `fits` has bounded the anchors.
                 let fills = |p: &PathData| {
-                    let area = vectorcraft_pathops::unite_all_with(&[(p, vectorcraft_geom::FillRule::NonZero)], 1e-6);
+                    let area = craft_pathops::unite_all_with(&[(p, craft_geom::FillRule::NonZero)], 1e-6);
                     area.subpaths.iter().map(|sp| sp.area().abs()).sum::<f64>() > 1e-12
                 };
                 if !CustomArrowhead::fits(&path) || !fills(&path) {
@@ -710,12 +728,23 @@ impl ProfileEntry<'_> {
 }
 
 impl Session {
-    /// The Profile list: the built-in profiles, then the saved ones.
+    /// The Profile list: Uniform, then the other built-in profiles and the saved ones in
+    /// [`Prefs::width_profile_order`](crate::Prefs::width_profile_order) (by default the built-ins, then the saved
+    /// ones). A profile the order doesn't name follows the ones it does, in the default order.
     pub fn profile_entries(&self) -> impl Iterator<Item = ProfileEntry<'_>> {
-        let built_in = WidthProfile::PRESETS.iter().map(|p| ProfileEntry { id: p.id, label: p.label, points: p.points, built_in: true });
-        let saved =
-            self.prefs.width_profiles.iter().map(|p| ProfileEntry { id: &p.name, label: &p.name, points: &p.profile.points, built_in: false });
-        built_in.chain(saved)
+        let uniform = std::iter::once(WidthProfile::PRESETS[0]).map(|p| ProfileEntry { id: p.id, label: p.label, points: p.points, built_in: true });
+        let mut rest: Vec<ProfileEntry<'_>> = WidthProfile::PRESETS[1..]
+            .iter()
+            .map(|p| ProfileEntry { id: p.id, label: p.label, points: p.points, built_in: true })
+            .chain(self.prefs.width_profiles.iter().map(|p| ProfileEntry { id: &p.name, label: &p.name, points: &p.profile.points, built_in: false }))
+            .collect();
+        let order = &self.prefs.width_profile_order;
+        if !order.is_empty() {
+            let place: std::collections::HashMap<&str, usize> = order.iter().enumerate().rev().map(|(at, id)| (id.as_str(), at)).collect();
+            // A stable sort keeps the default order among the profiles the order doesn't name.
+            rest.sort_by_key(|e| place.get(e.id).copied().unwrap_or(usize::MAX));
+        }
+        uniform.chain(rest)
     }
 
     /// The Profile list row showing `p` (`None`: the plain stroke), if it is listed.
@@ -737,7 +766,7 @@ impl Session {
 
     /// Does a listed profile have `name` as its id or label (ignoring case)?
     fn profile_name_taken(&self, name: &str) -> bool {
-        self.profile_entries().any(|e| e.id.eq_ignore_ascii_case(name) || e.label.eq_ignore_ascii_case(name))
+        self.profile_entries().any(|e| same_profile_name(e.id, name) || same_profile_name(e.label, name))
     }
 
     /// The variable width Add to Profiles saves: the shown stroke's profile, when it isn't listed.
@@ -750,6 +779,11 @@ impl Session {
     }
 }
 
+/// Are `a` and `b` the same profile name apart from the case of their letters, non-ASCII letters included?
+fn same_profile_name(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+}
+
 fn can_add_profile(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     s.profile_to_add().map(|_| ())
@@ -757,6 +791,21 @@ fn can_add_profile(s: &Session) -> std::result::Result<(), String> {
 
 fn has_saved_profiles(s: &Session) -> std::result::Result<(), String> {
     if s.prefs.width_profiles.is_empty() { Err("no saved profiles".into()) } else { Ok(()) }
+}
+
+fn can_reset_profiles(s: &Session) -> std::result::Result<(), String> {
+    if s.prefs.width_profiles.is_empty() && s.prefs.width_profile_order.is_empty() {
+        Err("no saved profiles, and the list is in its first order".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Keeps `order` (the ids after Uniform) as the Profile list's order, storing none when it is the default one.
+fn set_profile_order(s: &mut Session, order: Vec<String>) {
+    let default: Vec<&str> = WidthProfile::PRESETS[1..].iter().map(|p| p.id).chain(s.prefs.width_profiles.iter().map(|p| p.name.as_str())).collect();
+    let is_default = order.len() == default.len() && order.iter().zip(&default).all(|(a, b)| a == b);
+    s.prefs.width_profile_order = if is_default { vec![] } else { order };
 }
 
 fn profile_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -787,12 +836,79 @@ fn profile_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
     s.prefs.width_profiles.remove(i);
+    // A profile saved later under the same name goes to the end of the list, not to this one's place.
+    if !s.prefs.width_profile_order.is_empty() {
+        // The whole list as it now shows, so an order that matches the default is no longer stored.
+        let order = s.profile_entries().skip(1).map(|e| e.id.to_string()).collect();
+        set_profile_order(s, order);
+    }
     Ok(json!({ "deleted": name }))
+}
+
+fn profile_rename(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.widthProfile.rename";
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?;
+    let to = str_param(p, "to").map(str::trim).ok_or_else(|| bad(C, "missing `to`"))?;
+    if WidthProfile::PRESETS.iter().any(|b| same_profile_name(b.id, name) || same_profile_name(b.label, name)) {
+        return Err(bad(C, format!("{name} is built in and can't be renamed")));
+    }
+    let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
+    if to.is_empty() {
+        return Err(bad(C, "the name is empty"));
+    }
+    if to == name {
+        return Err(bad(C, format!("{name} already has that name")));
+    }
+    // Every listed profile but the renamed one counts, so a change of case alone is allowed unless another profile
+    // (one saved before names were compared without case) already has the name in some case.
+    let taken = WidthProfile::PRESETS.iter().any(|b| same_profile_name(b.id, to) || same_profile_name(b.label, to))
+        || s.prefs.width_profiles.iter().enumerate().any(|(j, sp)| j != i && same_profile_name(&sp.name, to));
+    if taken {
+        return Err(bad(C, format!("a profile is already called {to}")));
+    }
+    s.prefs.width_profiles[i].name = to.to_string();
+    // The order names saved profiles by name, so the renamed one keeps its place under its new name.
+    let order = &mut s.prefs.width_profile_order;
+    order.retain(|id| id != to);
+    for id in order.iter_mut().filter(|id| *id == name) {
+        *id = to.to_string();
+    }
+    Ok(json!({ "name": to }))
 }
 
 fn profile_reset(s: &mut Session, _: &Value) -> Result<Value> {
     let removed = std::mem::take(&mut s.prefs.width_profiles).len();
+    s.prefs.width_profile_order.clear();
     Ok(json!({ "removed": removed }))
+}
+
+fn profile_move(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.widthProfile.move";
+    let name = match p.get("name") {
+        None | Some(Value::Null) => return Err(bad(C, "missing `name`")),
+        Some(v) => v.as_str().ok_or_else(|| bad(C, "`name` must be a profile's id or label"))?,
+    };
+    let to = index_opt(p, "to", C)?.ok_or_else(|| bad(C, "missing `to`"))?;
+    let mut entries = s.profile_entries();
+    let uniform = entries.next().map(|e| (e.id, e.label));
+    if uniform.is_some_and(|(id, label)| id == name || label == name) {
+        return Err(bad(C, "Uniform stays first in the Profile list"));
+    }
+    let mut order: Vec<String> = entries.map(|e| e.id.to_string()).collect();
+    let from = s
+        .profile_entries()
+        .skip(1)
+        .position(|e| e.id == name || e.label == name)
+        .ok_or_else(|| bad(C, format!("no width profile called {name} (see stroke.widthProfile.list)")))?;
+    if to >= order.len() {
+        return Err(bad(C, format!("`to` must be less than {}, the number of profiles after Uniform", order.len())));
+    }
+    if from != to {
+        let id = order.remove(from);
+        order.insert(to, id);
+        set_profile_order(s, order.clone());
+    }
+    Ok(json!({ "order": order }))
 }
 
 fn profile_list(s: &mut Session, _: &Value) -> Result<Value> {

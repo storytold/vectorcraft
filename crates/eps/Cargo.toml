@@ -16,12 +16,12 @@ work-count = []
 [dependencies]
 craft-eps = { workspace = true }
 craft-ps = { workspace = true }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }
 # The editing data for other apps writes clipped art cut to its clipping path.
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vectorcraft-text = { workspace = true }
 # The glyph outlines of Type 42 fonts a composite font shows.

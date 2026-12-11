@@ -36,7 +36,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{EnvelopeKind, NodeKind};
 
 use super::form::{fields_of, json_of};
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use super::warp_effect::{percent_param, row_label, static_style, style_entries, style_param};
 use crate::VectorcraftApp;
@@ -195,9 +195,12 @@ fn open_dialog(app: &mut VectorcraftApp, kind: &'static str, values: Map<String,
         }
     }
     let fields = fields_of(&params(kind, &DialogFields::new()), &values);
+    let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::command(&ctx, kind, fields, move |fields| {
         let reset = fields.bool("reset").unwrap_or(false);
-        ParamDialog::command(kind, heading(kind, reset), params(kind, fields)).previews(kind != OPTIONS || envelope).values(Bind::bound(fields))
+        ParamDialog::command(kind, heading(kind, reset), params(kind, fields))
+            .previews_on(kind != OPTIONS || envelope, canvas)
+            .values(Bind::bound(fields))
     });
     let generation = OPENED.fetch_add(1, Ordering::Relaxed);
     let cancel = Box::new(move |app: &mut VectorcraftApp| {

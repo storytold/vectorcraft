@@ -2,20 +2,20 @@
 //! Everything drawn on or over the document is a seam of its own module; this file builds the
 //! canvas, runs the seams in order and copies the view back to the document's `View`.
 
-use craft::behavior::{CanvasView, PressPhase};
+use craft::behavior::{CanvasView, PressPhase, ZoomScheme};
 use craft::keymap::Mods;
 use craft::ui::canvas::{
-    Canvas, CanvasScrollbars, CanvasSpace, ContextSource, RotateView, ToolHostResponse, ToolPass, ViewCommands, ViewRequest, ViewTarget,
-    canvas_space, tool_pass,
+    Canvas, CanvasScrollbars, CanvasSpace, ContextSource, RotateView, ShownBars, ToolHostResponse, ToolPass, ViewCommands, ViewRequest, ViewTarget,
+    canvas_space, tool_pass, with_canvas_space,
 };
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::primitives::PaintSlot;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus::NudgeMods;
 use craft::ui::style::StyleCx;
+use craft_geom::{Rect, Size};
 use egui::Ui;
 use serde_json::json;
-use vectorcraft_geom::{Rect, Size};
 
 use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
@@ -36,7 +36,9 @@ pub(crate) mod marks;
 mod outline;
 mod overlays;
 pub(crate) mod panes;
+pub(crate) mod plugin_overlays;
 mod quick_pen_bar;
+mod quick_pen_wheel;
 mod raster;
 pub(crate) mod rulers;
 pub(crate) mod selection;
@@ -45,17 +47,20 @@ pub(crate) mod task_bar;
 mod tool_adapter;
 mod widgets;
 
+pub(crate) use artboards::shows_transparency_grid;
 pub use cursor::{HOVER_STILL_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
 use home::home;
 pub use panes::{Layout as TileLayout, Panes};
 pub(crate) use panes::{consolidate, pane, tile, tiled_area};
-pub(crate) use raster::{KeptFrame, color_image, color_image_owned, render_job};
+pub(crate) use raster::{IsolationFrame, KeptFrame, color_image_owned, render_job};
+#[cfg(test)]
+pub(crate) use raster::{TEST_STACK_BUDGET, assert_handed_over, clear_handed_over};
 pub(crate) use rulers::{general_lengths, stroke_lengths};
 pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
+pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, in_gesture, pose_on_page, tool_enter};
 pub use tool_adapter::{apply_requests, dispatch, mods};
-pub(crate) use tool_adapter::{busy_tool, in_gesture, pose_on_page, tool_enter};
 
 /// Which body a document's canvas runs: the current window's interactive one, or a display-only
 /// pane of a tiled or floating window.
@@ -143,6 +148,10 @@ struct Body {
     context_key: bool,
     /// A view a compass or scroll bar edit made this pass.
     edited: Option<CanvasView>,
+    /// The Quick Pen tool took this pass's wheel for its arc size ([`quick_pen_wheel::arc_size`]).
+    arc_view: Option<CanvasView>,
+    /// What this pass's pan by whole device pixels left ([`pan_on_device_pixels`]).
+    pan: Option<PanRest>,
 }
 
 /// Window `win`'s document in the framework canvas, filling the rest of `ui`. True when the canvas
@@ -151,7 +160,6 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     let area = ui.available_rect_before_wrap();
     let presenting = app.ui.screen_mode == 3;
     let scaling = app.ui_scaling();
-    let target = view_target(app, win);
     // A measuring run applies no view request: the view, its request and its fit wait for the pass
     // that shows the canvas.
     let measuring = craft::ui::runtime::measure::active(ui.ctx());
@@ -166,6 +174,7 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     }
     let ppp = ui.ctx().pixels_per_point();
     let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ui.ctx().zoom_factor());
+    let target = view_target(app, win, &scheme);
     let Some(view) = doc_windows::view_mut(app, win) else { return false };
     let refit = refits(view);
     let (request, moved) = if measuring {
@@ -181,6 +190,8 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     if refit && queued.is_empty() {
         queued.push(ViewRequest::Place(ViewCommands::FitArtboard));
     }
+    // A view the app asks for this pass (a fit, a zoom command) keeps its exact center.
+    let requested = !queued.is_empty();
     let mut cv = view.canvas(scaling, area);
     let given = cv;
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
@@ -208,6 +219,7 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     // cursors the tools are told about.
     let precise = app.precise_cursors() != host_caps_lock;
     let prefs = &app.session.prefs;
+    let before_wheel = cv;
     let mut canvas = Canvas::new("Document")
         .id(canvas_id(win))
         .view(Bind::bound(&mut cv))
@@ -229,8 +241,48 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     };
     let mut body = Body::default();
     let shown = canvas.show(ui, |ui, env| {
-        if let Some(space) = canvas_space(&env.env) {
-            body = show_body(app, ui, &space, tool_pass(&env.env).as_ref(), win, kind);
+        if let Some(mut space) = canvas_space(&env.env) {
+            let mut pass = tool_pass(&env.env);
+            let bar_paint = PaintSlot::reserve(ui.painter());
+            let mut arc_view = space.target();
+            if space.wheel().is_some_and(|w| !w.claimed && quick_pen_wheel::control_turn(app, &w)) {
+                arc_view.zoom = before_wheel.zoom;
+                arc_view.center = before_wheel.center;
+                arc_view.rotation = before_wheel.rotation;
+                for request in &queued {
+                    request.command().apply(&mut arc_view, &target, Some(&layers), ppp, &scheme);
+                }
+            }
+            let arc_turn = if kind == BodyKind::Live && app.ui.screen_mode < 3 {
+                let mut bar_space = space;
+                if space.wheel().is_some_and(|w| w.claimed || quick_pen_wheel::control_turn(app, &w)) {
+                    bar_space.set_view(arc_view);
+                }
+                let bar = with_canvas_space(ui, bar_space, |ui| quick_pen_bar::quick_pen_bar(app, ui, &bar_space));
+                quick_pen_wheel::arc_size(app, ui.ctx(), &space, bar)
+            } else {
+                false
+            };
+            let bar_shapes = bar_paint.take_after(ui.ctx());
+            // The framework settles wheel navigation before the body. A claimed share uses the
+            // saved view for the controls, painting and tool host, including its first pass.
+            if arc_turn {
+                space.set_view(arc_view);
+                if let Some(pass) = pass.as_mut() {
+                    pass.space = Some(space);
+                    pass.view = Some(arc_view);
+                }
+            }
+            // The canvas's own pans (the wheel, a middle-button drag, keys) move the view by a step from where it was.
+            let pan = (!measuring).then(|| {
+                let rest = doc_windows::view(app, win)
+                    .filter(|_| !requested)
+                    .and_then(|v| v.pan_rest.filter(|rest| rest.kept == Some((v.center, v.zoom, v.rotation))));
+                pan_on_device_pixels(rest, ui.ctx().input(|i| i.max_texture_side), &mut space, pass.as_mut())
+            });
+            body = with_canvas_space(ui, space, |ui| show_body(app, ui, &space, pass.as_ref(), win, kind, bar_shapes));
+            body.arc_view = arc_turn.then_some(arc_view);
+            body.pan = pan;
         }
     });
     let output = shown.output;
@@ -243,18 +295,26 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
         rulers::apply(app, ui, out);
     }
     let pressed = matches!(output.press.phase, PressPhase::Down { .. });
-    let Body { reply, context_at, context_key, edited } = body;
+    let Body { reply, context_at, context_key, edited, arc_view, pan } = body;
     let request = reply
         .as_ref()
         .and_then(|r| r.context.as_ref())
         .map(|c| context_menu::Request { at: c.at, key: c.source == ContextSource::Key })
         .or(context_at.map(|at| context_menu::Request { at, key: context_key }));
     let jumped = edited.is_some();
-    // Presentation Mode keeps its view through a drag of the middle button, which the canvas pans on its own.
+    // Presentation Mode keeps its view through a drag of the middle button, which the canvas pans on its own, and a
+    // wheel turn the Quick Pen tool takes for its arc size leaves other view requests in place.
+    let keeps_given = presenting && ui.input(|i| i.pointer.middle_down());
+    let pan = pan.filter(|_| !keeps_given);
     let view_now =
-        if presenting && ui.input(|i| i.pointer.middle_down()) { given } else { edited.or(reply.and_then(|r| r.view)).or(output.view).unwrap_or(cv) };
+        if keeps_given { given } else { edited.or(reply.and_then(|r| r.view)).or(arc_view).or(pan.map(|p| p.view)).or(output.view).unwrap_or(cv) };
+    // Pointer drags of the Hand, compass and scroll bars request absolute views without carrying a rounding remainder.
+    let absolute_drag = (edited.is_some() || app.session.tool_id() == "hand" || tool_adapter::view_tool_held(app))
+        && ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let (view_now, pan) = settled_on_device_pixels(pan, view_now, !absolute_drag);
     if let Some(view) = doc_windows::view_mut(app, win) {
         view.set_canvas(&view_now, scaling);
+        view.pan_rest = pan.map(|rest| PanRest { kept: Some((view.center, view.zoom, view.rotation)), ..rest });
         // Fitted once, the view stays where it is moved.
         view.fitted |= refit;
         // An edit of the compass or a scroll bar reaches the next pass, which stops a running ease.
@@ -278,9 +338,111 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     pressed
 }
 
-/// The body of the canvas in order: controls that take presses first, the tool host, the selection's marks, the
-/// picture last.
-fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: Option<&ToolPass>, win: Win, kind: BodyKind) -> Body {
+/// What a canvas pan by whole device pixels ([`pan_step`]) left: the view the canvas settled on, the device pixels a
+/// point it was shown at, and the part of a device pixel along each screen axis the pan has not moved yet (at most half
+/// a pixel each way).
+///
+/// Temporary: storytold/craft-libs#5411 moves the canvas's pans and wheel steps by whole device pixels. Remove this,
+/// [`crate::state::View::pan_rest`] and their callers with the craft-libs pin bump that brings it in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PanRest {
+    view: CanvasView,
+    pixels_per_point: f32,
+    owed: (f64, f64),
+    /// The app's center, zoom and rotation after keeping the settled view.
+    kept: Option<(craft_geom::Point, f64, f64)>,
+}
+
+impl PanRest {
+    /// A rest of nothing after `view`, shown at `pixels_per_point`.
+    fn none(view: CanvasView, pixels_per_point: f32) -> Self {
+        Self { view, pixels_per_point, owed: (0.0, 0.0), kept: None }
+    }
+}
+
+/// `view`, when it differs from `from` only in its center: the view that moves the document from where `from` draws it
+/// by a whole number of device pixels at `pixels_per_point` along each screen axis, the number nearest to how far
+/// `view` moves it plus `owed` device pixels, with what is left of a pixel. Exactly half a pixel left stays owed. None
+/// when `view` differs from `from` in more than its center, or `pixels_per_point` or the views are not usable.
+pub(crate) fn pan_step(from: CanvasView, view: CanvasView, owed: (f64, f64), pixels_per_point: f32) -> Option<(CanvasView, (f64, f64))> {
+    let ppp = f64::from(pixels_per_point);
+    let mut moved = from;
+    moved.center = view.center;
+    if moved != view || !(ppp.is_finite() && ppp > 0.0 && view.zoom.is_finite() && view.zoom > 0.0) {
+        return None;
+    }
+    let (a, b) = (from.affine() * craft_geom::Point::ZERO, view.affine() * craft_geom::Point::ZERO);
+    let total = ((b.x - a.x) * ppp + owed.0, (b.y - a.y) * ppp + owed.1);
+    let nearest = |t: f64| t.signum() * (t.abs() - 0.5).ceil().max(0.0);
+    let whole = (nearest(total.0), nearest(total.1));
+    let shift = egui::vec2((a.x + whole.0 / ppp - b.x) as f32, (a.y + whole.1 / ppp - b.y) as f32);
+    if !(shift.x.is_finite() && shift.y.is_finite()) {
+        return None;
+    }
+    let mut shown = view;
+    if shift != egui::Vec2::ZERO {
+        shown.center = view.center - view.unmap_vec(shift);
+    }
+    (shown.center.x.is_finite() && shown.center.y.is_finite()).then_some((shown, (total.0 - whole.0, total.1 - whole.1)))
+}
+
+/// Moves the view the canvas settled on in this pass (`space`'s target) from `rest.view` by whole pixels of the art's
+/// frame ([`pan_step`], [`raster::frame_ppp`] with the display's largest texture side `max_side`), adding the part of a
+/// pixel `rest` owes, and gives the tool host the same view in `pass`. The render worker then moves the frame it kept
+/// ([`raster::render_job`]) instead of rendering the whole canvas for a pan by part of a pixel. Nothing is rounded while
+/// a zoom eases, when the app changed the view since `rest`, or when the app asks for a view this pass (`rest` is None).
+/// Returns the rest to keep.
+fn pan_on_device_pixels(rest: Option<PanRest>, max_side: usize, space: &mut CanvasSpace, pass: Option<&mut ToolPass>) -> PanRest {
+    let target = space.target();
+    // The pixels of the art's frame, which are fewer than the device's when the frame would be wider than `max_side`.
+    let ppp = raster::frame_ppp(target.rect.size(), space.pixels_per_point, max_side);
+    let step = rest.filter(|rest| !space.easing() && rest.pixels_per_point == ppp).and_then(|rest| {
+        let mut from = rest.view;
+        // Match zooms separated only by the UI scaling round trip.
+        if (from.zoom - target.zoom).abs() <= 1e-12 * from.zoom.abs().max(target.zoom.abs()) {
+            from.zoom = target.zoom;
+        }
+        pan_step(from, target, rest.owed, ppp)
+    });
+    let Some((view, owed)) = step else {
+        return PanRest::none(target, ppp);
+    };
+    if view != target {
+        space.set_view(view);
+        if let Some(pass) = pass {
+            pass.space = Some(*space);
+            pass.view = Some(view);
+        }
+    }
+    PanRest { view, pixels_per_point: ppp, owed, kept: None }
+}
+
+/// `view`, the view the app keeps after this pass, moved from the view of `rest` by whole device pixels when it differs
+/// from it in its center alone (a tool, a scroll bar or the compass panned it after [`pan_on_device_pixels`]), and the
+/// rest to keep. Without `carry` (an absolute drag) the rest neither adds nor keeps a part of a pixel.
+fn settled_on_device_pixels(rest: Option<PanRest>, view: CanvasView, carry: bool) -> (CanvasView, Option<PanRest>) {
+    let Some(rest) = rest else { return (view, None) };
+    if rest.view == view {
+        return (view, Some(PanRest { owed: if carry { rest.owed } else { (0.0, 0.0) }, ..rest }));
+    }
+    let ppp = rest.pixels_per_point;
+    match pan_step(rest.view, view, if carry { rest.owed } else { (0.0, 0.0) }, ppp) {
+        Some((view, owed)) => (view, Some(PanRest { view, owed: if carry { owed } else { (0.0, 0.0) }, ..rest })),
+        None => (view, Some(PanRest::none(view, ppp))),
+    }
+}
+
+/// The body of the canvas in order: controls that take presses first, the tool host, the selection's marks and the
+/// display-only widgets over it, the picture last.
+fn show_body(
+    app: &mut VectorcraftApp,
+    ui: &mut Ui,
+    space: &CanvasSpace,
+    pass: Option<&ToolPass>,
+    win: Win,
+    kind: BodyKind,
+    bar_shapes: Vec<egui::Shape>,
+) -> Body {
     let live = kind == BodyKind::Live;
     let presenting = app.ui.screen_mode == 3;
     let background = space.background();
@@ -299,11 +461,12 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
         crate::dialogs::simplify_slider::show(app, ui, &space.view);
     }
     guides::show(app, ui, space, win, kind);
-    widgets::show_hollow_corners(app, ui, space, kind);
-    // The selection's marks paint here, under the widgets and bars, and are drawn after the tool host has taken this
-    // frame's pointer event, from the document as the event leaves it.
+    // The hollow Live Corners, the selection's marks, and the bounding box, Live Corners and shape widgets paint here
+    // in that order, under the 3D handles and the bars. All of them are display only and are drawn after the tool host
+    // has taken this frame's pointer event, from the document as the event leaves it.
+    let hollow = PaintSlot::reserve(ui.painter());
     let marks = PaintSlot::reserve(ui.painter());
-    widgets::show(app, ui, space, win, kind);
+    let shown_widgets = PaintSlot::reserve(ui.painter());
     if !presenting && !revolve_editing(app) {
         crate::panels::three_d::handles::show(app, ui, space);
     }
@@ -318,7 +481,7 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
             let task_bar = (app.ui.task_bar && !revolve_editing(app) && !strip && !dragging).then(|| task_bar::task_bar(app, ui, space)).flatten();
-            quick_pen_bar::quick_pen_bar(app, ui, space);
+            PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
             contour_bar::contour_bar(app, ui, space);
             // After the task bar, which the row of character alternates keeps clear of.
             alternates_bar::alternates_bar(app, ui, space, task_bar);
@@ -339,12 +502,19 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
             crate::type_editing::show(app, ui);
         }
     }
-    let after = PaintSlot::reserve(ui.painter());
-    selection::show(app, ui, space, win, kind);
-    marks.extend(ui.ctx(), after.take_after(ui.ctx()));
+    paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
+    paint_into(ui, marks, |ui| selection::show(app, ui, space, win, kind));
+    paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
     raster::picture(app, ui, space, win, kind);
     out
+}
+
+/// Runs `draw` now and moves the shapes it paints on `ui`'s layer to `slot`, their place in the paint order.
+fn paint_into(ui: &mut Ui, slot: PaintSlot, draw: impl FnOnce(&mut Ui)) {
+    let after = PaintSlot::reserve(ui.painter());
+    draw(ui);
+    slot.extend(ui.ctx(), after.take_after(ui.ctx()));
 }
 
 /// The keys held now, as the engine's tools read them, with `space` set while Space is down.
@@ -410,7 +580,7 @@ fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui
     if app.ui.screen_mode >= 2 {
         return rect;
     }
-    CanvasScrollbars::clear_of(ui, rect, false, false)
+    CanvasScrollbars::clear_of(ui, rect, false, ShownBars::Both)
 }
 
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view
@@ -428,12 +598,13 @@ fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Op
 
 /// The size of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
 /// the first when it has gone). The size is measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
-pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win) -> ViewTarget {
+/// Fit All in Window zooms up to the greatest zoom of `scheme`, as Fit Artboard does.
+pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomScheme) -> ViewTarget {
     let all = app.content_bounds_of(win.0);
     let (Some(st), Some(view)) = (app.session.documents().get(win.0), doc_windows::view(app, win)) else {
         return ViewTarget::new(Size::new(1.0, 1.0));
     };
-    let target = ViewTarget::new(document_size(all));
+    let target = ViewTarget::new(document_size(all)).fit_ceiling(scheme.max_device());
     match st.doc.artboards.get(view.artboard).or(st.doc.artboards.first()) {
         Some(a) => target.artboard(a.rect),
         None => target,

@@ -1,11 +1,11 @@
 //! The Quick Pen toolbar: it shows while the Quick Pen tool is active, its buttons set the tool's
 //! action and flip the last sharp-corner arc, it follows the drawing beside the path's last point,
-//! and its More options menu's commands hide it, pin it and reset its place.
+//! and its More Options menu's commands hide it, pin it and reset its place.
 
+use craft_geom::{Point, SubPath};
 use egui::{Event, PointerButton, Pos2, Rect, Vec2, vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::{Point, SubPath};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use super::taskbar::{Rig, on_canvas};
@@ -15,7 +15,7 @@ use crate::VectorcraftApp;
 const BAR: &str = "Quick Pen";
 
 /// The names of its members.
-const MEMBERS: [&str; 5] = ["Straight Line", "Continuous Arc", "Sharp Corner Arc", "Flip Arc", "More options"];
+const MEMBERS: [&str; 5] = ["Straight Line", "Continuous Arc", "Sharp Corner Arc", "Flip Arc", "More Options"];
 
 fn app() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -251,8 +251,8 @@ fn the_toolbar_goes_to_the_other_side_where_it_runs_off_the_canvas() {
 fn the_toolbar_stays_while_its_handle_drags_far() {
     let mut app = app();
     on_canvas(&mut app, |rig| {
-        assert!(bar(rig).is_some());
-        let grip = rig.target("Move bar").expect("the toolbar's handle");
+        let before = bar(rig).expect("the toolbar is shown");
+        let grip = rig.target("Move Toolbar").expect("the toolbar's handle");
         rig.fx.press(&grip);
         let from = grip.center();
         for k in 1..=6 {
@@ -260,12 +260,14 @@ fn the_toolbar_stays_while_its_handle_drags_far() {
             assert!(rig.fx.by_label(BAR).is_some(), "shown at step {k}");
         }
         rig.fx.release_at(from + vec2(-120.0, -180.0));
-        assert!(bar(rig).is_some());
+        let after = bar(rig).expect("the toolbar stays after the release");
+        assert_eq!(after.size(), before.size(), "the drag keeps the toolbar's size");
+        assert_ne!(after.min, before.min, "the drag moved the toolbar");
     });
 }
 
 /// The handle drags the toolbar, which keeps that offset as it follows the drawing, but not in its
-/// resting place with no path being drawn; pinned, it stays put; Reset bar position puts it back beside
+/// resting place with no path being drawn; pinned, it stays put; Reset Toolbar Position puts it back beside
 /// the drawing, unpinned.
 #[test]
 fn the_toolbar_drags_pins_and_resets() {
@@ -277,7 +279,7 @@ fn the_toolbar_drags_pins_and_resets() {
         click_doc(rig, 150.0, 100.0);
         let beside = from_end(rig, 150.0, 100.0);
         assert!(beside.x > 0.0 && beside.y > 0.0, "beside the end, below it: {beside:?}");
-        let grip = rig.target("Move bar").expect("the toolbar's handle");
+        let grip = rig.target("Move Toolbar").expect("the toolbar's handle");
         let by = vec2(30.0, 40.0);
         rig.fx.drag(&grip, by);
         rig.fx.settle();
@@ -311,5 +313,21 @@ fn the_toolbar_drags_pins_and_resets() {
         assert!(!rig.app().ui.quick_pen_bar_place.place.pinned);
         let reset = from_end(rig, 250.0, 200.0);
         assert!((reset - beside).length() < 1.5, "back beside the drawing: {beside:?} then {reset:?}");
+    });
+}
+
+/// The toolbar's More Options rows read as the commands they run, Hide Toolbar as Window › Quick Pen
+/// Toolbar's description names it, and Pin Toolbar Position pins the toolbar.
+#[test]
+fn more_options_rows_read_as_their_commands() {
+    let mut app = app();
+    on_canvas(&mut app, |rig| {
+        rig.click("More Options");
+        let pin = super::taskbar::command_title("window.quickPenToolbar.pin");
+        for row in ["Hide Toolbar", pin, super::taskbar::command_title("window.quickPenToolbar.reset")] {
+            assert!(rig.target(row).is_some(), "More Options lists {row}");
+        }
+        rig.click(pin);
+        assert!(rig.app().ui.quick_pen_bar_place.place.pinned, "Pin Toolbar Position pins the toolbar");
     });
 }

@@ -20,9 +20,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use craft_geom::{BezPath, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, PuppetPin, PuppetPins};
-use vectorcraft_geom::{BezPath, Point, Rect};
 
 use super::arap::{self, Mesh, MeshOptions, default_pins};
 use super::{BLUE, collect_points, warp_node_with};

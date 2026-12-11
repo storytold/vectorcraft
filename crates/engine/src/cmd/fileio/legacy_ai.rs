@@ -35,10 +35,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath};
 use serde_json::Value;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath};
 
 use super::super::{Affine, EngineError, NodeId, Result, bad};
 use super::{ArtboardPick, Encoded, Format};

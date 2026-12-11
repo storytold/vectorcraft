@@ -70,7 +70,7 @@ fn art_in_a_sublayer_is_selected_as_objects_not_the_sublayer() {
     let sel = s.doc().unwrap().selection.objects.clone();
     assert!(sel.contains(&a) && sel.contains(&g) && sel.contains(&c) && !sel.contains(&sub), "{sel:?}");
     // The Selection tool's click takes the object in the sublayer.
-    let h = vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, vectorcraft_geom::Point::new(10.0, 10.0), Default::default()).unwrap();
+    let h = vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(10.0, 10.0), Default::default()).unwrap();
     assert_eq!(h.top_object(None), a);
     // Deleting it works (layers were skipped by Clear before).
     run(&mut s, "select.set", json!({"ids": [a.0]}));
@@ -1018,6 +1018,31 @@ fn moves_are_validated() {
     assert!(s.execute("node.move", &json!({"id": layer.0, "parent": sub.0, "index": 0})).is_err());
     run(&mut s, "node.move", json!({"id": sub.0, "index": 5}));
     assert_eq!(parent(&s, sub), None);
+}
+
+/// `node.move` keeps a clip group's clipping path at its bottom: the path does not leave the group
+/// or move up in it, and a row moved to index 0 goes directly above it.
+#[test]
+fn node_move_keeps_a_clip_groups_clipping_path_at_the_bottom() {
+    let mut s = session();
+    let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 30.0), rect(&mut s, 60.0));
+    let layer = parent(&s, a).unwrap();
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0, c.0]}));
+    let g = id(&run(&mut s, "object.clippingMask.make", json!({})));
+    let before = children(&s, g);
+    let mask = before[0];
+    for p in [json!({"id": mask.0, "parent": layer.0, "index": 0}), json!({"id": mask.0, "parent": g.0, "index": 2})] {
+        let err = s.execute("node.move", &p).unwrap_err().to_string();
+        assert!(err.contains("clipping path stays at the bottom"), "{p}: {err}");
+        assert_eq!(children(&s, g), before, "{p}");
+    }
+    run(&mut s, "node.move", json!({"id": mask.0, "parent": g.0, "index": 0}));
+    assert_eq!(children(&s, g), before, "the clipping path stays where it is");
+    let d = rect(&mut s, 90.0);
+    run(&mut s, "node.move", json!({"id": d.0, "parent": g.0, "index": 0}));
+    assert_eq!(children(&s, g)[..2], [mask, d], "the row goes directly above the clipping path");
+    run(&mut s, "node.move", json!({"id": before[2].0, "parent": g.0, "index": 0}));
+    assert_eq!(children(&s, g)[..2], [mask, before[2]]);
 }
 
 /// The Layers panel's commands refuse a switch given as text or as another value that is not true

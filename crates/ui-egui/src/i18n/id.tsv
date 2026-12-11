@@ -64,6 +64,7 @@
 @msg	a drag or an undo group is open; finish it before running a script	seretan atau grup urungkan sedang terbuka; selesaikan sebelum menjalankan skrip
 @msg	the script left a document that cannot be kept	skrip meninggalkan dokumen yang tidak dapat dipertahankan
 @msg	the script is no longer in the Scripts folder	skrip tidak lagi berada di folder Skrip
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Skrip meminta untuk mematikan peringatan yang ditampilkan sebelum skrip yang dipilih dengan Berkas › Skrip › Skrip lain… dijalankan. Skrip yang dipilih kemudian akan berjalan tanpa peringatan itu. Matikan peringatan?
 @msg	the script's run is no longer available	proses skrip tidak lagi tersedia
 @msg	a failed command changed undo steps that could not be put back, so the script was stopped	perintah yang gagal mengubah langkah urungkan yang tidak dapat dikembalikan, sehingga skrip dihentikan
 @msg	a recovery copy could not be written, so the script was not run	salinan pemulihan tidak dapat ditulis, sehingga skrip tidak dijalankan
@@ -134,6 +135,8 @@
 @msg	{name}: `answers` has no answer left for this dialog	{name}: `answers` tidak memiliki jawaban tersisa untuk dialog ini
 @msg	`answers` must be a list of answers	`answers` harus berupa daftar jawaban
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` berisi lebih dari {MAX_ANSWERS} jawaban
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} peristiwa palet skrip sudah menunggu; yang ini tidak disimpan
+@msg	The list's items changed before the choice was taken	Item daftar berubah sebelum pilihan diterima
 @msg	`answers` is larger than 1 MiB	`answers` lebih besar dari 1 MiB
 @msg	must be an object with `kind` and `value`	harus berupa objek dengan `kind` dan `value`
 @msg	must have exactly `kind` and `value`	harus memiliki tepat `kind` dan `value`
@@ -1086,6 +1089,9 @@
 	As Multiple Assets	Sebagai beberapa aset
 	Plug-ins	Plug-in
 	No filter plug-ins installed	Tidak ada plug-in filter yang terinstal
+	No panel plug-ins installed	Tidak ada plug-in panel yang terinstal
+	This plug-in is no longer installed.	Plug-in ini tidak lagi terinstal.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	File lebih besar dari 4 MiB, batas terbesar yang diterima panel plug-in.
 	Install Plug-in…	Instal plug-in…
 	Open this setting's help page	Buka halaman bantuan pengaturan ini
 	Reload Plug-ins	Muat ulang plug-in
@@ -4670,6 +4676,8 @@ theme	Appearance	Tampilan
 	Install Plug-in	Pasang plug-in
 	List Plug-ins	Daftarkan plug-in
 	Plug-in Info	Info plug-in
+	Plug-in Panel	Panel plug-in
+	Plug-in Panel Event	Peristiwa panel plug-in
 	Remove Plug-in	Hapus plug-in
 	Run Plug-in	Jalankan plug-in
 	Smooth	Haluskan

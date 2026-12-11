@@ -2,9 +2,9 @@
 //! growth, overhang/squeeze, splitting over a line break, and the byte ranges following edits.
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Point, Rect, Shape};
 use vectorcraft_doc::{CharStyle, RubyAlign, RubyPosition, RubySpan, TextKind};
-use vectorcraft_geom::PathData;
 
 fn db() -> &'static FontDb {
     FontDb::global()
@@ -104,7 +104,7 @@ fn ruby_is_half_the_base_size_by_default_and_size_follows_the_span() {
     whole.ruby[0].size_percent = 100.0;
     let half = ruby_ink(&layout(db(), &half));
     let whole = ruby_ink(&layout(db(), &whole));
-    assert!(half.height() < whole.height() * 0.75, "{} vs {}", half.height(), whole.height());
+    assert!((half.height() / whole.height() - 0.5).abs() < 1e-6, "{} vs {}", half.height(), whole.height());
 }
 
 #[test]

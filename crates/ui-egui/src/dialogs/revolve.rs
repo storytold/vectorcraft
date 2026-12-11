@@ -14,7 +14,6 @@ use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, Sho
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamKind, ParamRows};
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::LengthUnits;
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
@@ -194,12 +193,11 @@ impl Rows<'_> {
         self.range(key, label, range, 1, UnitKind::Percent)
     }
 
-    /// A length in points, its unit shown as [`length_unit`](super::three_d_classic::length_unit) says.
+    /// A length in points, shown in the general unit as [`length_units`](super::three_d_classic::length_units) says.
     fn length(&self, key: &str, label: &'static str, range: (f64, f64)) -> Param {
-        // Stored in points; a pixel is a point, as the rulers count it.
-        let lengths = LengthUnits::new(UnitKind::Points, crate::canvas::rulers::unit_kind(self.unit), 72.0);
-        let shown = super::three_d_classic::length_unit(self.unit);
-        self.range(key, label, range, 1, shown).length(crate::fields::bare_points(lengths, self.bare_points))
+        let lengths = super::three_d_classic::length_units(self.unit, self.bare_points);
+        let row = Param::new(key, label, ParamKind::range(range.0, range.1, self.default_number(key), SliderScale::Linear)).resettable();
+        super::three_d_classic::as_length(row, lengths)
     }
 
     fn flag(&self, key: &str, label: &'static str) -> Param {
@@ -227,7 +225,13 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
     let mut out = vec![];
     match page {
         "object" => out.extend(object_rows(data, &rows, effect, place)),
-        "materials" => out.push(super::three_d_materials::row(Arc::new(RwLock::new(data.clone())))),
+        "materials" => {
+            if defaults.get(vectorcraft_effects::MATERIAL).is_some() {
+                out.push(Param::section(tl!("Properties")));
+                out.push(super::three_d_materials::properties_row());
+            }
+            out.push(super::three_d_materials::row(Arc::new(RwLock::new(data.clone()))));
+        }
         "lighting" if classic => out.extend(super::three_d_classic::surface_params(data, fields, effect)),
         "lighting" => out.extend(lighting_rows(data, fields, &rows, place, effect)),
         _ if effect == REVOLVE => out.extend(revolve_rows(&rows, effect, place)),
@@ -566,7 +570,7 @@ pub(crate) fn reset_all_button(effect: &str, fields: &DialogFields) -> Option<(S
         let tip =
             if effect == REVOLVE { tl!("Reset all Revolve settings to their defaults.") } else { tl!("Reset all 3D settings to their defaults.") };
         let enabled = differs_from(fields, &reset_defaults(effect));
-        (RESET_ALL.to_owned(), FooterButton::new(tl!("Reset all"), DialogRole::Other).enabled(enabled).tooltip(tip))
+        (RESET_ALL.to_owned(), FooterButton::new(tl!("Reset all"), DialogRole::Other).enabled(enabled).tooltip(tip).stays_open(true))
     })
 }
 

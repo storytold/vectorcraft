@@ -20,9 +20,11 @@ vectorcraft-render = { workspace = true }
 vectorcraft-svg = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-tools = { workspace = true }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-doc = { workspace = true }
-craft = { workspace = true, features = ["automation"] }
+# `automation-agents` and `control-agents`: plain `mcp` finds the open window through the ArtCraft
+# Launcher's switch and the connection file, with the shared live client and the agent folders.
+craft = { workspace = true, features = ["automation", "automation-agents", "control-agents"] }
 serde_json = { workspace = true }
 log = { workspace = true }
 
@@ -33,3 +35,7 @@ craft-image-codecs = { workspace = true }
 vectorcraft-testkit = { workspace = true }
 proptest = { workspace = true }
 socket2 = { workspace = true }
+
+# The files of other crates that this crate's tests compile, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/apischema/src/conformance.rs"]

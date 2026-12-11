@@ -111,7 +111,7 @@ impl super::Document {
             .into_iter()
             .map(|(r, c)| {
                 let look = super::Appearance::basic(vectorcraft_color::Paint::solid(c), vectorcraft_color::Paint::None, 0.0);
-                Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), look))
+                Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look))
             })
             .collect();
         *layer.children_mut()? = paths;
@@ -163,13 +163,13 @@ impl ArtboardSide {
     }
 
     /// How far a copy of `r` moves to sit on this side of it, [`ARTBOARD_GAP`] away (y down).
-    pub fn offset(self, r: Rect) -> vectorcraft_geom::Vec2 {
+    pub fn offset(self, r: Rect) -> craft_geom::Vec2 {
         let (w, h) = (r.width() + ARTBOARD_GAP, r.height() + ARTBOARD_GAP);
         match self {
-            Self::Left => vectorcraft_geom::Vec2::new(-w, 0.0),
-            Self::Right => vectorcraft_geom::Vec2::new(w, 0.0),
-            Self::Top => vectorcraft_geom::Vec2::new(0.0, -h),
-            Self::Bottom => vectorcraft_geom::Vec2::new(0.0, h),
+            Self::Left => craft_geom::Vec2::new(-w, 0.0),
+            Self::Right => craft_geom::Vec2::new(w, 0.0),
+            Self::Top => craft_geom::Vec2::new(0.0, -h),
+            Self::Bottom => craft_geom::Vec2::new(0.0, h),
         }
     }
 }

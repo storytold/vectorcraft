@@ -45,6 +45,19 @@ fn the_row_cuts_the_ratio_off_and_fails_aa_just_under_it() {
     assert!(shows(&p, "AA Fail") && shows(&p, "AAA Fail"));
 }
 
+/// A gray of 118.6/255 measures 4.5036:1 on white, but the canvas paints it as #777777 (4.478:1):
+/// the row shows the measured ratio and fails AA, as `color.contrast` rates it.
+#[test]
+fn the_row_fails_aa_for_a_color_that_passes_only_before_8_bit_rounding() {
+    let gray = 118.6 / 255.0;
+    let mut app = app("#000000");
+    app.run("paint.setFill", json!({"color": [gray, gray, gray]})).unwrap();
+    app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();
+    let p = Panel::new(app);
+    assert!(shows(&p, "4.50:1"));
+    assert!(shows(&p, "AA Fail") && shows(&p, "AAA Fail"));
+}
+
 #[test]
 fn the_contrast_for_menu_shows_the_categories_in_the_interface_language() {
     use vectorcraft_color::wcag::Category;
@@ -301,6 +314,32 @@ fn the_row_answers_as_color_contrast_does_inside_a_translucent_group() {
     assert!(shows(&p, &want), "the row shows {want}, not {given}");
 }
 
+/// The row measures the gradient stop a preview shows as selected, and measures again when a preview shows another
+/// stop without changing the document.
+#[test]
+fn the_row_measures_the_stop_a_preview_shows() {
+    let mut app = app("#000000");
+    let stops = json!([{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let mut p = Panel::new(app);
+    let ratio = |p: &Panel| {
+        let app = p.app();
+        app.ui.color_wheel_panel.ratio.as_ref().and_then(|(_, r)| r.as_ref()).and_then(|r| r["ratio"].as_f64())
+    };
+    p.app_mut().session.begin_interaction("Gradient").unwrap();
+    p.fx.idle(2);
+    assert!(ratio(&p).is_some_and(|r| (r - 21.0).abs() < 1e-3), "the black stop: {:?}", ratio(&p));
+    let black = wcag::ratio_text(21.0);
+    let white = wcag::ratio_text(1.0);
+    assert!(shows(&p, &black), "the row shows the black stop's ratio");
+    assert!(p.app_mut().session.preview_stop(Some(1)));
+    p.fx.idle(2);
+    assert!(ratio(&p).is_some_and(|r| (r - 1.0).abs() < 1e-3), "the white stop the preview shows: {:?}", ratio(&p));
+    assert!(shows(&p, &white), "the row shows the white stop's ratio");
+    assert!(!shows(&p, &black), "the row no longer shows the black stop's ratio");
+}
+
 /// Clicks the point of the selected gradient mesh at (`x`, `y`) with the Mesh tool, which picks it
 /// alone.
 fn pick_point(s: &mut Session, x: f64, y: f64) {
@@ -347,6 +386,8 @@ fn ui_color_wheel_sets_the_keys_given_and_refuses_bad_values() {
         (json!({"contrastFor": 3}), "`contrastFor` must be one of normalText, largeText, graphics"),
         (json!({"contrastBackground": "nope"}), "`contrastBackground` must be a color or null"),
         (json!({"contrast": false, "contrastBackground": 5}), "`contrastBackground` must be a color or null"),
+        (json!({"contrastBackground": {"model": "rgb", "r": 1e300, "g": 0, "b": 0}}), "`contrastBackground` must be a color or null"),
+        (json!({"contrastBackground": {"c": 0, "m": 0, "y": 0, "k": 1e300}}), "`contrastBackground` must be a color or null"),
     ] {
         assert_eq!(app.run("ui.colorWheel", p.clone()).unwrap_err(), e, "{p}");
     }

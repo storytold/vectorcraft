@@ -2,19 +2,126 @@
 
 use craft::ui::primitives::{AppIcons, icon_names};
 
-use crate::icon_data::{DC_ARROW_FILL, ICONS};
+use crate::icon_data::{DC_ARROW_FILL, ICONS, LUCIDE_ICONS};
 
 /// The fills of the Selection and Direct Selection arrows: black and white whatever the theme, as users
 /// know them, under an outline in the theme's colour.
 const FILLS: &[(&str, &[u8], [u8; 4])] = &[("dc-selection", DC_ARROW_FILL, [0, 0, 0, 255]), ("dc-direct", DC_ARROW_FILL, [255, 255, 255, 255])];
 
-/// The app's icons, for `register_app_icons`.
-pub static APP_ICONS: AppIcons = AppIcons::new("vectorcraft", Some(1.6), ICONS).with_fills(FILLS);
+/// The app's own icons, for `register_app_icons`. The stroke width is the documents' own, so the framework redraws
+/// their strokes at the width it draws the catalog's.
+pub static APP_ICONS: AppIcons = AppIcons::new("vectorcraft", Some(1.5), ICONS).with_fills(FILLS);
+
+/// The Lucide icons the catalog lacks, with Lucide's own stroke width.
+pub static LUCIDE_APP_ICONS: AppIcons = AppIcons::new("vectorcraft-lucide", Some(2.0), LUCIDE_ICONS);
+
+/// Registers both of the app's icon sets beside the framework's catalog.
+pub fn register() {
+    craft::ui::primitives::register_app_icons(&APP_ICONS);
+    craft::ui::primitives::register_app_icons(&LUCIDE_APP_ICONS);
+}
+
+/// The Classic tool icons whose names the framework's catalog also has: the app's own drawings, as 0.24 drew
+/// them, under names of their own (the catalog's icon of the same name would be drawn in their place).
+const CLASSIC: &[(&str, &[u8])] = &[
+    ("classic-brush", include_bytes!("../../../assets/icons/brush.svg")),
+    ("classic-eraser", include_bytes!("../../../assets/icons/eraser.svg")),
+    ("classic-hand", include_bytes!("../../../assets/icons/hand.svg")),
+    ("classic-lasso", include_bytes!("../../../assets/icons/lasso.svg")),
+    ("classic-pencil", include_bytes!("../../../assets/icons/pencil.svg")),
+    ("classic-ruler", include_bytes!("../../../assets/icons/ruler.svg")),
+    ("classic-scaling", include_bytes!("../../../assets/icons/scaling.svg")),
+    ("classic-scissors", include_bytes!("../../../assets/icons/scissors.svg")),
+    ("classic-spline", include_bytes!("../../../assets/icons/spline.svg")),
+    ("classic-square", include_bytes!("../../../assets/icons/square.svg")),
+    ("classic-star", include_bytes!("../../../assets/icons/star.svg")),
+];
+
+/// The Classic tool icons the app's set does not hold, for `register_app_icons`, with Lucide's own stroke width.
+pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(2.0), CLASSIC);
+
+/// The pictures the tools are shown with (Preferences › User Interface › Tool Icons, `uiToolIcons`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ToolIcons {
+    /// The tool icons of this version.
+    Current,
+    /// The tool icons of version 0.24.
+    #[default]
+    Classic,
+}
+
+impl ToolIcons {
+    /// The set `prefs` choose: Current for `current`, else Classic.
+    pub fn of(prefs: &vectorcraft_engine::Prefs) -> Self {
+        if prefs.ui_tool_icons == "current" { ToolIcons::Current } else { ToolIcons::Classic }
+    }
+
+    /// The icon this set shows for the tool-catalogue icon name `name`.
+    pub fn tool_icon(self, name: &str) -> &'static str {
+        match self {
+            ToolIcons::Current => tool_icon(name),
+            ToolIcons::Classic => classic_tool_icon(name).unwrap_or_else(|| tool_icon(name)),
+        }
+    }
+}
+
+/// The icon 0.24 showed for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s or the
+/// framework's catalog now draws it. `None` for a tool that shows the same icon in both sets, and for the tools added
+/// since 0.24 and the 3D Box tool, which had no icon of its own then.
+fn classic_tool_icon(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "tool-magic-wand" => "wand-sparkles",
+        "tool-lasso" | "tool-lasso-enclosing" => "classic-lasso",
+        "tool-curvature" => "classic-spline",
+        "tool-spiral" => "tornado",
+        "tool-rect" => "classic-square",
+        "tool-star" => "classic-star",
+        "tool-blob-brush" => "classic-brush",
+        "tool-shaper" => "shapes",
+        "tool-pencil" => "classic-pencil",
+        "tool-eraser" => "classic-eraser",
+        "tool-scissors" => "classic-scissors",
+        "tool-rotate" => "rotate-ccw",
+        "tool-scale" => "classic-scaling",
+        "tool-warp" => "waves",
+        "tool-perspective-select" => "dc-perspective",
+        "tool-eyedropper" => "pipette",
+        "tool-symbol-shifter"
+        | "tool-symbol-scruncher"
+        | "tool-symbol-sizer"
+        | "tool-symbol-spinner"
+        | "tool-symbol-stainer"
+        | "tool-symbol-screener"
+        | "tool-symbol-styler" => "dc-symbol-sprayer",
+        "tool-graph"
+        | "tool-graph-stacked-column"
+        | "tool-graph-bar"
+        | "tool-graph-stacked-bar"
+        | "tool-graph-line"
+        | "tool-graph-area"
+        | "tool-graph-scatter"
+        | "tool-graph-pie"
+        | "tool-graph-radar" => "chart-column",
+        "tool-artboard" => "frame",
+        "tool-slice" | "tool-slice-select" => "slice",
+        "tool-hand" => "classic-hand",
+        "tool-print-tiling" => "printer",
+        "tool-zoom" => "zoom-in",
+        // The Path Precision Tools add-on's tools.
+        "dc-measure-inspect" => "classic-ruler",
+        "dc-parametric-shape" => "hexagon",
+        "dc-corner-tool" => "dc-rounded-rect",
+        "dc-slide-anchor" => "dc-anchor",
+        "dc-shared-edge" => "dc-join",
+        _ => return None,
+    })
+}
 
 /// Map tool-catalogue icon names to the names of icons that resolve.
 pub fn tool_icon(name: &str) -> &'static str {
     match name {
         "tool-selection" => "dc-selection",
+        "tool-select-by-path" => "dc-select-by-path",
         "tool-direct" => "dc-direct",
         "tool-group-select" => "dc-group-select",
         "tool-magic-wand" => "wand_sparkles",
@@ -114,21 +221,62 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-print-tiling" => "dc-print-tiling",
         "tool-zoom" => "zoom_in",
         // A name that is already an icon maps to itself, as the `'static` name of the set that has it.
-        other => icon_names().iter().copied().chain(APP_ICONS.icons.iter().map(|(n, _)| *n)).find(|n| *n == other).unwrap_or("rect_dashed"),
+        other => icon_names()
+            .iter()
+            .copied()
+            .chain(APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons).map(|(n, _)| *n))
+            .find(|n| *n == other)
+            .unwrap_or("rect_dashed"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use craft::ui::primitives::{has_icon, register_app_icons};
+    use craft::ui::primitives::has_icon;
     // PLAN: assumed the `craft` facade is a dependency of vectorcraft-ui-egui (Cargo.toml is not in this set's files; craft-ui does not re-export IconId)
     use craft::behavior::IconId;
 
     use super::*;
 
     fn resolves(name: &'static str) -> bool {
-        register_app_icons(&APP_ICONS);
+        register();
         has_icon(&IconId::new(name))
+    }
+
+    /// The SVG document of the app icon `name`, from either set.
+    fn app_svg(name: &str) -> String {
+        let (_, bytes) = ICONS.iter().chain(LUCIDE_ICONS).find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} isn't an app icon"));
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    /// The `stroke-width` the document's root `<svg>` element sets, the width of every stroke that sets none of its
+    /// own; `None` for a document drawn with fills.
+    fn root_stroke_width(svg: &str) -> Option<f32> {
+        let root = svg.split("<svg").nth(1)?.split('>').next()?;
+        Some(root.split("stroke-width=\"").nth(1)?.split('"').next()?.parse().unwrap_or(f32::NAN))
+    }
+
+    // Regression test: the tool rail's icons drew uneven outlines. The app set declared a 1.6-unit stroke while its own icons drew 1.5 and
+    // its Lucide copies drew 2, so the framework drew them 6% thinner and 25% heavier than the catalog's icons. The
+    // Classic set (the default tool icons) declared 1.6 over documents that draw 2, so its tools drew 25% heavier.
+    /// The framework scales every stroke in a set by the drawn width over the set's declared width, so an icon's
+    /// outline matches the catalog's only when its root stroke width equals its set's declared width. Details with
+    /// a width of their own keep their ratio to the outline.
+    #[test]
+    fn every_app_icon_draws_its_outline_at_the_catalog_width() {
+        let mut off = Vec::new();
+        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS] {
+            let declared = set.stroke_width.unwrap_or_else(|| panic!("{} declares its stroke width", set.name));
+            for (name, bytes) in set.icons {
+                let Some(width) = root_stroke_width(&String::from_utf8_lossy(bytes)) else { continue };
+                // The outline's drawn width relative to the catalog's.
+                let relative = width / declared;
+                if !(0.99..=1.01).contains(&relative) {
+                    off.push(format!("{name} in {}: {width} draws at {relative:.3} of the catalog width", set.name));
+                }
+            }
+        }
+        assert!(off.is_empty(), "app icons whose outlines do not draw at the catalog width: {off:#?}");
     }
 
     /// The ways a source line writes an icon id as a literal; a `const` that holds one is read by `const_icon`.
@@ -153,7 +301,7 @@ mod tests {
     /// app's set. Other ids built in match arms and tuple tables are not scanned.
     #[test]
     fn every_icon_id_literal_and_panel_icon_resolves() {
-        register_app_icons(&APP_ICONS);
+        register();
         let resolves = |id: &str| has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
         let (mut seen, mut unknown) = (0, Vec::new());
         let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
@@ -212,10 +360,7 @@ mod tests {
     // as opaque as the line, so the line vanished where it crossed the bar.
     #[test]
     fn the_cap_icons_mark_the_path_end_in_one_place_over_a_lighter_stroke() {
-        let svg = |name: &str| {
-            let (_, bytes) = crate::icon_data::ICONS.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} isn't an icon"));
-            String::from_utf8_lossy(bytes).into_owned()
-        };
+        let svg = app_svg;
         // The end-of-path line is the icon's last shape, a vertical line `M{x} …V…`.
         let end_line = |icon: &str| -> String {
             let last = icon.rsplit("<path").next().unwrap_or_default();
@@ -274,12 +419,7 @@ mod tests {
     // plus or a minus beside it.
     #[test]
     fn the_add_and_delete_anchor_tool_icons_are_the_pen_icon_with_a_badge() {
-        let svg = |tool: &str| {
-            let name = tool_icon(tool);
-            let (_, bytes) =
-                crate::icon_data::ICONS.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{tool} maps to {name}, which isn't an icon"));
-            String::from_utf8_lossy(bytes).into_owned()
-        };
+        let svg = |tool: &str| app_svg(tool_icon(tool));
         let shapes =
             |svg: &str| svg.lines().map(|l| l.trim().to_string()).filter(|l| l.starts_with("<path") || l.starts_with("<circle")).collect::<Vec<_>>();
         let pen = shapes(&svg("tool-pen"));
@@ -331,8 +471,61 @@ mod tests {
             assert!(resolves(name), "{} maps to {name}, which no icon set has", tool.icon);
         }
         let catalog = icon_names();
-        for (name, _) in APP_ICONS.icons {
+        for (name, _) in APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons) {
             assert!(!catalog.contains(name), "{name} is in the catalog: the app's copy is refused");
+        }
+    }
+
+    /// Tool Icons › Classic has an icon for every tool the Current set has: one that resolves and is not a
+    /// placeholder. None of the Classic set's own icons is refused for a name the catalog or the app's set has.
+    #[test]
+    fn the_classic_set_has_an_icon_for_every_tool() {
+        register();
+        craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
+        for tool in vectorcraft_tools::catalog::all_tools() {
+            let name = ToolIcons::Classic.tool_icon(tool.icon);
+            assert!(resolves(name) && name != "rect_dashed" && name != "square-dashed", "{} has no Classic icon: {name}", tool.id);
+        }
+        let catalog = icon_names();
+        for (name, _) in CLASSIC_ICONS.icons {
+            assert!(!catalog.contains(name) && !APP_ICONS.icons.iter().any(|(n, _)| n == name), "{name} would be refused");
+        }
+    }
+
+    /// Classic shows the tool icons of 0.24: the app's own drawings where the catalog now has an icon of the same
+    /// name, and the tools that shared an icon then share it again. Classic is the default; Current keeps this
+    /// version's icons; the tools added since 0.24 show the same icon in both sets.
+    #[test]
+    fn classic_shows_the_tool_icons_of_0_24_and_is_the_default() {
+        assert_eq!(ToolIcons::default(), ToolIcons::Classic);
+        assert_eq!(ToolIcons::of(&vectorcraft_engine::Prefs::default()), ToolIcons::Classic);
+        let current = vectorcraft_engine::Prefs { ui_tool_icons: "current".into(), ..Default::default() };
+        assert_eq!(ToolIcons::of(&current), ToolIcons::Current);
+        let icon = |set: ToolIcons, id: &str| set.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
+        let then = [
+            ("spiral", "tornado"),
+            ("rectangle", "classic-square"),
+            ("zoom", "zoom-in"),
+            ("eyedropper", "pipette"),
+            ("hand", "classic-hand"),
+            ("warp", "waves"),
+            ("measureInspect", "classic-ruler"),
+            ("barGraph", "chart-column"),
+            ("pieGraph", "chart-column"),
+            ("symbolSizer", "dc-symbol-sprayer"),
+        ];
+        for (id, icon_then) in then {
+            assert_eq!(icon(ToolIcons::Classic, id), icon_then, "{id}");
+            assert_ne!(icon(ToolIcons::Current, id), icon_then, "{id}");
+        }
+        for id in ["selection", "pen", "circle", "fillArea", "box3d"] {
+            assert_eq!(icon(ToolIcons::Classic, id), icon(ToolIcons::Current, id), "{id}");
+        }
+        // The Classic set's own icons are the app's drawings of the same name.
+        for (name, svg) in CLASSIC_ICONS.icons {
+            let file = name.strip_prefix("classic-").unwrap_or_else(|| panic!("{name}"));
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../assets/icons/{file}.svg"));
+            assert_eq!(std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())), *svg, "{name}");
         }
     }
 }

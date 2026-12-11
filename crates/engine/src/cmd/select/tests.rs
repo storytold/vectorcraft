@@ -6,9 +6,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use craft_geom::Rect;
 use vectorcraft_color::Color;
 use vectorcraft_doc::{AnchorRef, Document, NodeId, Selection, SymbolPart};
-use vectorcraft_geom::Rect;
 use vectorcraft_testkit::fixtures::DocBuilder;
 
 use super::{OBJECTS_WALKS, select_anchor_items};

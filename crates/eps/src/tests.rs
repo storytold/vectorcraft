@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, Rect, shapes};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, shapes};
 
 use crate::*;
 
@@ -263,11 +263,11 @@ fn diamond_gradients_are_four_linear_gradients_clipped_to_quadrants() {
 fn spread_gradients_are_written_with_their_stops_repeated() {
     use vectorcraft_color::{GradientGeom, GradientSpread};
     let c = Point::new(100.0, 100.0);
-    let around = GradientGeom { start: c, end: c + vectorcraft_geom::Vec2::new(60.0, -25.0), aspect: 0.7, focal: None };
+    let around = GradientGeom { start: c, end: c + craft_geom::Vec2::new(60.0, -25.0), aspect: 0.7, focal: None };
     let cases = [
         (GradientKind::Linear, GradientGeom { start: Point::new(70.0, 80.0), end: Point::new(150.0, 110.0), aspect: 1.0, focal: None }),
         (GradientKind::Radial, around),
-        (GradientKind::Radial, GradientGeom { focal: Some(c + vectorcraft_geom::Vec2::new(-15.0, 12.0)), ..around }),
+        (GradientKind::Radial, GradientGeom { focal: Some(c + craft_geom::Vec2::new(-15.0, 12.0)), ..around }),
         (GradientKind::Conic, around),
         (GradientKind::Diamond, around),
     ];
@@ -301,12 +301,23 @@ fn spread_gradients_are_written_with_their_stops_repeated() {
 fn a_spread_gradient_without_stops_is_written() {
     use vectorcraft_color::GradientSpread;
     for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
-        let g = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, repeats: 3, ..Gradient::new(kind, vec![]) });
-        let paint = Paint::Gradient(Box::new(g));
-        let d = doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), paint.clone(), paint, 4.0)]);
-        export(&d, &opts(&d), None, None).unwrap();
-        export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap();
-        crate::export_ai_editing(&d, &crate::AiEditingOptions::default()).unwrap();
+        let doc = |spread: GradientSpread| {
+            let g = GradientPaint::new(Gradient { spread, repeats: 3, ..Gradient::new(kind, vec![]) });
+            let paint = Paint::Gradient(Box::new(g));
+            doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), paint.clone(), paint, 4.0)])
+        };
+        let (d, pad) = (doc(GradientSpread::Repeat), doc(GradientSpread::Pad));
+        assert_eq!(page_of(&d, &opts(&d)), page_of(&pad, &opts(&pad)), "{kind:?}: EPS");
+        assert_eq!(
+            export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes,
+            export_legacy_ai(&pad, &LegacyAiOptions::default()).unwrap().bytes,
+            "{kind:?}: legacy .ai"
+        );
+        assert_eq!(
+            crate::export_ai_editing(&d, &crate::AiEditingOptions::default()).unwrap().program,
+            crate::export_ai_editing(&pad, &crate::AiEditingOptions::default()).unwrap().program,
+            "{kind:?}: .ai editing data"
+        );
     }
 }
 
@@ -415,6 +426,61 @@ fn strokes_keep_their_caps_joins_and_dashes() {
     assert!(page.contains("0 0 0 rg\n20 20 m\n80 20 l\n80 80 l\n20 80 l\n20 20 l\nh\nS\n"), "{page}");
 }
 
+/// The page for a square stroked 4 pt with `paint`, aligned `align`.
+fn aligned_stroke_page(align: vectorcraft_doc::StrokeAlign, paint: impl FnOnce(&mut Document) -> Paint) -> String {
+    let d = doc_with(|d| {
+        let paint = paint(d);
+        let mut n = path(d, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Paint::None, paint, 4.0);
+        for i in &mut n.appearance.items {
+            if let AppearanceItem::Stroke(s) = i {
+                s.align = align;
+            }
+        }
+        vec![n]
+    });
+    page_of(&d, &opts(&d))
+}
+
+/// Where the first line of `page` that `matches` is.
+fn line_at(page: &str, matches: impl Fn(&str) -> bool) -> Option<usize> {
+    page.lines().position(matches)
+}
+
+/// A stroke inside or outside a closed path is drawn at twice its width, clipped first: inside to
+/// the path, outside to everything but the path (even-odd), so only its own half shows.
+#[test]
+fn inside_and_outside_strokes_are_clipped_to_their_side_and_drawn_twice_as_wide() {
+    use vectorcraft_doc::StrokeAlign;
+    let black = |_: &mut Document| Paint::solid(Color::BLACK);
+    for (align, clip) in [(StrokeAlign::Inside, "W"), (StrokeAlign::Outside, "W*")] {
+        let page = aligned_stroke_page(align, black);
+        let clip_at = line_at(&page, |l| l == clip);
+        let width_at = line_at(&page, |l| l.starts_with("8 w "));
+        let stroke_at = line_at(&page, |l| l == "S");
+        assert!(clip_at.is_some() && clip_at < width_at && width_at < stroke_at, "{align:?}: {page}");
+        let other = if clip == "W" { "W*" } else { "W" };
+        assert_eq!(line_at(&page, |l| l == other), None, "{align:?}: {page}");
+    }
+    // Centered: the width as set, with no clip.
+    let page = aligned_stroke_page(StrokeAlign::Center, black);
+    assert!(line_at(&page, |l| l.starts_with("4 w ")).is_some(), "{page}");
+    assert_eq!(line_at(&page, |l| l == "W" || l == "W*"), None, "{page}");
+}
+
+/// A stroke painted with a pattern is written as the area it covers, filled with the pattern's
+/// tiles, not as a stroke.
+#[test]
+fn a_pattern_stroke_is_written_as_its_filled_outline() {
+    let pattern = |d: &mut Document| {
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }
+    };
+    let page = aligned_stroke_page(vectorcraft_doc::StrokeAlign::Center, pattern);
+    assert!(page.contains("0 0 1 rg"), "the tile is painted: {page}");
+    assert_eq!(line_at(&page, |l| l == "S" || l.contains("strokepath") || l.contains(" w ")), None, "{page}");
+}
+
 #[test]
 fn transparency_is_written_opaque_with_a_warning() {
     let d = doc_with(|d| {
@@ -425,6 +491,54 @@ fn transparency_is_written_opaque_with_a_warning() {
     let out = export(&d, &opts(&d), None, None).unwrap();
     assert!(text(&out).contains("1 0 0 rg"), "drawn, opaque");
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
+}
+
+/// Fills, strokes, objects and layers at opacity 0 draw nothing, and EPS has no opacity: none of
+/// them is painted (a path's own fill and stroke, a type object's own fill and stroke, a whole
+/// object, the opaque art of a group and of a layer at opacity 0), while the opaque art beside
+/// them is (a square, and the same type with an opaque fill of its own).
+#[test]
+fn art_at_opacity_0_is_not_painted() {
+    use vectorcraft_doc::{CharStyle, FillLayer, StrokeLayer, TextObject};
+    let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let type_at = |d: &mut Document, y: f64, items: Vec<AppearanceItem>| {
+        let style = CharStyle { size: 30.0, fill: Paint::None, ..CharStyle::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, y), "AB", style))));
+        n.appearance.items = items;
+        n
+    };
+    let mut d = doc_with(|d| {
+        let mut items = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), Paint::None, Paint::None, 0.0);
+        items.appearance.items = vec![
+            AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(green()) }),
+            AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(green(), 4.0) }),
+        ];
+        let mut object = path(d, shapes::rectangle(Rect::new(60.0, 10.0, 90.0, 40.0)), green(), Paint::None, 0.0);
+        object.opacity = 0.0;
+        let opaque = path(d, shapes::rectangle(Rect::new(110.0, 10.0, 140.0, 40.0)), green(), Paint::None, 0.0);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(opaque)]);
+        group.opacity = 0.0;
+        let clear_type = type_at(
+            d,
+            150.0,
+            vec![
+                AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(green()) }),
+                AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(green(), 2.0) }),
+            ],
+        );
+        let blue_type = type_at(d, 190.0, vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))))]);
+        vec![red_rect(d), items, object, group, clear_type, blue_type]
+    });
+    let clear = d.add_layer(Some("Clear"));
+    let on_clear = path(&mut d, shapes::rectangle(Rect::new(160.0, 10.0, 190.0, 40.0)), green(), Paint::None, 0.0);
+    d.insert(Some(clear), usize::MAX, on_clear).unwrap();
+    if let Some(l) = d.layers.iter_mut().find(|l| l.id == clear) {
+        Arc::make_mut(l).opacity = 0.0;
+    }
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("1 0 0 rg"), "the opaque square is painted: {page}");
+    assert!(page.contains("0 0 1 rg"), "the type's opaque fill of its own is painted: {page}");
+    assert!(!page.contains("0 1 0 rg"), "nothing at opacity 0 is painted: {page}");
 }
 
 #[test]
@@ -2325,7 +2439,7 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
             "compound path" => {
                 let mut c = Node::new(
                     vectorcraft_doc::NodeId(0),
-                    NodeKind::Compound { children: vec![Arc::new(red(x, false))], rule: vectorcraft_geom::FillRule::NonZero },
+                    NodeKind::Compound { children: vec![Arc::new(red(x, false))], rule: craft_geom::FillRule::NonZero },
                 );
                 c.appearance = line.appearance;
                 c
@@ -2359,15 +2473,15 @@ fn symbol_art_effects_are_written_where_they_draw() {
 
 #[test]
 fn level_preview_and_overprint_ids_read_back() {
-    for l in Level::ALL {
-        assert_eq!(Level::from_id(l.id()), Some(l));
-    }
+    assert_eq!(Level::from_id("3"), Some(Level::Three));
     assert_eq!(Level::from_id("LanguageLevel 2"), Some(Level::Two));
     assert_eq!(Level::from_id("1"), None);
-    for p in Preview::ALL {
-        assert_eq!(Preview::from_id(p.id()), Some(p));
-    }
+    assert_eq!(Level::from_id("23"), None);
+    assert_eq!(Preview::from_id(" TIFFCOLOR "), Some(Preview::TiffColor));
+    assert_eq!(Preview::from_id("tiffBw"), Some(Preview::TiffBlackWhite));
+    assert_eq!(Preview::from_id("tiff"), None);
     assert_eq!(Overprint::from_id("DISCARD"), Some(Overprint::Discard));
+    assert_eq!(Overprint::from_id(""), None);
 }
 
 #[test]

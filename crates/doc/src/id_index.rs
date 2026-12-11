@@ -4,9 +4,14 @@
 //! The tree is edited in many places through public fields, so the cache can't be kept in step
 //! with it. It is checked instead: a cached path is used only while the node at that path still
 //! has the id (a check as deep as the tree). A path that no longer checks out rebuilds the cache,
-//! and an id the cache doesn't have (added since, or removed) is looked up by walking, as before.
+//! and an id the cache doesn't have (added since, or removed) is looked up by walking.
 //! An id that appears more than once (a damaged file) is never cached, so lookups keep returning
 //! its first place in tree order.
+//!
+//! The path a walk finds for an id the table doesn't have is kept beside the table, shared by every
+//! document that reads it, and checked the same way before it is used. Documents that each start
+//! from the same copy and add the same object (every preview of a drag starts from the document as
+//! it was at the press) then find that object without walking the tree.
 //!
 //! [`crate::Document::remove_many`] keeps the cache and notes the nodes it removes, so the cache
 //! places each node after a removed sibling one lower and finds no path for a removed node or one
@@ -16,8 +21,10 @@
 //! The one case a cached lookup can answer differently from a walk: a second node with an
 //! existing id put in the tree *after* the cache was built, earlier in tree order than the first.
 //! The lookup then returns the original node (also one with that id) instead of the new one. The
-//! app never makes such a node (paste and duplicate give new ids, undo restores whole trees);
-//! duplicated ids come from damaged files, which are cached afresh when opened.
+//! same holds for an id the table doesn't have: once a walk in one document has found it, a copy
+//! that holds a second node with that id earlier in tree order gets the node at the path the walk
+//! found. The app never makes such a node (paste and duplicate give new ids, undo restores whole
+//! trees); duplicated ids come from damaged files, which are cached afresh when opened.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -65,7 +72,14 @@ type Gaps = HashMap<u32, Vec<u32>>;
 pub(crate) struct Paths {
     table: Arc<Table>,
     gaps: Arc<Gaps>,
+    /// The index paths that walks found for ids the table doesn't have, at most [`ADDED_PATHS`] of
+    /// them. Every document that reads the table reads them too, and checks a path against its own
+    /// tree before using it.
+    added: Arc<RwLock<IdMap<Vec<usize>>>>,
 }
+
+/// The most paths [`Paths`] keeps for ids its table doesn't have; one more lets the kept ones go.
+pub(crate) const ADDED_PATHS: usize = 4096;
 
 /// Where each node was when the cache was built: its parent's entry (`u32::MAX` for a top-level
 /// layer) and its index among its siblings. One flat table, so building it allocates nothing per
@@ -151,6 +165,36 @@ impl Paths {
             Ok(_) => None,
             Err(k) => Some(i - k as u32),
         }
+    }
+    /// The index path a walk found for `id`, an id the table doesn't have ([`Paths::note_added`]);
+    /// the caller checks that the node there has the id.
+    pub(crate) fn added(&self, id: &NodeId) -> Option<Vec<usize>> {
+        let path = self.added.read().ok()?.get(id)?.clone();
+        note_path_copy();
+        Some(path)
+    }
+    /// The node with `id` in `layers` at the path [`Paths::added`] has for it, found without copying
+    /// the path: `None` when there is none or the node there does not have the id.
+    pub(crate) fn added_node_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<&'a Node> {
+        let added = self.added.read().ok()?;
+        let (first, rest) = added.get(&id)?.split_first()?;
+        let mut node: &Node = layers.get(*first)?;
+        for &i in rest {
+            node = node.children()?.get(i)?;
+        }
+        (node.id == id).then_some(node)
+    }
+    /// Keep `path`, which a walk found for `id`, when the table doesn't have `id`. Past
+    /// [`ADDED_PATHS`] ids, the kept paths are let go first.
+    pub(crate) fn note_added(&self, id: NodeId, path: &[usize]) {
+        if self.table.ids.contains_key(&id) {
+            return;
+        }
+        let Ok(mut added) = self.added.write() else { return };
+        if added.len() >= ADDED_PATHS && !added.contains_key(&id) {
+            added.clear();
+        }
+        added.insert(id, path.to_vec());
     }
 }
 
@@ -297,7 +341,7 @@ impl IdIndex {
         note_tree_walk();
         let mut table = Table::default();
         walk(layers, u32::MAX, &mut table);
-        let out = Arc::new(Paths { table: Arc::new(table), gaps: Arc::default() });
+        let out = Arc::new(Paths { table: Arc::new(table), gaps: Arc::default(), added: Arc::default() });
         if let Ok(mut g) = self.0.write() {
             *g = Some(out.clone());
         }

@@ -18,6 +18,7 @@
 //! keeps its operands on the operand stack until it is done, so everything it holds is reachable
 //! from the roots when a nested run collects.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,8 +27,8 @@ use crate::ast::BinaryOp;
 use crate::bytecode::{Code, CodeKind, NamePrefix, Op, Source};
 use crate::compiler::{CompileFail, compile_program};
 use crate::heap::{
-    ArgMap, Binding, CONFIGURABLE, Class, ENUMERABLE, ENV_BYTES, Env, EnvId, ForIn, Func, HIDDEN, Heap, Key, ModuleExports, NativeKind, OBJECT_BYTES,
-    OPEN, ObjId, Object, PROP_BYTES, Prop, PropMap, ROPE_BYTES, Roots, WRITABLE, code_bytes, key, string_bytes,
+    ArgMap, Binding, CONFIGURABLE, Class, ENUMERABLE, ENV_BYTES, Env, EnvId, ForIn, Func, HIDDEN, Heap, Key, Listed, ModuleExports, NativeKind,
+    OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, Prop, PropMap, ROPE_BYTES, Roots, WRITABLE, code_bytes, key, string_bytes,
 };
 use crate::parser::SuperRules;
 use crate::string_builtins::flat_charged;
@@ -122,6 +123,9 @@ impl ErrorType {
 pub(crate) struct Intrinsics {
     pub(crate) object_proto: ObjId,
     pub(crate) function_proto: ObjId,
+    /// The built-in `Function`, which a script can replace as the global or as the prototype's
+    /// `constructor`.
+    pub(crate) function_ctor: ObjId,
     pub(crate) array_proto: ObjId,
     pub(crate) string_proto: ObjId,
     pub(crate) number_proto: ObjId,
@@ -131,6 +135,8 @@ pub(crate) struct Intrinsics {
     pub(crate) error_protos: [ObjId; 7],
     pub(crate) eval: ObjId,
     pub(crate) throw_type_error: ObjId,
+    /// The `Object` constructor, which makes a new object for a different `newTarget`.
+    pub(crate) object_ctor: ObjId,
     /// The `XML` constructor, which holds the XML settings.
     pub(crate) xml_ctor: ObjId,
     pub(crate) xml_proto: ObjId,
@@ -147,6 +153,7 @@ impl Intrinsics {
         Self {
             object_proto: o,
             function_proto: o,
+            function_ctor: o,
             array_proto: o,
             string_proto: o,
             number_proto: o,
@@ -156,6 +163,7 @@ impl Intrinsics {
             error_protos: [o; 7],
             eval: o,
             throw_type_error: o,
+            object_ctor: o,
             xml_ctor: o,
             xml_proto: o,
             xml_list_proto: o,
@@ -182,6 +190,7 @@ impl Intrinsics {
         let mut v = vec![
             self.object_proto,
             self.function_proto,
+            self.function_ctor,
             self.array_proto,
             self.string_proto,
             self.number_proto,
@@ -190,6 +199,7 @@ impl Intrinsics {
             self.date_proto,
             self.eval,
             self.throw_type_error,
+            self.object_ctor,
             self.xml_ctor,
             self.xml_proto,
             self.xml_list_proto,
@@ -201,6 +211,9 @@ impl Intrinsics {
         v
     }
 }
+
+/// The names of [`Frame::annex_off`], looked up once for each block function a frame assigns.
+pub(crate) type AnnexOff = std::collections::HashSet<Key>;
 
 pub(crate) struct Frame {
     pub(crate) code: Rc<Code>,
@@ -231,6 +244,12 @@ pub(crate) struct Frame {
     pub(crate) boundary: bool,
     /// The generator object whose body this frame runs, once [`Op::GeneratorStart`] has made it.
     pub(crate) generator: Option<ObjId>,
+    /// The promise of the async function the frame runs: a return resolves it, an exception
+    /// that leaves the frame rejects it, and the call's value is the promise.
+    pub(crate) async_promise: Option<ObjId>,
+    /// The block functions of script or eval code ([`Code::annex_vars`]) whose variable was not
+    /// declared: [`Op::AnnexB`] leaves them alone.
+    pub(crate) annex_off: AnnexOff,
     /// The frame runs a module that another module of the same run waits under (ECMA-262 2015
     /// section 15.2.1.16.5): its completion value is dropped when it returns, and an exception
     /// that leaves it ends the run at the boundary frame without stopping in the frames between.
@@ -240,6 +259,8 @@ pub(crate) struct Frame {
 
 /// Where the exception being thrown was raised: the code and the instruction.
 pub(crate) type ThrowSite = (Rc<Code>, usize);
+
+pub(crate) mod async_function;
 
 /// What [`crate::Realm::observe_code`] calls with each source evaluated at run time.
 pub(crate) type CodeObserver = Rc<dyn Fn(&[u16])>;
@@ -254,8 +275,10 @@ pub(crate) type PausableFn = fn(&mut Interp, Value, &[Value]) -> JsResult<Pause>
 /// resume function gives.
 pub(crate) type ResumeFn = fn(&mut Interp, &[Value], Value) -> JsResult<Value>;
 
-/// What a [`Pause`] does with its kept values when its host call fails.
-pub(crate) type FailFn = fn(&mut Interp, &[Value]);
+/// What a [`Pause`] does with its kept values when its host call fails. An error it gives that is
+/// not thrown (a stop, such as a host's Abort) ends the run in place of a thrown failure; a thrown
+/// one gives way to the failure.
+pub(crate) type FailFn = fn(&mut Interp, &[Value]) -> JsResult<()>;
 
 /// The host call a [`PausableFn`] makes: the host function `host` with `args`. Its answer goes to
 /// `resume` with `keep`, at once when the host answers at once. When the host waits
@@ -274,6 +297,23 @@ pub(crate) struct Pause {
 pub(crate) struct Resumption {
     resume: ResumeFn,
     keep: Vec<Value>,
+    /// Runs when the answer cannot be read, so the resume function never gets it.
+    failed: Option<FailFn>,
+}
+
+impl Resumption {
+    /// The built-in does not get the host's answer: its failure function runs with its kept
+    /// values, which `thrown` is kept from collection with. → the stop the failure function
+    /// gave, which ends the run in place of `thrown`.
+    pub(crate) fn fail(self, interp: &mut Interp, thrown: &Value) -> JsResult<()> {
+        let Some(failed) = self.failed else { return Ok(()) };
+        let mark = interp.temp_roots.len();
+        interp.temp_roots.extend(self.keep.iter().cloned());
+        interp.temp_roots.push(thrown.clone());
+        let r = failed(interp, &self.keep);
+        interp.temp_roots.truncate(mark);
+        r
+    }
 }
 
 pub(crate) struct Interp {
@@ -299,10 +339,17 @@ pub(crate) struct Interp {
     global_vars: std::collections::HashSet<Key>,
     /// The [`Options::es2015`] a host set while a run was going, for the runs after it.
     pub(crate) next_es2015: Option<bool>,
+    /// Whether the realm has `Proxy` and `Reflect`. A run with [`Options::es2015`] in a realm
+    /// made without it adds them.
+    pub(crate) es2015_installed: bool,
     /// The built-in functions have the `name` and the `length` that can be redefined that
     /// ECMAScript 2015 gives them ([`crate::builtins::es2015_names`]): set once the realm first
     /// reads code with [`Options::es2015`], and kept after that.
     pub(crate) builtin_names: bool,
+    /// The [`Options::es2017`] a host set while a run was going, for the runs after it. It is
+    /// applied after [`Self::next_es2015`], and the setters keep the two consistent with the
+    /// order they were called in.
+    pub(crate) next_es2017: Option<bool>,
     /// The template objects tagged templates have made, by code and template index, each with
     /// its code (ECMA-262 2015 section 12.2.9.3 keeps one object for each site).
     pub(crate) template_objects: std::collections::HashMap<(usize, u32), (Rc<Code>, ObjId)>,
@@ -348,10 +395,12 @@ pub(crate) struct Interp {
     pub(crate) host_classes: Vec<crate::host_classes::Entry>,
     /// Whether [`Self::write_data`] makes objects of host classes from their [`crate::host_ref`].
     pub(crate) write_hosted: bool,
-    /// The object made for each family of classes and handle ([`crate::host_classes`]), so that two reads of
-    /// the same one give the same object. It is not a root: an entry whose object was collected is
-    /// dropped after each collection.
+    /// The objects made for each family of classes and handle ([`crate::host_classes`]), so that two reads of
+    /// the same one give the same object. It is not a root: an object that was collected is dropped
+    /// after each collection.
     pub(crate) host_objects: crate::host_classes::Made,
+    /// Host objects with assigned Files stay reachable until the next script run.
+    pub(crate) host_file_objects: Vec<ObjId>,
     /// `UnitValue`, once a host has added it ([`crate::Realm::add_unit_values`]). Until then the
     /// operators take no object as a measurement.
     pub(crate) unit_values: Option<crate::unit_value::Classes>,
@@ -378,6 +427,10 @@ pub(crate) struct Interp {
     /// The call that waits is a member of a host class ([`crate::host::ArgRead::Hosted`]): its
     /// answer is read as such a member's result is ([`Interp::write_hosted`]).
     pub(crate) waiting_hosted: bool,
+    /// The answer to the call that waited could not be read as a value
+    /// ([`crate::Realm::answer`]): the value on top of the stack is the exception, which the next
+    /// step throws at that call.
+    pub(crate) answer_throws: bool,
     /// A host class's constructor runs with `new`: it may not wait for its result.
     pub(crate) constructing: bool,
     /// The built-in that waits with the host's call ([`Pause::Ask`]): it takes the answer before
@@ -476,6 +529,62 @@ impl Drop for HeldBytes {
     }
 }
 
+pub(crate) struct HeldKeys {
+    pub(crate) keys: Vec<Key>,
+    /// The Symbols, when the list was asked for with them: empty otherwise.
+    pub(crate) syms: Vec<crate::symbol::Sym>,
+    /// Both kinds of key in the order a proxy's `ownKeys` trap gave them; `None` for a list
+    /// whose names come before its Symbols.
+    pub(crate) ordered: Option<Vec<PropKey>>,
+    pub(crate) held: HeldBytes,
+}
+
+impl HeldKeys {
+    /// Every key of both kinds, in the trap's order or with the names first, and what keeps them
+    /// counted.
+    pub(crate) fn into_prop_keys(self) -> (Vec<PropKey>, HeldBytes) {
+        let HeldKeys { keys, syms, ordered, held } = self;
+        let all = ordered.unwrap_or_else(|| keys.into_iter().map(PropKey::Str).chain(syms.into_iter().map(PropKey::Sym)).collect());
+        (all, held)
+    }
+}
+
+impl std::ops::Deref for HeldKeys {
+    type Target = Vec<Key>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.keys
+    }
+}
+
+impl std::ops::DerefMut for HeldKeys {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.keys
+    }
+}
+
+pub(crate) struct HeldKeyIter {
+    keys: std::vec::IntoIter<Key>,
+    _held: HeldBytes,
+}
+
+impl Iterator for HeldKeyIter {
+    type Item = Key;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.keys.next()
+    }
+}
+
+impl IntoIterator for HeldKeys {
+    type Item = Key;
+    type IntoIter = HeldKeyIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        HeldKeyIter { keys: self.keys.into_iter(), _held: self.held }
+    }
+}
+
 /// The least heap size a collection waits for.
 const MIN_GC_BYTES: usize = 1 << 20;
 
@@ -483,7 +592,18 @@ const MIN_GC_BYTES: usize = 1 << 20;
 pub(crate) const MAX_APPLY_ARGS: usize = 1 << 16;
 
 /// The estimated bytes of a name's entries in the list and the set `for-in` builds.
-const KEY_ENTRY_BYTES: usize = 32;
+pub(crate) const KEY_ENTRY_BYTES: usize = 32;
+
+/// The bytes of one position in the lists of names `for-in` keeps for each proxy that listed them.
+pub(crate) const SOURCE_ENTRY_BYTES: usize = std::mem::size_of::<u32>();
+
+/// The bytes of a `for-in` loop's record of one proxy that listed names, without its positions.
+const LISTED_ENTRY_BYTES: usize = std::mem::size_of::<(ObjId, Listed)>() + KEY_ENTRY_BYTES;
+
+/// The bytes of a `for-in` loop's records of the proxies that listed its names.
+pub(crate) fn listed_bytes(listed: &HashMap<ObjId, Listed>) -> usize {
+    listed.values().map(|l| LISTED_ENTRY_BYTES.saturating_add(l.positions.len().saturating_mul(SOURCE_ENTRY_BYTES))).sum()
+}
 
 /// The most units of a computed property name an error about a property of `null` or `undefined`
 /// names; a longer name is left out of the message.
@@ -521,7 +641,29 @@ fn index_names_bytes(len: usize, per_entry: usize) -> usize {
 /// random source (the browser's crypto on the web), or the standard library's randomly keyed
 /// hasher when that fails; never zero.
 fn random_seed() -> u64 {
-    random_seed_from(getrandom::u64())
+    random_seed_from(os_random())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the OS random source returns to realms made on this thread, when set.
+    pub(crate) static TEST_OS_RANDOM: std::cell::Cell<Option<Result<u64, getrandom::Error>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The OS random source (in tests, what `TEST_OS_RANDOM` holds when set).
+fn os_random() -> Result<u64, getrandom::Error> {
+    test_os_random().unwrap_or_else(getrandom::u64)
+}
+
+/// What a test set in `TEST_OS_RANDOM`.
+#[cfg(test)]
+fn test_os_random() -> Option<Result<u64, getrandom::Error>> {
+    TEST_OS_RANDOM.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn test_os_random() -> Option<Result<u64, getrandom::Error>> {
+    None
 }
 
 /// [`random_seed`] from what the OS random source returned.
@@ -555,7 +697,7 @@ fn declaration_bytes(code: &Code) -> usize {
         let closure = code.functions.get(*fi as usize).map_or(0, |f| closure_bytes(f));
         total.saturating_add(binding_bytes(name.len()) + closure)
     });
-    code.vars.iter().fold(funs, |total, v| total.saturating_add(binding_bytes(v.len())))
+    code.vars.iter().chain(&code.annex_vars).fold(funs, |total, v| total.saturating_add(binding_bytes(v.len())))
 }
 
 /// At least the bytes that [`Interp::block_env`] adds to the heap for `code.scopes[i]`: the
@@ -634,7 +776,8 @@ fn is(k: &[u16], s: &str) -> bool {
 }
 
 impl Interp {
-    pub(crate) fn new(options: Options, limits: Limits) -> Self {
+    pub(crate) fn new(mut options: Options, limits: Limits) -> Self {
+        options.es2015 = options.modern();
         let mut heap = Heap::default();
         let global = heap.alloc_object(Object::new(Class::Ordinary, None));
         let global_env = heap.alloc_env(Env::Obj { object: global, with_this: false, outer: None });
@@ -652,7 +795,9 @@ impl Interp {
             global_lex,
             global_vars: std::collections::HashSet::new(),
             next_es2015: None,
+            es2015_installed: false,
             builtin_names: false,
+            next_es2017: None,
             template_objects: std::collections::HashMap::new(),
             intrinsics: Intrinsics::placeholder(),
             fuel: u64::MAX,
@@ -679,6 +824,7 @@ impl Interp {
             host_classes: Vec::new(),
             write_hosted: false,
             host_objects: crate::host_classes::Made::default(),
+            host_file_objects: Vec::new(),
             unit_values: None,
             date_host: crate::date_builtins::DateHost::default(),
             held: Rc::default(),
@@ -690,6 +836,7 @@ impl Interp {
             can_wait: Rc::default(),
             waiting: false,
             waiting_hosted: false,
+            answer_throws: false,
             constructing: false,
             resuming: None,
             again: None,
@@ -952,7 +1099,9 @@ impl Interp {
         for f in &self.frames {
             roots.values.push(&f.this);
             roots.values.push(&f.completion);
-            roots.objects.extend(f.callee.iter().chain(f.construct.iter()).chain(f.new_target.iter()).chain(f.generator.iter()));
+            roots
+                .objects
+                .extend(f.callee.iter().chain(f.construct.iter()).chain(f.new_target.iter()).chain(f.generator.iter()).chain(f.async_promise.iter()));
             roots.envs.extend(f.this_env);
             roots.envs.push(f.env);
             roots.envs.push(f.var_env);
@@ -964,6 +1113,7 @@ impl Interp {
         roots.objects.extend(self.script_ui.iter().flat_map(crate::scriptui::Classes::objects));
         roots.objects.extend(self.xmp.iter().flat_map(crate::xmp_classes::Classes::objects));
         roots.objects.extend(self.host_classes.iter().flat_map(crate::host_classes::Entry::objects));
+        roots.objects.extend(self.host_file_objects.iter().copied());
         roots.values.extend(self.symbols.root_values());
         roots.objects.extend(self.symbols.root_objects());
         roots.objects.extend(self.unit_values.iter().map(crate::unit_value::Classes::object));
@@ -997,7 +1147,11 @@ impl Interp {
             match self.step() {
                 Ok(Some(v)) => return Ok(v),
                 Ok(None) => {}
-                Err(Abrupt::Throw(v)) => self.unwind(v)?,
+                Err(Abrupt::Throw(v)) => {
+                    if let Some(v) = self.unwind_or_abort(v)? {
+                        return Ok(v);
+                    }
+                }
                 Err(other) => {
                     self.note_site();
                     self.abort_to_boundary();
@@ -1016,7 +1170,11 @@ impl Interp {
             match self.step() {
                 Ok(Some(v)) => return Ok(Some(v)),
                 Ok(None) => {}
-                Err(Abrupt::Throw(v)) => self.unwind(v)?,
+                Err(Abrupt::Throw(v)) => {
+                    if let Some(v) = self.unwind_or_abort(v)? {
+                        return Ok(Some(v));
+                    }
+                }
                 Err(other) => {
                     self.note_site();
                     self.abort_to_boundary();
@@ -1031,6 +1189,11 @@ impl Interp {
 
     fn step(&mut self) -> JsResult<Option<Value>> {
         self.tick()?;
+        // An answer that could not be read is thrown at the call that waited for it.
+        if std::mem::take(&mut self.answer_throws) {
+            let thrown = self.pop()?;
+            return Err(Abrupt::Throw(thrown));
+        }
         // A built-in that waited for the host takes the answer on top of the stack before the
         // instruction after its call runs; what it throws is thrown at that call.
         if let Some(r) = self.resuming.take() {
@@ -1057,7 +1220,23 @@ impl Interp {
             }
             Op::GeneratorStart => self.op_generator_start(),
             Op::Yield(raw) => self.op_yield(raw),
+            Op::Await => {
+                let v = self.pop()?;
+                self.await_value(v)
+            }
             _ => self.exec(op).map(|()| None),
+        }
+    }
+
+    /// [`Self::unwind`], ending the frames down to the boundary frame when it fails with a limit
+    /// or an internal error, which leaves the frame it was in on top.
+    pub(crate) fn unwind_or_abort(&mut self, v: Value) -> JsResult<Option<Value>> {
+        match self.unwind(v) {
+            Err(e @ (Abrupt::Limit(_) | Abrupt::Internal(_))) => {
+                self.abort_to_boundary();
+                Err(e)
+            }
+            r => r,
         }
     }
 
@@ -1071,7 +1250,10 @@ impl Interp {
 
     /// Finds the handler for an exception: in the top frame, or in the frames below it up to the
     /// boundary frame. Returns the exception when no handler takes it before the boundary frame.
-    fn unwind(&mut self, v: Value) -> JsResult<()> {
+    /// An async function's frame without a handler rejects its promise with the exception and
+    /// returns the promise as a `return` would: `Some` with it when that frame was the boundary
+    /// frame.
+    fn unwind(&mut self, v: Value) -> JsResult<Option<Value>> {
         self.note_site();
         let passed = matches!((&v, std::mem::replace(&mut self.passing, Value::Undefined)), (Value::Object(a), Value::Object(b)) if *a == b);
         if !passed
@@ -1110,11 +1292,26 @@ impl Interp {
                 if let (false, Some(site)) = (caught, site) {
                     self.finally_sites.push((site, target_len));
                 }
-                return Ok(());
+                return Ok(None);
+            }
+            // The promise is settled while the frame is still on top, so a limit reached doing it
+            // ends the frames the way any other limit does.
+            let promise = frame.async_promise;
+            if let Some(p) = promise {
+                self.settle_async(p, Err(v.clone()))?;
             }
             let Some(frame) = self.pop_frame() else { return Err(Abrupt::Throw(v)) };
             self.stack.truncate(frame.base);
             self.end_generator(frame.generator);
+            if let Some(p) = promise {
+                self.drop_left_finally_marks();
+                self.drop_left_finally_sites(frame.base);
+                if frame.boundary {
+                    return Ok(Some(Value::Object(p)));
+                }
+                self.push(Value::Object(p))?;
+                return Ok(None);
+            }
             if frame.chained {
                 // The modules under it have not started, so no handler of theirs takes it.
                 self.abort_to_boundary();
@@ -1178,9 +1375,24 @@ impl Interp {
         };
         let Some(frame) = self.pop_frame() else { return internal("return without a frame") };
         self.stack.truncate(frame.base);
-        self.end_generator(frame.generator);
         // A `return` in a finally block leaves the block, and the value takes its exception's slot.
         self.drop_left_finally_sites(frame.base);
+        // An async function's return resolves its promise after the frame is off the frames, so
+        // a `then` getter the resolution reads runs without it, and the call gives the promise.
+        // Settling roots the promise and the value, and a rejection for returning the promise
+        // itself is reported at the return. When settling fails, the frame goes back on top, so
+        // the error is reported at the return and ends the frames down to its boundary.
+        let v = match frame.async_promise {
+            Some(p) => match self.resolve_async_return(p, v, Some((frame.code.clone(), frame.pc.saturating_sub(1)))) {
+                Ok(()) => Value::Object(p),
+                Err(e) => {
+                    self.frames.push(frame);
+                    return Err(e);
+                }
+            },
+            None => v,
+        };
+        self.end_generator(frame.generator);
         let v = match frame.construct {
             Some(o) if !matches!(v, Value::Object(_)) => Value::Object(o),
             _ => v,
@@ -1393,7 +1605,9 @@ impl Interp {
             Op::DelegateCall(t) => self.op_delegate_call(t),
             Op::DelegateResult(t) => self.op_delegate_result(t),
             Op::DelegateDone(t) => self.op_delegate_done(t),
-            Op::Return | Op::ReturnCompletion | Op::GeneratorStart | Op::Yield(_) => internal("a frame-ending instruction reached the dispatcher"),
+            Op::Return | Op::ReturnCompletion | Op::Await | Op::GeneratorStart | Op::Yield(_) => {
+                internal("a frame-ending instruction reached the dispatcher")
+            }
         }
     }
 
@@ -1482,7 +1696,7 @@ impl Interp {
 
     // ---- variables ----
 
-    fn resolve(&mut self, name: &[u16]) -> JsResult<Resolved> {
+    fn resolve(&mut self, name: &Key) -> JsResult<Resolved> {
         let mut cur = Some(self.frame()?.env);
         while let Some(e) = cur {
             match self.heap.env(e) {
@@ -1493,7 +1707,7 @@ impl Interp {
                     cur = *outer;
                 }
                 Some(&Env::Obj { object, with_this, outer }) => {
-                    if self.scope_has(object, name)? {
+                    if self.scope_binding(object, name, with_this)? {
                         return Ok(Resolved::Obj { object, with_this });
                     }
                     cur = outer;
@@ -1502,6 +1716,23 @@ impl Interp {
             }
         }
         Ok(Resolved::Unresolved)
+    }
+
+    fn scope_binding(&mut self, object: ObjId, name: &Key, with_this: bool) -> JsResult<bool> {
+        if !self.scope_has(object, name)? {
+            return Ok(false);
+        }
+        if with_this
+            && self.options.es2015
+            && let Some(sym) = self.well_known(|w| &w.unscopables)
+        {
+            let blocked = self.get_value_sym(&Value::Object(object), &sym)?;
+            if let Value::Object(o) = blocked {
+                let value = self.rooted(&[Value::Object(o)], |i| i.get_from(o, name, &Value::Object(o)))?;
+                return Ok(!value.truthy());
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn binding_value(&self, env: EnvId, name: &[u16]) -> JsResult<Value> {
@@ -1535,7 +1766,35 @@ impl Interp {
         self.throw(ErrorType::Reference, &format!("{ident} is used before it is initialized"))
     }
 
-    fn get_var(&mut self, name: &Key) -> JsResult<(Value, Value)> {
+    fn get_var(&mut self, name: &Key, xml_method: bool) -> JsResult<(Value, Value)> {
+        if xml_method {
+            let mut cur = Some(self.frame()?.env);
+            while let Some(e) = cur {
+                match self.heap.env(e) {
+                    Some(Env::Decl { bindings, outer }) => {
+                        if bindings.contains(name) {
+                            return self.get_resolved(Resolved::Decl(e), name);
+                        }
+                        cur = *outer;
+                    }
+                    Some(&Env::Obj { object, with_this, outer }) => {
+                        if self.scope_binding(object, name, with_this)? {
+                            return self.get_resolved(Resolved::Obj { object, with_this }, name);
+                        }
+                        let this = Value::Object(object);
+                        if self.is_xml(&this) {
+                            let f = self.get_from(object, name, &this)?;
+                            if self.is_callable(&f) {
+                                return Ok((f, this));
+                            }
+                        }
+                        cur = outer;
+                    }
+                    None => return internal("environment out of range"),
+                }
+            }
+            return self.get_resolved(Resolved::Unresolved, name);
+        }
         let r = self.resolve(name)?;
         self.get_resolved(r, name)
     }
@@ -1554,8 +1813,18 @@ impl Interp {
             Resolved::Decl(e) if self.uninitialized(e, name) => Err(self.not_initialized(name)),
             Resolved::Decl(e) => Ok((self.binding_value(e, name)?, Value::Undefined)),
             Resolved::Obj { object, with_this } => {
+                // GetBindingValue of an object environment asks HasProperty again (ES2015
+                // 8.1.1.2.6): a binding gone since the lookup reads as undefined, or throws in
+                // strict code, without a [[Get]].
+                let this = if with_this { Value::Object(object) } else { Value::Undefined };
+                if !self.scope_has(object, name)? {
+                    if self.strict() {
+                        return Err(self.not_defined(name));
+                    }
+                    return Ok((Value::Undefined, this));
+                }
                 let v = self.get_value(&Value::Object(object), name)?;
-                Ok((v, if with_this { Value::Object(object) } else { Value::Undefined }))
+                Ok((v, this))
             }
             Resolved::Unresolved => Err(self.not_defined(name)),
         }
@@ -1609,14 +1878,7 @@ impl Interp {
 
     fn op_get_var(&mut self, n: u32, with_this: bool) -> JsResult<()> {
         let name = self.name(n)?;
-        if with_this
-            && self.options.e4x
-            && let Some((f, this)) = self.xml_scope_method(&name)?
-        {
-            self.push(f)?;
-            return self.push(this);
-        }
-        let (v, this) = self.get_var(&name)?;
+        let (v, this) = self.get_var(&name, with_this && self.options.e4x)?;
         self.push(v)?;
         if with_this { self.push(this) } else { Ok(()) }
     }
@@ -1631,7 +1893,7 @@ impl Interp {
         let name = self.name(n)?;
         let v = match self.resolve(&name)? {
             Resolved::Unresolved => Value::Undefined,
-            _ => self.get_var(&name)?.0,
+            r => self.get_resolved(r, &name)?.0,
         };
         let t = self.type_of(&v);
         self.push(Value::str(t))
@@ -1653,7 +1915,7 @@ impl Interp {
                 _ => return internal("not a declarative environment"),
             },
             Resolved::Obj { object, with_this } => {
-                let own = self.get_own_property(object, &name)?.is_some();
+                let own = !with_this && object == self.global && self.get_own_property(object, &name)?.is_some();
                 let deleted = self.delete(object, &name, false)?;
                 // A global variable whose own property is deleted through the global environment
                 // no longer stops a `let` or `const` of its name (ECMA-262 2015 section 8.1.1.4.7).
@@ -1721,9 +1983,17 @@ impl Interp {
         self.heap.object_mut(id).ok_or_else(|| Abrupt::Internal("object out of range".into()))
     }
 
-    /// [[GetOwnProperty]] (section 8.12.1, with the special cases of arrays, strings and
-    /// arguments objects).
-    pub(crate) fn get_own_property(&self, id: ObjId, k: &[u16]) -> JsResult<Option<Prop>> {
+    /// [[GetOwnProperty]] (section 8.12.1), through a proxy's trap when `id` is a proxy.
+    pub(crate) fn get_own_property(&mut self, id: ObjId, k: &Key) -> JsResult<Option<Prop>> {
+        if self.is_proxy(id) {
+            return self.proxy_get_own_property(id, &PropKey::Str(k.clone()));
+        }
+        self.ordinary_own_property(id, k)
+    }
+
+    /// [[GetOwnProperty]] of an object that is not a proxy (section 8.12.1, with the special cases
+    /// of arrays, strings and arguments objects). A proxy has no own properties here.
+    pub(crate) fn ordinary_own_property(&self, id: ObjId, k: &[u16]) -> JsResult<Option<Prop>> {
         let o = self.object(id)?;
         match &o.class {
             Class::Array { length, length_writable } if is(k, "length") => {
@@ -1792,10 +2062,66 @@ impl Interp {
         Ok(o.props.get(k).cloned())
     }
 
+    /// The property found on the object or its prototype chain, without running a proxy's traps:
+    /// the search stops at a proxy, which it reports.
+    pub(crate) fn lookup(&self, id: ObjId, k: &[u16]) -> JsResult<Lookup> {
+        Ok(self.lookup_on(id, k)?.1)
+    }
+
+    pub(crate) fn lookup_for_set(&self, id: ObjId, k: &[u16]) -> JsResult<SetLookup> {
+        let mut cur = Some(id);
+        let mut steps = 0usize;
+        while let Some(o) = cur {
+            if self.is_proxy(o) {
+                return Ok(SetLookup::Proxy(o));
+            }
+            if matches!(self.object(o)?.class, Class::ModuleNamespace(_)) {
+                return Ok(SetLookup::ReadOnly);
+            }
+            if let Some(p) = self.ordinary_own_property(o, k)? {
+                return Ok(SetLookup::Found(p));
+            }
+            if let Some(n) = crate::builtins::binary::typed_key(self, o, k) {
+                return Ok(SetLookup::TypedArray(o, n));
+            }
+            cur = self.object(o)?.proto;
+            steps += 1;
+            if steps > 1_000_000 {
+                return internal("prototype chain too long");
+            }
+        }
+        Ok(SetLookup::Missing)
+    }
+
+    /// [`Self::lookup`], with the object the search stopped at: the one that has the property, or
+    /// the proxy.
+    fn lookup_on(&self, id: ObjId, k: &[u16]) -> JsResult<(ObjId, Lookup)> {
+        let mut cur = Some(id);
+        let mut steps = 0usize;
+        while let Some(o) = cur {
+            if self.is_proxy(o) {
+                return Ok((o, Lookup::Proxy(o)));
+            }
+            if let Some(p) = self.ordinary_own_property(o, k)? {
+                return Ok((o, Lookup::Found(p)));
+            }
+            // A typed array's prototypes are not searched for a numeric name (section 9.4.5.4).
+            if crate::builtins::binary::typed_key(self, o, k).is_some() {
+                return Ok((o, Lookup::Missing));
+            }
+            cur = self.object(o)?.proto;
+            steps += 1;
+            if steps > 1_000_000 {
+                return internal("prototype chain too long");
+            }
+        }
+        Ok((id, Lookup::Missing))
+    }
+
     /// [[GetOwnProperty]] as a script reaches it (`hasOwnProperty`, `Object.keys` and the like):
     /// [`Self::get_own_property`], except that an export of a module namespace object read before
     /// its module initialized it is a `ReferenceError` (ECMA-262 2015 section 9.4.6.5).
-    pub(crate) fn own_property(&mut self, id: ObjId, k: &[u16]) -> JsResult<Option<Prop>> {
+    pub(crate) fn own_property(&mut self, id: ObjId, k: &Key) -> JsResult<Option<Prop>> {
         self.check_namespace_export(id, k)?;
         self.get_own_property(id, k)
     }
@@ -1821,75 +2147,96 @@ impl Interp {
         Ok(())
     }
 
-    /// [[GetProperty]]: the property found on the object or its prototype chain.
-    pub(crate) fn find_property(&self, id: ObjId, k: &[u16]) -> JsResult<Option<Prop>> {
-        Ok(self.find_property_on(id, k)?.map(|(_, p)| p))
+    /// [[GetProperty]]: the property found on the object or its prototype chain, through the
+    /// `getOwnPropertyDescriptor` and `getPrototypeOf` traps of the proxies on it.
+    pub(crate) fn find_property(&mut self, id: ObjId, k: &Key) -> JsResult<Option<Prop>> {
+        // One root slot holds the prototype the walk has reached; each hop replaces it.
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(Value::Undefined);
+        let r = (|| {
+            let mut cur = id;
+            loop {
+                match self.lookup(cur, k)? {
+                    Lookup::Found(p) => return Ok(Some(p)),
+                    Lookup::Missing => return Ok(None),
+                    Lookup::Proxy(p) => {
+                        if let Some(prop) = self.get_own_property(p, k)? {
+                            return Ok(Some(prop));
+                        }
+                        let Some(next) = self.get_prototype_of(p)? else { return Ok(None) };
+                        if let Some(root) = self.temp_roots.get_mut(mark) {
+                            *root = Value::Object(next);
+                        }
+                        self.use_fuel()?;
+                        cur = next;
+                    }
+                }
+            }
+        })();
+        self.temp_roots.truncate(mark);
+        r
     }
 
-    /// [`Self::find_property`], with the object on the prototype chain that has the property.
-    fn find_property_on(&self, id: ObjId, k: &[u16]) -> JsResult<Option<(ObjId, Prop)>> {
-        let mut cur = Some(id);
-        let mut steps = 0usize;
-        while let Some(o) = cur {
-            if let Some(p) = self.get_own_property(o, k)? {
-                return Ok(Some((o, p)));
-            }
-            // A typed array's prototypes are not searched for a numeric name (section 9.4.5.4).
-            if crate::builtins::binary::typed_key(self, o, k).is_some() {
-                return Ok(None);
-            }
-            cur = self.object(o)?.proto;
-            steps += 1;
-            if steps > 1_000_000 {
-                return internal("prototype chain too long");
-            }
+    /// The property found on the object or its prototype chain, running no script: a proxy on the
+    /// chain ends the search.
+    pub(crate) fn find_ordinary_property(&self, id: ObjId, k: &[u16]) -> JsResult<Option<Prop>> {
+        Ok(match self.lookup(id, k)? {
+            Lookup::Found(p) => Some(p),
+            Lookup::Missing | Lookup::Proxy(_) => None,
+        })
+    }
+
+    /// [[HasProperty]], through the `has` trap of a proxy on the prototype chain.
+    pub(crate) fn has_property(&mut self, id: ObjId, k: &Key) -> JsResult<bool> {
+        match self.lookup(id, k)? {
+            Lookup::Found(_) => Ok(true),
+            Lookup::Missing => Ok(false),
+            Lookup::Proxy(p) => self.proxy_has(p, &PropKey::Str(k.clone())),
         }
-        Ok(None)
     }
 
-    pub(crate) fn has_property(&self, id: ObjId, k: &[u16]) -> JsResult<bool> {
-        Ok(self.find_property(id, k)?.is_some())
-    }
-
-    /// [[Get]] starting at `start`, with `receiver` as `this` for a getter.
-    pub(crate) fn get_from(&mut self, start: ObjId, k: &[u16], receiver: &Value) -> JsResult<Value> {
+    /// [[Get]] starting at `start`, with `receiver` as `this` for a getter, through the `get` trap
+    /// of a proxy on the prototype chain.
+    pub(crate) fn get_from(&mut self, start: ObjId, k: &Key, receiver: &Value) -> JsResult<Value> {
         // An array index of an object of a host class with an indexer is the indexer's answer.
         if let Some(i) = array_index(k)
             && let Some(f) = self.host_indexer(start)?
         {
             return self.host_index(&f, start, crate::Data::Number(f64::from(i)), false);
         }
-        let found = self.find_property_on(start, k)?;
+        let (holder, found) = self.lookup_on(start, k)?;
         // A module's export read before the module ran is in its temporal dead zone (ECMA-262
         // 2015 section 9.4.6.8), whether the read starts at the namespace object or reaches it
         // through a prototype chain.
-        if let Some((holder, _)) = &found {
-            self.check_namespace_export(*holder, k)?;
+        if matches!(found, Lookup::Found(_)) {
+            self.check_namespace_export(holder, k)?;
         }
-        match found.map(|(_, p)| p) {
+        match found {
             // A name the object and its prototypes lack is the indexer's answer too.
-            None => match self.host_indexer(start)? {
+            Lookup::Missing => match self.host_indexer(start)? {
                 Some(f) => self.host_index(&f, start, Self::indexer_key(k), false),
                 None => Ok(Value::Undefined),
             },
-            Some(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
-            Some(Prop::Data { value, .. }) => Ok(value),
-            Some(Prop::Accessor { get: Some(g), .. }) => self.call(&Value::Object(g), receiver, &[]),
+            Lookup::Found(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
+            Lookup::Found(Prop::Data { value, .. }) => Ok(value),
+            Lookup::Found(Prop::Accessor { get: Some(g), .. }) => self.call(&Value::Object(g), receiver, &[]),
+            Lookup::Proxy(p) => self.proxy_get(p, &PropKey::Str(k.clone()), receiver, true),
         }
     }
 
     /// [[Get]] of a name that is not an array index, without the indexer of an object of a host
     /// class: a name the object and its prototypes lack is `undefined`. For names the engine looks
     /// up itself, such as `toJSON`, which a collection's indexer would answer with an error.
-    pub(crate) fn get_property_only(&mut self, start: ObjId, k: &[u16], receiver: &Value) -> JsResult<Value> {
-        let found = self.find_property_on(start, k)?;
-        if let Some((holder, _)) = &found {
-            self.check_namespace_export(*holder, k)?;
+    pub(crate) fn get_property_only(&mut self, start: ObjId, k: &Key, receiver: &Value) -> JsResult<Value> {
+        let (holder, found) = self.lookup_on(start, k)?;
+        if matches!(found, Lookup::Found(_)) {
+            self.check_namespace_export(holder, k)?;
         }
-        match found.map(|(_, p)| p) {
-            None | Some(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
-            Some(Prop::Data { value, .. }) => Ok(value),
-            Some(Prop::Accessor { get: Some(g), .. }) => self.call(&Value::Object(g), receiver, &[]),
+        match found {
+            Lookup::Missing | Lookup::Found(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
+            Lookup::Found(Prop::Data { value, .. }) => Ok(value),
+            Lookup::Found(Prop::Accessor { get: Some(g), .. }) => self.call(&Value::Object(g), receiver, &[]),
+            Lookup::Proxy(p) => self.proxy_get(p, &PropKey::Str(k.clone()), receiver, false),
         }
     }
 
@@ -1910,7 +2257,7 @@ impl Interp {
     }
 
     /// `base[k]` for any value (GetValue, section 8.7.1).
-    pub(crate) fn get_value(&mut self, base: &Value, k: &[u16]) -> JsResult<Value> {
+    pub(crate) fn get_value(&mut self, base: &Value, k: &Key) -> JsResult<Value> {
         if self.options.e4x && self.is_xml(base) {
             return self.xml_get(base, &Value::String(Str::from_units(k.to_vec())));
         }
@@ -1955,6 +2302,13 @@ impl Interp {
     /// arguments object rules of section 10.6). Returns whether the property was defined; with
     /// `throw` a rejection throws a `TypeError` instead.
     pub(crate) fn define_own_property(&mut self, id: ObjId, k: Key, desc: &Desc, throw: bool) -> JsResult<bool> {
+        if self.is_proxy(id) {
+            let defined = self.proxy_define_own_property(id, &PropKey::Str(k.clone()), desc)?;
+            if !defined {
+                return self.reject_bool(throw, &k, "the proxy's defineProperty trap returned false");
+            }
+            return Ok(true);
+        }
         match &self.object(id)?.class {
             Class::Array { length, length_writable } => {
                 let (length, length_writable) = (*length, *length_writable);
@@ -2006,7 +2360,7 @@ impl Interp {
     /// A module namespace object's [[DefineOwnProperty]] (ECMA-262 2020 section 9.4.6.5): only a
     /// descriptor that leaves an export as it is (enumerable, writable, not configurable, its
     /// current value) succeeds.
-    fn define_namespace_export(&mut self, id: ObjId, k: &[u16], desc: &Desc, throw: bool) -> JsResult<bool> {
+    fn define_namespace_export(&mut self, id: ObjId, k: &Key, desc: &Desc, throw: bool) -> JsResult<bool> {
         let Some(Prop::Data { value, .. }) = self.own_property(id, k)? else {
             return self.reject_bool(throw, k, "a module namespace object is not extensible");
         };
@@ -2137,8 +2491,11 @@ impl Interp {
     /// The names of an object's own properties (section 15.2.3.4): a String object's indices and
     /// `length` first, then the rest in the order they were added, which is the order `for-in`
     /// visits them, then an array's `length`. Each name takes a unit of fuel, and the heap for the
-    /// list is checked first.
-    pub(crate) fn own_keys(&mut self, id: ObjId) -> JsResult<Vec<Key>> {
+    /// list is checked first. A proxy's names come from its `ownKeys` trap.
+    pub(crate) fn own_keys(&mut self, id: ObjId) -> JsResult<HeldKeys> {
+        if self.is_proxy(id) {
+            return self.proxy_own_keys(id, false);
+        }
         let o = self.object(id)?;
         // A typed array's indices come first, as a String object's do (section 9.4.5.6).
         let string_len = match &o.class {
@@ -2149,7 +2506,8 @@ impl Interp {
         let is_string = matches!(o.class, Class::String(_));
         let is_array = matches!(o.class, Class::Array { .. });
         let count = o.props.len().saturating_add(string_len).saturating_add(usize::from(is_string || is_array));
-        self.reserve_heap(index_keys_bytes(string_len).saturating_add(count.saturating_mul(KEY_ENTRY_BYTES)))?;
+        let mut held = HeldBytes::new(self);
+        held.add(self, index_keys_bytes(string_len).saturating_add(count.saturating_mul(KEY_ENTRY_BYTES)))?;
         let mut out = Vec::with_capacity(count);
         for i in 0..string_len {
             self.use_fuel()?;
@@ -2165,7 +2523,20 @@ impl Interp {
         if is_array {
             out.push(key("length"));
         }
-        Ok(out)
+        Ok(HeldKeys { keys: out, syms: Vec::new(), ordered: None, held })
+    }
+
+    pub(crate) fn ecma_own_keys(&mut self, id: ObjId) -> JsResult<HeldKeys> {
+        if self.is_proxy(id) {
+            return self.proxy_own_keys(id, true);
+        }
+        let mut keys = self.own_keys(id)?;
+        if matches!(self.object(id)?.class, Class::Array { .. }) {
+            let length = keys.pop().ok_or_else(|| Abrupt::Internal("array has no length key".into()))?;
+            keys.insert(0, length);
+        }
+        keys.sort_by_key(|k| array_index(k).map_or((1, 0), |n| (0, n)));
+        Ok(keys)
     }
 
     /// Runs `f` with `values` kept reachable for any collection it starts.
@@ -2185,8 +2556,15 @@ impl Interp {
         Ok(())
     }
 
-    /// [[Put]] (section 8.12.5).
+    /// [[Put]] (section 8.12.5). On a proxy, or past a proxy on the prototype chain, it is the
+    /// proxy's [[Set]] with the object as the receiver (ECMA-262 2020 sections 9.1.9 and 9.5.9).
     pub(crate) fn put(&mut self, id: ObjId, k: Key, v: Value, throw: bool) -> JsResult<()> {
+        if self.is_proxy(id) {
+            if !self.set_with_receiver(id, k.clone(), v, &Value::Object(id))? {
+                return self.reject(throw, &k, "the proxy did not set it");
+            }
+            return Ok(());
+        }
         if let Some(n) = crate::builtins::binary::typed_key(self, id, &k) {
             return crate::builtins::binary::set_element(self, id, n, &v);
         }
@@ -2194,7 +2572,7 @@ impl Interp {
         if matches!(self.object(id)?.class, Class::ModuleNamespace(_)) {
             return self.reject(throw, &k, "a module namespace object is read-only");
         }
-        match self.get_own_property(id, &k)? {
+        match self.ordinary_own_property(id, &k)? {
             Some(Prop::Data { flags, .. }) => {
                 if flags & WRITABLE == 0 {
                     return self.reject(throw, &k, "it is read-only");
@@ -2205,25 +2583,23 @@ impl Interp {
             Some(Prop::Accessor { set: None, .. }) => return self.reject(throw, &k, "it has only a getter"),
             None => {}
         }
-        let mut inherited = None;
-        let mut cur = self.object(id)?.proto;
-        let mut steps = 0usize;
-        while let Some(o) = cur {
-            // A write that reaches a module namespace object on the prototype chain is refused
-            // there too: its [[Set]] returns false for every key.
-            if matches!(self.object(o)?.class, Class::ModuleNamespace(_)) {
-                return self.reject(throw, &k, "a module namespace object is read-only");
+        let proto = self.object(id)?.proto;
+        let lookup = match proto {
+            Some(p) => self.lookup_for_set(p, &k)?,
+            None => SetLookup::Missing,
+        };
+        let inherited = match lookup {
+            SetLookup::ReadOnly => return self.reject(throw, &k, "a module namespace object is read-only"),
+            SetLookup::TypedArray(..) => return Ok(()),
+            SetLookup::Proxy(p) => {
+                if !self.set_with_receiver(p, k.clone(), v, &Value::Object(id))? {
+                    return self.reject(throw, &k, "the proxy did not set it");
+                }
+                return Ok(());
             }
-            if let Some(p) = self.get_own_property(o, &k)? {
-                inherited = Some(p);
-                break;
-            }
-            cur = self.object(o)?.proto;
-            steps += 1;
-            if steps > 1_000_000 {
-                return internal("prototype chain too long");
-            }
-        }
+            SetLookup::Found(prop) => Some(prop),
+            SetLookup::Missing => None,
+        };
         match inherited {
             Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), &Value::Object(id), &[v]).map(drop),
             Some(Prop::Accessor { set: None, .. }) => return self.reject(throw, &k, "it has only a getter"),
@@ -2294,11 +2670,19 @@ impl Interp {
     }
 
     /// [[Delete]] (section 8.12.7).
-    pub(crate) fn delete(&mut self, id: ObjId, k: &[u16], throw: bool) -> JsResult<bool> {
+    pub(crate) fn delete(&mut self, id: ObjId, k: &Key, throw: bool) -> JsResult<bool> {
+        if self.is_proxy(id) {
+            let deleted = self.proxy_delete(id, &PropKey::Str(k.clone()))?;
+            if !deleted && throw {
+                let key = String::from_utf16_lossy(k);
+                return Err(self.type_error(&format!("cannot delete property '{key}': the proxy's deleteProperty trap returned false")));
+            }
+            return Ok(deleted);
+        }
         // A typed array's element cannot be deleted, and a numeric name it has no element for
         // is not a property it can hold (section 9.4.5.6 of later editions).
         if crate::builtins::binary::typed_key(self, id, k).is_some() {
-            if self.get_own_property(id, k)?.is_none() {
+            if self.ordinary_own_property(id, k)?.is_none() {
                 return Ok(true);
             }
             if throw {
@@ -2307,7 +2691,7 @@ impl Interp {
             }
             return Ok(false);
         }
-        match self.get_own_property(id, k)? {
+        match self.ordinary_own_property(id, k)? {
             None => Ok(true),
             Some(p) if p.configurable() => {
                 let o = self.object_mut(id)?;
@@ -2346,8 +2730,17 @@ impl Interp {
             _ => {
                 let proto = self.primitive_proto(base, &k)?;
                 let own = matches!(base, Value::String(s) if is(&k, "length") || array_index(&k).is_some_and(|i| (i as usize) < s.len()));
-                if !own && let Some(Prop::Accessor { set: Some(s), .. }) = self.find_property(proto, &k)? {
-                    return self.call(&Value::Object(s), base, &[v]).map(drop);
+                if !own {
+                    match self.lookup(proto, &k)? {
+                        Lookup::Found(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), base, &[v]).map(drop),
+                        Lookup::Proxy(p) => {
+                            if !self.set_with_receiver(p, k.clone(), v, base)? {
+                                return self.reject(strict, &k, "the proxy did not set it");
+                            }
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
                 }
                 self.reject(strict, &k, "the value is a primitive")
             }
@@ -2712,8 +3105,13 @@ impl Interp {
             Some(_) => self.heap.alloc_env(Env::Decl { bindings: PropMap::default(), outer: Some(env) }),
             None => env,
         };
+        let is_async = code.is_async;
         let generator = code.generator.then(|| self.symbols.objects.map(|o| (o.generator_function_proto, o.generator_proto))).flatten();
-        let proto = generator.map_or(self.intrinsics.function_proto, |(function_proto, _)| function_proto);
+        let proto = match (generator, self.promises.async_function_proto) {
+            (Some((function_proto, _)), _) => function_proto,
+            (None, Some(p)) if is_async => p,
+            _ => self.intrinsics.function_proto,
+        };
         let length = code.length;
         let strict = code.strict;
         let arrow = code.arrow;
@@ -2744,6 +3142,15 @@ impl Interp {
         // `prototype` and cannot be constructed (sections 14.2.16 and 14.3.8); a class
         // constructor gets its `prototype` from the class.
         if arrow || method || class_ctor {
+            return Ok(f);
+        }
+        // An async function has no `prototype` and cannot be constructed (ECMA-262 2017 section
+        // 25.5.4), and must not have own `caller` or `arguments` properties, restricted or not, in
+        // sloppy code too (section 16.2).
+        if is_async {
+            if let Some(name) = self_name {
+                self.env_insert(env, name, Binding::new(Value::Object(f), false, false))?;
+            }
             return Ok(f);
         }
         let p = self.new_object();
@@ -2932,9 +3339,13 @@ impl Interp {
         Ok(())
     }
 
-    /// Assigns a function declared in a block to the variable of the same name.
+    /// Assigns a function declared in a block to the variable of the same name, unless the
+    /// variable of script or eval code was not declared.
     fn op_annex_b(&mut self, n: u32) -> JsResult<()> {
         let name = self.name(n)?;
+        if self.frame()?.annex_off.contains(&name) {
+            return self.pop().map(drop);
+        }
         let v = self.peek(0)?;
         let var_env = self.frame()?.var_env;
         match self.heap.env(var_env) {
@@ -3044,14 +3455,71 @@ impl Interp {
     ///
     /// For a String object, the heap budget for all its index names is checked before any is
     /// built. Each index name and each property visited takes a unit of fuel.
-    fn enumerable_keys(&mut self, id: ObjId) -> JsResult<Vec<Key>> {
+    ///
+    /// The map records each proxy's listed positions and the proxy returned by its prototype lookup.
+    /// Listing roots remain until `op_for_in_start` installs the iterator.
+    fn enumerable_keys(&mut self, id: ObjId) -> JsResult<(Vec<Key>, HashMap<ObjId, Listed>)> {
         if self.options.e4x && self.is_xml(&Value::Object(id)) {
-            return self.xml_enumerate(id);
+            return Ok((self.xml_enumerate(id)?, HashMap::new()));
         }
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
+        let slot = self.temp_roots.len();
+        self.temp_roots.push(Value::Undefined);
+        self.enumerable_keys_from(id, slot)
+    }
+
+    /// [`Self::enumerable_keys`] after the XML case. A proxy on the chain gives its names with its
+    /// `ownKeys` trap and the next object with its `getPrototypeOf` trap.
+    /// `temp_roots[slot]` roots the current proxy through that lookup, then the returned prototype.
+    /// Descriptors are checked when iteration reaches each name.
+    fn enumerable_keys_from(&mut self, id: ObjId, slot: usize) -> JsResult<(Vec<Key>, HashMap<ObjId, Listed>)> {
+        // Each name met on the chain, with its position in `out` when it is listed.
+        let mut seen: std::collections::HashMap<Key, Option<u32>> = std::collections::HashMap::new();
+        let mut held = HeldBytes::new(self);
+        let mut out: Vec<Key> = Vec::new();
+        let mut listed = HashMap::new();
+        let mut proxy_positions: std::collections::HashSet<(ObjId, u32)> = std::collections::HashSet::new();
+        let next_pos = |out: &Vec<Key>| u32::try_from(out.len()).unwrap_or(u32::MAX);
         let mut cur = Some(id);
         while let Some(o) = cur {
+            if self.is_proxy(o) {
+                if let Some(root) = self.temp_roots.get_mut(slot) {
+                    *root = Value::Object(o);
+                }
+                self.temp_roots.push(Value::Object(o));
+                let keys = self.own_keys(o)?;
+                let mut positions = Vec::new();
+                for k in keys {
+                    self.use_fuel()?;
+                    let pos = match seen.get(&k) {
+                        Some(pos) => *pos,
+                        None => {
+                            held.add(self, string_bytes(k.len()).saturating_add(2 * KEY_ENTRY_BYTES))?;
+                            let pos = next_pos(&out);
+                            seen.insert(k.clone(), Some(pos));
+                            out.push(k);
+                            Some(pos)
+                        }
+                    };
+                    // A name an earlier object has but does not list is not listed again.
+                    // A proxy met again on the chain records each position once.
+                    if let Some(pos) = pos.filter(|&pos| !proxy_positions.contains(&(o, pos))) {
+                        held.add(self, SOURCE_ENTRY_BYTES.saturating_add(KEY_ENTRY_BYTES))?;
+                        proxy_positions.insert((o, pos));
+                        positions.push(pos);
+                    }
+                }
+                held.add(self, LISTED_ENTRY_BYTES)?;
+                cur = self.get_prototype_of(o)?;
+                let prototype = cur.filter(|&p| self.is_proxy(p));
+                // A proxy met again on the chain keeps the names its earlier visits listed.
+                let entry = listed.entry(o).or_insert_with(|| Listed { prototype, positions: Vec::new() });
+                entry.prototype = prototype;
+                entry.positions.append(&mut positions);
+                if let Some(root) = self.temp_roots.get_mut(slot) {
+                    *root = cur.map_or(Value::Undefined, Value::Object);
+                }
+                continue;
+            }
             let obj = self.object(o)?;
             let string_len = match &obj.class {
                 Class::String(s) => Some(s.len()),
@@ -3064,50 +3532,75 @@ impl Interp {
                 for i in 0..len {
                     self.use_fuel()?;
                     let k = index_key(u32::try_from(i).unwrap_or(u32::MAX));
-                    if seen.insert(k.clone()) {
+                    if !seen.contains_key(&k) {
+                        held.add(self, string_bytes(k.len()).saturating_add(2 * KEY_ENTRY_BYTES))?;
+                        seen.insert(k.clone(), Some(next_pos(&out)));
                         out.push(k);
                     }
                 }
             }
-            if is_array {
-                seen.insert(key("length"));
+            if is_array && !seen.contains_key(&key("length")) {
+                held.add(self, string_bytes(6) + KEY_ENTRY_BYTES)?;
+                seen.insert(key("length"), None);
             }
             for _ in 0..self.object(o)?.props.len() {
                 self.use_fuel()?;
             }
+            let retained = self
+                .object(o)?
+                .props
+                .iter()
+                .filter(|(k, _)| !seen.contains_key(*k))
+                .fold(0usize, |bytes, (k, _)| bytes.saturating_add(string_bytes(k.len()) + 2 * KEY_ENTRY_BYTES));
+            held.add(self, retained)?;
             let obj = self.object(o)?;
             for (k, p) in obj.props.iter() {
-                if seen.insert(k.clone()) && p.enumerable() {
-                    out.push(k.clone());
+                if !seen.contains_key(k) {
+                    let pos = p.enumerable().then(|| next_pos(&out));
+                    seen.insert(k.clone(), pos);
+                    if pos.is_some() {
+                        out.push(k.clone());
+                    }
                 }
             }
             cur = obj.proto;
         }
-        Ok(out)
+        // Sorted once after the walk, for the iterator's binary search.
+        for entry in listed.values_mut() {
+            entry.positions.sort_unstable();
+            entry.positions.dedup();
+            entry.positions.shrink_to_fit();
+        }
+        Ok((out, listed))
     }
 
     fn op_for_in_start(&mut self) -> JsResult<()> {
+        let saved = self.temp_roots.len();
+        let r = self.op_for_in_start_rooted();
+        self.temp_roots.truncate(saved);
+        r
+    }
+
+    fn op_for_in_start_rooted(&mut self) -> JsResult<()> {
         let v = self.peek(0)?;
-        let (keys, object) = if v.is_nullish() {
-            (Vec::new(), None)
+        let ((keys, listed), object) = if v.is_nullish() {
+            ((Vec::new(), HashMap::new()), None)
         } else {
             let o = self.to_object(&v)?;
             // A wrapper made by ToObject is not on the stack; a collection while the names are
             // listed or their bytes reserved must not free it.
-            let saved = self.temp_roots.len();
             self.temp_roots.push(Value::Object(o));
             // Listing a namespace object's exports does not read them (ECMA-262 2015 section
             // 9.4.6.11, [[Enumerate]]), so an export still in its temporal dead zone is listed.
-            let keys = self.enumerable_keys(o).and_then(|keys| {
-                let bytes = keys.iter().map(|k| string_bytes(k.len())).sum::<usize>();
+            let keys = self.enumerable_keys(o).and_then(|(keys, listed)| {
+                let bytes = keys.iter().map(|k| string_bytes(k.len())).sum::<usize>() + listed_bytes(&listed);
                 self.reserve_heap(bytes)?;
                 self.heap.bytes = self.heap.bytes.saturating_add(bytes);
-                Ok(keys)
+                Ok((keys, listed))
             });
-            self.temp_roots.truncate(saved);
             (keys?, Some(o))
         };
-        let iter = self.heap.alloc_object(Object::new(Class::ForIn(Box::new(ForIn { keys, pos: 0, object })), None));
+        let iter = self.heap.alloc_object(Object::new(Class::ForIn(Box::new(ForIn { keys, listed, pos: 0, object })), None));
         self.replace(1, Value::Object(iter))
     }
 
@@ -3116,20 +3609,99 @@ impl Interp {
         loop {
             let Class::ForIn(state) = &mut self.object_mut(iter)?.class else { return internal("not a for-in iterator") };
             let Some(k) = state.keys.get(state.pos).cloned() else { return self.jump_to(target) };
+            let pos = u32::try_from(state.pos).unwrap_or(u32::MAX);
             state.pos += 1;
             let object = state.object;
-            if let Some(o) = object
-                && self.scope_has(o, &k)?
-            {
+            let Some(o) = object else { continue };
+            let visit =
+                if self.options.e4x && self.is_xml(&Value::Object(o)) { self.scope_has(o, &k)? } else { self.for_in_still_has(iter, o, &k, pos)? };
+            if visit {
                 return self.push(Value::String(Str::from_rc(k)));
             }
         }
     }
 
+    /// Whether `for-in` over `o` still visits `k` (section 12.6.4; ECMA-262 2020 section
+    /// 13.7.5.15): the property found first on the chain, on an ordinary object or through a
+    /// proxy's `getOwnPropertyDescriptor` trap, is enumerable. After a proxy without the property,
+    /// the objects that follow it are searched. A name deleted or made non-enumerable after the
+    /// names were listed is skipped, on an ordinary object as on a proxy. A proxy's `has` trap is
+    /// not asked. Each proxy on the chain takes a unit of fuel.
+    ///
+    /// `pos` is the position of `k` in the names of the loop `iter`. A proxy is asked through its
+    /// `getOwnPropertyDescriptor` trap only when its `ownKeys` trap returned `k` while the names
+    /// were listed, or when the same prototype lookup returns a fresh proxy of that target.
+    /// Recorded proxies can move on the chain; any other proxy cannot hide an inherited name.
+    /// A typed array without the element `k` names does not hide its prototypes' `k`.
+    fn for_in_still_has(&mut self, iter: ObjId, o: ObjId, k: &Key, pos: u32) -> JsResult<bool> {
+        // One root slot holds the proxy the walk has reached, then the prototype it gave.
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(Value::Undefined);
+        let r = self.for_in_still_has_rooted(iter, o, k, pos, mark);
+        self.temp_roots.truncate(mark);
+        r
+    }
+
+    fn for_in_still_has_rooted(&mut self, iter: ObjId, mut cur: ObjId, k: &Key, pos: u32, slot: usize) -> JsResult<bool> {
+        let mut steps = 0usize;
+        let mut candidate = None;
+        loop {
+            if self.is_proxy(cur) {
+                if let Some(root) = self.temp_roots.get_mut(slot) {
+                    *root = Value::Object(cur);
+                }
+                self.use_fuel()?;
+                let source = self.for_in_listing_proxy(iter, cur, candidate)?;
+                let Class::ForIn(state) = &self.object(iter)?.class else { return internal("not a for-in iterator") };
+                let listed = source.and_then(|p| state.listed.get(&p));
+                candidate = listed.and_then(|l| l.prototype);
+                if listed.is_some_and(|l| l.positions.binary_search(&pos).is_ok())
+                    && let Some(prop) = self.get_own_property(cur, k)?
+                {
+                    return Ok(prop.enumerable());
+                }
+                let Some(next) = self.get_prototype_of(cur)? else { return Ok(false) };
+                if let Some(root) = self.temp_roots.get_mut(slot) {
+                    *root = Value::Object(next);
+                }
+                cur = next;
+                continue;
+            }
+            candidate = None;
+            if let Some(prop) = self.ordinary_own_property(cur, k)? {
+                return Ok(prop.enumerable());
+            }
+            let Some(next) = self.object(cur)?.proto else { return Ok(false) };
+            steps += 1;
+            if steps > 1_000_000 {
+                return internal("prototype chain too long");
+            }
+            cur = next;
+        }
+    }
+
+    /// Finds a recorded proxy by identity or by the preceding proxy's recorded prototype lookup.
+    fn for_in_listing_proxy(&self, iter: ObjId, proxy: ObjId, candidate: Option<ObjId>) -> JsResult<Option<ObjId>> {
+        let Class::ForIn(state) = &self.object(iter)?.class else { return internal("not a for-in iterator") };
+        if state.listed.contains_key(&proxy) {
+            return Ok(Some(proxy));
+        }
+        let target = |p: ObjId| match self.heap.object(p).map(|o| &o.class) {
+            Some(Class::Proxy(d)) => d.target,
+            _ => None,
+        };
+        let Some(own) = target(proxy) else { return Ok(None) };
+        Ok(candidate.filter(|&p| target(p) == Some(own)))
+    }
+
     // ---- calls ----
 
     pub(crate) fn is_callable(&self, v: &Value) -> bool {
-        v.as_object().and_then(|o| self.heap.object(o)).is_some_and(|o| matches!(o.class, Class::Function(_)))
+        v.as_object().and_then(|o| self.heap.object(o)).is_some_and(|o| match &o.class {
+            Class::Function(_) => true,
+            Class::Proxy(p) => p.callable,
+            _ => false,
+        })
     }
 
     pub(crate) fn func_of(&self, v: &Value) -> Option<Func> {
@@ -3143,7 +3715,19 @@ impl Interp {
     /// JavaScript comes back to be entered by the caller.
     fn prepare_call(&mut self, mut f: Value, mut this: Value, mut args: Vec<Value>) -> JsResult<Prepared> {
         loop {
-            let Some(func) = self.func_of(&f) else { return Err(self.type_error("the value is not a function")) };
+            let Some(func) = self.func_of(&f) else {
+                if let Some(p) = f.as_object().filter(|&p| self.is_proxy(p)) {
+                    // A proxy without an `apply` trap calls its target, which the loop takes next.
+                    match self.proxy_call(p, &this, &args)? {
+                        ProxyCall::Target(target) => {
+                            f = Value::Object(target);
+                            continue;
+                        }
+                        ProxyCall::Done(v) => return Ok(Prepared::Done(v)),
+                    }
+                }
+                return Err(self.type_error("the value is not a function"));
+            };
             match func {
                 Func::Closure { code, .. } if code.class_ctor => {
                     return Err(self.type_error("a class constructor cannot be called without 'new'"));
@@ -3231,8 +3815,23 @@ impl Interp {
         }
     }
 
-    /// The elements of an array-like `apply` argument (section 15.3.4.3).
+    /// The elements of an array-like `apply` argument (section 15.3.4.3), its length read with
+    /// ToUint32, or with ToLength in a run with [`crate::Options::es2015`] (ECMA-262 2015 sections
+    /// 19.2.3.1 and 7.3.17), where a negative length gives no elements.
     fn list_from_array_like(&mut self, list: &Value) -> JsResult<Vec<Value>> {
+        self.array_like_list(list, self.options.es2015)
+    }
+
+    /// CreateListFromArrayLike (ECMA-262 2020 section 7.3.17) for `Reflect.apply` and
+    /// `Reflect.construct`: the length is read with ToLength (section 7.1.20), so a negative
+    /// length gives no elements.
+    pub(crate) fn create_list_from_array_like(&mut self, list: &Value) -> JsResult<Vec<Value>> {
+        self.array_like_list(list, true)
+    }
+
+    /// The elements of the array-like `list`, its length read with ToLength when `to_length` is
+    /// set and with ToUint32 otherwise.
+    fn array_like_list(&mut self, list: &Value, to_length: bool) -> JsResult<Vec<Value>> {
         let Value::Object(o) = list else {
             if list.is_nullish() {
                 return Ok(Vec::new());
@@ -3240,7 +3839,16 @@ impl Interp {
             return Err(self.type_error("the argument list is not an object"));
         };
         let len = self.get_from(*o, &key("length"), list)?;
-        let n = to_uint32(self.to_number(&len)?) as usize;
+        let len = self.to_number(&len)?;
+        let n = if !to_length {
+            to_uint32(len) as usize
+        } else if len.is_nan() || len <= 0.0 {
+            0
+        } else if len.trunc() > MAX_APPLY_ARGS as f64 {
+            MAX_APPLY_ARGS + 1
+        } else {
+            to_uint32(len) as usize
+        };
         if n > MAX_APPLY_ARGS {
             return Err(self.throw(ErrorType::Range, "too many arguments"));
         }
@@ -3302,6 +3910,7 @@ impl Interp {
     /// the stack.
     pub(crate) fn enter_function(&mut self, entry: Entry, construct: Option<ObjId>, boundary: bool) -> JsResult<()> {
         let Entry { callee, code, env, this, args, new_target } = entry;
+        let code_is_async = code.is_async;
         self.check_frame_room()?;
         let params = code.params.iter().chain(&code.pattern_names).fold(0usize, |total, p| total.saturating_add(binding_bytes(p.len())));
         // An arrow function reads the `arguments` object of the function around it.
@@ -3363,6 +3972,8 @@ impl Interp {
                 completion: Value::Undefined,
                 boundary,
                 generator: None,
+                async_promise: None,
+                annex_off: AnnexOff::new(),
                 chained: false,
                 pending_module: false,
             });
@@ -3370,7 +3981,16 @@ impl Interp {
         };
         let r = enter();
         self.temp_roots.truncate(mark);
-        r
+        r?;
+        // An async function's call makes its promise first thing (section 25.5.5.2); the frame
+        // keeps what the function holds reachable while it is made.
+        if code_is_async && let Err(e) = self.start_async_call() {
+            if let Some(frame) = self.frames.pop() {
+                self.stack.truncate(frame.base);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Declaration binding instantiation for function code (section 10.5). Each parameter and
@@ -3560,6 +4180,7 @@ impl Interp {
                 Some(Func::Data { f, name, read }) => self.call_data(&f, &name, &Value::Undefined, &args, &read),
                 _ => self.call(&host, &Value::Undefined, &args),
             };
+            let mut stop = Ok(());
             if let Err(e) = &answer
                 && let Some(failed) = failed
             {
@@ -3567,11 +4188,15 @@ impl Interp {
                 if let Abrupt::Throw(v) = e {
                     self.temp_roots.push(v.clone());
                 }
-                failed(self, &keep);
+                stop = failed(self, &keep);
             }
             self.temp_roots.truncate(mark);
+            // A stop from `failed` is not masked by a thrown error the script could catch.
+            if matches!(answer, Err(Abrupt::Throw(_))) {
+                stop?;
+            }
             let answer = answer?;
-            let r = Resumption { resume, keep };
+            let r = Resumption { resume, keep, failed };
             if self.waiting && !was_waiting {
                 self.resuming = Some(r);
                 return Ok(answer);
@@ -3760,10 +4385,11 @@ impl Interp {
         };
         self.stack.truncate(start);
         self.check_frame_room()?;
-        let env = self.instantiate_pending(&code, env, var_env, true)?;
+        let (env, annex_off) = self.instantiate_pending(&code, env, var_env, true)?;
         self.push_code_frame(code, env, var_env, this, false)?;
-        // The eval code reads `this` the way the code that called it does (section 18.2.1.1).
         let frame = self.frame_mut()?;
+        frame.annex_off = annex_off;
+        // The eval code reads `this` the way the code that called it does (section 18.2.1.1).
         frame.this_in_env = this_in_env;
         frame.new_target = new_target.and_then(|v| v.as_object());
         Ok(())
@@ -3772,7 +4398,7 @@ impl Interp {
     /// [`Self::instantiate_global`] with `code` and its environment `env` kept reachable, and the
     /// code counted against the heap, until its frame holds them: the scopes and functions it
     /// makes can collect.
-    fn instantiate_pending(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<EnvId> {
+    fn instantiate_pending(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, AnnexOff)> {
         let mark = self.temp_envs.len();
         self.temp_envs.push(env);
         self.temp_codes.push(code.clone());
@@ -3798,7 +4424,9 @@ impl Interp {
         r
     }
 
-    /// Declares `code`'s variables and functions and pushes its boundary frame, ready to run.
+    /// Declares `code`'s variables and functions and pushes its boundary frame, ready to run. The
+    /// frame limit and the heap, with a script's `let` and `const` names, are checked before
+    /// anything is declared.
     pub(crate) fn enter_global(&mut self, code: Rc<Code>, is_eval: bool) -> JsResult<()> {
         // A script's `let` and `const` names are counted with its declarations, so none of them
         // is declared unless all of them fit.
@@ -3814,8 +4442,10 @@ impl Interp {
         // The frame limit is checked before anything is declared, so a script that cannot start
         // leaves the global scope as it was.
         self.check_frame_room()?;
-        let env = self.instantiate_pending(&code, env, var_env, is_eval)?;
-        self.push_code_frame(code, env, var_env, Value::Object(global), true)
+        let (env, annex_off) = self.instantiate_pending(&code, env, var_env, is_eval)?;
+        self.push_code_frame(code, env, var_env, Value::Object(global), true)?;
+        self.frame_mut()?.annex_off = annex_off;
+        Ok(())
     }
 
     /// The environment global code runs in: the one that holds the scripts' `let` and `const`
@@ -3824,10 +4454,18 @@ impl Interp {
         self.global_lex
     }
 
-    /// Sets [`Options::es2015`] for the next runs. The first run with it on gives the built-in
-    /// functions their ECMAScript 2015 `name` and `length` ([`crate::builtins::es2015_names`]).
+    /// Sets [`Options::es2015`] for the next runs; turning it off turns [`Options::es2017`] off too.
+    /// The first run with it on gives the built-in functions their ECMAScript 2015 `name` and
+    /// `length` ([`crate::builtins::es2015_names`]).
     pub(crate) fn set_es2015(&mut self, es2015: bool) {
         self.options.es2015 = es2015;
+        self.options.es2017 &= es2015;
+    }
+
+    /// Sets [`Options::es2017`] for the next runs; turning it on turns [`Options::es2015`] on too.
+    pub(crate) fn set_es2017(&mut self, es2017: bool) {
+        self.options.es2017 = es2017;
+        self.options.es2015 |= es2017;
     }
 
     /// Declares a script's top-level `let` and `const` names in the global scope, uninitialized
@@ -3938,6 +4576,8 @@ impl Interp {
             completion: Value::Undefined,
             boundary,
             generator: None,
+            async_promise: None,
+            annex_off: AnnexOff::new(),
             chained: false,
             pending_module: false,
         });
@@ -3955,7 +4595,8 @@ impl Interp {
         let scope = self.global_lex;
         let env = self.heap.alloc_env(Env::Decl { bindings: PropMap::default(), outer: Some(scope) });
         self.temp_envs.push(env);
-        let lex = self.instantiate_global(code, env, env, true)?;
+        // Module code is strict, so no block function needs its variable left alone.
+        let (lex, _annex_off) = self.instantiate_global(code, env, env, true)?;
         self.temp_envs.push(lex);
         Ok((lex, env))
     }
@@ -4064,8 +4705,12 @@ impl Interp {
     ///
     /// Gives the environment the code runs in: `env`, or with [`Options::es2015`] eval code's own
     /// environment of its `let` and `const` names. A script's `let` and `const` names go in the
-    /// global scope ([`Self::declare_global_lexical`]).
-    fn instantiate_global(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<EnvId> {
+    /// global scope ([`Self::declare_global_lexical`]). Eval code outside strict mode code is
+    /// checked against the `let` and `const` names around it ([`Self::check_eval_vars`]) with the
+    /// option on or off, so it also meets the names that earlier runs of a kept realm declared.
+    /// Also gives the names of [`Code::annex_vars`] that [`Self::annex_var_declarable`] did not
+    /// declare.
+    fn instantiate_global(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, AnnexOff)> {
         // Strict eval code's own environment is in no frame yet, so it is a root while the
         // declarations reserve heap.
         let mark = self.temp_envs.len();
@@ -4076,11 +4721,11 @@ impl Interp {
     }
 
     /// [`Self::instantiate_global`] with `env` and `var_env` in [`Self::temp_envs`].
-    fn instantiate_global_rooted(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<EnvId> {
+    fn instantiate_global_rooted(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, AnnexOff)> {
         let configurable = if is_eval { CONFIGURABLE } else { 0 };
-        if is_eval && !code.strict && self.options.es2015 {
+        if is_eval && !code.strict {
             self.check_eval_vars(code, env, var_env)?;
-            if var_env == self.global_env {
+            if self.options.es2015 && var_env == self.global_env {
                 self.check_global_functions(code)?;
                 self.check_global_vars(code)?;
             }
@@ -4098,7 +4743,8 @@ impl Interp {
         // some of it (a script's names in the global scope were checked with the declarations
         // before they were added). Their environment stays reachable if the check collects.
         self.temp_envs.push(lex);
-        let r = self.reserve_heap(declaration_bytes(code)).and_then(|()| self.declare_global_functions_and_vars(code, lex, var_env, configurable));
+        let r =
+            self.reserve_heap(declaration_bytes(code)).and_then(|()| self.declare_global_functions_and_vars(code, (env, lex), var_env, configurable));
         self.temp_envs.pop();
         if r.is_err() && global_lets {
             // A script that stops before it runs, at a limit, leaves none of its `let` and `const`
@@ -4110,12 +4756,19 @@ impl Interp {
                 }
             }
         }
-        r.map(|()| lex)
+        r.map(|annex_off| (lex, annex_off))
     }
 
     /// Declares the functions and variables of global or eval code for
-    /// [`Self::instantiate_global_rooted`], each taking a unit of fuel.
-    fn declare_global_functions_and_vars(&mut self, code: &Rc<Code>, lex: EnvId, var_env: EnvId, configurable: u8) -> JsResult<()> {
+    /// [`Self::instantiate_global_rooted`], each taking a unit of fuel, and gives the names of
+    /// [`Code::annex_vars`] that [`Self::annex_var_declarable`] did not declare.
+    fn declare_global_functions_and_vars(
+        &mut self,
+        code: &Rc<Code>,
+        (env, lex): (EnvId, EnvId),
+        var_env: EnvId,
+        configurable: u8,
+    ) -> JsResult<AnnexOff> {
         // Functions close over the code's own environment with ES2015's scoping, and over its
         // variable environment otherwise (ECMA-262 5.1 section 13). When that is the global
         // object's, they close over the global scope inside it, which also holds the scripts'
@@ -4132,7 +4785,13 @@ impl Interp {
             self.use_fuel()?;
             let Some(fcode) = code.functions.get(*fi as usize).cloned() else { return internal("function out of range") };
             let f = self.make_closure(fcode, scope)?;
-            self.declare(var_env, name, Some(Value::Object(f)), configurable)?;
+            // Declaring it can run a proxy's traps on the global object's prototype chain, and
+            // their script can collect, so the new function is a root until it is declared.
+            let mark = self.temp_roots.len();
+            self.temp_roots.push(Value::Object(f));
+            let declared = self.declare(var_env, name, Some(Value::Object(f)), configurable);
+            self.temp_roots.truncate(mark);
+            declared?;
             self.note_global_var(on_global, name)?;
         }
         for v in &code.vars {
@@ -4140,7 +4799,55 @@ impl Interp {
             self.declare(var_env, v, None, configurable)?;
             self.note_global_var(on_global, v)?;
         }
-        Ok(())
+        let mut annex_off = AnnexOff::new();
+        for v in &code.annex_vars {
+            self.use_fuel()?;
+            if !self.annex_var_declarable(v, env, var_env)? {
+                annex_off.insert(v.clone());
+                continue;
+            }
+            self.declare(var_env, v, None, configurable)?;
+            if on_global {
+                self.global_vars.insert(v.clone());
+            }
+        }
+        Ok(annex_off)
+    }
+
+    /// A block function's variable in script or eval code can be declared (Annex B.3.3.2 and
+    /// B.3.3.3, <https://tc39.es/ecma262/#sec-web-compat-globaldeclarationinstantiation>): no
+    /// `let`, `const` or block function from `env` out to `var_env` has the name, a `catch`
+    /// parameter does not count, no parameter has the name when the code is in a default
+    /// parameter's value (B.3.2.3), and on the global object the name is its own property or the
+    /// object is extensible. Each environment passed takes a unit of fuel.
+    fn annex_var_declarable(&mut self, name: &Key, env: EnvId, var_env: EnvId) -> JsResult<bool> {
+        let mut cur = Some(env).filter(|&e| e != var_env);
+        while let Some(e) = cur {
+            self.use_fuel()?;
+            cur = match self.heap.env(e) {
+                Some(Env::Decl { bindings, outer }) => {
+                    if bindings.get(name).is_some_and(|b| b.lexical) {
+                        return Ok(false);
+                    }
+                    *outer
+                }
+                Some(Env::Obj { outer, .. }) => *outer,
+                None => return internal("environment out of range"),
+            }
+            .filter(|&o| o != var_env);
+        }
+        if var_env != self.global_env {
+            // Eval code in a default parameter's value declares into the parameters' environment,
+            // where the parameters are lexical bindings.
+            self.use_fuel()?;
+            return match self.heap.env(var_env) {
+                Some(Env::Decl { bindings, .. }) => Ok(!bindings.get(name).is_some_and(|b| b.lexical)),
+                Some(Env::Obj { .. }) => Ok(true),
+                None => internal("environment out of range"),
+            };
+        }
+        let global = self.global;
+        Ok(self.get_own_property(global, name)?.is_some() || self.object(global)?.extensible)
     }
 
     /// Adds `name`, which global code just declared, to [`Self::global_vars`] when `on_global`
@@ -4470,8 +5177,9 @@ impl Interp {
                     return self.xml_has(b, a).map(Value::Bool);
                 }
                 let Value::Object(o) = b else { return Err(self.type_error("the right side of 'in' is not an object")) };
-                let k = self.to_prop_key(a)?;
-                self.has_pk_indexed(*o, &k).map(Value::Bool)
+                // The key stays rooted while a proxy's trap is given a copy of it.
+                let o = *o;
+                self.with_prop_key(a, |i, k| i.has_pk_indexed(o, &k)).map(Value::Bool)
             }
         }
     }
@@ -4584,17 +5292,34 @@ impl Interp {
             return Err(self.type_error("the function's prototype is not an object"));
         };
         let mut steps = 0usize;
-        while let Some(p) = self.object(o)?.proto {
+        // A proxy's `getPrototypeOf` trap can give an object nothing else refers to, so the object
+        // being read stays rooted, as does the prototype compared with.
+        let slot = self.temp_roots.len();
+        self.temp_roots.push(Value::Object(proto));
+        self.temp_roots.push(Value::Object(o));
+        // Past a proxy the chain can be a cycle, which the fuel each trap takes ends.
+        let mut proxied = false;
+        let r = loop {
+            proxied |= self.is_proxy(o);
+            let next = match self.get_prototype_of(o) {
+                Ok(next) => next,
+                Err(e) => break Err(e),
+            };
+            let Some(p) = next else { break Ok(false) };
             if p == proto {
-                return Ok(true);
+                break Ok(true);
             }
             o = p;
-            steps += 1;
-            if steps > 1_000_000 {
-                return internal("prototype chain too long");
+            if let Some(root) = self.temp_roots.get_mut(slot + 1) {
+                *root = Value::Object(o);
             }
-        }
-        Ok(false)
+            steps += 1;
+            if steps > 1_000_000 && !proxied {
+                break internal("prototype chain too long");
+            }
+        };
+        self.temp_roots.truncate(slot);
+        r
     }
 
     // ---- host values ----
@@ -4652,7 +5377,7 @@ impl Interp {
     /// before it is copied.
     pub(crate) fn describe_prefix(&mut self, v: &Value, max_units: usize) -> String {
         let Value::Object(o) = v else { return self.primitive_to_str(v).prefix_to_rust_string(max_units) };
-        let data = |interp: &Self, k: &str| match interp.find_property(*o, &key(k)) {
+        let data = |interp: &Self, k: &str| match interp.find_ordinary_property(*o, &key(k)) {
             Ok(Some(Prop::Data { value: Value::String(s), .. })) => Some(s.prefix_to_rust_string(max_units)),
             _ => None,
         };
@@ -4667,7 +5392,7 @@ impl Interp {
     /// The [`description_hash`] of the text [`Interp::describe`] gives for the object `o`, read
     /// along its strings without copying them.
     fn describe_hash(&self, o: ObjId) -> u64 {
-        let data = |k: &str| match self.find_property(o, &key(k)) {
+        let data = |k: &str| match self.find_ordinary_property(o, &key(k)) {
             Ok(Some(Prop::Data { value: Value::String(s), .. })) => Some(s),
             _ => None,
         };
@@ -4689,6 +5414,34 @@ impl Interp {
 pub(crate) enum CompileError {
     Syntax(crate::SyntaxError),
     Internal(String),
+}
+
+/// What [`Interp::lookup`] found for a name on a prototype chain.
+pub(crate) enum Lookup {
+    /// The property, on an object before any proxy.
+    Found(Prop),
+    /// A proxy, before the property was found: the rest of the search is the proxy's to answer.
+    Proxy(ObjId),
+    /// No object on the chain has the property.
+    Missing,
+}
+
+pub(crate) enum SetLookup {
+    Found(Prop),
+    Proxy(ObjId),
+    Missing,
+    ReadOnly,
+    /// A typed array on the chain with a numeric name it has no element for: the write is
+    /// ignored, after converting the value when the typed array is the receiver.
+    TypedArray(ObjId, f64),
+}
+
+/// What a proxy's [[Call]] or [[Construct]] did.
+pub(crate) enum ProxyCall {
+    /// The proxy has no trap for it: the target is called or constructed instead.
+    Target(ObjId),
+    /// The trap ran and gave this value.
+    Done(Value),
 }
 
 /// A property descriptor (section 8.10): each field is `None` when it is absent. `get` and `set`

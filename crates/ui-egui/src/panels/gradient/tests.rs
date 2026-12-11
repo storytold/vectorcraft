@@ -1,6 +1,7 @@
 use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
+use craft::ui::testing::focus::AccessActionKind;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Key, Modifiers, Pos2, pos2, vec2};
 use vectorcraft_doc::NodeId;
@@ -192,6 +193,22 @@ impl Rig {
         self.fixture.click(&field).key(Key::A, Modifiers::COMMAND).type_text(text).key(Key::Enter, Modifiers::NONE).settle();
     }
 
+    /// The text the field named `label` shows.
+    fn text(&self, label: &str) -> Option<String> {
+        self.fixture.tree().value_of(self.target(label).node).map(str::to_owned)
+    }
+
+    /// Type `text` over the text of the field named `label` without committing it.
+    fn type_unfinished(&mut self, label: &str, text: &str) {
+        let field = self.target(label);
+        self.fixture.click(&field).key(Key::A, Modifiers::COMMAND).type_text(text).settle();
+    }
+
+    /// Type `text` into the focused field and commit it with Enter.
+    fn finish(&mut self, text: &str) {
+        self.fixture.type_text(text).key(Key::Enter, Modifiers::NONE).settle();
+    }
+
     /// Drag from `from` and release at `to`.
     fn drag(&mut self, from: Pos2, to: Pos2) {
         self.fixture.drag_at(from, to - from).settle();
@@ -220,14 +237,57 @@ fn a_selected_diamond_shows_and_sets_its_midpoint_in_location() {
     assert_eq!(rig.number("Location"), Some(100.0), "the stop's location");
     rig.click("Midpoint 1");
     assert_eq!(rig.app().session.selected_stop(), None, "the diamond replaces the stop selection");
-    assert_eq!(rig.app().ui.gradient_panel.mid_selected.map(|(i, _)| i), Some(0));
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0));
     assert_eq!(rig.number("Location"), Some(30.0), "the midpoint");
     rig.type_into("Location", "60");
     let stops = fill(&rig.app()).gradient.stops;
     assert!((stops[0].midpoint - 0.6).abs() < 1e-6, "{stops:?}");
     rig.click("Color stop 1 of 2");
     assert_eq!(rig.app().session.selected_stop(), Some(0));
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), None);
     assert_eq!(rig.number("Location"), Some(0.0), "the stop's location again");
+}
+
+/// With a part of a symbol instance's art picked, `gradient.selectMidpoint` refuses, so the ramp shows no diamond to
+/// click or focus and no error reaches the status bar; a painting tool's default ramp keeps its diamonds selectable.
+#[test]
+fn a_diamond_click_selects_nothing_while_a_symbol_part_is_picked() {
+    let mut app = app(json!({"gradient": {}}));
+    let id = app.session.active().unwrap().selection.objects[0];
+    let other = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    let symbol = app.run("symbol.new", json!({"name": "Pair", "type": "dynamic", "ids": [id.0, other]})).unwrap()["id"].clone();
+    app.run("symbol.instance.selectPart", json!({"id": symbol, "path": [0]})).unwrap();
+    app.ui.status.clear();
+    let mut rig = Rig::new(app);
+    assert!(rig.fixture.by_label("Midpoint 1").is_none(), "no diamond shows");
+    assert_eq!(rig.app().ui.status, "", "no refusal reaches the status bar");
+    {
+        let mut app = rig.app();
+        app.select_tool("livePaintBucket");
+        app.run("paint.setFill", json!({"gradient": {}})).unwrap();
+    }
+    rig.fixture.settle();
+    rig.click("Midpoint 1");
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0), "the bucket's default ramp keeps its diamonds");
+}
+
+/// Clicking a stop in another document leaves the first document's midpoint selected.
+#[test]
+fn clicking_a_stop_in_another_document_keeps_the_first_documents_midpoint() {
+    let mut rig = Rig::new(app(json!({"gradient": {}})));
+    rig.click("Midpoint 1");
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0));
+    {
+        let mut app = rig.app();
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {}})).unwrap();
+    }
+    rig.fixture.settle();
+    rig.click("Color stop 1 of 2");
+    assert_eq!(rig.app().session.selected_stop(), Some(0));
+    rig.app().run("document.activate", json!({"index": 0})).unwrap();
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0), "the first document's diamond stays selected");
 }
 
 /// A diamond picked on the selected object's gradient is not selected on another gradient the
@@ -278,6 +338,2061 @@ fn a_selected_stop_and_a_picked_diamond_stay_selected_when_the_document_tab_move
     rig.fixture.settle();
     assert_eq!(selected_mid(&rig.app(), 2), Some(0), "the diamond stays picked in the moved tab");
     assert_eq!(rig.number("Location"), Some(30.0), "Location still shows the midpoint");
+}
+
+/// An unfinished Opacity or Location value belongs to the stop or midpoint it was typed for: after another stop, a
+/// midpoint or another object's stop is selected, the field shows the new target's value, even where it is the same,
+/// and further typing starts a new value instead of finishing the old expression.
+#[test]
+fn an_unfinished_stop_value_does_not_reach_another_stop() {
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.5, "color": "#808080"},
+        {"offset": 0.5, "color": "#404040"},
+        {"offset": 1, "color": "#000000"}
+    ]);
+    let mut app = app(json!({"gradient": {"stops": stops.clone()}}));
+    let a = app.session.active().unwrap().selection.objects[0];
+    let b = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let stops_of = |rig: &Rig, id: NodeId| match rig.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => g.gradient.stops.iter().map(|s| (s.offset, s.opacity)).collect::<Vec<_>>(),
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let mut rig = Rig::new(app);
+
+    rig.type_unfinished("Opacity", "20+");
+    rig.app().run("gradient.selectStop", json!({"index": 2})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Opacity").as_deref(), Some("100 %"), "Opacity shows the other stop's value");
+    rig.finish("1");
+    let opacities: Vec<f32> = stops_of(&rig, a).into_iter().map(|(_, o)| o).collect();
+    assert_eq!(opacities, [1.0, 1.0, 0.01, 1.0], "the typing gives the other stop 1%, not 20+1");
+
+    rig.type_unfinished("Location", "20+");
+    rig.app().run("gradient.selectStop", json!({"index": 1})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Location").as_deref(), Some("50 %"), "Location shows the other stop's location");
+    rig.finish("1");
+    let offsets: Vec<f32> = stops_of(&rig, a).into_iter().map(|(o, _)| o).collect();
+    assert_eq!(offsets, [0.0, 0.01, 0.5, 1.0], "the other stop moves to 1%, not to 21%");
+
+    // Two midpoints, both at 50%.
+    let pick_mid = |rig: &Rig, i: usize| {
+        let mut app = rig.app();
+        app.run("gradient.selectMidpoint", json!({"index": i})).unwrap();
+    };
+    pick_mid(&rig, 0);
+    rig.fixture.settle();
+    rig.type_unfinished("Location", "20+");
+    pick_mid(&rig, 2);
+    rig.fixture.settle();
+    assert_eq!(rig.text("Location").as_deref(), Some("50 %"), "Location shows the other midpoint");
+
+    // The same stop of another object's gradient.
+    rig.app().run("gradient.selectStop", json!({"index": 0})).unwrap();
+    rig.fixture.settle();
+    rig.type_unfinished("Opacity", "20+");
+    rig.app().run("select.set", json!({"ids": [b]})).unwrap();
+    rig.app().run("gradient.selectStop", json!({"index": 0})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Opacity").as_deref(), Some("100 %"), "Opacity shows the other object's stop");
+    rig.finish("1");
+    let b = NodeId(b.as_u64().unwrap());
+    assert_eq!((stops_of(&rig, a)[0].1, stops_of(&rig, b)[0].1), (1.0, 0.01), "the other object's stop takes 1%");
+}
+
+/// The arrow keys step a stop's Opacity by one percent at every press: 51% reads back from its f32 as 50.999999%, and
+/// the next Up still goes to 52%, as 99% going Down goes to 98%.
+#[test]
+fn a_stops_opacity_steps_at_every_arrow_press() {
+    let mut app = app(json!({"gradient": {"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}}));
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let mut rig = Rig::new(app);
+    let opacity = |rig: &Rig| fill(&rig.app()).gradient.stops[0].opacity;
+    for (start, key, steps) in [("50", Key::ArrowUp, [51.0, 52.0, 53.0]), ("100", Key::ArrowDown, [99.0, 98.0, 97.0])] {
+        rig.type_into("Opacity", start);
+        for percent in steps {
+            rig.fixture.key(key, Modifiers::NONE).settle();
+            assert_eq!(opacity(&rig), (percent / 100.0) as f32, "{key:?} from {start}% reaches {percent}%");
+        }
+    }
+}
+
+/// An unfinished value in a freeform point's Opacity or Spread field does not reach the next point selected, and one
+/// in Angle does not reach another object's gradient.
+#[test]
+fn an_unfinished_point_or_angle_value_does_not_reach_a_new_target() {
+    let mut app = app(json!({"gradient": {}}));
+    let a = app.session.active().unwrap().selection.objects[0];
+    let b = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"gradient": {}})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut rig = Rig::new(app);
+
+    let angle = rig.text("Angle");
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("select.set", json!({"ids": [b]})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Angle"), angle, "Angle shows the other object's angle");
+
+    rig.app().run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    let points =
+        |rig: &Rig| fill(&rig.app()).freeform.map(|f| f.points.iter().map(|p| (p.opacity, p.spread)).collect::<Vec<_>>()).unwrap_or_default();
+    let before = points(&rig);
+    for (n, label) in ["Opacity", "Spread"].into_iter().enumerate() {
+        rig.app().run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        rig.fixture.settle();
+        rig.type_unfinished(label, "20+");
+        rig.app().run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
+        rig.fixture.settle();
+        assert!(!rig.text(label).is_some_and(|t| t.contains('+')), "{label} shows the other point's value, not {:?}", rig.text(label));
+        rig.finish("1");
+        let now = points(&rig);
+        let value = |p: (f32, f32)| if n == 0 { p.0 } else { p.1 };
+        assert_eq!((value(now[0]), value(now[1])), (value(before[0]), 0.01), "{label}: the other point takes 1%, not 20+1");
+    }
+}
+
+/// An unfinished Aspect Ratio or Repeats value belongs to the gradient it was typed for: after another object with the
+/// same value is selected, the field shows that object's value, and further typing starts a new value.
+#[test]
+fn an_unfinished_aspect_or_repeats_value_does_not_reach_another_object() {
+    let gradient = json!({"gradient": {"kind": "radial", "aspect": 50, "spread": "repeat", "repeats": 3}});
+    let mut app = app(gradient.clone());
+    let a = app.session.active().unwrap().selection.objects[0];
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    app.run("paint.setFill", gradient).unwrap();
+    let of = |rig: &Rig, id: NodeId| match rig.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => (g.geom.map(|x| (x.aspect * 100.0).round()), g.gradient.repeats),
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let mut rig = Rig::new(app);
+
+    for (label, shown) in [("Aspect Ratio", "50 %"), ("Repeats", "3")] {
+        rig.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+        rig.fixture.settle();
+        rig.type_unfinished(label, "20+");
+        rig.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+        rig.fixture.settle();
+        assert_eq!(rig.text(label).as_deref(), Some(shown), "{label} shows the other object's value");
+        rig.finish("2");
+    }
+    assert_eq!(of(&rig, a), (Some(50.0), 3), "the first object keeps its gradient");
+    assert_eq!(of(&rig, b), (Some(2.0), 2), "the other object takes 2%, not 20+2, and 2 repeats, not 20+2");
+}
+
+/// A selected rectangle with a white-to-black gradient at 30°, then a red-to-blue one at 30° set over it.
+fn two_gradients() -> VectorcraftApp {
+    let mut app = app(json!({"gradient": {"angle": 30}}));
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    app.run("paint.setFill", json!({"gradient": {"angle": 30, "stops": stops}})).unwrap();
+    app
+}
+
+/// File › Revert drops an unfinished Angle value, though the reverted document has the same object, with a gradient at
+/// the same angle, selected again before the next frame.
+#[test]
+fn an_unfinished_angle_value_is_dropped_by_file_revert() {
+    let mut app = app(json!({"gradient": {"angle": 30}}));
+    let a = app.session.active().unwrap().selection.objects[0];
+    let dir = vectorcraft_testkit::TempDir::new("gradient-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Gradient.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo: another gradient at the same angle.
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    app.run("paint.setFill", json!({"gradient": {"angle": 30, "stops": stops}})).unwrap();
+    let mut rig = Rig::new(app);
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    rig.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    rig.finish("1");
+    assert_eq!(hexes(&rig.app()), ["#ffffff", "#000000"], "the reverted gradient is selected");
+    assert_eq!(fill(&rig.app()).angle, 1.0, "Revert drops the unfinished value: 1°, not 20+1");
+}
+
+/// Undo drops an unfinished Angle value typed for the gradient it takes away, though the gradient it brings back has
+/// the same angle on the same selected object.
+#[test]
+fn an_unfinished_angle_value_is_dropped_by_undo() {
+    let mut rig = Rig::new(two_gradients());
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("edit.undo", json!({})).unwrap();
+    rig.finish("1");
+    assert_eq!(hexes(&rig.app()), ["#ffffff", "#000000"], "Undo brings back the first gradient");
+    assert_eq!(fill(&rig.app()).angle, 1.0, "Undo drops the unfinished value: 1°, not 20+1");
+}
+
+/// Redo drops an unfinished Angle value typed for the gradient it takes away, though the gradient it brings back has
+/// the same angle on the same selected object.
+#[test]
+fn an_unfinished_angle_value_is_dropped_by_redo() {
+    let mut app = two_gradients();
+    app.run("edit.undo", json!({})).unwrap();
+    let mut rig = Rig::new(app);
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("edit.redo", json!({})).unwrap();
+    rig.finish("1");
+    assert_eq!(hexes(&rig.app()), ["#ff0000", "#0000ff"], "Redo brings back the second gradient");
+    assert_eq!(fill(&rig.app()).angle, 1.0, "Redo drops the unfinished value: 1°, not 20+1");
+}
+
+/// An unfinished value is dropped when another object joins the selection, which keeps the same first object, and when
+/// another part of the same symbol instance is selected.
+#[test]
+fn an_unfinished_value_does_not_reach_a_wider_selection_or_another_symbol_part() {
+    let gradient = json!({"gradient": {"angle": 30}});
+    let angle_of = |rig: &Rig, id: NodeId| match rig.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => g.angle,
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let mut objects = app(gradient.clone());
+    let a = objects.session.active().unwrap().selection.objects[0];
+    let b = NodeId(objects.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    objects.run("paint.setFill", gradient.clone()).unwrap();
+    objects.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut rig = Rig::new(objects);
+    let angle = rig.text("Angle");
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Angle"), angle, "Angle shows the wider selection's angle");
+    rig.finish("1");
+    assert_eq!((angle_of(&rig, a), angle_of(&rig, b)), (1.0, 1.0), "both objects take 1°, not 20+1");
+
+    // Two parts of one symbol instance with the same angle.
+    let mut parts = app(gradient.clone());
+    let left = parts.session.active().unwrap().selection.objects[0];
+    let right = parts.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    parts.run("paint.setFill", gradient).unwrap();
+    let symbol = parts.run("symbol.new", json!({"name": "Pair", "type": "dynamic", "ids": [left.0, right]})).unwrap()["id"].clone();
+    parts.run("symbol.instance.selectPart", json!({"id": symbol, "path": [0]})).unwrap();
+    let mut rig = Rig::new(parts);
+    let angle = rig.text("Angle");
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("symbol.instance.selectPart", json!({"id": symbol, "path": [1]})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Angle"), angle, "Angle shows the other part's angle");
+}
+
+/// White, three grays and black: stops at 0, 40, 50, 60 and 100 %.
+fn five_stops() -> Value {
+    json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#c0c0c0"},
+        {"offset": 0.5, "color": "#808080"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ])
+}
+
+/// White, two grays and black: stops at 0, 40, 60 and 100 %.
+fn four_stops() -> Value {
+    json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ])
+}
+
+/// The fill's stops as (percent, hex) pairs, and the selected stop.
+fn stops_and_selection(app: &VectorcraftApp) -> (Vec<(f64, String)>, Option<usize>) {
+    let stops = fill(app).gradient.stops.iter().map(|s| (percent(s.offset), s.color.to_hex())).collect();
+    (stops, app.session.selected_stop())
+}
+
+/// The panel over a rectangle filled with `stops`, stop `select` selected.
+fn rig_with_stop(stops: &Value, select: usize) -> Rig {
+    let mut app = app(json!({"gradient": {"stops": stops}}));
+    app.run("gradient.selectStop", json!({"index": select})).unwrap();
+    Rig::new(app)
+}
+
+/// A scrub of Location, or a location typed with Enter, moves only the selected stop, past one or two neighbors in
+/// either direction: the neighbors keep their locations, the stop stays selected, and the scrub is one undo step.
+#[test]
+fn scrubbing_location_past_neighbors_moves_only_the_selected_stop() {
+    // (stops, the stop moved, points dragged, where it ends in percent)
+    let cases = [(four_stops(), 1, 40.0, "80"), (four_stops(), 2, -40.0, "20"), (five_stops(), 1, 40.0, "80"), (five_stops(), 3, -40.0, "20")];
+    for (stops, from, by, typed) in cases {
+        let mut rig = rig_with_stop(&stops, from);
+        let before = stops_and_selection(&rig.app());
+        let mut expected = before.0.clone();
+        let moved = expected.remove(from);
+        let to: f64 = typed.parse().unwrap();
+        let at = expected.iter().position(|(p, _)| *p > to).unwrap_or(expected.len());
+        expected.insert(at, (to, moved.1));
+        let expected = (expected, Some(at));
+
+        let undo = rig.app().session.doc().unwrap().history.undo.len();
+        let field = rig.at("Location");
+        rig.drag(field, field + vec2(by, 0.0));
+        assert_eq!(stops_and_selection(&rig.app()), expected, "a scrub of stop {from} by {by}");
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "the scrub of stop {from} is one undo step");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(stops_and_selection(&rig.app()), before, "undo puts the stops of stop {from}'s scrub back, that stop selected");
+        rig.app().run("edit.redo", json!({})).unwrap();
+        assert_eq!(stops_and_selection(&rig.app()), expected, "redo moves stop {from} again, still selected");
+
+        let mut typing = rig_with_stop(&stops, from);
+        typing.type_into("Location", typed);
+        assert_eq!(stops_and_selection(&typing.app()), expected, "typing {typed} for stop {from}");
+    }
+}
+
+/// The fill's stops as (percent, hex, opacity percent) after `edit`, run once Undo has put back a Location scrub that
+/// moved the selected 40 % stop past its 60 % neighbor.
+fn edited_after_undoing_a_scrub(edit: impl FnOnce(&mut Rig)) -> Vec<(f64, String, f64)> {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let field = rig.at("Location");
+    rig.drag(field, field + vec2(40.0, 0.0));
+    rig.app().run("edit.undo", json!({})).unwrap();
+    rig.fixture.settle();
+    edit(&mut rig);
+    let stops = fill(&rig.app()).gradient.stops;
+    stops.iter().map(|s| (percent(s.offset), s.color.to_hex(), percent(s.opacity))).collect()
+}
+
+fn stop_row(at: f64, hex: &str, opacity: f64) -> (f64, String, f64) {
+    (at, hex.to_owned(), opacity)
+}
+
+/// Undo of a Location scrub selects the scrubbed stop again in place of a diamond picked after the scrub, and Redo
+/// selects that diamond again, after the same stop; a Location typed then sets that stop's midpoint.
+#[test]
+fn undo_and_redo_of_a_location_scrub_keep_a_picked_diamond_on_its_stop() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let field = rig.at("Location");
+    rig.drag(field, field + vec2(40.0, 0.0));
+    // The 60 % stop is second now: its diamond runs to the scrubbed stop at 80 %.
+    rig.click("Midpoint 2");
+    let selection = |rig: &Rig| {
+        let app = rig.app();
+        (app.session.selected_stop(), app.session.selected_gradient_midpoint())
+    };
+    assert_eq!(selection(&rig), (None, Some(1)));
+    rig.app().run("edit.undo", json!({})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(selection(&rig), (Some(1), None), "undo selects the 40 % stop as before the scrub");
+    rig.app().run("edit.redo", json!({})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(selection(&rig), (None, Some(1)), "redo selects the 60 % stop's diamond again");
+    rig.type_into("Location", "30");
+    let midpoints: Vec<f64> = fill(&rig.app()).gradient.stops.iter().map(|s| percent(s.midpoint)).collect();
+    assert_eq!(midpoints, [50.0, 30.0, 50.0, 50.0], "the 60 % stop's midpoint is set");
+}
+
+/// After Undo of a Location scrub past a neighbor, Opacity changes the scrubbed stop.
+#[test]
+fn opacity_after_undoing_a_location_scrub_changes_the_scrubbed_stop() {
+    assert_eq!(
+        edited_after_undoing_a_scrub(|rig| rig.type_into("Opacity", "50")),
+        [stop_row(0.0, "#ffffff", 100.0), stop_row(40.0, "#808080", 50.0), stop_row(60.0, "#404040", 100.0), stop_row(100.0, "#000000", 100.0)],
+        "Opacity changes the 40 % stop"
+    );
+}
+
+/// After Undo of a Location scrub past a neighbor, a typed Location moves the scrubbed stop.
+#[test]
+fn location_after_undoing_a_location_scrub_moves_the_scrubbed_stop() {
+    assert_eq!(
+        edited_after_undoing_a_scrub(|rig| rig.type_into("Location", "30")),
+        [stop_row(0.0, "#ffffff", 100.0), stop_row(30.0, "#808080", 100.0), stop_row(60.0, "#404040", 100.0), stop_row(100.0, "#000000", 100.0)],
+        "Location moves the 40 % stop"
+    );
+}
+
+/// After Undo of a Location scrub past a neighbor, Delete Stop removes the scrubbed stop.
+#[test]
+fn delete_stop_after_undoing_a_location_scrub_removes_the_scrubbed_stop() {
+    assert_eq!(
+        edited_after_undoing_a_scrub(|rig| rig.click("Delete Stop")),
+        [stop_row(0.0, "#ffffff", 100.0), stop_row(60.0, "#404040", 100.0), stop_row(100.0, "#000000", 100.0)],
+        "Delete Stop removes the 40 % stop"
+    );
+}
+
+/// A Location value outside a gesture (an arrow step) moves the stop from the stops shown, even when a gesture on the
+/// same stop was left without an end.
+#[test]
+fn a_location_step_moves_the_stop_from_the_stops_shown() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let field = rig.target("Location");
+    rig.fixture.click(&field).settle();
+    let owner = rig.app().session.gradient_owner();
+    let stops = fill(&rig.app()).gradient.stops;
+    let stop = stops[2].clone();
+    rig.app().ui.gradient_panel.location_scrub = Some(LocationScrub {
+        id: GestureId::default(),
+        retired: false,
+        owner,
+        interaction: None,
+        opened: true,
+        from: 1,
+        origin: stops.get(1).cloned(),
+        start: 2,
+        at: 2,
+        stop,
+        began: stops.clone(),
+        stops,
+        inherited: None,
+    });
+    rig.fixture.key(Key::ArrowUp, Modifiers::NONE).settle();
+    let expected = vec![(0.0, "#ffffff".to_owned()), (41.0, "#808080".to_owned()), (60.0, "#404040".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&rig.app()), (expected, Some(1)), "the step moves stop 1 of the stops shown");
+}
+
+/// The Location field's events for a gesture: its begin from `from` percent and its updates to `values`.
+fn location_gesture(from: f64, values: &[f64]) -> EditEvents<Option<f64>> {
+    let id = GestureId::default();
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(from)), "Location".into(), None));
+    for v in values {
+        events.push(EditEvent::update(id, Some(*v)));
+    }
+    events
+}
+
+/// The gradient behind the stroke proxy as (percent, hex) pairs.
+fn stroke_stops(app: &VectorcraftApp) -> Vec<(f64, String)> {
+    let Paint::Gradient(g) = crate::panels::current_paints(app).1 else { panic!("a gradient stroke") };
+    g.gradient.stops.iter().map(|s| (percent(s.offset), s.color.to_hex())).collect()
+}
+
+/// A gesture that ends in the same pass as a step that follows it (a wheel scrub, then an arrow key): the step moves
+/// the stop the gesture moved, from where the gesture left it.
+#[test]
+fn a_step_after_a_location_gesture_in_one_pass_moves_the_same_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    let mut ends = EditEvents::new();
+    ends.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    ends.push(EditEvent::set(Mixed::Same(Some(80.0)), Some(81.0), "Location".into(), None));
+    apply_location(&mut app, &ends, true);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (81.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the step moves the stop the gesture moved");
+}
+
+/// A step during a Location gesture's live preview moves the stop shown in the field past its neighbor.
+#[test]
+fn a_step_during_a_location_gesture_moves_the_same_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    assert!(app.session.in_interaction(), "the gesture's preview is live");
+    let mut step = EditEvents::new();
+    step.push(EditEvent::set(Mixed::Same(Some(80.0)), Some(81.0), "Location".into(), None));
+    apply_location(&mut app, &step, true);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (81.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the step moves the stop shown in Location");
+}
+
+/// A Location gesture finds its stop after another edit adds a stop before it.
+#[test]
+fn a_location_gesture_finds_its_stop_after_another_edit_adds_one() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    let added = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.2, "color": "#ff0000"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": added})).unwrap();
+    let mut update = EditEvents::new();
+    update.push(EditEvent::update(GestureId::default(), Some(90.0)));
+    apply_location(&mut app, &update, true);
+    let expected = vec![
+        (0.0, "#ffffff".to_owned()),
+        (20.0, "#ff0000".to_owned()),
+        (60.0, "#404040".to_owned()),
+        (90.0, "#808080".to_owned()),
+        (100.0, "#000000".to_owned()),
+    ];
+    assert_eq!(stops_and_selection(&app), (expected, Some(1)), "the gesture's stop moves and its neighbor stays at 60%");
+}
+
+/// A Location gesture finds its stop when removing earlier stops puts its original index outside the list.
+#[test]
+fn a_location_gesture_finds_its_stop_after_another_edit_removes_earlier_stops() {
+    let mut app = app(json!({"gradient": {"stops": five_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 3})).unwrap();
+    apply_location(&mut app, &location_gesture(60.0, &[20.0]), true);
+    let remaining = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.2, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": remaining})).unwrap();
+    assert_eq!(app.session.selected_stop(), Some(3), "the selected index is outside the remaining stops");
+    let mut update = EditEvents::new();
+    update.push(EditEvent::update(GestureId::default(), Some(30.0)));
+    apply_location(&mut app, &update, true);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (30.0, "#404040".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app).0, expected, "the gesture's stop moves and the endpoints stay in place");
+}
+
+/// A Location gesture moves no stop when another edit recolors its stop, and its commit closes the preview and
+/// leaves no stop selected.
+#[test]
+fn a_location_gesture_moves_nothing_when_its_stop_is_gone() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    let recolored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored, "angle": 30})).unwrap();
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#ff0000".to_owned()), (100.0, "#000000".to_owned())];
+    let mut update = EditEvents::new();
+    update.push(EditEvent::update(GestureId::default(), Some(90.0)));
+    apply_location(&mut app, &update, true);
+    assert_eq!(stops_and_selection(&app), (expected.clone(), Some(1)), "the update leaves every stop in place");
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    assert_eq!(stops_and_selection(&app), (expected, None), "the commit leaves every stop in place and selects no stop");
+    assert_eq!(fill(&app).angle, 30.0, "the commit keeps the preview's angle");
+    assert!(!app.session.in_interaction(), "the commit closes the preview");
+}
+
+/// A Location gesture distinguishes stops with the same color and offset by their opacity.
+#[test]
+fn a_location_gesture_moves_only_its_own_stop_among_stops_of_its_color() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let added = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.2, "color": "#ff0000"},
+        {"offset": 0.8, "color": "#808080", "opacity": 0.5},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 0.95, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": added})).unwrap();
+    let expected = vec![
+        (0.0, "#ffffff".to_owned()),
+        (20.0, "#ff0000".to_owned()),
+        (80.0, "#808080".to_owned()),
+        (80.0, "#808080".to_owned()),
+        (95.0, "#404040".to_owned()),
+        (100.0, "#000000".to_owned()),
+    ];
+    assert_eq!(stops_and_selection(&app), (expected, Some(1)), "the preview places both gray stops after the added red stop");
+    let opacities = |app: &VectorcraftApp| fill(app).gradient.stops.iter().map(|s| s.opacity).collect::<Vec<_>>();
+    assert_eq!(opacities(&app), vec![1.0, 1.0, 0.5, 1.0, 1.0, 1.0], "the half-opaque stop takes the recorded index 2");
+    let mut update = EditEvents::new();
+    update.push(EditEvent::update(GestureId::default(), Some(90.0)));
+    apply_location(&mut app, &update, true);
+    let expected = vec![
+        (0.0, "#ffffff".to_owned()),
+        (20.0, "#ff0000".to_owned()),
+        (80.0, "#808080".to_owned()),
+        (90.0, "#808080".to_owned()),
+        (95.0, "#404040".to_owned()),
+        (100.0, "#000000".to_owned()),
+    ];
+    assert_eq!(stops_and_selection(&app), (expected, Some(1)), "only the fully opaque gray stop moves to 90%");
+    assert_eq!(opacities(&app), vec![1.0, 1.0, 0.5, 1.0, 1.0, 1.0], "the gray stop at 80% stays half opaque");
+}
+
+/// A Location gesture moves no stop when a changed list puts another identical stop at its recorded index.
+#[test]
+fn a_location_gesture_moves_nothing_when_identical_stops_are_ambiguous() {
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 0.8, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    let mut app = app(json!({"gradient": {"stops": stops}}));
+    app.run("gradient.selectStop", json!({"index": 3})).unwrap();
+    apply_location(&mut app, &location_gesture(80.0, &[80.0]), true);
+    let added = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.2, "color": "#ff0000"},
+        {"offset": 0.4, "color": "#0000ff"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 0.8, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": added})).unwrap();
+    let before = fill(&app).gradient.stops;
+    let mut update = EditEvents::new();
+    update.push(EditEvent::update(GestureId::default(), Some(90.0)));
+    apply_location(&mut app, &update, true);
+    assert_eq!(fill(&app).gradient.stops, before, "the gesture moves no stop when the identical stops make its match ambiguous");
+}
+
+/// A Location gesture keeps a change made to another stop while it runs: it moves only its own stop.
+#[test]
+fn a_location_gesture_keeps_a_neighbor_changed_while_it_runs() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    let recolored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#ff0000"},
+        {"offset": 0.7, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    let mut end = EditEvents::new();
+    end.push(EditEvent::update(GestureId::default(), Some(80.0)));
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    apply_location(&mut app, &end, true);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#ff0000".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the recolored neighbor stays");
+}
+
+/// The Color chip opens the stop a Location scrub is moving, even when it is activated before the scrub ends.
+#[test]
+fn the_color_chip_opens_the_stop_a_location_scrub_moves() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let at = rig.at("Location");
+    rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
+    let chip = rig.target("Edit the stop");
+    rig.fixture.access(AccessActionKind::Click, &chip).settle();
+    assert_eq!(rig.app().session.selected_stop(), Some(2), "the chip selects the moved stop for its popover");
+}
+
+/// The eyedropper selects the stop a Location scrub is moving before sampling its color.
+#[test]
+fn the_eyedropper_samples_into_the_stop_a_location_scrub_moves() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let at = rig.at("Location");
+    rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
+    let dropper = rig.target("Eyedropper: click the art to sample the stop's colour");
+    rig.fixture.access(AccessActionKind::Click, &dropper).settle();
+    assert_eq!(rig.app().session.selected_stop(), Some(2), "the eyedropper selects the moved stop for sampling");
+}
+
+/// A Location gesture begun on the fill's stop does not write the fill's stops into the stroke when the stroke's stop
+/// of the same index is selected before the gesture ends.
+#[test]
+fn a_location_gesture_keeps_to_the_gradient_it_began_on() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    let stroke = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.3, "color": "#00ff00"},
+        {"offset": 0.7, "color": "#0000ff"},
+        {"offset": 1, "color": "#ffff00"},
+    ]);
+    app.run("paint.setStroke", json!({"gradient": {"stops": stroke}})).unwrap();
+    app.session.fill_active = true;
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    app.session.fill_active = false;
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(30.0)), Some(80.0)));
+    apply_location(&mut app, &end, true);
+    let expected = vec![(0.0, "#ff0000".to_owned()), (30.0, "#00ff00".to_owned()), (70.0, "#0000ff".to_owned()), (100.0, "#ffff00".to_owned())];
+    assert_eq!(stroke_stops(&app), expected, "the fill gesture's Commit leaves the stroke's stops unchanged");
+}
+
+/// Removing a Location gesture whose preview it opened commits that preview with the moved stop.
+#[test]
+fn a_removed_location_gesture_commits_the_preview_it_opened() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert!(app.session.in_interaction(), "the Location gesture opens a preview");
+    crate::edits::end_removed(&mut app, &[GestureId::default()]);
+    assert!(!app.session.in_interaction(), "removing the gesture ends the preview it opened");
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the removed preview keeps the moved stop, selected");
+}
+
+/// A Location scrub that begins inside another edit's preview and loses its stop before its first write leaves that
+/// preview open on its Commit.
+#[test]
+fn a_location_commit_before_its_first_write_leaves_another_edits_preview_open() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[]), true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#ff0000"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    apply_location(&mut app, &end, true);
+    assert!(app.session.in_interaction(), "the Commit leaves the other edit's preview open");
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(fill(&app).gradient.stops, before, "canceling the other edit restores the original four stops");
+}
+
+#[test]
+fn a_removed_location_gesture_leaves_no_tracking() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert!(app.ui.gradient_panel.location_scrub.is_some(), "the Location gesture tracks its stop");
+    crate::edits::end_removed(&mut app, &[GestureId::default()]);
+    assert!(app.ui.gradient_panel.location_scrub.is_none(), "the removed Location gesture leaves no tracking");
+    assert_eq!(app.session.selected_stop(), Some(2), "the moved #808080 stop stays selected after the Location gesture is removed");
+}
+
+/// Removing a Location gesture after its preview is rolled back keeps the restored stop selected.
+#[test]
+fn a_removed_location_gesture_after_rollback_keeps_the_original_stop_selected() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    app.session.cancel_interaction().unwrap();
+    crate::edits::end_removed(&mut app, &[GestureId::default()]);
+    let stops = fill(&app).gradient.stops;
+    assert_eq!(percent(stops[1].offset), 40.0, "the original stop returns to 40 percent");
+    assert_eq!(percent(stops[2].offset), 60.0, "the neighbor stays at 60 percent");
+    assert_eq!(app.session.selected_stop(), Some(1), "removing the gesture keeps the restored stop selected");
+    assert!(app.ui.gradient_panel.location_scrub.is_none(), "the removed Location gesture leaves no tracking");
+}
+
+/// A Location gesture canceled because its field went away keeps its preview and selects the stop it moved.
+#[test]
+fn a_removed_location_cancel_keeps_the_moved_stop_selected() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Removed, None));
+    apply_location(&mut app, &cancel, true);
+    assert_eq!(app.session.selected_stop(), Some(2), "the moved #808080 stop stays selected after a Removed cancel");
+    assert!(app.ui.gradient_panel.location_scrub.is_none(), "a Removed cancel clears the Location gesture tracking");
+}
+
+/// A Location cancel after its preview is restored keeps the original stop selected among identical stops.
+#[test]
+fn a_location_cancel_after_restoring_the_preview_keeps_the_original_stop_selected() {
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    let mut app = app(json!({"gradient": {"stops": stops}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(fill(&app).gradient.stops, before, "canceling the interaction restores the original stops");
+    assert!(!app.session.in_interaction(), "the preview ends before the field receives its Cancel event");
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::UndoDuringGesture, None));
+    apply_location(&mut app, &cancel, true);
+    assert_eq!(app.session.selected_stop(), Some(1), "the Cancel keeps stop 1 selected instead of the identical stop at 80%");
+}
+
+/// A Location gesture canceled with Escape puts the stops and the selection back.
+#[test]
+fn an_escape_location_cancel_restores_the_stops_and_selection() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+    apply_location(&mut app, &cancel, true);
+    assert_eq!(app.session.selected_stop(), Some(1), "an Escape cancel leaves the original stop selected");
+    assert_eq!(fill(&app).gradient.stops, before, "an Escape cancel restores the original stops");
+    assert!(app.ui.gradient_panel.location_scrub.is_none(), "an Escape cancel clears the Location gesture tracking");
+}
+
+/// While a Location scrub has moved the selected stop past a neighbor, the panel shows that stop: Location gives its
+/// location and the slider marks it, not the neighbor that took its place in the list.
+#[test]
+fn a_location_scrub_shows_the_stop_it_moves() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let at = rig.at("Location");
+    rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
+    let stops = fill(&rig.app()).gradient.stops;
+    let moved = stops.iter().position(|s| s.color.to_hex() == "#808080");
+    assert_eq!(moved, Some(2), "the preview has the stop past its neighbor: {stops:?}");
+    assert_eq!(rig.number("Location"), Some(80.0), "Location shows the stop being moved");
+    let marked = |name: &str| rig.fixture.tree().selected_of(rig.target(name).node) == Some(true);
+    assert_eq!((marked("Color stop 2 of 4"), marked("Color stop 3 of 4")), (false, true), "the slider marks the stop being moved");
+    rig.fixture.release_at(at + vec2(40.0, 0.0));
+    assert_eq!(rig.app().session.selected_stop(), Some(2), "the stop stays selected after the release");
+}
+
+/// A Location scrub keeps showing its stop when another edit removes earlier stops.
+#[test]
+fn a_location_scrub_shows_its_stop_after_another_edit_removes_earlier_stops() {
+    let mut rig = rig_with_stop(&five_stops(), 3);
+    let at = rig.at("Location");
+    rig.fixture.drag_hold_at(at, vec2(-40.0, 0.0));
+    let remaining = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.2, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    rig.app().session.preview("paint.editGradient", &json!({"stroke": false, "stops": remaining})).unwrap();
+    rig.fixture.frame(vec![]);
+    assert_eq!(rig.number("Location"), Some(20.0), "Location shows the moved stop");
+    assert!(!rig.disabled("Location"), "Location stays enabled for the moved stop");
+    rig.fixture.release_at(at + vec2(-40.0, 0.0));
+    assert_eq!(rig.app().session.selected_stop(), Some(1), "the stop stays selected after the release");
+}
+
+/// A Location scrub shows no selected stop when another edit changes the moved stop's color.
+#[test]
+fn a_location_scrub_shows_no_stop_after_another_edit_changes_its_color() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let at = rig.at("Location");
+    rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    rig.app().session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    rig.fixture.frame(vec![]);
+    assert!(rig.disabled("Delete Stop"), "Delete Stop is disabled when the moved stop cannot be identified");
+    assert!(
+        (1..=4).all(|i| rig.fixture.tree().selected_of(rig.target(&format!("Color stop {i} of 4")).node) != Some(true)),
+        "the slider marks no color stop when the moved stop cannot be identified"
+    );
+    rig.fixture.release_at(at + vec2(40.0, 0.0));
+}
+
+/// A Location scrub whose moved stop another edit recolors ends at the next frame: the preview's stops stay, no stop
+/// is selected, and the rest of the drag moves nothing.
+#[test]
+fn a_location_scrub_whose_stop_is_recolored_ends_with_no_stop_selected() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let at = rig.at("Location");
+    rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    rig.app().session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    rig.fixture.frame(vec![]);
+    assert!(!rig.app().session.in_interaction(), "the frame closes the preview of the gesture whose stop is lost");
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#ff0000".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&rig.app()), (expected.clone(), None), "the other edit stays and no stop is selected");
+    rig.fixture.release_at(at + vec2(80.0, 0.0));
+    assert_eq!(stops_and_selection(&rig.app()), (expected, None), "the rest of the drag moves no stop");
+    assert!(rig.disabled("Delete Stop"), "Delete Stop is disabled with no stop selected");
+}
+
+/// Losing the moved stop announces the cleared selection in that frame and retires the scrub.
+#[test]
+fn a_location_scrub_announces_when_its_stop_is_recolored() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let at = rig.at("Location");
+    rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
+    assert!(rig.app().session.in_interaction(), "the scrub keeps its preview open");
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    rig.app().session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    rig.fixture.frame(vec![]);
+    assert_eq!(rig.app().session.selected_stop(), None, "the lost stop clears the selection");
+    let message = tl!("The stop was changed by another edit. No stop is selected.");
+    let announces = |rig: &Rig| {
+        let tree = rig.fixture.tree();
+        tree.keys().into_iter().any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key) == Some(message))
+    };
+    assert!(announces(&rig), "the cleared selection is announced in the frame where the stop is lost");
+    // The status node keeps an announcement for a quarter second after its frame.
+    rig.fixture.advance(0.5).frame(vec![]);
+    assert!(!announces(&rig), "a later frame does not announce it again");
+    rig.fixture.release_at(at + vec2(80.0, 0.0));
+}
+
+/// A Location gesture whose interaction ended leaves another edit's preview open when its stop is lost, and stops
+/// tracking its stop. Its remaining events leave that preview and selection unchanged.
+#[test]
+fn a_location_gesture_whose_interaction_ended_leaves_another_preview_open() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    app.session.cancel_interaction().unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#ff0000"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    let stops = fill(&app).gradient.stops;
+    let other_selection = app.session.active().unwrap().interaction.as_ref().unwrap().selection.clone();
+    end_lost_location_scrub(&mut app);
+    assert!(app.session.in_interaction(), "the other edit's preview stays open after the gesture's stop is lost");
+    assert!(app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.retired), "the gesture retires after its interaction ends");
+    assert_eq!(app.session.selected_stop(), Some(1), "the selection stays as it was");
+    for event in [EditEvent::update(GestureId::default(), Some(90.0)), EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(90.0))] {
+        let mut events = EditEvents::new();
+        events.push(event);
+        apply_location(&mut app, &events, true);
+        assert_eq!(fill(&app).gradient.stops, stops, "the retired gesture's event preserves the other edit's previewed stops");
+        assert!(app.session.in_interaction(), "the retired gesture's event leaves the other interaction open");
+        assert!(
+            app.session.active().unwrap().interaction.as_ref().is_some_and(|interaction| Arc::ptr_eq(&interaction.selection, &other_selection)),
+            "the retired gesture's event preserves the other interaction"
+        );
+        assert_eq!(app.session.selected_stop(), Some(1), "the retired gesture's event leaves the selection unchanged");
+    }
+    assert!(app.ui.gradient_panel.location_scrub.is_none(), "the retired gesture's Commit drops its tracking");
+}
+
+/// Clearing history during a Location gesture keeps its preview and selects the moved stop.
+#[test]
+fn a_location_gesture_committed_by_clear_history_keeps_the_moved_stop_selected() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    app.run("edit.clearHistory", json!({})).unwrap();
+    assert!(!app.session.in_interaction(), "clearing history commits the Location preview");
+    end_lost_location_scrub(&mut app);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app).0, expected, "the committed stops keep #808080 at 80 percent and its neighbor at 60 percent");
+    assert_eq!(app.session.selected_stop(), Some(2), "the moved #808080 stop stays selected after clearing history");
+}
+
+/// Clearing history during a Location gesture on the default fill selects the moved stop without changing the document.
+#[test]
+fn a_default_location_gesture_committed_by_clear_history_keeps_the_moved_stop_selected() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    assert!(app.session.active().unwrap().selection.objects.is_empty(), "no artwork is selected");
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let document = app.session.active().unwrap().doc.clone();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    assert!(Arc::ptr_eq(&document, &app.session.active().unwrap().doc), "the default fill scrub keeps the same document");
+    app.run("edit.clearHistory", json!({})).unwrap();
+    assert!(!app.session.in_interaction(), "clearing history commits the Location preview");
+    end_lost_location_scrub(&mut app);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app).0, expected, "the default fill keeps the committed stops");
+    assert_eq!(app.session.selected_stop(), Some(2), "the moved stop stays selected after clearing history");
+}
+
+/// Removing a Location gesture after clearing history keeps its committed stop selected.
+#[test]
+fn a_removed_location_gesture_after_clear_history_keeps_the_moved_stop_selected() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    app.run("edit.clearHistory", json!({})).unwrap();
+    crate::edits::end_removed(&mut app, &[GestureId::default()]);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "removing the gesture keeps the committed #808080 stop selected at 80 percent");
+    assert!(app.ui.gradient_panel.location_scrub.is_none(), "the removed Location gesture leaves no tracking");
+}
+
+/// Clearing history after another edit recolors a neighbor keeps the uniquely identified moved stop selected.
+#[test]
+fn a_location_gesture_committed_by_clear_history_keeps_its_stop_selected_after_a_neighbor_is_recolored() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    let recolored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#ff0000"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    app.run("edit.clearHistory", json!({})).unwrap();
+    end_lost_location_scrub(&mut app);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#ff0000".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the recolored neighbor stays and the moved #808080 stop is selected");
+}
+
+/// After clearing history commits a Location scrub, the first frame marks and shows the moved stop.
+#[test]
+fn a_location_scrub_committed_by_clear_history_shows_the_same_stop_in_the_ramp_and_fields() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    apply_location(&mut rig.app(), &location_gesture(40.0, &[70.0, 80.0]), true);
+    rig.app().run("edit.clearHistory", json!({})).unwrap();
+    rig.fixture.frame(vec![]);
+    assert_eq!(rig.number("Location"), Some(80.0), "the fields show the committed stop at 80 percent");
+    let marked = |name: &str| rig.fixture.tree().selected_of(rig.target(name).node) == Some(true);
+    assert_eq!(
+        (marked("Color stop 2 of 4"), marked("Color stop 3 of 4")),
+        (false, true),
+        "the ramp marks the same moved stop the fields show in the first frame after clearing history"
+    );
+}
+
+/// Restoring a Location preview keeps the original stop selected when the moved stop matched a neighbor.
+#[test]
+fn a_rolled_back_location_scrub_keeps_the_original_stop_selected() {
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    let mut app = app(json!({"gradient": {"stops": stops}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    apply_location(&mut app, &location_gesture(40.0, &[60.0]), true);
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "the original four stops stay restored");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original stop stays selected instead of its identical neighbor");
+}
+
+/// Undoing a Location scrub and an endpoint recolor keeps the original stop selected.
+#[test]
+fn a_location_scrub_undone_with_an_earlier_recolor_keeps_the_original_stop_selected() {
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    let mut app = app(json!({"gradient": {"stops": stops}}));
+    let before = fill(&app).gradient.stops;
+    let recolored = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    edit(&mut app, json!({"stops": recolored}), Live::Released);
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[60.0]), true);
+    app.session.commit_interaction().unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(fill(&app).gradient.stops, before, "both undos restore the original four stops with a white endpoint");
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    assert_eq!(app.session.selected_stop(), Some(1), "the original 40 percent stop is selected before settlement");
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), Some(1), "settlement keeps the original stop selected instead of its identical 60 percent neighbor");
+}
+
+/// Canceling a Location scrub and an endpoint recolor keeps the original stop selected.
+#[test]
+fn a_location_scrub_canceled_with_an_earlier_recolor_keeps_the_original_stop_selected() {
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    let mut app = app(json!({"gradient": {"stops": stops}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    let recolored = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.begin_interaction("Endpoint recolor").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[60.0]), true);
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(fill(&app).gradient.stops, before, "canceling restores the original four stops with a white endpoint");
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), Some(1), "settlement keeps the original stop selected instead of its identical 60 percent neighbor");
+}
+
+/// A Location scrub settles against the reversed gradient's current stop order.
+#[test]
+fn a_location_scrub_settles_against_the_reversed_stop_order() {
+    let mut app = app(json!({"gradient": {"stops": five_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[50.0]), true);
+    app.session.commit_interaction().unwrap();
+    edit(&mut app, json!({"reverse": true}), Live::Released);
+    assert!(!app.session.in_interaction(), "no preview is open after the reversal");
+    end_lost_location_scrub(&mut app);
+    let stops = fill(&app).gradient.stops;
+    let selected = &stops[app.session.selected_stop().unwrap()];
+    assert_eq!(selected.color.to_hex(), "#c0c0c0", "the moved gray stop stays selected in the reversed list");
+    assert_eq!(percent(selected.offset), 50.0, "the selected stop is at its reversed location");
+}
+
+/// A Location gesture whose stop disappears discards its late Cancel without ending another preview.
+#[test]
+fn a_location_scrub_whose_stop_disappears_leaves_another_preview_open_on_cancel() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    end_lost_location_scrub(&mut app);
+    assert!(!app.session.in_interaction(), "losing the moved stop commits its preview");
+    assert_eq!(app.session.selected_stop(), None, "the lost stop is no longer selected");
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    let stops = fill(&app).gradient.stops;
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::UndoDuringGesture, None));
+    apply_location(&mut app, &cancel, true);
+    assert!(app.session.in_interaction(), "the old gesture's Cancel leaves the other preview open");
+    assert_eq!(fill(&app).gradient.stops, stops, "the other preview keeps its stops");
+    assert!(app.ui.gradient_panel.location_scrub.is_none(), "the old gesture's Cancel drops its tracking");
+}
+
+/// Losing a Location scrub's stop commits the preview it opened after a Typing interaction.
+#[test]
+fn a_location_scrub_whose_stop_disappears_commits_its_preview_after_typing() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.session.begin_interaction("Typing").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    assert!(app.session.in_interaction(), "the Typing preview is open before the gesture");
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    assert_eq!(app.session.active().unwrap().interaction.as_ref().unwrap().label, "Gradient", "the scrub replaces the Typing interaction");
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    let stops = fill(&app).gradient.stops;
+    end_lost_location_scrub(&mut app);
+    assert!(!app.session.in_interaction(), "losing the moved stop commits the preview the scrub opened");
+    assert_eq!(app.session.selected_stop(), None, "the lost stop is no longer selected");
+    assert_eq!(fill(&app).gradient.stops, stops, "committing keeps the recolored stops");
+}
+
+/// Losing a Location scrub's stop leaves the interaction it joined open for its owner to cancel.
+#[test]
+fn a_location_scrub_whose_stop_disappears_leaves_its_joined_preview_open() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    end_lost_location_scrub(&mut app);
+    assert!(app.session.in_interaction(), "losing the moved stop leaves the other edit's preview open");
+    assert_eq!(app.session.selected_stop(), None, "the lost stop is no longer selected");
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(fill(&app).gradient.stops, before, "canceling the other edit restores the original four stops");
+}
+
+/// A Location scrub's Commit with its stop lost leaves the interaction it joined open for its owner to cancel.
+#[test]
+fn a_location_commit_with_a_lost_stop_leaves_its_joined_preview_open() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    apply_location(&mut app, &end, true);
+    assert!(app.session.in_interaction(), "the Commit leaves the other edit's preview open");
+    assert_eq!(app.session.selected_stop(), None, "the lost stop is no longer selected");
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(fill(&app).gradient.stops, before, "canceling the other edit restores the original four stops");
+}
+
+/// Releases a Location scrub of stop 1 to 80% inside another edit's preview, and returns the app and the stops from
+/// before that preview.
+fn released_into_a_joined_preview() -> (VectorcraftApp, Vec<GradientStop>) {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    apply_location(&mut app, &end, true);
+    (app, before)
+}
+
+/// Releasing a Location scrub that joined another edit's preview shows its moved stop and leaves that preview open;
+/// canceling that preview keeps the original stop selected.
+#[test]
+fn a_location_release_leaves_its_joined_preview_open() {
+    let (mut app, before) = released_into_a_joined_preview();
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app).0, expected, "the release moves the stop");
+    assert_eq!(shown_stop(&app, &fill(&app).gradient.stops), Some(2), "the panel shows the moved stop");
+    assert!(app.session.in_interaction(), "the release leaves the other edit's preview open");
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "canceling the other edit restores the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original stop stays selected");
+}
+
+/// Committing the preview a released Location scrub joined selects the moved stop.
+#[test]
+fn a_committed_joined_preview_selects_the_released_location_stop() {
+    let (mut app, _) = released_into_a_joined_preview();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), Some(2), "the moved stop is selected");
+}
+
+/// A second Location scrub inside the preview a released scrub joined moves the stop the field shows.
+#[test]
+fn a_second_location_scrub_in_a_joined_preview_moves_the_shown_stop() {
+    let (mut app, _) = released_into_a_joined_preview();
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(90.0)));
+    apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (90.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app).0, expected, "the moved stop moves again and its neighbor stays");
+}
+
+/// When the owner of a joined preview recolors the stop a second Location scrub moved and commits, the selection is
+/// cleared rather than left on the unchanged neighbor at the selected index.
+#[test]
+fn a_second_location_scrubs_stop_recolored_in_its_joined_preview_clears_the_selection() {
+    let (mut app, _) = released_into_a_joined_preview();
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(90.0)));
+    apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.9, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), None, "the #404040 neighbor is not left selected");
+}
+
+/// When the owner of a joined preview puts the stop a second Location scrub moved back where that scrub began, edits
+/// the neighbor and commits, the restored stop is selected rather than the neighbor at the selected index.
+#[test]
+fn a_second_location_scrubs_stop_restored_in_its_joined_preview_is_selected() {
+    let (mut app, _) = released_into_a_joined_preview();
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(90.0)));
+    apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    let restored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#505050"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": restored})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), Some(2), "the restored #808080 stop at 80 percent is selected");
+}
+
+/// When the owner of a joined preview restores the stop a second Location scrub moved twice over, the restored stop
+/// cannot be identified and the selection is cleared.
+#[test]
+fn a_second_location_scrubs_stop_restored_twice_in_its_joined_preview_clears_the_selection() {
+    let (mut app, _) = released_into_a_joined_preview();
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(90.0)));
+    apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    let restored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": restored})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), None, "neither #808080 stop at 80 percent is selected");
+}
+
+/// When a second Location scrub begins on one of two identical stops in a joined preview and its stop is recolored
+/// there, the unchanged twin is not selected in its place.
+#[test]
+fn a_second_location_scrub_begun_on_one_of_two_identical_stops_does_not_select_the_twin() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    let twins = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": twins})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    apply_location(&mut app, &end, true);
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(50.0)));
+    apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(50.0)));
+    apply_location(&mut app, &end, true);
+    let recolored: Vec<Value> = fill(&app)
+        .gradient
+        .stops
+        .iter()
+        .map(|s| {
+            let color = if percent(s.offset) == 50.0 { "#ff0000".to_owned() } else { s.color.to_hex() };
+            json!({"offset": s.offset, "color": color})
+        })
+        .collect();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), None, "the unchanged #808080 twin at 80 percent is not selected");
+}
+
+/// A canceled Location preview followed by a recolor of the restored stop cannot be told from a kept preview whose
+/// stop was lost, so the selection is cleared and the loss reported rather than another stop left selected.
+#[test]
+fn a_canceled_location_preview_then_a_recolor_of_its_stop_clears_the_selection() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    app.session.cancel_interaction().unwrap();
+    let recolored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#ff00ff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.run("paint.editGradient", json!({"stroke": false, "stops": recolored})).unwrap();
+    assert!(end_lost_location_scrub(&mut app), "the loss is reported");
+    assert_eq!(app.session.selected_stop(), None, "no stop is selected");
+}
+
+/// A kept Location preview whose moved stop is lost clears the selection even when another stop now sits at the
+/// starting stop's location.
+#[test]
+fn a_kept_location_preview_with_a_neighbor_at_the_starting_location_clears_the_selection() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    app.session.commit_interaction().unwrap();
+    assert!(end_lost_location_scrub(&mut app), "the loss is reported");
+    assert_eq!(app.session.selected_stop(), None, "the neighbor is not left selected");
+}
+
+/// A Location scrub that landed on an identical stop moves nothing after another edit removes one of the pair.
+#[test]
+fn a_location_scrub_on_an_identical_pair_moves_nothing_after_one_is_removed() {
+    let pair = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    let mut app = app(json!({"gradient": {"stops": pair}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let removed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": removed})).unwrap();
+    let stops = fill(&app).gradient.stops;
+    let mut more = EditEvents::new();
+    more.push(EditEvent::update(GestureId::default(), Some(90.0)));
+    apply_location(&mut app, &more, true);
+    assert_eq!(fill(&app).gradient.stops, stops, "the surviving stop does not move");
+}
+
+/// A Location scrub's Cancel with its stop lost in the preview it joined clears the selection, reports the loss and
+/// leaves that preview open.
+#[test]
+fn a_location_cancel_with_a_lost_stop_in_a_joined_preview_clears_the_selection() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+    apply_location(&mut app, &cancel, true);
+    assert!(app.session.in_interaction(), "the other edit's preview stays open");
+    assert_eq!(app.session.selected_stop(), None, "no stop is selected");
+    assert!(end_lost_location_scrub(&mut app), "the next pass reports the loss");
+}
+
+/// A Location scrub's Cancel leaves the preview it joined open for the edit that opened it, and canceling that
+/// preview keeps the original stop selected.
+#[test]
+fn a_location_cancel_leaves_its_joined_preview_open() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+    apply_location(&mut app, &cancel, true);
+    assert!(app.session.in_interaction(), "the other edit's preview stays open");
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "canceling the other edit restores the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original stop stays selected");
+}
+
+/// Stops of [`four_stops`] after a Location scrub to 80 percent, with the moved #808080 stop recolored.
+fn moved_and_recolored() -> Value {
+    json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ])
+}
+
+/// A Location scrub's Commit with its stop lost in the preview it joined reports the loss in the next pass.
+#[test]
+fn a_location_commit_with_a_lost_stop_in_a_joined_preview_reports_the_loss() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved_and_recolored()})).unwrap();
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    apply_location(&mut app, &end, true);
+    assert_eq!(app.session.selected_stop(), None, "the lost stop is no longer selected");
+    assert!(end_lost_location_scrub(&mut app), "the next pass reports the loss");
+}
+
+/// When the owner of a joined preview cancels it after a Location scrub's stop was lost there, the original stop is
+/// selected again; when the owner commits it, the selection stays cleared.
+#[test]
+fn a_rolled_back_joined_preview_restores_the_stop_a_lost_location_scrub_began_on() {
+    for (end, owner_cancels) in [("cancel", true), ("commit", true), ("cancel", false), ("commit", false)] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        app.begin_interaction("Other edit").unwrap();
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved_and_recolored()})).unwrap();
+        let mut events = EditEvents::new();
+        if end == "cancel" {
+            events.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+        } else {
+            events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+        }
+        apply_location(&mut app, &events, true);
+        assert_eq!(app.session.selected_stop(), None, "the gesture's {end} clears the selection");
+        if owner_cancels {
+            app.session.cancel_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(fill(&app).gradient.stops, before, "canceling the other edit restores the original four stops");
+            assert_eq!(app.session.selected_stop(), Some(1), "after the gesture's {end}, the original stop is selected again");
+        } else {
+            app.session.commit_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(app.session.selected_stop(), None, "after the gesture's {end}, the committed lost stop stays unselected");
+        }
+    }
+}
+
+/// With the Live Paint Bucket active, the joined preview edits the tool's fill and leaves the document in place:
+/// canceling it still selects the stop a lost Location scrub began on, and committing it keeps the selection cleared.
+#[test]
+fn a_rolled_back_bucket_preview_restores_the_stop_a_lost_location_scrub_began_on() {
+    for owner_cancels in [true, false] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.select_tool("livePaintBucket");
+        app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        let doc = Arc::clone(&app.session.active().unwrap().doc);
+        app.begin_interaction("Other edit").unwrap();
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved_and_recolored()})).unwrap();
+        assert!(Arc::ptr_eq(&doc, &app.session.active().unwrap().doc), "the preview edits the tool's fill, not the document");
+        let mut cancel = EditEvents::new();
+        cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+        apply_location(&mut app, &cancel, true);
+        assert_eq!(app.session.selected_stop(), None, "the lost stop is no longer selected");
+        if owner_cancels {
+            app.session.cancel_interaction().unwrap();
+            app.begin_interaction("Later edit").unwrap();
+            app.session.cancel_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(fill(&app).gradient.stops, before, "canceling the other edit restores the original four stops");
+            assert_eq!(app.session.selected_stop(), Some(1), "the original stop is selected again after a later canceled edit");
+        } else {
+            app.session.commit_interaction().unwrap();
+            app.begin_interaction("Later edit").unwrap();
+            app.session.cancel_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(app.session.selected_stop(), None, "a later canceled edit does not restore the committed lost stop");
+        }
+    }
+}
+
+/// With the Live Paint Bucket active, an edit that removes the original stop after the joined preview is canceled and
+/// before the panel settles clears the selection rather than leave its neighbor selected.
+#[test]
+fn a_canceled_bucket_preview_then_a_removed_stop_clears_the_selection() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.select_tool("livePaintBucket");
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    events.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(80.0)), "Location".into(), None));
+    apply_location(&mut app, &events, true);
+    app.session.cancel_interaction().unwrap();
+    let removed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.run("paint.editGradient", json!({"stroke": false, "stops": removed})).unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), None, "the 60 percent neighbor is not left selected");
+}
+
+/// With the Live Paint Bucket active, a second Location scrub that moves the stop back before the joined preview is
+/// canceled keeps the original stop selected.
+#[test]
+fn a_canceled_bucket_preview_after_a_second_scrub_moved_the_stop_back_keeps_the_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.select_tool("livePaintBucket");
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    events.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(GestureId::new(1), Some(40.0)));
+    apply_location(&mut app, &events, true);
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "canceling restores the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original 40 percent stop stays selected");
+}
+
+/// A Location scrub of an object's fill that ends back on its starting location keeps the stop selected when the
+/// joined preview is canceled, while the new-art fill is a plain color.
+#[test]
+fn a_canceled_joined_preview_after_a_scrub_back_to_the_start_keeps_the_objects_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 40.0]), true);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(40.0)));
+    events.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(40.0)), "Location".into(), None));
+    apply_location(&mut app, &events, true);
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "canceling keeps the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the 40 percent stop stays selected");
+}
+
+/// With the Live Paint Bucket active, an edit that recolors only a neighbor after the joined preview is canceled keeps
+/// the original stop selected.
+#[test]
+fn a_canceled_bucket_preview_then_a_recolored_neighbor_keeps_the_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.select_tool("livePaintBucket");
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    events.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(80.0)), "Location".into(), None));
+    apply_location(&mut app, &events, true);
+    app.session.cancel_interaction().unwrap();
+    let recolored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.run("paint.editGradient", json!({"stroke": false, "stops": recolored})).unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), Some(1), "the unchanged 40 percent stop stays selected");
+}
+
+/// With the Live Paint Bucket active, a joined preview that moved the stop before a Location scrub moved it back keeps
+/// the original stop selected when it is canceled.
+#[test]
+fn a_canceled_bucket_preview_that_moved_the_stop_first_keeps_the_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.select_tool("livePaintBucket");
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    let moved = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.5, "color": "#808080"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    apply_location(&mut app, &location_gesture(50.0, &[40.0]), true);
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+    apply_location(&mut app, &cancel, true);
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "canceling restores the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original 40 percent stop stays selected");
+}
+
+/// A second Location scrub begun after a released one in a joined preview keeps the first one's settlement when the
+/// owner ends that preview before the second scrub writes: a commit selects the moved stop, now at index 2, and a
+/// cancel keeps the original stop at index 1, for the object's fill and for the Live Paint Bucket's.
+#[test]
+fn a_joined_preview_ended_before_a_second_scrub_writes_settles_the_first_scrubs_stop() {
+    for (bucket, owner_cancels) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        if bucket {
+            app.select_tool("livePaintBucket");
+            app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+        }
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        app.begin_interaction("Other edit").unwrap();
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+        let mut events = EditEvents::new();
+        events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+        events.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(80.0)), "Location".into(), None));
+        apply_location(&mut app, &events, true);
+        if owner_cancels {
+            app.session.cancel_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(fill(&app).gradient.stops, before, "bucket {bucket}: canceling restores the original four stops");
+            assert_eq!(app.session.selected_stop(), Some(1), "bucket {bucket}: the original 40 percent stop stays selected");
+        } else {
+            app.session.commit_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(fill(&app).gradient.stops[2].color.to_hex(), "#808080", "bucket {bucket}: the commit keeps the moved stop at index 2");
+            assert_eq!(app.session.selected_stop(), Some(2), "bucket {bucket}: the moved stop is selected, not its 60 percent neighbor");
+        }
+    }
+}
+
+/// When the owner of a joined preview puts the original stops back and commits before a second Location scrub writes,
+/// the original stop, back at index 1, stays selected.
+#[test]
+fn a_joined_preview_committed_with_the_original_stops_before_a_second_scrub_writes_keeps_the_stop() {
+    let (mut app, before) = released_into_a_joined_preview();
+    let mut begin = EditEvents::new();
+    begin.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(80.0)), "Location".into(), None));
+    apply_location(&mut app, &begin, true);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "the commit keeps the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original 40 percent stop stays selected");
+}
+
+/// Joins another edit's preview showing `preview`, selects stop `select`, scrubs it to 80 percent, previews `lost` so its
+/// stop is lost, and cancels the scrub; returns the app with the joined preview still open.
+fn lost_in_a_joined_preview(preview: Value, select: usize, lost: Value) -> VectorcraftApp {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": preview})).unwrap();
+    app.run("gradient.selectStop", json!({"index": select})).unwrap();
+    let from = percent(fill(&app).gradient.stops[select].offset);
+    apply_location(&mut app, &location_gesture(from, &[80.0]), true);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": lost})).unwrap();
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+    apply_location(&mut app, &cancel, true);
+    assert_eq!(app.session.selected_stop(), None, "the lost stop is no longer selected");
+    app
+}
+
+/// A stop the joined preview added and a lost Location scrub began on is not restored by index after that preview is
+/// canceled, since another stop sits at that index then.
+#[test]
+fn a_canceled_joined_preview_does_not_restore_a_stop_it_added() {
+    let added = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.5, "color": "#ffaa00"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    let lost = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    let mut app = lost_in_a_joined_preview(added, 2, lost);
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), None, "the #404040 stop now at index 2 is not selected");
+}
+
+/// After two Location scrubs move the same stop past its neighbor in a joined preview and the second one loses it,
+/// canceling that preview selects the original stop again.
+#[test]
+fn a_canceled_joined_preview_restores_the_stop_two_location_scrubs_moved() {
+    let (mut app, before) = released_into_a_joined_preview();
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(90.0)));
+    apply_location(&mut app, &events, true);
+    let lost = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.9, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": lost})).unwrap();
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(id, CancelReason::Escape, None));
+    apply_location(&mut app, &cancel, true);
+    assert_eq!(app.session.selected_stop(), None, "the lost stop is no longer selected");
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "canceling the other edit restores the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original 40 percent stop is selected again");
+}
+
+/// A midpoint picked after a Location scrub's stop was lost in a joined preview stays selected when that preview is
+/// canceled.
+#[test]
+fn a_canceled_joined_preview_keeps_a_midpoint_picked_after_the_loss() {
+    let mut app = lost_in_a_joined_preview(four_stops(), 1, moved_and_recolored());
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), None, "no stop replaces the midpoint selection");
+    assert_eq!(selected_mid(&app, fill(&app).gradient.stops.len()), Some(0), "the first midpoint stays selected");
+}
+
+/// Restoring the stop a lost Location scrub began on, when the joined preview is canceled, is announced.
+#[test]
+fn a_restored_location_stop_is_announced() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    rig.app().begin_interaction("Other edit").unwrap();
+    rig.app().session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut rig.app(), &location_gesture(40.0, &[80.0]), true);
+    rig.app().session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved_and_recolored()})).unwrap();
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+    apply_location(&mut rig.app(), &cancel, true);
+    rig.fixture.frame(vec![]);
+    rig.fixture.advance(0.5).frame(vec![]);
+    rig.app().session.cancel_interaction().unwrap();
+    rig.fixture.frame(vec![]);
+    assert_eq!(rig.app().session.selected_stop(), Some(1), "the original stop is selected again");
+    let message = tl!("Another edit was canceled. The stop is selected again.");
+    let tree = rig.fixture.tree();
+    let announced =
+        tree.keys().into_iter().any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key) == Some(message));
+    assert!(announced, "the restored selection is announced");
+}
+
+/// A Location scrub's stop lost in a joined preview and found by the panel pass is selected again when the owner
+/// cancels that preview.
+#[test]
+fn a_joined_preview_canceled_after_the_panel_lost_its_location_stop_restores_the_selection() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved_and_recolored()})).unwrap();
+    assert!(end_lost_location_scrub(&mut app), "the panel pass reports the loss");
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), Some(1), "the original stop is selected again");
+}
+
+/// Removing a Location gesture that joined another edit's preview keeps the original selection until that preview
+/// ends: canceling it keeps the original stop, and committing it selects the moved stop.
+#[test]
+fn a_removed_location_gesture_in_a_joined_preview_waits_for_its_owner() {
+    for owner_cancels in [true, false] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.begin_interaction("Other edit").unwrap();
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        end_removed_location_scrub(&mut app, &[GestureId::default()]);
+        assert!(app.session.in_interaction(), "the other edit's preview stays open");
+        assert_eq!(app.session.selected_stop(), Some(1), "the original stop stays selected while that preview is open");
+        if owner_cancels {
+            app.session.cancel_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(app.session.selected_stop(), Some(1), "canceling keeps the original 40 percent stop, not its 60 percent neighbor");
+        } else {
+            app.session.commit_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(app.session.selected_stop(), Some(2), "committing selects the moved stop");
+        }
+    }
+}
+
+/// A Location scrub in a joined preview moves the stop the field shows even when another edit left the selected
+/// index past the end of the stops.
+#[test]
+fn a_location_scrub_moves_the_shown_stop_when_the_selected_index_is_out_of_bounds() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 3})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(100.0, &[20.0]), true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(100.0)), Some(20.0)));
+    apply_location(&mut app, &end, true);
+    let removed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.2, "color": "#000000"},
+        {"offset": 0.4, "color": "#808080"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": removed})).unwrap();
+    assert_eq!(app.session.selected_stop(), Some(3), "the selected index is past the end of the three stops");
+    assert_eq!(shown_stop(&app, &fill(&app).gradient.stops), Some(1), "the field shows the moved black stop");
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(20.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(50.0)));
+    apply_location(&mut app, &events, true);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (40.0, "#808080".to_owned()), (50.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app).0, expected, "the shown black stop moves to 50 percent");
+}
+
+/// A Location scrub that begins after another edit changed the tracked stop in the same frame moves nothing and
+/// leaves the selection to the loss check, rather than moving the neighbor at the selected index.
+#[test]
+fn a_location_scrub_begun_after_its_tracked_stop_changed_moves_nothing() {
+    let (mut app, _) = released_into_a_joined_preview();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved_and_recolored()})).unwrap();
+    let stops = fill(&app).gradient.stops;
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(90.0)));
+    apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    assert_eq!(fill(&app).gradient.stops, stops, "neither the recolored stop nor its #404040 neighbor moves");
+    assert_eq!(app.session.selected_stop(), None, "the lost stop is no longer selected");
+    assert!(app.session.in_interaction(), "the other edit's preview stays open");
+}
+
+/// A deferred loss report is dropped when a stop is selected again before the next pass.
+#[test]
+fn a_deferred_location_loss_is_not_reported_after_a_new_selection() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_removed_location_scrub(&mut app, &[GestureId::default()]);
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    assert!(!end_lost_location_scrub(&mut app), "the next pass does not report a loss");
+}
+
+/// A canceled Location preview followed by another edit of a neighbor keeps the original stop selected.
+#[test]
+fn a_canceled_location_preview_then_a_neighbor_edit_keeps_the_original_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+    app.session.cancel_interaction().unwrap();
+    let recolored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.run("paint.editGradient", json!({"stroke": false, "stops": recolored})).unwrap();
+    assert!(!end_lost_location_scrub(&mut app), "no loss is reported");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original stop stays selected");
+}
+
+/// A removed Location gesture whose kept preview lost its stop reports the cleared selection in the next pass.
+#[test]
+fn a_removed_location_gesture_reports_its_lost_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_removed_location_scrub(&mut app, &[GestureId::default()]);
+    assert_eq!(app.session.selected_stop(), None, "no stop is selected");
+    assert!(end_lost_location_scrub(&mut app), "the next pass reports the loss");
+}
+
+/// A held Location scrub writes nothing after another edit ends its preview, even before the panel settles.
+#[test]
+fn a_location_update_after_another_edit_ends_its_preview_writes_nothing() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    app.session.commit_interaction().unwrap();
+    let stops = fill(&app).gradient.stops;
+    let mut more = EditEvents::new();
+    more.push(EditEvent::update(GestureId::default(), Some(80.0)));
+    apply_location(&mut app, &more, true);
+    assert!(!app.session.in_interaction(), "the update opens no new preview");
+    assert_eq!(fill(&app).gradient.stops, stops, "the update does not move the stop");
+}
+
+/// Losing a Location scrub's stop after another edit commits its preview clears the selection and reports the loss.
+#[test]
+fn a_location_scrub_whose_committed_preview_lost_its_stop_clears_the_selection() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    app.session.commit_interaction().unwrap();
+    assert!(end_lost_location_scrub(&mut app), "the loss is reported");
+    assert_eq!(app.session.selected_stop(), None, "no stop is selected");
+}
+
+/// After a Location rollback, the ramp and fields show the selected stop in another edit's preview.
+#[test]
+fn a_rolled_back_location_scrub_shows_the_same_stop_in_the_ramp_and_fields() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    apply_location(&mut rig.app(), &location_gesture(40.0, &[70.0, 80.0]), true);
+    rig.app().session.cancel_interaction().unwrap();
+    rig.app().begin_interaction("Other edit").unwrap();
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#ff0000"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    rig.app().session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    let stops = fill(&rig.app()).gradient.stops;
+    assert_eq!(shown_stop(&rig.app(), &stops), Some(1), "the ramp uses the session's selection before the fields retire stale tracking");
+    rig.fixture.frame(vec![]);
+    assert_eq!(rig.app().session.selected_stop(), Some(1), "the other preview keeps the session's selected stop");
+    assert_eq!(rig.number("Location"), Some(40.0), "the fields show the session's selected stop in the other preview");
+    let marked = |name: &str| rig.fixture.tree().selected_of(rig.target(name).node) == Some(true);
+    assert_eq!(
+        (marked("Color stop 2 of 4"), marked("Color stop 3 of 4")),
+        (true, false),
+        "the ramp marks the same stop the fields show in the first frame after rollback"
+    );
 }
 
 /// A mirrored conic's Aspect Ratio field shows the extent's size, and a typed value keeps the
@@ -361,12 +2476,40 @@ fn cmd_click_on_the_gradient_fill_box_resets_only_the_selected_characters() {
 }
 
 // PLAN: assumed color-w10's Swatches panel: each swatch tile is named by its swatch's name and drags a `PanelDrag::Paint` with `params {swatch}` (wg.S7).
-/// The Swatches panel over the Gradient panel: a swatch tile dragged onto the slider is a real drop.
+/// The Gradient panel over the Swatches panel, which fills the room under it: a swatch tile dragged onto the slider is
+/// a real drop.
 fn with_swatches(app: &mut VectorcraftApp, ui: &mut Ui) {
     Stack::new().show(ui, |ui, _| {
-        super::super::swatches::show(app, ui);
         show(app, ui);
+        super::super::swatches::show(app, ui);
     });
+}
+
+/// The Gradient Fill thumbnail dragged onto the Swatches panel adds the gradient as a new swatch,
+/// without its placement, and leaves the fill as it was.
+#[test]
+fn the_gradient_fill_thumbnail_drags_onto_the_swatches_panel() {
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    let mut app = app(json!({"gradient": {"stops": stops}}));
+    app.run("swatch.new", json!({"name": "Drop Red", "color": "#ff0000"})).unwrap();
+    let gradients = |app: &VectorcraftApp| -> Vec<GradientPaint> {
+        let doc = &app.session.active().unwrap().doc;
+        doc.swatches_iter()
+            .filter_map(|w| match &w.paint {
+                Paint::Gradient(g) => Some((**g).clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut rig = Rig::with(app, with_swatches);
+    let before = fill(&rig.app());
+    let count = gradients(&rig.app()).len();
+    rig.drag(rig.at("Gradient Fill"), rig.swatch("Drop Red"));
+    let after = gradients(&rig.app());
+    assert_eq!(after.len(), count + 1, "the drop adds one gradient swatch");
+    let added = after.iter().find(|g| g.gradient == before.gradient).expect("a swatch of the dragged gradient");
+    assert!(added.geom.is_none(), "a gradient swatch carries no placement");
+    assert_eq!(fill(&rig.app()), before);
 }
 
 /// A swatch tile dropped on the slider between two stops adds a stop of its colour; dropped on a
@@ -388,6 +2531,21 @@ fn a_dropped_swatch_adds_or_recolours_a_stop() {
     assert_eq!((st.swatch.as_deref(), st.tint, st.color.to_hex()), (Some("Ink"), 1.0, "#cc0066".to_string()));
     rig.app().run("swatch.edit", json!({"name": "Ink", "color": "#0066cc"})).unwrap();
     assert_eq!(hexes(&rig.app())[0], "#0066cc");
+}
+
+/// A color linked to a spot swatch, dragged onto the slider in its own document, links the stop to that swatch. In
+/// another document it links no stop, even where a swatch there has the same name and another color.
+#[test]
+fn a_linked_color_from_another_document_links_no_stop() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "spot": true})).unwrap();
+    let source = Some(app.session.active().unwrap().uid);
+    let red = Color::from_hex("#ff0000").unwrap();
+    let drag = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
+    assert_eq!(drag_link(&app, &drag), Some(("Ink".to_string(), 1.0)), "linked in its own document");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#0000ff", "spot": true})).unwrap();
+    assert_eq!(drag_link(&app, &drag), None, "another document's Ink is another color");
 }
 
 /// In a CMYK document a colour dropped on the slider of an RGB gradient keeps its model, as the
@@ -596,4 +2754,334 @@ fn the_presets_menu_applies_to_the_active_row_of_the_kind_in_front() {
         let lower = rows.into_iter().find(|&n| matches!(paints[n], Paint::Gradient(_))).expect("a gradient row under the solid one");
         assert_preset_goes_to(app, lower, fill, lower);
     }
+}
+
+/// #10846: an Alt-drag of a stop leaves a copy with that stop's colour where it is dropped; the
+/// dragged stop and the other stops keep their colours and places, and one undo takes the copy back.
+#[test]
+fn alt_drag_copies_a_stop_and_keeps_the_others() {
+    for colors in [["#ffffff", "#000000"], ["#ff0000", "#0000ff"]] {
+        let stops = json!([{"offset": 0, "color": colors[0]}, {"offset": 1, "color": colors[1]}]);
+        let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+        let (a, b) = (rig.at("Color stop 1 of 2"), rig.at("Color stop 2 of 2"));
+        rig.fixture.hold(Modifiers::ALT).drag_at(a, (b - a) * 0.5);
+        rig.fixture.hold(Modifiers::NONE).settle();
+        let after = fill(&rig.app()).gradient.stops;
+        let shown: Vec<String> = after.iter().map(|s| s.color.to_hex()).collect();
+        assert_eq!(shown, [colors[0], colors[0], colors[1]], "the copy has the dragged stop's colour, the last stop its own");
+        assert_eq!((after[0].offset, after[2].offset), (0.0, 1.0), "the stops at the ends stay");
+        assert!(after[1].offset > 0.0 && after[1].offset < 1.0, "the copy is between them: {}", after[1].offset);
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(hexes(&rig.app()), colors, "one undo takes the copy back");
+    }
+}
+
+/// An Alt-drag of a stop dropped on another stop swaps their colours: the stops stay where they
+/// were and only their colours trade places, in one undo step.
+#[test]
+fn alt_drag_onto_a_stop_swaps_the_colours() {
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]);
+    let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+    let offsets = |rig: &Rig| fill(&rig.app()).gradient.stops.iter().map(|s| s.offset).collect::<Vec<_>>();
+    let before = offsets(&rig);
+    let (a, b) = (rig.at("Color stop 1 of 3"), rig.at("Color stop 2 of 3"));
+    rig.fixture.hold(Modifiers::ALT).drag_at(a, b - a);
+    rig.fixture.hold(Modifiers::NONE).settle();
+    assert_eq!(hexes(&rig.app()), ["#00ff00", "#ff0000", "#0000ff"], "the two stops trade colours");
+    assert_eq!(offsets(&rig), before, "the stops stay where they were");
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(hexes(&rig.app()), ["#ff0000", "#00ff00", "#0000ff"], "one undo takes the swap back");
+}
+
+/// A stop dragged past its neighbour moves there with its colour: the drag is not cancelled when
+/// the stops change order, and it lands as one undo step.
+#[test]
+fn a_stop_dragged_past_its_neighbour_keeps_its_colour() {
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]);
+    let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+    let (a, b, c) = (rig.at("Color stop 1 of 3"), rig.at("Color stop 2 of 3"), rig.at("Color stop 3 of 3"));
+    rig.drag(a, b + (c - b) * 0.5);
+    let after = fill(&rig.app()).gradient.stops;
+    let shown: Vec<String> = after.iter().map(|s| s.color.to_hex()).collect();
+    assert_eq!(shown, ["#00ff00", "#ff0000", "#0000ff"], "the dragged stop passed its neighbour with its colour");
+    assert!(after[1].offset > 0.5 && after[1].offset < 1.0, "it sits between its old neighbour and the end: {}", after[1].offset);
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(hexes(&rig.app()), ["#ff0000", "#00ff00", "#0000ff"], "one undo takes the move back");
+}
+
+/// The selected stop as the Color panel and the Gradient tool show it: the Color panel's stop index and color, and the
+/// colors of the stop handles the tool marks as selected.
+fn stop_shown_elsewhere(app: &mut VectorcraftApp) -> (Option<(usize, String)>, Vec<String>) {
+    let panel = match crate::panels::color::target_now(app) {
+        crate::panels::color::Target::Stop { index, color, .. } => Some((index, color.to_hex())),
+        _ => None,
+    };
+    let view = app.view_info();
+    let handles = app
+        .session
+        .overlays(view)
+        .into_iter()
+        .filter_map(|o| match o {
+            vectorcraft_tools::Overlay::Swatch { color, selected: true, .. } => Some(format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])),
+            _ => None,
+        })
+        .collect();
+    (panel, handles)
+}
+
+/// The moved gray stop, shown at index 2 by the Color panel and marked by the Gradient tool.
+fn moved_gray() -> (Option<(usize, String)>, Vec<String>) {
+    (Some((2, "#808080".to_owned())), vec!["#808080".to_owned()])
+}
+
+/// While a Location scrub moves the selected stop past its neighbor, the Color panel and the Gradient tool's handles
+/// show the moved stop, not the neighbor now at its old index, and they keep showing it after the release.
+#[test]
+fn the_color_panel_and_the_gradient_tool_follow_a_location_scrub_past_a_neighbor() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    rig.app().run("tool.select", json!({"tool": "gradient"})).unwrap();
+    let at = rig.at("Location");
+    rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
+    assert_eq!(hexes(&rig.app())[2], "#808080", "the preview has the stop past its neighbor");
+    assert_eq!(stop_shown_elsewhere(&mut rig.app()), moved_gray(), "during the scrub");
+    rig.fixture.release_at(at + vec2(40.0, 0.0));
+    rig.fixture.settle();
+    assert_eq!(stop_shown_elsewhere(&mut rig.app()), moved_gray(), "after the release");
+    assert_eq!(rig.app().session.selected_stop(), Some(2), "the moved stop is selected after the release");
+}
+
+/// A Location gesture canceled after its preview moved the stop past its neighbor leaves the Color panel and the
+/// Gradient tool on the stop at its original index again.
+#[test]
+fn a_canceled_location_gesture_puts_the_color_panel_and_the_gradient_tool_back_on_the_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.run("tool.select", json!({"tool": "gradient"})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert_eq!(stop_shown_elsewhere(&mut app), moved_gray(), "during the gesture");
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+    apply_location(&mut app, &cancel, true);
+    let back = (Some((1, "#808080".to_owned())), vec!["#808080".to_owned()]);
+    assert_eq!(stop_shown_elsewhere(&mut app), back, "after the cancel");
+}
+
+/// A canvas press commits the Location preview and samples into the stop shown on hover. Settling the
+/// Location gesture keeps that selection and adds no undo step.
+#[test]
+fn an_eyedropper_canvas_press_samples_into_the_stop_shown_by_a_location_preview() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    let target: Vec<_> = app.session.doc().unwrap().selection.objects.iter().map(|id| id.0).collect();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": target})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    stop_eyedropper(&mut app);
+
+    crate::tests::taskbar::on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+        apply_location(&mut rig.app(), &location_gesture(40.0, &[80.0]), true);
+        assert_eq!(rig.app().session.shown_stop(), Some(2), "hover shows the moved stop");
+        assert_eq!(rig.app().session.selected_stop(), Some(1), "the preview keeps the starting selection");
+        assert_eq!(hexes(&rig.app())[2], "#808080");
+        assert!(rig.app().session.active().unwrap().interaction.as_ref().unwrap().keep_on_switch);
+        let at = rig.app().canvas_view().unwrap().to_screen(craft_geom::Point::new(30.0, 30.0));
+        rig.fx.frame(vec![egui::Event::PointerMoved(at)]);
+        rig.fx.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        assert!(rig.app().canvas.committed_preview, "the canvas press commits the field preview");
+        assert_eq!(rig.app().session.selected_stop(), Some(2), "the press keeps the moved stop selected");
+        assert_eq!(hexes(&rig.app()), ["#ffffff", "#404040", "#ff0000", "#000000"], "only the moved stop takes the sample");
+        let undo = rig.app().session.doc().unwrap().history.undo.len();
+        assert!(!end_lost_location_scrub(&mut rig.app()));
+        let mut end = EditEvents::new();
+        end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+        apply_location(&mut rig.app(), &end, true);
+        assert!(rig.app().ui.gradient_panel.location_scrub.is_none(), "the settled gesture clears its tracking");
+        assert_eq!(rig.app().session.selected_stop(), Some(2), "settling keeps the sampled stop selected");
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo, "settling adds no undo step");
+        rig.fx.release_at(at);
+    });
+}
+
+/// A swatch applied to the selected stop while a Location gesture's preview has moved it past its neighbor recolors
+/// the moved stop, not the neighbor now at its old index.
+#[test]
+fn a_swatch_applied_during_a_location_gesture_recolors_the_moved_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert!(recolor_selected(&mut app, Color::from_hex("#ff0000").unwrap(), &json!({})));
+    assert_eq!(hexes(&app), ["#ffffff", "#404040", "#ff0000", "#000000"], "the moved stop takes the color");
+}
+
+/// Selecting the neighbor at a joined Location scrub's starting index ends its tracking and keeps all panels and the
+/// Gradient tool on the selected neighbor. The old gesture's remaining events leave the preview and selection alone.
+#[test]
+fn selecting_a_neighbor_ends_the_location_gesture_and_shows_the_selected_stop_everywhere() {
+    for settle in [false, true] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.run("tool.select", json!({"tool": "gradient"})).unwrap();
+        app.begin_interaction("Other edit").unwrap();
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        assert_eq!(stop_shown_elsewhere(&mut app), moved_gray(), "during the gesture");
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let stops = fill(&app).gradient.stops;
+        assert_eq!(shown_stop(&app, &stops), Some(1), "the Gradient panel immediately shows the selected neighbor");
+        let selected = (Some((1, "#404040".to_owned())), vec!["#404040".to_owned()]);
+        assert_eq!(stop_shown_elsewhere(&mut app), selected, "the Color panel and Gradient tool show the neighbor");
+        if settle {
+            assert!(!end_lost_location_scrub(&mut app), "the explicit selection is not a lost stop");
+        }
+        let mut events = EditEvents::new();
+        events.push(EditEvent::update(GestureId::default(), Some(90.0)));
+        events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(90.0)));
+        apply_location(&mut app, &events, true);
+        assert_eq!(fill(&app).gradient.stops, stops, "the old gesture's events leave the stops alone");
+        assert_eq!(app.session.selected_stop(), Some(1), "the explicit selection stays");
+        assert_eq!(shown_stop(&app, &stops), Some(1));
+        assert_eq!(stop_shown_elsewhere(&mut app), selected);
+        assert!(app.session.in_interaction(), "the joined preview stays open for its owner");
+        assert!(app.ui.gradient_panel.location_scrub.is_none(), "the old gesture's Commit drops its tracking");
+    }
+}
+
+/// Selecting a neighbor retires a Location gesture, whose own preview ends on its Commit or Cancel.
+#[test]
+fn selecting_a_neighbor_ends_the_location_gestures_own_preview_on_commit_or_cancel() {
+    for cancel in [false, true] {
+        for settle in [false, true] {
+            let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            app.run("tool.select", json!({"tool": "gradient"})).unwrap();
+            let before = fill(&app).gradient.stops;
+            let undo = app.session.doc().unwrap().history.undo.len();
+            apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+            assert_eq!(stop_shown_elsewhere(&mut app), moved_gray());
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            let moved = fill(&app).gradient.stops;
+            let selected = (Some((1, "#404040".to_owned())), vec!["#404040".to_owned()]);
+            assert_eq!(stop_shown_elsewhere(&mut app), selected);
+            if settle {
+                assert!(!end_lost_location_scrub(&mut app), "the explicit selection is not a lost stop");
+            }
+            let mut events = EditEvents::new();
+            events.push(EditEvent::update(GestureId::default(), Some(90.0)));
+            if cancel {
+                events.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+            } else {
+                events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(90.0)));
+            }
+            apply_location(&mut app, &events, true);
+            assert!(!app.session.in_interaction(), "the gesture closes its own preview");
+            assert!(app.ui.gradient_panel.location_scrub.is_none());
+            assert_eq!(app.session.selected_stop(), Some(1), "the explicit selection stays");
+            if cancel {
+                assert_eq!(fill(&app).gradient.stops, before, "cancel restores the original stops");
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "cancel adds no undo step");
+            } else {
+                assert_eq!(fill(&app).gradient.stops, moved, "retired updates and the final value do not move the stop");
+                assert_eq!(stop_shown_elsewhere(&mut app), selected);
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the move is one undo step");
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(fill(&app).gradient.stops, before, "one undo restores the original stops");
+            }
+        }
+    }
+}
+
+/// While a preview shows no stop, the Color panel edits the first stop, as it does with no stop selected, not the
+/// stop selected before the preview.
+#[test]
+fn a_preview_showing_no_stop_puts_the_color_panel_on_the_first_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    assert!(matches!(crate::panels::color::target_now(&app), crate::panels::color::Target::Stop { index: 2, .. }));
+    app.begin_interaction("Gradient").unwrap();
+    assert!(app.session.preview_stop(None));
+    assert!(matches!(crate::panels::color::target_now(&app), crate::panels::color::Target::Stop { index: 0, .. }));
+}
+
+/// Removing a Location field after selecting a neighbor commits the gesture's own preview and keeps the explicit selection.
+#[test]
+fn selecting_a_neighbor_ends_the_location_gestures_own_preview_on_removal() {
+    for settle in [false, true] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        let undo = app.session.doc().unwrap().history.undo.len();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        let moved = fill(&app).gradient.stops;
+        assert_ne!(moved, before, "the scrub moves the stop");
+        assert!(app.session.in_interaction(), "the gesture's preview is open");
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        if settle {
+            assert!(!end_lost_location_scrub(&mut app), "the explicit selection is not a lost stop");
+        }
+        end_removed_location_scrub(&mut app, &[GestureId::default()]);
+        assert!(!app.session.in_interaction(), "removal closes the gesture's own preview");
+        assert!(app.ui.gradient_panel.location_scrub.is_none(), "removal drops the gesture's tracking");
+        assert_eq!(app.session.selected_stop(), Some(1), "the explicit selection stays");
+        assert_eq!(fill(&app).gradient.stops, moved, "removal keeps the moved stops");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the move is one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fill(&app).gradient.stops, before, "one undo restores the original stops");
+    }
+}
+
+/// Covers an earlier gesture's preview that shows the selected stop moved past its neighbor.
+#[test]
+fn a_location_set_during_a_preview_showing_a_moved_stop_moves_that_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Gradient").unwrap();
+    let mut moved = four_stops();
+    moved[1]["offset"] = json!(0.7);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    assert!(app.session.preview_stop(Some(2)));
+    assert_eq!(app.session.selected_stop(), Some(1));
+    let mut events = EditEvents::new();
+    events.push(EditEvent::set(Mixed::Same(Some(70.0)), Some(80.0), "Location".into(), None));
+    apply_location(&mut app, &events, true);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the gray stop shown in Location moves and its neighbor stays put");
+}
+
+/// Covers an earlier gesture's preview that shows the selected stop moved past its neighbor.
+#[test]
+fn a_location_scrub_during_a_preview_showing_a_moved_stop_tracks_that_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Gradient").unwrap();
+    let mut moved = four_stops();
+    moved[1]["offset"] = json!(0.7);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    assert!(app.session.preview_stop(Some(2)));
+    apply_location(&mut app, &location_gesture(70.0, &[80.0, 90.0]), true);
+    let scrub = scrub_of(&app).expect("the scrub tracks the selected stop while moving the shown stop");
+    assert_eq!((scrub.from, scrub.start, scrub.at), (1, 2, 2));
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (90.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(1)), "successive scrub updates move the shown gray stop");
+    assert_eq!(app.session.shown_stop(), Some(2));
+    assert!(app.session.in_interaction(), "the joined preview stays open");
+}
+
+/// A Color drag on the stop an open Location gesture moved past its neighbor recolors that stop on every update, and
+/// the panel's passes between the updates keep finding the recolored stop instead of treating it as lost.
+#[test]
+fn a_color_drag_during_a_location_gesture_keeps_recoloring_the_moved_stop() {
+    use crate::panels::color::{Target as ColorTarget, apply as apply_color, target_now};
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert_eq!(app.session.shown_stop(), Some(2), "the gray stop moved past its neighbor");
+    for (hex, phase) in [("#ff0000", Live::Dragging), ("#00ff00", Live::Dragging), ("#0000ff", Live::Released)] {
+        assert!(!end_lost_location_scrub(&mut app), "the panel's pass finds the moved stop before {hex}");
+        let tgt = target_now(&app);
+        assert!(matches!(tgt, ColorTarget::Stop { index: 2, .. }), "the drag targets the moved stop before {hex}");
+        apply_color(&mut app, &tgt, Color::from_hex(hex).unwrap(), phase, false);
+    }
+    let hexes: Vec<String> = fill(&app).gradient.stops.iter().map(|s| s.color.to_hex()).collect();
+    assert_eq!(hexes, ["#ffffff", "#404040", "#0000ff", "#000000"], "only the moved stop takes the drag's colors");
 }

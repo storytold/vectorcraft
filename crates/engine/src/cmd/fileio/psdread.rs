@@ -14,8 +14,8 @@
 
 use std::io::Read;
 
+use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
 use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
-use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
 
 /// Photoshop's colour modes (the header's numbers), as far as the merged image is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,7 +227,7 @@ const SAVED_PATHS: std::ops::RangeInclusive<u16> = 2000..=2997;
 /// The clipping path a PSD or PSB file names, in its pixel space (x across its width, y down
 /// its height): the saved path (resources 2000 to 2997) whose name the clipping path resource
 /// (2999) gives, both `8BIM` resources. `None` when the document names none, names a path it doesn't have, or that path
-/// has no anchors or more records than [`vectorcraft_geom::path::MAX_READ_ANCHORS`]. Saved paths
+/// has no anchors or more records than [`craft_geom::path::MAX_READ_ANCHORS`]. Saved paths
 /// use the even-odd rule. A path whose initial fill record says the fill starts with all pixels
 /// begins with a subpath around the whole image, so its subpaths cut holes in it.
 pub fn clipping_path(bytes: &[u8]) -> Option<PathData> {
@@ -239,7 +239,7 @@ pub fn clipping_path(bytes: &[u8]) -> Option<PathData> {
     let name = named.get(1..1 + len)?;
     let (_, _, data) = resources(h.resources, true).find(|(id, n, _)| SAVED_PATHS.contains(id) && *n == name)?;
     // A path of more records than a document may hold anchors is left out before it is built.
-    if data.len() / PATH_RECORD > vectorcraft_geom::path::MAX_READ_ANCHORS {
+    if data.len() / PATH_RECORD > craft_geom::path::MAX_READ_ANCHORS {
         return None;
     }
     let path = saved_path(data, f64::from(h.width), f64::from(h.height));
@@ -284,7 +284,7 @@ fn saved_path(data: &[u8], width: f64, height: f64) -> PathData {
     }
     subpaths.retain(|s| !s.anchors.is_empty());
     if all_pixels && !subpaths.is_empty() {
-        let all = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, width, height));
+        let all = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, width, height));
         subpaths.splice(0..0, all.subpaths);
     }
     PathData::new(subpaths)

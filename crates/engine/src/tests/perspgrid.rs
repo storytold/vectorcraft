@@ -277,7 +277,7 @@ fn presets_import_refuses_replace_given_as_text() {
 
 // ---------- M8.10: view options ----------
 
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 use vectorcraft_tools::distort::perspective::Plane;
 use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
 
@@ -496,12 +496,14 @@ fn snap_to_grid_lands_drawn_and_moved_art_on_gridlines() {
         let n = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
         n.anchors().map(|(_, _, an)| g.to_plane(Plane::Left, an.p).unwrap()).collect()
     };
-    assert!(corners(&s).iter().all(|q| on_line(q.x) && on_line(q.y)), "{:?}", corners(&s));
+    let drawn = corners(&s);
+    assert!(drawn.len() == 4 && drawn.iter().all(|q| on_line(q.x) && on_line(q.y)), "{drawn:?}");
     // Moved a cell and a bit: it lands a whole cell over.
     let from = g.to_page(Plane::Left, Point::new(3.0 * g.cell, 2.0 * g.cell)).unwrap();
     let to = g.to_page(Plane::Left, Point::new(4.0 * g.cell + 2.0, 2.0 * g.cell)).unwrap();
     run(&mut s, "perspective.move", json!({"ids": [id.0], "from": [from.x, from.y], "to": [to.x, to.y]}));
-    assert!(corners(&s).iter().all(|q| on_line(q.x) && on_line(q.y)), "{:?}", corners(&s));
+    let moved = corners(&s);
+    assert!(moved.len() == 4 && moved.iter().all(|q| on_line(q.x) && on_line(q.y)), "{moved:?}");
     // Without snapping it moves exactly.
     let before = corners(&s);
     run(&mut s, "perspective.move", json!({"ids": [id.0], "from": [from.x, from.y], "to": [to.x, to.y], "snap": false}));
@@ -555,8 +557,8 @@ use vectorcraft_tools::{Mods, ScreenFrame, ToolKey};
 fn screen() -> ScreenFrame {
     ScreenFrame {
         origin: Point::new(100.0, 50.0),
-        right: vectorcraft_geom::Vec2::new(0.5, 0.0),
-        down: vectorcraft_geom::Vec2::new(0.0, 0.5),
+        right: craft_geom::Vec2::new(0.5, 0.0),
+        down: craft_geom::Vec2::new(0.0, 0.5),
         size: (1000.0, 700.0),
     }
 }
@@ -644,7 +646,7 @@ fn ground_level_points_move_the_whole_grid() {
     // The left ground-level point sits 24 px from the origin along the left wall's ground line.
     let towards = g.to_page(Plane::Left, Point::new(g.cell, 0.0)).unwrap();
     let gl = o + (towards - o).normalize() * 24.0;
-    drag(&mut s, "perspectiveGrid", gl, gl + vectorcraft_geom::Vec2::new(30.0, -20.0));
+    drag(&mut s, "perspectiveGrid", gl, gl + craft_geom::Vec2::new(30.0, -20.0));
     let n = grid(&s);
     let moved = [n.origin[0] - o.x, n.origin[1] - o.y, n.horizon - g.horizon, n.vp_left - g.vp_left, n.vp_right - g.vp_right];
     for (got, want) in moved.into_iter().zip([30.0, -20.0, -20.0, 30.0, 30.0]) {
@@ -653,7 +655,7 @@ fn ground_level_points_move_the_whole_grid() {
     assert_eq!((n.cell, n.viewing_angle()), (g.cell, g.viewing_angle()), "the same grid, elsewhere");
     // Shift keeps it on one axis.
     s.execute("edit.undo", &json!({})).unwrap();
-    gesture_mods(&mut s, gl, gl + vectorcraft_geom::Vec2::new(30.0, -8.0), Mods { shift: true, ..Default::default() });
+    gesture_mods(&mut s, gl, gl + craft_geom::Vec2::new(30.0, -8.0), Mods { shift: true, ..Default::default() });
     let n = grid(&s);
     assert!(near(n.origin[0], o.x + 30.0) && n.origin[1] == o.y && n.horizon == g.horizon);
 }

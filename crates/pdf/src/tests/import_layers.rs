@@ -506,3 +506,50 @@ fn art_deep_in_tags_inside_a_layer_reaches_it() {
     let shapes = d.layers.iter().find(|l| l.name.as_deref() == Some("Shapes")).unwrap();
     assert_eq!(colors(shapes), [Color::rgb(1.0, 0.0, 0.0)]);
 }
+
+/// Art marked with a membership dictionary is skipped by its policy over its groups, by the page's
+/// walk as by the interpreter, so each shown path keeps the ink the walk found it painted in: with
+/// "Shapes" on and "Hidden" off, AllOn and AllOff over both are hidden, AnyOff and the default
+/// AnyOn show. Groups named by a single reference, not an array, count the same: AllOff over
+/// "Hidden" alone shows and AllOff over "Shapes" alone is hidden.
+#[test]
+fn membership_dictionaries_show_art_by_their_policy() {
+    let (objs, catalog, [a, b]) = groups(1, "/OFF [{B}]");
+    let both = format!("[{a} 0 R {b} 0 R]");
+    let runs = [
+        ("AllOn", format!("{both} /P /AllOn")),
+        ("AnyOff", format!("{both} /P /AnyOff")),
+        ("AllOff", format!("{both} /P /AllOff")),
+        ("AnyOn", both.clone()),
+        ("OffAlone", format!("{b} 0 R /P /AllOff")),
+        ("OnAlone", format!("{a} 0 R /P /AllOff")),
+    ];
+    let memberships: Vec<String> = runs.iter().map(|(_, m)| format!("<< /Type /OCMD /OCGs {m} >>")).collect();
+    let first = first_extra(1) + 2;
+    // Every ink has the same tint transform: only the walk tells the interpreter's paths apart.
+    let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 1 0] /N 1 >>";
+    let mut content = String::new();
+    let (mut props, mut spaces) = (String::new(), String::new());
+    for (i, (ink, _)) in runs.iter().enumerate() {
+        content += &format!("/OC /M{i} BDC /CS{i} cs 1 scn {} 10 5 5 re f EMC ", 10 * i);
+        props += &format!("/M{i} {} 0 R ", first + i);
+        spaces += &format!("/CS{i} [/Separation /{ink} /DeviceCMYK {tint}] ");
+    }
+    let page = PdfPage { resources: format!("/Properties << {props}>> /ColorSpace << {spaces}>>"), ..PdfPage::new(100.0, 100.0, &content) };
+    let mut extra: Vec<&str> = vec![&objs[0], &objs[1]];
+    extra.extend(memberships.iter().map(String::as_str));
+    let options = ImportOptions { layers: false, ..Default::default() };
+    let r = import_with_report(&pdf_with_catalog(&[page], &extra, &catalog, None), &options).unwrap();
+    assert_eq!(names(&r.document), ["Page 1"]);
+    let inks: Vec<Option<String>> = r.document.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| match n.appearance.fill().map(|f| &f.paint) {
+            Some(vectorcraft_color::Paint::Solid { swatch, .. }) => swatch.clone(),
+            _ => None,
+        })
+        .collect();
+    let shown = ["AnyOff", "AnyOn", "OffAlone"].map(|s| Some(s.to_string()));
+    assert_eq!(inks, shown, "{:?}", r.warnings);
+}

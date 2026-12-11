@@ -4,9 +4,14 @@
 //! previewed live on it; OK keeps the preview as one undo step (`object.blend.options`). With no
 //! blend selected it sets the options new blends start with.
 //!
+//! Object → Blend → Make (its menu item and shortcut, [`open_make`]) opens the same dialog on the
+//! options the blend will get, previewing the blend of the selected objects live; OK makes it as
+//! one undo step (`object.blend.make`) and keeps its spacing and orientation for new blends, and
+//! Cancel makes nothing.
+//!
 //! Fields: `spacing` (`smooth` | `steps` | `distance`), `steps` (1..1000), `distance` (pt),
 //! `orientation` (`page` | `path`), `preview`, and `__target` (`blend` or `defaults`, from
-//! `object.blend.info`).
+//! `object.blend.info`, or `make`).
 
 use craft::behavior::IconId;
 use craft::ui::choice::Segmented;
@@ -17,9 +22,10 @@ use craft::ui::dialog::dialog_id;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::LengthUnits;
 use serde_json::{Value, json};
+use vectorcraft_doc::live::{BlendOrientation, BlendSpacing};
 use vectorcraft_doc::{NodeId, Selection};
 
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
 use crate::VectorcraftApp;
 use crate::canvas::general_lengths;
@@ -29,8 +35,14 @@ pub const KIND: &str = "blendOptions";
 
 const CMD: &str = "object.blend.options";
 
+/// The command whose menu item and shortcut open the dialog to make a blend.
+pub const MAKE_CMD: &str = "object.blend.make";
+
 /// The label of the undo step the live preview records.
 const PREVIEW_LABEL: &str = "Blend Options";
+
+/// The label of the undo step the preview of Make records.
+const MAKE_LABEL: &str = "Make Blend";
 
 /// Spacing modes: (value, label).
 pub(crate) const SPACING: [(&str, &str); 3] = [("smooth", "Smooth Color"), ("steps", "Specified Steps"), ("distance", "Specified Distance")];
@@ -63,11 +75,10 @@ impl Open {
 
     fn owns_preview(&self, app: &VectorcraftApp) -> bool {
         self.drawing_problem(app).is_none()
-            && self
-                .preview_selection
-                .as_ref()
-                .zip(Self::selection_snapshot(app))
-                .is_some_and(|(source, current)| source.as_ptr() == Arc::as_ptr(current))
+            && self.preview_selection.as_ref().zip(Self::selection_snapshot(app)).is_some_and(|(source, current)| {
+                // An outside edit can rebase the marked preview onto a new selection snapshot.
+                source.as_ptr() == Arc::as_ptr(current) || app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog)
+            })
     }
 
     fn take_preview(&mut self) -> LivePreview {
@@ -96,11 +107,190 @@ impl Open {
     }
 }
 
-/// Open Blend Options on the selected blend's options (else those new blends start with).
-pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
+/// The open dialog of Make: the drawing it makes the blend in and the blend it previews there.
+pub(crate) struct Making {
+    opening: Arc<()>,
+    document: (u64, u64),
+    preview: LivePreview,
+    /// The selection the last preview left (the previewed blend), so a selection made after it is told apart.
+    shown: Option<Selection>,
+}
+
+impl Making {
+    /// Rolls the preview back when the selection changed after it, keeping the new selection: the next preview and
+    /// OK then blend the objects selected now.
+    fn drop_moved_preview(&mut self, app: &mut VectorcraftApp) {
+        let Some(shown) = self.shown.take() else { return };
+        let Some(st) = app.session.active() else { return };
+        let mut current = st.selection.clone();
+        if current != shown {
+            // The previewed blend goes with the preview: a selection holding it holds its original inputs instead.
+            if current.objects.iter().any(|id| shown.objects.contains(id))
+                && let Some(interaction) = &st.interaction
+            {
+                let mut objects: Vec<NodeId> = vec![];
+                for id in &current.objects {
+                    let keys: Vec<NodeId> = if shown.objects.contains(id) { interaction.selection.objects.clone() } else { vec![*id] };
+                    for key in keys {
+                        if !objects.contains(&key) {
+                            objects.push(key);
+                        }
+                    }
+                }
+                current.set(objects);
+            }
+            std::mem::take(&mut self.preview).cancel(app);
+            let _ = app.session.select(|_, selection| *selection = current);
+        } else {
+            self.shown = Some(shown);
+        }
+    }
+
+    fn drawing_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
+        let (uid, reverts) = self.document;
+        match app.session.active() {
+            Some(st) if (st.uid, st.reverts) == (uid, reverts) => None,
+            Some(st) if st.uid == uid => Some(tl!("The document was reverted. Reopen this dialog to continue.")),
+            _ => Some(tl!("Return to the original drawing to make the blend.")),
+        }
+    }
+
+    fn cancel(mut self, app: &mut VectorcraftApp) {
+        if self.drawing_problem(app).is_none() {
+            self.drop_moved_preview(app);
+            self.preview.cancel(app);
+        }
+    }
+}
+
+/// The spacing and orientation Make gives the blend of the selection: those of the first blend among the selected
+/// roots in paint order, which takes the others in, else those new blends start with.
+fn make_options(app: &VectorcraftApp) -> (BlendSpacing, BlendOrientation) {
+    let blend = app.session.active().and_then(|st| {
+        st.selection
+            .in_paint_order(&st.doc)
+            .into_iter()
+            .filter(|id| {
+                let ancestors = st.doc.ancestry(*id).unwrap_or_default();
+                !ancestors[..ancestors.len().saturating_sub(1)].iter().any(|ancestor| st.selection.objects.contains(ancestor))
+            })
+            .find_map(|id| match &st.doc.node(id)?.kind {
+                vectorcraft_doc::NodeKind::Blend { spec, .. } => Some((spec.spacing, spec.orientation)),
+                _ => None,
+            })
+    });
+    blend.unwrap_or_else(|| {
+        let d = app.session.prefs.blend_options.unwrap_or_default();
+        (d.spacing, d.orientation)
+    })
+}
+
+/// Closes the state of an earlier Blend Options or Make dialog, rolling back its preview.
+fn retire(app: &mut VectorcraftApp) {
     if let Some(retired) = app.object_dialogs.blend.take() {
         retired.cancel(app);
     }
+    if let Some(retired) = app.object_dialogs.blend_make.take() {
+        retired.cancel(app);
+    }
+}
+
+/// Make's menu item and shortcut: Blend Options on the options the blend will get (those of a blend among the
+/// selected objects, else those new blends start with), previewing the blend of the selection; OK makes it.
+pub fn open_make(app: &mut VectorcraftApp) -> Result<Value, String> {
+    retire(app);
+    if app.session.active().is_none_or(|st| st.selection.objects.len() < 2) {
+        return Err(tl!("Select at least two objects to blend.").into());
+    }
+    let (spacing, orientation) = make_options(app);
+    let (mode, steps, distance) = match spacing {
+        BlendSpacing::SmoothColor => ("smooth", 5, 10.0),
+        BlendSpacing::Steps(n) => ("steps", i64::from(n), 10.0),
+        BlendSpacing::Distance(d) => ("distance", 5, d),
+    };
+    let mut fields = DialogFields::new();
+    fields.set("spacing", FieldValue::Text(mode.to_owned()));
+    fields.set("steps", FieldValue::Int(steps));
+    fields.set("distance", FieldValue::Number(distance));
+    fields.set("orientation", FieldValue::Json(json!(if orientation == BlendOrientation::AlignToPath { "path" } else { "page" })));
+    fields.set("__target", FieldValue::Text("make".into()));
+    let ctx = app.ui_ctx.clone().ok_or("no window")?;
+    let lengths = general_lengths(app);
+    let document = app.session.active().map(|st| (st.uid, st.reverts)).ok_or("no document")?;
+    let canvas = preview_canvas(app);
+    let opening = Arc::new(());
+    let cancelled = Arc::clone(&opening);
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| dialog(true, lengths, canvas).values(Bind::bound(fields)));
+    let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(move |app| {
+        if app.object_dialogs.blend_make.as_ref().is_some_and(|open| Arc::ptr_eq(&open.opening, &cancelled))
+            && let Some(open) = app.object_dialogs.blend_make.take()
+        {
+            open.cancel(app);
+        }
+    });
+    if open_held_with(app, dialog, ok, HeldOptions { cancel: Some(cancel), ..Default::default() }).is_none() {
+        return Err("no window".into());
+    }
+    app.object_dialogs.blend_make = Some(Making { opening, document, preview: LivePreview::default(), shown: None });
+    Ok(Value::Null)
+}
+
+/// `object.blend.make` parameters from the fields: every option, since the new blend takes them all.
+fn make_params(fields: &DialogFields) -> Value {
+    let mut p = json!({ "orientation": orientation(fields) });
+    match fields.text("spacing").unwrap_or_default() {
+        "steps" => p["steps"] = json!(fields.int("steps").unwrap_or(5).clamp(1, 1000)),
+        "distance" => p["distance"] = json!(fields.number("distance").unwrap_or(10.0)),
+        _ => p["smooth"] = json!(true),
+    }
+    p
+}
+
+/// Runs the live preview of Make's dialog while its Preview box is on.
+fn pump_make(app: &mut VectorcraftApp) {
+    let Some(mut open) = app.object_dialogs.blend_make.take() else { return };
+    if open.drawing_problem(app).is_none() {
+        let state = app
+            .dialogs()
+            .and_then(|d| d.with(|host| host.get_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| (d.is_previewing(), make_params(d.fields())))));
+        if let Some((previewing, p)) = state {
+            open.drop_moved_preview(app);
+            // The answer is not used: a refused preview is reported on the status line.
+            if open.preview.run(app, previewing, MAKE_LABEL, MAKE_CMD, &p).is_some() {
+                open.shown = app.session.active().map(|st| st.selection.clone());
+            } else if !previewing {
+                open.shown = None;
+            }
+            open.preview.keep_outside_edits(app);
+        }
+    }
+    app.object_dialogs.blend_make = Some(open);
+}
+
+/// OK of Make: keeps the previewed blend as one undo step (or makes it, with Preview off), then keeps its spacing
+/// and orientation as the options new blends start with. A refusal keeps the dialog open.
+fn ok_make(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
+    let mut open = app.object_dialogs.blend_make.take().ok_or("Blend Options is no longer open")?;
+    if let Some(reason) = open.drawing_problem(app) {
+        app.object_dialogs.blend_make = Some(open);
+        return Err(reason.to_owned());
+    }
+    open.drop_moved_preview(app);
+    let Making { opening, document, preview, .. } = open;
+    let p = make_params(&result.fields);
+    if let Err(e) = preview.commit(app, MAKE_CMD, p.clone()) {
+        // The attempt ended the preview; the next frame starts a new one over the same values.
+        app.object_dialogs.blend_make = Some(Making { opening, document, preview: LivePreview::default(), shown: None });
+        return Err(e);
+    }
+    let mut defaults = p;
+    defaults["defaults"] = json!(true);
+    app.run(CMD, defaults).map(|_| ())
+}
+
+/// Open Blend Options on the selected blend's options (else those new blends start with).
+pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
+    retire(app);
     let mut info = app.session.execute("object.blend.info", &json!({})).map_err(|e| e.to_string())?;
     let target = info["target"].as_str().unwrap_or("defaults").to_owned();
     let Some(o) = info.as_object_mut() else { return Err("no blend options".into()) };
@@ -119,7 +309,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let opening = Arc::new(());
     let cancelled = Arc::clone(&opening);
     let document = app.session.active().map(|st| (st.uid, st.reverts));
-    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| dialog(on_blend, lengths).values(Bind::bound(fields)));
+    let canvas = preview_canvas(app);
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| dialog(on_blend, lengths, canvas).values(Bind::bound(fields)));
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(move |app| {
         if app.object_dialogs.blend.as_ref().is_some_and(|open| Arc::ptr_eq(&open.opening, &cancelled))
             && let Some(open) = app.object_dialogs.blend.take()
@@ -138,7 +329,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 }
 
 /// The dialog over its rows; Steps shows (disabled for Smooth Color) with the two modes that have a count of steps.
-fn dialog<'a>(on_blend: bool, lengths: LengthUnits) -> ParamDialog<'a> {
+/// It previews a blend on `canvas`.
+fn dialog<'a>(on_blend: bool, lengths: LengthUnits, canvas: Option<egui::Id>) -> ParamDialog<'a> {
     let spacing = SPACING.iter().map(|(value, label)| ((*value).to_owned(), tl!(label).into())).collect();
     let params = vec![
         Param::new("spacing", tl!("Spacing:"), ParamKind::choice(spacing, None)),
@@ -148,7 +340,7 @@ fn dialog<'a>(on_blend: bool, lengths: LengthUnits) -> ParamDialog<'a> {
         Param::number("distance", tl!("Distance"), 10.0, 1.0, 3).length(lengths).bounds(Some(0.001), None).visible_when("spacing", "distance"),
         Param::custom("orientation", tl!("Orientation:"), orientation_row),
     ];
-    ParamDialog::new(KIND, tl!("Blend Options"), params).previews(on_blend)
+    ParamDialog::new(KIND, tl!("Blend Options"), params).previews_on(on_blend, canvas)
 }
 
 /// The orientation the fields hold: `page` unless it is `path`.
@@ -200,6 +392,7 @@ fn params(fields: &DialogFields) -> Value {
 
 /// Runs the live preview of the open dialog while its Preview box is on.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
+    pump_make(app);
     let Some(mut open) = app.object_dialogs.blend.take() else { return };
     let state = app
         .dialogs()
@@ -218,6 +411,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         // Only the blends that supplied the opening values can preview this draft.
         let on = previewing && open.selection_matches(app);
         let ran = open.preview.run(app, on, PREVIEW_LABEL, CMD, &p).is_some();
+        open.preview.keep_outside_edits(app);
         if !on {
             open.preview_selection = None;
         } else if ran {
@@ -229,6 +423,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 /// OK: keeps the preview as one undo step on a blend; sets the defaults otherwise.
 fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
+    if result.fields.text("__target") == Some("make") {
+        return ok_make(app, result);
+    }
     let on_blend = result.fields.text("__target") == Some("blend");
     if on_blend {
         let open = app.object_dialogs.blend.as_ref().ok_or("Blend Options is no longer open")?;
@@ -334,6 +531,243 @@ mod tests {
         app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap()
     }
 
+    /// The spacing of every blend in the active drawing.
+    fn blends(app: &VectorcraftApp) -> Vec<BlendSpacing> {
+        let mut found = vec![];
+        app.session.doc().unwrap().doc.walk(|n| {
+            if let NodeKind::Blend { spec, .. } = &n.kind {
+                found.push(spec.spacing);
+            }
+        });
+        found
+    }
+
+    /// A drawing with two rectangles selected.
+    fn app_with_two_objects() -> VectorcraftApp {
+        let mut app = app();
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        for x in [0, 200] {
+            app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        app
+    }
+
+    #[test]
+    fn make_from_the_menu_previews_the_blend_and_ok_makes_it_as_one_step() {
+        let mut app = app_with_two_objects();
+        let undo = app.session.doc().unwrap().history.undo.len();
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        assert!(is_open(&app), "Make opens Blend Options");
+        assert_eq!(fields(&app).text("__target"), Some("make"));
+        set(&app, "spacing", json!("steps"));
+        set(&app, "steps", json!(4));
+        frame(&mut app);
+        assert_eq!(blends(&app), [BlendSpacing::Steps(4)], "the blend previews with the dialog's options");
+        set(&app, "steps", json!(9));
+        frame(&mut app);
+        assert_eq!(blends(&app), [BlendSpacing::Steps(9)], "a changed value replaces the previewed blend");
+
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        assert_eq!(blends(&app), [BlendSpacing::Steps(9)]);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+        assert!(!app.session.in_interaction());
+        assert_eq!(app.session.prefs.blend_options.unwrap().spacing, BlendSpacing::Steps(9), "new blends start with the options chosen");
+    }
+
+    #[test]
+    fn cancelling_make_leaves_the_drawing_and_history_as_they_were() {
+        let mut app = app_with_two_objects();
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let defaults = app.session.prefs.blend_options;
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        set(&app, "spacing", json!("distance"));
+        set(&app, "distance", json!(30));
+        frame(&mut app);
+        assert_eq!(blends(&app), [BlendSpacing::Distance(30.0)]);
+
+        cancel(&mut app);
+        assert!(!is_open(&app));
+        assert!(blends(&app).is_empty(), "Cancel makes no blend");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "Cancel records no undo step");
+        assert!(!app.session.in_interaction());
+        assert_eq!(app.session.active().unwrap().selection.objects.len(), 2, "the two objects stay selected");
+        assert_eq!(app.session.prefs.blend_options, defaults);
+    }
+
+    #[test]
+    fn make_preview_and_cancel_keep_an_outside_rectangle() {
+        let mut app = app_with_two_objects();
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        set(&app, "spacing", json!("steps"));
+        set(&app, "steps", json!(4));
+        frame(&mut app);
+        assert_eq!(blends(&app), [BlendSpacing::Steps(4)]);
+
+        let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        frame(&mut app);
+        assert!(app.session.doc().unwrap().doc.node(NodeId(id)).is_some(), "the next preview keeps the outside edit");
+        cancel(&mut app);
+        assert!(!is_open(&app));
+        assert!(app.session.doc().unwrap().doc.node(NodeId(id)).is_some(), "Cancel keeps the outside edit");
+        assert!(blends(&app).is_empty(), "Cancel leaves no preview blend");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.session.doc().unwrap().doc.node(NodeId(id)).is_none(), "the rectangle has its own undo step");
+    }
+
+    #[test]
+    fn make_with_preview_off_shows_nothing_until_ok() {
+        let mut app = app_with_two_objects();
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        set(&app, "preview", json!(false));
+        set(&app, "orientation", json!("path"));
+        frame(&mut app);
+        assert!(blends(&app).is_empty(), "nothing previews with Preview off");
+        confirm(&mut app);
+        assert_eq!(blends(&app).len(), 1);
+        let id = app.session.selected_blend_ids()[0];
+        assert_eq!(spec(&app, id.0).orientation, BlendOrientation::AlignToPath);
+    }
+
+    #[test]
+    fn make_on_two_blends_opens_on_the_options_the_command_would_keep() {
+        let mut app = app();
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let mut made = vec![];
+        for (y, options) in [(0, json!({"steps": 3})), (100, json!({"distance": 12, "orientation": "path"}))] {
+            let ids: Vec<Value> =
+                [0, 200].map(|x| app.run("shape.rectangle", json!({"x": x, "y": y, "width": 20, "height": 20})).unwrap()["id"].clone()).into();
+            app.run("select.set", json!({ "ids": ids })).unwrap();
+            made.push(app.run(MAKE_CMD, options).unwrap()["id"].clone());
+        }
+        // Selected front one first: the command still takes the options of the first blend in paint order.
+        app.run("select.set", json!({"ids": [made[1], made[0]]})).unwrap();
+        app.run(MAKE_CMD, json!({})).unwrap();
+        let expected = blends(&app);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(expected.len(), 1);
+
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        frame(&mut app);
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        assert_eq!(blends(&app), expected, "OK without changes makes the blend the command makes");
+    }
+
+    #[test]
+    fn make_ignores_options_of_a_blend_inside_a_selected_group() {
+        let mut app = app_with_two_objects();
+        let blend = app.run(MAKE_CMD, json!({"steps": 3})).unwrap()["id"].clone();
+        let group = app.run("object.group", json!({})).unwrap()["id"].clone();
+        let other = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [group, blend, other]})).unwrap();
+        app.run(MAKE_CMD, json!({})).unwrap();
+        let expected = blends(&app);
+        app.run("edit.undo", json!({})).unwrap();
+
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        assert!(is_open(&app));
+        frame(&mut app);
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        assert_eq!(blends(&app), expected, "the selected roots supply the same options as the command");
+    }
+
+    #[test]
+    fn a_selection_made_after_the_make_preview_is_kept_and_blended_instead() {
+        let mut app = app_with_two_objects();
+        let undo = app.session.doc().unwrap().history.undo.len();
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        set(&app, "spacing", json!("steps"));
+        set(&app, "steps", json!(4));
+        frame(&mut app);
+        assert_eq!(blends(&app), [BlendSpacing::Steps(4)]);
+
+        app.run("select.none", json!({})).unwrap();
+        frame(&mut app);
+        assert!(blends(&app).is_empty(), "the preview of the old selection is rolled back");
+        assert!(app.session.active().unwrap().selection.objects.is_empty(), "Deselect stays in effect");
+        confirm(&mut app);
+        assert!(is_open(&app), "OK has nothing to blend");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+
+        cancel(&mut app);
+        assert!(!is_open(&app));
+        assert!(blends(&app).is_empty());
+        assert!(app.session.active().unwrap().selection.objects.is_empty(), "Cancel keeps the later selection");
+        assert!(!app.session.in_interaction());
+    }
+
+    #[test]
+    fn selecting_the_previewed_blend_with_another_object_blends_its_keys_and_that_object() {
+        let mut app = app_with_two_objects();
+        let pair: Vec<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let third = app.run("shape.rectangle", json!({"x": 100, "y": 150, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({ "ids": pair })).unwrap();
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        frame(&mut app);
+        let previewed = app.session.selected_blend_ids();
+        assert_eq!(previewed.len(), 1, "the blend of two previews and is selected");
+
+        // A canvas selection can include the temporary blend that outside commands cannot address.
+        app.session.select(|_, selection| selection.set([previewed[0], NodeId(third)])).unwrap();
+        frame(&mut app);
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        let made = app.session.selected_blend_ids();
+        let keys = match &app.session.doc().unwrap().doc.node(made[0]).unwrap().kind {
+            NodeKind::Blend { children, .. } => children.len(),
+            _ => panic!("not a blend"),
+        };
+        assert_eq!((blends(&app).len(), keys), (1, 3), "one blend of the two keys and the third object");
+    }
+
+    #[test]
+    fn selecting_the_previewed_blend_with_another_object_restores_an_existing_blend_input() {
+        let mut app = app_with_two_objects();
+        let mut expected: Vec<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let original = app.run("object.blend.make", json!({"steps": 3})).unwrap()["id"].as_u64().unwrap();
+        let second = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let third = app.run("shape.rectangle", json!({"x": 100, "y": 150, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        expected.extend([second, third]);
+        app.run("select.set", json!({"ids": [original, second]})).unwrap();
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        assert!(is_open(&app));
+        frame(&mut app);
+        let previewed = app.session.selected_blend_ids();
+        assert_eq!(previewed.len(), 1, "the blend of the original blend and the second object previews and is selected");
+
+        // A canvas selection can include the temporary blend that outside commands cannot address.
+        app.session.select(|_, selection| selection.set([previewed[0], NodeId(third)])).unwrap();
+        frame(&mut app);
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        assert_eq!(blends(&app).len(), 1, "no empty blend is left behind");
+        let made = app.session.selected_blend_ids();
+        assert_eq!(made.len(), 1);
+        let keys: Vec<u64> = match &app.session.doc().unwrap().doc.node(made[0]).unwrap().kind {
+            NodeKind::Blend { children, .. } => children.iter().map(|child| child.id.0).collect(),
+            _ => panic!("not a blend"),
+        };
+        assert_eq!(keys, expected, "one blend holds the original two keys, the second object and the third object");
+    }
+
+    #[test]
+    fn make_needs_two_objects_and_the_command_itself_opens_no_dialog() {
+        let mut app = app();
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        assert!(!is_open(&app), "one object gives no dialog");
+
+        app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run(MAKE_CMD, json!({"steps": 3})).unwrap();
+        assert!(!is_open(&app), "a script's Make runs without the dialog");
+        assert_eq!(blends(&app), [BlendSpacing::Steps(3)]);
+    }
+
     #[test]
     fn opening_blend_defaults_does_not_edit_a_later_selected_blend() {
         let (mut app, id) = app_with_smooth_blend();
@@ -414,6 +848,27 @@ mod tests {
         assert!(!is_open(&app));
         assert_eq!(spec(&app, id).spacing, BlendSpacing::Distance(25.0));
         assert_eq!(app.session.doc().unwrap().history.undo.len(), depth + 1);
+    }
+
+    #[test]
+    fn blend_options_preview_and_cancel_keep_an_outside_rectangle() {
+        let (mut app, blend) = app_with_smooth_blend();
+        open(&mut app).unwrap();
+        set(&app, "spacing", json!("steps"));
+        set(&app, "steps", json!(7));
+        frame(&mut app);
+        assert_eq!(spec(&app, blend).spacing, BlendSpacing::Steps(7));
+
+        let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        frame(&mut app);
+        assert!(app.session.doc().unwrap().doc.node(NodeId(id)).is_some(), "the next preview keeps the outside edit");
+        cancel(&mut app);
+        assert!(!is_open(&app));
+        assert!(app.session.doc().unwrap().doc.node(NodeId(id)).is_some(), "Cancel keeps the outside edit");
+        assert_eq!(spec(&app, blend).spacing, BlendSpacing::SmoothColor, "Cancel leaves no previewed options");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.session.doc().unwrap().doc.node(NodeId(id)).is_none(), "the rectangle has its own undo step");
+        assert_eq!(spec(&app, blend).spacing, BlendSpacing::SmoothColor);
     }
 
     #[test]

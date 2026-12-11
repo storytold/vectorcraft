@@ -2,6 +2,7 @@
 //! nudges and the window's panel and artboard shortcuts.
 
 use craft::keymap::{CommandRef, Mods};
+use craft::ui::canvas::ViewCommands;
 use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _, FirePhase, FireSource, Fired};
 use craft::ui::runtime::keys::{self, Intent};
 use craft::ui::runtime::windows::WindowHost;
@@ -53,6 +54,17 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         None => &fired.command,
     };
+    // Zoom In and Zoom Out bring the selection to the middle, so they run only where the document canvas can take
+    // them: a dialog that covers the canvas drops the key here, while one that keeps the canvas open for a live
+    // preview still takes it. The key stage has already consumed the chord.
+    if fired.source == FireSource::Key
+        && matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
+        && app.any_dialog_open()
+        && let Some(ctx) = app.ui_ctx.as_ref()
+        && !canvas_zoom_reachable(ctx)
+    {
+        return;
+    }
     // A palette pick of a dimmed result runs nothing and says why; one that ran, opened its dialog
     // or chose its tool is counted.
     let picked = fired.source == FireSource::Palette;
@@ -68,14 +80,21 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         return;
     }
     // While a tool's gesture runs, keys run no command; the active tool's own shortcut, between clicks, chooses it
-    // again, which ends the gesture.
-    if fired.source == FireSource::Key && fired.phase != FirePhase::Release && crate::canvas::busy_tool(app) {
+    // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
+    // commands did.
+    if fired.source == FireSource::Key
+        && fired.phase != FirePhase::Release
+        && crate::canvas::busy_tool(app)
+        && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
+    {
         let active = app.session.tool_id().to_owned();
         if command.id.strip_prefix("tool:") == Some(active.as_str()) && !app.session.pointer_held() {
             app.select_tool(&active);
         }
         return;
     }
+    // Cmd+Shift+= is Superscript with type selected and Zoom In otherwise: both defaults are in the catalog, so the
+    // keymap fires the command that is enabled.
     if let Some(tool) = command.id.strip_prefix("tool:") {
         match fired.phase {
             FirePhase::Release => held_tool::release(app, ctx, fired),
@@ -111,6 +130,13 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         crate::panels::artboards::select_all(app);
         return;
     }
+    // The keyboard's zoom is the view's own: it does not wait for a tool edit to finish, as a menu pick does.
+    if fired.source == FireSource::Key && matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut") {
+        if let Err(e) = crate::menus::run::zoom_view(app, command.id == "view.zoomIn", true) {
+            app.status(e);
+        }
+        return;
+    }
     match menu_target(command).or_else(|| clicked_row(app, fired.source, command)) {
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
@@ -120,13 +146,27 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
 }
 
+/// Whether the document canvas can take a view command under the modal layers: false while a modal covers the canvas,
+/// true while a dialog keeps it open. Fit on Screen is available whenever a document shows, so its reach is the
+/// canvas's alone: unlike Zoom In at the top of the zoom ladder, a covered canvas alone disables it.
+pub(crate) fn canvas_zoom_reachable(ctx: &egui::Context) -> bool {
+    craft::ui::runtime::commands::resolve(ctx, CommandRef::from(ViewCommands::FitOnScreen)).enabled
+}
+
 /// A key bound only to commands that can't run now (`FrameOutput::dimmed`) does what production's key did, its menu
 /// item's action, which says why it can't run or does nothing; nothing while a dialog or a text field has the keys or the
-/// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode).
+/// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode). A focused control that types
+/// no text (a document tab, a button) and an icon column's flyout leave the key to the window, as nothing focused does.
 pub(crate) fn run_dimmed(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
-    if !app.any_dialog_open() && !ctx.egui_wants_keyboard_input() && crate::menus::model::gate_lets(app, &fired.command) {
+    if !app.dialog_has_keys() && !text_has_keys(app, ctx) && crate::menus::model::gate_lets(app, &fired.command) {
         run_fired(app, ctx, fired);
     }
+}
+
+/// Whether a text field of the key window or the Type tool has the keys. Focus on a control that types no text (a
+/// document tab, a button, a checkbox) does not count.
+pub(crate) fn text_has_keys(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    WindowHost::of(ctx).typing() || app.session.tool_wants_text()
 }
 
 /// The engine's id of a framework edit command that no focused part took: Select All and Delete. Cut, Copy, Paste,
@@ -169,7 +209,9 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else ends
-/// the first thing on: pattern editing, isolation, Global Edit, a rotated view or a full screen mode.
+/// the first thing on: pattern editing, isolation, Global Edit, a rotated view or a full screen mode. With Escape
+/// Deselects on, a plain Escape that ends none of these deselects, unless a path is being drawn or a tool's gesture
+/// is running.
 pub(crate) fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // Cancel reads the same in either reading direction.
     if !keys::with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) {
@@ -220,12 +262,29 @@ fn escape_ends_one_thing(app: &mut VectorcraftApp, ctx: &egui::Context) {
         // An Escape that has nothing else to end resets a rotated view. A modified Escape does not leave a full
         // screen mode, so it resets the view there.
         let _ = app.run("view.rotateReset", json!({}));
+    } else if app.session.prefs.escape_deselects
+        && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none())
+        && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released())
+        && !app.session.tool_busy()
+        && !app.session.tool_ends_on_escape(app.view_info())
+        && app.session.active().is_some_and(|d| something_to_deselect(&d.selection))
+    {
+        // Escape Deselects: a plain Escape with nothing else to end deselects. A path being drawn or a tool's
+        // gesture that reaches here (an Escape from a floating panel's window) keeps the selection. With nothing
+        // selected it runs nothing.
+        let _ = app.run("select.none", json!({}));
     }
+}
+
+/// Does `select.none` change `selection`: are objects, ruler guides or slices selected, or an object or layer
+/// targeted (an empty layer's target selects no art)?
+fn something_to_deselect(selection: &vectorcraft_doc::Selection) -> bool {
+    selection.has_objects_or_guides() || !selection.slices.is_empty() || selection.target.is_some()
 }
 
 /// An arrow nudge of the window or of a tool that left it. `direction` points the way of the arrow. In
 /// Presentation Mode Left and Right step the artboard and nothing moves; with only type selected, Alt steps the
-/// type's spacing; otherwise the selection moves (Shift ×10, Alt copies, `patterns_only` moves pattern fills only).
+/// type's spacing; otherwise the selection moves (Shift ×10, Ctrl/Cmd ÷10, Alt copies, `patterns_only` moves pattern fills only).
 pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods, patterns_only: bool) {
     if app.ui.screen_mode == 3 {
         if direction.x != 0.0 {
@@ -249,7 +308,7 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         return;
     }
     if app.session.active().is_some_and(|d| d.selection.has_objects_or_guides()) {
-        let mut params = json!({"dx": f64::from(direction.x), "dy": f64::from(direction.y), "big": mods.shift, "copy": mods.alt});
+        let mut params = json!({"dx": f64::from(direction.x), "dy": f64::from(direction.y), "big": mods.shift, "fine": mods.cmd, "copy": mods.alt});
         if patterns_only {
             params["objects"] = json!(false);
             params["patterns"] = json!(true);

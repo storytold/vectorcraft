@@ -1060,7 +1060,7 @@ impl TextLine {
             facts.length = length;
         }
         if let Some(path) = &path {
-            t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(path), start: 0.0, end: None };
+            t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(path), start: 0.0, end: None };
             t.xf = Affine::IDENTITY;
         }
         // The spaces read from gaps or drawn between glyphs keep their own place only in a line

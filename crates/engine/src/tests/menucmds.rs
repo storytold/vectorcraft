@@ -1,9 +1,9 @@
 //! Menu long-tail commands (Object/Edit/Select/Type/View/File), driven through `Session::execute`.
 
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ColorMode, LiveShape, Node, NodeKind, TextKind};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::tests_large_edits::{layer, run_soon, square, undo_gives_back};
 use crate::*;
@@ -2088,6 +2088,21 @@ fn convert_to_artboards_and_rearrange() {
     assert_eq!(bounds(&s, b), Rect::new(50.0, 675.0, 60.0, 685.0));
 }
 
+/// Rearrange moves art partly on an artboard, its center on none, with the artboard that owns it,
+/// as Move Artboard takes it (#1295); art on no artboard stays.
+#[test]
+fn rearrange_moves_art_partly_on_an_artboard_with_it() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 200, "height": 100})).unwrap();
+    // 50 pt on artboard 2, its center past the artboard's right edge.
+    let hanging = rect(&mut s, 1050.0, 20.0, 250.0, 20.0);
+    let away = rect(&mut s, 1500.0, 20.0, 50.0, 20.0);
+    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "moveArtwork": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards[1].rect, Rect::new(0.0, 650.0, 200.0, 750.0));
+    assert_eq!(bounds(&s, hanging), Rect::new(150.0, 670.0, 400.0, 690.0));
+    assert_eq!(bounds(&s, away), Rect::new(1500.0, 20.0, 1550.0, 40.0));
+}
+
 /// Convert to Artboards names an artboard one past the highest artboard id the document has, also
 /// after a delete of the last artboard or an undo of a new one.
 #[test]
@@ -4113,7 +4128,8 @@ fn smart_punctuation_with_nothing_to_change_records_no_undo_step() {
         let before = history(&s);
         let r = s.execute("type.smartPunctuation", &json!({})).unwrap();
         assert_eq!(r["changed"], 0, "{id:?}");
-        assert!(r["replaced"].as_object().unwrap().values().all(|n| n == 0), "{id:?}: {r}");
+        let none = json!({"fiLigatures": 0, "flLigatures": 0, "quotes": 0, "spaces": 0, "dashes": 0, "ellipses": 0, "fractions": 0});
+        assert_eq!(r["replaced"], none, "{id:?}: {r}");
         assert_eq!(history(&s), before, "{id:?}");
     }
     assert_eq!(plain(&s, t), "“Hi” it’s 1–2 and 3—4…");
@@ -4274,19 +4290,44 @@ fn convert_point_area_roundtrip() {
     assert_eq!(tt.plain_text(), "Some words");
 }
 
-/// Convert To Area Type with no point type selected, and Convert To Point Type with no area type
-/// selected, record no undo step and reply with the objects. With point type and area type
-/// selected, Convert To Area Type converts the point type in one undo step, and Convert To Point
-/// Type then converts both in another.
 #[test]
-fn converting_type_to_the_kind_it_is_records_no_undo_step() {
+fn type_conversion_availability_requires_its_source_kind() {
+    let mut s = session();
+    let point = text(&mut s, "Point");
+    let area = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap());
+    let rectangle = rect(&mut s, 200.0, 50.0, 20.0, 20.0);
+    let to_area = find_command("type.convertToAreaType").unwrap();
+    let to_point = find_command("type.convertToPointType").unwrap();
+    for (selection, can_convert_to_area, can_convert_to_point) in
+        [(&[point][..], true, false), (&[area][..], false, true), (&[rectangle][..], false, false), (&[area, point][..], true, true)]
+    {
+        sel(&mut s, selection);
+        for (spec, can_convert) in [(to_area, can_convert_to_area), (to_point, can_convert_to_point)] {
+            let info = spec.info(&s);
+            assert_eq!(info.enabled, can_convert, "{} on {selection:?}", info.id);
+            assert_eq!(info.disabled_reason.is_some(), !can_convert, "{} on {selection:?}", info.id);
+        }
+    }
+
+    sel(&mut s, &[rectangle, point]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    sel(&mut s, &[group]);
+    assert!(to_area.info(&s).enabled);
+    assert!(!to_point.info(&s).enabled);
+}
+
+/// An inapplicable conversion is disabled and leaves undo history intact. With point type and
+/// area type selected, Convert To Area Type converts the point type in one undo step, and
+/// Convert To Point Type then converts both in another.
+#[test]
+fn inapplicable_type_conversions_record_no_undo_step() {
     let mut s = session();
     let p = text(&mut s, "Point");
     let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap());
     for (c, id) in [("type.convertToAreaType", a), ("type.convertToPointType", p)] {
         select_with_a_step_to_redo(&mut s, &[id]);
         let before = history(&s);
-        assert_eq!(s.execute(c, &json!({})).unwrap(), json!({"ids": [id.0]}), "{c}");
+        assert!(matches!(s.execute(c, &json!({})), Err(EngineError::Disabled(..))), "{c}");
         assert_eq!(history(&s), before, "{c}");
     }
     for c in ["type.convertToAreaType", "type.convertToPointType"] {
@@ -4581,7 +4622,7 @@ fn rotating_a_ruler_guide_makes_an_angled_guide() {
     let (ends, guide) = line_ends(&s, path);
     assert!(guide, "the path is a guide");
     let (mid, len) = (line.0.midpoint(line.1), line.0.distance(line.1));
-    let (a, b) = (vectorcraft_geom::Point::new(ends[0].0, ends[0].1), vectorcraft_geom::Point::new(ends[1].0, ends[1].1));
+    let (a, b) = (craft_geom::Point::new(ends[0].0, ends[0].1), craft_geom::Point::new(ends[1].0, ends[1].1));
     assert!(a.midpoint(b).distance(mid) < 1e-6 && close(a.distance(b), len), "it turns about its middle");
     // Counter-clockwise on the page: the downward vertical line now points 30° toward the right.
     assert!(close(line_angle(&ends), 60.0), "{ends:?}");
@@ -5547,7 +5588,7 @@ fn cmd_ruler_drags_make_guides_of_the_active_artboard_when_the_preference_is_on(
 /// nothing on it stays at the pointer. The drag changes nothing, and its guides go when it ends.
 #[test]
 fn the_ruler_origin_dragged_from_the_corner_snaps_as_a_drawn_point() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut s = session();
     rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     s.execute("guide.add", &json!({"vertical": true, "pos": 300})).unwrap();

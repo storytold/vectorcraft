@@ -30,6 +30,7 @@ pub mod confirm;
 pub mod corners;
 pub mod curvature_circle_options;
 pub mod custom_dictionary;
+pub mod cut;
 pub mod dimension;
 mod document_setup;
 mod duotone;
@@ -140,6 +141,7 @@ pub(crate) mod screen_formats;
 pub mod script_check;
 pub mod script_run;
 pub mod script_window;
+pub mod select_by_path_options;
 pub mod shape_builder_options;
 pub(crate) mod shapes;
 pub mod shortcut_import;
@@ -148,6 +150,7 @@ pub mod slices;
 pub mod smart_punctuation;
 pub(crate) mod smooth_slider;
 pub mod spot_colors;
+pub mod step_repeat;
 pub mod svg_filter;
 pub(crate) mod svg_options;
 pub mod swatch_conflict;
@@ -158,6 +161,7 @@ pub mod symbolism_options;
 pub mod tate_chu_yoko;
 mod text_export;
 pub mod text_import;
+mod text_range_picker;
 pub(crate) mod three_d;
 mod three_d_classic;
 pub(crate) mod three_d_materials;
@@ -176,7 +180,6 @@ pub mod warichu;
 mod warp_effect;
 pub mod width_point;
 
-pub use color_picker::open as open_color_picker;
 pub use document_setup::open as open_document_setup;
 pub use effect::open as open_effect_dialog;
 pub(crate) use effect_params::{FILM_GRAIN_FIELDS, PAINT_DAUB_BRUSH_TYPE_LABELS};
@@ -188,6 +191,16 @@ pub(crate) use export_for_screens::{
 };
 pub(crate) use new_document::preset_name;
 pub use new_document::{create_without_dialog as new_document_without_dialog, open as open_new_document};
+pub use text_range_picker::open as open_color_picker;
+
+/// The words the window's shell shows its dialogs under: the rows of the open dialogs whose framework words VectorCraft
+/// changes for now (`print::title_words`, `new_document::name_words`), or `None` when no such dialog is open.
+pub(crate) fn shell_words(app: &crate::VectorcraftApp) -> Option<craft::ui::runtime::env::WordRows> {
+    [print::title_words(app), new_document::name_words(app)]
+        .into_iter()
+        .flatten()
+        .reduce(|rows, more| more.iter().fold(rows, |rows, (word, text)| rows.row(word, text)))
+}
 pub use png_options::open as open_raster_options;
 pub use save_pdf::{open as open_save_pdf, open_preset as open_pdf_preset};
 pub use tools::open_tool_dialog;

@@ -1,8 +1,8 @@
 //! Paint conversion (solid, gradients, patterns) and image decoding.
 
+use craft_geom::{Rect, Vec2};
 use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::resample::{Resample, resized};
-use vectorcraft_geom::{Rect, Vec2};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko::{self, ColorStop};
 

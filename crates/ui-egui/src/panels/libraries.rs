@@ -20,7 +20,7 @@ use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, ListDrag, Props as _, ReorderRule, SelectMode, Show as _,
+    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, ListDrag, Props as _, ReorderRule, Scroll, SelectMode, Show as _,
     ShowCollection as _, ShowContainer as _, Sizing, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
@@ -41,8 +41,9 @@ use craft::ui::text::TextField;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use egui::{Color32, ColorImage, CornerRadius, Rect, Response, Shape, Ui};
 use serde_json::{Value, json};
-use vectorcraft_color::{GradientPaint, Paint};
+use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::resample::{Resample, fitted};
+use vectorcraft_doc::swatches::color_channels;
 use vectorcraft_engine::cmd::library::{ItemKind, LIBRARY_EXT, LIBRARY_EXTS, Libraries, Library, LibraryGroup};
 
 use crate::VectorcraftApp;
@@ -263,13 +264,22 @@ struct ItemMenu(Option<(ItemKind, String)>);
 
 /// How an item paints in its chip, tile or row thumbnail.
 enum Look<'a> {
-    Color(vectorcraft_color::Color),
+    Color(Color),
     Gradient(&'a GradientPaint),
     /// A PNG thumbnail (base64), stored as a texture under the library and the item's kind and key.
     Png {
         key: (String, String),
         png: &'a str,
     },
+}
+
+/// The stored channels of a CMYK, gray or Lab color in the Swatches and Info panels' notation
+/// ("C 10% M 20% Y 30% K 0%", "K 40%", "L 52 a 70 b -30"), rounded as the color's generated name
+/// ([`vectorcraft_doc::swatches::color_name`]) rounds them; `None` for an RGB color.
+fn model_value(color: &Color) -> Option<String> {
+    let unit = if matches!(color, Color::Cmyk { .. } | Color::Gray { .. }) { "%" } else { "" };
+    (!matches!(color, Color::Rgb { .. }))
+        .then(|| color_channels(*color).into_iter().map(|(channel, value)| format!("{channel} {value}{unit}")).collect::<Vec<_>>().join(" "))
 }
 
 impl Look<'_> {
@@ -349,13 +359,14 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The list: the ungrouped items, then the groups as sections. A drop anywhere on it away from
-    /// the items and groups takes an item out of its group, or adds art or a swatch ungrouped.
+    /// The list: the ungrouped items, then the groups as sections, scrolling under the header when
+    /// they are taller than the panel. A drop anywhere on it away from the items and groups takes an
+    /// item out of its group, or adds art or a swatch ungrouped.
     fn show(&self, ui: &mut Ui, closed: &mut HashSet<(String, String)>, acts: &RefCell<Vec<Act>>) {
         let membership = Arc::clone(&self.membership);
         let list = DropAction::new(move |drag: &PanelDrag| membership.landing(drag, None).is_some())
             .sizing(Sizing::Fill)
-            .show(ui, |ui, _| Stack::new().fill().show(ui, |ui, cx| self.contents(ui, cx, closed, acts)));
+            .show(ui, |ui, _| Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, cx| self.contents(ui, cx, closed, acts)));
         if let Some(drag) = &list.output.dropped
             && let Some(act) = self.membership.landing(drag, None)
         {
@@ -638,6 +649,7 @@ impl<'a> View<'a> {
                         params: json!({ "color": color }),
                         rows: None,
                         library: Some((library.clone(), item)),
+                        source: None,
                     }
                 }
                 ItemKind::Graphic => PanelDrag::LibraryGraphic { library: library.clone(), item },
@@ -659,8 +671,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Item `key` of `kind`, named `name`, as a row: a text style with its icon, a colour with its
-    /// hex value where that is not its name, the others with their thumbnail.
+    /// Item `key` of `kind`, named `name`, as a row: a style with its icon, a colour with its value
+    /// where that differs from its name, and other items with their thumbnail.
     fn row(&self, kind: ItemKind, key: &str, name: &str) -> ListRow<'a> {
         let row = ListRow::new(name.to_string());
         match (kind, self.look(kind, key)) {
@@ -669,9 +681,9 @@ impl<'a> View<'a> {
                 row.icon(IconSpec::svg(IconId::new(icon))).tooltip(tl!("Click to apply to the selected type"))
             }
             (_, Some(Look::Color(color))) => {
-                let hex = color.to_hex();
+                let value = model_value(&color).unwrap_or_else(|| color.to_hex());
                 // Named, so a screen reader reads the value with the row, as it is seen beside the name.
-                let row = if hex.eq_ignore_ascii_case(name) { row } else { row.trailing_named(hex.clone(), hex) };
+                let row = if value.eq_ignore_ascii_case(name) { row } else { row.trailing_named(value.clone(), value) };
                 row.thumb(ThumbSize::Small, move |cx, rect| Look::Color(color).paint(cx, rect))
             }
             (_, Some(look)) => {
@@ -682,10 +694,22 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Item `key` of `kind`, named `name`, as a chip or tile, which says its name when hovered.
+    /// Item `key` of `kind`, named `name`, as a chip or tile. The tip includes a CMYK, gray or Lab
+    /// color's values.
     fn tile(&self, kind: ItemKind, key: &str, name: &str) -> Tile<'a> {
-        let tile = Tile::new(name.to_string()).tooltip(name.to_string());
-        match self.look(kind, key) {
+        let look = self.look(kind, key);
+        let value = match &look {
+            Some(Look::Color(color)) => model_value(color),
+            _ => None,
+        };
+        let tile = Tile::new(name.to_string());
+        let tile = if let Some(value) = value {
+            let name_and_value = format!("{name}, {value}");
+            tile.tooltip(name_and_value.clone()).accessible_name(name_and_value)
+        } else {
+            tile.tooltip(name.to_string())
+        };
+        match look {
             Some(look) => tile.thumb(ThumbAspect::SQUARE, move |cx, rect| look.paint(cx, rect)),
             None => tile,
         }

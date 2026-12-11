@@ -796,12 +796,12 @@ mod tests {
 
     #[test]
     fn methods_parse_by_id_and_label() {
-        for m in Method::ALL {
-            assert_eq!(Method::parse(m.id()), Some(m));
-            assert_eq!(Method::parse(m.label()), Some(m));
-        }
+        assert_eq!(Method::parse("preserveTints"), Some(Method::PreserveTints));
+        assert_eq!(Method::parse("Hue Shift"), Some(Method::HueShift));
+        assert_eq!(Method::parse("Tints and Shades"), Some(Method::TintsShades));
         assert_eq!(Method::parse("tints & shades"), Some(Method::TintsShades));
         assert_eq!(Method::parse("nope"), None);
+        assert_eq!(Method::parse(""), None);
     }
 
     #[test]

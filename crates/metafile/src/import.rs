@@ -1,5 +1,6 @@
 //! The metafile readers. EMF (with its EMF+ records) and WMF files, and QuickDraw pictures (PICT),
-//! are read by `craft_metafile`, and `picture` turns what they draw into document objects.
+//! and binary CGM files are read by `craft_metafile`, and `picture` turns what they draw into
+//! document objects.
 //!
 //! Fills and strokes become paths with a fill and a stroke; lines drawn one after another with the
 //! same pen join into one path. Clips become clipping groups around what they clip. Images keep
@@ -7,8 +8,8 @@
 
 mod picture;
 
+use craft_geom::{BezPath, PathEl, Point, Rect, Shape};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_geom::{BezPath, PathEl, Point, Rect, Shape};
 
 /// Most objects an import makes (a hostile file can't exhaust memory with them).
 const MAX_NODES: usize = 1 << 20;
@@ -91,4 +92,38 @@ pub(crate) fn import_pict(bytes: &[u8]) -> Result<crate::Picture, String> {
         _ => "the PICT file is damaged".to_string(),
     })?;
     Ok(picture::convert(pic))
+}
+
+/// The longer side of a CGM picture without a metric scale, points (8 inches).
+const CGM_SIDE: f64 = 576.0;
+
+/// Read the first picture of a binary CGM (ISO/IEC 8632-3) through `craft_metafile`.
+pub(crate) fn import_cgm(bytes: &[u8]) -> Result<crate::Picture, String> {
+    let cgm = craft_metafile::parse_cgm(bytes, CGM_SIDE).map_err(|e| e.to_string())?;
+    let n = cgm.notes;
+    let mut p = picture::convert(cgm.picture);
+    let notes = [
+        (n.fills_approximated, "hatch, pattern and interpolated fills were filled with their fill color"),
+        (n.more_pictures, "the file holds more than one picture: only the first was read"),
+        (n.cie_colors, "colors in a CIE color model were read as RGB"),
+        (n.text_path, "text set to run left, up or down was set to run right"),
+        (n.restricted_text, "restricted text was set at its character height without fitting it to its box"),
+        (n.character_spacing, "character spacing was not applied"),
+        (n.text_cut, "text past 16,384 characters in one string was cut"),
+        (n.fonts_cut, "fonts past the first 256 of the font list were not read: their text uses the default font"),
+        (n.append_attributes, "appended text that followed a change to the text's look was set as its text began"),
+        (n.text_alignment, "text with continuous alignment was aligned left or on its baseline"),
+        (n.marker_types, "markers of types other than dot, plus, asterisk, circle and cross were drawn as plus signs"),
+        (n.unsupported_char_set, "text in a character set other than ASCII, Latin-1, UTF-8 and UTF-16 was read as Latin-1"),
+    ];
+    p.warnings.extend(notes.iter().filter(|(on, _)| *on).map(|(_, w)| (*w).to_string()));
+    if n.damaged_elements > 0 {
+        let k = n.damaged_elements;
+        p.warnings.push(format!(
+            "{k} drawing element{} cut short or describing no shape {} left out",
+            if k == 1 { "" } else { "s" },
+            if k == 1 { "was" } else { "were" }
+        ));
+    }
+    Ok(p)
 }

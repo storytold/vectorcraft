@@ -265,3 +265,100 @@ fn a_script_cannot_install_a_pack() {
     assert!(installed_locales(&mut s).is_empty(), "nothing installed");
     assert_eq!(s.execute("proof.installPack", &json!({"locale": "nl"})).unwrap()["installed"], true, "outside a script it installs");
 }
+
+/// A backend that only lists `packs` (the index fetched last), for what the missing-pack bar offers.
+struct Listing {
+    dir: PathBuf,
+    packs: Vec<Pack>,
+}
+
+impl Backend for Listing {
+    fn packs_dir(&self) -> PathBuf {
+        self.dir.clone()
+    }
+
+    fn downloads_on(&self) -> bool {
+        false
+    }
+
+    fn cached_index(&self) -> Vec<Pack> {
+        self.packs.clone()
+    }
+
+    fn fetch_index(&self, _: &Cancel) -> std::result::Result<Vec<Pack>, String> {
+        Err("downloading is off".into())
+    }
+
+    fn install(&self, _: &str, _: &Cancel, _: &mut dyn FnMut(u64, u64)) -> std::result::Result<(), String> {
+        Err("downloading is off".into())
+    }
+
+    fn remove(&self, _: &str) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
+fn pack(locale: &str) -> Pack {
+    Pack { locale: locale.into(), name: locale.into(), size: 1, licence: "MIT".into(), class: "Embeddable".into(), spelling: true, hyphenation: true }
+}
+
+/// `proof.packs`'s `missing`, as (lang, locale).
+fn missing(s: &mut Session) -> Vec<(String, Value)> {
+    let r = s.execute("proof.packs", &json!({})).unwrap();
+    r["missing"].as_array().unwrap().iter().map(|m| (m["lang"].as_str().unwrap().to_string(), m["locale"].clone())).collect()
+}
+
+/// The missing-pack bar offers the languages of the document's type that have no dictionary: a
+/// pack the index lists, or, before the index was ever fetched, the language alone; never one the
+/// fetched index has no pack for, nor English.
+#[test]
+fn the_languages_with_no_dictionary_are_offered_their_pack() {
+    let _turn = packs_lock();
+    let root = folder("missing");
+    let _reset = Reset(root.clone());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "The house"})).unwrap();
+    // Konkani: no system has a Hunspell dictionary for it, so the check can't depend on the machine.
+    let id = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "घर"})).unwrap()["id"].clone();
+    s.execute("text.setFormat", &json!({"ids": [id], "language": "Konkani"})).unwrap();
+    assert!(missing(&mut s).is_empty(), "no store, nothing to offer");
+    let listing = |packs: Vec<Pack>| Some(Arc::new(Listing { dir: root.clone(), packs }) as Arc<dyn Backend>);
+    packs::set_backend(listing(vec![]));
+    assert_eq!(missing(&mut s), [("kok".to_string(), Value::Null)], "before the first fetch, the language alone");
+    packs::set_backend(listing(vec![pack("nl"), pack("kok")]));
+    assert_eq!(missing(&mut s), [("kok".to_string(), json!("kok"))], "the pack the index lists");
+    packs::set_backend(listing(vec![pack("nl")]));
+    assert!(missing(&mut s).is_empty(), "the index has no pack for it");
+}
+
+/// A pack is found for a tag's region and variant forms (`sr-Latn-RS` is `sr-latn`'s, `nl-BE`
+/// is `nl`'s), not for English.
+#[test]
+fn a_tag_finds_its_pack_without_its_region() {
+    let index = [pack("nl"), pack("sr-latn"), pack("ca-valencia"), pack("pt-pt")];
+    let found = |tag: &str| packs::pack_for_tag(tag, &index).map(|p| p.locale.clone());
+    assert_eq!(found("nl-BE").as_deref(), Some("nl"));
+    assert_eq!(found("sr-Latn-RS").as_deref(), Some("sr-latn"));
+    assert_eq!(found("ca-ES-valencia").as_deref(), Some("ca-valencia"));
+    assert_eq!(found("pt_PT").as_deref(), Some("pt-pt"));
+    assert_eq!(found("en-NL"), None);
+    assert_eq!(found("fy"), None);
+}
+
+/// Downloading is turned on in the shared store only by the app for the person's click
+/// (`packs::enable_downloads`); a backend that can't (a stand-in) refuses.
+#[test]
+fn the_persons_click_turns_downloading_on_in_the_shared_store() {
+    let _turn = packs_lock();
+    let root = folder("consent");
+    let _reset = Reset(root.clone());
+    let mut s = dutch_session();
+    assert!(packs::enable_downloads().is_err(), "no store");
+    packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: vec![] })));
+    assert!(packs::enable_downloads().is_err(), "a backend that can't turn it on");
+    packs::set_backend(Some(packs::font_store_in(root.clone())));
+    assert_eq!(s.execute("proof.packs", &json!({})).unwrap()["downloads"], false);
+    packs::enable_downloads().unwrap();
+    assert_eq!(s.execute("proof.packs", &json!({})).unwrap()["downloads"], true, "the store the agent opened sees it on");
+}

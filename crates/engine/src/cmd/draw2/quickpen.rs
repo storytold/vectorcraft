@@ -59,7 +59,7 @@ pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
         if ["subpath", "keep"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
             return Err(bad(C, "`subpath` and `keep` need `id`"));
         }
-        let sp = qp::build(&SubPath::new(vec![vectorcraft_geom::Anchor::corner(start)], false), &pieces, closed);
+        let sp = qp::build(&SubPath::new(vec![craft_geom::Anchor::corner(start)], false), &pieces, closed);
         let mut look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
         let ap = &mut look.appearance;
         if ap.stroke_paint().is_none() && ap.fill_paint().is_none() {

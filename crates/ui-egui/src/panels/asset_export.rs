@@ -34,8 +34,8 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, CollectionEvent, Entry, Props as _, RowAlign, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, TooltipSpec, clicked,
-    request_rename,
+    Bind, CollectionEvent, Entry, Lazy, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
+    TooltipSpec, clicked, request_rename,
 };
 use craft::ui::dialog::StackDialog as _;
 use craft::ui::display::{Divider, Shade, Text};
@@ -81,6 +81,8 @@ pub(crate) struct AssetExportDoc {
     pub(crate) applied: Option<String>,
     /// The name being typed to save a preset (none when not saving).
     pub(crate) saving: Option<String>,
+    /// Set by Save As Preset: scroll to the name field (once), and focus it (until the field has been shown).
+    pub(crate) reveal_save: (bool, bool),
     /// The tile whose context menu the grid last asked for.
     pub(crate) menu: Option<u64>,
 }
@@ -141,17 +143,7 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
     let key = (nodes, px);
     let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
-        // Same Art Optimized supersample as assets.export (#983): abutting fills leave no seam in
-        // the tile (Layers row thumbs stay cheap without it).
-        let opts = vectorcraft_render::RenderOptions { image_mips: true, precise: true, supersample: true, ..Default::default() };
-        let img = RENDERER.with(|rr| match art.as_slice() {
-            [one] => rr.borrow_mut().render_node_thumbnail_with(doc, one, px, None, &opts),
-            many => {
-                let group = Node::group(NodeId(0), many.iter().map(|n| Arc::new((*n).clone())).collect());
-                rr.borrow_mut().render_node_thumbnail_with(doc, &group, px, None, &opts)
-            }
-        })?;
-        let color = crate::canvas::color_image(&img);
+        let color = RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px))?;
         let tex = painter.ctx().load_texture(format!("asset-thumb-{}", a.id), color, egui::TextureOptions::LINEAR);
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
@@ -165,6 +157,22 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
     if let Some(t) = tex {
         painter.image(t.id(), r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
     }
+}
+
+/// The objects `art` of `doc` (back to front) fitted into `px` pixels square, transparent: the
+/// image of an asset's tile. `None` when they have no bounds.
+pub(super) fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, art: &[&Node], px: u32) -> Option<egui::ColorImage> {
+    // Same Art Optimized supersample as assets.export (#983): abutting fills leave no seam in
+    // the tile (Layers row thumbs stay cheap without it).
+    let opts = vectorcraft_render::RenderOptions { image_mips: true, precise: true, supersample: true, ..Default::default() };
+    let img = match art {
+        [one] => r.render_node_thumbnail_words_with(doc, one, px, None, &opts),
+        many => {
+            let group = Node::group(NodeId(0), many.iter().map(|n| Arc::new((*n).clone())).collect());
+            r.render_node_thumbnail_words_with(doc, &group, px, None, &opts)
+        }
+    }?;
+    Some(crate::canvas::color_image_owned(img))
 }
 
 /// The document's assets as the tile grid's items.
@@ -430,11 +438,15 @@ fn settings(ui: &mut Ui, st: &DocState) -> (Option<Settings>, usize) {
 }
 
 /// The Save As Preset row while a name is being typed (`saving`): the pick it made, if any. The row
-/// keeps the typed name in `__savePreset` and removes it when saved or cancelled.
-fn save_row(ui: &mut Ui, saving: &mut Option<String>) -> Option<PresetPick> {
+/// keeps the typed name in `__savePreset` and removes it when saved or cancelled. On the pass after
+/// Save As Preset (`reveal`), the column scrolls to the row and its name field takes the focus.
+fn save_row(ui: &mut Ui, saving: &mut Option<String>, reveal: &mut (bool, bool)) -> Option<PresetPick> {
     let name = saving.as_ref()?;
     let mut fields = Map::from_iter([("__savePreset".to_string(), json!(name))]);
-    let picked = screen_formats::save_preset_row(ui, &mut fields);
+    // The scroll is asked for once; the focus request lasts until the field has the focus.
+    let glide = std::mem::take(&mut reveal.0);
+    let focus = &mut reveal.1;
+    let picked = Lazy::new("ae-save-preset", 24.0).reveal(glide).show(ui, |ui| screen_formats::save_preset_row(ui, &mut fields, focus)).flatten();
     *saving = fields.get("__savePreset").and_then(Value::as_str).map(str::to_string);
     picked
 }
@@ -521,16 +533,24 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let shown_sel = model.selection.items.clone();
     let all: Vec<u64> = st.doc.assets.iter().map(|a| a.id).collect();
     let has_art = !st.selection.is_empty();
-    let (selection, saving) = (&mut model.selection, &mut model.saving);
+    let (selection, saving, reveal_save) = (&mut model.selection, &mut model.saving, &mut model.reveal_save);
     let (mut export_clicked, mut footer, mut screens) = (false, None, false);
-    // The grid takes the room the settings, Export and the footer bar leave.
-    let footed = Stack::new().fill().footer(|ui, _| {
-        crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
-            let (change, files_each) = settings(ui, st);
-            (seen.change, seen.files_each) = (change, files_each);
-            seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
-            seen.save = save_row(ui, saving);
-        });
+    // The settings scroll in at most half the panel's height, so a long list of format rows stays reachable.
+    // The preset name row stays below them, in view when Save As Preset opens it.
+    let settings_room = ui.available_height() / 2.0;
+    let settings_id = ui.scope_id().with(("asset-export-settings", uid));
+    let mut settings_part = |ui: &mut Ui| {
+        Stack::new().id(settings_id).label(tl!("Export Settings")).fill_width().scroll(Scroll::vertical()).room_height(settings_room).show(
+            ui,
+            |ui, _| {
+                crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
+                    let (change, files_each) = settings(ui, st);
+                    (seen.change, seen.files_each) = (change, files_each);
+                    seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
+                });
+            },
+        );
+        seen.save = save_row(ui, saving, reveal_save);
         Row::new().fill_width().align(RowAlign::End).show(ui, |ui, _| {
             let label = if shown_sel.is_empty() || shown_sel.len() == all.len() {
                 tl!("Export").to_string()
@@ -544,6 +564,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .show(ui);
             export_clicked = clicked(&button);
         });
+    };
+    let mut bar_part = |ui: &mut Ui| {
         // The first action sits at the end edge, so Remove comes first and Add stands before it.
         let remove = FooterAction::new(IconSpec::svg(IconId::new("trash-2")), tl!("Remove Selected Assets")).enabled(!shown_sel.is_empty());
         let add = FooterAction::new(IconSpec::svg(IconId::new("plus")), tl!("Add Selected Artwork (Alt: as one asset)")).enabled(has_art);
@@ -552,27 +574,49 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         screens = leading.is_some_and(|r| clicked(&r));
         footer = Some(bar);
-    });
-    let zone = footed.show(ui, |ui, _| {
-        let drop_art = DropAction::<PanelDrag>::new(move |p| p.artwork_for(uid, reverts).is_some());
-        drop_art.sizing(Sizing::Fill).show(ui, |ui, _| {
-            if st.doc.assets.is_empty() {
-                Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
-                    .title(tl!("No assets"))
-                    .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
-                    .layout(NoticeLayout::Centred)
-                    .show(ui);
-            } else {
+    };
+    let drop_art = move || DropAction::<PanelDrag>::new(move |p| p.artwork_for(uid, reverts).is_some());
+    let dropped = if st.doc.assets.is_empty() {
+        // The drop area fills the room above the settings and keeps the notice's content height in a scrolling column.
+        let footed = Stack::new().fill().footer(|ui, _| bar_part(ui));
+        let zone = footed.show(ui, |ui, _| {
+            Stack::new()
+                .label(tl!("Asset Export"))
+                .fill()
+                .scroll(Scroll::vertical())
+                .show(ui, |ui, _| {
+                    let zone = drop_art().sizing(Sizing::Fill).show(ui, |ui, _| {
+                        Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
+                            .title(tl!("No assets"))
+                            .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
+                            .layout(NoticeLayout::Centred)
+                            .show(ui);
+                    });
+                    settings_part(ui);
+                    zone
+                })
+                .inner
+        });
+        zone.inner.flatten().and_then(|zone| zone.output.dropped)
+    } else {
+        // The grid takes the room the settings, Export and the footer bar leave.
+        let footed = Stack::new().fill().footer(|ui, _| {
+            settings_part(ui);
+            bar_part(ui);
+        });
+        let zone = footed.show(ui, |ui, _| {
+            drop_art().sizing(Sizing::Fill).show(ui, |ui, _| {
                 let items = Assets::of(st);
                 let grid =
                     TileGrid::<u64>::new(tl!("Assets")).id(grid_id).select(SelectMode::Multi).selection(Bind::bound(&mut *selection)).rename(true);
                 let out = grid.show_items(ui, &items, &mut |id, _| tile(st, *id));
                 opener = Some(out.response.response.clone());
                 events = out.response.events;
-            }
-        })
-    });
-    if let Some(payload) = zone.inner.and_then(|zone| zone.output.dropped)
+            })
+        });
+        zone.inner.and_then(|zone| zone.output.dropped)
+    };
+    if let Some(payload) = dropped
         && let Some(ids) = payload.artwork_for(uid, reverts)
     {
         seen.dropped = Some((ids.iter().map(|id| id.0).collect(), alt));
@@ -903,6 +947,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
         "savePresetAs" => {
             if let Some(d) = doc_panel(app) {
                 d.saving = Some(String::new());
+                d.reveal_save = (true, true);
             }
             Ok(())
         }

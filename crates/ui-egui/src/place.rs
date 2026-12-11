@@ -19,11 +19,11 @@ use craft::ui::popover::WholeWindow;
 use craft::ui::primitives::textures::Revision;
 use craft::ui::runtime::drag::{DropMark, DropTarget as FilesTarget, OsFile, OsFiles, WindowDropTarget};
 use craft::ui::style::{ComponentStyle, StyleCx};
+use craft_geom::Point;
 use egui::{Response, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_geom::Point;
 
 use crate::file_asks::Owner;
 use crate::{VectorcraftApp, io};
@@ -111,6 +111,9 @@ pub struct PlaceState {
     /// [`ASKED`]), with the automation roots the cursor was loaded in: its OK, pressed outside any
     /// roots, places the file within them. Cleared when the cursor is loaded again.
     asked: Option<(u64, std::sync::Arc<vectorcraft_engine::file_access::AutomationRoots>)>,
+    /// The size the loaded cursor's thumbnail and count took when last shown, which places them on the side of the
+    /// pointer where they fit ([`cursor_overlay`]).
+    cursor_size: Vec2,
 }
 
 /// The `file.place` param that ties an import options dialog's OK to the click of the place cursor
@@ -302,6 +305,15 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     if offered {
         return Ok(Value::Null);
     }
+    // A DWG drawing the user places is converted off the UI thread before its import options open.
+    if builtin
+        && ask
+        && matches!(read, Read::ForUser { .. })
+        && crate::placing::available(app)
+        && crate::dialogs::dxf_import::convert_place_in_background(app, &p)
+    {
+        return Ok(Value::Null);
+    }
     // A DXF drawing asks for its import options.
     if builtin && ask && crate::dialogs::dxf_import::offer_place(app, &p) {
         return Ok(json!({ "dialog": crate::dialogs::dxf_import::KIND }));
@@ -337,7 +349,36 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
             }
             r
         }
-        _ => engine(app, "file.place", &p),
+        _ => match crate::placing::given_bytes(app, &p) {
+            // A drawing placed through its import options places the bytes the dialog showed.
+            Some(bytes) => {
+                // The edit the tool computes on another thread comes first; when it fails, nothing
+                // is placed, as `file.place` run as a command does.
+                let r = app.session.finish_tool_edit();
+                let failed = r.as_ref().err().map(ToString::to_string);
+                crate::canvas::apply_requests(app, r);
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(bytes).read());
+                let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
+                app.sync_views();
+                match &r {
+                    Err(e) => app.status(e.clone()),
+                    // As a place read off the UI thread shows them ([`crate::placing`]).
+                    Ok(v) => crate::placing::report_warnings(app, crate::placing::warnings(v)),
+                }
+                r
+            }
+            None => {
+                let r = engine(app, "file.place", &p);
+                // A file the user places shows its warnings, as one read off the UI thread does.
+                if let (Read::ForUser { .. }, Ok(v)) = (read, &r) {
+                    crate::placing::report_warnings(app, crate::placing::warnings(v));
+                }
+                r
+            }
+        },
     }
 }
 
@@ -681,8 +722,9 @@ pub(crate) fn place_from_cursor(app: &mut VectorcraftApp, p: &Value) {
     let shift_click = p.get("showImportOptions") == Some(&Value::Bool(true));
     let ask = app.place.queue_asks || locked || shift_click;
     let mut p = if ask { clicked_at_full_size(app, p) } else { p.clone() };
+    vectorcraft_engine::cmd::place::hpgl_cursor_click_at_full_size(&mut p);
     if let Some(params) = p.as_object_mut() {
-        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK] {
+        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
             params.remove(key);
         }
     }
@@ -711,8 +753,8 @@ pub(crate) fn place_from_cursor(app: &mut VectorcraftApp, p: &Value) {
                 if let Err(e) = crate::placing::start(app, &p, false) {
                     app.status(e);
                 }
-            } else {
-                let _ = engine(app, "file.place", &p);
+            } else if let Ok(r) = engine(app, "file.place", &p) {
+                crate::placing::report_warnings(app, crate::placing::warnings(&r));
             }
         }
     });
@@ -726,7 +768,7 @@ fn set_aside_import_options(p: &mut Value) {
     let ext = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension).unwrap_or_default();
     let keys: &[&str] = match ext.as_str() {
         "pdf" | "ai" | "ait" => &["page", "crop"],
-        "dxf" => &["dxf"],
+        e if crate::dialogs::dxf_import::is_drawing_ext(e) => &["dxf"],
         "psd" | "pdd" | "psb" => &["layers", "hiddenLayers", "importSlices"],
         _ if crate::dialogs::text_import::is_text(p) => &["text"],
         _ => &[],
@@ -758,7 +800,7 @@ fn source_index(p: &Value) -> Option<usize> {
     usize::try_from(p.get(vectorcraft_tools::place::SOURCE_INDEX)?.as_u64()?).ok()
 }
 
-/// The params of a cursor click (`rect` at the file's queued size) on a PDF or DXF file, whose
+/// The params of a cursor click (`rect` at the file's queued size) on a PDF, DXF or DWG file, whose
 /// import options may change its size (another page, another scale): placed as its options place
 /// it at the click (`at`, the center of the box the click gave), as File › Place of that one file
 /// places it, instead of fitted into the box of the first page or the default scale. The cursor
@@ -769,7 +811,8 @@ fn clicked_at_full_size(app: &VectorcraftApp, p: &Value) -> Value {
         return p;
     }
     let Some(name) = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::file_name) else { return p };
-    if !matches!(fileio::extension(&name).as_str(), "pdf" | "ai" | "ait" | "dxf") {
+    let ext = fileio::extension(&name);
+    if !matches!(ext.as_str(), "pdf" | "ai" | "ait") && !crate::dialogs::dxf_import::is_drawing_ext(&ext) {
         return p;
     }
     let r: Vec<f64> = p.get("rect").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
@@ -808,35 +851,66 @@ pub(crate) fn show_thumbnails(app: &mut VectorcraftApp, r: &Value, asks: bool) {
         .collect();
 }
 
-/// The loaded place cursor at `at` in the overlay layer `ui`: the current file's thumbnail with the
-/// number of files loaded. A thumbnail is named by its place in the cursor's list, which
-/// [`show_thumbnails`] replaces only together with a new load number.
-pub fn cursor_overlay(app: &mut VectorcraftApp, ui: &mut egui::Ui, at: egui::Pos2) {
+/// The loaded place cursor beside the pointer at `pointer`, `offset` from it, over `ui` (the canvas
+/// `canvas`): the current file's thumbnail and, for a load of more than one file, the files left of
+/// the load (`remaining/total`, `1/3` for the last of three). An empty cursor shows nothing. A
+/// thumbnail is named by its place in the cursor's list, which [`show_thumbnails`] replaces only
+/// together with a new load number.
+pub(crate) fn cursor_overlay(app: &mut VectorcraftApp, ui: &mut egui::Ui, pointer: egui::Pos2, canvas: egui::Rect, offset: Vec2) {
+    let size = app.place.cursor_size;
+    let shown = show_cursor(app, ui, beside(pointer, offset, size, canvas)).unwrap_or(Vec2::ZERO);
+    // The first frame of a new size placed it by the old one.
+    if shown != size {
+        app.place.cursor_size = shown;
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Where a box of `size` goes beside the pointer at `pointer` in `canvas`: `offset` below and to its
+/// right, on an axis where that passes the canvas's edge `offset` above or to its left instead, and
+/// inside the canvas where it fits on neither side.
+fn beside(pointer: egui::Pos2, offset: Vec2, size: Vec2, canvas: egui::Rect) -> egui::Pos2 {
+    let axis = |at: f32, offset: f32, len: f32, min: f32, max: f32| {
+        let after = at + offset;
+        let start = if after + len > max { at - offset - len } else { after };
+        start.min(max - len).max(min)
+    };
+    egui::pos2(axis(pointer.x, offset.x, size.x, canvas.min.x, canvas.max.x), axis(pointer.y, offset.y, size.y, canvas.min.y, canvas.max.y))
+}
+
+/// [`cursor_overlay`]'s thumbnail and count with their top-left corner at `at`, and the size they
+/// took; `None` for an empty cursor.
+fn show_cursor(app: &VectorcraftApp, ui: &mut egui::Ui, at: egui::Pos2) -> Option<Vec2> {
     let opts = app.session.tool_options();
     let count = opts["count"].as_u64().unwrap_or(0);
+    if count == 0 {
+        return None;
+    }
+    let total = opts["total"].as_u64().unwrap_or(count).max(count);
     let name = opts["name"].as_str().unwrap_or_default();
     let found = (app.place.queue_load == app.session.place_queue_loads()).then(|| app.place.cursor_thumbnail(&opts)).flatten();
     let revision = Revision::new(app.place.queue_load);
-    let room = egui::Rect::from_min_max(at, ui.max_rect().max.max(at));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
-        match found {
-            Some((key, image)) => {
-                let side = |n: usize| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
-                let [w, h] = image.size;
-                Picture::new(name.to_string(), key as u64, &|| image.clone())
-                    .revision(revision)
-                    .aspect(ThumbAspect::new(side(w), side(h)))
-                    .extent(PictureSize::Thumb(ThumbSize::Medium))
-                    .show(ui);
-            }
-            None => {
-                Text::new(name.to_string()).shade(Shade::Muted).show(ui);
-            }
+    let room = egui::Rect::from_min_max(at, ui.clip_rect().max.max(at));
+    // A child `Ui`: the overlay takes no room in the canvas's layout.
+    let ui = &mut ui.new_child(egui::UiBuilder::new().id_salt("place-cursor").max_rect(room));
+    match found {
+        Some((key, image)) => {
+            let side = |n: usize| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
+            let [w, h] = image.size;
+            Picture::new(name.to_string(), key as u64, &|| image.clone())
+                .revision(revision)
+                .aspect(ThumbAspect::new(side(w), side(h)))
+                .extent(PictureSize::Thumb(ThumbSize::Medium))
+                .show(ui);
         }
-        if count > 1 {
-            Badge::count(u32::try_from(count).unwrap_or(u32::MAX)).show(ui);
+        None => {
+            Text::new(name.to_string()).shade(Shade::Muted).show(ui);
         }
-    });
+    }
+    if total > 1 {
+        Badge::new(format!("{count}/{total}")).show(ui);
+    }
+    Some(ui.min_rect().size())
 }
 
 // ---------- drops ----------
@@ -1089,16 +1163,81 @@ pub fn drain(app: &mut VectorcraftApp) {
 /// `image.info` of the one selected image, fetched again only when it changes (the Control bar's
 /// and the Properties panel's image details).
 pub fn selected_image_info(app: &mut VectorcraftApp) -> Option<&Value> {
+    selected_info(app, |k| matches!(k, NodeKind::Image(_)), "image.info", false)
+}
+
+/// This function caches the `links.info {metadataOnly: true}` reply for the one selected placed document.
+/// Placed documents include PDF and `.ai` pages, EPS files and linked VectorCraft documents.
+/// The Control bar and Properties reuse the reply until the document, its revision or the selected
+/// object changes.
+pub fn selected_placed_info(app: &mut VectorcraftApp) -> Option<&Value> {
+    selected_info(app, |k| matches!(k, NodeKind::PlacedDocument(_)), "links.info", true)
+}
+
+/// The reply of `command` for the one selected object when its kind is `wanted`, kept until the
+/// document, its revision or the selected object changes.
+fn selected_info<'a>(app: &'a mut VectorcraftApp, wanted: fn(&NodeKind) -> bool, command: &str, metadata_only: bool) -> Option<&'a Value> {
     let st = app.session.active()?;
     let key = match &st.selection.objects[..] {
-        [id] if st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))) => (st.uid, st.revision, id.0),
+        [id] if st.doc.node(*id).is_some_and(|n| wanted(&n.kind)) => (st.uid, st.revision, id.0),
         _ => return None,
     };
     if app.place.info.as_ref().is_none_or(|(k, _)| *k != key) {
-        let info = app.session.execute("image.info", &json!({ "id": key.2 })).unwrap_or_default();
+        let mut params = json!({ "id": key.2 });
+        if metadata_only {
+            params["metadataOnly"] = json!(true);
+        }
+        let info = app.session.execute(command, &params).unwrap_or_default();
         app.place.info = Some((key, info));
     }
     app.place.info.as_ref().map(|(_, i)| i)
+}
+
+/// A placed document's file name, and its format and page (`links.info` `i`).
+pub fn placed_summary(i: &Value) -> (String, String) {
+    let name = i["fileName"].as_str().or_else(|| i["name"].as_str()).unwrap_or_default().to_string();
+    let format = i["format"].as_str().unwrap_or_default();
+    let details = match i["page"].as_u64() {
+        Some(page) => format!("{format}   {}: {page}", tl!("Page")),
+        None => format.to_string(),
+    };
+    (name, details)
+}
+
+/// The one selected image or placed document, as the Control bar and the Properties panel show it.
+pub(crate) struct SelectedFile {
+    /// Its object id.
+    pub(crate) id: u64,
+    /// Its file name ([`image_summary`], [`placed_summary`]).
+    pub(crate) name: String,
+    /// Its color mode and resolution, or its format and page.
+    pub(crate) details: String,
+    /// Whether it is linked to its file (a placed document always is).
+    pub(crate) linked: bool,
+    /// Whether it is a placed document.
+    pub(crate) document: bool,
+}
+
+impl SelectedFile {
+    /// The link actions that apply to it ([`LinkAction::shown`]).
+    pub(crate) fn actions(&self, app: &VectorcraftApp) -> &'static [LinkAction] {
+        LinkAction::shown(self.linked, !self.document && is_dcs_image(app, self.id))
+    }
+
+    pub(crate) fn can_replace(&self, app: &VectorcraftApp) -> bool {
+        crate::file_asks::can(app, craft::host::PickKind::Open) && (!self.document || app.files_host().files().can_pick())
+    }
+}
+
+/// The one selected image or placed document ([`selected_image_info`], [`selected_placed_info`]).
+pub(crate) fn selected_file(app: &mut VectorcraftApp) -> Option<SelectedFile> {
+    if let Some(i) = selected_image_info(app) {
+        let (name, details) = image_summary(i);
+        return Some(SelectedFile { id: i["id"].as_u64()?, name, details, linked: i["linked"] == true, document: false });
+    }
+    let i = selected_placed_info(app)?;
+    let (name, details) = placed_summary(i);
+    Some(SelectedFile { id: i["id"].as_u64()?, name, details, linked: true, document: true })
 }
 
 /// An image's file name, and its colour mode and effective resolution (`image.info` `i`).
@@ -1112,17 +1251,17 @@ pub fn image_summary(i: &Value) -> (String, String) {
 /// lists, so the labels and effects are in one place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkAction {
-    /// Embed a linked image.
+    /// Embed a linked image or placed document.
     Embed,
-    /// Open a linked image's file in its editor.
+    /// Open a linked image's or placed document's file in its editor.
     EditOriginal,
     /// Unembed an embedded image into a file.
     Unembed,
 }
 
 impl LinkAction {
-    /// The actions that apply to an image, `linked` or embedded. An image placed from a DCS file
-    /// (`dcs`) stays linked, as `links.embed` refuses it, so it has no Embed.
+    /// The actions that apply to an image or a placed document, `linked` or embedded. An image
+    /// placed from a DCS file (`dcs`) stays linked, as `links.embed` refuses it, so it has no Embed.
     pub(crate) fn shown(linked: bool, dcs: bool) -> &'static [LinkAction] {
         match (linked, dcs) {
             (true, false) => &[LinkAction::Embed, LinkAction::EditOriginal],
@@ -1140,7 +1279,7 @@ impl LinkAction {
         }
     }
 
-    /// Runs the action for image `id`, named `name`.
+    /// Runs the action for image or placed document `id`, named `name`.
     pub(crate) fn run(self, app: &mut VectorcraftApp, id: u64, name: &str) {
         match self {
             LinkAction::Embed => crate::panels::links::embed_images(app, vec![id]),
@@ -1158,11 +1297,12 @@ pub(crate) fn is_dcs_image(app: &VectorcraftApp, id: u64) -> bool {
     im.link.is_some() && st.doc.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated)
 }
 
-/// Several selected objects that are all images: the ids of the linked ones that can be embedded
-/// and of the embedded ones, in selection order. Images placed from DCS files are in neither.
+/// Several selected objects that are all images or placed documents: the ids of the linked ones
+/// that can be embedded and of the embedded images, in selection order. Images placed from DCS
+/// files are in neither.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SeveralImages {
-    /// The linked images, except those placed from DCS files.
+    /// The linked images, except those placed from DCS files, and the placed documents.
     pub(crate) linked: Vec<u64>,
     /// The embedded images.
     pub(crate) embedded: Vec<u64>,
@@ -1170,7 +1310,7 @@ pub(crate) struct SeveralImages {
 
 impl SeveralImages {
     /// The selection as [`SeveralImages`], when two or more objects are selected and each is an
-    /// image.
+    /// image or a placed document.
     pub(crate) fn selected(app: &VectorcraftApp) -> Option<SeveralImages> {
         let st = app.session.active()?;
         if st.selection.objects.len() < 2 {
@@ -1178,7 +1318,14 @@ impl SeveralImages {
         }
         let mut out = SeveralImages::default();
         for id in &st.selection.objects {
-            let NodeKind::Image(im) = &st.doc.node(*id)?.kind else { return None };
+            let im = match &st.doc.node(*id)?.kind {
+                NodeKind::Image(im) => im,
+                NodeKind::PlacedDocument(_) => {
+                    out.linked.push(id.0);
+                    continue;
+                }
+                _ => return None,
+            };
             match &im.link {
                 None => out.embedded.push(id.0),
                 Some(_) if st.doc.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated) => {}
@@ -1188,10 +1335,10 @@ impl SeveralImages {
         Some(out)
     }
 
-    /// The actions that apply to these images: Embed while one of them is linked and not placed
-    /// from a DCS file, and Unembed… while one is embedded and they can be written out. Edit
-    /// Original opens one file, so the
-    /// surfaces offer it for one image only.
+    /// The actions that apply to these objects: Embed while one of them is a linked image not
+    /// placed from a DCS file or a placed document, and Unembed… while one is an embedded image
+    /// and they can be written out. Edit Original opens one file, so the surfaces offer it for one
+    /// object only.
     pub(crate) fn shown(&self, app: &VectorcraftApp) -> Vec<LinkAction> {
         let mut shown = vec![];
         if !self.linked.is_empty() {
@@ -1219,8 +1366,8 @@ impl SeveralImages {
     }
 }
 
-/// The Control bar for several selected images and nothing else: Embed and Unembed… for them
-/// ([`SeveralImages::shown`]), each a ranked row.
+/// The Control bar for several selected images or placed documents and nothing else: Embed and
+/// Unembed… for them ([`SeveralImages::shown`]), each a ranked row.
 fn control_bar_several(app: &mut VectorcraftApp, ui: &mut egui::Ui, images: &SeveralImages) {
     for action in images.shown(app) {
         Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
@@ -1235,23 +1382,26 @@ fn control_bar_several(app: &mut VectorcraftApp, ui: &mut egui::Ui, images: &Sev
 /// resolution, Embed or Unembed, Edit Original (a linked file), Image Trace, Mask, Crop Image and
 /// Remove Background, each a ranked row that leaves a shrinking bar whole. While the Crop Image
 /// tool is in use, the bar shows the file name, colour mode and resolution only, and the tool's
-/// cropping options follow them. For several selected images and nothing else, the bar shows
-/// their Embed and Unembed… ([`SeveralImages`]). Whether one image is selected.
+/// cropping options follow them. For the one selected placed document, the bar shows its file
+/// name with the same menu, its format and page, Embed and Edit Original. For several selected
+/// images or placed documents and nothing else, the bar shows their Embed and Unembed…
+/// ([`SeveralImages`]). Whether one image or placed document is selected.
 pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool {
     use crate::chrome::rank;
     if let Some(images) = SeveralImages::selected(app) {
         control_bar_several(app, ui, &images);
         return false;
     }
-    let Some(i) = selected_image_info(app) else { return false };
-    let (name, details) = image_summary(i);
-    let (Some(id), linked) = (i["id"].as_u64(), i["linked"] == true) else { return false };
+    let Some(file) = selected_file(app) else { return false };
+    let actions = file.actions(app);
+    let can_replace = file.can_replace(app);
+    let SelectedFile { id, name, details, linked, document } = file;
     // The file name is a link: its menu relinks (replaces) the image and reaches the Links
     // panel's other actions for it.
     Row::new().fit_rank(rank::GROUP).show(ui, |ui, _| {
         let link = Link::new(name.clone()).show(ui);
         Menu::new(name.clone()).opened_by(&link, Trigger::Press).show(ui, |ui, _| {
-            if MenuItem::new(tl!("Replace…").to_string()).enabled(crate::file_asks::can(app, craft::host::PickKind::Open)).show(ui).ran {
+            if (!document || can_replace) && MenuItem::new(tl!("Replace…").to_string()).enabled(can_replace).show(ui).ran {
                 crate::panels::links::replace(app, vec![id]);
             }
             if MenuItem::new(tl!("Go To Link").to_string()).show(ui).ran {
@@ -1278,7 +1428,7 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
     if app.session.tool_id() == vectorcraft_tools::cropimage::ID {
         return true;
     }
-    for action in LinkAction::shown(linked, is_dcs_image(app, id)) {
+    for action in actions {
         let at = if *action == LinkAction::EditOriginal { rank::DETAIL } else { rank::GROUP };
         Row::new().fit_rank(at).show(ui, |ui, _| {
             if clicked(&Button::new(action.label().to_string()).show(ui)) {
@@ -1286,10 +1436,17 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
             }
         });
     }
+    // Image Trace, the mask and the image edits take pixels, which a placed document has not.
+    if document {
+        return true;
+    }
     Row::new().fit_rank(rank::GROUP).show(ui, |ui, _| crate::panels::image_trace::trace_button(app, ui));
-    for (label, cmd) in
-        [(tl!("Mask"), "object.maskImage"), (tl!("Crop Image"), "ui.cropImage"), (tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND)]
-    {
+    for (label, cmd) in [
+        (tl!("Mask"), "object.maskImage"),
+        (tl!("Crop Image"), "ui.cropImage"),
+        (tl!("Concept to Vector"), crate::panels::concept_vector::OPEN),
+        (tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND),
+    ] {
         Row::new().fit_rank(rank::GROUP).show(ui, |ui, _| {
             if clicked(&Button::new(label.to_string()).show(ui)) {
                 crate::menus::invoke(app, cmd, json!({}));

@@ -15,11 +15,11 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use craft_geom::{Anchor, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, Selection};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
 
 /// The anchors of each path, or of each subpath of the one compound path.
 const ANCHORS: usize = 10;

@@ -89,6 +89,35 @@ fn the_color_pickers_eyedropper_samples_into_it() {
     assert_eq!(paints(&app).0, "#123456");
 }
 
+/// Closing the Color Picker ends the sample its eyedropper started.
+#[test]
+fn closing_the_color_picker_ends_its_sample() {
+    let (mut app, ctx) = app();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    let id = app.color_dialogs.pickers.last().unwrap().id;
+    assert_eq!(hold(&mut app, &ctx, crate::dialogs::color_picker::owner(id), ScreenPickGesture::Clicked), None);
+    assert!(app.screen_pick.busy());
+    assert!(app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, id)));
+    let mut out = ctx.run_ui(Default::default(), |ui| crate::dialogs::color_picker::pump(&mut app, ui.ctx()));
+    out.textures_delta.clear();
+    assert!(app.color_dialogs.pickers.is_empty());
+    assert!(!app.screen_pick.busy(), "the sample ends with the picker");
+}
+
+/// Ending a picker's pick drops the color it sampled and has not taken yet; another owner's color
+/// stays.
+#[test]
+fn ending_a_pick_drops_the_color_its_owner_has_not_taken() {
+    let (mut app, ctx) = app();
+    for own in [true, false] {
+        assert_eq!(hold(&mut app, &ctx, "picker", ScreenPickGesture::Clicked), None);
+        finish(&mut app, &ctx, Ok(srgba("#123456")));
+        assert!(!app.screen_pick.busy(), "the capture finished");
+        cancel_for(&mut app, &ctx, if own { "picker" } else { "other" });
+        assert_eq!(take(&mut app, &ctx, "picker").is_some(), !own, "own {own}");
+    }
+}
+
 /// A canceled capture changes nothing; a failed one reaches the status line.
 #[test]
 fn cancel_and_errors_leave_the_art_alone() {

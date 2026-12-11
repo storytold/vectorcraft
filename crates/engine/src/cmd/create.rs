@@ -1,9 +1,9 @@
 //! Creating art: shapes, paths, text.
 
+use craft_geom::curvature::{self, NoCircle};
+use craft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, CharStyle, LiveShape, MAX_COORD, Node, NodeKind, TextObject};
-use vectorcraft_geom::curvature::{self, NoCircle};
-use vectorcraft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 
 use super::newart::NewArt;
 use super::{
@@ -12,6 +12,25 @@ use super::{
 };
 use crate::EngineError;
 
+pub(crate) fn on_layer(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+    if p.get("onLayer").is_none() {
+        return run(s);
+    }
+    let parent = object_param(p, "onLayer", cmd)?;
+    let d = &s.doc()?.doc;
+    if let Some(id) = parent
+        && !d.node(id).is_some_and(|n| n.is_layer() && d.is_editable(id))
+    {
+        return Err(bad(cmd, "onLayer must name an editable layer"));
+    }
+    let mode = std::mem::replace(&mut s.draw_mode, crate::DrawMode::Normal);
+    let isolation = std::mem::replace(&mut s.doc_mut()?.isolation, parent);
+    let result = run(s);
+    s.doc_mut()?.isolation = isolation;
+    s.draw_mode = mode;
+    result
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -19,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle",
             [],
             None,
-            "{x, y, width, height, radius?: pt, rotation?: deg clockwise about the centre (0: upright)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), radius?: pt, rotation?: deg clockwise about the centre (0: upright)} → {id}",
             has_doc,
             rectangle
         ),
@@ -28,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ellipse",
             [],
             None,
-            "{x, y, width, height, rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; any count but 4 draws a plain path, not a live ellipse)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; any count but 4 draws a plain path, not a live ellipse)} → {id}",
             has_doc,
             ellipse
         ),
@@ -37,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polygon",
             [],
             None,
-            "{cx, cy, radius, sides=6, rotation?: deg clockwise (0: a corner straight up)} → {id}",
+            "{cx, cy, radius, onLayer?: layer id|null (draw normally on this layer), sides=6, rotation?: deg clockwise (0: a corner straight up)} → {id}",
             has_doc,
             polygon
         ),
@@ -46,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Star",
             [],
             None,
-            "{cx, cy, radius1, radius2, points=5, rotation?: deg clockwise (0: a point straight up)} → {id}",
+            "{cx, cy, radius1, radius2, onLayer?: layer id|null (draw normally on this layer), points=5, rotation?: deg clockwise (0: a point straight up)} → {id}: a live star whose points and ratio object.setLiveShape changes",
             has_doc,
             star
         ),
@@ -137,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Path",
             [],
             None,
-            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], closed?: bool, d?: SVG path data} → {id}",
+            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), closed?: bool, d?: SVG path data} → {id}",
             has_doc,
             path_create
         ),
@@ -155,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Text",
             [],
             None,
-            "{x, y, text, rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from [Normal Character Style], the defaults unless the document redefined it), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on",
+            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from [Normal Character Style], the defaults unless the document redefined it), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
             has_doc,
             text_create
         ),
@@ -195,7 +214,7 @@ fn bbox_turn(rotation: f64) -> f64 {
     if !rotation.is_finite() {
         return 0.0;
     }
-    let a = vectorcraft_geom::normalize_deg(-rotation);
+    let a = craft_geom::normalize_deg(-rotation);
     if a == 0.0 { 0.0 } else { a }
 }
 
@@ -203,8 +222,8 @@ fn bbox_turn(rotation: f64) -> f64 {
 /// Angle (a Shift-drawn or click-made one), so its bounding box turns with it; else 0: a polygon
 /// turned by the drag's direction keeps its box on the page's axes, as before.
 fn constrained_turn(s: &Session, rotation: f64) -> f64 {
-    match vectorcraft_geom::constrain_rotation(s.prefs.constrain_angle) {
-        Some(r) if rotation.is_finite() && vectorcraft_geom::normalize_deg(r - rotation).abs() < 1e-9 => rotation,
+    match craft_geom::constrain_rotation(s.prefs.constrain_angle) {
+        Some(r) if rotation.is_finite() && craft_geom::normalize_deg(r - rotation).abs() < 1e-9 => rotation,
         _ => 0.0,
     }
 }
@@ -236,6 +255,7 @@ fn insert_look_turned(
         }
         n.name = name;
         n.bbox_angle = bbox_angle;
+        let pre = wrap_snapshot(d, &n, &look);
         let mut into = None;
         match (mode, inside) {
             (crate::DrawMode::Inside, Some(target)) if d.node(target).is_some() => {
@@ -255,6 +275,7 @@ fn insert_look_turned(
                 d.insert(parent, usize::MAX, n)?;
             }
         }
+        place_after_wrap(d, pre, id, &look);
         if select {
             sel.set([id]);
         }
@@ -266,29 +287,27 @@ fn insert_look_turned(
     Ok(json!({ "id": id.0 }))
 }
 
-/// Draw Inside's clip group for `target`, the object new art goes inside: the clip group
-/// [mask copy, target, …] `target` already is the clipped object of, else one made where `target`
-/// was, holding an unpainted clipping copy of it and then `target`. New art and pastes go on top
-/// of its children.
+/// Draw Inside's clip group for `target`, the object new art goes inside: the clip group `target`
+/// already is the clipping path of, else one made where `target` was, with `target` as its
+/// clipping path. `target` keeps its appearance, so its fills paint behind the art drawn inside it
+/// and its strokes over that art, unclipped ([`Node::clip_paint`], #8753). New art and pastes go
+/// on top of the group's children.
 pub(crate) fn draw_inside_group(d: &mut vectorcraft_doc::Document, target: NodeId) -> Result<NodeId> {
     if let Some(p) = d.parent_of(target)
-        && d.node(p).is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, children } if children.get(1).is_some_and(|c| c.id == target)))
+        && d.node(p)
+            .is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, children } if children.first().is_some_and(|c| c.id == target)))
     {
         return Ok(p);
     }
     let (par, idx, _) = d.position(target).ok_or(crate::EngineError::NoNode(target))?;
-    // The mask is a copy with ids of its own, its subpaths' too (a compound path's).
-    let original = d.node(target).cloned().ok_or(crate::EngineError::NoNode(target))?;
-    let mut mask = d.reid(&original);
-    mask.appearance = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0).into();
-    if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+    let gid = d.alloc_id();
+    d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
+    d.move_node(target, Some(gid), 0)?;
+    // A compound path or type is the clipping path by being the group's first child; a path is
+    // marked as well, as Make Clipping Mask marks it.
+    if let Some(NodeKind::Path { clipping, .. }) = d.node_mut(target).map(|n| &mut n.kind) {
         *clipping = true;
     }
-    let gid = d.alloc_id();
-    d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![std::sync::Arc::new(mask)], clip: true }))?;
-    d.move_node(target, Some(gid), usize::MAX)?;
-    // Copied type whose layout caches `reid` dropped has them again.
-    super::typecmd::refresh_bounds_of(d, &[gid]);
     Ok(gid)
 }
 
@@ -356,7 +375,7 @@ fn path_kind(path: PathData, live: Option<LiveShape>) -> NodeKind {
 /// 0° or a whole turn, for other commands and when they already carry a `rotation`.
 pub fn constrain_click(s: &Session, cmd: &str, mut params: Value, pivot: Point) -> Value {
     let base = s.prefs.constrain_angle;
-    let (Some(rotation), Some(axes)) = (vectorcraft_geom::constrain_rotation(base), vectorcraft_geom::constrain_axes(base)) else { return params };
+    let (Some(rotation), Some(axes)) = (craft_geom::constrain_rotation(base), craft_geom::constrain_axes(base)) else { return params };
     let Some(o) = params.as_object_mut().filter(|o| !o.contains_key("rotation")) else { return params };
     match cmd {
         "shape.rectangle" | "shape.ellipse" | "shape.rectangularGrid" | "shape.polarGrid" => {
@@ -399,7 +418,7 @@ fn rect_transform(r: Rect, p: &Value, cmd: &str) -> Result<Affine> {
         return Ok(Affine::translate(r.origin().to_vec2()));
     }
     // Exact at quarter turns (a Constrain Angle of 90°).
-    Ok(Affine::translate(r.center().to_vec2()) * vectorcraft_geom::rotate_deg(rotation) * Affine::translate((-r.width() / 2.0, -r.height() / 2.0)))
+    Ok(Affine::translate(r.center().to_vec2()) * craft_geom::rotate_deg(rotation) * Affine::translate((-r.width() / 2.0, -r.height() / 2.0)))
 }
 
 fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
@@ -624,7 +643,7 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["rotation"], "shape.polygon")?;
     let sides = count_or(p, "sides", 6, "shape.polygon")?.clamp(3, 1000) as u32;
     let rot = f64_or(p, "rotation", 0.0);
-    let xf = Affine::translate(c.to_vec2()) * vectorcraft_geom::rotate_deg(rot);
+    let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     let live = LiveShape::Polygon { radius: r, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
     add_art_turned(s, "Polygon", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot))
 }
@@ -636,14 +655,11 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     let r2 = f64_or(p, "radius2", r1 / 2.0).abs();
     let n = count_or(p, "points", 5, "shape.star")?.clamp(2, 1000) as u32;
     let rot = f64_or(p, "rotation", 0.0);
-    let turn = vectorcraft_geom::rotate_deg(rot);
     // A quarter or whole turn (a Constrain Angle of 90°, say) turns the upright star exactly.
-    let path = if rot != 0.0 && turn.as_coeffs()[..4].iter().all(|c| c.fract() == 0.0) {
-        shapes::star(Point::ZERO, r1, r2, n, 0.0).transformed(Affine::translate(c.to_vec2()) * turn)
-    } else {
-        shapes::star(c, r1, r2, n, rot)
-    };
-    add_art_turned(s, "Star", path_kind(path, None), constrained_turn(s, rot))
+    let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
+    // The star stays live: its point count and ratio can change later (`object.setLiveShape`).
+    let live = LiveShape::Star { r1, r2, points: n, xf, radii: vec![], kinds: vec![], radii_relative: false };
+    add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot))
 }
 
 fn line(s: &mut Session, p: &Value) -> Result<Value> {
@@ -680,7 +696,7 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
         path
     } else {
         let c = c.to_vec2();
-        path.transformed(Affine::translate(c) * vectorcraft_geom::rotate_deg(rotation) * Affine::translate(-c))
+        path.transformed(Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c))
     };
     add_art_turned(s, "Spiral", path_kind(path, None), constrained_turn(s, rotation))
 }
@@ -735,7 +751,7 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         path
     } else {
         let c = pivot.to_vec2();
-        path.transformed(Affine::translate(c) * vectorcraft_geom::rotate_deg(rotation) * Affine::translate(-c))
+        path.transformed(Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c))
     };
     let fill = if fill_arc { s.paint.fill.clone() } else { vectorcraft_color::Paint::None };
     let look = s.new_art_look(
@@ -899,7 +915,7 @@ fn turned_grid(p: &Value, r: Rect, mut paths: Vec<PathData>, cmd: &str) -> Resul
     }
     if rotation != 0.0 {
         let c = r.center().to_vec2();
-        let m = Affine::translate(c) * vectorcraft_geom::rotate_deg(rotation) * Affine::translate(-c);
+        let m = Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c);
         for path in &mut paths {
             path.transform(m);
         }
@@ -932,7 +948,7 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked with `d` too, where the path data alone decides whether the path is closed.
     let closed = switch_or(p, "closed", false, "path.create")?;
     let path = if let Some(d) = str_param(p, "d") {
-        let bp = vectorcraft_geom::BezPath::from_svg(d).map_err(|e| bad("path.create", format!("bad path data: {e}")))?;
+        let bp = craft_geom::BezPath::from_svg(d).map_err(|e| bad("path.create", format!("bad path data: {e}")))?;
         PathData::from_bezpath(&bp)
     } else {
         let anchors: Vec<Anchor> = p
@@ -956,7 +972,60 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     add_look(s, "Pen", path_kind(path, None), look, None)
 }
 
+/// The shown, unlocked layer or group `text.create`'s `parent` names, if it names one.
+fn text_parent(s: &Session, p: &Value) -> Result<Option<NodeId>> {
+    const C: &str = "text.create";
+    let Some(parent) = object_param(p, "parent", C)? else { return Ok(None) };
+    let d = &s.doc()?.doc;
+    let Some(n) = d.node(parent) else { return Err(bad(C, format!("no layer or group {}", parent.0))) };
+    if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.extras().graph.is_some() {
+        return Err(bad(C, format!("{} is not a layer or group", parent.0)));
+    }
+    if !d.is_editable(parent) {
+        return Err(bad(C, "the layer or group is hidden or locked"));
+    }
+    Ok(Some(parent))
+}
+
+/// New type `kind` on top of the contents of `parent`, whatever the drawing mode; selected.
+fn insert_text_into(s: &mut Session, parent: NodeId, kind: NodeKind, look: NewArt, bbox_angle: f64) -> Result<Value> {
+    let id = s.edit("Type", |d, sel| {
+        let id = d.alloc_id();
+        let mut n = Node::new(id, kind);
+        look.apply(d, &mut n);
+        super::object::align_new_object(d, &mut n);
+        n.bbox_angle = bbox_angle;
+        let pre = wrap_snapshot(d, &n, &look);
+        d.insert(Some(parent), usize::MAX, n)?;
+        place_after_wrap(d, pre, id, &look);
+        sel.set([id]);
+        Ok(id)
+    })?;
+    Ok(json!({ "id": id.0 }))
+}
+
+/// The document before new type `n` goes in, when `look` places gradients on it: text wrap can
+/// reflow the type once it is in ([`place_after_wrap`]).
+fn wrap_snapshot(d: &vectorcraft_doc::Document, n: &Node, look: &NewArt) -> Option<vectorcraft_doc::Document> {
+    (matches!(n.kind, NodeKind::Text(_)) && look.places_gradients()).then(|| d.clone())
+}
+
+/// New type `id` just inserted into `d` (`pre`: `d` before, from [`wrap_snapshot`]): text wrap
+/// reflows it now, and when that changes its bounds (an Auto Size frame below a wrap object grows),
+/// `look`'s gradients are placed on the bounds it ends with.
+fn place_after_wrap(d: &mut vectorcraft_doc::Document, pre: Option<vectorcraft_doc::Document>, id: NodeId, look: &NewArt) {
+    let Some(pre) = pre else { return };
+    let placed_on = d.node(id).and_then(Node::geometric_bounds);
+    super::textwrap::refresh(&pre, d);
+    if let Some(n) = d.node_mut(id)
+        && n.geometric_bounds() != placed_on
+    {
+        look.place(n);
+    }
+}
+
 fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
+    let parent = text_parent(s, p)?;
     let x = f64_req(p, "x", "text.create")?;
     let y = f64_req(p, "y", "text.create")?;
     super::paint::check_keep_model(p, "text.create")?;
@@ -975,7 +1044,7 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("text.create", "rotation must be finite"));
     }
     if rotation != 0.0 {
-        t.xf *= vectorcraft_geom::rotate_deg(rotation);
+        t.xf *= craft_geom::rotate_deg(rotation);
     }
     t.vertical = switch_or(p, "vertical", false, "text.create")?;
     t.para = new_type_para();
@@ -993,8 +1062,17 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
         // Lays the text out (and sizes an Auto Size frame).
         super::typecmd::refresh_bounds(&mut t);
     }
-    let made =
-        insert_look_turned(s, "Type", NodeKind::Text(Box::new(t)), NewArt::plain(Appearance::default()), None, true, bbox_turn(rotation), true)?;
+    // New art's fills, strokes and effects (New Art Has Basic Appearance off, or a graphic style
+    // picked with nothing selected), with the characters' paint under Override Character Color as
+    // graphicStyle.apply gives type; a `color` given keeps the characters' fill.
+    let look = s.new_type_look();
+    if s.prefs.override_char_color {
+        super::style::override_text_chars(&mut t, &look.appearance, p.get("color").and_then(color_value).is_none());
+    }
+    let made = match parent {
+        Some(parent) => insert_text_into(s, parent, NodeKind::Text(Box::new(t)), look, bbox_turn(rotation))?,
+        None => insert_look_turned(s, "Type", NodeKind::Text(Box::new(t)), look, None, true, bbox_turn(rotation), true)?,
+    };
     let id = made.get("id").and_then(Value::as_u64).map(NodeId);
     let made = super::typecmd::with_bounds(s, id, made);
     let mut made = super::typecmd::with_overflow(s, id.as_slice(), made);

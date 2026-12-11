@@ -33,9 +33,9 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, Rect, Vec2};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, Scaling, TextKind, Unit, VariableKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, Vec2};
 
 use super::Imported;
 use super::ai::{self, Structure, slot_of};
@@ -43,7 +43,7 @@ use super::ate::{Story, Texts};
 
 mod build;
 pub(super) mod compare;
-mod layers;
+pub(super) mod layers;
 mod plan;
 mod slots;
 
@@ -79,7 +79,7 @@ mod tests {
         let stroke = vectorcraft_color::Paint::solid(color);
         let mut n = Node::path(
             doc.alloc_id(),
-            vectorcraft_geom::shapes::rectangle(at),
+            craft_geom::shapes::rectangle(at),
             vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, stroke, width),
         );
         n.name = name.map(str::to_string);
@@ -168,7 +168,7 @@ mod tests {
             let x = f64::from(i) * 2.5 + 0.5;
             let n = Node::path(
                 vector.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 1.0, 500.0)),
+                craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 1.0, 500.0)),
                 Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
             );
             vector.insert(Some(layer), usize::MAX, n).unwrap();
@@ -239,11 +239,7 @@ mod tests {
         use vectorcraft_doc::{Appearance, ImageBlob, ImageObject};
         let mut vector = Document::new(width, height);
         let layer = vector.layers[0].id;
-        let n = Node::path(
-            vector.alloc_id(),
-            vectorcraft_geom::shapes::rectangle(object),
-            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
-        );
+        let n = Node::path(vector.alloc_id(), craft_geom::shapes::rectangle(object), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
         vector.insert(Some(layer), usize::MAX, n).unwrap();
         let rect = vector.artboards[0].rect;
         let source = vectorcraft_render::Renderer::new().render_region(&vector, rect, 1.0, true);

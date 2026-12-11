@@ -1,9 +1,9 @@
 //! `shape.curvatureCircle`: the circle that touches a path at a point and bends as the path bends
 //! there, and the Curvature Circle tool that runs it.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::LiveShape;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;

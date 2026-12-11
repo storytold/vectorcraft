@@ -266,7 +266,10 @@ impl Parser<'_> {
             self.bump()?;
             return self.export_default(info, span).map(Some);
         }
-        let exportable = self.at_keyword(Keyword::Var) || self.at_keyword(Keyword::Function) || self.at_lexical_declaration().is_some();
+        let exportable = self.at_keyword(Keyword::Var)
+            || self.at_keyword(Keyword::Function)
+            || self.at_async_function()
+            || self.at_lexical_declaration().is_some();
         if !exportable {
             return Err(self.error_at_token(&self.tok, format!("expected a declaration after 'export' but found {}", describe(&self.tok))));
         }
@@ -287,7 +290,7 @@ impl Parser<'_> {
         if self.at_keyword(Keyword::Class) {
             return Err(self.error_at_token(&self.tok, "classes are not supported"));
         }
-        if self.at_keyword(Keyword::Function) {
+        if self.at_keyword(Keyword::Function) || self.at_async_function() {
             self.enter()?;
             let result = self.default_function();
             self.leave();
@@ -305,19 +308,22 @@ impl Parser<'_> {
         Ok(stmt)
     }
 
-    /// `function name(…) {…}` or `function (…) {…}` after `export default`: a declaration of
-    /// `name`, or of [`DEFAULT_BINDING`] for a function without one.
+    /// `function name(…) {…}` or `function (…) {…}` after `export default`, either one optionally
+    /// `async`: a declaration of `name`, or of [`DEFAULT_BINDING`] for a function without one.
     fn default_function(&mut self) -> Result<(StmtId, crate::ast::FunctionId, String)> {
+        let is_async = self.at_async();
+        let async_start = if is_async { Some(self.bump()?.span) } else { None };
         let keyword = self.expect_keyword(Keyword::Function)?;
-        let start = keyword.span;
-        let generator = self.es2015 && self.eat(Punct::Star)?;
+        let start = async_start.unwrap_or(keyword.span);
+        // Async generators (ECMAScript 2018) stay syntax errors, as in a plain declaration.
+        let generator = !is_async && self.es2015 && self.eat(Punct::Star)?;
         let name = if matches!(self.tok.kind, TokenKind::Ident(_)) {
             self.function_name()?
         } else {
             (Name { name: DEFAULT_BINDING.into(), span: start }, keyword)
         };
         let local = name.0.name.clone();
-        let fid = self.parse_function_rest(FunctionKind::Declaration, Some(name), start, generator)?;
+        let fid = self.parse_function_rest(FunctionKind::Declaration, Some(name), start, generator, is_async)?;
         let stmt = self.ast.push_stmt(Stmt::FunctionDecl(fid), self.span_from(start));
         Ok((stmt, fid, local))
     }
@@ -408,6 +414,36 @@ mod tests {
         let (result, mut realm) = run_namespace_modules("import * as a from './a.mjs'; out.push(a.ns.ns === a);", &files);
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(realm.run("out.join('|')"), Ok(crate::JsValue::String("true".into())));
+    }
+
+    #[test]
+    fn async_function_declarations_are_exported() {
+        let options = Options { es2015: true, es2017: true, ..Options::default() };
+        let cases = [
+            ("export async function f() {}", "f", "f"),
+            ("export default async function f() {}", "default", "f"),
+            ("export default async function () {}", "default", crate::ast::DEFAULT_BINDING),
+        ];
+        for (source, export, binding) in cases {
+            let (program, info) = match parse_module(source, &options) {
+                Ok(parsed) => parsed,
+                Err(error) => panic!("{source}: {error:?}"),
+            };
+            assert!(
+                matches!(info.exports.as_slice(), [crate::ExportEntry::Local { export_name, local, .. }] if export_name == export && local == binding),
+                "{source}: {:?}",
+                info.exports
+            );
+            let declared = program.body.iter().any(|&stmt| match program.ast.stmt(stmt) {
+                Some(crate::ast::Stmt::FunctionDecl(fid)) => program.ast.function(*fid).is_some_and(|f| f.is_async),
+                _ => false,
+            });
+            assert!(declared, "{source}: an async function declaration");
+        }
+        // A line break after `async` ends the declaration; the export is then an expression.
+        assert!(parse_module("export async\nfunction f() {}", &options).is_err());
+        // Without ES2017, `async` is an identifier and cannot start an exported declaration.
+        assert!(parse_module("export async function f() {}", &Options { es2015: true, ..Options::default() }).is_err());
     }
 
     #[test]

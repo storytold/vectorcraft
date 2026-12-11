@@ -40,10 +40,11 @@ pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         transform::object_fields(app, ui, groups);
         Row::new().show(ui, |ui, _| {
             transform::rotate_field(app, ui, &[]);
-            // The icons are named for their mirror line: `flip-vertical-2` draws a vertical line, the
-            // left-right flip, which the Properties panel calls Flip Along Horizontal Axis (#1910).
-            IconButton::command(IconId::new("flip-vertical-2"), "ui.transform.flipHorizontal").label(tl!("Flip Along Horizontal Axis")).show(ui);
-            IconButton::command(IconId::new("flip-horizontal-2"), "ui.transform.flipVertical").label(tl!("Flip Along Vertical Axis")).show(ui);
+            // The left-right flip is the one the Properties panel calls Flip Along Horizontal Axis (#1910);
+            // its icon follows the selection's turned box ([`transform::flip_icons`]).
+            let [horizontal, vertical] = transform::flip_icons(app);
+            IconButton::command(horizontal, "ui.transform.flipHorizontal").label(tl!("Flip Along Horizontal Axis")).show(ui);
+            IconButton::command(vertical, "ui.transform.flipVertical").label(tl!("Flip Along Vertical Axis")).show(ui);
             more_options(app, ui);
         });
         if let Some(n) = first_selected(app)
@@ -105,20 +106,22 @@ pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         Row::new().show(ui, |ui, _| panels::corners_link(app, ui));
         return;
     }
-    // The corners differ in kind: no entry is the value.
+    // The corners differ in kind: no entry is the value. The select is one number cell wide, as
+    // the Corner Radius field under it is.
     let kind = picked.kind.map_or(Mixed::Mixed, Mixed::Same);
     let entries = panels::corner_entries();
     let chosen = Field::new(tl!("Corner"))
-        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(kind), &entries).show(ui).events.committed().copied())
+        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(kind), &entries).number_cell().show(ui).events.committed().copied())
         .inner;
     if let Some(Some(kind)) = chosen {
         panels::set_picked_corners(app, &picked, json!({"kind": kind}));
     }
     let lengths = crate::canvas::general_lengths(app);
+    let target = panels::corner_target(app, &picked.corners);
     let mut edit = None;
     Field::new(tl!("Corner Radius")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            edit = Some(NumberField::length(tl!("Corner Radius"), Bind::given(picked.radius), lengths).show(ui).edit);
+            edit = Some(NumberField::length(tl!("Corner Radius"), Bind::given(picked.radius), lengths).edit_target(target).show(ui).edit);
             panels::corners_link(app, ui);
         });
     });

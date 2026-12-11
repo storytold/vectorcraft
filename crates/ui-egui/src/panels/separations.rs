@@ -20,7 +20,7 @@ use craft::ui::contract::{
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize, ToggleCell};
-use craft::ui::menu::PanelRow;
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::Notice;
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
@@ -132,7 +132,7 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(want) = check(ui, tl!("Overprint Preview (separations)"), on, app.session.active().is_some()) {
         act(app, "view.separationsPreview", json!({"on": want}));
     }
-    let Some(doc) = app.session.active().map(|d| d.doc.clone()) else {
+    let Some((document, doc)) = app.session.active().map(|d| (d.uid, d.doc.clone())) else {
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
     };
@@ -151,7 +151,7 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     ];
     // Disabled while the preview is off: the eyes then take no press and the rows read dim.
     let out = List::new(tl!("Plates"))
-        .id_salt("plates")
+        .id(ui.scope_id().with(("plates", document)))
         .select(SelectMode::None)
         .sizing(Sizing::Content)
         .natural_height(true)
@@ -163,13 +163,23 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
                 if *key == 0 { tl!("Show all plates") } else { tl!("Show/hide plate (Alt-click: only this plate; Alt-click again: all plates)") };
             let mut list_row = ListRow::new(row.shown.clone()).toggle(ToggleCell::eye(EYE, row.visible).tooltip(tooltip));
             if let Some(ink) = row.chip {
-                list_row = list_row.thumb(ThumbSize::Small, move |painter, rect| {
+                list_row = list_row.row_menu().thumb(ThumbSize::Small, move |painter, rect| {
                     painter.painter.rect_filled(rect, 2.0, ink);
                 });
             }
             list_row.cells(item.cells()).state(item.row.clone())
         });
+    let target_id = out.response.id.with("ink-menu-target");
     for event in out.events {
+        if let CollectionEvent::ContextMenu(request) = &event {
+            let ink = request.key.checked_sub(1).and_then(|i| plates.get(i));
+            ui.ctx().data_mut(|data| {
+                data.remove::<String>(target_id);
+                if let Some(ink) = ink {
+                    data.insert_temp(target_id, ink.name.clone());
+                }
+            });
+        }
         // A flip lands once: a click's set, or a sweep's commit at the release. It carries the Alt held at the press.
         let CollectionEvent::Toggle(EditEvent::Set { after: edit, .. } | EditEvent::Commit { after: edit, .. }) = event else { continue };
         let p = match edit.key.checked_sub(1).and_then(|n| plates.get(n)) {
@@ -177,6 +187,26 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             None => json!({"plates": plates.iter().map(|p| p.name.clone()).collect::<Vec<_>>()}),
         };
         act(app, "view.separationsPreview", p);
+    }
+    let name = ui.ctx().data(|data| data.get_temp::<String>(target_id));
+    if on && let Some(plate) = name.as_ref().and_then(|name| plates.iter().find(|p| &p.name == name)) {
+        let menu = Menu::context(tl!("Plates"), &out.response).show(ui, |ui, _| {
+            let toggle = if visible(&plate.name) { tl!("Hide Plate") } else { tl!("Show Plate") };
+            if MenuItem::new(toggle).show(ui).ran {
+                act(app, "view.separationsPreview", eye_click(&plate.name, false));
+            }
+            if MenuItem::new(tl!("Show Only This Plate")).show(ui).ran {
+                act(app, "view.separationsPreview", json!({"only": plate.name}));
+            }
+            if MenuItem::new(tl!("Show All Plates")).show(ui).ran {
+                act(app, SHOW_ALL_PLATES, json!({}));
+            }
+        });
+        if menu.output.closed.is_some() {
+            ui.ctx().data_mut(|data| data.remove::<String>(target_id));
+        }
+    } else {
+        ui.ctx().data_mut(|data| data.remove::<String>(target_id));
     }
 }
 
@@ -210,7 +240,7 @@ fn settings_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
             act(app, "edit.colorSettings", json!({ key: n }));
         }
     }
-    let intents = Intent::ALL.iter().enumerate().map(|(i, x)| (i, x.label().to_string())).collect();
+    let intents = Intent::ALL.iter().enumerate().map(|(i, x)| (i, intent_label(*x).to_string())).collect();
     let current = Intent::ALL.iter().position(|i| i.id() == st.intent.id()).unwrap_or_default();
     if let Some(i) = pick(ui, tl!("Intent:"), true, true, current, intents)
         && let Some(intent) = Intent::ALL.get(i)
@@ -382,6 +412,16 @@ fn policy_label(p: Policy) -> &'static str {
     }
 }
 
+/// The name of rendering intent `i` in the UI language.
+pub(crate) fn intent_label(i: Intent) -> &'static str {
+    match i {
+        Intent::Perceptual => tl!("Perceptual"),
+        Intent::RelativeColorimetric => tl!("Relative Colorimetric"),
+        Intent::Saturation => tl!("Saturation"),
+        Intent::AbsoluteColorimetric => tl!("Absolute Colorimetric"),
+    }
+}
+
 /// The status bar's line after Gamut Check finds `n` colors outside the CMYK gamut.
 pub(crate) fn gamut_check_status(n: usize) -> String {
     if n == 0 {
@@ -463,6 +503,89 @@ mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
+
+    #[test]
+    fn plate_menu_keyboard_focus_and_actions() {
+        use egui::{Key, Modifiers};
+
+        if !crate::testing::in_own_process("panels::separations::tests::plate_menu_keyboard_focus_and_actions") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("view.separationsPreview", json!({"on": true})).unwrap();
+        let mut panel = Panel::new(app, plates_section);
+        panel.focus("Black");
+        assert!(panel.focused("Black"));
+        panel.key(Key::F10, Modifiers::SHIFT);
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused("Hide Plate"));
+        for item in ["Hide Plate", "Show Only This Plate", "Show All Plates"] {
+            assert!(panel.menu_item_enabled(item));
+        }
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        panel.frame();
+        assert!(!panel.shows("Hide Plate"));
+        assert!(panel.focused("Black"));
+        panel.key(Key::F10, Modifiers::SHIFT);
+        panel.frame();
+        panel.frame();
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        assert!(panel.focused("Show Only This Plate"));
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(proof::view().separations.unwrap(), ["Black"]);
+    }
+
+    #[test]
+    fn plate_menu_targets_the_clicked_process_or_spot_ink() {
+        // Plate visibility belongs to the process-wide proof view.
+        if !crate::testing::in_own_process("panels::separations::tests::plate_menu_targets_the_clicked_process_or_spot_ink") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("swatch.new", json!({"name": "Menu Test Ink", "color": {"c": 0, "m": 60, "y": 100, "k": 0}, "spot": true})).unwrap();
+        app.run("view.separationsPreview", json!({"on": true})).unwrap();
+        let visible = || proof::view().separations.unwrap();
+        let all = visible();
+        let mut panel = Panel::new(app, plates_section);
+        panel.secondary_click("Magenta");
+        panel.click_menu_item("Hide Plate");
+        assert_eq!(visible(), all.iter().filter(|n| n.as_str() != "Magenta").cloned().collect::<Vec<_>>());
+        panel.secondary_click("Magenta");
+        panel.click_menu_item("Show Plate");
+        assert!(visible().iter().any(|n| n == "Magenta"));
+        for _ in 0..2 {
+            panel.secondary_click("Menu Test Ink (spot)");
+            panel.click_menu_item("Show Only This Plate");
+            assert_eq!(visible(), ["Menu Test Ink"]);
+        }
+        panel.secondary_click("Menu Test Ink (spot)");
+        panel.click_menu_item("Show All Plates");
+        assert_eq!(visible(), all);
+    }
+
+    /// The Intent menu shows the working intent's name in the interface language.
+    #[test]
+    fn intent_menu_names_the_intent_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        // The interface language is process-wide.
+        if !crate::testing::in_own_process("panels::separations::tests::intent_menu_names_the_intent_in_the_interface_language") {
+            return;
+        }
+        let intent = cms::working_settings().intent;
+        crate::i18n::set_current(crate::i18n::Lang::from_code("cs").expect("cs registered"));
+        let shown = intent_label(intent);
+        assert_ne!(shown, intent.label(), "the catalog names the intent");
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let panel = Panel::new(app, settings_rows);
+        let (czech, english) = (panel.shows_value(shown), panel.shows_value(intent.label()));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert!(czech && !english, "the menu shows {shown:?}");
+    }
 
     #[test]
     fn load_profile_only_offers_a_picker_that_returns_a_path() {

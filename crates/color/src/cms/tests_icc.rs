@@ -395,5 +395,5 @@ fn cmyk_to_cmyk_compensates_the_black_point() {
     assert_ne!(convert(true), convert(false));
     // White is untouched.
     let white = generic.to_same_model_of(&device, &[0.0; 4], rel, true).unwrap();
-    assert!(white.iter().all(|v| *v < 0.01), "{white:?}");
+    assert!(white.len() == 4 && white.iter().all(|v| *v < 0.01), "{white:?}");
 }

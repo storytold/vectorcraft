@@ -18,12 +18,12 @@ use craft::ui::primitives::{LoadedPicture, Priority, Revision, ThumbPaint, Thumb
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::StyleCx;
+use craft_geom::Rect as DRect;
 use egui::{Color32, Rect, Shape, Ui, pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::LAYER_COLORS;
-use vectorcraft_geom::Rect as DRect;
 
 use crate::{CanvasCache, VectorcraftApp};
 
@@ -173,8 +173,8 @@ impl ThumbSource<NavKey> for NavThumbs {
         ThumbRender::Later(Box::new(move |_cancel| {
             let options = image_options(key);
             let renderer = if key.solid_dashes { &SOLID_RENDERER } else { &NAV_RENDERER };
-            let image = renderer.with(|r| r.borrow_mut().render_region_with(&doc, region, scale, &options));
-            Ok(LoadedPicture::Image(crate::canvas::color_image(&image)))
+            let image = renderer.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options));
+            Ok(LoadedPicture::Image(crate::canvas::color_image_owned(image)))
         }))
     }
 }
@@ -293,6 +293,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 mod tests {
     use super::*;
 
+    /// The navigator's picture, with and without solid dashes, holds the pixels it was rendered into.
+    #[test]
+    fn the_navigator_picture_is_handed_to_its_image_without_a_copy() {
+        let doc = Arc::new(vectorcraft_doc::Document::new(200.0, 100.0));
+        let source = NavThumbs::new(&doc, 1, DRect::new(-10.0, -10.0, 210.0, 110.0));
+        for solid_dashes in [false, true] {
+            let key = NavKey { uid: 1, artboard_only: false, solid_dashes };
+            let ThumbRender::Later(job) = source.render(&key, &ThumbRequest::for_cell(60.0, 1.0)) else { panic!("the picture is made on a lane") };
+            crate::canvas::clear_handed_over();
+            let Ok(LoadedPicture::Image(image)) = job(&craft::host::queue::Cancel::new()) else { panic!("the job draws the document") };
+            crate::canvas::assert_handed_over(&image, if solid_dashes { "with solid dashes" } else { "with dashes" });
+        }
+    }
+
     #[test]
     fn navigator_reports_a_malformed_zoom_entry() {
         assert_malformed_zoom_entry_reported(show);
@@ -312,7 +326,9 @@ mod tests {
         app.run("view.setZoom", json!({"zoom": 100})).unwrap();
         let mut panel = crate::tests::panel_harness::Panel::new(app, draw);
         panel.app().ui.status.clear();
-        panel.type_into("Zoom", "80..2");
+        let decimal = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Latin).number_ungrouped(0.2, 1);
+        let mark = decimal.strip_prefix('0').unwrap().strip_suffix('2').unwrap();
+        panel.type_into("Zoom", &format!("80{mark}{mark}2"));
         {
             let app = panel.app();
             assert!((app.view().unwrap().zoom - 0.8).abs() < 1e-9, "applies the valid prefix");
@@ -440,12 +456,11 @@ mod tests {
         use vectorcraft_doc::{Appearance, Document, Node};
         let line = |dash: bool| {
             let mut d = Document::new(100.0, 100.0);
-            let mut bp = vectorcraft_geom::BezPath::new();
+            let mut bp = craft_geom::BezPath::new();
             bp.move_to((10.0, 50.0));
             bp.line_to((90.0, 50.0));
             let id = d.alloc_id();
-            let mut n =
-                Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
+            let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
             n.appearance.stroke_mut().unwrap().dash = dash.then(|| vectorcraft_doc::Dash { pattern: vec![8.0, 8.0], ..Default::default() });
             let l = d.layers[0].id;
             d.insert(Some(l), 0, n).unwrap();
@@ -495,14 +510,14 @@ mod tests {
         d.artboards.push(second);
         let l = d.layers[0].id;
         for (x0, y0, x1, y1) in [(110.0, 20.0, 140.0, 80.0), (20.0, 80.0, 60.0, 130.0)] {
-            let mut bp = vectorcraft_geom::BezPath::new();
+            let mut bp = craft_geom::BezPath::new();
             bp.move_to((x0, y0));
             bp.line_to((x1, y0));
             bp.line_to((x1, y1));
             bp.line_to((x0, y1));
             bp.close_path();
             let id = d.alloc_id();
-            let n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             d.insert(Some(l), 0, n).unwrap();
         }
         let alpha = |artboard_only: bool, x: u32, y: u32| {

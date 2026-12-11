@@ -155,6 +155,7 @@ fn fitted_dashes_on_curves_and_degenerate_paths_stay_finite() {
                 s.profile = profile.clone();
             });
             let o = line_outline(&mixed, &st, 4.0, 0.01);
+            assert!(!o.elements().is_empty(), "{pat:?}: the curve's dashes are drawn");
             assert!(o.elements().iter().filter_map(|e| e.end_point()).all(|p| p.x.is_finite() && p.y.is_finite()), "{pat:?}");
         }
     }

@@ -1,5 +1,6 @@
 mod adjust;
 mod aisave;
+mod altmenubar;
 mod automation;
 pub(super) mod background;
 mod clipboard;
@@ -9,6 +10,7 @@ mod dialog_layout;
 mod distortkeys;
 mod document_drag;
 mod drag_commands;
+mod escape_deselects;
 pub(super) mod folder;
 mod font_menu;
 mod fonts;
@@ -23,16 +25,20 @@ mod numfields;
 mod overprint;
 mod paintchips;
 pub(crate) mod panel_harness;
+mod panel_scroll;
 mod pastechords;
 mod pathtype;
 mod pdfoutput;
 pub(super) mod picks;
 mod place;
+mod plugin_overlays;
 mod plugin_runs;
 mod plugins;
+mod preview_canvas;
 mod printps;
 mod printtiling;
 mod quickpenbar;
+mod quickpenwheel;
 mod recolor;
 mod recovery;
 pub(super) mod removeanchors;
@@ -44,6 +50,8 @@ mod saveext;
 mod screenmode;
 mod script_check;
 mod script_dialogs;
+mod script_palettes;
+mod script_print;
 mod script_run;
 mod script_window;
 mod scripts_menu;
@@ -57,6 +65,7 @@ pub(super) mod synthetic;
 pub(super) mod sysclip;
 mod sysclip_emf;
 mod sysclip_guides;
+mod tab_focus_keys;
 mod tab_reorder;
 pub(crate) mod taskbar;
 mod toolescape;
@@ -66,3 +75,10 @@ mod trace_runs;
 /// test also installs, or that check how plug-ins sharing a name are told apart, hold this lock
 /// while their plug-ins are installed, so each sees only its own plug-ins under that name.
 pub(super) static SHARED_PLUGIN_NAMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Formats a decimal fixture with the system region used by the UI.
+pub(crate) fn regional_text(text: &str) -> String {
+    let decimal = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Latin).number_ungrouped(0.1, 1);
+    let mark = decimal.strip_prefix('0').unwrap().strip_suffix('1').unwrap();
+    text.replace('.', mark)
+}

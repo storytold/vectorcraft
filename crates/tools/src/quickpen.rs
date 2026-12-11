@@ -39,9 +39,9 @@ mod edit;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
+use craft_geom::{Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, MAX_COORD, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
 
 use crate::draw2::FEEDBACK;
 use crate::guides::{DrawSnap, Leave, SnapSettings};

@@ -34,6 +34,7 @@
 //! - `ai_graph`: the records of a live graph those two write around its group.
 //! - `gradient_key`: the key those two find gradient definitions by.
 //! - [`dcs`]: DCS files, an EPS file with one program per printing plate, read for placing.
+#![doc(test(attr(deny(unsafe_code))))]
 
 mod ai_editing;
 mod ai_graph;
@@ -59,8 +60,8 @@ pub use import::{
 pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
 pub use print::{PrintFonts, PrintJob, PrintPage, print};
 
+use craft_geom::{Point, Rect};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Point, Rect};
 
 #[cfg(any(test, feature = "work-count"))]
 std::thread_local! {

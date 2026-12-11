@@ -8,7 +8,7 @@
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::Node;
-use vectorcraft_render::effects::addons::halftone::{DotShape, Halftone, art_outline, dot_nodes};
+use vectorcraft_render::effects::addons::halftone::{DotShape, Halftone, art_outline, dot_nodes, style};
 
 use super::edit::selected_roots;
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, color_value, has_selection, number_or, switch_or, text_param};
@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Vector Halftone…",
         ["Object"],
         None,
-        "{shape?: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\" (circle), frequency?: lines per inch 1–300 (20), angle?: deg clockwise (45; 0: level rows of dots; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode?: \"mono\"|\"cmyk\" (mono), color?: mono dot colour (\"#000000\"; #rrggbbaa and #rgba are refused), invert?: bool (dots for light tones), clip?: true (clip the dots to the art's outline), keepOriginal?: false} the selection as vector halftone dots sized by its tone, a group of one path per screen (CMYK screens multiply), as one undo step → {id, dots, warning? (an image in the art couldn't be decoded, as object.rasterize says)}",
+        "{shape?: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; at full tone every shape but line is the cell's square), style?: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; sets shape and angle unless they are given: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°), frequency?: lines per inch 1–300 (20), angle?: deg clockwise (45; 0: level rows of dots; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode?: \"mono\"|\"cmyk\" (mono), color?: mono dot colour (\"#000000\"; #rrggbbaa and #rgba are refused), invert?: bool (dots for light tones), clip?: true (clip the dots to the art's outline), keepOriginal?: false} the selection as vector halftone dots sized by its tone, a group of one path per screen (CMYK screens multiply), as one undo step → {id, dots, warning? (an image in the art couldn't be decoded, as object.rasterize says)}",
         has_selection,
         halftone
     )]
@@ -27,15 +27,24 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.vectorHalftone";
+    let styled = match p.get("style") {
+        Some(v) => {
+            let v = v.as_str().ok_or_else(|| bad(C, "style must be a string"))?;
+            style(v).ok_or_else(|| bad(C, format!("unknown style `{v}` (custom|grid|gridAngle|gridDots|gridDotsAngle)")))?
+        }
+        None => None,
+    };
     let shape = match text_param(p, "shape", C)? {
-        Some(v) => DotShape::parse(v).ok_or_else(|| bad(C, format!("unknown shape `{v}` (circle|ellipse|square|diamond|line)")))?,
-        None => DotShape::Circle,
+        Some(v) => {
+            DotShape::parse(v).ok_or_else(|| bad(C, format!("unknown shape `{v}` (circle|ellipse|square|diamond|line|euclidean|elliptical)")))?
+        }
+        None => styled.map_or(DotShape::Circle, |s| s.0),
     };
     let frequency = number_or(p, "frequency", 20.0, C)?;
     if !(1.0..=300.0).contains(&frequency) {
         return Err(bad(C, "frequency must be between 1 and 300 lines per inch"));
     }
-    let angle = number_or(p, "angle", 45.0, C)?;
+    let angle = number_or(p, "angle", styled.map_or(45.0, |s| s.1), C)?;
     if !angle.is_finite() {
         return Err(bad(C, "invalid angle"));
     }

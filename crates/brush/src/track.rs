@@ -5,7 +5,7 @@
 //! art bends smoothly; along a line of the path it stays on the line. At real corners the tangent
 //! stays discontinuous, so art folds there.
 
-use vectorcraft_geom::{BezPath, PathEl, Point, Vec2};
+use craft_geom::{BezPath, PathEl, Point, Vec2};
 
 /// Turn angle (degrees) above which a vertex is a corner.
 pub const CORNER_DEG: f64 = 30.0;
@@ -361,7 +361,7 @@ pub fn tracks(bp: &BezPath, tol: f64) -> Vec<Track> {
     let mut els = vec![];
     // When the element being flattened is a curve, the tolerance `flatten` uses for it: `flatten`
     // pulls each element before it reports that element's lines, and raises the tolerance of a
-    // long curve as `vectorcraft_geom::flatten` describes.
+    // long curve as `craft_geom::flatten` describes.
     let in_curve = std::cell::Cell::new(None);
     let (last, start) = (std::cell::Cell::new(Point::ZERO), std::cell::Cell::new(Point::ZERO));
     let source = bp.iter().inspect(|el| {
@@ -377,11 +377,11 @@ pub fn tracks(bp: &BezPath, tol: f64) -> Vec<Track> {
             PathEl::ClosePath => (None, start.get()),
         };
         last.set(to);
-        let per = vectorcraft_geom::MAX_FLATTEN_PER_CURVE * vectorcraft_geom::MAX_FLATTEN_PER_CURVE;
+        let per = craft_geom::MAX_FLATTEN_PER_CURVE * craft_geom::MAX_FLATTEN_PER_CURVE;
         in_curve.set(curve.map(|length| if length.is_finite() { tol.max(length / per) } else { f64::INFINITY }));
     });
     // Guarded: kurbo works out every subdivision of a curve even when the callback drops them.
-    vectorcraft_geom::flatten(source, tol, |el| {
+    craft_geom::flatten(source, tol, |el| {
         if els.len() < MAX_FLATTENED {
             els.push((el, in_curve.get()));
         }

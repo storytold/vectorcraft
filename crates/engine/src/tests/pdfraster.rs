@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, Node, NodeKind, Symbol, TextObject};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_render::{Rendered, Renderer};
 
 use crate::*;
@@ -102,6 +102,27 @@ fn assert_written(what: &str, d: &Document) {
     }
     let without = mean_diff(&canvas, &render(&plain));
     assert!(diff < 0.02 && diff < without / 4.0, "{what}: read back {:.2}% off ({:.2}% without the effects)", diff * 100.0, without * 100.0);
+}
+
+#[test]
+fn raster_pass_keeps_layers_and_a_previously_generated_image() {
+    use crate::cmd::rasterfx::effect_image;
+
+    let mut d = Document::new(200.0, 200.0);
+    let art = rect(&mut d, Rect::new(40.0, 40.0, 80.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
+    let original_layer = Arc::clone(&d.layers[0]);
+    let first = effect_image(&mut d, &art, None, 1.0).unwrap();
+    let second = effect_image(&mut d, &first, None, 1.0).unwrap();
+
+    assert_eq!(d.layers.len(), 1);
+    assert!(Arc::ptr_eq(&d.layers[0], &original_layer));
+    assert_eq!(d.images.len(), 2);
+
+    add(&mut d, second);
+    let rendered = render(&d);
+    let at = (60 * rendered.width as usize + 60) * 4;
+    let pixel = &rendered.pixels[at..at + 4];
+    assert!(pixel[0] > 240 && pixel[1] < 15 && pixel[2] < 15, "the second pass still reads the first pass's image: {pixel:?}");
 }
 
 #[test]

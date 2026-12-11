@@ -1,17 +1,17 @@
 //! Pathfinder panel (`object.pathfinder.*`) and Object → Path commands backed by
-//! `vectorcraft-pathops`: Offset Path, Outline Stroke, Simplify, Add Anchor Points, Split Into Grid,
+//! `craft-pathops`: Offset Path, Outline Stroke, Simplify, Add Anchor Points, Split Into Grid,
 //! Clean Up and Divide Objects Below.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData, SubPath};
+use craft_pathops as po;
+use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{AnchorRef, Appearance, Document, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
-use vectorcraft_geom::{FillRule, PathData, SubPath};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{BoolOp, PathfinderOp};
 
 use super::edit::{selected_roots, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front). When open paths are among them, the command stops with an error and leaves the art unchanged if the paths are too many or too complex to map. This happens when the paths it maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {ids}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Divide)
         ),
@@ -459,7 +459,7 @@ fn clipped(path: PathData, rule: FillRule, clip: &Clip, lines: bool, precision: 
         // line crosses between two samples, can be missed.
         let step = (within.width().min(within.height()) / 16.0).max(precision);
         let outline = clip.path.to_bezpath();
-        let outside = |q| !vectorcraft_geom::hit::fill_contains(&outline, clip.rule, q);
+        let outside = |q| !craft_geom::hit::fill_contains(&outline, clip.rule, q);
         match super::draw2::erase_outline(&open, step, &outside) {
             Some(pieces) => subs.extend(pieces.into_iter().flat_map(|p| p.subpaths)),
             None => subs.extend(open.subpaths),
@@ -823,7 +823,8 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         if shapes.iter().any(|s| s.path.subpaths.iter().any(|sp| sp.anchors.iter().any(|a| !(a.p.x.is_finite() && a.p.y.is_finite())))) {
             return Err(EngineError::Other("paths contain invalid coordinates".into()));
         }
-        let mut results = po::pathfinder_with(op, &shapes, options.precision);
+        let mut results = po::try_pathfinder_with(op, &shapes, options.precision)
+            .map_err(|e| EngineError::Other(format!("{label}: {e} to cut with the open paths; select fewer paths")))?;
         if options.remove_unpainted && matches!(op, PathfinderOp::Divide | PathfinderOp::Outline) {
             // Pathfinder Options › Divide and Outline Will Remove Unpainted Artwork: the pieces
             // of objects with no fill (or only hidden ones) go.
@@ -1562,6 +1563,12 @@ pub fn auto_simplify_level(s: &Session) -> Result<f64> {
 fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.path.simplify";
     let (auto, given_level, given_tolerance) = (switch_or(p, "auto", false, C)?, number_given(p, "level", C)?, length_given(p, "tolerance", C)?);
+    if given_tolerance.is_some_and(|t| t < 0.0) {
+        return Err(bad(C, "`tolerance` must be 0 or more"));
+    }
+    if given_level.is_some_and(|l| !(0.0..=100.0).contains(&l)) {
+        return Err(bad(C, "`level` must be from 0 to 100"));
+    }
     let corner_angle = number_given(p, "cornerAngle", C)?.unwrap_or(30.0).clamp(0.0, 180.0);
     let (straight_lines, whole) = (switch_or(p, "straightLines", false, C)?, switch_or(p, "wholePaths", false, C)?);
     // With auto, the slider's level is Auto-Simplify's for the selection's size; otherwise it is the level given.
@@ -1674,7 +1681,7 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let (row_gutter, height) = grid_axis(p, rows, ["height", "rowGutter", "totalHeight"], b.height());
     let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width());
     let (rows, cols) = (rows as usize, cols as usize);
-    let cells = po::split_into_grid(vectorcraft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
+    let cells = po::split_into_grid(craft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
     if cells.is_empty() {
         return Err(too_small());
     }

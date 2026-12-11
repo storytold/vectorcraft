@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use image::{DynamicImage, ImageBuffer, Luma, LumaA, Rgb};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind};
-use vectorcraft_geom::Affine;
 
 use super::{Background, Match, REMOVE_BACKGROUND as C, Settings, level, levels};
 use crate::Session;

@@ -16,7 +16,7 @@ const DASHES: std::ops::RangeInclusive<f64> = 0.01..=1e6;
 const GAPS: std::ops::RangeInclusive<f64> = 0.0..=1e6;
 
 /// How the dialog's values reach the command.
-pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: false };
 
 /// The command's parameters from the dialog's fields.
 pub(crate) fn params(fields: &DialogFields) -> Value {

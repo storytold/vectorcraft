@@ -79,11 +79,12 @@ Read on 2026-11-24; re-read anything that may have moved before `nightly-signer`
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
 | `platforms` | three rows | Learning Machines stable identities (Windows Authenticode publisher subject, Linux OpenPGP fingerprint, Apple Developer ID team `DJ6XS33FX8`) |
 | `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135806`), 9 jobs | Workflow list API; jobs that succeeded on recent main push runs |
-| `candidate_policy.sonar` | `storytold` / `storytold_vectorcraft`, app `12526` | `sonar-project.properties`; the SonarCloud check on main commits |
+| `candidate_policy.sonar` | `storytold` / `storytold_vectorcraft`, app `12526` | `sonar-project.properties`; the SonarCloud check on the nightly's commit |
 
-The signer reads the policy from `nightly-signer`, so a candidate whose CI ran six test shards
-(`test 1/6` to `test 6/6`) is admitted only after `nightly-signer` advances to a main commit with
-this policy. Candidates whose CI ran five shards should be signed before that advance.
+The signer reads the policy from `nightly-signer`, so a candidate whose CI built the tests once
+(`build`, `lint` and `test 1/5` to `test 5/5`) is admitted only after `nightly-signer` advances to
+a main commit with this policy. Candidates whose CI ran six shards (`cache warm` and `test 1/6` to
+`test 6/6`) should be signed before that advance.
 
 ## Ownership and interface
 
@@ -96,9 +97,12 @@ this policy. Candidates whose CI ran five shards should be signed before that ad
   from stable, cancellation is off and `queue: max` must be hosted-qualified. The caller itself passes no
   credentials; only the shared callee's sign jobs bind the `release` environment, which must admit
   `nightly-signer` alongside `release` before the first dispatch.
-- `.github/workflows/nightly-dispatch.yml`: transport only, never authorization. It is literally
-  off (`false &&`) and forwards only a first-attempt scheduled producer to `nightly-sign.yml` on
-  `nightly-signer`. No schedule is registered until activation is reviewed.
+- `.github/workflows/nightly-dispatch.yml`: transport only, never authorization. It forwards only
+  a first-attempt scheduled producer to `nightly-sign.yml` on `nightly-signer`, after the
+  SonarCloud check on the producer's commit has completed.
+- `.github/workflows/sonarcloud.yml`: analyzes main only at the commit a nightly builds. It starts
+  when the producer starts and fails when main has moved past the producer's commit. Pull requests
+  are analyzed on every push as before.
 - Shared reusable entrypoints are `nightly-unsigned.yml` and `nightly-release.yml` in
   `storytold/craft-common-actions`. Both must resolve to a **real reviewed public immutable
   commit**; the defining workflow SHA and tooling input must match.
@@ -116,8 +120,9 @@ this policy. Candidates whose CI ran five shards should be signed before that ad
 - A trust-closure scan reads every workflow: nothing binds an `environment`, only `nightly-sign.yml`
   calls `nightly-release.yml` (at a full SHA), and the only caller of the shared stable `release.yml`
   is `release.yml`.
-- `nightly-dispatch.yml` keeps a literal-off guard, a `workflow_run`-only trigger and a
-  `refs/heads/nightly-signer` request.
+- `nightly-dispatch.yml` keeps its exact context guard, a `workflow_run`-only trigger and a
+  `refs/heads/nightly-signer` request, and sends that request only after the SonarCloud check on
+  the producer's commit has completed.
 
 ## The app side of a Nightly build
 

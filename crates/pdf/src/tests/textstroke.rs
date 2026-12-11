@@ -1,9 +1,9 @@
 //! Strokes on type keep every stroke option in PDF: the characters' cap, join, miter limit and
 //! dash array, and the alignment of the object's own strokes.
 
+use craft_geom::Point;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Dash, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, TextObject};
-use vectorcraft_geom::Point;
 
 use crate::*;
 
@@ -554,6 +554,25 @@ fn a_glyph_stroked_again_where_it_was_drawn_stays_one_type_object() {
         let content = format!("BT /F1 48 Tf {show} 1 Tr 1 0 0 1 20 80 Tm (A) Tj 0 Tr ET").replace("Tf ", "Tf 1 0 0 1 20 80 Tm ");
         assert_eq!(type_runs(&content), [vec![("A".to_string(), fill, true)]], "{content}");
     }
+}
+
+/// The last glyph of a run stroked again where it was drawn, in another stroke color, splits off
+/// into its own run with that stroke; the glyphs before it keep theirs.
+#[test]
+fn the_last_glyph_stroked_again_in_another_color_splits_off_with_that_stroke() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    // Helvetica's A is 667 units wide, so in 48-point type B stands at 20 + 32.016.
+    let content = "0 0 0 RG 1 1 0.8 rg 3 w BT /F1 48 Tf 1 0 0 1 20 80 Tm 2 Tr (AB) Tj 1 0 0 RG 1 Tr 1 0 0 1 52.016 80 Tm (B) Tj 0 Tr ET";
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let d = import(&pdf(&[PdfPage { resources: resources.into(), ..PdfPage::new(300.0, 200.0, content) }], None)).unwrap();
+    let mut types = vec![];
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            types.push(t.runs.iter().map(|r| (r.text.clone(), !r.style.fill.is_none(), r.style.stroke.color())).collect::<Vec<_>>());
+        }
+    });
+    let want = [vec![("A".to_string(), true, Some(Color::BLACK)), ("B".to_string(), true, Some(Color::rgb(1.0, 0.0, 0.0)))]];
+    assert_eq!(types, want);
 }
 
 /// A stroke pass longer than the importer holds at once ([`MAX_HELD`] strokes) goes over its own

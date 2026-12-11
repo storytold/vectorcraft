@@ -2,11 +2,11 @@
 //! applies to the selection.
 
 use craft::menu::Node;
+use craft_geom::Point;
 use egui::{Event, PointerButton, Pos2, Rect, vec2};
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::{VectorcraftApp, canvas, menus};
 
@@ -18,6 +18,31 @@ fn app() -> VectorcraftApp {
 
 fn rect(app: &mut VectorcraftApp, x: f64, y: f64) -> NodeId {
     NodeId(app.run("shape.rectangle", json!({"x": x, "y": y, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap())
+}
+
+#[test]
+fn a_selected_graph_offers_data() {
+    let mut app = crate::testing::windowed(app());
+    let data_entry = |app: &VectorcraftApp| menus::context_entries(app).into_iter().find(|entry| entry.label == "Data…");
+    let ordinary = rect(&mut app, 0.0, 0.0);
+    app.run("select.set", json!({"ids": [ordinary.0]})).unwrap();
+    assert!(data_entry(&app).is_none());
+
+    let graph = app.run("graph.create", json!({"type": "column", "x": 20, "y": 20, "width": 200, "height": 120, "csv": ",a,b\nQ1,1,2"})).unwrap();
+    let graph = NodeId(graph["id"].as_u64().unwrap());
+    let child = app.session.active().unwrap().doc.node(graph).unwrap().children().unwrap()[0].id;
+    for selected in [graph, child] {
+        app.run("select.set", json!({"ids": [selected.0]})).unwrap();
+        let entry = data_entry(&app).expect("a graph or its member has a Data action");
+        assert!(entry.enabled);
+        assert_eq!(entry.command.as_deref(), Some("graph.setData"));
+    }
+    let entry = data_entry(&app).unwrap();
+    menus::invoke(&mut app, entry.command.as_deref().unwrap(), entry.params);
+    assert!(app.dialogs().unwrap().with(|host| host.is_open::<crate::dialogs::graph_data::GraphDataDialog>()));
+
+    app.run("select.none", json!({})).unwrap();
+    assert!(data_entry(&app).is_none());
 }
 
 /// One headless frame of the canvas on an 800 × 600 window.
@@ -224,7 +249,7 @@ fn shift_f10_with_the_artboard_tool_keeps_the_selected_artboard() {
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
     }
-    let boards: Vec<vectorcraft_geom::Rect> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let boards: Vec<craft_geom::Rect> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
     let centre = view_centre(&app);
     let away = boards.iter().position(|r| !r.contains(centre)).unwrap();
     app.select_tool("artboard");
@@ -614,11 +639,16 @@ fn every_context_label_is_a_menu_string() {
     app.ui.context_spelling = None;
     // The Lock Artboards and Unlock Artboards submenus of the Artboard tool.
     app.run("artboard.new", json!({"x": 400, "y": 0, "width": 100, "height": 80})).unwrap();
+    app.run("artboard.new", json!({"x": 520, "y": 0, "width": 100, "height": 80})).unwrap();
     app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
     app.select_tool("artboard");
     shown.extend(labels(&app));
     // Lock Selected with the artboard that isn't locked active.
     crate::panels::artboards::select(&mut app, 1);
+    shown.extend(labels(&app));
+    // Unlock All has its own target when another locked artboard is outside the selection.
+    app.run("artboard.setProps", json!({"index": 2, "locked": true})).unwrap();
+    crate::panels::artboards::select(&mut app, 0);
     shown.extend(labels(&app));
     let missing: Vec<_> = shown.iter().filter(|l| !strings.contains(l.as_str())).collect();
     assert!(missing.is_empty(), "context menu labels missing from menu_strings: {missing:?}");
@@ -679,6 +709,94 @@ impl CanvasMenu {
     fn escape(&mut self) {
         self.frame(vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
     }
+}
+
+#[test]
+fn single_artboard_lock_submenus_open_and_apply_the_available_action() {
+    let mut app = app();
+    app.select_tool("artboard");
+    let mut canvas = CanvasMenu::new(app);
+    for (submenu, action, equivalent, locked) in
+        [("Lock Artboards", "Lock Selected", "Lock All", true), ("Unlock Artboards", "Unlock Selected", "Unlock All", false)]
+    {
+        canvas.right_click(100.0, 100.0);
+        let row = canvas.fixture.by_label(submenu).expect("the canvas offers the artboard submenu");
+        canvas.frame(vec![Event::PointerMoved(row.center())]);
+        canvas.fixture.advance(1.0);
+        canvas.frame(vec![]);
+
+        let row = canvas.fixture.by_label(action).expect("the submenu shows the action for the selected artboard");
+        assert!(canvas.fixture.by_label(equivalent).is_none(), "the same action has only one row");
+        canvas.fixture.click(&row);
+        canvas.frame(vec![]);
+        assert_eq!(canvas.app.borrow().session.active().unwrap().doc.artboards[0].locked, locked);
+    }
+}
+
+#[test]
+fn create_outlines_from_the_canvas_menu_converts_selected_text_in_one_undo_step() {
+    let mut app = app();
+    let path = rect(&mut app, 50.0, 50.0);
+    assert!(!has(&app, "Create Outlines"), "a path alone has no text to outline");
+    app.run("select.none", json!({})).unwrap();
+    assert!(!has(&app, "Create Outlines"), "an empty selection has no text to outline");
+
+    let point = app.run("text.create", json!({"x": 180, "y": 80, "text": "One"})).unwrap()["id"].as_u64().unwrap();
+    assert!(has(&app, "Create Outlines"), "point text offers the action");
+    let area =
+        app.run("text.create", json!({"x": 180, "y": 100, "text": "Two", "area": {"width": 120, "height": 80}})).unwrap()["id"].as_u64().unwrap();
+    assert!(has(&app, "Create Outlines"), "area text offers the action");
+    app.run("select.set", json!({"ids": [path.0, point, area]})).unwrap();
+
+    let mut canvas = CanvasMenu::new(app);
+    canvas.right_click(100.0, 100.0);
+    let tree = canvas.fixture.tree();
+    let item = canvas
+        .fixture
+        .by_role(craft::ui::contract::Role::MENU_ITEM)
+        .into_iter()
+        .find(|item| tree.name_of(item.node).is_some_and(|name| name.starts_with("Create Outlines")))
+        .expect("the rendered canvas menu offers Create Outlines");
+    canvas.fixture.click(&item);
+    crate::testing::fixture_input(&mut canvas.app.borrow_mut(), &mut canvas.fixture);
+    canvas.frame(vec![]);
+
+    let mut app = canvas.app.borrow_mut();
+    let st = app.session.active().unwrap();
+    assert!(st.doc.node(path).is_some());
+    for id in [point, area] {
+        assert!(st.doc.node(NodeId(id)).is_none(), "the original text was replaced");
+    }
+    assert_eq!(
+        st.selection.objects.iter().filter(|&&id| matches!(st.doc.node(id).map(|n| &n.kind), Some(NodeKind::Group { .. }))).count(),
+        2,
+        "both text objects became selected groups"
+    );
+    app.run("edit.undo", json!({})).unwrap();
+    let doc = &app.session.active().unwrap().doc;
+    for id in [point, area] {
+        assert!(matches!(doc.node(NodeId(id)).map(|n| &n.kind), Some(NodeKind::Text(_))), "one Undo restored both text objects");
+    }
+}
+
+#[test]
+fn create_outlines_is_offered_for_a_selected_group_with_nested_text() {
+    let mut app = app();
+    let a = rect(&mut app, 20.0, 20.0);
+    let b = rect(&mut app, 150.0, 20.0);
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    let paths = app.session.active().unwrap().selection.objects[0];
+    assert!(!has(&app, "Create Outlines"), "a group of paths has no text to outline");
+
+    let text = app.run("text.create", json!({"x": 180, "y": 175, "text": "Nested"})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [paths.0, text]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    let inner = app.session.active().unwrap().selection.objects[0];
+    let c = rect(&mut app, 280.0, 20.0);
+    app.run("select.set", json!({"ids": [inner.0, c.0]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    assert!(has(&app, "Create Outlines"), "the selected outer group contains text");
 }
 
 /// #5267: a right-click on a stroked object offers Outline Stroke, which runs

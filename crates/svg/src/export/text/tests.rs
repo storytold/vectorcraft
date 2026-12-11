@@ -4,9 +4,9 @@
 //! writer writes.
 
 use super::*;
+use craft_geom::{Point, shapes};
 use vectorcraft_doc::text::{Bullet, ParaList};
 use vectorcraft_doc::{Document, JustificationOptions, Mojikumi, TextRun};
-use vectorcraft_geom::{Point, shapes};
 
 /// The advances with `t` laid out again as a reader sets it, whatever it holds.
 fn laid_out_again(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: bool) -> HashMap<usize, (f64, f64)> {

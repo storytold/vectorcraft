@@ -2,11 +2,11 @@
 //! Gradient panel's freeform section, the Color panel and the Gradient tool edit them through
 //! these). Points are given in document coordinates; type runs keep them in text space.
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::{Affine, Rect};
 
 use super::appearance::{edit_items, edits_stroke, index_param, item_target};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Freeform Point",
             [],
             None,
-            "{index? (default: the selected point), at?: [x,y] (document coordinates), color? (#rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} move or recolour a point of the freeform gradient; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{index? (default: the selected point), at?: [x,y] (document coordinates), color? (#rrggbbaa and #rgba are refused), colorMode?: rgb|cmyk|grayscale|websafe (convert each targeted point's own color; cannot accompany color), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} move or recolour a point of the freeform gradient; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             set_point
         ),
@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Freeform Point",
             [],
             None,
-            "{index: point index | null to clear} select a point of the freeform gradient behind the active proxy (the first selected object's; an index is an error while the proxy shows the colors the active tool paints with: the Live Paint Bucket's, the Shape Builder's fill): the point the Gradient tool, the Gradient and Color panels and Delete act on → {index}",
+            "{index: point index | null to clear} select a point of the freeform gradient behind the active proxy (the first selected object's; an index is an error while the proxy shows the colors the active tool paints with: the Live Paint Bucket's, the Shape Builder's fill): the point the Gradient tool, the Gradient and Color panels and Delete act on; Undo selects the point that was selected before the step it undoes, and Redo the point that was selected before that Undo → {index}",
             has_doc,
             select_point
         ),
@@ -222,10 +222,13 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
             return Err(bad(cmd, NOT_FREEFORM));
         }
         let to_paint = if to_doc == Affine::IDENTITY { to_doc } else { to_doc.inverse() };
-        let mut ff = g.freeform_on(b).into_owned();
+        let before = g.freeform_on(b);
+        let mut ff = before.clone().into_owned();
         let r = f(&mut ff, Space { to_paint, scale: spread_scale(b) }).map_err(|e| bad(cmd, e))?;
-        g.set_freeform(ff);
-        g.swatch = None;
+        if ff != *before {
+            g.set_freeform(ff);
+            g.swatch = None;
+        }
         first.get_or_insert(r);
         Ok(())
     };
@@ -305,12 +308,19 @@ fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.setPoint";
     let i = point_index(s, p, C)?;
     super::paint::check_keep_model(p, C)?;
+    let mode = super::gradient::color_mode(p).map_err(|e| bad(C, e))?;
+    if mode.is_some() && p.get("color").is_some() {
+        return Err(bad(C, "`colorMode` cannot be combined with color"));
+    }
     let given = given_color(s, p);
     edit(s, p, C, |f, sp| {
         check_index(f, i)?;
         point_fields(p, &mut f.points[i], sp.to_paint)?;
         if let Some(c) = given {
             f.points[i].color = c;
+        }
+        if let Some(mode) = mode {
+            f.points[i].color = super::gradient::convert_color_mode(f.points[i].color, mode);
         }
         Ok(())
     })?;

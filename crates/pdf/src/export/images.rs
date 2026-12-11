@@ -467,9 +467,9 @@ pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixtee
 #[cfg(test)]
 mod tests {
     use super::{Exporter, tinted_color_len};
+    use craft_geom::Affine;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Document, ImageBlob, ImageObject};
-    use vectorcraft_geom::Affine;
 
     #[test]
     fn an_image_whose_header_declares_far_more_pixels_than_the_app_reads_is_left_out() {

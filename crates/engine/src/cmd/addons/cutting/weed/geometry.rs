@@ -10,8 +10,8 @@
 
 use std::cell::Cell;
 
+use craft_geom::{BezPath, FillRule, PathEl, Point, Rect};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{BezPath, FillRule, PathEl, Point, Rect};
 
 use super::super::super::super::pathops::node_path;
 
@@ -245,7 +245,7 @@ impl<'a> Reader<'a> {
         // Past the budget no further curve is followed (one curve gives at most
         // `MAX_FLATTEN_PER_CURVE` points), and the read fails below.
         let elements = path.into_iter().take_while(|_| points.get() <= left);
-        vectorcraft_geom::flatten(elements, TOLERANCE, |el| {
+        craft_geom::flatten(elements, TOLERANCE, |el| {
             points.set(points.get() + 1);
             if points.get() > left {
                 return;

@@ -121,7 +121,17 @@
 //! and any other source as an array-like object, by index (sections 22.2.1.4 and 22.2.2.1). A
 //! typed array constructor converts a first argument that is not an object to a length. A buffer longer than the heap
 //! limit is a `RangeError`, and its bytes are checked against the heap before they are allocated.
+//!
+//! With [`Options::es2015`], the realm also has `Proxy`, with `Proxy.revocable`, and `Reflect`, as
+//! ECMAScript 2020 defines them (sections 26.1 and 26.2 and 9.5,
+//! <https://262.ecma-international.org/11.0/>), with string and Symbol property keys: a trap is
+//! given either kind of key, an `ownKeys` trap may return both, and `Reflect.ownKeys` lists both.
+//!
+//! With [`Options::es2017`], the parser and the realm also read and run async functions and
+//! `await` (ECMA-262 2017 section 25.5, <https://262.ecma-international.org/8.0/#sec-async-function-objects>).
+//! An `await` suspends its function's frame until the value settles, and a promise job resumes it.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod ast;
 mod builtins;
@@ -143,6 +153,7 @@ mod module;
 mod number;
 mod number_builtins;
 mod parser;
+mod proxy;
 mod realm;
 mod reflect;
 mod regexp;
@@ -168,6 +179,7 @@ pub use ast::{
 };
 pub use builtins::extensions::Localization;
 pub use error::{SyntaxError, TOO_DEEP, TOO_LONG};
+pub use file_classes::{FOLDER_REF_KEY, file_ref, folder_ref};
 pub use host::{Arg, CallSite, Data, DataLimits, HostError, HostFunction, HostItem, ScriptItem, SiteFunction};
 pub use host_classes::{ArgInfo, FILE_REF_KEY, HOST_REF_KEY, HostClass, HostMember, MemberInfo, file_ref_path, host_ref, host_ref_parts};
 pub use lexer::{Goal, Lexer};
@@ -203,18 +215,39 @@ pub struct Options {
     /// script evaluates at run time (`eval`, `Function`) is read the way the realm reads scripts.
     /// A realm made with it on also has the later editions' built-ins this engine has: `Symbol`
     /// with Symbol-keyed properties, the iterators of arrays, strings and `arguments` objects,
-    /// `Promise` with its job queue, `Map`, `Set`, `WeakMap`, `WeakSet`, `ArrayBuffer`, `DataView`
-    /// and the typed arrays. A realm made with it off has the ES5.1 built-ins only, as the
-    /// app's scripts expect. Those built-ins are chosen when the realm is made: turning the option
-    /// on or off later with [`Realm::set_es2015`] changes the language later runs read, and does
-    /// not add or remove them; [`Realm::add_es2015`] adds `Promise` to a realm made without it.
-    /// Runs with it on also convert `0b` and `0o` strings to numbers.
+    /// `Promise` with its job queue, `Map`, `Set`, `WeakMap`, `WeakSet`, `ArrayBuffer`, `DataView`,
+    /// the typed arrays, `Proxy` and `Reflect`. A realm made with it off has the ES5.1 built-ins
+    /// only, as the app's scripts expect. Those built-ins are chosen when the realm is made:
+    /// turning the option on or off later with [`Realm::set_es2015`] changes the language later
+    /// runs read, and does not add or remove them, except that a realm made without it gets
+    /// `Proxy` and `Reflect` at its first run with the option on and keeps them; a `Proxy` or
+    /// `Reflect` global that an earlier run defined stays as it is. [`Realm::add_es2015`] adds
+    /// `Promise` to a realm made without it. Runs with it on also convert `0b` and `0o` strings to
+    /// numbers.
     pub es2015: bool,
+    /// Also read and run async functions and `await` (ECMAScript 2017). It turns on
+    /// [`Options::es2015`] too, whatever that field says. Off, `async` and `await` are identifiers.
+    pub es2017: bool,
+}
+
+impl Options {
+    /// [`Options::es2015`], which [`Options::es2017`] turns on too.
+    pub(crate) fn modern(&self) -> bool {
+        self.es2015 || self.es2017
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { strict: false, preprocessor_lines: false, max_depth: DEFAULT_MAX_DEPTH, max_source_units: 64 << 20, e4x: false, es2015: false }
+        Self {
+            strict: false,
+            preprocessor_lines: false,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_source_units: 64 << 20,
+            e4x: false,
+            es2015: false,
+            es2017: false,
+        }
     }
 }
 
@@ -346,6 +379,8 @@ impl LineTable {
 }
 
 #[cfg(test)]
+mod async_tests;
+#[cfg(test)]
 mod builtins_tests;
 #[cfg(test)]
 mod collections_tests;
@@ -367,6 +402,8 @@ mod interp_tests;
 mod module_tests;
 #[cfg(test)]
 mod promise_tests;
+#[cfg(test)]
+mod proxy_tests;
 #[cfg(test)]
 mod reflect_tests;
 #[cfg(test)]

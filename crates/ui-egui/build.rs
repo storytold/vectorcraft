@@ -6,12 +6,90 @@
 //!   JSON says the entry was verified (`people_entry`).
 //!
 //! A missing or malformed file gives empty tables (or no names) and a warning.
+//!
+//! Also compress the interface language catalogs, `src/i18n/*.tsv`, with Brotli into `OUT_DIR/i18n/`,
+//! and write `i18n_catalogs.rs`, the table `src/i18n.rs` unpacks each one from when its language is
+//! first needed. A catalog that can't be
+//! read or is larger than [`MAX_CATALOG_BYTES`] stops the build.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::Path;
 
 use serde_json::Value;
 
+/// The largest catalog embedded, in bytes; `src/i18n.rs` unpacks no more than this.
+const MAX_CATALOG_BYTES: usize = 8 << 20;
+
 fn main() {
+    if let Err(e) = pack_catalogs() {
+        println!("cargo::error=packing the interface language catalogs: {e}");
+    }
+    credits();
+}
+
+/// Compress each `src/i18n/<code>.tsv` to `OUT_DIR/i18n/<code>.tsv.br` and list them, by code, in
+/// `OUT_DIR/i18n_catalogs.rs` as `CATALOGS: &[(code, compressed text, text length in bytes, name)]`.
+/// The name is the language's name in itself from the catalog's `@id language.name` row, so the
+/// Preferences dropdown needs no catalog unpacked; it is `""` when `language_name` cannot embed it.
+fn pack_catalogs() -> Result<(), String> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/i18n");
+    println!("cargo::rerun-if-changed={}", src.display());
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
+    let packed = out.join("i18n");
+    std::fs::create_dir_all(&packed).map_err(|e| format!("{}: {e}", packed.display()))?;
+    let mut codes = Vec::new();
+    for entry in std::fs::read_dir(&src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let path = entry.map_err(|e| format!("{}: {e}", src.display()))?.path();
+        if let (Some(code), Some("tsv")) = (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|s| s.to_str())) {
+            codes.push(code.to_string());
+        }
+    }
+    codes.sort();
+    let mut table = String::from("const CATALOGS: &[(&str, &[u8], usize, &str)] = &[\n");
+    for code in codes {
+        let path = src.join(format!("{code}.tsv"));
+        println!("cargo::rerun-if-changed={}", path.display());
+        let text = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if text.len() > MAX_CATALOG_BYTES {
+            return Err(format!("{} is {} bytes, over the {MAX_CATALOG_BYTES}-byte limit", path.display(), text.len()));
+        }
+        let mut compressed = Vec::new();
+        {
+            // Quality 9, a 4 MiB window.
+            let mut encoder = brotli::CompressorWriter::new(&mut compressed, 4096, 9, 22);
+            encoder.write_all(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let file = packed.join(format!("{code}.tsv.br"));
+        if std::fs::read(&file).ok().as_deref() != Some(compressed.as_slice()) {
+            std::fs::write(&file, &compressed).map_err(|e| format!("{}: {e}", file.display()))?;
+        }
+        let name = language_name(&text);
+        let _ = writeln!(table, "    ({code:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/i18n/{code}.tsv.br\")), {}, {name:?}),", text.len());
+    }
+    table.push_str("];\n");
+    let file = out.join("i18n_catalogs.rs");
+    if std::fs::read_to_string(&file).is_ok_and(|old| old == table) {
+        return Ok(());
+    }
+    std::fs::write(&file, table).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// The translation of a catalog's first `@id language.name` row, or `""` when there is none, the
+/// catalog is not UTF-8, or the translation is empty or holds a tab, a `\` escape, a control
+/// character or U+FEFF (left for `craft-i18n` to read from the catalog).
+fn language_name(text: &[u8]) -> String {
+    let text = std::str::from_utf8(text).unwrap_or("");
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .find_map(|line| line.strip_prefix("@id\tlanguage.name\t"))
+        .filter(|name| !name.is_empty() && !name.chars().any(|c| c == '\t' || c == '\\' || c.is_control() || c == '\u{feff}'))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn credits() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contributors");
     let json = read(&dir.join("contributors.json"), "the About window shows no contributors", |t| {
         serde_json::from_str::<Value>(t).map_err(|e| e.to_string())

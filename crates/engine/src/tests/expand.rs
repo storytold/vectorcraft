@@ -34,7 +34,7 @@ fn square(s: &mut Session) -> NodeId {
 fn render(s: &Session) -> vectorcraft_render::Rendered {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts)
+    vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts)
 }
 
 /// Pixels (of 200×200) whose colour differs by more than `tol` in any channel.
@@ -265,7 +265,7 @@ fn a_stroke_effect_reshapes_a_stroke_a_dynamic_instance_adds() {
 
 /// What a click at (`x`, 100) with `opt` hits.
 fn hit_at(s: &Session, x: f64, opt: vectorcraft_doc::hit::HitOptions) -> Option<NodeId> {
-    vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, vectorcraft_geom::Point::new(x, 100.0), opt).map(|h| h.leaf)
+    vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(x, 100.0), opt).map(|h| h.leaf)
 }
 
 /// [`instance_with_row`] of a symbol whose art is an instance of another symbol made of the square.
@@ -406,7 +406,7 @@ fn image_with_shaped_fill(s: &mut Session) -> NodeId {
 /// The objects a marquee from `x0` to `x1` across y = 100 touches, as the canvas shows them, in
 /// outline with `outline`.
 fn marquee_at(s: &Session, x0: f64, x1: f64, outline: bool) -> Vec<NodeId> {
-    let r = vectorcraft_geom::Rect::new(x0, 90.0, x1, 110.0);
+    let r = craft_geom::Rect::new(x0, 90.0, x1, 110.0);
     vectorcraft_doc::hit::marquee_in_view(&s.doc().unwrap().doc, r, None, true, outline, false)
 }
 
@@ -606,7 +606,7 @@ fn a_nested_symbol_instance_takes_the_outer_fill_effect() {
     // A view that shows only the grown part, right of the square: the instance is still drawn.
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let right = vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::translate((-155.0, 0.0)), &opts);
+    let right = vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::translate((-155.0, 0.0)), &opts);
     assert!(near(right.pixel(20, 100), RED), "the grown art past the square's box is drawn: {:?}", right.pixel(20, 100));
     let b = vectorcraft_render::painted_bounds(&doc, doc.node(id).unwrap()).expect("the instance has bounds");
     assert!(b.x0 <= 11.0 && b.x1 >= 189.0, "the bounds take in the inner art's offset: {b:?}");
@@ -659,8 +659,8 @@ fn a_compound_clipping_path_in_the_art_keeps_its_shape() {
         ap
     };
     let square = |id: u64, x: f64| {
-        let rect = vectorcraft_geom::Rect::new(x, 50.0, x + 100.0, 150.0);
-        std::sync::Arc::new(Node::path(NodeId(id), vectorcraft_geom::shapes::rectangle(rect), red()))
+        let rect = craft_geom::Rect::new(x, 50.0, x + 100.0, 150.0);
+        std::sync::Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(rect), red()))
     };
     let mut clip = Node::new(NodeId(90_001), NodeKind::Compound { children: vec![square(90_002, 40.0)], rule: Default::default() });
     clip.appearance = red().into();
@@ -720,7 +720,7 @@ fn a_symbol_instance_fill_shadow_shadows_its_filled_art() {
     assert!(b.x1 >= 169.0, "the bounds take in the shadow: {b:?}");
     // A view that shows only the shadow, right of the square: the instance is still drawn.
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let right = vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::translate((-155.0, 0.0)), &opts);
+    let right = vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::translate((-155.0, 0.0)), &opts);
     assert!(dark(right.pixel(10, 100)), "the shadow past the square's box is drawn: {:?}", right.pixel(10, 100));
 
     assert!(expandable(&s), "the fill's shadow can be expanded");

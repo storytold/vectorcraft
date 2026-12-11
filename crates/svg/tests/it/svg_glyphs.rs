@@ -56,6 +56,7 @@ fn current_color_and_context_colours_are_the_texts() {
     let (art, _) = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).unwrap();
     let mut strokes = vec![];
     art.walk(&mut |c| strokes.push(c.appearance.stroke_paint()));
+    assert_eq!(strokes.len(), seen.len(), "the same art without the text's stroke: {strokes:?}");
     assert!(strokes.iter().all(|p| *p == Paint::None), "no stroke without the text's: {strokes:?}");
     let plain = r##"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph1"><path fill="#f00" d="M0 0h5v-5z"/></g></svg>"##;
     assert!(!glyph_art(plain.as_bytes(), 1, 1000.0, BLUE, None).unwrap().1, "a document in its own colours");

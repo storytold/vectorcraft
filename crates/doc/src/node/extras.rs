@@ -3,7 +3,7 @@ use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
 use super::{Node, PathData};
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
@@ -22,9 +22,16 @@ pub struct NodeExtras {
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
     /// children leave it unset, so a series named "Legend" or "Axes" is not mistaken for them.
     pub series_index: Option<u32>,
+    /// This object is a generated copy of a graph column or marker design.
+    pub graph_design_art: bool,
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
+    /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
+    /// live type, as generated art can make it: Outline view draws it hollow while the glyph
+    /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
+    /// it draws; documents do not save it.
+    pub converted_type: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
     pub pixelated: bool,
@@ -108,7 +115,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     wrap: None,
     graph: None,
     series_index: None,
+    graph_design_art: false,
     type_outlines: false,
+    converted_type: false,
     pixelated: false,
     shaper: None,
     graphic_style: None,

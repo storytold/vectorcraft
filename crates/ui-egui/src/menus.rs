@@ -67,7 +67,7 @@ mod invoke;
 mod labels;
 pub(crate) mod model;
 pub mod native;
-mod run;
+pub(crate) mod run;
 pub(crate) use run::TRIM_VIEW_HIDES;
 mod slots;
 mod state;
@@ -92,6 +92,8 @@ pub use run::{check_params, run_ui_command};
 pub(crate) use run::{normalize_panel, opt_bool, opt_index, opt_number};
 #[cfg(test)]
 use slots::RECENT_FONT_IDS;
+#[cfg(test)]
+pub(crate) use state::WHY_OFF_ASKED;
 pub use state::{checked, enabled, plugin_revision, shortcut_of, shown_state};
 pub(crate) use state::{command_shortcuts, shown_state_with, why_off};
 pub(crate) use submenus::PATH_EFFECTS;

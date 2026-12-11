@@ -29,9 +29,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, shapes};
 
 use crate::{Appearance, Document, MAX_SYMBOL_NODES, Node, NodeId, NodeKind, SymbolBoxes};
 
@@ -752,7 +752,7 @@ fn crossings(c: CubicBez, xs: &[f64; 2], ys: &[f64; 2]) -> Vec<f64> {
     let mut ts = vec![];
     for (k, cuts) in [(cx, xs), (cy, ys)] {
         for v in cuts {
-            for t in vectorcraft_geom::kurbo::common::solve_cubic(k[0] - v, k[1], k[2], k[3]) {
+            for t in craft_geom::kurbo::common::solve_cubic(k[0] - v, k[1], k[2], k[3]) {
                 if t.is_finite() && t > 1e-9 && t < 1.0 - 1e-9 {
                     ts.push(t);
                 }
@@ -838,8 +838,8 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Vec2, shapes};
     use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
-    use vectorcraft_geom::{Vec2, shapes};
 
     use super::*;
     use crate::{Appearance, ImageObject, OpacityMask, PatternDef, PlacedDocument, SYMBOL_SIZES, Symbol};

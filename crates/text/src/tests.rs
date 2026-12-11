@@ -1,7 +1,7 @@
 use super::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Shape};
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 mod aki;
 mod alternates;
@@ -1028,6 +1028,7 @@ fn whitespace_the_primary_font_lacks_takes_the_fallback_face() {
     assert!((width - 60.0).abs() < 0.01, "あ　あ sets at 3 em: {:?}", l.glyphs.iter().map(|g| g.advance).collect::<Vec<_>>());
     assert_ne!(l.glyphs[1].font_id, primary.id());
     let l = layout(db(), &point("a\tb", style(20.0)));
+    assert_eq!(l.glyphs.len(), 3, "{:?}", l.glyphs);
     assert!(l.glyphs.iter().all(|g| g.font_id == primary.id()));
 }
 
@@ -1935,7 +1936,9 @@ fn all_supplied_craft_font_families_are_registered_without_system_fonts() {
         return;
     }
     let db = FontDb::with_font_dirs(vec![]);
-    for font in CRAFT_FONTS {
+    // The faces the document font database loads: the tab-title face draws document tab titles
+    // alone and is left out.
+    for font in crate::craft_fonts::document_fonts() {
         let face = db.face(font.family, font.style).unwrap();
         assert_eq!(face.family, font.family, "{} {}", font.family, font.style);
     }
@@ -2640,6 +2643,34 @@ fn thai_lines_break_between_words() {
     assert!(lines.iter().all(|s| s.chars().next().is_some_and(|c| !mark(c))), "a line starts with a mark: {lines:?}");
 }
 
+/// Lao is written without spaces between words too: area type breaks its lines between words,
+/// never inside a word nor before a vowel or tone mark.
+#[test]
+fn lao_lines_break_between_words() {
+    let text = "ສະບາຍດີ ພາສາລາວ";
+    let l = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 40.0, 2000.0), Justify::Left));
+    let lines: Vec<&str> = l.lines.iter().map(|ln| &text[ln.start..ln.end]).collect();
+    assert!(lines.len() >= 3, "{lines:?}");
+    // Its words: ສະບາຍ ດີ, ພາສາ ລາວ ("hello", as "well" and "good"; "the Lao language").
+    let words = ["ສະບາຍ", "ດີ ", "ພາສາ", "ລາວ"];
+    let ends: Vec<usize> = words
+        .iter()
+        .scan(0, |at, w| {
+            *at += w.len();
+            Some(*at)
+        })
+        .collect();
+    assert_eq!(ends.last(), Some(&text.len()));
+    for ln in &l.lines {
+        assert!(ends.contains(&ln.end), "a line ends inside a word: {lines:?}");
+    }
+    for w in l.lines.windows(2) {
+        assert_eq!(w[0].end, w[1].start, "lines tile the text");
+    }
+    let mark = |c: char| matches!(c, '\u{0EB1}' | '\u{0EB4}'..='\u{0EBC}' | '\u{0EC8}'..='\u{0ECE}');
+    assert!(lines.iter().all(|s| s.chars().next().is_some_and(|c| !mark(c))), "a line starts with a mark: {lines:?}");
+}
+
 /// The desktop's dictionaries keep loanwords whole that a smaller model splits: โปรแกรม
 /// ("program").
 #[test]
@@ -2649,6 +2680,8 @@ fn thai_loanwords_stay_whole() {
     let lines: Vec<&str> = l.lines.iter().map(|ln| &text[ln.start..ln.end]).collect();
     // No line ends inside the word, whatever the Thai font's widths put beside it.
     let word = text.find("โปรแกรม").unwrap();
+    assert!(lines.len() > 1, "70 pt wraps the sentence: {lines:?}");
+    assert!(lines.iter().any(|ln| ln.contains("โปรแกรม")), "one line holds the word: {lines:?}");
     assert!(l.lines.iter().all(|ln| ln.end <= word || ln.end >= word + "โปรแกรม".len()), "{lines:?}");
 }
 

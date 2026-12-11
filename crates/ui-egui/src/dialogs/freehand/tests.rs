@@ -237,7 +237,7 @@ fn live_curve_fitting_off_shows_the_points_until_the_release_fits_them() {
         crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Up, pts[40]), view);
         (drawing, newest(app))
     };
-    let corners = |anchors: &[vectorcraft_geom::Anchor]| anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p);
+    let corners = |anchors: &[craft_geom::Anchor]| anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p);
     // On by default.
     assert_eq!(app.session.tool_options_of("pencil")["liveFit"].as_bool(), Some(true));
     let (drawing, on) = draw(&mut app, 100.0);
@@ -420,6 +420,43 @@ fn the_blob_brush_size_offers_the_stylus_wheel() {
 /// The Fidelity the open Tool Options dialog holds, `None` once it is closed.
 fn draft_fidelity(panel: &crate::tests::panel_harness::Panel) -> Option<f64> {
     panel.app().dialogs().and_then(|d| d.with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.fields().number("fidelity"))))
+}
+
+/// The Fidelity slider of every freehand tool steps through the field's values: an arrow key takes the next hundredth
+/// at the Accurate end, Shift with an arrow multiplies by ten, and a wheel notch takes one step back.
+#[test]
+fn the_fidelity_slider_keys_and_wheel_step_finely_at_the_low_end() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers, vec2};
+    for tool in ["pencil", "paintbrush", "smooth", "blobBrush"] {
+        let min = vectorcraft_tools::draw2::min_fidelity(tool);
+        let mut app = app();
+        app.run("tool.setOption", json!({"tool": tool, "values": {"fidelity": min}})).unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(vec2(1000.0, 1200.0));
+        crate::toolbar::open_options(&mut panel.app(), tool).unwrap();
+        panel.frame();
+        assert_eq!(draft_fidelity(&panel), Some(min), "{tool}");
+        // The field comes after the slider, so Shift+Tab from the field gives the slider the focus.
+        panel.click_role("Fidelity", Role::SPIN_BUTTON);
+        panel.key(Key::Tab, Modifiers::SHIFT);
+        let at = |hundredths: f64| fidelity_round(min + hundredths / 100.0);
+        panel.key(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(draft_fidelity(&panel), Some(at(1.0)), "{tool}: an arrow takes the next hundredth");
+        panel.key(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(draft_fidelity(&panel), Some(at(2.0)), "{tool}");
+        panel.key(Key::ArrowRight, Modifiers::SHIFT);
+        assert_eq!(draft_fidelity(&panel), Some(fidelity_round(at(2.0) * 10.0)), "{tool}: Shift multiplies by ten");
+        panel.key(Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(draft_fidelity(&panel), Some(fidelity_step(fidelity_round(at(2.0) * 10.0), -1.0)), "{tool}");
+        let before = draft_fidelity(&panel).unwrap();
+        let thumb = panel.rect_role("Fidelity", Role::SLIDER).center();
+        panel.frame_with(vec![egui::Event::PointerMoved(thumb)]);
+        panel.frame_with(vec![craft::ui::testing::pointer::wheel_lines(-1.0)]);
+        panel.frame();
+        assert_eq!(draft_fidelity(&panel), Some(fidelity_step(before, -1.0)), "{tool}: a wheel notch takes one step");
+        assert_eq!(panel.app().session.tool_options_of(tool)["fidelity"].as_f64(), Some(min), "{tool}: the tool changes only on OK");
+    }
 }
 
 /// The Smooth tool's Fidelity slider and field: a drag or a typed value that Escape cancels leaves the dialog's Fidelity

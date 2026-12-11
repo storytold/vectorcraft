@@ -2,7 +2,9 @@
 //! the selected ones are deselected, the others selected), move (Alt copies, Shift constrains; Smart
 //! Guides, or with them off View › Snap to Point, snap it),
 //! bounding-box scale (Shift proportional, Alt from center; Snap to Grid, Snap to Pixel, Smart
-//! Guides and Snap to Point snap what the handle moves) and rotate (outside corners, Shift 45°),
+//! Guides and Snap to Point snap what the handle moves; a Cmd/Ctrl pressed during a move or a scale
+//! suspends its snapping until it is let go, while one held since the press does not) and rotate
+//! (outside corners, Shift 45°),
 //! drag a live rectangle's or polygon's corner widget to round its corners (Alt-click cycles their kind,
 //! double-click shows the Transform panel), drag a live ellipse's pie widgets to set its pie angles
 //! (double-click makes it whole again: [`crate::pie`]), double-click a group or an object to enter isolation
@@ -40,10 +42,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, selected_hidden_at};
 use vectorcraft_doc::{NodeId, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -56,7 +58,7 @@ use crate::rulerguide::GuideEdit;
 
 use crate::sidewidget::{self, SideDrag};
 use crate::typewidget;
-use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, json_ids};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey, json_ids};
 
 /// The release of the widget drag `d`: released away from the last press or drag (`away`), it is
 /// dragged there first (`drag`); then it ends (`finish`).
@@ -219,6 +221,9 @@ pub struct SelectionTool {
     /// isolates or edits. It holds the document's revision at the release too (None until then),
     /// and an edit or a selection change after it ends it.
     pressed_behind: Option<(Point, Option<(u64, u64)>)>,
+    /// Whether the Cmd/Ctrl held during a drag was down since the press, or lent this tool for
+    /// one gesture (`lentByCmd`): only one pressed after the press suspends snapping.
+    cmd: PressCmd,
 }
 
 /// What Distance Guides measure the selection to.
@@ -478,9 +483,8 @@ impl MoveSnap {
 /// The shift that lands `r` on the grid (a gridline every `step`), on each axis by whichever of its
 /// two edges is nearest a gridline, however far that is. The center does not snap (#1816).
 fn grid_pull(r: Rect, step: f64) -> Vec2 {
-    let pull = |vs: [f64; 2]| {
-        vs.iter().map(|v| vectorcraft_geom::snap::snap_to_grid(*v, step, 0.0) - v).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0)
-    };
+    let pull =
+        |vs: [f64; 2]| vs.iter().map(|v| craft_geom::snap::snap_to_grid(*v, step, 0.0) - v).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
     Vec2::new(pull([r.x0, r.x1]), pull([r.y0, r.y1]))
 }
 
@@ -538,6 +542,7 @@ struct BehindKey {
     scope: Option<NodeId>,
     outline: bool,
     path_only: bool,
+    unfilled_interiors: bool,
     type_path_only: bool,
     skip_guides: bool,
     handles_multiple: bool,
@@ -556,6 +561,7 @@ impl BehindKey {
             scope: cx.isolation,
             outline: opt.outline,
             path_only: opt.path_only,
+            unfilled_interiors: opt.unfilled_interiors,
             type_path_only: opt.type_path_only,
             skip_guides: opt.skip_guides,
             handles_multiple: cx.handles_multiple,
@@ -723,7 +729,7 @@ pub fn shown_centers(cx: &ToolContext) -> Vec<(NodeId, Point)> {
             if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
                 return None;
             }
-            Some((id, n.geometric_bounds_with(&symbols)?.center()))
+            Some((id, n.center_point_with(&symbols)?))
         })
         .collect()
 }
@@ -779,11 +785,29 @@ enum BoxHit {
 pub(crate) const ROTATE_ZONE: f64 = 18.0;
 
 /// Where a press at `p` just outside a corner of box `b` turns the selection about its centre, as
-/// the Selection tool's rotate zone does: the box's centre. None on a handle, on the corner itself
+/// the Selection tool's rotate zone does: [`rotate_pivot`]. None on a handle, on the corner itself
 /// or away from every corner.
 pub(crate) fn rotate_zone(cx: &ToolContext, b: &OrientedBox, p: Point) -> Option<Point> {
     let (tol, lp) = (cx.tol(5.0), b.to_local(p));
-    (hit_handle(b.rect, lp, tol).is_none() && in_rotate_zone(b.rect, lp, tol, cx.tol(ROTATE_ZONE)).is_some()).then(|| b.center())
+    (hit_handle(b.rect, lp, tol).is_none() && in_rotate_zone(b.rect, lp, tol, cx.tol(ROTATE_ZONE)).is_some()).then(|| rotate_pivot(cx, b))
+}
+
+/// The point a drag in the rotate zone of the selection's box `b` turns the selection about: the
+/// center a single selected live shape was drawn about ([`vectorcraft_doc::LiveShape::center`],
+/// where its center point is drawn), else the centre of `b`.
+pub(crate) fn rotate_pivot(cx: &ToolContext, b: &OrientedBox) -> Point {
+    single_shape_center(cx.doc, cx.selection).unwrap_or_else(|| b.center())
+}
+
+/// The center a live rectangle, ellipse, polygon or star was drawn about
+/// ([`vectorcraft_doc::LiveShape::center`]) when it is the only selected object, with no anchors
+/// or ruler guides selected: the default point the rotate tools turn it about.
+pub fn single_shape_center(doc: &vectorcraft_doc::Document, selection: &vectorcraft_doc::Selection) -> Option<Point> {
+    let [id] = selection.objects.as_slice() else { return None };
+    if !selection.anchors.is_empty() || !selection.guides.is_empty() {
+        return None;
+    }
+    doc.node(*id)?.live_shape()?.center().filter(|c| c.x.is_finite() && c.y.is_finite())
 }
 
 /// The bounding-box handle or rotate zone under `p`.
@@ -809,6 +833,48 @@ pub fn bbox_handle_points(cx: &ToolContext) -> Vec<Point> {
 /// How near (screen points) the pointer must come to an object's centre or anchor for Smart Guides
 /// to label it while hovering.
 const HOVER_REACH: f64 = 6.0;
+
+/// How many anchors [`anchor_near`] looks at in one object, at most.
+const ANCHOR_BUDGET: usize = 20_000;
+
+/// The anchor of `n` nearest `p` within `reach`: of a path or of type on a path, or of the
+/// visible paths inside a group, a clip group or a compound path, at any depth (#11235). Guides
+/// and a Shaper Group's original shapes do not count, and neither does the object `skip` (one
+/// already searched). Looks at no more than `budget` anchors, and takes each anchor it looks at
+/// off `budget`.
+fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usize, skip: Option<NodeId>) -> Option<Point> {
+    use vectorcraft_doc::NodeKind;
+    let mut best: Option<Point> = None;
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        if *budget == 0 {
+            break;
+        }
+        if Some(n.id) == skip {
+            continue;
+        }
+        match &n.kind {
+            NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
+                let shown = children.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default();
+                stack.extend(shown.iter().rev().filter(|c| c.visible).map(|c| &**c));
+            }
+            NodeKind::Path { guide: true, .. } => {}
+            _ => {
+                let Some(path) = n.anchor_path() else { continue };
+                for sp in &path.subpaths {
+                    for a in sp.anchors.iter().take(*budget) {
+                        *budget -= 1;
+                        let d = a.p.distance(p);
+                        if d <= reach && best.is_none_or(|b| d < b.distance(p)) {
+                            best = Some(a.p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
 
 /// Where a press at `p` holds the object it hit (`h`) for a move: the nearest point of the path
 /// hit, when the press is on its stroke or outline or within [`HOVER_REACH`] of it, else `p`
@@ -865,10 +931,20 @@ impl SelectionTool {
             return None;
         }
         let reach = cx.tol(HOVER_REACH);
-        let hit = hit_test(cx.doc, p, cx.selection_hit_options());
-        let under = hit.as_ref().map(|h| h.top_object(cx.isolation));
-        let nearest = |points: &mut dyn Iterator<Item = Point>| {
-            points.filter(|q| q.distance(p) <= reach).min_by(|a, b| a.distance(p).total_cmp(&b.distance(p)))
+        // The hit and the object that a press at `p` moves, found as the press finds them: a
+        // selected Shaper original shape while a mask or a pattern is edited
+        // ([`selected_source_hit`]), else the art under `p`.
+        let (hit, scope) = match selected_source_hit(cx, p) {
+            Some((h, sources)) => (Some(h), Some(sources)),
+            None => (hit_test(cx.doc, p, cx.selection_hit_options()), cx.isolation),
+        };
+        let under = hit.as_ref().map(|h| h.top_object(scope));
+        // The anchor of `n` (object `id`) near `p`: the hit path's first, when it is inside `id`,
+        // then any of the other paths `id` holds.
+        let anchor_of = |id: NodeId, n: &vectorcraft_doc::Node| {
+            let mut budget = ANCHOR_BUDGET;
+            let leaf = hit.as_ref().filter(|h| h.leaf != id && h.ancestry.contains(&id)).and_then(|h| cx.doc.node(h.leaf));
+            leaf.and_then(|l| anchor_near(l, p, reach, &mut budget, None)).or_else(|| anchor_near(n, p, reach, &mut budget, leaf.map(|l| l.id)))
         };
         // A press on an unselected object selects it alone: the selected ones stay behind. A press
         // on selected art inside it keeps the selection, and that art is the object grabbed.
@@ -878,7 +954,7 @@ impl SelectionTool {
         with_object_bounds(cx, |bounds| {
             under.into_iter().chain(selected.iter().copied()).find_map(|id| {
                 let n = cx.doc.node(id)?;
-                let anchor = n.path_data().and_then(|pd| nearest(&mut pd.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p))));
+                let anchor = anchor_of(id, n);
                 anchor.map(|q| (q, "anchor")).or_else(|| {
                     if !cx.smart_guides {
                         return None;
@@ -1027,6 +1103,13 @@ impl Tool for SelectionTool {
         !matches!(self.state, State::Idle) || self.guide.busy()
     }
 
+    /// The session sets `lentByCmd` on the tool Cmd/Ctrl lends for one gesture ([`PressCmd`]).
+    fn set_option(&mut self, key: &str, value: &Value) {
+        if key == "lentByCmd" {
+            self.cmd.lent = value.as_bool().unwrap_or(false);
+        }
+    }
+
     /// E during a marquee drag switches the marquee between the objects it touches and only the
     /// objects inside it. Escape during a drag (a move or an Alt-drag copy, a bounding-box scale or
     /// rotation, a marquee, a corner widget, a pie widget, a polygon's side widget, a blend widget, the Rotate All, Space, Move All or Select/Move widget, the brackets of type on a path,
@@ -1165,9 +1248,14 @@ impl Tool for SelectionTool {
         self.pressed_behind = None;
     }
 
+    fn pointer_cmd_released(&mut self) {
+        self.cmd.release();
+    }
+
     /// A press takes the selection's widgets, a ruler guide, a selected object's centre point or
     /// the art; the drags then move, scale, rotate, marquee or drag what it took.
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.cmd.note(ev);
         self.note_loaded_at_press(ev.kind);
         self.note_pressed_behind(cx, ev);
         let released_away = self.note_held_at(ev);
@@ -1271,7 +1359,9 @@ impl Tool for SelectionTool {
                 // Scale in the box's own frame: along the objects' axes when it is rotated.
                 let mut a = scale_for_drag(bx.rect, handle, bx.to_local(p), m.shift, m.alt);
                 self.guides.clear();
-                if let Some(t) = &self.targets {
+                if !self.cmd.suspends_snapping(m)
+                    && let Some(t) = &self.targets
+                {
                     (a, self.guides) = t.snap_scale(cx, &bx, handle, a, m.shift, m.alt);
                 }
                 let nr = a.transform_rect_bbox(bx.rect);
@@ -1540,7 +1630,7 @@ impl Tool for SelectionTool {
         if let Some(bx) = shown_box(cx) {
             match box_hit(cx, &bx, p) {
                 Some(BoxHit::Handle(h)) => return handle_cursor(h, bx.angle - cx.view_angle()),
-                Some(BoxHit::Rotate) => return Cursor::rotate_about_in_view(bx.center(), p, cx.view_angle()),
+                Some(BoxHit::Rotate) => return Cursor::rotate_about_in_view(rotate_pivot(cx, &bx), p, cx.view_angle()),
                 None => {}
             }
         }
@@ -1552,7 +1642,7 @@ impl Tool for SelectionTool {
         // take the pointer too (on a thin box the centre lies within a handle's reach), and with
         // Cmd/Ctrl held the press selects the object behind instead.
         if near_selected && !m.cmd && hit_center(cx, p, cx.point_tol()).is_some() {
-            return Cursor::Move;
+            return Cursor::SelectionMove;
         }
         // View → Snap to Point: over an anchor a press would grab the object by, the arrow turns
         // hollow.
@@ -1560,11 +1650,11 @@ impl Tool for SelectionTool {
             return Cursor::ArrowHollow;
         }
         if selected_source_hit(cx, p).is_some() {
-            return Cursor::Move;
+            return Cursor::SelectionMove;
         }
         if let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options()) {
             if selected_under(cx, &h, h.top_object(cx.isolation)).is_some() || m.alt {
-                return Cursor::Move;
+                return Cursor::SelectionMove;
             }
             return Cursor::Arrow;
         }
@@ -1994,7 +2084,7 @@ impl SelectionTool {
                 Some(BoxHit::Rotate) => {
                     self.last_backquote = false;
                     self.last_box_pos = None;
-                    self.state = State::Rotating { center: bx.center(), start: p };
+                    self.state = State::Rotating { center: rotate_pivot(cx, &bx), start: p };
                     return Some(vec![Action::Begin("Rotate".into())]);
                 }
                 None => {}
@@ -2060,7 +2150,10 @@ impl SelectionTool {
         }
         let mut d = move_delta(start, p, m.shift, cx.constrain_angle);
         let unsnapped = d;
-        if let Some(snap) = &mut self.moving {
+        // A Cmd/Ctrl pressed during the move suspends snapping until it is let go.
+        if self.cmd.suspends_snapping(m) {
+            self.guides.clear();
+        } else if let Some(snap) = &mut self.moving {
             (d, self.guides) = if m.shift { snap.snap_along(cx, hold, d, m.alt) } else { snap.snap(cx, hold, d, m.alt) };
         }
         // Shift has already constrained `d`: any change is a snap.

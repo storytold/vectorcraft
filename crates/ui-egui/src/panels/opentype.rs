@@ -855,7 +855,39 @@ mod tests {
         let mut app = selected_text();
         let Some((st, _)) = text_style(&app) else { panic!("no text style") };
         let sets = set_entries(&app, &st);
-        // Builds without the bundled fonts have no face that offers sets.
+        // With the bundled fonts, the text's face offers sets. Without them, an installed face may.
+        assert!(!cfg!(feature = "bundled-fonts") || !sets.is_empty(), "the bundled face of the text offers stylistic sets");
+        // The submenu lists the `ss01` to `ss20` sets that the text's face offers, read here from
+        // the face itself, so the test returns early only when the face offers none.
+        let db = FontDb::global();
+        let available = db.has_family(&db.canonical(&st.font_family, &st.font_style).0);
+        let face_sets = if available { db.style_face(&st).map(|face| face.stylistic_sets()).unwrap_or_default() } else { Vec::new() };
+        let expected: Vec<String> = face_sets.iter().filter(|set| (1..=20).contains(&set.number)).map(|set| format!("ss{:02}", set.number)).collect();
+        let listed: Vec<String> = sets.iter().map(|(_, flag, _)| flag.tag().unwrap_or_default().to_string()).collect();
+        assert_eq!(listed, expected, "the submenu lists the stylistic sets of the text's face");
+        let rows = menu_rows(&app);
+        if expected.is_empty() {
+            assert!(!rows.iter().any(|row| matches!(row, PanelRow::Submenu(..))), "the submenu is left out when the face offers no sets");
+        } else {
+            let submenu = rows.iter().find_map(|row| match row {
+                PanelRow::Submenu(_, sub) if (1..=20).any(|number| has_row(sub, &toggle_ref(&format!("ss{number:02}")))) => Some(sub),
+                _ => None,
+            });
+            let actual: Vec<&str> = submenu
+                .expect("the menu has a Stylistic Sets submenu")
+                .iter()
+                .filter_map(|row| match row {
+                    PanelRow::Command(c) if c.id == TOGGLE => Some(c.params["tag"].as_str().expect("a toggle has a tag")),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(actual, expected, "the submenu toggle tags match the face's sets in order");
+        }
+        for tag in &expected {
+            let r = toggle_ref(tag);
+            assert!(rows.iter().any(|row| matches!(row, PanelRow::Submenu(_, sub) if has_row(sub, &r))), "the submenu has a row for {tag}");
+        }
+        // Only an installed face without bundled fonts can offer no set; the rows above are checked.
         let Some((first, flag, _)) = sets.first() else { return };
         let (label, tag) = (set_label(first), flag.tag().unwrap());
         set(&mut app, OtFeatures { small_caps: true, ..Default::default() });
@@ -941,7 +973,9 @@ mod tests {
             assert_eq!(state_of(&app, &toggle_ref(tag)), Some(toggled(label, false)), "{label}");
             run(&mut app, TOGGLE, &json!({"tag": tag})).unwrap().unwrap();
             let runs = run_features(&mut app, &id, 8);
-            assert!(runs.iter().all(|(_, f)| f.as_array().is_some_and(|f| f.iter().any(|x| x == tag))), "{label}: {runs:?}");
+            let tagged: String =
+                runs.iter().filter(|(_, f)| f.as_array().is_some_and(|f| f.iter().any(|x| x == tag))).map(|(t, _)| t.as_str()).collect();
+            assert_eq!(tagged, "かなAB", "{label}: {runs:?}");
         }
     }
 
@@ -992,6 +1026,11 @@ mod tests {
         }
     }
 
+    /// The characters of `runs` ([`metrics_runs`]) whose Proportional Metrics and features `keep` accepts.
+    fn text_where(runs: &[(String, bool, Vec<String>)], keep: impl Fn(bool, &[String]) -> bool) -> String {
+        runs.iter().filter(|(_, on, f)| keep(*on, f)).map(|(t, _, _)| t.as_str()).collect()
+    }
+
     /// Where the panel menu's top-level rows list the command `r`.
     fn row_index(rows: &[PanelRow], r: &CommandRef) -> Option<usize> {
         rows.iter().position(|row| matches!(row, PanelRow::Command(c) if c == r))
@@ -1037,13 +1076,14 @@ mod tests {
         assert_eq!(run(&mut app, METRICS, &json!({})), Some(Ok(json!({"on": true}))));
         assert_eq!(undo_steps(&app), undo + 1);
         let runs = metrics_runs(&app, &id);
-        assert!(runs.iter().all(|(_, on, _)| *on), "{runs:?}");
-        assert_eq!(runs.iter().map(|(t, _, f)| (t.as_str(), f.clone())).collect::<Vec<_>>(), [("か", vec!["smcp".to_string()]), ("なAB", vec![])]);
+        assert_eq!(runs, [("か".to_string(), true, vec!["smcp".to_string()]), ("なAB".to_string(), true, vec![])]);
         assert_eq!(state_of(&app, &metrics), Some(toggled("Proportional Metrics", true)));
         assert_eq!(run(&mut app, METRICS, &json!({})), Some(Ok(json!({"on": false}))));
         assert_eq!(undo_steps(&app), undo + 2);
         let runs = metrics_runs(&app, &id);
-        assert!(runs.iter().all(|(_, on, f)| !*on && (f.is_empty() || *f == ["smcp"])), "{runs:?}");
+        assert_eq!(text_where(&runs, |on, _| on), "", "{runs:?}");
+        assert_eq!(text_where(&runs, |_, f| f == ["smcp"]), "か", "each run keeps its features: {runs:?}");
+        assert_eq!(text_where(&runs, |_, f| f.is_empty()), "なAB", "{runs:?}");
     }
 
     /// With the Selection tool, Proportional Metrics turns on for the whole selected object. At a
@@ -1058,7 +1098,7 @@ mod tests {
         let id = app.session.execute("text.create", &json!({"x": 10, "y": 40, "text": "かなAB"})).unwrap()["id"].clone();
         app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
         run(&mut app, METRICS, &json!({})).unwrap().unwrap();
-        assert!(metrics_runs(&app, &id).iter().all(|(_, on, _)| *on), "{:?}", metrics_runs(&app, &id));
+        assert_eq!(text_where(&metrics_runs(&app, &id), |on, _| on), "かなAB");
 
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.session.prefs.show_east_asian_options = true;
@@ -1073,7 +1113,7 @@ mod tests {
         assert_eq!(state_of(&app, &CommandRef::new(METRICS)), Some(toggled("Proportional Metrics", false)));
         run(&mut app, METRICS, &json!({})).unwrap().unwrap();
         let runs = metrics_runs(&app, &id);
-        assert!(runs.iter().all(|(_, on, _)| *on), "{runs:?}");
+        assert_eq!(text_where(&runs, |on, _| on), "かなAB", "{runs:?}");
     }
 
     /// With Real-time Drawing off, Proportional Metrics and H or V Style decide from the text with

@@ -65,7 +65,7 @@ fn turning_it_on_snaps_the_path_in_one_undo_step() {
     assert_eq!(points(&s, id), before);
     // An odd stroke weight centered on the path puts the edges on half points, and the stroke
     // weight becomes whole.
-    s.execute("stroke.set", &json!({"weight": 0.8})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 1.2})).unwrap();
     s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
     assert_eq!(points(&s, id), [(10.5, 20.5), (40.5, 20.5), (40.5, 30.5), (10.5, 30.5)]);
     assert_eq!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width(), 1.0);
@@ -110,6 +110,167 @@ fn it_stays_aligned_through_transforms() {
     s.execute("object.move", &json!({"dx": 0.25, "dy": 0.0})).unwrap();
     assert!(whole(&points(&s, id)), "{:?}", points(&s, id));
     assert!(close(points(&s, other)[0], (before[0].0 + 0.25, before[0].1)));
+}
+
+/// A width or height given to `object.setBounds` (the Transform fields) that is not a whole number
+/// of points gives a pixel-aligned path the whole size nearest it, with and without Use Preview
+/// Bounds, about the reference point. Snapping each edge on its own gave 2 mm (5.67 pt) as 5 pt.
+/// An aligned ellipse, which has no straight segments to snap, takes the size as given.
+#[test]
+fn set_bounds_gives_a_pixel_aligned_path_the_nearest_whole_size() {
+    let width = |s: &Session, id: u64| s.transform_box(&[NodeId(id)]).unwrap().rect.width();
+    for (preview, asked, got) in [(false, 5.669_291, 6.0), (false, 6.4, 6.0), (true, 5.669_291, 6.0), (true, 7.2, 7.0)] {
+        let mut s = new_doc();
+        let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
+        s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        s.execute("object.setBounds", &json!({"width": asked, "reference": 4})).unwrap();
+        assert!((width(&s, id) - got).abs() < 1e-9, "preview {preview}, {asked}: {}", width(&s, id));
+        let pts = points(&s, id);
+        assert!(pts.iter().all(|(x, y)| (x - x.floor() - 0.5).abs() < 1e-9 && (y - y.floor() - 0.5).abs() < 1e-9), "{pts:?}");
+        // About the center: it stays within half a point of where it was.
+        let centre = (pts[0].0 + pts[1].0) / 2.0;
+        assert!((centre - 12.0).abs() <= 0.5 + 1e-9, "preview {preview}, {asked}: centre {centre}");
+    }
+    // With `proportional`, the height follows the whole width: 3 × 20 pt scaled to 6 pt wide is 40 pt tall.
+    let mut s = new_doc();
+    let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 5.669_291, "proportional": true})).unwrap();
+    let r = s.transform_box(&[NodeId(id)]).unwrap().rect;
+    assert!((r.width() - 6.0).abs() < 1e-9 && (r.height() - 40.0).abs() < 1e-9, "{r:?}");
+    let mut s = new_doc();
+    let id = s.execute("shape.ellipse", &json!({"x": 10.2, "y": 20.3, "width": 3.1, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [id]})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 5.669_291})).unwrap();
+    assert!((width(&s, id) - 5.669_291).abs() < 1e-9, "{}", width(&s, id));
+}
+
+/// `object.setBounds` rounds only the sides given: a move of two pixel-aligned paths whose snap
+/// changes their combined width does not scale them, and with `proportional`, a null width counts
+/// as omitted, so the height given leads and comes out whole.
+#[test]
+fn set_bounds_rounds_only_the_sides_given() {
+    let mut s = new_doc();
+    let a = path(&mut s, "M0.5 0.5 L2.5 0.5 L2.5 10.5 L0.5 10.5 Z", 1.0);
+    let b = path(&mut s, "M8 0 L10 0 L10 10 L8 10 Z", 2.0);
+    s.execute("object.setPixelAligned", &json!({"ids": [a, b]})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("object.setBounds", &json!({"x": 1, "reference": 0, "strokes": false})).unwrap();
+    // The move by 0.5 pt snaps A to 1.5 and B back to 8: a retry scaled for a whole combined width
+    // would move B to 9.
+    assert_eq!(points(&s, a), [(1.5, 0.5), (3.5, 0.5), (3.5, 10.5), (1.5, 10.5)]);
+    assert_eq!(points(&s, b), [(8.0, 0.0), (10.0, 0.0), (10.0, 10.0), (8.0, 10.0)]);
+    let mut s = new_doc();
+    let id = path(&mut s, "M10.5 20.5 L30.5 20.5 L30.5 23.5 L10.5 23.5 Z", 1.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("object.setBounds", &json!({"width": null, "height": 5.669_291, "proportional": true})).unwrap();
+    let r = s.transform_box(&[NodeId(id)]).unwrap().rect;
+    assert!((r.height() - 6.0).abs() < 1e-9 && (r.width() - 40.0).abs() < 1e-9, "{r:?}");
+    // A height not given does not count toward how near a size is: 5.49 pt snaps to 6 × 2 pt, and the
+    // retry's 4.5 × 2.5 pt is further from the width given, so the 6 pt width stays.
+    let mut s = new_doc();
+    let a = path(&mut s, "M1.5 0.5 L3.5 0.5 L3.5 2.5 L1.5 2.5 Z", 1.0);
+    let b = path(&mut s, "M0 0 L3 0 L3 2 L0 2 Z", 2.0);
+    s.execute("object.setPixelAligned", &json!({"ids": [a, b]})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 5.49, "x": 2.49, "reference": 4, "strokes": true})).unwrap();
+    let r = s.transform_box(&[NodeId(a), NodeId(b)]).unwrap().rect;
+    assert!((r.width() - 6.0).abs() < 1e-9, "{r:?}");
+}
+
+/// A width and height given to `object.setBounds` in the proportion of a pixel-aligned path (as
+/// Replace with Top Object's proportional fit gives them) keep that proportion when the width is
+/// rounded: 3 × 20 pt asked for 5.67 × 37.8 pt becomes 6 × 40 pt, not 6 × 38 pt.
+#[test]
+fn set_bounds_keeps_a_size_given_in_proportion_in_proportion() {
+    let mut s = new_doc();
+    let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let w = 5.669_291;
+    s.execute("object.setBounds", &json!({"width": w, "height": 20.0 * w / 3.0, "strokes": false})).unwrap();
+    let r = s.transform_box(&[NodeId(id)]).unwrap().rect;
+    assert!((r.width() - 6.0).abs() < 1e-9 && (r.height() - 40.0).abs() < 1e-9, "{r:?}");
+}
+
+/// With `typeAreas`, `object.setBounds` of a pixel-aligned path and area type reshapes the type
+/// area, keeping the type's size, and the selection comes within half a point of the width asked
+/// for, with and without Use Preview Bounds.
+#[test]
+fn set_bounds_with_type_areas_reshapes_area_type_beside_a_pixel_aligned_path() {
+    for preview in [false, true] {
+        for asked in [20.03, 28.43, 31.67] {
+            let mut s = new_doc();
+            let area = json!({"x": 15, "y": 20, "size": 12, "area": {"width": 8, "height": 20}, "text": "WWWWWWW"});
+            let t = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+            let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
+            s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+            s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+            s.execute("select.set", &json!({"ids": [id, t]})).unwrap();
+            s.execute("object.setBounds", &json!({"width": asked, "reference": 2, "typeAreas": true})).unwrap();
+            let w = s.transform_box(&[NodeId(id), NodeId(t)]).unwrap().rect.width();
+            assert!((w - asked).abs() <= 0.5 + 1e-9, "preview {preview}, {asked}: {w}");
+            let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(t)).unwrap().kind else { panic!("not type") };
+            assert_eq!(text.xf.as_coeffs()[..4], [1.0, 0.0, 0.0, 1.0], "preview {preview}, {asked}: the type keeps its size");
+        }
+    }
+}
+
+/// A path of a pixel-aligned compound path given a width on its own (Group Selection) snaps with
+/// the compound path, and `object.setBounds` measures it after that snap: 3 pt asked for 5.67 pt
+/// comes out 6 pt wide, not the 5 pt that snapping each edge gives.
+#[test]
+fn set_bounds_gives_a_path_of_an_aligned_compound_path_the_nearest_whole_size() {
+    let mut s = new_doc();
+    let a = path(&mut s, "M100 100 L103 100 L103 120 L100 120 Z", 2.0);
+    let b = path(&mut s, "M200 100 L210 100 L210 110 L200 110 Z", 2.0);
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [c]})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    // The 3 pt wide path: about its center at 101.5, 5.67 pt spans 98.67 to 104.33, which snaps to 99 to 104.
+    let n = s.doc().unwrap().doc.node(NodeId(c)).unwrap().clone();
+    let Some(member) = n.children().unwrap().iter().find(|m| m.geometric_bounds().is_some_and(|b| (b.width() - 3.0).abs() < 1e-9)).map(|m| m.id.0)
+    else {
+        panic!("no 3 pt path in the compound path");
+    };
+    s.execute("select.set", &json!({"ids": [member]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 5.669_291, "reference": 4, "strokes": false})).unwrap();
+    let r = s.transform_box(&[NodeId(member)]).unwrap().rect;
+    assert!((r.width() - 6.0).abs() < 1e-9, "{r:?}");
+    assert!(whole(&compound_points(&s, c)), "{:?}", compound_points(&s, c));
+}
+
+/// `object.setBounds` measures a size it may round after the snap of a pixel-aligned symbol's
+/// instance that the scale leaves at its natural size. A 3 pt aligned path beside a 0.34 pt instance
+/// at 1/1.9 of its natural width, asked for 5.7 pt: the scale by 1.9 leaves the path 5 pt wide and
+/// the instance at its natural size, centered at x = 14.52. The instance then moves to x = 15, so
+/// the result is 5.67 pt wide, not the 6 pt a retry gives when that snap is left out of the measure.
+#[test]
+fn set_bounds_measures_the_snap_of_a_pixel_aligned_symbol_instance() {
+    let mut s = new_doc();
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 0.34, "height": 0.34})).unwrap();
+    let inst = s.execute("symbol.new", &json!({"name": "Dot", "alignToPixelGrid": true})).unwrap()["id"].as_u64().unwrap();
+    let [na, _, _, nd, e, f] = instance_xf(&s, inst).as_coeffs();
+    let pts = placed_points(&s, inst);
+    let (left, top) = pts.iter().fold((f64::INFINITY, f64::INFINITY), |(x, y), p| (x.min(p.0), y.min(p.1)));
+    // The instance's position is the center of its art.
+    assert!((left + 0.17 - e).abs() < 1e-9, "{left} {e}");
+    // Its center at x = 12 + 2.52/1.9, at 1/1.9 of its natural width, inside the path's box.
+    let wanted = craft_geom::Affine::new([na / 1.9, 0.0, 0.0, nd, 12.0 + 2.52 / 1.9, f + 25.0 - top]);
+    s.execute("select.set", &json!({"ids": [inst]})).unwrap();
+    s.execute("object.transform", &json!({"matrix": (wanted * instance_xf(&s, inst).inverse()).as_coeffs()})).unwrap();
+    let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
+    s.execute("object.setPixelAligned", &json!({"ids": [id]})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [id, inst]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 5.7, "reference": 4, "strokes": false})).unwrap();
+    let w = s.transform_box(&[NodeId(id), NodeId(inst)]).unwrap().rect.width();
+    assert!((w - 5.67).abs() < 1e-6, "{w} {:?} {:?}", points(&s, id), placed_points(&s, inst));
 }
 
 /// Art moved with its artboard stays on the pixel grid.
@@ -187,9 +348,10 @@ fn compound_points(s: &Session, id: u64) -> Vec<(f64, f64)> {
     n.children().unwrap().iter().flat_map(|k| k.path_data().unwrap().anchors().map(|(_, _, a)| (a.p.x, a.p.y)).collect::<Vec<_>>()).collect()
 }
 
-/// A stroke edit on a pixel-aligned path rounds the new weight and snaps the path again: a 0.8 pt
-/// weight becomes 1 pt with the edges on half points, a centered 3 pt stroke keeps the edges on
-/// half points, and Stroke Weight Up keeps the weight whole; all in the stroke edit's one undo step.
+/// A stroke edit on a pixel-aligned path rounds a new weight of 1 pt or more and snaps the path
+/// again: a 1.2 pt weight becomes 1 pt with the edges on half points, a centered 3 pt stroke keeps
+/// the edges on half points, and Stroke Weight Up keeps the weight whole; all in the stroke edit's
+/// one undo step.
 #[test]
 fn stroke_edits_keep_it_aligned() {
     let mut s = new_doc();
@@ -197,7 +359,7 @@ fn stroke_edits_keep_it_aligned() {
     s.execute("object.setPixelAligned", &json!({})).unwrap();
     assert_eq!(points(&s, id), [(10.0, 21.0), (41.0, 21.0), (41.0, 30.0), (10.0, 30.0)]);
     let steps = undo_len(&s);
-    s.execute("stroke.set", &json!({"weight": 0.8})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 1.2})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width(), 1.0);
     assert_eq!(points(&s, id), [(10.5, 21.5), (41.5, 21.5), (41.5, 30.5), (10.5, 30.5)]);
     assert_eq!(undo_len(&s), steps + 1);
@@ -205,11 +367,12 @@ fn stroke_edits_keep_it_aligned() {
     assert!(whole(&points(&s, id)), "{:?}", points(&s, id));
     s.execute("stroke.set", &json!({"weight": 3})).unwrap();
     let pts = points(&s, id);
+    assert_eq!(pts.len(), 4, "{pts:?}");
     assert!(pts.iter().all(|(x, y)| (x - x.floor() - 0.5).abs() < 1e-9 && (y - y.floor() - 0.5).abs() < 1e-9), "{pts:?}");
     // Inside alignment puts the stroke within the path, so the anchors go back to whole points.
     s.execute("stroke.set", &json!({"align": "inside"})).unwrap();
     assert!(whole(&points(&s, id)), "{:?}", points(&s, id));
-    s.execute("stroke.set", &json!({"align": "center", "weight": 0.6})).unwrap();
+    s.execute("stroke.set", &json!({"align": "center", "weight": 1.4})).unwrap();
     s.execute("stroke.weightUp", &json!({})).unwrap();
     let w = s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width();
     assert_eq!(w, w.round(), "{w}");
@@ -328,6 +491,45 @@ fn a_path_with_live_corners_snaps_its_inner_edges() {
     assert!(pts.iter().all(|p| (p.1 - 20.3).abs() > 1e-6), "{pts:?}");
 }
 
+/// With relative radii, a move that bends a straightened corner and that the snap takes back
+/// leaves the path, its stored radius and the undo history as they were, and the corner rounds at
+/// its radius when a later move bends it.
+#[test]
+fn a_snap_that_takes_back_a_move_keeps_a_straightened_corners_relative_radius() {
+    let mut s = new_doc();
+    let id = path(&mut s, "M10 10 L40 20 L70 10 L70 40 L10 40 Z", 2.0);
+    s.execute("object.setLiveShape", &json!({"id": id, "corners": [1], "radius": 4})).unwrap();
+    // The corner's two anchors as drawn are 1 and 2: straighten it.
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": -10.0})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id, "relativeRadii": true})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [id]})).unwrap();
+    let live = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone();
+        let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("no Live Corners") };
+        (path.clone(), live.clone())
+    };
+    let (path_before, live_before) = live(&s);
+    assert_eq!(points(&s, id), [(10.0, 10.0), (40.0, 10.0), (70.0, 10.0), (70.0, 40.0), (10.0, 40.0)]);
+    let undo = undo_len(&s);
+    // The straight corner and the anchor after it: the move bends the corner, the snap undoes it.
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": 0.3})).unwrap();
+    let (path_after, live_after) = live(&s);
+    assert_eq!(path_after, path_before);
+    assert_eq!(live_after, live_before, "the stored radius is unchanged");
+    assert_eq!(undo_len(&s), undo, "no undo step for a move the snap took back");
+    // Bend it again: it rounds at 4 points.
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": 10.0})).unwrap();
+    let (path, live) = live(&s);
+    let c = vectorcraft_doc::LiveCorners::new(&path, Some(&*live)).unwrap();
+    assert!((c.drawn_radius(1) - 4.0).abs() < 1e-6, "{live:?}");
+}
+
 /// `path.setAnchors` and `object.setLiveShape` snap a pixel-aligned path again after they replace
 /// its geometry.
 #[test]
@@ -410,7 +612,7 @@ fn a_linked_opacity_mask_follows_a_snap() {
     s.execute("object.setPixelAligned", &json!({"ids": [o]})).unwrap();
     let to = s.doc().unwrap().doc.node(NodeId(o)).unwrap().geometric_bounds().unwrap();
     assert_eq!(points(&s, o), [(10.0, 21.0), (41.0, 21.0), (41.0, 30.0), (10.0, 30.0)]);
-    let at = |r: vectorcraft_geom::Rect, x: f64, y: f64| ((x - r.x0) / r.width(), (y - r.y0) / r.height());
+    let at = |r: craft_geom::Rect, x: f64, y: f64| ((x - r.x0) / r.width(), (y - r.y0) / r.height());
     let after = mask_bounds(&s);
     assert!(close(at(to, after.x0, after.y0), at(from, mask.x0, mask.y0)), "{after:?} from {mask:?}");
     assert!(close(at(to, after.x1, after.y1), at(from, mask.x1, mask.y1)), "{after:?} from {mask:?}");
@@ -476,6 +678,25 @@ fn paths_added_to_or_moved_in_an_aligned_compound_path_keep_it_aligned() {
     s.execute("object.slice.move", &json!({"slices": [member], "dx": 0.3, "dy": 0.4})).unwrap();
     let pts = compound_points(&s, c);
     assert!(halves(&pts), "slice: {pts:?}");
+}
+
+/// A path that `node.move` puts into a pixel-aligned compound path snaps with it, though neither
+/// the path nor where it came from was pixel-aligned.
+#[test]
+fn a_path_node_move_puts_into_an_aligned_compound_path_snaps() {
+    let mut s = new_doc();
+    let a = path(&mut s, "M100 100 L110 100 L110 110 L100 110 Z", 1.0);
+    let b = path(&mut s, "M200 100 L210 100 L210 110 L200 110 Z", 1.0);
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [c]})).unwrap();
+    let loose = path(&mut s, "M300.25 100 L310 100 L310 110 L300.25 110 Z", 1.0);
+    assert!(!aligned(&s, loose));
+    s.execute("node.move", &json!({"id": loose, "parent": c, "index": 99})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(NodeId(loose)), Some(NodeId(c)));
+    let pts = compound_points(&s, c);
+    assert_eq!(pts.len(), 12);
+    assert!(halves(&pts), "{pts:?}");
 }
 
 /// Art moved by Artboard Options with Move Artwork with Artboard, and the art copies of an
@@ -577,23 +798,29 @@ fn the_art_of_a_linked_opacity_mask_keeps_it_aligned() {
     let m = path(&mut s, "M12 23 L39 23 L39 28 L12 28 Z", 2.0);
     s.execute("object.setPixelAligned", &json!({"ids": [m]})).unwrap();
     s.execute("transparency.makeOpacityMask", &json!({"ids": [o, m]})).unwrap();
-    let mask_points = |s: &Session| {
-        let n = s.doc().unwrap().doc.node(NodeId(o)).unwrap().clone();
+    let mask_points = |s: &Session, id: u64| {
+        let n = s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone();
         let mask = n.extras().mask.clone().expect("an opacity mask");
         assert!(mask.art.extras().pixel_aligned);
         mask.art.path_data().unwrap().anchors().map(|(_, _, a)| (a.p.x, a.p.y)).collect::<Vec<_>>()
     };
     s.execute("select.set", &json!({"ids": [o]})).unwrap();
     s.execute("object.move", &json!({"dx": 0.3, "dy": 0.4})).unwrap();
-    assert_eq!(mask_points(&s), [(12.0, 23.0), (39.0, 23.0), (39.0, 28.0), (12.0, 28.0)]);
-    // The masked path inside a pixel-aligned compound path.
+    assert_eq!(mask_points(&s, o), [(12.0, 23.0), (39.0, 23.0), (39.0, 28.0), (12.0, 28.0)]);
+    // A pixel-aligned compound path made with the masked path at the back takes its mask.
+    // The masked path in front keeps its own mask inside it.
     let other = path(&mut s, "M110 21 L141 21 L141 30 L110 30 Z", 2.0);
+    let om = path(&mut s, "M112 23 L139 23 L139 28 L112 28 Z", 2.0);
+    s.execute("object.setPixelAligned", &json!({"ids": [om]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [other, om]})).unwrap();
     s.execute("select.set", &json!({"ids": [o, other]})).unwrap();
     let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
     s.execute("object.setPixelAligned", &json!({"ids": [c]})).unwrap();
     s.execute("select.set", &json!({"ids": [c]})).unwrap();
     s.execute("object.move", &json!({"dx": 0.3, "dy": 0.4})).unwrap();
-    assert!(whole(&mask_points(&s)), "{:?}", mask_points(&s));
+    assert!(s.doc().unwrap().doc.node(NodeId(o)).unwrap().extras().mask.is_none());
+    assert!(whole(&mask_points(&s, c)), "{:?}", mask_points(&s, c));
+    assert!(whole(&mask_points(&s, other)), "{:?}", mask_points(&s, other));
 }
 
 /// The start point of path object `id`'s placed gradient fill.
@@ -763,8 +990,10 @@ fn objects_on_path_members_stay_on_the_grid() {
     // Editing the path places the member again, and it goes back on the grid.
     let anchors = json!([{"x": 0.6, "y": 120.7}, {"x": 300.6, "y": 120.7}]);
     s.execute("path.setAnchors", &json!({"id": spine, "subpaths": [{"anchors": anchors, "closed": false}]})).unwrap();
-    assert!(whole(&points(&s, a)), "path edited: {:?}", points(&s, a));
-    assert!(points(&s, a).iter().all(|(_, y)| *y > 105.0), "followed the path: {:?}", points(&s, a));
+    let placed = points(&s, a);
+    assert_eq!(placed.len(), 4, "{placed:?}");
+    assert!(whole(&placed), "path edited: {placed:?}");
+    assert!(placed.iter().all(|(_, y)| *y > 105.0), "followed the path: {placed:?}");
 }
 
 fn align_new(s: &Session) -> bool {
@@ -871,6 +1100,55 @@ fn align_new_objects_reaches_grids_flares_and_add_on_shapes() {
     s.execute("object.setPixelAligned", &json!({"ids": [later]})).unwrap();
     assert_eq!(points(&s, drawn), points(&s, later));
     assert_ne!(points(&s, drawn), unaligned, "the box has segments to snap");
+}
+
+/// A stroke weight below 1 pt on a pixel-aligned path is kept as it was set, by `stroke.set`, by
+/// Stroke Weight Down from 1 pt and for art drawn with it, and the path still snaps, its horizontal
+/// and vertical segments on whole points (the painted edges of the thin stroke fall between grid
+/// lines); a weight of 1 pt or more still becomes whole. Covers the lines of a rectangular
+/// grid drawn while Align New Objects to Pixel Grid is on (#11244).
+#[test]
+fn a_stroke_weight_below_one_point_is_kept() {
+    let mut s = new_doc();
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    let grid = s.execute("shape.rectangularGrid", &json!({"x": 10.3, "y": 20.6, "width": 100.4, "height": 50.7})).unwrap()["id"].as_u64().unwrap();
+    let lines: Vec<u64> = s.doc().unwrap().doc.node(NodeId(grid)).unwrap().children().unwrap().iter().map(|c| c.id.0).collect();
+    assert!(lines.len() > 1, "the grid has a frame and dividers: {lines:?}");
+    s.execute("select.set", &json!({"ids": [grid]})).unwrap();
+    let steps = undo_len(&s);
+    s.execute("stroke.set", &json!({"weight": 0.5})).unwrap();
+    assert_eq!(undo_len(&s), steps + 1);
+    assert!(
+        lines.iter().all(|id| aligned(&s, *id) && !strokes(&s, *id).is_empty() && strokes(&s, *id).iter().all(|(_, w)| *w == 0.5)),
+        "{:?}",
+        lines.iter().map(|id| strokes(&s, *id)).collect::<Vec<_>>()
+    );
+    // A weight that is not odd puts a divider on a whole point across its length, and the frame
+    // has every corner on whole points.
+    let on_whole = |p: &[(f64, f64)]| {
+        whole(p) || (p.iter().all(|q| q.1 == p[0].1) && p[0].1 == p[0].1.round()) || (p.iter().all(|q| q.0 == p[0].0) && p[0].0 == p[0].0.round())
+    };
+    assert!(lines.iter().all(|id| on_whole(&points(&s, *id))), "{:?}", lines.iter().map(|id| points(&s, *id)).collect::<Vec<_>>());
+    // A rectangle drawn with the 0.5 pt stroke keeps it.
+    let rect = s.execute("shape.rectangle", &json!({"x": 10.3, "y": 200.6, "width": 30.4, "height": 9.7})).unwrap()["id"].as_u64().unwrap();
+    assert!(aligned(&s, rect));
+    assert_eq!(strokes(&s, rect).iter().map(|(_, w)| *w).collect::<Vec<_>>(), [0.5]);
+    assert_eq!(points(&s, rect), [(10.0, 201.0), (41.0, 201.0), (41.0, 210.0), (10.0, 210.0)]);
+    // Stroke Weight Down from 1 pt goes below it.
+    s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+    s.execute("stroke.weightDown", &json!({})).unwrap();
+    let w = s.doc().unwrap().doc.node(NodeId(rect)).unwrap().appearance.stroke_width();
+    assert!(w > 0.0 && w < 1.0, "{w}");
+    // 1 pt or more still becomes whole.
+    s.execute("stroke.set", &json!({"weight": 1.4})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(NodeId(rect)).unwrap().appearance.stroke_width(), 1.0);
+    // Turning the property on keeps a weight below 1 pt too.
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": false})).unwrap();
+    let plain = path(&mut s, "M110.3 20.6 L140.7 20.6 L140.7 30.3 L110.3 30.3 Z", 0.3);
+    assert!(!aligned(&s, plain));
+    s.execute("object.setPixelAligned", &json!({"ids": [plain]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(NodeId(plain)).unwrap().appearance.stroke_width(), 0.3);
+    assert_eq!(points(&s, plain), [(110.0, 21.0), (141.0, 21.0), (141.0, 30.0), (110.0, 30.0)]);
 }
 
 /// The document's Align New Objects to Pixel Grid is saved in the native file only when on and
@@ -1122,7 +1400,7 @@ fn not_aligned_to_pixel_grid_leaves_out_meshes_placed_documents_and_guides_but_t
     let mut d = vectorcraft_doc::Document::new(50.0, 50.0);
     let layer = d.layers[0].id;
     let id = d.alloc_id();
-    let rect = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.5, 0.5, 40.0, 40.0));
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.5, 0.5, 40.0, 40.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(20, 20, 230));
     let look = vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0);
     d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, rect, look)).unwrap();
@@ -1177,7 +1455,7 @@ fn placed_points(s: &Session, inst: u64) -> Vec<(f64, f64)> {
 }
 
 /// The transform of symbol instance `inst`.
-fn instance_xf(s: &Session, inst: u64) -> vectorcraft_geom::Affine {
+fn instance_xf(s: &Session, inst: u64) -> craft_geom::Affine {
     match &s.doc().unwrap().doc.node(NodeId(inst)).unwrap().kind {
         NodeKind::SymbolInstance { xf, .. } => *xf,
         _ => panic!("{inst} is not a symbol instance"),
@@ -1349,7 +1627,7 @@ fn unlinked_mask_art_in_a_pixel_aligned_symbol_snaps_at_natural_size() {
     }
     s.execute("select.set", &json!({"ids": [r]})).unwrap();
     let inst = s.execute("symbol.new", &json!({"name": "Px"})).unwrap()["id"].as_u64().unwrap();
-    assert_ne!(s.doc().unwrap().doc.symbol_natural_xf("Px"), vectorcraft_geom::Affine::IDENTITY);
+    assert_ne!(s.doc().unwrap().doc.symbol_natural_xf("Px"), craft_geom::Affine::IDENTITY);
     {
         let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let sym = d.symbols.iter_mut().find(|x| x.name == "Px").unwrap();
@@ -1465,6 +1743,7 @@ fn an_instance_snapped_to_the_grid_moves_its_linked_mask() {
     assert!(whole(&[(e, f)]) && (e, f) != (e0, f0), "{e} {f}");
     let moved: Vec<_> = mask_before.iter().map(|(x, y)| (x + e - e0, y + f - f0)).collect();
     let after = mask_points(&s, linked);
+    assert!(!moved.is_empty() && after.len() == moved.len(), "{after:?} != {moved:?}");
     assert!(moved.iter().zip(&after).all(|(a, b)| close(*a, *b)), "{after:?} != {moved:?}");
     assert!(whole(&placed_points(&s, unlinked)));
     assert_eq!(mask_points(&s, unlinked), unlinked_before);

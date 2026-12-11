@@ -24,6 +24,11 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+/// `text` as a quoted script string literal, with its quotes, backslashes and line breaks escaped.
+fn js_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap()
+}
+
 /// Runs `main/main.jsx` in `base`, with the text `text`.
 fn run(base: &Path, text: &str) -> Result<Value> {
     let main = base.join("main/main.jsx");
@@ -443,11 +448,12 @@ fn script_file_name_names_the_file_of_the_code_that_reads_it() {
 
 #[test]
 fn script_eval_file_outside_scope_refused() {
-    let base = folder("evaloutside");
+    // The apostrophe in the folder name would end a quoted script string.
+    let base = folder("eval'outside");
     write(&base.join("outside.jsx"), "1;");
-    let absolute = base.join("outside.jsx").to_string_lossy().replace('\\', "/");
+    let absolute = js_string(&base.join("outside.jsx").to_string_lossy().replace('\\', "/"));
     let script = format!(
-        "var out = [];\ntry {{ $.evalFile('../outside.jsx'); }} catch (e) {{ out.push(String(e)); }}\ntry {{ $.evalFile('{absolute}'); }} catch (e) {{ out.push(String(e)); }}\nvc.log(out);"
+        "var out = [];\ntry {{ $.evalFile('../outside.jsx'); }} catch (e) {{ out.push(String(e)); }}\ntry {{ $.evalFile({absolute}); }} catch (e) {{ out.push(String(e)); }}\nvc.log(out);"
     );
     let r = run(&base, &script).unwrap();
     let out = r["log"][0].as_array().unwrap();
@@ -458,6 +464,21 @@ fn script_eval_file_outside_scope_refused() {
     // A script given as text has no folder to read from.
     let e = Session::new().execute("script.run", &json!({"source": "$.evalFile('x.jsx');"})).unwrap_err().to_string();
     assert!(e.contains("script file read refused: x.jsx"), "{e}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A refused absolute path whose URI form is read by no candidate either keeps the refusal of
+/// the path as written, not a missing file.
+#[cfg(not(windows))]
+#[test]
+fn script_eval_file_keeps_the_refusal_when_no_uri_form_is_read() {
+    let base = folder("eval'uri");
+    write(&base.join("out%20side.jsx"), "1;");
+    let absolute = base.join("out%20side.jsx").to_string_lossy().into_owned();
+    let script = format!("try {{ $.evalFile({}); }} catch (e) {{ vc.log(String(e)); }}", js_string(&absolute));
+    let r = run(&base, &script).unwrap();
+    let e = r["log"][0].as_str().unwrap_or_default().to_string();
+    assert!(e.starts_with(&format!("Error: script file read refused: {absolute}")), "{e}");
     let _ = std::fs::remove_dir_all(base);
 }
 

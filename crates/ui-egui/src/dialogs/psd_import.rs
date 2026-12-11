@@ -332,7 +332,7 @@ mod tests {
         let drop_on_first = |app: &mut VectorcraftApp| {
             app.session.set_active(0);
             let st = app.session.doc().unwrap();
-            let target = DropTarget::Place(DropAt { doc: st.uid, reverts: st.reverts, at: vectorcraft_geom::Point::new(50.0, 50.0), embed: true });
+            let target = DropTarget::Place(DropAt { doc: st.uid, reverts: st.reverts, at: craft_geom::Point::new(50.0, 50.0), embed: true });
             crate::place::drop_files(app, vec![(target, ("poster.psd".into(), None, psd.clone()))]);
             assert!(host::is_open(app, KIND));
             // Another document becomes active while the dialog is open.
@@ -502,7 +502,7 @@ mod tests {
         host::confirm(&mut app, KIND).unwrap();
         let st = app.session.doc().unwrap();
         assert_eq!(st.doc.slices.len(), 1);
-        assert_eq!(st.doc.slices[0].rect, vectorcraft_geom::Rect::new(40.0, 40.0, 50.0, 50.0));
+        assert_eq!(st.doc.slices[0].rect, craft_geom::Rect::new(40.0, 40.0, 50.0, 50.0));
         // Several files placed together take the choice made last.
         let mut q = json!({});
         app.ui.psd_import = json!({"layers": true, "importSlices": false});

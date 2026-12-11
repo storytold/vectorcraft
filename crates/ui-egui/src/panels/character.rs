@@ -4,9 +4,9 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::SystemTime;
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
 use craft::behavior::EditEvent;
@@ -33,7 +33,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{CharStyle, NodeId, NodeKind, SymbolPart};
+use vectorcraft_doc::{CharStyle, NodeId, NodeKind, SymbolPart, TextKind};
 use vectorcraft_engine::DocState;
 use vectorcraft_tools::{Mods, ToolKey};
 
@@ -47,13 +47,47 @@ use crate::font_menu;
 /// attributes of the paragraph the selection starts in (else of the first paragraph).
 /// Font/paragraph controls and named-style capture use this; dimensional fields use `shared_effective`.
 pub(crate) fn text_style(app: &VectorcraftApp) -> Option<(CharStyle, vectorcraft_doc::ParaStyle)> {
-    if let Some((id, a, b)) = text_editing(app)
-        && let Some(NodeKind::Text(t)) = app.session.active().and_then(|d| d.doc.node(id)).map(|n| &n.kind)
+    let state = app.session.active()?;
+    // Hover changes the canvas, but the picker compares its next row click against the committed font. The
+    // range is clamped to that document's text too, which a preview's reflow of a threaded story shortens.
+    let doc = state.interaction.as_ref().filter(|_| app.font_preview_owner.is_some()).map_or(&state.doc, |preview| &preview.doc);
+    if let Some((id, a, b)) = editing_in(app, doc)
+        && let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind)
     {
         return Some((vectorcraft_text::edit::insertion_style(&t.runs, a, b), t.para_at(t.paragraphs_in(a, a).start).clone()));
     }
-    let t = first_selected_text(app)?;
+    let NodeKind::Text(t) = &first_selected_text_node_in(state, doc)?.kind else { return None };
     Some((t.first_style(), t.para_at(0).clone()))
+}
+
+/// The character style [`font_menu::font_fields`] shows: [`text_style`]'s, or, during a wheel run over them, the
+/// style the selected characters have in the notch's preview, which can move them on to the next frame of their
+/// story. The family picker cancels a wheel run whose field is given a family other than the run's first or latest.
+/// The family field of [`controls`] reports a wheel run only when it ends, so no preview changes its value.
+pub(crate) fn font_field_style(app: &VectorcraftApp) -> Option<CharStyle> {
+    let preview = || {
+        let state = app.session.active()?;
+        let run = state.interaction.as_ref().filter(|it| it.label == font_menu::PREVIEW_LABEL && app.font_preview_owner.is_none())?;
+        // At a caret the run sets the whole frame, so the characters left there have its style.
+        let (id, a, _) = editing_in(app, &run.doc).filter(|&(_, a, b)| b > a)?;
+        let story = run.doc.story_of(id);
+        let edited = story.iter().position(|&frame| frame == id)?;
+        let mut offset = a;
+        for &frame in story.iter().take(edited) {
+            let NodeKind::Text(text) = &run.doc.node(frame)?.kind else { return None };
+            offset += vectorcraft_text::edit::runs_len(&text.runs);
+        }
+        for &frame in &story {
+            let NodeKind::Text(text) = &state.doc.node(frame)?.kind else { return None };
+            let len = vectorcraft_text::edit::runs_len(&text.runs);
+            if offset < len {
+                return Some(vectorcraft_text::edit::insertion_style(&text.runs, offset, len));
+            }
+            offset -= len;
+        }
+        None
+    };
+    preview().or_else(|| text_style(app).map(|(style, _)| style))
 }
 
 /// The first selected text descendant, shared by Character and Paragraph controls.
@@ -68,7 +102,11 @@ pub(crate) fn first_selected_text(app: &VectorcraftApp) -> Option<&vectorcraft_d
 /// their descendants, in selection order, then paint order within each selected object.
 pub(crate) fn first_selected_text_node(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Node> {
     let st = app.session.active()?;
-    for node in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
+    first_selected_text_node_in(st, &st.doc)
+}
+
+fn first_selected_text_node_in<'a>(state: &DocState, doc: &'a vectorcraft_doc::Document) -> Option<&'a vectorcraft_doc::Node> {
+    for node in state.selection.objects.iter().filter_map(|id| doc.node(*id)) {
         let mut text = None;
         node.walk(&mut |n| {
             if text.is_none() && matches!(n.kind, NodeKind::Text(_)) {
@@ -310,7 +348,7 @@ fn run_format_after_typing(app: &mut VectorcraftApp, mut p: Value, editing: Opti
     app.run("text.setRangeStyle", p)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FormatTarget {
     Objects(Vec<NodeId>, Option<SymbolPart>),
     Story(Vec<NodeId>),
@@ -330,6 +368,39 @@ fn format_target(app: &VectorcraftApp, editing: Option<(NodeId, usize, usize)>) 
 pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarget, String> {
     let editing = text_editing_kept(app)?;
     Ok(format_target(app, editing))
+}
+
+/// What a character field edits, as its edit target: the document, how many times File › Revert,
+/// Undo or Redo and other rollbacks (`DocState::rollbacks`) replaced its content (after which a node
+/// id can name another object), as [`crate::panels::SelectionTarget`] counts them, and the
+/// text the changes go to ([`format_target`]): the range or story the Type tool has selected, else
+/// the selected stories. With `caret` set, a caret keeps its offset, since the Character panel's
+/// Kerning field sets the pair at the caret ([`set_kerning`]). Without it, a caret and a range over
+/// the whole text both key as all of the text, which is what `text.setStyle` changes at a caret
+/// ([`range_style`]). A field drops a value typed and not yet committed when this changes, even
+/// where the new text has the same value.
+fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
+    let st = app.session.active()?;
+    // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
+    // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
+    // the length the text has with it ([`pending_text_len`]). The same characters key the same
+    // whether a drag or Select All, whose end lies past the text, selected them.
+    let o = app.session.tool_options();
+    let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
+    let editing = text_editing(app).map(|(id, a, b)| {
+        let (a, b, len) = if unapplied_typing(app, st) {
+            let (a, b) = (offset("start"), offset("end"));
+            pending_text_len(st, id).map_or((a, b, None), |len| (a.min(len), b.min(len), Some(len)))
+        } else {
+            let len = st.doc.node(id).and_then(|node| match &node.kind {
+                NodeKind::Text(t) => Some(vectorcraft_text::edit::runs_len(&t.runs)),
+                _ => None,
+            });
+            (a, b, len)
+        };
+        if caret || (b > a && !(a == 0 && len.is_some_and(|len| b >= len))) { (id, a, b) } else { (id, 0, 0) }
+    });
+    Some((st.uid, st.reverts, st.history_restores, st.rollbacks, format_target(app, editing)))
 }
 
 /// Apply a settings dialog to its opening text only. Compare before keeping typing so a
@@ -621,9 +692,29 @@ pub(crate) fn range_style(app: &mut VectorcraftApp, p: Value) {
 
 /// The text object the Type tool is editing and its selection (clamped to the text).
 pub(crate) fn text_editing(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    editing_in(app, &app.session.active()?.doc)
+}
+
+/// [`text_editing`] clamped to the text a live preview edits ([`preview_base`]).
+pub(crate) fn text_editing_for_preview(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    editing_in(app, preview_base(app)?)
+}
+
+/// The document a live preview edits: the document of the interaction in progress, which each preview
+/// starts from again (`Session::preview`), else the document. A preview reflows a threaded story, so a
+/// frame can hold fewer characters while it shows. The Type tool's own typing interaction is not one a
+/// preview edits, so the document is read while it lasts; a caller begins its preview's interaction
+/// first, which keeps the typing in the document, Real-time Drawing off included.
+pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Document> {
+    let st = app.session.active()?;
+    Some(st.interaction.as_ref().filter(|it| it.label != "Typing").map_or(&*st.doc, |it| &*it.doc))
+}
+
+/// The text object the Type tool is editing and its selection, clamped to that object's text in `doc`.
+fn editing_in(app: &VectorcraftApp, doc: &vectorcraft_doc::Document) -> Option<(NodeId, usize, usize)> {
     let o = app.session.tool_options();
     let id = NodeId(o.get("editing")?.as_u64()?);
-    let len = match &app.session.active()?.doc.node(id)?.kind {
+    let len = match &doc.node(id)?.kind {
         NodeKind::Text(t) => vectorcraft_text::edit::runs_len(&t.runs),
         _ => return None,
     };
@@ -812,7 +903,7 @@ pub(crate) fn text_copy(app: &mut VectorcraftApp, cut: bool) -> bool {
     if let Ok(parsed_runs) = serde_json::from_value::<Vec<vectorcraft_doc::TextRun>>(runs)
         && !parsed_runs.is_empty()
     {
-        let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "", vectorcraft_doc::CharStyle::default());
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", vectorcraft_doc::CharStyle::default());
         t.runs = parsed_runs;
         let node = vectorcraft_doc::Node::new(vectorcraft_doc::NodeId(1), vectorcraft_doc::NodeKind::Text(Box::new(t)));
         let Ok(st) = app.session.doc() else { return false };
@@ -1219,19 +1310,18 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     let languages: Option<Vec<(String, String)>> =
         rows.contains(CharacterRows::STYLE_TOGGLES).then(|| LANGUAGES.iter().map(|(name, _, _)| (name.to_string(), name.to_string())).collect());
     let catalog = vectorcraft_text::FontDb::global().catalog();
-    let before = font_menu::picker_settings(app);
-    let mut settings = before.clone();
-    let document = font_menu::document_family_set(app);
-    let recent = font_menu::recently_added_set(app, SystemTime::now());
-    let sets = font_menu::family_sets(Some(&document[..]), &recent[..]);
+    let mut hold = font_menu::hold(app);
+    let before = hold.settings.clone();
+    let sets = font_menu::family_sets(hold.document.as_deref(), &hold.recently_added);
     let sample = font_menu::sample_text(app);
     let unit = type_unit(app);
+    let target = character_target(app, true);
     let mut source = FontPickerSource::new(catalog)
-        .settings(Bind::bound(&mut settings))
-        .filters(Bind::bound(&mut app.ui.font_filters))
+        .settings(Bind::bound(&mut hold.settings))
+        .filters(Bind::bound(&mut hold.filters))
         .sets(&sets)
         .scripts(&FontScript::ALL)
-        .filter_layout(FilterLayout::Chips);
+        .filter_layout(FilterLayout::Toolbar);
     if let Some(text) = &sample {
         source = source.preview_text(text);
     }
@@ -1240,7 +1330,8 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
-        .anti_alias_methods(&ANTI_ALIAS_METHODS);
+        .anti_alias_methods(&ANTI_ALIAS_METHODS)
+        .edit_target(target);
     if let Some(languages) = &languages {
         controls = controls.languages(languages);
     }
@@ -1248,14 +1339,19 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
         controls = controls.axes(FaceAxes::new(axes, instances).italic(face_of(&current.font_style).2));
     }
     let out = controls.show(ui);
-    font_menu::store_picker_settings(app, &before, settings);
-    let CharacterControlsOutput { picker, preview_family, edits, .. } = out;
+    hold.store(app, &before);
+    let CharacterControlsOutput { picker, preview_family, preview_style, edits, .. } = out;
     if let Some(owner) = picker {
-        font_menu::apply_preview(app, owner, preview_family);
+        font_menu::apply_preview(app, owner, preview_family, preview_style.as_deref());
     }
     for event in edits {
         apply_character_event(app, event);
     }
+}
+
+/// Whether [`show`] draws only the empty state: no type is selected and the Snap to Glyph options are hidden.
+pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
+    text_style(app).is_none() && !app.ui.snap_to_glyph_options
 }
 
 /// The Character panel: the controls over the selected type (an empty state without any), then the
@@ -1314,9 +1410,335 @@ fn snap_to_glyph(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
+/// The byte length of unthreaded text `id` with unapplied typing included ([`pending_parts`]).
+fn pending_text_len(st: &DocState, id: NodeId) -> Option<usize> {
+    pending_parts(st, id).map(|parts| parts.iter().map(|part| part.len()).sum())
+}
+
+/// The bytes of unthreaded text `id` with its `text.editRange` preview included ([`preview_parts`]).
+/// Returns `None` for a frame of a threaded story, whose text can reflow from other frames, or when
+/// the preview cannot be read.
+fn pending_parts(st: &DocState, id: NodeId) -> Option<Vec<&[u8]>> {
+    if st.doc.story_of(id).len() > 1 {
+        return None;
+    }
+    preview_parts(st, id)
+}
+
+/// The bytes of frame `id` with its `text.editRange` preview included, in order and without
+/// copying: the stored runs before the preview's range, the preview's runs, then the stored runs
+/// after the range. Returns `None` when the preview is not an edit of `id`, its range does not fit
+/// the stored text, or its parameters cannot be read. This does not account for threaded reflow.
+fn preview_parts(st: &DocState, id: NodeId) -> Option<Vec<&[u8]>> {
+    let (cmd, params) = st.interaction.as_ref()?.preview.as_ref()?;
+    if cmd != "text.editRange" || params.get("id")?.as_u64()? != id.0 {
+        return None;
+    }
+    let NodeKind::Text(text) = &st.doc.node(id)?.kind else { return None };
+    let start = usize::try_from(params.get("start")?.as_u64()?).ok()?;
+    let end = usize::try_from(params.get("end")?.as_u64()?).ok()?;
+    if end > vectorcraft_text::edit::runs_len(&text.runs) || start > end {
+        return None;
+    }
+    // The bytes of the stored runs from byte `from` to byte `to` of the stored text.
+    let stored = |from: usize, to: usize| {
+        let mut at = 0;
+        text.runs.iter().filter_map(move |run| {
+            let bytes = run.text.as_bytes();
+            let (a, b) = (at, at + bytes.len());
+            at = b;
+            bytes.get(from.clamp(a, b) - a..to.clamp(a, b) - a).filter(|part| !part.is_empty())
+        })
+    };
+    let mut parts: Vec<&[u8]> = stored(0, start).collect();
+    for run in params.get("runs")?.as_array()? {
+        parts.push(run.get("text")?.as_str()?.as_bytes());
+    }
+    parts.extend(stored(end, usize::MAX));
+    Some(parts)
+}
+
+/// The paragraph byte `at` of `parts`, read one after another, is in: how many `\n` come before it.
+fn paragraph_index(parts: &[&[u8]], at: usize) -> usize {
+    let mut left = at;
+    parts
+        .iter()
+        .map(|part| {
+            let taken = left.min(part.len());
+            left -= taken;
+            part.iter().take(taken).filter(|&&c| c == b'\n').count()
+        })
+        .sum()
+}
+
+/// Whether the Type tool's typing is not applied yet: Real-time Drawing off previews it, so the
+/// tool's offsets can reach past the stored text.
+fn unapplied_typing(app: &VectorcraftApp, st: &DocState) -> bool {
+    app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
+        && st.interaction.as_ref().is_some_and(|it| it.label == "Typing" && it.preview.is_some() && Arc::ptr_eq(&it.doc, &st.doc))
+}
+
+/// The document's uid, revert, history restore and rollback counts, the Type tool's offsets during
+/// unapplied typing in threaded text or when its preview cannot be read, the text hash, the count
+/// of story edits ([`story_edits`]), and the paragraphs a change goes to ([`paragraph_target`]).
+/// The hash covers the story's text from its start through the last targeted paragraph, read
+/// across frame breaks, or all of the story's text when the change goes to the whole story. The
+/// hash and the count are 0 when no frame is edited.
+pub(crate) type ParagraphTarget = (u64, u64, u64, u64, Option<(usize, usize)>, u64, u64, FormatTarget);
+
+/// The story text that [`paragraph_target`] last read, for the document uid and first frame in
+/// `key`, with the story byte its targeted paragraphs end at and its count of edits. `doc` is the
+/// document it was read from when no typing preview was read, and the held `Weak` keeps that
+/// allocation from being reused.
+struct StoryEdits {
+    key: (u64, NodeId),
+    doc: Option<Weak<vectorcraft_doc::Document>>,
+    text: Vec<u8>,
+    through: usize,
+    edits: u64,
+    /// The newest undo step's serial ([`vectorcraft_engine::HistoryEntry::serial`]) when the text
+    /// was read, 0 for none.
+    step: u64,
+}
+
+thread_local! {
+    static STORY_EDITS: RefCell<Option<StoryEdits>> = const { RefCell::new(None) };
+}
+
+/// How many edits to the story's text before byte `through` (`usize::MAX` for all of it) this
+/// thread has seen for the story `key`, with `parts` giving its text now. An edit counts when the
+/// text differs from the last read and the changed bytes can start before the last read's
+/// `through`. The changed bytes are placed as early as the common end of the two texts allows, so
+/// deleting or inserting text that repeats the text next to it counts, also where the edit was
+/// after `through`. The count starts at 0 for another story or document. With `doc` set (no
+/// typing preview is read) and the same as the last read's, the text is not read again.
+/// When the text reads the same as the last read's, an undo step made since that is not the first
+/// one is checked as well ([`story_text_changed_between`]): when the story's text in the state it
+/// keeps differs from the last read's in bytes that can start before the last read's `through`, edits between the reads canceled out in the text (deleting a paragraph and
+/// typing it back), and that counts as an edit too. One step that only reflows or formats the text
+/// does not count.
+fn story_edits<'a>(
+    key: (u64, NodeId),
+    doc: Option<&Arc<vectorcraft_doc::Document>>,
+    history: &vectorcraft_engine::History,
+    parts: impl FnOnce() -> Vec<&'a [u8]>,
+    through: usize,
+) -> u64 {
+    let step = history.undo.last().map_or(0, vectorcraft_engine::HistoryEntry::serial);
+    STORY_EDITS.with_borrow_mut(|kept| {
+        if let Some(k) = kept.as_mut().filter(|k| k.key == key)
+            && let (Some(was), Some(doc)) = (&k.doc, doc)
+            && std::ptr::eq(was.as_ptr(), Arc::as_ptr(doc))
+        {
+            k.through = through;
+            return k.edits;
+        }
+        let parts = parts();
+        let len: usize = parts.iter().map(|part| part.len()).sum();
+        let edits = match kept.as_mut() {
+            Some(k) if k.key == key => {
+                let same = k.text.len() == len && parts.iter().flat_map(|part| part.iter()).eq(k.text.iter());
+                if same {
+                    if step != k.step && story_text_changed_between(history, k.step, key.1, &k.text, k.through) {
+                        k.edits += 1;
+                    }
+                    k.through = through;
+                    k.doc = doc.map(Arc::downgrade);
+                    k.step = step;
+                    return k.edits;
+                }
+                let new = parts.iter().flat_map(|part| part.iter());
+                let suffix = k.text.iter().rev().zip(new.rev()).take_while(|(x, y)| x == y).count();
+                let removed = k.text.len().saturating_sub(len);
+                k.edits + u64::from(k.text.len().saturating_sub(suffix).saturating_sub(removed) < k.through)
+            }
+            _ => 0,
+        };
+        *kept = Some(StoryEdits { key, doc: doc.map(Arc::downgrade), text: parts.concat(), through, edits, step });
+        edits
+    })
+}
+
+/// Whether the story that starts at frame `first`, going from `text` through the states kept by
+/// the undo steps made after the step `since` (by serial, 0 for none), other than the first such
+/// step, and back to `text`, had an edit whose changed bytes can start before byte `through`
+/// (`usize::MAX` for all of the story), placed as [`story_edits`] places them. The first step's
+/// state is the one the panel read last, or that state without its unapplied typing, so it is not
+/// checked. → `false` when `since` is no longer in the undo history
+/// (it was undone or trimmed).
+fn story_text_changed_between(history: &vectorcraft_engine::History, since: u64, first: NodeId, text: &[u8], through: usize) -> bool {
+    let start = if since == 0 {
+        0
+    } else {
+        match history.undo.iter().rposition(|e| e.serial() == since) {
+            Some(i) => i + 1,
+            None => return false,
+        }
+    };
+    // No state other than the first one's.
+    if history.undo.len() <= start + 1 {
+        return false;
+    }
+    // Whether going from `old` to `new` changes bytes that can start before byte `through` of
+    // `old`: the texts differ before `through` (with inserted or removed text placed as early as
+    // the text before it allows), or the changed bytes, placed as early as the
+    // common end of the two texts allows as in [`story_edits`], start before it.
+    let changed = |old: &[u8], new: &[u8]| {
+        if old == new {
+            return false;
+        }
+        let mut prefix = old.iter().zip(new.iter()).take_while(|(x, y)| x == y).count();
+        // Text inserted or removed at the first difference can be placed earlier where it repeats
+        // the text before it.
+        let (long, d) = if old.len() >= new.len() { (old, old.len() - new.len()) } else { (new, new.len() - old.len()) };
+        if d > 0 {
+            while prefix > 0 && long[prefix - 1] == long[prefix - 1 + d] {
+                prefix -= 1;
+            }
+        }
+        let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(x, y)| x == y).count();
+        prefix < through || old.len().saturating_sub(suffix).saturating_sub(old.len().saturating_sub(new.len())) < through
+    };
+    // Each state is compared with the one before it, and the last with `text`. An edit that does
+    // not count is after `through`, so it leaves the bytes before `through` where they were.
+    let mut prev = std::borrow::Cow::Borrowed(text);
+    // A kept state is read without building its lookup table ([`vectorcraft_doc::Document::node_uncached`]):
+    // a table per step would add up. The frames are found as [`vectorcraft_doc::Document::story_of`] finds them.
+    for entry in history.undo.iter().skip(start + 1) {
+        let doc = &entry.doc;
+        let frame = |f: &NodeId| matches!(doc.node_uncached(*f).map(|n| &n.kind), Some(NodeKind::Text(t)) if !matches!(t.kind, TextKind::Point));
+        let frames: Vec<NodeId> = match doc.text_threads.iter().find(|thread| thread.contains(&first)) {
+            Some(thread) if frame(&first) => thread.iter().filter(|f| frame(f)).copied().collect(),
+            _ => vec![first],
+        };
+        let next: Vec<u8> = frames
+            .into_iter()
+            .filter_map(|frame| match doc.node_uncached(frame).map(|node| &node.kind) {
+                Some(NodeKind::Text(t)) => Some(t.runs.iter().flat_map(|run| run.text.as_bytes().iter().copied())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if changed(&prev, &next) {
+            return true;
+        }
+        prev = std::borrow::Cow::Owned(next);
+    }
+    changed(&prev, text)
+}
+
+/// What the Paragraph panel's number fields edit, as their edit target: the document, counts of
+/// File › Revert, Undo or Redo and other rollbacks (`DocState::rollbacks`) that replace its
+/// content (after which a node id can name another object), and the paragraphs the changes go to
+/// ([`format_target`]): the first and last paragraph the Type tool's selection or caret touches,
+/// counted from the start of the story across frame breaks, the story after Select All, else the
+/// selected stories. While Real-time Drawing off leaves typing unapplied, the paragraphs are read
+/// in the frame's text with that typing ([`preview_parts`]).
+/// A hash of the story's text from its start through the last targeted paragraph's terminating
+/// `\n`, read across frame breaks, is a separate part of the target. Reflow that only moves text
+/// between frames leaves it unchanged; an edit to the text before or in the targeted paragraphs
+/// changes it. When the change goes to the
+/// whole story, the hash covers the whole story's text, so inserting or removing a paragraph
+/// changes the target and moving unchanged text between the story's frames does not. Text after
+/// the last targeted paragraph does not change the hash otherwise. It is 0 when no frame is
+/// edited. It stays the same when unthreaded typing is applied.
+/// The count of edits to the story's text before the end of the targeted paragraphs
+/// ([`story_edits`]) is part of the target too, so deleting or inserting text before them changes
+/// it even when the hashed text reads the same afterward. The targeted paragraphs are named by the
+/// story's first frame, so reflow that moves them to another frame keeps the target.
+/// During unapplied typing in a frame of threaded text, whose text can reflow to other frames when
+/// the typing is applied, the Type tool's offsets are part of the target as well. When the preview
+/// cannot be read, the stored text is read, and the offsets are also part of the target.
+/// A field drops a value typed and not yet committed when this changes, even where the new
+/// paragraphs have the same value.
+pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> {
+    let st = app.session.active()?;
+    let o = app.session.tool_options();
+    let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
+    let mut unread = None;
+    let mut text_hash = 0;
+    let mut story_edit_count = 0;
+    // The change goes to the whole story ([`format_target`]).
+    let whole_story = text_story(app).is_some();
+    let editing = text_editing(app).and_then(|(id, a, b)| {
+        let NodeKind::Text(text) = &st.doc.node(id)?.kind else { return None };
+        let typing = unapplied_typing(app, st);
+        if typing && st.doc.story_of(id).len() > 1 {
+            unread = Some((offset("start"), offset("end")));
+        }
+        let (parts, a, b) = match typing.then(|| preview_parts(st, id)).flatten() {
+            Some(parts) => (parts, offset("start"), offset("end")),
+            None => {
+                if typing {
+                    unread = Some((offset("start"), offset("end")));
+                }
+                (text.runs.iter().map(|run| run.text.as_bytes()).collect(), a, b)
+            }
+        };
+        // The story's text, frame after frame, with the edited frame's text read as above.
+        let story = st.doc.story_of(id);
+        let frame_parts = |frame: &NodeId| -> Vec<&[u8]> {
+            match st.doc.node(*frame).map(|node| &node.kind) {
+                Some(NodeKind::Text(text)) => text.runs.iter().map(|run| run.text.as_bytes()).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let earlier: Vec<&[u8]> = story.iter().take_while(|&&frame| frame != id).flat_map(frame_parts).collect();
+        let before: usize = earlier.iter().map(|part| part.len()).sum();
+        let head: Vec<&[u8]> = earlier.into_iter().chain(parts.iter().copied()).collect();
+        // Paragraph formatting keeps the selection inside the edited frame.
+        let len: usize = parts.iter().map(|part| part.len()).sum();
+        let first = paragraph_index(&head, before + a.min(b).min(len));
+        let last = paragraph_index(&head, before + a.max(b).min(len));
+        // The story's text from its start through the last targeted paragraph's terminating `\n`,
+        // or all of it when the change goes to the whole story. Later frames are read only as far
+        // as needed.
+        let later = || story.iter().skip_while(|&&frame| frame != id).skip(1).flat_map(frame_parts);
+        let all = || head.iter().copied().chain(later()).collect::<Vec<&[u8]>>();
+        let mut hasher = DefaultHasher::new();
+        let mut paragraph = 0;
+        // The story byte just after the last targeted paragraph's terminating `\n`, if it has one
+        // and the change does not go to the whole story.
+        let mut through = None;
+        let mut at = 0;
+        for part in head.iter().copied().chain(later()) {
+            let mut end = part.len();
+            if !whole_story {
+                for (i, &byte) in part.iter().enumerate() {
+                    if byte == b'\n' {
+                        paragraph += 1;
+                        if paragraph > last {
+                            end = i + 1;
+                            through = Some(at + end);
+                            break;
+                        }
+                    }
+                }
+            }
+            hasher.write(&part[..end]);
+            at += end;
+            if through.is_some() {
+                break;
+            }
+        }
+        text_hash = hasher.finish();
+        // Paragraphs are keyed by the story rather than the frame, so reflow that moves them to
+        // another frame of the story keeps the target.
+        let first_frame = story.first().copied().unwrap_or(id);
+        // Without a typing preview, the story's text changes only with the document.
+        let doc = (!typing).then_some(&st.doc);
+        story_edit_count = story_edits((st.uid, first_frame), doc, &st.history, all, through.unwrap_or(usize::MAX));
+        Some((first_frame, first, last))
+    });
+    let target = format_target(app, editing);
+    Some((st.uid, st.reverts, st.history_restores, st.rollbacks, unread, text_hash, story_edit_count, target))
+}
+
 /// The Font Size field of the bars, named `name`: typed, stepped, scrubbed or picked from the
-/// presets, in the type unit, blank where the selected text's sizes differ.
+/// presets, in the type unit, blank where the selected text's sizes differ. A value typed and not
+/// yet committed stays with the text it was typed for ([`character_target`]).
 fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
+    let target = character_target(app, false);
     let unit = type_unit(app);
     let scale = unit_scale(unit);
     let units = Env::of(ui).units();
@@ -1328,7 +1750,12 @@ fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
         })
         .collect();
     let mut size = shared_effective(app, |s| s.size).map(|v| v * scale);
-    let out = NumberField::new(name, Bind::bound(&mut size)).unit_kind(unit.kind).range(0.1 * scale..=1296.0 * scale).presets(&presets).show(ui);
+    let out = NumberField::new(name, Bind::bound(&mut size))
+        .unit_kind(unit.kind)
+        .range(0.1 * scale..=1296.0 * scale)
+        .presets(&presets)
+        .edit_target(&target)
+        .show(ui);
     apply_edits(app, &out.edit, EditPath::Scope, |app, value, _| {
         if let Some(v) = value {
             style(app, json!({"size": v / scale}));

@@ -18,9 +18,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_doc::live::Hooks;
+use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, ImageObject, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 
 use crate::{Budget, GeomContext, OutlineHook, apply_one, is_geometry, merged_params};
 
@@ -269,7 +270,7 @@ pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, p
         copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max);
         if let Some(children) = art.children_mut() {
             // The original is last, and each copy above it is mapped once more by `m`.
-            let step = m.with_translation(vectorcraft_geom::Vec2::ZERO);
+            let step = m.with_translation(craft_geom::Vec2::ZERO);
             let mut a = Affine::IDENTITY;
             for (k, c) in children.iter_mut().rev().enumerate() {
                 // Each copy is the piece in a group of its own: the piece takes its place.
@@ -659,7 +660,7 @@ fn push_painted(doc: Option<&Document>, c: &Node, out: &mut Vec<(BezPath, FillRu
     for item in c.appearance.items.iter().filter(|i| crate::paints(i)) {
         let fx = item.effects();
         let shape = if crate::has_geometry(fx) && !g.elements().is_empty() {
-            crate::apply_geometry_bez(fx, &g, vectorcraft_geom::path::anchored_curve_bounds(&g).unwrap_or_default(), &ctx.item(item))
+            crate::apply_geometry_bez(fx, &g, craft_geom::path::anchored_curve_bounds(&g).unwrap_or_default(), &ctx.item(item))
         } else {
             g.clone()
         };
@@ -1272,11 +1273,16 @@ fn as_art_opts(
             };
             let mut image = Node::new(n.id, n.kind.clone());
             // Its pixels draw as the image's do: colorized by a grayscale image's fill color,
-            // smoothed or not, with its color mask's masked pixels, and distorted.
+            // smoothed or not, with its color mask's masked pixels, and distorted. Its color
+            // overprints only when every fill and stroke that draws overprints too, as it does
+            // while they are the image's own rows.
             {
                 let mut e = image.extras_mut();
                 e.colorize = n.extras().colorize.clone();
-                e.colorize_overprint = n.extras().colorize_overprint;
+                e.colorize_overprint = n.extras().colorize_overprint && {
+                    let discard_white = paint_doc.map_or_else(|| DiscardWhite::new(false), DiscardWhite::of);
+                    image_rows_overprint(n, &discard_white)
+                };
                 e.pixelated = n.extras().pixelated;
                 e.color_mask = n.extras().color_mask.clone();
                 e.image_quad = n.extras().image_quad.clone();
@@ -1451,7 +1457,7 @@ fn copied_raster_art(
         }
         if let Some(children) = art.children_mut() {
             // The original is last, and each copy above it is mapped once more by `m`.
-            let step = m.with_translation(vectorcraft_geom::Vec2::ZERO);
+            let step = m.with_translation(craft_geom::Vec2::ZERO);
             let mut a = Affine::IDENTITY;
             let none = HashSet::new();
             for (k, c) in children.iter_mut().rev().enumerate() {
@@ -1543,12 +1549,12 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
 /// masks of the objects under it, through the projective map `h`, curves split finely enough to
 /// follow it. The type and live objects in the art of those masks are outlined and evaluated
 /// first ([`outlined_members`], with the symbols of `doc`).
-fn project_leaves(art: &mut Node, h: &vectorcraft_geom::Homography, doc: Option<&Document>) {
+fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
     project_art(art, h, doc, false);
 }
 
 /// [`project_leaves`], the linked opacity mask of `art` itself included when `own`.
-fn project_art(art: &mut Node, h: &vectorcraft_geom::Homography, doc: Option<&Document>, own: bool) {
+fn project_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, own: bool) {
     project_paths(art, h);
     each_linked_mask_mut(art, own, 0, &mut |m| {
         *m = outlined_mask_art(doc, m);
@@ -1562,7 +1568,7 @@ fn project_art(art: &mut Node, h: &vectorcraft_geom::Homography, doc: Option<&Do
 /// layers, as [`project_images`] reaches them) projected through `h` as [`project_leaves`]
 /// projects art, the linked mask of that art's own root included, so that each mask stays on the
 /// object it masks. Unlinked masks stay where they are.
-fn project_image_masks(art: &mut Node, h: &vectorcraft_geom::Homography, doc: Option<&Document>) {
+fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
     match &mut art.kind {
         NodeKind::Image(_) => {
             if let Some(m) = art.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
@@ -1590,13 +1596,13 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node) -> Node {
 }
 
 /// The paths of [`project_leaves`] outside the art of masks.
-fn project_paths(art: &mut Node, h: &vectorcraft_geom::Homography) {
-    let f = |p: vectorcraft_geom::Point| h.apply(p).unwrap_or(p);
+fn project_paths(art: &mut Node, h: &craft_geom::Homography) {
+    let f = |p: craft_geom::Point| h.apply(p).unwrap_or(p);
     let piece = art.geometric_bounds().map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25));
     let project = |path: &mut PathData| *path = vectorcraft_doc::live::map_nonlinear(path, piece, f);
     for_each_leaf(art, &mut |leaf| {
         leaf.pin_gradients();
-        leaf.appearance.warp_gradients(&|p| h.affine_at(p).unwrap_or(vectorcraft_geom::Affine::IDENTITY));
+        leaf.appearance.warp_gradients(&|p| h.affine_at(p).unwrap_or(craft_geom::Affine::IDENTITY));
         match &mut leaf.kind {
             NodeKind::Path { path, live, .. } => {
                 project(path);
@@ -1620,7 +1626,7 @@ fn project_paths(art: &mut Node, h: &vectorcraft_geom::Homography) {
 /// paths) where the projective map `h` takes them, so that its pixels are drawn in perspective
 /// between them ([`Node::set_image_corners`]). An image with a corner that `h` sends past its
 /// horizon keeps its place, as the points of a path there do.
-fn project_images(n: &mut Node, h: &vectorcraft_geom::Homography) {
+fn project_images(n: &mut Node, h: &craft_geom::Homography) {
     match &mut n.kind {
         NodeKind::Image(_) => {
             if let Some([Some(a), Some(b), Some(c), Some(d)]) = n.image_corners().map(|q| q.map(|p| h.apply(p))) {
@@ -3516,7 +3522,7 @@ fn follow_piece(leaf: &mut Node, was: &[Effect], from: usize, t: &Effect) {
 /// ([`crate::raster::follow_contents`]), and the original, on top, keeps its effects. `range`, when
 /// given, is which of each fill's or stroke's effects follow; the others keep their values.
 fn follow_copies(leaf: &mut Node, m: Affine, range: Option<std::ops::Range<usize>>) {
-    let step = m.with_translation(vectorcraft_geom::Vec2::ZERO);
+    let step = m.with_translation(craft_geom::Vec2::ZERO);
     let Some(children) = leaf.children_mut() else { return };
     let mut a = Affine::IDENTITY;
     for c in children.iter_mut().rev().skip(1) {
@@ -3645,7 +3651,7 @@ fn group_marks(
                 // Only members measured in the bounds hold the group's gradients in place.
                 let counts = if clip { i == 0 } else { i >= skip && (c.visible || !layer) };
                 if counts {
-                    bounds = vectorcraft_geom::union_opt(bounds, b);
+                    bounds = craft_geom::union_opt(bounds, b);
                     held |= h;
                 }
             }
@@ -3742,7 +3748,7 @@ pub(crate) fn follow_boxes(ap: &mut Appearance, from: Rect, to: Rect) {
 
 /// The map that takes box `from` onto box `to` along each axis (along an axis `from` has no extent
 /// on, a move from its center to `to`'s).
-pub(crate) fn box_map(from: Rect, to: Rect) -> vectorcraft_geom::Affine {
+pub(crate) fn box_map(from: Rect, to: Rect) -> craft_geom::Affine {
     let axis = |a0: f64, a1: f64, b0: f64, b1: f64| {
         if (a1 - a0).abs() > 1e-12 {
             let s = (b1 - b0) / (a1 - a0);
@@ -3753,7 +3759,7 @@ pub(crate) fn box_map(from: Rect, to: Rect) -> vectorcraft_geom::Affine {
     };
     let (sx, tx) = axis(from.x0, from.x1, to.x0, to.x1);
     let (sy, ty) = axis(from.y0, from.y1, to.y0, to.y1);
-    vectorcraft_geom::Affine::new([sx, 0.0, 0.0, sy, tx, ty])
+    craft_geom::Affine::new([sx, 0.0, 0.0, sy, tx, ty])
 }
 
 /// Apply the Transform effect's map `m` to every image and symbol instance under `n`, as

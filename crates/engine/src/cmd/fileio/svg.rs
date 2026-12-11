@@ -47,9 +47,20 @@ pub const OPTIONS: &[FormatOption] = &[
         default: "\"layerNames\"",
         description: "layerNames (readable ids from names) | minimal (only referenced ids) | unique (content-hashed prefix on every id and class)",
     },
-    FormatOption { name: "decimals", ty: "integer", default: "3", description: "coordinate precision, 1–7 decimal places" },
+    FormatOption {
+        name: "decimals",
+        ty: "integer",
+        default: "3",
+        description: "coordinate precision, 1–7 decimal places; positive root width/height and viewBox size stay positive",
+    },
     FormatOption { name: "minify", ty: "boolean", default: "false", description: "no XML declaration, indentation or line breaks" },
     FormatOption { name: "responsive", ty: "boolean", default: "false", description: "no width/height: the SVG scales to its container" },
+    FormatOption {
+        name: "units",
+        ty: "string",
+        default: "null",
+        description: "override the document unit for width and height: px (bare numbers, one per point) | pt | mm | cm | in; omit to follow the document unit, not null (the viewBox stays in points; not with responsive)",
+    },
     FormatOption {
         name: "preserveEditing",
         ty: "boolean",
@@ -121,7 +132,7 @@ pub fn options_map(p: &Value) -> Result<Map<String, Value>, String> {
     let mut m = Map::new();
     let Some(o) = p.as_object() else { return Ok(m) };
     for opt in OPTIONS.iter().filter(|opt| opt.name != "svg") {
-        if let Some(v) = o.get(opt.name).filter(|v| !v.is_null()) {
+        if let Some(v) = o.get(opt.name).filter(|v| opt.name == "units" || !v.is_null()) {
             m.insert(opt.name.into(), v.clone());
         }
     }
@@ -172,12 +183,17 @@ pub(super) fn drawn<'a>(doc: &'a Document, p: &Value) -> Option<Vec<Cow<'a, Docu
 /// What a save of `doc` as SVG (format `label`) with options `p` loses of several artboards: the
 /// file is one artboard and reopens as one, unless it carries the native document (Preserve
 /// Editing Capabilities).
-pub(super) fn lost_artboards_warning(doc: &Document, p: &Value, label: &str) -> Option<String> {
+pub(crate) fn lost_artboards_warning(doc: &Document, p: &Value, label: &str) -> Option<String> {
     let n = doc.artboards.len();
-    let preserved = plan(doc, p).is_ok_and(|(opts, ..)| opts.preserve_editing);
-    (n > 1 && !preserved).then(|| {
+    (n > 1 && !preserves_editing(doc, p)).then(|| {
         format!("{label} keeps 1 of the document's {n} artboards: the file reopens with one. Turn on Preserve Editing Capabilities to keep them all.")
     })
+}
+
+/// Whether a save of `doc` as SVG with options `p` (flat or nested in `svg`) embeds the native
+/// document (Preserve Editing Capabilities), which keeps every artboard.
+pub(crate) fn preserves_editing(doc: &Document, p: &Value) -> bool {
+    plan(doc, p).is_ok_and(|(opts, ..)| opts.preserve_editing)
 }
 
 /// The native document Preserve Editing embeds: `doc`, without an Export for Screens `folder`
@@ -199,7 +215,7 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool) -> Result<Enco
     let filled = super::export::with_artboard_fills(&full, p, boards.iter().flatten().copied())?;
     let doc = &*filled;
     // A chosen artboard's file holds the art over it; otherwise the file holds all of it.
-    let regions: Option<Vec<vectorcraft_geom::Rect>> =
+    let regions: Option<Vec<craft_geom::Rect>> =
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
     let overflow = crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, regions.as_deref());
     // Render effects SVG cannot represent faithfully, including source-model Darkness shadows.

@@ -20,9 +20,9 @@
 //! through the new points, and a click on the path's other end closes it. Each edit is one
 //! `path.curvatureEdit`, `path.convertAnchor` or `path.removeAnchor` (one undo step).
 
+use craft_geom::{Anchor, AnchorKind, BezPath, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, Selection};
-use vectorcraft_geom::{Anchor, AnchorKind, BezPath, Point, SubPath, Vec2};
 
 use super::{FEEDBACK, anchor_in, curvature_spline, editable_paths, end_handle, segment_in, smooth_handles};
 use crate::guides::{DrawSnap, Leave, Targets};
@@ -136,7 +136,9 @@ fn neighbours(sp: &SubPath, i: usize) -> [Option<usize>; 2] {
 /// Move anchor `i` of `sp` to `q` as the Curvature tool drags a point: only the two segments at it
 /// change. A smooth anchor takes the Curvature tool's own handles ([`smooth_handles`]: along the
 /// circle through it and its neighbours; at an end of an open path the one [`end_handle`] into the
-/// curve). The neighbours' handles on those segments, and a corner's own
+/// curve), each no longer than [`fit_to_tangent`] allows against the neighbor's handle on its
+/// segment, so a point dragged far out narrows toward it instead of swinging wide around that
+/// circle (#6192). The neighbors' handles on those segments, and a corner's own
 /// handles, keep their directions, their lengths scaling with their segment's chord, so the
 /// segments beyond don't move and a corner without handles keeps none.
 ///
@@ -163,7 +165,7 @@ pub fn curvature_move(sp: &mut SubPath, i: usize, q: Point) -> bool {
         match ends {
             [Some(prev), Some(next)] => {
                 if let Some((h_in, h_out)) = smooth_handles(prev.p, q, next.p) {
-                    (m.h_in, m.h_out) = (h_in, h_out);
+                    (m.h_in, m.h_out) = (fit_to_tangent(q, h_in, prev.p, prev.h_out), fit_to_tangent(q, h_out, next.p, next.h_in));
                 }
             }
             // An end of an open path has one segment: its handle only, and a corner like the
@@ -177,6 +179,48 @@ pub fn curvature_move(sp: &mut SubPath, i: usize, q: Point) -> bool {
         *x = m;
     }
     true
+}
+
+/// cos 75°: [`fit_to_tangent`] shortens a handle in full up to a turn of 150°, and less toward a
+/// half turn.
+const FADE_HALF_TURN: f64 = 0.258_819_045_102_520_8;
+
+/// Handle `h` of the point `q` on its segment to `b`, whose handle there is `hb`, shortened toward
+/// the handle of the circular arc tangent to both handle lines: `2/3 · (1 − tan²(θ/4))` of `q`'s
+/// distance `r` to where the lines meet, `θ` the turn between them. A longer handle swings the
+/// segment out past `b`'s tangent line. The shortening applies in full while the lines meet at
+/// least half the chord ahead of `b` and the turn is at most 150°, and fades to none as the meeting
+/// point comes back to `b` or the turn nears a half turn, so the handle changes continuously as `q`
+/// moves. Where `b` is on the circle [`smooth_handles`]
+/// follows, the arc is the circle's and `h` is unchanged; `h` is also unchanged when `b` has no
+/// handle there or the lines are parallel.
+fn fit_to_tangent(q: Point, h: Point, b: Point, hb: Point) -> Point {
+    let (d, t) = (h - q, hb - b);
+    let (ld, lt) = (d.hypot(), t.hypot());
+    let w = b - q;
+    let chord = w.hypot();
+    if !(ld > 1e-9 && lt > 1e-9 && chord > 1e-9) {
+        return h;
+    }
+    let (d, t) = (d / ld, t / lt);
+    let den = d.cross(t);
+    if den.abs() <= 1e-12 {
+        return h;
+    }
+    // q + r·d = b + s·t.
+    let (r, s) = (w.cross(t) / den, w.cross(d) / den);
+    // The curve leaves `b` along `t` and comes into `q` along −d.
+    let cos_half = ((1.0 - t.dot(d)) / 2.0).clamp(0.0, 1.0).sqrt();
+    // A circular arc under a half turn meets its tangents at least half its chord out. Toward a
+    // half turn the lines meet ever further away, on one side or the other, and the shortening
+    // fades out.
+    let weight = (2.0 * s / chord).clamp(0.0, 1.0) * (cos_half / FADE_HALF_TURN).min(1.0);
+    let tan2 = (1.0 - cos_half) / (1.0 + cos_half);
+    let cap = 2.0 / 3.0 * (1.0 - tan2) * r.abs();
+    if !(weight > 0.0 && cap.is_finite() && ld > cap) {
+        return h;
+    }
+    q + d * (ld + (cap - ld) * weight)
 }
 
 /// Add a smooth anchor at `t` on segment `seg` of `sp` without changing its shape: the new anchor's

@@ -81,8 +81,8 @@ impl Journal {
     /// A number that grows whenever a kept entry may have changed, gone or been renumbered
     /// ([`Journal::truncate`], [`Journal::remove`], [`Journal::replace`], [`Journal::get_mut`],
     /// [`Journal::last_mut`]), and that [`Journal::push`] and letting old entries go leave as it
-    /// is. While it stays the same, the entries from a held number on are the ones counted before,
-    /// with the new ones after them.
+    /// is. Taking back a provisional entry also leaves it unchanged. While it stays the same,
+    /// the entries from a held number on are the ones counted before, with the new ones after them.
     pub fn rewrites(&self) -> u64 {
         self.rewrites
     }
@@ -92,6 +92,12 @@ impl Journal {
         self.sizes.push(size);
         self.bytes += size;
         self.trim();
+    }
+    /// Take back the last entry before callers can observe it, preserving the rewrite count.
+    pub(crate) fn pop_provisional(&mut self) -> Option<JournalEntry> {
+        let entry = self.entries.pop()?;
+        self.bytes -= self.sizes.pop().unwrap_or_default();
+        Some(entry)
     }
     /// Drop the entries from number `len` on.
     pub fn truncate(&mut self, len: usize) {

@@ -4,8 +4,8 @@
 //! `file.place`, with `showImportOptions: true` for a Shift-click; after the last file the
 //! previous tool comes back.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -16,6 +16,9 @@ pub const SOURCE_INDEX: &str = "__placeSourceIndex";
 /// Whether a cursor placement was a click under the pointer tolerance, rather than a drag.
 pub const CLICK: &str = "__placeCursorClick";
 
+/// The detected format of the queued file for a cursor placement request.
+pub const FORMAT: &str = "__placeCursorFormat";
+
 /// One loaded file.
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
@@ -24,6 +27,8 @@ struct Entry {
     /// `file.place` params (the file and its options).
     params: Value,
     name: String,
+    /// The file's detected format, when supplied by the queue.
+    format: Option<String>,
     /// Its size at 100% (pt).
     width: f64,
     height: f64,
@@ -32,6 +37,8 @@ struct Entry {
 #[derive(Default)]
 pub struct PlaceTool {
     entries: Vec<Entry>,
+    /// How many files the last load held, before any was placed or discarded.
+    total: usize,
     current: usize,
     /// The tool to return to when the last file is placed or discarded.
     prev: Option<String>,
@@ -67,6 +74,7 @@ impl PlaceTool {
         }
         if self.entries.is_empty() {
             self.current = 0;
+            self.total = 0;
             return vec![Action::SwitchTool(self.prev.clone().unwrap_or_else(|| "selection".into()))];
         }
         self.current %= self.entries.len();
@@ -105,6 +113,9 @@ impl Tool for PlaceTool {
                 p[SOURCE_INDEX] = json!(e.source_index);
                 let clicked = (ev.pos.x - a.x).abs().max((ev.pos.y - a.y).abs()) < cx.tol(3.0);
                 p[CLICK] = json!(clicked);
+                if let Some(format) = &e.format {
+                    p[FORMAT] = json!(format);
+                }
                 p["rect"] = json!([r.x0, r.y0, r.width(), r.height()]);
                 // A Shift-click (not a drag) asks for the file's import options before placing it.
                 if ev.mods.shift && clicked {
@@ -153,11 +164,13 @@ impl Tool for PlaceTool {
         Cursor::Crosshair
     }
 
-    /// `{count, current, sourceIndex, name, width, height, names}`: what the cursor holds (no file data).
+    /// `{count, total, current, sourceIndex, name, width, height, names}`: what the cursor holds (no file data);
+    /// `total` is how many files the load held.
     fn options(&self) -> Value {
         let e = self.entry();
         json!({
             "count": self.entries.len(),
+            "total": self.total,
             "current": self.current,
             "sourceIndex": e.map(|e| e.source_index),
             "name": e.map(|e| &e.name),
@@ -167,7 +180,7 @@ impl Tool for PlaceTool {
         })
     }
 
-    /// `queue`: `{entries: [{params, name, width, height}], prev?}` loads the cursor (replacing what
+    /// `queue`: `{entries: [{params, name, width, height, format?}], prev?}` loads the cursor (replacing what
     /// it held); `current`: index of the file to place next.
     fn set_option(&mut self, key: &str, value: &Value) {
         match key {
@@ -182,11 +195,13 @@ impl Tool for PlaceTool {
                             source_index,
                             params: e.get("params").filter(|p| p.is_object())?.clone(),
                             name: e["name"].as_str().unwrap_or_default().to_string(),
+                            format: e["format"].as_str().map(str::to_string),
                             width: e["width"].as_f64().filter(|v| v.is_finite())?,
                             height: e["height"].as_f64().filter(|v| v.is_finite())?,
                         })
                     })
                     .collect();
+                self.total = entries.len();
                 self.entries = entries;
                 self.current = 0;
                 self.drag = None;
@@ -233,6 +248,7 @@ impl Tool for PlaceTool {
     /// Switching tools discards what the cursor holds.
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.entries.clear();
+        self.total = 0;
         self.drag = None;
         vec![]
     }
@@ -320,6 +336,29 @@ mod tests {
         assert!(!t.claims_key(&c, ToolKey::Escape), "an empty cursor takes no keys");
     }
 
+    /// Queue entries carry their optional detected format into click and drag requests.
+    #[test]
+    fn queued_format_is_carried_into_placement_params() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Default::default(), paint());
+        let c = cx(&d, &s, &p);
+        for format in [None, Some("hpgl"), Some("png")] {
+            let mut entry = json!({"params": {"name": "pages"}, "name": "pages", "width": 40.0, "height": 20.0});
+            if let Some(format) = format {
+                entry["format"] = json!(format);
+            }
+            for drag in [false, true] {
+                let mut t = PlaceTool::default();
+                t.set_option("queue", &json!({"entries": [entry]}));
+                t.pointer(&c, &ev(PointerKind::Down, 10.0, 10.0));
+                let x = if drag { 100.0 } else { 10.0 };
+                let acts = t.pointer(&c, &ev(PointerKind::Up, x, 10.0));
+                assert!(matches!(&acts[0], Action::Exec(cmd, params)
+                    if cmd == "file.place" && params.get(FORMAT) == format.map(Value::from).as_ref()));
+            }
+        }
+    }
+
     #[test]
     fn a_shift_click_asks_for_the_import_options_and_a_shift_drag_does_not() {
         let (d, _) = doc_with_rect();
@@ -397,6 +436,30 @@ mod tests {
         assert_eq!(t.options()["names"], json!(["f1.png", "f2.png"]));
         t.key(&c, ToolKey::Escape, Mods::default());
         assert_eq!(t.key(&c, ToolKey::Escape, Mods::default()), vec![Action::SwitchTool("pen".into())]);
+    }
+
+    #[test]
+    fn the_total_is_the_size_of_the_load_until_the_cursor_empties() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Default::default(), paint());
+        let c = cx(&d, &s, &p);
+        let counts = |t: &PlaceTool| (t.options()["count"].clone(), t.options()["total"].clone());
+        let mut t = loaded(3);
+        assert_eq!(counts(&t), (json!(3), json!(3)));
+        t.pointer(&c, &ev(PointerKind::Down, 0.0, 0.0));
+        t.pointer(&c, &ev(PointerKind::Up, 0.0, 0.0));
+        assert_eq!(counts(&t), (json!(2), json!(3)), "a placed file leaves the total");
+        t.key(&c, ToolKey::Escape, Mods::default());
+        assert_eq!(counts(&t), (json!(1), json!(3)), "a discarded file leaves the total");
+        // A new load replaces the total, and an empty cursor has none.
+        let mut t = loaded(3);
+        t.set_option("queue", &json!({"entries": [{"params": {"path": "g.png"}, "name": "g.png", "width": 4.0, "height": 2.0}]}));
+        assert_eq!(counts(&t), (json!(1), json!(1)));
+        t.key(&c, ToolKey::Escape, Mods::default());
+        assert_eq!(counts(&t), (json!(0), json!(0)));
+        let mut t = loaded(2);
+        t.deactivate(&c);
+        assert_eq!(counts(&t), (json!(0), json!(0)));
     }
 
     #[test]

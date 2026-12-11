@@ -19,10 +19,10 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
+use craft_geom::{Affine, BezPath, Point, Vec2};
 use vectorcraft_doc::live::{GradientMesh, MeshQuad};
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
-use vectorcraft_geom::{Affine, BezPath, Point, Vec2};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
 
@@ -107,7 +107,8 @@ pub fn expand_live(n: &Node) -> Vec<Node> {
 /// whose own fills or strokes follow them ([`hash_resources`]), the font
 /// generation ([`vectorcraft_text::FontDb::generation`]) when it shows type or a placed file, the
 /// plug-in revision ([`crate::effects::plugin_revision`]) and `names` (the hash of the document's
-/// swatch and pattern names, [`DocInputs`]) when it shows an object with a plug-in effect, since a
+/// swatch and pattern names, [`DocInputs`]) when it shows an object with a plug-in effect or a
+/// placed file (whose art is not walked and can have plug-in effects), since a
 /// plug-in that paints its pieces ([`crate::effects::has_painted_plugin_effect`]) draws them only
 /// while the swatches and patterns they name are in the document, and the color settings (`cms`,
 /// their address). Art is hashed by the addresses of its `Arc`s, which copies of the document
@@ -119,11 +120,11 @@ fn resources_key(symbols: &SymbolBoxes, cms: usize, names: u64, n: &Node) -> (u6
     let mut shown = Shown::default();
     hash_resources(symbols, n, &mut shown, &mut h);
     let walked = Walked { hash: h.finish(), text: shown.text, plugins: shown.plugins };
-    (walked.key(cms, names), shown.reads, (!shown.placed && !shown.pixels).then_some(walked))
+    (walked.key(cms, names, symbols.document().raster_ppi().to_bits()), shown.reads, (!shown.placed && !shown.pixels).then_some(walked))
 }
 
 /// What [`hash_resources`] found in a node: the hash of what it walked, whether it found type or
-/// a placed file, and whether it found an object with a visible plug-in effect.
+/// a placed file, and whether it found an object with a visible plug-in effect or a placed file.
 #[derive(Clone, Copy)]
 struct Walked {
     hash: u64,
@@ -135,10 +136,10 @@ impl Walked {
     /// The [`resources_key`] of the node walked: the walk's hash, the layout inputs (fonts and
     /// hyphenation exceptions, [`vectorcraft_text::layout_inputs`]) when it found type or a placed
     /// file, the plug-in revision and the hash of the document's swatch and pattern
-    /// names (`names`) when it found a plug-in effect, and the color settings `cms`. Whether a
-    /// plug-in paints its pieces depends on the plug-ins installed, so the names count for every
-    /// plug-in effect.
-    fn key(self, cms: usize, names: u64) -> u64 {
+    /// names (`names`) when it found a plug-in effect or a placed file, the color settings `cms` and the document's
+    /// raster resolution `raster_ppi`. Whether a plug-in paints its pieces depends on the plug-ins
+    /// installed, so the names count for every plug-in effect.
+    fn key(self, cms: usize, names: u64, raster_ppi: u64) -> u64 {
         let mut h = DefaultHasher::new();
         self.hash.hash(&mut h);
         if self.text {
@@ -149,6 +150,7 @@ impl Walked {
             names.hash(&mut h);
         }
         cms.hash(&mut h);
+        raster_ppi.hash(&mut h);
         h.finish()
     }
 }
@@ -166,7 +168,7 @@ struct Shown {
     /// ([`crate::effects::follows_image_pixels`]): the document's pixels for it can change while
     /// the walk's symbols and patterns stay the same.
     pixels: bool,
-    /// Whether an object with a visible plug-in effect was found.
+    /// Whether an object with a visible plug-in effect, or a placed file, was found.
     plugins: bool,
     /// Weak references to the reads of the placed files found.
     reads: Vec<Weak<ReadDocument>>,
@@ -181,7 +183,8 @@ struct Shown {
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
 /// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
 /// and each symbol's art once ([`first_seen`]). `shown` records the type, placed files, reads,
-/// such images and plug-in effects found. Symbols are found by name in `symbols`.
+/// such images and plug-in effects found, counting a placed file as one that can hold plug-in
+/// effects. Symbols are found by name in `symbols`.
 fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown, h: &mut DefaultHasher) {
     let doc = symbols.document();
     let mut todo = vec![];
@@ -218,7 +221,9 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                     // The art is the crossed box instead in some Outline frames.
                     vectorcraft_doc::placed_document::crossed().hash(h);
                     shown.reads.extend(read.as_ref().map(Arc::downgrade));
+                    // Its art, which is not walked, can hold type and plug-in effects.
                     shown.text = true;
+                    shown.plugins = true;
                     shown.placed = true;
                 }
                 NodeKind::Text(_) => shown.text = true,
@@ -274,7 +279,7 @@ const MESH_OUTLINE_MAX_EXTENT: f64 = (1u32 << 24) as f64;
 /// one buffer, so the caller draws the quads.
 fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads: &[MeshQuad], alpha: f32) -> bool {
     let outline = m.outline().to_bezpath();
-    let dev = f.view.transform_rect_bbox(vectorcraft_geom::Shape::bounding_box(&outline));
+    let dev = f.view.transform_rect_bbox(craft_geom::Shape::bounding_box(&outline));
     // The outline is flattened whole in device pixels ([`grown_outline`]): one far past any
     // buffer would make more segments than memory holds, so the caller draws the quads.
     if ![dev.x0, dev.y0, dev.x1, dev.y1].iter().all(|v| v.is_finite())
@@ -323,9 +328,9 @@ fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads:
 /// edge twice, a darker line.
 fn grown_outline(path: &BezPath, grow: f64) -> BezPath {
     let mut rings: Vec<Vec<Point>> = Vec::new();
-    vectorcraft_geom::kurbo::flatten(path, 0.1, |el| match el {
-        vectorcraft_geom::PathEl::MoveTo(p) => rings.push(vec![p]),
-        vectorcraft_geom::PathEl::LineTo(p) => {
+    craft_geom::kurbo::flatten(path, 0.1, |el| match el {
+        craft_geom::PathEl::MoveTo(p) => rings.push(vec![p]),
+        craft_geom::PathEl::LineTo(p) => {
             if let Some(r) = rings.last_mut()
                 && r.last().is_none_or(|q| (*q - p).hypot() > 1e-9)
             {
@@ -484,7 +489,7 @@ impl Renderer {
             && std::ptr::eq(node.as_ptr(), Arc::as_ptr(n))
             && read.same_art(&inputs)
         {
-            return (walked.key(inputs.cms, inputs.names), inputs, vec![]);
+            return (walked.key(inputs.cms, inputs.names, inputs.raster_ppi), inputs, vec![]);
         }
         #[cfg(test)]
         {
@@ -616,6 +621,11 @@ impl Renderer {
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
+                let type_outer = self.outline_type_ids.len();
+                // In Outline view, a copy whose converted type is marked as such is made, and
+                // evaluated, again each frame.
+                let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
+                let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
                 let items = self.live_expanded(f.symbols, a, cache);
                 // An evaluation the cache did not keep is made again in the next frame.
                 let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
@@ -630,6 +640,7 @@ impl Renderer {
                     }
                 }
                 self.made_again = outer;
+                self.outline_type_ids.truncate(type_outer);
             }
             _ => {}
         }
@@ -726,7 +737,7 @@ mod tests {
         // with hard edges each was dropped below half coverage, leaving holes through the mesh.
         use vectorcraft_doc::live::MeshPoint;
         let point = |x: f64, y: f64, handles: [(f64, f64); 4]| MeshPoint {
-            p: vectorcraft_geom::Point::new(x, y),
+            p: craft_geom::Point::new(x, y),
             color: vectorcraft_color::Color::rgb(0.7, 0.8, 0.9),
             opacity: 1.0,
             handles: handles.map(|(x, y)| Vec2::new(x, y)),
@@ -819,7 +830,7 @@ mod tests {
     /// A grown square covers half a pixel more on every side, whichever way it winds.
     #[test]
     fn an_outline_grows_by_half_a_pixel_both_ways_round() {
-        for square in [vectorcraft_geom::shapes::rectangle(Rect::new(2.0, 3.0, 10.0, 8.0)).to_bezpath(), {
+        for square in [craft_geom::shapes::rectangle(Rect::new(2.0, 3.0, 10.0, 8.0)).to_bezpath(), {
             let mut p = BezPath::new();
             p.move_to((2.0, 3.0));
             p.line_to((2.0, 8.0));
@@ -828,13 +839,13 @@ mod tests {
             p.close_path();
             p
         }] {
-            let b = vectorcraft_geom::Shape::bounding_box(&grown_outline(&square, 0.5));
+            let b = craft_geom::Shape::bounding_box(&grown_outline(&square, 0.5));
             assert!((b.x0 - 1.5).abs() < 1e-6 && (b.y0 - 2.5).abs() < 1e-6, "{b:?}");
             assert!((b.x1 - 10.5).abs() < 1e-6 && (b.y1 - 8.5).abs() < 1e-6, "{b:?}");
         }
     }
+    use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_doc::{Appearance, EnvelopeKind, Symbol};
-    use vectorcraft_geom::{Affine, Rect, shapes};
 
     /// The key of an envelope around the first of 5,000 symbols, each showing the next, is found on
     /// a 256 KiB stack, and it changes when the last symbol's art changes.

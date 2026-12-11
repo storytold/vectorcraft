@@ -3,9 +3,9 @@
 //! the view stops once the pointer leaves the edge. The Hand tool's drag pans and scrolls no further.
 
 use super::*;
+use craft_geom::Point;
 use egui::{Pos2, pos2, vec2};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 /// One headless canvas frame on an 800 × 600 window.
 fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) {
@@ -127,13 +127,69 @@ fn a_hand_drag_held_near_the_edge_does_not_scroll_on() {
     let (mut app, ctx, _) = zoomed_in("hand");
     let rect = app.canvas_view().unwrap().rect;
     let start = rect.center();
+    let before = center(&app);
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
     let edge = pos2(rect.right() - 4.0, start.y);
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(edge)]);
     let c0 = center(&app);
+    assert!(c0.x < before.x, "dragging the selected Hand right must pan the view");
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
     }
     assert_eq!(center(&app), c0);
     frame(&mut app, &ctx, vec![button(edge, false)]);
+}
+
+#[test]
+fn a_freehand_stroke_at_the_edge_keeps_the_artwork_stationary() {
+    let (mut app, ctx, original) = zoomed_in("pencil");
+    let rect = app.canvas_view().unwrap().rect;
+    let start = rect.center() - vec2(120.0, 60.0);
+    let edge = pos2(rect.right() - 2.0, start.y + 40.0);
+    let initial = center(&app);
+    let nodes = |app: &VectorcraftApp| {
+        let mut count = 0;
+        app.session.active().unwrap().doc.walk(|_| count += 1);
+        count
+    };
+    let before = nodes(&app);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start + vec2(15.0, 25.0))]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(edge)]);
+    for _ in 0..5 {
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(center(&app), initial);
+    }
+    frame(&mut app, &ctx, vec![button(edge, false)]);
+    assert!(nodes(&app) > before, "the pencil drew a new path");
+    assert!(app.session.active().unwrap().doc.node(original).is_some());
+}
+
+#[test]
+fn selected_zoom_tool_clicks_option_clicks_and_drags_a_marquee() {
+    let (mut app, ctx, _) = zoomed_in("zoom");
+    app.session.prefs.animated_zoom = false;
+    let rect = app.canvas_view().unwrap().rect;
+    let position = rect.center();
+    let zoom = |app: &VectorcraftApp| app.view().unwrap().zoom;
+    let initial = zoom(&app);
+    for pressed in [true, false] {
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(position), button(position, pressed)]);
+    }
+    let enlarged = zoom(&app);
+    assert!(enlarged > initial, "click should zoom in: {initial} -> {enlarged}");
+    let modifiers = egui::Modifiers::ALT;
+    for pressed in [true, false] {
+        let event = egui::Event::PointerButton { pos: position, button: egui::PointerButton::Primary, pressed, modifiers };
+        frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(modifiers), event]);
+    }
+    frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    let reduced = zoom(&app);
+    assert!(reduced < enlarged, "Option-click should zoom out: {enlarged} -> {reduced}");
+    let start = position - vec2(90.0, 65.0);
+    let end = position + vec2(80.0, 55.0);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    frame(&mut app, &ctx, vec![button(end, false)]);
+    assert!(zoom(&app) > reduced, "the marquee should fit its region to the view");
 }

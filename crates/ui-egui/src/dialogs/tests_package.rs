@@ -345,13 +345,9 @@ fn a_dirty_documents_save_is_written_before_its_package() {
     app.session.execute("prefs.set", &json!({"values": {"backgroundExport": false}})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     package_dialog(&mut app, &out);
-    let opener = gate.clone();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        opener.open();
-    });
+    let waited = gate.open_on_wait();
     reply(&mut app).unwrap();
-    release.join().unwrap();
+    assert!(waited.get(), "the package waited for the save");
     assert_eq!(written(&files), [doc]);
     assert!(app.background.jobs.is_empty() && !app.session.active().unwrap().is_dirty());
     assert!(app.ui.status.starts_with("Packaged 3 files in "), "the package's status came last: {}", app.ui.status);
@@ -451,14 +447,10 @@ fn a_package_made_at_once_waits_for_one_in_the_background() {
     // the background.
     app.session.execute("prefs.set", &json!({"values": {"backgroundExport": false}})).unwrap();
     package_dialog(&mut app, &out);
-    let opener = gate.clone();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        opener.open();
-    });
+    let waited = gate.open_on_wait();
     reply(&mut app).unwrap();
+    assert!(waited.get(), "the package made at once waited for the one in the background");
     assert!(app.background.jobs.is_empty(), "the package in the background was written first");
-    release.join().unwrap();
     assert_eq!(written(&files).len(), 3);
     assert!(std::path::Path::new(&out).join("card Folder/card.vectorcraft").is_file());
 }

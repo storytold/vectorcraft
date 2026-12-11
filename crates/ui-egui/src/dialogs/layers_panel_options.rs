@@ -127,4 +127,17 @@ mod tests {
         let old: crate::UiState = serde_json::from_value(json!({"layers_panel": {"layersOnly": true}})).unwrap();
         assert!(old.layers_panel.layers_only && !old.layers_panel.locate_selected, "options saved without it");
     }
+
+    /// `ui.layersPanelOptions` opens the dialog whose `key` its params text names, as `ui.inspect` lists it.
+    #[test]
+    fn panel_options_params_text_names_the_dialog_key_ui_inspect_lists() {
+        let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == CMD).expect("registered").3;
+        let mut app = app();
+        app.run(CMD, json!({})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let ui = crate::control::inspect(&app, &ctx);
+        let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+        assert_eq!(key, CMD);
+        assert!(doc.contains(&format!("dialog `{key}`")), "{CMD} opens `{key}`, which its params text does not name");
+    }
 }

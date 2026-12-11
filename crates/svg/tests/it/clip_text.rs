@@ -2,10 +2,10 @@
 //! https://www.w3.org/TR/css-masking-1/#ClipPathElement: `<text>` and `<use>` are clip path
 //! content).
 
+use craft_geom::kurbo::Shape;
+use craft_geom::{Point, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, Node, NodeKind, TextKind};
-use vectorcraft_geom::kurbo::Shape;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_svg::{ExportOptions, export, import, import_with_report};
 
 fn svg(body: &str) -> String {
@@ -122,7 +122,7 @@ fn a_text_clip_path_with_a_clip_rule_or_a_clip_of_its_own_clips_by_its_outlines(
     let (clip, _) = clip_group(&top(&d)[0]);
     let shapes = clip.clip_shapes(None);
     assert_eq!(shapes.len(), 1);
-    assert_eq!(shapes[0].1, vectorcraft_geom::FillRule::EvenOdd);
+    assert_eq!(shapes[0].1, craft_geom::FillRule::EvenOdd);
 }
 
 #[test]
@@ -368,7 +368,7 @@ fn style_rules_for_paths_do_not_reach_a_text_in_a_clip_path() {
     let (clip, _) = clip_group(&top(&d)[0]);
     let shapes = clip.clip_shapes(None);
     assert_eq!(shapes.len(), 1);
-    assert_eq!(shapes[0].1, vectorcraft_geom::FillRule::EvenOdd);
+    assert_eq!(shapes[0].1, craft_geom::FillRule::EvenOdd);
 }
 
 #[test]

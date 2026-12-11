@@ -1,4 +1,4 @@
-use super::ops::MAX_DATA;
+use super::ops::max_data;
 use super::{DictRef, ImageBlob, Key, Obj, PsError, Rc, RefCell, Res, find, hex_decode, jpeg_components, ps, ps_err};
 use craft_stream_codecs::CcittParams;
 
@@ -44,7 +44,7 @@ fn run_length(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
                 out.extend(std::iter::repeat_n(b, 257 - usize::from(n)));
             }
         }
-        if out.len() > MAX_DATA {
+        if out.len() > max_data() {
             return Err(PsError::Limit("decoded data is too large"));
         }
     }
@@ -54,7 +54,7 @@ fn run_length(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
 /// zlib data inflated, and how many bytes of `raw` it took.
 fn flate(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
     let mut z = flate2::Decompress::new(true);
-    let mut out = Vec::with_capacity(raw.len().saturating_mul(3).min(MAX_DATA));
+    let mut out = Vec::with_capacity(raw.len().saturating_mul(3).min(max_data()));
     loop {
         let before = (z.total_in(), z.total_out());
         if out.capacity() - out.len() < 64 * 1024 {
@@ -62,7 +62,7 @@ fn flate(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
         }
         let input = raw.get(z.total_in() as usize..).unwrap_or_default();
         let status = z.decompress_vec(input, &mut out, flate2::FlushDecompress::None).map_err(|_| PsError::Ps("ioerror", "FlateDecode".into()))?;
-        if out.len() > MAX_DATA {
+        if out.len() > max_data() {
             return Err(PsError::Limit("decoded data is too large"));
         }
         match status {
@@ -79,7 +79,7 @@ fn lzw(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
     let mut out = vec![];
     let used = lzw_into(raw, &mut |bytes| {
         out.extend_from_slice(bytes);
-        if out.len() > MAX_DATA {
+        if out.len() > max_data() {
             return Err(PsError::Limit("decoded data is too large"));
         }
         Ok(())
@@ -238,10 +238,10 @@ fn dct(raw: &[u8]) -> Res<(Vec<u8>, usize, u8)> {
 /// `EndOfBlock` the rows end at the end-of-block code (EOFB, or RTC in Group 3) regardless of
 /// `Rows`; without it they end after `Rows` rows, or at the end of the data when `Rows` is 0.
 /// Damaged data ends the rows: those decoded before it are kept, and damage in the first row is an
-/// `ioerror`. Rows that would take more than `MAX_DATA` bytes are refused.
+/// `ioerror`. Rows that would take more than [`max_data`] bytes are refused.
 fn fax(raw: &[u8], settings: CcittParams) -> Res<(Vec<u8>, usize)> {
     let row = (settings.columns as usize).div_ceil(8).max(1);
-    let most = u32::try_from(MAX_DATA / row).unwrap_or(u32::MAX);
+    let most = u32::try_from(max_data() / row).unwrap_or(u32::MAX);
     if !settings.end_of_block && settings.rows > i64::from(most) {
         return Err(PsError::Limit("decoded data is too large"));
     }

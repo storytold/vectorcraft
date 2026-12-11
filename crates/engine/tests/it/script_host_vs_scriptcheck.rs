@@ -37,18 +37,37 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("Folder.prototype.remove", "var d = new Folder(p); d.remove();", "filesWritten"),
     ("Folder.prototype.rename", "var d = new Folder(p); d.rename(q);", "filesWritten"),
     ("Folder.prototype.execute", "var d = new Folder(p); d.execute();", "filesOpened"),
+    ("Preferences.prototype.setBooleanPreference", "app.preferences.setBooleanPreference(k, true);", "preferences"),
+    ("Preferences.prototype.setIntegerPreference", "app.preferences.setIntegerPreference(k, 1);", "preferences"),
+    ("Preferences.prototype.setRealPreference", "app.preferences.setRealPreference(k, 0.5);", "preferences"),
+    ("Preferences.prototype.setStringPreference", "app.preferences.setStringPreference(k, s);", "preferences"),
+    ("Preferences.prototype.removePreference", "app.preferences.removePreference(k);", "preferences"),
+    ("Document.prototype.print", "var o = new PrintOptions(); o.jobOptions.file = new File(p); app.activeDocument.print(o);", "filesWritten"),
     ("Document.prototype.exportVariables", "app.activeDocument.exportVariables(f);", "filesWritten"),
     ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
+    ("Document.prototype.saveAs", "app.activeDocument.saveAs(f);", "filesWritten"),
+    ("Document.prototype.exportFile", "app.activeDocument.exportFile(f, ExportType.PNG24);", "filesWritten"),
+    ("Document.prototype.exportForScreens", "app.activeDocument.exportForScreens(f, ExportForScreensType.SE_PNG24);", "filesWritten"),
+    ("Document.prototype.imageCapture", "app.activeDocument.imageCapture(f);", "filesWritten"),
+    ("SaveOptions.SAVECHANGES", "app.activeDocument.close(SaveOptions.SAVECHANGES);", "filesWritten"),
 ];
 
 /// The names the host adds that stay inside the document and the run, by the object that has them.
 /// Reading a file or a folder, a file dialog, a message to the person and a ScriptUI dialog do not
 /// change anything outside it. The document model (`app`, its classes and the enumerations) acts on
-/// the open documents; `Document.saveAs` and `close` throw "not available yet".
+/// the open documents; `Document.close` closes a document, and saves it to its own file only when it
+/// is given `SaveOptions.SAVECHANGES`, which has its row above. `Document.fullName` and
+/// `Document.path` only name its file and folder. `app.open` reads the file it is given, and
+/// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given. The perspective
+/// grid preset files of `Document`, and the workspace methods, `loadColorSettings` and
+/// `showPresets` of `Application`, throw "not available yet". Reading a preference changes nothing,
+/// and the matrix functions return new records. `app.copy` and `app.cut` fill VectorCraft's
+/// clipboard, which the desktop app offers to other apps after the run as Edit › Copy does.
 const INSIDE: &[(&str, &str)] = &[
-    ("", "$ File Folder UnitValue Window alert confirm localize prompt toSource"),
-    ("Window.", "alert confirm length prompt prototype"),
-    ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show"),
+    ("", "$ %vcPaletteEvent File Folder UnitValue Window alert confirm localize prompt toSource"),
+    ("Window.", "__vcPaletteEvent alert confirm length prompt prototype"),
+    ("%vcPaletteEvent.", "length"),
+    ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show update"),
     ("Object.prototype.", "reflect toSource"),
     ("UnitValue.", "baseUnit baseUnit= length prototype"),
     ("UnitValue.prototype.", "as baseUnit baseUnit= constructor convert toString type type= value value="),
@@ -81,19 +100,29 @@ const INSIDE: &[(&str, &str)] = &[
     ),
     (
         "",
-        "activeDocument activeDocument= app Application BlendModes CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace \
-         DocumentPreset DocumentPresetType DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents \
-         Documents ElementPlacement Layer PageItem PageItems PathItem PathItems PathPoint PathPointSelection PathPoints PointType \
-         PolarityValues RulerUnits ScreenMode selection selection= StrokeCap StrokeJoin Tag Tags Transformation View Views \
-         ZOrderMethod",
+        "activeDocument activeDocument= app Application Artboard Artboards BlendModes Brush Brushes ColorModel CompoundPathItem \
+         CompoundPathItems CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
+         DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
+         GraphicStyle GraphicStyles GroupItem GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint \
+         PathPointSelection PathPoints PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType \
+         PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots \
+         StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups Swatches Symbol SymbolItem SymbolItems SymbolRegistrationPoint \
+         Symbols Tag Tags TracingObject TracingOptions Transformation View Views ZOrderMethod",
     ),
     ("Application.", "prototype"),
     (
         "Application.prototype.",
-        "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= documents doScript \
-         executeMenuCommand getIsFileOpen loadAction loadAction= redo redraw selection selection= textFonts toString typename \
-         undo unloadAction unloadAction=",
+        "activeDocument activeDocument= beep beep= concatenateMatrix concatenateRotationMatrix concatenateScaleMatrix \
+         concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut deleteWorkspace \
+         deleteWorkspace= documents doScript executeMenuCommand getIdentityMatrix getIsFileOpen getPresetSettings \
+         getRotationMatrix getScaleMatrix getTranslationMatrix invertMatrix isEqualMatrix isSingularMatrix loadAction \
+         loadAction= loadColorSettings loadColorSettings= open paste PPDFileList preferences printPresetsList printerList \
+         redo redraw resetWorkspace resetWorkspace= saveWorkspace saveWorkspace= selection selection= selectTool \
+         showColorPicker showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= textFonts toString \
+         typename undo unloadAction unloadAction= userInteractionLevel userInteractionLevel=",
     ),
+    ("Preferences.", "prototype"),
+    ("Preferences.prototype.", "constructor getBooleanPreference getIntegerPreference getRealPreference getStringPreference typename"),
     ("DocumentPreset.", "prototype"),
     (
         "DocumentPreset.prototype.",
@@ -103,57 +132,156 @@ const INSIDE: &[(&str, &str)] = &[
          toString transparencyGrid transparencyGrid= typename units units= width width=",
     ),
     ("Documents.", "prototype"),
-    ("Documents.prototype.", "add addDocument constructor getByName index length parent toString typename"),
+    ("Documents.prototype.", "add addDocument addDocumentNoUI constructor getByName index length parent toString typename"),
     ("Document.", "prototype"),
     (
         "Document.prototype.",
-        "activeLayer activeLayer= artboards artboards= characterStyles close close= constructor convertCoordinate \
+        "activeLayer activeLayer= artboards brushes characterStyles close compoundPathItems constructor convertCoordinate \
          defaultFillColor defaultFillColor= defaultFillOverprint defaultFillOverprint= defaultFilled defaultFilled= \
          defaultStrokeCap defaultStrokeCap= defaultStrokeColor defaultStrokeColor= defaultStrokeDashOffset \
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
-         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace groupItems \
-         groupItems= height layers layers= name pageItems paragraphStyles parent pathItems rulerOrigin \
-         rulerOrigin= rulerUnits saveAs saveAs= scaleFactor selection selection= stories swatches swatches= \
-         symbols symbols= tags textFrames toString typename views width",
+         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace \
+         exportPerspectiveGridPreset exportPerspectiveGridPreset= fullName getPerspectiveActivePlane gradients gradients= \
+         graphicStyles groupItems height hidePerspectiveGrid importPerspectiveGridPreset importPerspectiveGridPreset= \
+         layers name pageItems paragraphStyles parent path pathItems patterns patterns= placedItems rasterItems \
+         rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selectPerspectivePreset selection selection= \
+         setActivePlane showPerspectiveGrid spots stories swatchGroups swatches symbolItems symbols tags textFrames \
+         toString typename views width",
     ),
     ("Views.", "prototype"),
     ("Views.prototype.", "constructor index length parent toString typename"),
     ("View.", "prototype"),
     ("View.prototype.", "bounds centerPoint centerPoint= constructor parent screenMode screenMode= toString typename zoom zoom="),
     ("Layer.", "prototype"),
-    ("Layer.prototype.", "constructor name toString typename"),
+    (
+        "Layer.prototype.",
+        "artworkKnockout artworkKnockout= blendingMode blendingMode= color color= compoundPathItems constructor \
+         dimPlacedImages dimPlacedImages= groupItems hasSelectedArtwork hasSelectedArtwork= isIsolated layers locked \
+         locked= move name name= opacity opacity= pageItems parent pathItems placedItems placedItems= preview \
+         preview= printable printable= rasterItems rasterItems= remove sliced sliced= symbolItems symbolItems= textFrames \
+         toString typename visible visible= zOrder zOrderPosition",
+    ),
+    ("Layers.", "prototype"),
+    ("Layers.prototype.", "add constructor getByName index length parent removeAll toString typename"),
+    ("GroupItem.", "prototype"),
+    (
+        "GroupItem.prototype.",
+        "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems placedItems placedItems= \
+         rasterItems rasterItems= symbolItems symbolItems= textFrames",
+    ),
+    ("GroupItems.", "prototype"),
+    ("GroupItems.prototype.", "add constructor createFromFile createFromFile= getByName index length parent removeAll toString typename"),
+    ("CompoundPathItem.", "prototype"),
+    ("CompoundPathItem.prototype.", "constructor pathItems"),
+    ("CompoundPathItems.", "prototype"),
+    ("CompoundPathItems.prototype.", "add constructor getByName index length parent removeAll toString typename"),
+    ("Artboard.", "prototype"),
+    (
+        "Artboard.prototype.",
+        "artboardRect artboardRect= constructor name name= parent remove rulerOrigin rulerOrigin= rulerPAR rulerPAR= \
+         showCenter showCenter= showCrossHairs showCrossHairs= showSafeAreas showSafeAreas= toString typename",
+    ),
+    ("Artboards.", "prototype"),
+    (
+        "Artboards.prototype.",
+        "add constructor getActiveArtboardIndex getByName index insert length parent remove setActiveArtboardIndex \
+         toString typename",
+    ),
     ("PageItems.", "prototype"),
     ("PageItems.prototype.", "constructor getByName index length parent removeAll toString typename"),
     ("PageItem.", "prototype"),
     (
         "PageItem.prototype.",
         "artworkKnockout artworkKnockout= blendingMode blendingMode= bringInPerspective bringInPerspective= constructor \
-         controlBounds duplicate editable geometricBounds height height= hidden hidden= isIsolated isIsolated= layer layer= \
-         left left= locked locked= move name name= note note= opacity opacity= parent pixelAligned pixelAligned= position \
-         position= remove resize resize= rotate rotate= selected selected= sliced sliced= tags toString top top= transform \
-         transform= translate translate= typename uRL uRL= uuid uuid= visibilityVariable visibilityVariable= visibleBounds \
+         controlBounds duplicate editable geometricBounds height height= hidden hidden= isIsolated isIsolated= layer left \
+         left= locked locked= move name name= note note= opacity opacity= parent pixelAligned pixelAligned= position \
+         position= remove resize rotate selected selected= sliced sliced= tags toString top top= transform translate \
+         typename uRL uRL= uuid uuid= visibilityVariable visibilityVariable= visibleBounds \
          width width= wrapInside wrapInside= wrapOffset wrapOffset= wrapped wrapped= zOrder zOrderPosition",
     ),
+    ("PlacedItems.", "prototype"),
+    ("PlacedItems.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("PlacedItem.", "prototype"),
+    ("PlacedItem.prototype.", "boundingBox constructor contentVariable contentVariable= embed file file= matrix matrix= relink trace"),
+    ("PluginItem.", "prototype"),
+    ("PluginItem.prototype.", "constructor isTracing tracing"),
+    ("RasterItems.", "prototype"),
+    ("RasterItems.prototype.", "constructor getByName index length parent removeAll typename"),
+    ("RasterItem.", "prototype"),
+    (
+        "RasterItem.prototype.",
+        "bitsPerChannel boundingBox channels colorants colorants= colorize colorize= colorizedGrayscale constructor \
+         contentVariable contentVariable= embedded embedded= file imageColorSpace matrix matrix= overprint overprint= status \
+         trace transparent",
+    ),
+    ("TracingObject.", "prototype"),
+    (
+        "TracingObject.prototype.",
+        "anchorCount areaCount areaCount= constructor expandTracing imageResolution parent pathCount releaseTracing sourceArt \
+         tracingOptions typename usedColorCount",
+    ),
+    ("TracingOptions.", "prototype"),
+    (
+        "TracingOptions.prototype.",
+        "constructor cornerAngle cornerAngle= fills fills= ignoreWhite ignoreWhite= livePaintOutput livePaintOutput= \
+         loadFromPreset maxColors maxColors= maxStrokeWeight maxStrokeWeight= minArea minArea= minStrokeLength \
+         minStrokeLength= outputToSwatches outputToSwatches= palette palette= parent pathFitting pathFitting= \
+         preprocessBlur preprocessBlur= preset resample resample= resampleResolution resampleResolution= storeToPreset \
+         strokes strokes= threshold threshold= tracingMode tracingMode= typename viewRaster viewRaster= viewVector \
+         viewVector=",
+    ),
     ("PathItems.", "prototype"),
-    ("PathItems.prototype.", "add constructor ellipse getByName index length parent polygon rectangle removeAll roundedRectangle star typename"),
+    (
+        "PathItems.prototype.",
+        "add constructor ellipse getByName index length parent polygon rectangle removeAll roundedRectangle star toString typename",
+    ),
     ("PathItem.", "prototype"),
     (
         "PathItem.prototype.",
         "area clipping closed closed= constructor evenodd evenodd= fillColor fillColor= fillOverprint fillOverprint= filled \
-         filled= guides guides= length pathPoints polarity polarity= resize resolution resolution= rotate selectedPathPoints \
+         filled= guides guides= length pathPoints polarity polarity= resolution resolution= selectedPathPoints \
          setEntirePath strokeCap strokeCap= strokeColor strokeColor= strokeDashOffset strokeDashOffset= \
          strokeDashes strokeDashes= strokeJoin strokeJoin= strokeMiterLimit strokeMiterLimit= strokeOverprint strokeOverprint= \
-         strokeWidth strokeWidth= stroked stroked= translate",
+         strokeWidth strokeWidth= stroked stroked=",
     ),
     ("PathPoints.", "prototype"),
-    ("PathPoints.prototype.", "add constructor index length parent removeAll typename"),
+    ("PathPoints.prototype.", "add constructor index length parent removeAll toString typename"),
     ("PathPoint.", "prototype"),
     (
         "PathPoint.prototype.",
         "anchor anchor= constructor leftDirection leftDirection= parent pointType pointType= remove rightDirection \
-         rightDirection= selected selected= typename",
+         rightDirection= selected selected= toString typename",
     ),
+    ("Swatches.", "prototype"),
+    ("Swatches.prototype.", "add constructor getByName getSelected getSelected= index length parent removeAll typename"),
+    ("Swatch.", "prototype"),
+    ("Swatch.prototype.", "color color= constructor name name= parent remove typename"),
+    ("Spots.", "prototype"),
+    ("Spots.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Spot.", "prototype"),
+    ("Spot.prototype.", "color color= colorType colorType= constructor getInternalColor name name= parent remove spotKind typename"),
+    ("SwatchGroups.", "prototype"),
+    ("SwatchGroups.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("SwatchGroup.", "prototype"),
+    ("SwatchGroup.prototype.", "addSpot addSwatch constructor getAllSwatches name name= parent remove removeAll typename"),
+    ("Symbols.", "prototype"),
+    ("Symbols.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Symbol.", "prototype"),
+    ("Symbol.prototype.", "constructor duplicate name name= parent remove typename"),
+    ("SymbolItems.", "prototype"),
+    ("SymbolItems.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("SymbolItem.", "prototype"),
+    ("SymbolItem.prototype.", "constructor symbol symbol="),
+    ("GraphicStyles.", "prototype"),
+    ("GraphicStyles.prototype.", "constructor getByName index length parent removeAll typename"),
+    ("GraphicStyle.", "prototype"),
+    ("GraphicStyle.prototype.", "applyTo constructor mergeTo name name= parent remove typename"),
+    ("Brushes.", "prototype"),
+    ("Brushes.prototype.", "constructor getByName index length parent typename"),
+    ("Brush.", "prototype"),
+    ("Brush.prototype.", "applyTo constructor name parent typename"),
+    ("ColorModel.", "PROCESS REGISTRATION SPOT"),
     ("Tags.", "prototype"),
     ("Tags.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("Tag.", "prototype"),
@@ -176,14 +304,188 @@ const INSIDE: &[(&str, &str)] = &[
     ),
     ("ElementPlacement.", "INSIDE PLACEAFTER PLACEATBEGINNING PLACEATEND PLACEBEFORE"),
     ("PathPointSelection.", "ANCHORPOINT LEFTDIRECTION LEFTRIGHTPOINT NOSELECTION RIGHTDIRECTION"),
+    ("PerspectiveGridPlaneType.", "GRIDFLOORPLANETYPE GRIDLEFTPLANETYPE GRIDRIGHTPLANETYPE INVALIDGRIDPLANETYPE"),
+    ("PerspectiveGridType.", "InvalidPerspectiveGridType OnePointPerspectiveGridType ThreePointPerspectiveGridType TwoPointPerspectiveGridType"),
     ("PointType.", "CORNER SMOOTH"),
     ("PolarityValues.", "NEGATIVE POSITIVE"),
     ("RulerUnits.", "Centimeters Inches Millimeters Picas Pixels Points Qs Unknown"),
     ("ScreenMode.", "DESKTOP FULLSCREEN MULTIWINDOW"),
+    ("SpotColorKind.", "SPOTCMYK SPOTLAB SPOTRGB"),
     ("StrokeCap.", "BUTTENDCAP PROJECTINGENDCAP ROUNDENDCAP"),
     ("StrokeJoin.", "BEVELENDJOIN MITERENDJOIN ROUNDENDJOIN"),
+    (
+        "SymbolRegistrationPoint.",
+        "SYMBOLBOTTOMLEFTPOINT SYMBOLBOTTOMMIDDLEPOINT SYMBOLBOTTOMRIGHTPOINT SYMBOLCENTERPOINT SYMBOLMIDDLELEFTPOINT \
+         SYMBOLMIDDLERIGHTPOINT SYMBOLTOPLEFTPOINT SYMBOLTOPMIDDLEPOINT SYMBOLTOPRIGHTPOINT",
+    ),
     ("Transformation.", "BOTTOM BOTTOMLEFT BOTTOMRIGHT CENTER DOCUMENTORIGIN LEFT RIGHT TOP TOPLEFT TOPRIGHT"),
     ("ZOrderMethod.", "BRINGFORWARD BRINGTOFRONT SENDBACKWARD SENDTOBACK"),
+    // The enumerations of saving, exporting and opening.
+    (
+        "",
+        "ColorConversion ColorDestination ColorProfile Compatibility CompressionQuality DownsampleMethod EPSPostScriptLevelEnum \
+         EPSPreview ExportType MonochromeCompression OutputFlattening PDFBoxType PDFChangesAllowedEnum PDFCompatibility \
+         PDFOverprint PDFPrintAllowedEnum PDFTrimMarkWeight PDFXStandard PageMarksTypes SVGCSSPropertyLocation SVGDTDVersion \
+         SVGDocumentEncoding SVGFontSubsetting SVGFontType SaveOptions UserInteractionLevel",
+    ),
+    ("", "AutoCADColors AutoCADCompatibility AutoCADExportFileFormat AutoCADExportOption AutoCADRasterFormat AutoCADUnit"),
+    ("AutoCADColors.", "Max16Colors Max256Colors Max8Colors TrueColors"),
+    ("AutoCADCompatibility.", "AutoCADRelease13 AutoCADRelease14 AutoCADRelease15 AutoCADRelease18 AutoCADRelease21 AutoCADRelease24"),
+    ("AutoCADExportFileFormat.", "DWG DXF"),
+    ("AutoCADExportOption.", "MaximizeEditability PreserveAppearance"),
+    ("AutoCADRasterFormat.", "JPEG PNG"),
+    ("AutoCADUnit.", "Centimeters Inches Millimeters Picas Pixels Points"),
+    ("ColorConversion.", "COLORCONVERSIONREPURPOSE COLORCONVERSIONTODEST None"),
+    (
+        "ColorDestination.",
+        "COLORDESTINATIONDOCCMYK COLORDESTINATIONDOCRGB COLORDESTINATIONPROFILE COLORDESTINATIONWORKINGCMYK \
+         COLORDESTINATIONWORKINGRGB None",
+    ),
+    ("ColorProfile.", "INCLUDEALLPROFILE INCLUDEDESTPROFILE INCLUDERGBPROFILE LEAVEPROFILEUNCHANGED None"),
+    (
+        "CompressionQuality.",
+        "AUTOMATICJPEG2000HIGH AUTOMATICJPEG2000LOSSLESS AUTOMATICJPEG2000LOW AUTOMATICJPEG2000MAXIMUM AUTOMATICJPEG2000MEDIUM \
+         AUTOMATICJPEG2000MINIMUM AUTOMATICJPEGHIGH AUTOMATICJPEGLOW AUTOMATICJPEGMAXIMUM AUTOMATICJPEGMEDIUM AUTOMATICJPEGMINIMUM \
+         JPEG2000HIGH JPEG2000LOSSLESS JPEG2000LOW JPEG2000MAXIMUM JPEG2000MEDIUM JPEG2000MINIMUM JPEGHIGH JPEGLOW JPEGMAXIMUM \
+         JPEGMEDIUM JPEGMINIMUM None ZIP4BIT ZIP8BIT",
+    ),
+    ("DownsampleMethod.", "AVERAGEDOWNSAMPLE BICUBICDOWNSAMPLE NODOWNSAMPLE SUBSAMPLE"),
+    ("MonochromeCompression.", "CCIT3 CCIT4 MONOZIP None RUNLENGTH"),
+    ("OutputFlattening.", "PRESERVEAPPEARANCE PRESERVEPATHS"),
+    (
+        "PDFChangesAllowedEnum.",
+        "CHANGE128ANYCHANGES CHANGE128COMMENTING CHANGE128EDITPAGE CHANGE128FILLFORM CHANGE128NONE CHANGE40ANYCHANGES \
+         CHANGE40COMMENTING CHANGE40NONE CHANGE40PAGELAYOUT",
+    ),
+    ("PDFPrintAllowedEnum.", "PRINT128HIGHRESOLUTION PRINT128LOWRESOLUTION PRINT128NONE PRINT40HIGHRESOLUTION PRINT40NONE"),
+    ("PDFTrimMarkWeight.", "TRIMMARKWEIGHT0125 TRIMMARKWEIGHT025 TRIMMARKWEIGHT05"),
+    ("PDFXStandard.", "PDFX1A2001 PDFX1A2003 PDFX32002 PDFX32003 PDFX42007 PDFXNONE"),
+    ("PageMarksTypes.", "Japanese Roman"),
+    ("SVGCSSPropertyLocation.", "ENTITIES PRESENTATIONATTRIBUTES STYLEATTRIBUTES STYLEELEMENTS"),
+    ("SVGDTDVersion.", "SVG1_0 SVG1_1 SVGBASIC1_1 SVGTINY1_1 SVGTINY1_1PLUS SVGTINY1_2"),
+    ("SVGDocumentEncoding.", "ASCII UTF16 UTF8"),
+    ("SVGFontSubsetting.", "ALLGLYPHS COMMONENGLISH COMMONROMAN GLYPHSUSED GLYPHSUSEDPLUSENGLISH GLYPHSUSEDPLUSROMAN None"),
+    ("SVGFontType.", "CEFFONT OUTLINEFONT SVGFONT"),
+    (
+        "Compatibility.",
+        "ILLUSTRATOR10 ILLUSTRATOR11 ILLUSTRATOR12 ILLUSTRATOR13 ILLUSTRATOR14 ILLUSTRATOR15 ILLUSTRATOR16 ILLUSTRATOR17 \
+         ILLUSTRATOR19 ILLUSTRATOR8 ILLUSTRATOR9 JAPANESEVERSION3",
+    ),
+    ("EPSPostScriptLevelEnum.", "LEVEL2 LEVEL3"),
+    ("EPSPreview.", "BWTIFF COLORTIFF None TRANSPARENTCOLORTIFF"),
+    ("ExportType.", "AUTOCAD AutoCAD FLASH GIF JPEG PNG24 PNG8 SVG TIFF"),
+    ("PDFBoxType.", "PDFARTBOX PDFBLEEDBOX PDFBOUNDINGBOX PDFCROPBOX PDFMEDIABOX PDFTRIMBOX"),
+    ("PDFCompatibility.", "ACROBAT4 ACROBAT5 ACROBAT6 ACROBAT7 ACROBAT8"),
+    ("PDFOverprint.", "DISCARDPDFOVERPRINT PRESERVEPDFOVERPRINT"),
+    ("SaveOptions.", "DONOTSAVECHANGES PROMPTTOSAVECHANGES"),
+    ("UserInteractionLevel.", "DISPLAYALERTS DONTDISPLAYALERTS"),
+    // The enumerations of rasterizing and the document's rasterize and window capture methods.
+    ("", "AntiAliasingMethod RasterizationColorModel"),
+    ("Document.prototype.", "rasterize windowCapture windowCapture="),
+    ("AntiAliasingMethod.", "ARTOPTIMIZED None TYPEOPTIMIZED"),
+    ("RasterizationColorModel.", "BITMAP DEFAULTCOLORMODEL GRAYSCALE"),
+    // The enumerations of exporting for screens (`AntiAliasingMethod`, `SVGCSSPropertyLocation` and `SVGFontType` are above).
+    ("", "ExportForScreensScaleType ExportForScreensType JPEGCompressionMethodType RasterImageLocation SVGIdType"),
+    ("ExportForScreensScaleType.", "SCALEBYFACTOR SCALEBYHEIGHT SCALEBYRESOLUTION SCALEBYWIDTH"),
+    ("ExportForScreensType.", "SE_JPEG100 SE_JPEG20 SE_JPEG50 SE_JPEG80 SE_PDF SE_PNG24 SE_PNG8 SE_SVG"),
+    ("JPEGCompressionMethodType.", "BASELINEOPTIMIZED BASELINESTANDARD PROGRESSIVE"),
+    ("RasterImageLocation.", "EMBED LINK PRESERVE"),
+    ("SVGIdType.", "SVGIDMINIMAL SVGIDREGULAR SVGIDUNIQUE"),
+    // The enumerations of placed and raster items.
+    ("", "ImageColorSpace RasterLinkState"),
+    ("ImageColorSpace.", "CMYK DeviceN Grayscale Indexed LAB RGB Separation"),
+    ("RasterLinkState.", "DATAFROMFILE DATAMODIFIED NODATA"),
+    // The enumerations of tracings.
+    ("", "TracingModeType ViewRasterType ViewVectorType"),
+    ("TracingModeType.", "TRACINGMODEBLACKANDWHITE TRACINGMODECOLOR TRACINGMODEGRAY"),
+    ("ViewRasterType.", "TRACINGVIEWRASTERADJUSTEDIMAGE TRACINGVIEWRASTERNOIMAGE TRACINGVIEWRASTERORIGINALIMAGE TRACINGVIEWRASTERTRANSPARENTIMAGE"),
+    (
+        "ViewVectorType.",
+        "TRACINGVIEWVECTORNOTRACINGRESULT TRACINGVIEWVECTOROUTLINES TRACINGVIEWVECTOROUTLINESWITHTRACING \
+         TRACINGVIEWVECTORTRACINGRESULT",
+    ),
+    // The print option classes and the enumerations of printing.
+    (
+        "",
+        "FontSubstitutionPolicy PostScriptImageCompressionType PrintArtworkDesignation PrintColorIntent \
+         PrintColorManagementOptions PrintColorProfile PrintColorSeparationMode PrintColorSeparationOptions \
+         PrintCoordinateOptions PrintFlattenerOptions PrintFontDownloadMode PrintFontOptions PrintJobOptions PrintOptions \
+         PrintOrientation PrintPageMarksOptions PrintPaperOptions PrintPosition PrintPostScriptOptions PrintTiling \
+         Printer PrinterPostScriptLevelEnum PrintingBounds",
+    ),
+    ("Printer.", "prototype"),
+    ("Printer.prototype.", "constructor name printerInfo printerInfo= typename"),
+    ("PrintOptions.", "prototype"),
+    (
+        "PrintOptions.prototype.",
+        "PPDName PPDName= colorManagementOptions colorManagementOptions= colorSeparationOptions colorSeparationOptions= \
+         constructor coordinateOptions coordinateOptions= flattenerOptions flattenerOptions= flattenerPreset \
+         flattenerPreset= fontOptions fontOptions= jobOptions jobOptions= pageMarksOptions pageMarksOptions= paperOptions \
+         paperOptions= postScriptOptions postScriptOptions= printPreset printPreset= printerName printerName= typename",
+    ),
+    ("PrintJobOptions.", "prototype"),
+    (
+        "PrintJobOptions.prototype.",
+        "artboardRange artboardRange= bitmapResolution bitmapResolution= collate collate= constructor copies copies= \
+         designation designation= file file= name name= printAllArtboards printAllArtboards= printArea printArea= \
+         printAsBitmap printAsBitmap= reversePages reversePages= typename",
+    ),
+    ("PrintColorManagementOptions.", "prototype"),
+    ("PrintColorManagementOptions.prototype.", "colorProfileMode colorProfileMode= constructor intent intent= name name= typename"),
+    ("PrintColorSeparationOptions.", "prototype"),
+    (
+        "PrintColorSeparationOptions.prototype.",
+        "colorSeparationMode colorSeparationMode= constructor convertSpotColors convertSpotColors= inkList inkList= \
+         overPrintBlack overPrintBlack= typename",
+    ),
+    ("PrintCoordinateOptions.", "prototype"),
+    (
+        "PrintCoordinateOptions.prototype.",
+        "constructor emulsion emulsion= fitToPage fitToPage= horizontalScale horizontalScale= orientation orientation= \
+         position position= tiling tiling= typename verticalScale verticalScale=",
+    ),
+    ("PrintFlattenerOptions.", "prototype"),
+    (
+        "PrintFlattenerOptions.prototype.",
+        "clipComplexRegions clipComplexRegions= constructor convertStrokesToOutlines convertStrokesToOutlines= \
+         convertTextToOutlines convertTextToOutlines= flatteningBalance flatteningBalance= gradientResolution \
+         gradientResolution= overprint overprint= rasterizationResolution rasterizationResolution= typename",
+    ),
+    ("PrintFontOptions.", "prototype"),
+    ("PrintFontOptions.prototype.", "constructor downloadFonts downloadFonts= fontSubstitution fontSubstitution= typename"),
+    ("PrintPageMarksOptions.", "prototype"),
+    (
+        "PrintPageMarksOptions.prototype.",
+        "bleedOffsetRect bleedOffsetRect= colorBars colorBars= constructor marksOffsetRect marksOffsetRect= pageInfoMarks \
+         pageInfoMarks= pageMarksType pageMarksType= registrationMarks registrationMarks= trimMarks trimMarks= \
+         trimMarksWeight trimMarksWeight= typename",
+    ),
+    ("PrintPaperOptions.", "prototype"),
+    ("PrintPaperOptions.prototype.", "constructor height height= name name= offset offset= transverse transverse= typename width width="),
+    ("PrintPostScriptOptions.", "prototype"),
+    (
+        "PrintPostScriptOptions.prototype.",
+        "binaryPrinting binaryPrinting= compatibleShading compatibleShading= constructor forceContinuousTone \
+         forceContinuousTone= imageCompression imageCompression= negativePrinting negativePrinting= postScriptLevel \
+         postScriptLevel= shadingResolution shadingResolution= typename",
+    ),
+    ("FontSubstitutionPolicy.", "SUBSTITUTEDEVICE SUBSTITUTEOBLIQUE SUBSTITUTETINT"),
+    ("PostScriptImageCompressionType.", "IMAGECOMPRESSIONNONE JPEG RLE"),
+    ("PrintArtworkDesignation.", "ALLLAYERS VISIBLELAYERS VISIBLEPRINTABLELAYERS"),
+    ("PrintColorIntent.", "ABSOLUTECOLORIMETRIC PERCEPTUALINTENT RELATIVECOLORIMETRIC SATURATIONINTENT"),
+    ("PrintColorProfile.", "CUSTOMPROFILE OLDSTYLEPROFILE PRINTERPROFILE SOURCEPROFILE"),
+    ("PrintColorSeparationMode.", "COMPOSITE HOSTBASEDSEPARATION INRIPSEPARATION"),
+    ("PrintFontDownloadMode.", "DOWNLOADCOMPLETE DOWNLOADNONE DOWNLOADSUBSET"),
+    ("PrintOrientation.", "AUTOROTATE LANDSCAPE PORTRAIT REVERSELANDSCAPE REVERSEPORTRAIT"),
+    (
+        "PrintPosition.",
+        "TRANSLATEBOTTOM TRANSLATEBOTTOMLEFT TRANSLATEBOTTOMRIGHT TRANSLATECENTER TRANSLATELEFT TRANSLATERIGHT TRANSLATETOP \
+         TRANSLATETOPLEFT TRANSLATETOPRIGHT",
+    ),
+    ("PrintTiling.", "TILEFULLPAGES TILEIMAGEABLEAREAS TILESINGLEFULLPAGE"),
+    ("PrinterPostScriptLevelEnum.", "PSLEVEL1 PSLEVEL2 PSLEVEL3"),
+    ("PrintingBounds.", "ARTBOARDBOUNDS ARTWORKBOUNDS"),
+    // The text classes and their enumerations.
     (
         "",
         "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
@@ -207,12 +509,14 @@ const INSIDE: &[(&str, &str)] = &[
         "TextRange.prototype.",
         "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes characterOffset \
          characterOffset= characterStyles characters constructor contents contents= deSelect deSelect= \
-         duplicate duplicate= end end= firstLineIndent firstLineIndent= getLocalCharOverridesJSON getLocalCharOverridesJSON= \
+         duplicate duplicate= end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
+         getLocalCharOverridesJSON= \
          getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
          horizontalScale= insertionPoints insertionPoints= justification justification= kerning kerning= leading leading= \
          leftIndent leftIndent= length length= lines lines= move move= paragraphAttributes paragraphStyles \
          paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
-         spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= textFont textFont= textRanges \
+         spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= strokeColor strokeColor= \
+         strokeWeight strokeWeight= textFont textFont= textRanges \
          textRanges= textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
          verticalScale= words",
     ),
@@ -225,9 +529,9 @@ const INSIDE: &[(&str, &str)] = &[
     ("CharacterAttributes.", "prototype"),
     (
         "CharacterAttributes.prototype.",
-        "autoLeading autoLeading= baselineShift baselineShift= constructor horizontalScale horizontalScale= leading leading= \
-         rotation rotation= size size= strikeThrough strikeThrough= textFont textFont= tracking tracking= typename underline \
-         underline= verticalScale verticalScale=",
+        "autoLeading autoLeading= baselineShift baselineShift= constructor fillColor fillColor= horizontalScale horizontalScale= \
+         leading leading= rotation rotation= size size= strikeThrough strikeThrough= strokeColor strokeColor= strokeWeight \
+         strokeWeight= textFont textFont= tracking tracking= typename underline underline= verticalScale verticalScale=",
     ),
     ("ParagraphAttributes.", "prototype"),
     (
@@ -242,9 +546,9 @@ const INSIDE: &[(&str, &str)] = &[
     ("CharacterStyleAttributes.", "prototype"),
     (
         "CharacterStyleAttributes.prototype.",
-        "autoLeading autoLeading= baselineShift baselineShift= constructor horizontalScale horizontalScale= leading leading= \
-         rotation rotation= size size= strikeThrough strikeThrough= textFont textFont= tracking tracking= typename underline \
-         underline= verticalScale verticalScale=",
+        "autoLeading autoLeading= baselineShift baselineShift= constructor fillColor fillColor= horizontalScale horizontalScale= \
+         leading leading= rotation rotation= size size= strikeThrough strikeThrough= strokeColor strokeColor= strokeWeight \
+         strokeWeight= textFont textFont= tracking tracking= typename underline underline= verticalScale verticalScale=",
     ),
     ("ParagraphStyles.", "prototype"),
     ("ParagraphStyles.prototype.", "add constructor getByName index length parent removeAll typename"),
@@ -280,12 +584,12 @@ const INSIDE: &[(&str, &str)] = &[
         "StoryRange.prototype.",
         "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes \
          characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
-         contents contents= deSelect deSelect= duplicate duplicate= end end= getLocalCharOverridesJSON \
+         contents contents= deSelect deSelect= duplicate duplicate= end end= fillColor fillColor= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
          getTextRunLength= horizontalScale horizontalScale= insertionPoints insertionPoints= kerning kerning= leading leading= \
          length length= lines lines= move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
          paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
-         strikeThrough= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
+         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
          underline underline= verticalScale verticalScale= words",
     ),
     ("StoryCharacters.", "prototype"),
@@ -314,10 +618,14 @@ const INSIDE: &[(&str, &str)] = &[
 ];
 
 /// The classes the host adds with nothing but a prototype and its constructor: the page item types
-/// other than `PathItem`, and the color classes.
-const BARE_CLASSES: &str = "BlendItem CMYKColor CompoundPathItem EnvelopeItem GradientColor GraphItem GrayColor GroupItem \
-     IntertwineItem LabColor MeshItem NoColor PatternColor PlacedDocumentItem PlacedItem RGBColor RasterItem RepeatItem SpotColor \
-     SymbolItem cmykColor";
+/// that have no members of their own, the color classes, and the save, export, rasterize and image
+/// capture option classes.
+const BARE_CLASSES: &str = "BlendItem CMYKColor EnvelopeItem GradientColor GraphItem GrayColor IntertwineItem LabColor \
+     MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor cmykColor \
+     EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions \
+     ImageCaptureOptions RasterizeOptions \
+     ExportForScreensItemToExport ExportForScreensOptionsJPEG ExportForScreensOptionsPNG24 \
+     ExportForScreensOptionsPNG8 ExportForScreensOptionsWebOptimizedSVG ExportForScreensPDFOptions";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.

@@ -5,6 +5,18 @@ use super::{
     selected_roots_to_transform,
 };
 
+/// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
+/// omitted or null `origin` gives the transform's default point.
+fn check_origin(p: &Value, cmd: &str) -> Result<()> {
+    match p.get("origin") {
+        None | Some(Value::Null) => Ok(()),
+        Some(v) => match point_param(p, "origin") {
+            Some(o) if v.as_array().is_some_and(|a| a.len() == 2) && o.x.is_finite() && o.y.is_finite() => Ok(()),
+            _ => Err(bad(cmd, "origin must be [x, y] with two numbers")),
+        },
+    }
+}
+
 fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     if let Some(o) = point_param(p, "origin") {
         return Ok(o);
@@ -31,6 +43,34 @@ fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     let lines = guides.into_iter().filter_map(|g| st.doc.guide_line(&g)).map(|(a, b)| Rect::from_points(a, b));
     let b = lines.fold(objects, |acc, r| Some(acc.map_or(r, |acc| acc.union(r))));
     b.map(|b| b.center()).ok_or_else(|| EngineError::Other("selection has no bounds".into()))
+}
+
+/// [`origin_of`] for `object.rotate`: with no `origin` given and `pivot` "shape" (the default), a
+/// single live rectangle, ellipse, polygon or star turns about the center it was drawn about
+/// ([`vectorcraft_doc::LiveShape::center`], where its center point is drawn), unless direct-selected
+/// anchors or ruler guides turn with it. With no `origin` and that policy, the journal notes
+/// `pivot: "shape"` whatever is selected, so a recorded step played later on a single live shape
+/// turns it about its center. `pivot` "box", and a saved step without `pivot` (recorded before it),
+/// turn about the bounding box's center.
+fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
+    let pivot = choice(p, "object.rotate", "pivot", &["shape", "box"])?;
+    let shape = (pivot == Some("shape") || (pivot.is_none() && !s.replaying())) && point_param(p, "origin").is_none();
+    if shape {
+        s.note_journal("pivot", json!("shape"));
+    }
+    if shape && let [id] = ids {
+        let st = s.doc()?;
+        let anchors = !bool_or(p, "copy", false) && effects::preview::anchor_bounds_with(&st.selection, &st.doc, s.bounds_measure()).is_some();
+        let guides = p.get("ids").is_none_or(Value::is_null) && transforms_objects(p) && !editable_guides(s)?.is_empty();
+        let center = st.doc.node(*id).and_then(Node::live_shape).and_then(vectorcraft_doc::LiveShape::center);
+        if !anchors
+            && !guides
+            && let Some(c) = center.filter(|c| c.x.is_finite() && c.y.is_finite())
+        {
+            return Ok(c);
+        }
+    }
+    origin_of(s, p, ids)
 }
 
 /// The selected ruler guides that a transform changes: those that can be edited.
@@ -66,10 +106,15 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
 /// param, else General › Transform Pattern Tiles)? Noted in the journal when they or the art of
 /// their linked opacity masks use a pattern, so a replay moves their tiles alike whatever the preference is then.
 pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<bool> {
+    let paths = s.doc()?.doc.index_paths(ids.iter().copied());
+    transform_patterns_at(s, p, ids, &paths)
+}
+
+/// [`transform_patterns`] with `paths`, the places of `ids` in the document's tree, found already.
+fn transform_patterns_at(s: &mut Session, p: &Value, ids: &[NodeId], paths: &std::collections::HashMap<NodeId, Vec<usize>>) -> Result<bool> {
     let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
     let d = &s.doc()?.doc;
     let mut uses = false;
-    let paths = d.index_paths(ids.iter().copied());
     for n in ids.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)) {
         uses |= uses_pattern_with_masks(n);
     }
@@ -152,7 +197,9 @@ fn apply_transform_moving_guides(
     let areas = bool_or(p, "typeAreas", false);
     let objects = transforms_objects(p);
     let mut sc = if Scaling::factor(xf).is_some() { scaling(s, p) } else { Scaling::default() };
-    sc.patterns = transform_patterns(s, p, &ids)?;
+    // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
+    let paths = s.doc()?.doc.index_paths(ids.iter().copied());
+    sc.patterns = transform_patterns_at(s, p, &ids, &paths)?;
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = guides.unwrap_or(Vec2::new(c[4], c[5]));
@@ -174,8 +221,6 @@ fn apply_transform_moving_guides(
     // An edit normally preserves the tree positions already found here. Settling an active
     // typing session can change the document before the edit closure runs, so look up again then.
     let reindex = copy || (!s.previewing && crate::cmd::typing_in_progress(s));
-    let d = &s.doc()?.doc;
-    let paths = d.index_paths(ids.iter().copied());
     let none = paths.is_empty() && !has_guides;
     // A move of direct-selected anchors may re-map the handles beside them (`interpolate`).
     let mut interpolate = None;
@@ -192,7 +237,11 @@ fn apply_transform_moving_guides(
         if copy { vec![] } else { ids }
     } else {
         let kept = if copy { preview_copies(s, &ids, with_guides, below)? } else { None };
-        s.edit(label, |d, sel| {
+        // A move of whole objects, not of copies (which `reindex` covers): the document before it,
+        // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
+        let from = (objects && !areas && !reindex && c[..4] == [1.0, 0.0, 0.0, 1.0]).then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
+        let mut held: Vec<(Vec<usize>, Arc<Node>)> = vec![];
+        let targets = s.edit(label, |d, sel| {
             let mut targets = match &kept {
                 // The document becomes the snapshot with the kept copies, untransformed, and the
                 // loop below transforms only the copies.
@@ -229,9 +278,14 @@ fn apply_transform_moving_guides(
                     transform_node(n, xf, sc, objects);
                 }
             }
+            // Holding them makes any later change to them copy them first, which `moved_by` sees.
+            if from.is_some() {
+                held = targets.iter().filter_map(|id| paths.get(id)).filter_map(|p| Some((p.clone(), node_arc(d, p)?))).collect();
+            }
             if objects {
-                for id in &targets {
-                    super::pixelgrid::keep_compound_aligned(d, *id, sc);
+                // The transforms above leave every object at its place, so `paths` still holds them.
+                for p in targets.iter().filter_map(|id| paths.get(id)) {
+                    super::pixelgrid::keep_compound_aligned_at(d, p, sc);
                 }
                 // Moving all of the tile art moves the tile as far.
                 if let Some(before) = tile_art {
@@ -248,7 +302,10 @@ fn apply_transform_moving_guides(
                 targets.extend(d.transform_ruler_guides(sel, xf));
             }
             Ok(targets)
-        })?
+        })?;
+        let st = s.doc_mut()?;
+        st.moved = from.and_then(|from| moved_by(&from, st, &held, Vec2::new(c[4], c[5])));
+        targets
     };
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
@@ -264,6 +321,49 @@ fn apply_transform_moving_guides(
         st.last_perspective = None;
     }
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
+}
+
+/// The node at index path `path` of `d`, shared.
+fn node_arc(d: &Document, path: &[usize]) -> Option<Arc<Node>> {
+    let (first, rest) = path.split_first()?;
+    let mut cur = d.layers.get(*first)?;
+    for &i in rest {
+        cur = cur.children()?.get(i)?;
+    }
+    Some(cur.clone())
+}
+
+/// The [`crate::Moved`] of a move by `by` that took `from` to the document of `st`, given the moved
+/// objects as the transform left them (`held`, each with its index path). `None` unless every moved
+/// object is still that node at its path, none is a member of a blend (whose spine follows its
+/// members), and every object the selection shows, the key object and the key anchor's object
+/// included, is a moved object or inside one. A pass after the transform that changes a moved
+/// object, such as the one that snaps moved pixel-aligned objects to the pixel grid again
+/// ([`super::pixelgrid::refresh`]), copies it first, so it is no longer that node. The checks read
+/// the nodes at their paths and look nothing up by id.
+fn moved_by(from: &Arc<Document>, st: &crate::DocState, held: &[(Vec<usize>, Arc<Node>)], by: Vec2) -> Option<crate::Moved> {
+    let d = &st.doc;
+    let unchanged = |(p, n): &(Vec<usize>, Arc<Node>)| d.node_at(p).is_some_and(|now| std::ptr::eq(now, Arc::as_ptr(n)));
+    if held.is_empty() || !held.iter().all(unchanged) {
+        return None;
+    }
+    // The node at each path is the moved object, so its parent is the node one level up.
+    let in_blend = |p: &[usize]| p.split_last().and_then(|(_, up)| d.node_at(up)).is_some_and(|parent| matches!(parent.kind, NodeKind::Blend { .. }));
+    if held.iter().any(|(p, _)| in_blend(p)) {
+        return None;
+    }
+    let mut moved = std::collections::HashSet::new();
+    for (_, n) in held {
+        n.walk(&mut |c| {
+            moved.insert(c.id);
+        });
+    }
+    let sel = &st.selection;
+    let mut shown = sel.objects.iter().copied().chain(sel.key).chain(sel.key_anchor.map(|(id, _)| id));
+    if !shown.all(|id| moved.contains(&id)) {
+        return None;
+    }
+    Some(crate::Moved { from: Arc::downgrade(from), to: Arc::downgrade(d), by, selection: sel.clone() })
 }
 
 /// Returns the copies of `roots` for a transform or a perspective edit with `copy` in an interaction
@@ -305,7 +405,7 @@ pub(crate) fn preview_copies(s: &mut Session, roots: &[NodeId], with_guides: boo
 /// Area type resized by its bounding box: `xf` reshapes its frame (the type area) and the text
 /// reflows at its size. False for anything else (and type in perspective), which transforms as
 /// usual.
-fn resize_type_area(n: &mut Node, xf: Affine) -> bool {
+pub(super) fn resize_type_area(n: &mut Node, xf: Affine) -> bool {
     if n.extras().perspective.is_some() {
         return false;
     }
@@ -373,16 +473,21 @@ pub(super) fn move_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// <https://community.adobe.com/t5/illustrator-discussions/arrow-keys-and-ruler-guides-not-adjusted-when-using-rotate-view/m-p/12489564>).
 pub(crate) fn along_constrain_angle(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
     // Whole turns are the page's axes, exactly; quarter turns are exact too.
-    let Some(axes) = vectorcraft_geom::constrain_axes(deg) else { return (dx, dy) };
+    let Some(axes) = craft_geom::constrain_axes(deg) else { return (dx, dy) };
     let v = axes * Point::new(dx, dy);
     (v.x, v.y)
 }
 
+pub(crate) use vectorcraft_tools::nudge_step;
+
+/// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the guides
+/// that move with them), else the selected ruler guides move by [`nudge_step`] in the arrow's
+/// direction, in one undo step.
 pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["dx", "dy"], "object.nudge")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.nudge")?;
-    check_switches(p, &["big", "interpolate"], "object.nudge")?;
-    let k = s.prefs.keyboard_increment * if bool_or(p, "big", false) { 10.0 } else { 1.0 };
+    check_switches(p, &["big", "fine", "interpolate"], "object.nudge")?;
+    let k = nudge_step(s.prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
     let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
     // Guides keep to the page's axes; art and anchors move along the constrain angle's.
     let (gx, gy) = (dx, dy);
@@ -433,15 +538,16 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["angle"], "object.rotate")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.rotate")?;
     check_switches(p, &["absolute"], "object.rotate")?;
+    check_origin(p, "object.rotate")?;
     let ids = selected_roots_to_transform(s)?;
     // A bounding box angle is that of objects; ruler guides selected alone have none.
     if bool_or(p, "absolute", false) && ids.is_empty() {
         return Err(bad("object.rotate", "absolute needs objects selected: ruler guides have no bounding box angle"));
     }
-    let o = origin_of(s, p, &ids)?;
+    let o = rotate_origin(s, p, &ids)?;
     let mut angle = f64_or(p, "angle", 0.0);
     if bool_or(p, "absolute", false) {
-        angle = vectorcraft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&ids));
+        angle = craft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&ids));
     }
     // Angles are counter-clockwise; y is down, so negate.
     let a = about(o, Affine::rotate(-angle.to_radians()));
@@ -451,6 +557,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["sy"], "object.scale")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.scale")?;
+    check_origin(p, "object.scale")?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;
     let sx = f64_req(p, "sx", "object.scale")?;
@@ -490,6 +597,7 @@ fn basis_frame(s: &mut Session, p: &Value, cmd: &str, ids: &[NodeId]) -> Result<
 
 pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.reflect")?;
+    check_origin(p, "object.reflect")?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;
     // A named axis is the bounding box's own (see [`basis_frame`]); an angle is a line on the page.
@@ -543,6 +651,7 @@ pub fn shear_tangent(angle: f64) -> std::result::Result<f64, String> {
 pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["angle"], "object.shear")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.shear")?;
+    check_origin(p, "object.shear")?;
     let t = shear_tangent(f64_or(p, "angle", 0.0)).map_err(|e| bad("object.shear", e))?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;

@@ -10,12 +10,12 @@
 
 use std::collections::HashSet;
 
+use craft_geom::Rect;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use vectorcraft_doc::slices::SliceArea;
 use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeId, NodeKind, SliceKind};
-use vectorcraft_geom::Rect;
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::quantize::{self, Dither, Indexed, PaletteOptions, Reduction};
 use vectorcraft_render::encode::web::{self, ColorSort};
@@ -648,7 +648,7 @@ pub fn region(doc: &Document, s: &WebSettings) -> std::result::Result<(Rect, f64
         let slices = if s.slices == SliceScope::None { vec![] } else { doc.slice_layout() };
         slices
             .iter()
-            .fold(vectorcraft_render::encode::art_bounds(doc), |acc, a| vectorcraft_geom::union_opt(acc, Some(a.rect)))
+            .fold(vectorcraft_render::encode::art_bounds(doc), |acc, a| craft_geom::union_opt(acc, Some(a.rect)))
             .ok_or("nothing to save: the document has no visible art")?
     };
     let scale = match (s.width, s.height, s.percent) {
@@ -1244,13 +1244,15 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Siblings keep the path's own separators.
     let dir = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
+    // A lone image goes where it was asked to.
+    let targets: Vec<String> =
+        files.iter().map(|f| if files.len() == 1 && !f.name.contains('/') { path.to_string() } else { format!("{dir}{}", f.name) }).collect();
+    super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
     if files.iter().any(|f| f.name.contains('/')) {
         super::fileio::create_dir(&format!("{dir}{IMAGES}"))?;
     }
     let mut written = vec![];
-    for f in &files {
-        // A lone image goes where it was asked to.
-        let target = if files.len() == 1 && !f.name.contains('/') { path.to_string() } else { format!("{dir}{}", f.name) };
+    for (f, target) in files.iter().zip(targets) {
         super::fileio::write_file(&target, &f.bytes)?;
         written.push(target);
     }

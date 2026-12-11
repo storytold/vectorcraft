@@ -2,9 +2,9 @@
 //! the diamond's frame and equal to it there, drawn as the canvas draws the diamond; an image
 //! where the gradient is drawn as pixels or has no extent.
 
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Document, Node};
-use vectorcraft_geom::{Point, Rect, shapes};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 
 use crate::*;

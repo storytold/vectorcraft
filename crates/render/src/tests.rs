@@ -1,7 +1,7 @@
 use super::*;
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::shapes;
 
 mod adjust;
 mod alternate;
@@ -18,6 +18,7 @@ mod container;
 mod curvedstrokeedges;
 mod dither;
 pub(super) mod fontchange;
+mod framebuffer;
 mod freeform;
 mod fxzoom;
 mod isolation;
@@ -29,17 +30,20 @@ mod memory;
 mod meshwarp;
 mod movedstroke;
 mod objectfx;
+mod outlinetype;
 mod paintedbrush;
 mod paintedlook;
-mod placed_document;
+pub(crate) mod placed_document;
 mod rasterize;
 mod setup;
+mod stackedmasks;
 mod strokegradient;
 mod thincoverage;
 mod tileedge;
 mod typeedges;
 mod viewraster;
 mod widthzoom;
+mod words;
 
 fn rect_node(d: &mut Document, r: Rect, fill: Paint, stroke: Paint, w: f64) -> Node {
     let id = d.alloc_id();
@@ -190,7 +194,8 @@ fn linear_gradient_goes_white_to_black() {
     assert!(r.pixel(2, 50)[0] > 240);
     assert!(r.pixel(97, 50)[0] < 15);
     let m = r.pixel(50, 50)[0] as i32;
-    assert!((m - 128).abs() < 12, "{m}");
+    // Pixel centre x = 50.5: 255 · (1 - 0.505) = 126.
+    assert!((m - 126).abs() <= 2, "{m}");
 }
 
 #[test]
@@ -622,7 +627,7 @@ fn outline_mode_draws_a_distorted_images_frame_through_its_corners() {
         pixels: None,
     };
     let mut n = Node::new(id, NodeKind::Image(Box::new(im)));
-    let q = [(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
+    let q = [(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| craft_geom::Point::new(x, y));
     n.set_image_corners(q).unwrap();
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
@@ -1012,8 +1017,8 @@ fn arrowheads_render() {
     assert!(r.pixel(85, 50)[0] > 200, "nothing past the tip");
 }
 
+use craft_geom::Point;
 use vectorcraft_doc::Arrowhead;
-use vectorcraft_geom::Point;
 
 /// A red 10..90 square masked by a white square covering only its left half (10..50),
 /// plus a mid-grey strip (50..70) — rendered both multi- and single-threaded.
@@ -1626,7 +1631,7 @@ fn invalid_dash_pattern_strokes_solid() {
         bp.move_to((10.0, 50.0));
         bp.line_to((90.0, 50.0));
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
+        let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
         n.appearance.stroke_mut().unwrap().dash = dash.map(|pattern| vectorcraft_doc::Dash { pattern, ..Default::default() });
         let l = d.layers[0].id;
         d.insert(Some(l), 0, n).unwrap();
@@ -1652,7 +1657,7 @@ fn solid_dashes_draw_dashed_strokes_as_solid_lines() {
         bp.move_to((10.0, 50.0));
         bp.line_to((90.0, 50.0));
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
+        let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
         let st = n.appearance.stroke_mut().unwrap();
         st.dash = dash.then(|| vectorcraft_doc::Dash { pattern: vec![8.0, 8.0], ..Default::default() });
         if shadow {
@@ -1727,6 +1732,33 @@ fn a_kept_decoded_image_is_drawn_without_decoding_it() {
     let cmyk = ImageBlob::cmyk_tiff(&Inks::new(2, 2, [10, 20, 30, 40].repeat(4)).unwrap()).unwrap();
     assert!(!keep_decoded_image(&cmyk, image::DynamicImage::new_rgba8(2, 2)));
     assert!(!image_cached(&cmyk));
+}
+
+/// Pixels [`keep_decoded_image`] refuses (here, pixels past the decode allowance) are not
+/// kept anywhere: the first render that draws the image decodes it, as for any image.
+#[test]
+fn a_refused_decoded_image_is_decoded_when_first_drawn() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    // Pixels no other test uses, since every test shares the store.
+    let img = image::RgbaImage::from_fn(29, 17, |x, y| image::Rgba([(x * 5) as u8, (y * 13) as u8, 41, 255]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let blob = ImageBlob::new("image/png", png.clone());
+    paint::TEST_ALLOWANCE.with(|c| c.set(Some(64)));
+    let kept = keep_decoded_image(&blob, image::load_from_memory(&png).unwrap());
+    paint::TEST_ALLOWANCE.with(|c| c.set(None));
+    assert!(!kept, "past the allowance: the pixels are refused");
+    assert!(!image_cached(&blob));
+    let mut d = Document::new(29.0, 17.0);
+    d.images.insert("refused".into(), blob);
+    let id = d.alloc_id();
+    let im =
+        ImageObject { key: "refused".into(), width: 29, height: 17, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let decodes = image_decodes();
+    let r = Renderer::new().render(&d, 29, 17, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!(image_decodes(), decodes + 1, "the first draw decodes the image");
+    assert!(r.pixel(14, 8)[3] > 0, "the image is drawn");
 }
 
 /// A CMYK image's inks and the pixels shown from them are admitted against the decode allowance
@@ -2167,13 +2199,13 @@ fn supersampled_art_leaves_no_seam_between_shapes_that_meet() {
     let layer = d.layers[0].id;
     // Two triangles sharing the diagonal of the square (10, 10)–(90, 90).
     for pts in [[(10.0, 10.0), (90.0, 10.0), (90.0, 90.0)], [(10.0, 10.0), (90.0, 90.0), (10.0, 90.0)]] {
-        let mut b = vectorcraft_geom::BezPath::new();
+        let mut b = craft_geom::BezPath::new();
         b.move_to(pts[0]);
         b.line_to(pts[1]);
         b.line_to(pts[2]);
         b.close_path();
         let id = d.alloc_id();
-        d.insert(Some(layer), 0, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&b), Appearance::basic(red(), Paint::None, 0.0))).unwrap();
+        d.insert(Some(layer), 0, Node::path(id, craft_geom::PathData::from_bezpath(&b), Appearance::basic(red(), Paint::None, 0.0))).unwrap();
     }
     let draw = |supersample: bool| {
         let opts = RenderOptions { background: Some([255, 255, 255, 255]), precise: true, supersample, ..Default::default() };
@@ -2197,14 +2229,14 @@ fn supersampled_art_leaves_no_seam_between_shapes_that_meet() {
 
 /// A supersampled render draws Outline view's lines one output pixel wide, as an unsupersampled
 /// one does, instead of a quarter of a pixel: the line down x = 50.5 draws darker than 64 of 255
-/// either way, and no wider than one pixel. So do the outlines of type and a dotted guide along
-/// y = 90.5.
+/// either way, and no wider than one pixel. So does a dotted guide along y = 90.5. Live type,
+/// which Outline view fills, draws its stems as wide either way.
 #[test]
 fn supersampled_outlines_stay_one_pixel_wide() {
     let _fonts = crate::tests_fontchange::fonts_steady();
     let mut d = Document::new(100.0, 100.0);
     let style = vectorcraft_doc::text::CharStyle { size: 30.0, ..Default::default() };
-    let text = vectorcraft_doc::text::TextObject::point(vectorcraft_geom::Point::new(60.0, 80.0), "H", style);
+    let text = vectorcraft_doc::text::TextObject::point(craft_geom::Point::new(60.0, 80.0), "H", style);
     let t = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
     d.insert(Some(d.layers[0].id), 0, t).unwrap();
     let n = rect_node(&mut d, Rect::new(20.0, 20.0, 50.5, 80.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
@@ -2235,8 +2267,7 @@ fn supersampled_outlines_stay_one_pixel_wide() {
     assert!(guide_darkest(&draw(false)) < 64, "unsupersampled guide: {}", guide_darkest(&draw(false)));
     assert!(guide_darkest(&draw(true)) < 64, "supersampled guide: {}", guide_darkest(&draw(true)));
     // One pixel wide, not wider: across each line, the pixels darker than `dark` are one pixel. The
-    // path lies on pixel centers; the type's stems do not, and the guide's dots are 1.5 pixels
-    // wide, so their edges are softer.
+    // path lies on pixel centers; the guide's dots are 1.5 pixels wide, so their edges are softer.
     let widest = |values: Vec<u8>, dark: u8| {
         let mut runs = vec![0usize];
         for v in values {
@@ -2248,15 +2279,17 @@ fn supersampled_outlines_stay_one_pixel_wide() {
         }
         runs.into_iter().max().unwrap()
     };
+    let mut stems = Vec::new();
     for supersample in [false, true] {
         let r = draw(supersample);
         let row = |y: u32, xs: std::ops::RangeInclusive<u32>| xs.map(|x| r.pixel(x, y)[0]).collect::<Vec<_>>();
         assert_eq!(widest(row(50, 44..=56), 200), 1, "path, supersample {supersample}: {:?}", row(50, 44..=56));
         // Below the H's crossbar, across its two stems.
-        assert_eq!(widest(row(76, 56..=95), 128), 1, "type, supersample {supersample}: {:?}", row(76, 56..=95));
+        stems.push(widest(row(76, 56..=95), 128));
         let guide = (10..=90).map(|x| widest((86..=95).map(|y| r.pixel(x, y)[0]).collect(), 128)).max().unwrap();
         assert_eq!(guide, 1, "guide, supersample {supersample}");
     }
+    assert!(stems[0] > 1 && stems[0].abs_diff(stems[1]) <= 1, "type stems, unsupersampled and supersampled: {stems:?}");
 }
 
 /// #1613: a zero-length subpath (`m` then `L` to the same point, as `.ai` files write dots) is a
@@ -2272,7 +2305,7 @@ fn zero_length_subpaths_draw_dots_with_their_cap() {
             bp.line_to(at);
         }
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
+        let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
         n.appearance.stroke_mut().unwrap().cap = cap;
         let l = d.layers[0].id;
         d.insert(Some(l), 0, n).unwrap();

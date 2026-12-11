@@ -263,3 +263,20 @@ fn an_imported_shortcut_reaches_a_filter_plugin_picked_as_its_target() {
     vectorcraft_plugins::registry::remove(id);
     assert!(shortcut_editor::entries().iter().all(|e| e.key != key), "a removed filter is no target");
 }
+
+/// `ui.shortcutImportDialog` shows its review inside Keyboard Shortcuts, which `ui.inspect` does not list in `dialogs`,
+/// so its params text names no dialog key.
+#[test]
+fn params_text_names_no_dialog_key_for_the_review() {
+    const COMMAND: &str = "ui.shortcutImportDialog";
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
+    let mut app = crate::testing::windowed(app());
+    let b64 = vectorcraft_format::base64_encode(SET.as_bytes());
+    let r = app.run(COMMAND, json!({"dataBase64": b64, "name": "Sent.kys"})).unwrap();
+    assert!(r["entries"].is_u64() && r["unread"].is_u64(), "{r}");
+    assert!(app.shortcuts_dialog.as_ref().is_some_and(|d| d.pending_review.is_some()), "the review waits in Keyboard Shortcuts");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let ui = crate::control::inspect(&app, &ctx);
+    assert_eq!(ui["dialogs"], json!([]), "{COMMAND} opens no dialog that ui.inspect lists");
+    assert!(!doc.contains("dialog `"), "the params text of {COMMAND} names a dialog key that ui.inspect does not list");
+}

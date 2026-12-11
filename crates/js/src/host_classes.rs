@@ -9,8 +9,9 @@
 //! of a host class from its own data. A class's prototype and constructor are frozen. While a
 //! script holds the object for a class and handle, each read of that class and handle gives the
 //! same object. Classes that descend from the same class without a parent share their objects: a
-//! read of another of them with the same handle gives the object the script holds, now of the
-//! class that read names.
+//! read of an ancestor or descendant of the held object's class with the same handle gives the
+//! object the script holds, now of the class that read names. A read of a class on another branch
+//! gives a new object, and the held object keeps its class.
 //!
 //! Every member function gets the object it is called on (`this`) as its first argument, or
 //! `undefined` when `this` is not an object of a host class, followed by the call's arguments; a
@@ -21,11 +22,15 @@
 //! has. Names the engine looks up itself, such as `toJSON` in `JSON.stringify`, do not go to the
 //! indexer. Assigning to such a name reads it with the indexer first, so the assignment throws what
 //! the read throws; otherwise the value is not kept. `k in object` calls the indexer with `true` as
-//! a third argument, and is true when it gives a value other than `undefined`.
+//! a third argument, and is true when it gives a value other than `undefined`. The `Array.prototype`
+//! methods that skip missing elements, such as `forEach` and `map`, read each index of such an
+//! object with that one call and take its answer as the element, so an indexer called with `true`
+//! gives the element itself, or `undefined` when there is none.
 //!
 //! `hasOwnProperty` and `propertyIsEnumerable` are true on an object of a host class for each
 //! member of its class and of the classes it descends from, apart from the members that are not
-//! available yet ([`HostMember::Unavailable`]). `for`-`in` lists the properties among those members,
+//! available yet ([`HostMember::Unavailable`]). A member a class declares, available or not, hides
+//! the member of that name in the classes it descends from. `for`-`in` lists the properties among those members,
 //! and not the methods. `Object.keys`, `Object.getOwnPropertyNames` and
 //! `Object.getOwnPropertyDescriptor` do not report the members.
 //!
@@ -34,7 +39,7 @@
 //! told always matches what the class has. A class that names a member twice, or describes a member
 //! it does not have, is refused.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::heap::{CONFIGURABLE, Class, ENUMERABLE, Func, Key, ObjId, Object, Prop, key};
@@ -105,7 +110,10 @@ pub struct HostClass {
     /// What `reflect` tells of the members, each under the name of one of `members`. A member
     /// without an entry has the type `unknown` and nothing else.
     pub info: Vec<(String, MemberInfo)>,
-    /// What `object[i]` gives for an array index `i`.
+    /// What `object[i]` gives for an array index `i`. Called with `true` as a third argument, it
+    /// gives the same element, or `undefined` when there is none. The `Array.prototype` methods that
+    /// skip missing elements, such as `forEach` and `map`, make that call and use its answer as the
+    /// element; reads without the third argument, such as those of `join`, are ordinary reads.
     pub index: Option<HostFunction>,
     /// What `new Name(...)` and `Name(...)` give; without it both throw a `TypeError`.
     pub construct: Option<HostFunction>,
@@ -117,6 +125,8 @@ pub struct HostClass {
 pub(crate) struct HostObj {
     pub(crate) class: u32,
     pub(crate) handle: Rc<[f64]>,
+    /// The assigned File objects and the paths last sent to their setters.
+    pub(crate) files: Vec<(Rc<str>, Value, String)>,
 }
 
 /// The estimated bytes an object of a host class holds beyond [`crate::heap::OBJECT_BYTES`] for a
@@ -140,12 +150,13 @@ pub(crate) struct Entry {
     family: u32,
     /// The class this class's prototype inherits from, as an index into the realm's classes.
     parent: Option<u32>,
-    /// The names of the members `hasOwnProperty` reports: every member but the unavailable ones.
-    own: Rc<HashSet<Key>>,
-    /// The names of the members this class declares as unavailable.
-    unavailable: Rc<HashSet<Key>>,
+    /// The names of the members the class declares, each with whether `hasOwnProperty` reports it:
+    /// every member but the unavailable ones.
+    own: Rc<HashMap<Key, bool>>,
     /// The class's own members as `reflect` lists them.
     members: Rc<[Reflected]>,
+    /// The getter and setter of each File property the class declares, by `Class.member`.
+    pub(crate) file_setters: Vec<(Rc<str>, HostFunction, HostFunction)>,
 }
 
 /// How a script may use a member of a host class.
@@ -164,6 +175,18 @@ pub(crate) struct Reflected {
     pub(crate) info: MemberInfo,
 }
 
+/// Whether class `a` is class `b` or descends from it, both indexes into `classes`.
+fn descends(classes: &[Entry], a: u32, b: u32) -> bool {
+    let mut at = Some(a);
+    while let Some(c) = at {
+        if c == b {
+            return true;
+        }
+        at = classes.get(c as usize).and_then(|e| e.parent);
+    }
+    false
+}
+
 impl Entry {
     pub(crate) fn objects(&self) -> [ObjId; 2] {
         [self.proto, self.ctor]
@@ -173,8 +196,9 @@ impl Entry {
 /// A family of classes ([`Entry::family`]) and the bits of a handle.
 type MadeKey = (u32, Box<[u64]>);
 
-/// The object made for each family of classes and handle ([`Interp::host_objects`]).
-pub(crate) type Made = std::collections::HashMap<MadeKey, ObjId>;
+/// The objects made for each family of classes and handle ([`Interp::host_objects`]), one for each
+/// branch of the family a read named, oldest first.
+pub(crate) type Made = std::collections::HashMap<MadeKey, Vec<ObjId>>;
 
 /// Whether `id` is still the object made for `key`, and not a freed cell or another object that
 /// was given its cell.
@@ -189,7 +213,10 @@ fn is_made(heap: &crate::heap::Heap, classes: &[Entry], id: ObjId, key: &MadeKey
 
 /// Drops the entries of `made` whose objects the last collection freed.
 pub(crate) fn forget_collected(made: &mut Made, heap: &crate::heap::Heap, classes: &[Entry]) {
-    made.retain(|key, id| is_made(heap, classes, *id, key));
+    made.retain(|key, ids| {
+        ids.retain(|id| is_made(heap, classes, *id, key));
+        !ids.is_empty()
+    });
 }
 
 /// The [`Data`] that stands for the object of host class `class` with `handle`.
@@ -226,20 +253,30 @@ pub fn host_ref_parts(d: &Data) -> Option<(&str, Vec<f64>)> {
 }
 
 impl Interp {
+    /// The getter and setter of File property `name` (`Class.member`) of `class` or of a class it
+    /// descends from.
+    pub(crate) fn file_accessors(&self, class: u32, name: &str) -> Option<(HostFunction, HostFunction)> {
+        let mut at = Some(class);
+        for _ in 0..=self.host_classes.len() {
+            let entry = self.host_classes.get(at? as usize)?;
+            if let Some((_, get, set)) = entry.file_setters.iter().find(|(n, _, _)| &**n == name) {
+                return Some((get.clone(), set.clone()));
+            }
+            at = entry.parent;
+        }
+        None
+    }
+
     /// Whether `k` is a member that `hasOwnProperty` reports on `id`: `id` is an object of a host
-    /// class, and `k` names an available member of that class or of a class it descends from. The
-    /// nearest class that declares `k` decides, so a member a class declares unavailable is not
-    /// reported even when a class it descends from has it.
+    /// class, and the closest of that class and the classes it descends from that declares `k`
+    /// declares it as available.
     pub(crate) fn is_host_member(&self, id: ObjId, k: &[u16]) -> JsResult<bool> {
         let Class::Host(h) = &self.object(id)?.class else { return Ok(false) };
         let mut class = Some(h.class);
         while let Some(c) = class {
             let Some(e) = self.host_classes.get(c as usize) else { return Err(Abrupt::Internal("host class out of range".into())) };
-            if e.own.contains(k) {
-                return Ok(true);
-            }
-            if e.unavailable.contains(k) {
-                return Ok(false);
+            if let Some(available) = e.own.get(k) {
+                return Ok(*available);
             }
             class = e.parent;
         }
@@ -289,26 +326,49 @@ impl Interp {
         let (proto, family) = (entry.proto, entry.family);
         let class = u32::try_from(class).unwrap_or(u32::MAX);
         let made = (family, handle.iter().map(|n| n.to_bits()).collect::<Box<[u64]>>());
-        if let Some(&id) = self.host_objects.get(&made)
-            && is_made(&self.heap, &self.host_classes, id, &made)
-        {
-            // An object of another class of the family becomes one of `class`.
+        // The held object of `class` itself, or else the newest of an ancestor or descendant class,
+        // which becomes one of `class`. An object of a class on another branch of the family keeps
+        // its class, and a read of `class` with no such object gives a new object.
+        let mut found = None;
+        for &id in self.host_objects.get(&made).map(Vec::as_slice).unwrap_or_default() {
+            if !is_made(&self.heap, &self.host_classes, id, &made) {
+                continue;
+            }
+            let Class::Host(h) = &self.object(id)?.class else { continue };
+            if h.class == class {
+                found = Some(id);
+                break;
+            }
+            if descends(&self.host_classes, h.class, class) || descends(&self.host_classes, class, h.class) {
+                found = Some(id);
+            }
+        }
+        if let Some(id) = found {
+            // Its indexer and the indices its prototypes hold can change with its class, so a list
+            // of the indices it has is made again ([`crate::heap::Heap::index_epoch`]).
             let o = self.object_mut(id)?;
             if let Class::Host(h) = &mut o.class
                 && h.class != class
             {
                 h.class = class;
                 o.proto = Some(proto);
+                self.heap.index_epoch = self.heap.index_epoch.wrapping_add(1);
             }
             return Ok(Value::Object(id));
         }
         let extra = handle_bytes(handle.len());
         self.reserve_heap(crate::heap::OBJECT_BYTES.saturating_add(extra))?;
-        let mut o = Object::new(Class::Host(HostObj { class, handle: handle.into() }), Some(proto));
+        let mut o = Object::new(Class::Host(HostObj { class, handle: handle.into(), files: Vec::new() }), Some(proto));
         o.extensible = false;
         let id = self.heap.alloc_object(o);
         self.heap.bytes = self.heap.bytes.saturating_add(extra);
-        self.host_objects.insert(made, id);
+        if let Some(ids) = self.host_objects.get_mut(&made) {
+            let (heap, classes) = (&self.heap, &self.host_classes);
+            ids.retain(|&old| old != id && is_made(heap, classes, old, &made));
+            ids.push(id);
+        } else {
+            self.host_objects.insert(made, vec![id]);
+        }
         Ok(Value::Object(id))
     }
 
@@ -365,12 +425,20 @@ impl Interp {
 
     /// `object[k]` of an object of a host class, which its class's indexer `f` answers: `k` is an
     /// array index as a number, or a name as a string. With `probe`, for `k in object`, the indexer
-    /// gets `true` as a third argument.
+    /// gets `true` as a third argument and gives the element itself, or `undefined` when there is
+    /// none, not a marker.
     pub(crate) fn host_index(&mut self, f: &HostFunction, id: ObjId, k: Data, probe: bool) -> JsResult<Value> {
         self.use_fuel()?;
         if self.host_ref_size(id)?.is_none() {
             return Ok(Value::Undefined);
         }
+        // The host reads File properties as the script left them, as it does for a method call. The
+        // receiver may be held only here, so it stays rooted while the files sync.
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(Value::Object(id));
+        let synced = self.sync_host_files();
+        self.temp_roots.truncate(mark);
+        synced?;
         let args = self.read_index_args(id, k, probe)?;
         match f(args) {
             Ok(d) => self.write_hosted(d),
@@ -395,14 +463,18 @@ impl Interp {
     /// [[HasProperty]] of `k` on `id`: for an object of a host class with an indexer, an array index,
     /// or a name that the object and its prototypes lack, is there when the indexer gives a value other
     /// than `undefined` for it.
-    pub(crate) fn has_property_indexed(&mut self, id: ObjId, k: &[u16]) -> JsResult<bool> {
-        let index = crate::value::array_index(k).is_some();
-        if (index || !self.has_property(id, k)?)
+    pub(crate) fn has_property_indexed(&mut self, id: ObjId, k: &Key) -> JsResult<bool> {
+        // The lookup runs once, so a proxy's `has` trap is asked once.
+        let found = if crate::value::array_index(k).is_some() { None } else { Some(self.has_property(id, k)?) };
+        if found != Some(true)
             && let Some(f) = self.host_indexer(id)?
         {
             return Ok(!matches!(self.host_index(&f, id, Self::indexer_key(k), true)?, Value::Undefined));
         }
-        self.has_property(id, k)
+        match found {
+            Some(found) => Ok(found),
+            None => self.has_property(id, k),
+        }
     }
 
     /// `d` as a JavaScript value, the objects of host classes in it made from their [`host_ref`].
@@ -414,17 +486,132 @@ impl Interp {
     }
 }
 
-/// Adds `classes` and the global objects `instances`, each made from the [`host_ref`] given.
+/// Adds `classes` and the global objects `instances`, each made from the [`host_ref`] given. Every
+/// class's name, parent and members are checked before any class is added, and a failure part way
+/// through removes the classes and globals this call added, so a failed call leaves the realm as it
+/// was.
 pub(crate) fn install(i: &mut Interp, classes: Vec<HostClass>, instances: Vec<(String, Data)>) -> JsResult<()> {
+    let members = match checked_members(&i.host_classes, &classes) {
+        Ok(m) => m,
+        Err(message) => return Err(i.throw(ErrorType::Type, &message)),
+    };
+    let mark = i.temp_roots.len();
+    let mut undo = Undo { classes: i.host_classes.len(), globals: Vec::new(), objects: Vec::new() };
+    let r = install_checked(i, classes, members, instances, &mut undo);
+    if r.is_err() {
+        undo.roll_back(i);
+    }
+    i.temp_roots.truncate(mark);
+    r
+}
+
+/// What [`install`] puts back when it fails part way.
+struct Undo {
+    /// How many classes the realm had before the call.
+    classes: usize,
+    /// Each global the call defined, with the property it replaced, in the order defined. The
+    /// replaced values stay in the interpreter's temporary roots until [`install`] returns, so a
+    /// collection during the call does not free them.
+    globals: Vec<(Key, Option<Prop>)>,
+    /// The class and prototype of each object made for a family and handle before the call. An
+    /// instance of the call can give such an object one of the call's classes.
+    objects: Vec<(MadeKey, ObjId, u32, Option<ObjId>)>,
+}
+
+impl Undo {
+    fn define_global(&mut self, i: &mut Interp, name: &str, prop: Prop) -> JsResult<()> {
+        let global = i.global;
+        let k = key(name);
+        let was = i.object(global)?.props.get(&k).cloned();
+        match &was {
+            Some(Prop::Data { value, .. }) => i.temp_roots.push(value.clone()),
+            Some(Prop::Accessor { get, set, .. }) => i.temp_roots.extend(get.iter().chain(set).map(|&f| Value::Object(f))),
+            None => {}
+        }
+        i.define(global, k.clone(), prop)?;
+        self.globals.push((k, was));
+        Ok(())
+    }
+
+    fn roll_back(self, i: &mut Interp) {
+        let global = i.global;
+        for (k, was) in self.globals.into_iter().rev() {
+            let Ok(o) = i.object_mut(global) else { break };
+            match was {
+                Some(prop) => {
+                    o.props.insert(k, prop);
+                }
+                None => {
+                    o.props.remove(&k);
+                    i.heap.bytes = i.heap.bytes.saturating_sub(crate::interp::binding_bytes(k.len()));
+                }
+            }
+        }
+        for (made, id, class, proto) in self.objects {
+            if i.host_objects.get(&made).is_some_and(|ids| ids.contains(&id))
+                && is_made(&i.heap, &i.host_classes, id, &made)
+                && let Ok(o) = i.object_mut(id)
+                && let Class::Host(h) = &mut o.class
+            {
+                h.class = class;
+                o.proto = proto;
+            }
+        }
+        i.host_classes.truncate(self.classes);
+        forget_collected(&mut i.host_objects, &i.heap, &i.host_classes);
+    }
+}
+
+/// The members of each of `classes` as `reflect` lists them ([`reflected_members`]), once every
+/// class has a name that neither `existing` nor an earlier class of `classes` has, and a parent
+/// that one of them has. → the error's message for the first class that does not.
+fn checked_members(existing: &[Entry], classes: &[HostClass]) -> Result<Vec<Rc<[Reflected]>>, String> {
+    let mut names: HashSet<&str> = existing.iter().map(|e| &*e.name).collect();
+    let mut out = Vec::with_capacity(classes.len());
     for class in classes {
-        install_class(i, class)?;
+        if names.contains(class.name.as_str()) {
+            return Err(format!("the host class {} is defined twice", class.name));
+        }
+        if let Some(p) = &class.parent
+            && !names.contains(p.as_str())
+        {
+            return Err(format!("the host class {p} is not defined"));
+        }
+        out.push(reflected_members(class)?);
+        names.insert(&class.name);
+    }
+    Ok(out)
+}
+
+/// [`install`] once [`checked_members`] has passed, recording in `undo` what it changes.
+fn install_checked(
+    i: &mut Interp,
+    classes: Vec<HostClass>,
+    members: Vec<Rc<[Reflected]>>,
+    instances: Vec<(String, Data)>,
+    undo: &mut Undo,
+) -> JsResult<()> {
+    for (class, members) in classes.into_iter().zip(members) {
+        install_class(i, class, members, undo)?;
+    }
+    if !instances.is_empty() {
+        for (made, ids) in &i.host_objects {
+            for &id in ids {
+                if is_made(&i.heap, &i.host_classes, id, made)
+                    && let Ok(o) = i.object(id)
+                    && let Class::Host(h) = &o.class
+                {
+                    undo.objects.push((made.clone(), id, h.class, o.proto));
+                }
+            }
+        }
     }
     for (name, d) in instances {
         let v = i.write_hosted(d)?;
-        let global = i.global;
-        i.define(global, key(&name), Prop::Data { value: v, flags: 0 })?;
+        undo.define_global(i, &name, Prop::Data { value: v, flags: 0 })?;
     }
-    Ok(())
+    // The prototypes, constructors and members are made without a reservation of their own.
+    i.reserve_heap(0)
 }
 
 /// Adds the global properties `globals`, each read with its getter and assigned with its setter as
@@ -443,21 +630,15 @@ pub(crate) fn install_globals(i: &mut Interp, globals: Vec<(String, HostFunction
     Ok(())
 }
 
-fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
-    if i.host_classes.iter().any(|e| *e.name == *class.name) {
-        return Err(i.throw(ErrorType::Type, &format!("the host class {} is defined twice", class.name)));
-    }
+/// Adds `class`, which [`checked_members`] passed with `members`.
+fn install_class(i: &mut Interp, class: HostClass, members: Rc<[Reflected]>, undo: &mut Undo) -> JsResult<()> {
     let own = u32::try_from(i.host_classes.len()).unwrap_or(u32::MAX);
     let (parent, family, parent_class) = match &class.parent {
         None => (i.intrinsics.object_proto, own, None),
         Some(p) => match i.host_classes.iter().enumerate().find(|(_, e)| *e.name == **p) {
             Some((n, e)) => (e.proto, e.family, u32::try_from(n).ok()),
-            None => return Err(i.throw(ErrorType::Type, &format!("the host class {p} is not defined"))),
+            None => return Err(Abrupt::Internal(format!("the host class {p} was checked but is not defined"))),
         },
-    };
-    let members = match reflected_members(&class) {
-        Ok(m) => m,
-        Err(message) => return Err(i.throw(ErrorType::Type, &message)),
     };
     let proto = i.heap.alloc_object(Object::new(Class::Ordinary, Some(parent)));
     let mark = i.temp_roots.len();
@@ -465,8 +646,7 @@ fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
     let r = fill_class(i, proto, &class);
     i.temp_roots.truncate(mark);
     let ctor = r?;
-    let (unavailable, own_members): (Vec<_>, Vec<_>) = class.members.iter().partition(|(_, m)| matches!(m, HostMember::Unavailable(_)));
-    let names = |list: Vec<&(String, HostMember)>| list.into_iter().map(|(name, _)| key(name)).collect::<HashSet<Key>>();
+    let own = class.members.iter().map(|(name, m)| (key(name), !matches!(m, HostMember::Unavailable(_)))).collect();
     i.host_classes.push(Entry {
         name: class.name.as_str().into(),
         proto,
@@ -475,12 +655,26 @@ fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
         index: class.index,
         family,
         parent: parent_class,
-        own: Rc::new(names(own_members)),
-        unavailable: Rc::new(names(unavailable)),
+        own: Rc::new(own),
         members,
+        file_setters: class
+            .members
+            .iter()
+            .filter_map(|(name, member)| {
+                let HostMember::Property { get, set } = member else { return None };
+                if !class.info.iter().any(|(n, info)| n == name && info.data_type == "File") {
+                    return None;
+                }
+                Some((format!("{}.{name}", class.name).into(), get.clone(), set.clone()))
+            })
+            .collect(),
     });
+    // The host class named `Symbol` keeps the built-in `Symbol` global. Its objects use the host prototype.
     let global = i.global;
-    i.define(global, key(&class.name), Prop::Data { value: Value::Object(ctor), flags: crate::heap::HIDDEN })
+    if class.name == "Symbol" && i.get_own_property(global, &key(&class.name))?.is_some() {
+        return Ok(());
+    }
+    undo.define_global(i, &class.name, Prop::Data { value: Value::Object(ctor), flags: crate::heap::HIDDEN })
 }
 
 /// The members of `class` as `reflect` lists them, each with its [`HostClass::info`] entry. → the
@@ -526,9 +720,11 @@ fn fill_class(i: &mut Interp, proto: ObjId, class: &HostClass) -> JsResult<ObjId
         let prop = match member {
             HostMember::Get(f) => Prop::Accessor { get: Some(hosted_function(i, f.clone(), &full)), set: None, flags: ENUMERABLE },
             HostMember::Property { get, set } => {
-                let get = hosted_function(i, get.clone(), &full);
+                let file = class.info.iter().any(|(n, info)| n == name && info.data_type == "File");
+                let get = hosted_function_read(i, get.clone(), &full, if file { ArgRead::HostedFileGet } else { ArgRead::Hosted });
                 i.temp_roots.push(Value::Object(get));
-                Prop::Accessor { get: Some(get), set: Some(hosted_function(i, set.clone(), &full)), flags: ENUMERABLE }
+                let set = hosted_function_read(i, set.clone(), &full, if file { ArgRead::HostedFileSet } else { ArgRead::Hosted });
+                Prop::Accessor { get: Some(get), set: Some(set), flags: ENUMERABLE }
             }
             HostMember::Method(f) => Prop::Data { value: Value::Object(hosted_function(i, f.clone(), &full)), flags: 0 },
             HostMember::Unavailable(f) => {
@@ -551,6 +747,10 @@ fn fill_class(i: &mut Interp, proto: ObjId, class: &HostClass) -> JsResult<ObjId
 }
 
 fn hosted_function(i: &mut Interp, f: HostFunction, name: &str) -> ObjId {
+    hosted_function_read(i, f, name, ArgRead::Hosted)
+}
+
+fn hosted_function_read(i: &mut Interp, f: HostFunction, name: &str, read: ArgRead) -> ObjId {
     let proto = i.intrinsics.function_proto;
-    i.heap.alloc_object(Object::new(Class::Function(Func::Data { f, name: name.into(), read: ArgRead::Hosted }), Some(proto)))
+    i.heap.alloc_object(Object::new(Class::Function(Func::Data { f, name: name.into(), read }), Some(proto)))
 }

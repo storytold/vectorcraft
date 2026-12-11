@@ -9,12 +9,12 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use craft_geom::{Affine, Anchor, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, Node, NodeId};
 use vectorcraft_engine::tools::{Mods, PointerEvent, PointerKind};
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::{Affine, Anchor, PathData, Point, SubPath, Vec2};
 use vectorcraft_render::{RenderOptions, Renderer};
 
 /// Anchors are 10 pt apart and their handles 3 pt long, along the path.

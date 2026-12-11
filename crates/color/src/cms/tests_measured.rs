@@ -108,6 +108,7 @@ fn the_fit_predicts_patches_it_left_out() {
         let corner = |p: &measured::Patch| p.cmyk.iter().all(|v| *v == 0.0 || *v == 1.0);
         let first = |p: &measured::Patch| patches.iter().position(|q| q.cmyk == p.cmyk).unwrap_or(0);
         let (kept, left): (Vec<&measured::Patch>, Vec<_>) = patches.iter().partition(|p| first(p) % 4 != 3 || corner(p));
+        assert!(!left.is_empty(), "{}: nothing left out", c.reference);
         assert!(left.iter().all(|l| kept.iter().all(|k| k.cmyk != l.cmyk)), "{}", c.reference);
         let kept: Vec<measured::Patch> = kept.into_iter().copied().collect();
         let left: Vec<measured::Patch> = left.into_iter().copied().collect();

@@ -7,9 +7,94 @@ fn lang(code: &str) -> Lang {
     Lang::from_code(code).unwrap_or_else(|| panic!("{code} registered"))
 }
 
-/// The languages that are not English, the source language.
+/// The languages that are not English, the source language, and have complete catalogs.
 fn translated() -> Vec<Lang> {
-    Lang::all().filter(|l| *l != Lang::EN).collect()
+    Lang::all().filter(|l| l.complete_menus()).collect()
+}
+
+/// The embedded catalogs unpacked, as `I18n::from_owned` takes them; every one must unpack.
+fn unpacked() -> Vec<(String, String, String)> {
+    CATALOGS
+        .iter()
+        .map(|&(code, bytes, len, _)| (code.to_string(), String::new(), unpack(bytes, len).unwrap_or_else(|e| panic!("{code}: {e}"))))
+        .collect()
+}
+
+/// The embedded entry of `code`: (code, compressed text, text length).
+fn packed(code: &str) -> (&'static str, &'static [u8], usize) {
+    CATALOGS.iter().find(|c| c.0 == code).map(|&(code, bytes, len, _)| (code, bytes, len)).unwrap_or_else(|| panic!("{code} embedded"))
+}
+
+/// Each embedded name is the `@id language.name` row of its catalog, so the language list and the
+/// Preferences dropdown need no catalog unpacked.
+#[test]
+fn embedded_names_are_each_catalogs_language_name_row() {
+    let (i18n, _) = I18n::from_owned(unpacked(), &CATALOGS.iter().map(|c| c.0).collect::<Vec<_>>());
+    for &(code, _, _, name) in CATALOGS {
+        let lang = i18n.from_code(code).unwrap_or_else(|| panic!("{code} offered"));
+        assert!(!name.is_empty(), "{code}: no name embedded");
+        assert_eq!(name, i18n.name(lang), "{code}");
+    }
+}
+
+/// A catalog is embedded compressed and unpacks to its source file byte for byte.
+#[test]
+fn embedded_catalogs_are_compressed_and_unpack_to_their_source() {
+    for code in ["de", "ja"] {
+        let (_, bytes, len) = packed(code);
+        let source = std::fs::read_to_string(format!("{}/src/i18n/{code}.tsv", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert_eq!(len, source.len(), "{code}");
+        assert!(bytes.len() * 2 < len, "{code}: {} bytes embedded for {len}", bytes.len());
+        assert_eq!(unpack(bytes, len).as_deref(), Ok(source.as_str()), "{code}");
+    }
+}
+
+/// Bytes that do not unpack to exactly the recorded length of UTF-8 text, or a length over the
+/// limit, give an error instead of a catalog.
+#[test]
+fn unpacking_rejects_a_catalog_that_does_not_match_its_record() {
+    use std::io::Write as _;
+    let (_, bytes, len) = packed("de");
+    assert!(unpack(bytes, len - 1).is_err(), "more text than recorded");
+    assert!(unpack(bytes, len + 1).is_err(), "less text than recorded");
+    assert!(unpack(&bytes[..bytes.len() / 2], len).is_err(), "cut short");
+    assert!(unpack(b"not a catalog", 13).is_err(), "not Brotli");
+    let over = unpack(bytes, MAX_CATALOG_BYTES + 1).unwrap_err();
+    assert!(over.contains("limit"), "{over}");
+    let mut not_utf8 = Vec::new();
+    {
+        let mut encoder = brotli::CompressorWriter::new(&mut not_utf8, 4096, 9, 22);
+        encoder.write_all(&[b'a', 0xff, b'b']).unwrap();
+    }
+    assert!(unpack(&not_utf8, 3).is_err(), "not UTF-8");
+}
+
+/// Building the catalog set unpacks nothing: a catalog that does not unpack is found only when its
+/// language is first looked up in. It then shows English and is reported; the others load.
+#[test]
+fn a_catalog_is_unpacked_only_when_its_language_is_looked_up_in() {
+    static LIST: std::sync::LazyLock<Vec<CatalogEntry>> = std::sync::LazyLock::new(|| {
+        let (de, ja) = (packed("de"), packed("ja"));
+        vec![(de.0, de.1, de.2, "Deutsch"), ("fr", b"not a catalog", 13, "Français"), (ja.0, ja.1, ja.2, "日本語")]
+    });
+    static UNPACKS: AtomicUsize = AtomicUsize::new(0);
+    fn counted(packed: &[u8], len: usize) -> Result<String, String> {
+        UNPACKS.fetch_add(1, Ordering::SeqCst);
+        unpack(packed, len)
+    }
+    let (i18n, problems) = I18n::from_sources(sources(LIST.as_slice(), counted), &["de", "fr", "ja"]);
+    assert!(problems.is_empty(), "nothing unpacked yet: {problems:?}");
+    let fr = i18n.from_code("fr").unwrap();
+    assert_eq!(i18n.name(fr), "Français");
+    assert_eq!(i18n.languages().len(), 4);
+    assert_eq!(UNPACKS.load(Ordering::SeqCst), 0, "building, codes and names unpack nothing");
+    assert_eq!(i18n.t(fr, "Layers"), "Layers");
+    let de = i18n.from_code("de").unwrap();
+    assert_ne!(i18n.t(de, "Layers"), "Layers");
+    assert_eq!(UNPACKS.load(Ordering::SeqCst), 2, "only the two languages looked up in");
+    let found = i18n.check_all();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("fr/app: "), "{found:?}");
 }
 
 /// (language, context, English source, the term the language's glossary gives it). One row per
@@ -143,20 +228,77 @@ fn messages_translate_in_every_complete_language() {
     assert_eq!(message(lang("de"), &saved(2)), "/out/art with notes.pdf mit 2 Hinweisen gespeichert: a note");
 }
 
-/// Gujarati has no face to show it on the web unless one is bundled, so the web does not offer
-/// it then; every other build offers it.
+/// On the web a language is offered only when a face draws each of its scripts: Latin, Cyrillic
+/// and Greek always, any other script only with a face tagged with it (the union tags `Jpan` and
+/// `Kore` count for their parts). Every other build offers every language.
 #[test]
-fn gujarati_web_selection_requires_a_bundled_interface_font() {
-    let codes = |web, font| {
-        let (i18n, problems) = I18n::new(EMBEDDED, &offered_codes(web, font));
+fn web_offers_a_language_only_when_its_scripts_have_a_face() {
+    let codes = |web, faces: &[&[&str]]| {
+        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, faces));
         assert!(problems.is_empty(), "{problems:?}");
         i18n.languages().into_iter().map(|l| i18n.code(l).to_string()).collect::<Vec<_>>()
     };
-    let gu = "gu".to_string();
-    assert!(!codes(true, false).contains(&gu));
-    assert!(codes(true, true).contains(&gu));
-    assert!(codes(false, false).contains(&gu));
-    assert!(codes(true, false).contains(&"hi".to_string()));
+    let has = |list: &[String], code: &str| list.iter().any(|c| c == code);
+    let bare = codes(true, &[]);
+    for code in ["de", "ru", "el"] {
+        assert!(has(&bare, code), "{code}: drawn by the interface's own faces: {bare:?}");
+    }
+    for code in ["gu", "hi", "ja", "ko"] {
+        assert!(!has(&bare, code), "{code}: no face draws it: {bare:?}");
+    }
+    let gujarati = codes(true, &[&["Gujr"]]);
+    assert!(has(&gujarati, "gu") && !has(&gujarati, "hi"), "{gujarati:?}");
+    let japanese = codes(true, &[&["Jpan", "Latn"]]);
+    assert!(has(&japanese, "ja") && has(&japanese, "zh-hans") && !has(&japanese, "ko"), "Korean needs Hangul too: {japanese:?}");
+    assert!(has(&codes(true, &[&["Hang", "Kore"]]), "ko"));
+    let native = codes(false, &[]);
+    for code in ["gu", "hi", "ja"] {
+        assert!(has(&native, code), "{code}: the desktop falls back to installed fonts: {native:?}");
+    }
+    assert!(!has_face_for("lo", &[]));
+    assert!(!has_face_for("lo", &[&["Thai"]]), "a Thai face does not draw Lao");
+    assert!(has_face_for("lo", &[&["Laoo"]]));
+}
+
+/// The web build embeds only its Japanese interface face and serves the rest (the `startup` and
+/// `demand` lines of `crates/text/web-fonts.txt`): with those, it offers every language the
+/// craft-fonts checkout has faces for, and it has a face for Gujarati, Lao and Hebrew where the
+/// checkout has one. An older checkout that lacks a face leaves that language out on the web only.
+#[test]
+fn web_serves_a_face_for_every_offered_language() {
+    let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
+    if !has("Jpan") {
+        eprintln!("skipped: built without craft-fonts");
+        return;
+    }
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    web.push(&["Jpan"]);
+    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo"), ("he", "Hebr")] {
+        if has(script) {
+            assert!(has_face_for(code, &web), "{code}: the checkout has a {script} face, but the web does not serve it");
+        }
+    }
+    let checkout: Vec<&[&str]> = vectorcraft_text::CRAFT_FONTS.iter().map(|f| f.scripts).collect();
+    let drawable: Vec<_> = offered_codes(false, &[]).into_iter().filter(|code| has_face_for(code, &checkout)).collect();
+    assert_eq!(offered_codes(true, &web), drawable);
+}
+
+/// Persian is offered in the picker by its own name, on the desktop and on the web, a saved `fa`
+/// preference restores it, and the system locales of Iran and Afghanistan select it.
+#[test]
+fn persian_is_offered_and_a_saved_preference_restores_it() {
+    let fa = lang("fa");
+    assert_eq!(fa.name(), "فارسی");
+    assert!(Lang::for_picker().contains(&fa));
+    assert!(offered_codes(true, &[&["Arab"]]).contains(&"fa") && offered_codes(false, &[]).contains(&"fa"));
+    let saved: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::json!({ "interfaceLanguage": "fa" })).unwrap();
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs = saved;
+    assert_eq!(app.ui_language(), fa);
+    assert_eq!(tr(fa, "Layers"), "لایه‌ها");
+    for tag in ["fa", "FA", "fa-IR", "fa_IR.UTF-8", "fa-AF"] {
+        assert_eq!(shared().match_tag(tag), Some(fa), "{tag}");
+    }
 }
 
 /// A numbered built-in name shows its name before the number translated and the number as it
@@ -171,6 +313,51 @@ fn numbered_labels_translate_the_name_before_the_number() {
         assert_eq!(numbered_label(fr, kept), kept);
     }
     assert_eq!(numbered_label(Lang::EN, "Grays 12"), "Grays 12");
+}
+
+/// Arabic is offered: the picker lists it, a saved `ar` preference selects it, and its catalog
+/// counts as complete. The web offers it only with an Arabic face to draw it, as Gujarati.
+#[test]
+fn arabic_is_offered_and_a_saved_preference_restores_it() {
+    let ar = Lang::from_code("ar").expect("Arabic is offered");
+    assert!(Lang::for_picker().contains(&ar));
+    assert_eq!(Lang::from_pref("ar"), ar);
+    assert!(ar.complete_menus());
+    assert_eq!(tr(ar, "Layers"), "الطبقات");
+    assert!(offered_codes(false, &[]).contains(&"ar"));
+    assert!(!offered_codes(true, &[&["Gujr", "Jpan", "Hang"]]).contains(&"ar"));
+    assert!(offered_codes(true, &[&["Arab"]]).contains(&"ar"));
+}
+
+/// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
+/// `crates/text/web-fonts.txt`), so the web offers Arabic. Checked where the craft-fonts checkout
+/// has the face.
+#[test]
+fn web_offers_arabic_with_the_served_arabic_face() {
+    if !vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Arab")) {
+        eprintln!("skipped: built without craft-fonts, or one without an Arabic face");
+        return;
+    }
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    web.push(&["Jpan"]);
+    assert!(has_face_for("ar", &web), "a served Arabic face counts on the web");
+    assert!(offered_codes(true, &web).contains(&"ar"));
+    assert!(!has_face_for("ar", &[&["Jpan"]]), "without it, nothing draws Arabic on the web");
+}
+
+#[test]
+fn arabic_plural_rule_and_catalog_infrastructure() {
+    let (i18n, problems) = I18n::from_owned(unpacked(), &["ar"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let ar = i18n.from_code("ar").expect("ar offered in custom instance");
+    assert_eq!(i18n.name(ar), "العربية");
+    for tag in ["ar", "AR", "ar-SA", "ar_EG", "ar_EG.UTF-8", "ar-AE", "ar-MA"] {
+        assert_eq!(i18n.match_tag(tag), Some(ar), "{tag}");
+    }
+    for (n, want) in [(0, "0 إيداع"), (1, "1 إيداع"), (2, "2 إيداعين"), (3, "3 إيداعات"), (11, "11 إيداعًا"), (100, "100 إيداع")]
+    {
+        assert_eq!(i18n.trn_plain(ar, n, "{n} commit", "{n} commits"), want, "for n={n}");
+    }
 }
 
 #[test]
@@ -197,7 +384,7 @@ fn a_language_set_by_another_test_leaves_this_one_in_english() {
 fn bundled_catalogs_are_consistent() {
     let problems = shared().check_all();
     assert!(problems.is_empty(), "{problems:#?}");
-    for (code, _, app) in EMBEDDED {
+    for (code, _, app) in unpacked() {
         for line in app.lines() {
             let mut columns = line.split('\t');
             let (Some("@id"), Some(id)) = (columns.next(), columns.next()) else { continue };
@@ -236,7 +423,7 @@ fn unescaped(column: &str) -> String {
 #[test]
 fn message_translations_keep_their_english_edges() {
     let mut wrong = Vec::new();
-    for (code, _, catalog) in EMBEDDED {
+    for (code, _, catalog) in unpacked() {
         for line in catalog.lines() {
             let mut columns = line.splitn(3, '\t');
             let (Some(ctx @ ("@msg" | "@msgplural")), Some(src), Some(tr)) = (columns.next(), columns.next(), columns.next()) else { continue };
@@ -399,6 +586,17 @@ struct SourceFn<'a> {
 /// file. A name built with `format!` or taken from data (an effect's, a plug-in's) is not read.
 pub fn undo_labels() -> std::collections::BTreeSet<String> {
     undo_scan().labels
+}
+
+/// The confirm a run shows before a script turns off the external script warning, which the message
+/// scan doesn't read, is translated in each language of [`COMPLETE_MESSAGES`].
+#[test]
+fn script_warning_off_question_is_translated() {
+    let question = vectorcraft_engine::script::dom::preferences::WARNING_OFF_QUESTION;
+    for code in COMPLETE_MESSAGES {
+        let lang = lang(code);
+        assert_ne!(message(lang, question), question, "{code}");
+    }
 }
 
 /// What [`undo_scan`] finds in [`UNDO_CRATES`].
@@ -798,11 +996,12 @@ fn literal_spans(code: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// For translators, `cargo test -p vectorcraft-ui-egui dump_source_strings` writes every English
-/// interface string to `VECTORCRAFT_I18N_DUMP=<file>`, and every status and error message as a
+/// For translators, `cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` writes every
+/// English interface string to `VECTORCRAFT_I18N_DUMP=<file>`, and every status and error message as a
 /// catalog template that [`untranslated_report`] checks to `VECTORCRAFT_I18N_DUMP_MESSAGES=<file>`,
 /// one per line.
 #[test]
+#[ignore = "translator tool: writes the files VECTORCRAFT_I18N_DUMP and VECTORCRAFT_I18N_DUMP_MESSAGES name"]
 fn dump_source_strings() {
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP") {
         let mut all = crate::menus::menu_strings();
@@ -813,25 +1012,9 @@ fn dump_source_strings() {
         std::fs::write(path, text).expect("write dump");
     }
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP_MESSAGES") {
-        std::fs::write(path, message_dump()).expect("write dump");
+        let text: String = reported_messages().iter().map(|m| format!("{m}\n")).collect();
+        std::fs::write(path, text).expect("write dump");
     }
-}
-
-/// The text [`dump_source_strings`] writes to `VECTORCRAFT_I18N_DUMP_MESSAGES`.
-fn message_dump() -> String {
-    reported_messages().iter().map(|m| format!("{m}\n")).collect()
-}
-
-/// The translators' message dump lists every message the untranslated report checks, the
-/// phrases a parameter schema's error builds included.
-#[test]
-fn message_dump_lists_the_reported_messages() {
-    let dump = message_dump();
-    let lines: std::collections::BTreeSet<&str> = dump.lines().collect();
-    for phrase in SCHEMA_PHRASES {
-        assert!(lines.contains(phrase), "the dump skips {phrase:?}");
-    }
-    assert!(lines.contains("the color book is cut short"));
 }
 
 /// Languages whose catalogs leave [`MENU_KEEP_AS_IS`] in English.
@@ -1017,6 +1200,7 @@ fn toggled_labels() -> Vec<String> {
         "type.hiddenCharacters",
         "view.gradientAnnotator",
         "view.livePaintGaps",
+        "view.curvatureComb",
         "view.artboards",
         "view.template",
         "view.rulers",
@@ -1052,7 +1236,8 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 /// Prints, per language, the strings its catalog has no row for: menu strings (titles, submenus,
 /// items, headers, command labels and menu paths), `tl!` literals, undo step names and their
 /// templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
-/// status and error messages, PostScript error meanings and default swatch names. The interface
+/// status and error messages, PostScript error meanings, default swatch names and the words of the
+/// Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
 /// `--nocapture`.
@@ -1116,6 +1301,7 @@ fn untranslated_report() {
             RENDER_SITE_ROWS.iter().filter(|(ctx, src)| catalog.get(lang, ctx, src).is_none()).map(|(ctx, src)| format!("{ctx}: {src}"));
         add(code, "render-site labels", render_site.collect());
         add(code, "swatch names", swatch_names.iter().filter(|n| catalog.get(lang, "swatch", n).is_none()).cloned().collect::<BTreeSet<_>>());
+        add(code, "profile question words", framework_word_gaps(&catalog, lang));
     }
 
     // The menu labels as the menus show them, with what menu strings don't hold: the labels
@@ -1190,32 +1376,70 @@ fn untranslated_report() {
 }
 
 /// The status and error messages [`untranslated_report`] checks: the message literals of
-/// [`MESSAGE_CRATES`] and the phrases a parameter schema's error builds at run time
-/// ([`SCHEMA_PHRASES`]), which no literal holds.
+/// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
+/// ([`SCHEMA_PHRASES`]), which no literal holds, and the path operation errors the engine and the
+/// effects pass on ([`path_op_messages`]).
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
+    messages.extend(path_op_messages());
     messages
 }
 
-/// The untranslated report checks the messages of the effects and of the crates whose errors the
-/// engine and the effects pass on, and the phrases a parameter schema's error builds.
+/// The messages of `craft_pathops::PathOpsError`, which comes from craft-libs, so no crate in this
+/// workspace holds its literals. The match lists every variant, so a new one does not compile
+/// until it is added here.
+fn path_op_messages() -> Vec<String> {
+    use craft_pathops::PathOpsError as E;
+    let all = [E::NonFinite, E::OpenPath, E::Degenerate, E::TooComplex];
+    all.iter()
+        .map(|e| match e {
+            E::NonFinite | E::OpenPath | E::Degenerate | E::TooComplex => e.to_string(),
+        })
+        .collect()
+}
+
+/// The English text of the words of the Missing Profile and Embedded Profile Mismatch questions that
+/// the catalog of `lang` does not translate. The dialog takes its words from the app's catalogs by
+/// their id or their English text, and so does this lookup.
+fn framework_word_gaps(catalog: &std::sync::Arc<I18n>, lang: Lang) -> std::collections::BTreeSet<String> {
+    use craft::i18n::WordSet as _;
+    let words = craft::i18n::Words::from_i18n(std::sync::Arc::clone(catalog), lang);
+    let untranslated = |w: &&craft::i18n::Word| matches!(words.get(**w), std::borrow::Cow::Borrowed(_));
+    craft::color_ui::ui::ProfileWords::WORDS.iter().filter(untranslated).map(|w| w.english.to_string()).collect()
+}
+
+/// The untranslated report lists the profile questions' words, and leaves out a word whose row the
+/// catalog has.
 #[test]
-fn untranslated_report_checks_every_message_crate_and_schema_phrase() {
+fn untranslated_report_checks_the_profile_question_words() {
+    let catalog = shared();
+    let english = framework_word_gaps(&catalog, Lang::EN);
+    for word in ["Leave as is (don't color manage)", "The document \u{201c}{name}\u{201d} does not have an embedded {mode} profile."] {
+        assert!(english.contains(word), "the report skips {word:?}");
+    }
+    let cs = lang("cs");
+    assert_ne!(tr(cs, "Missing Profile"), "Missing Profile", "the catalog has the title's row");
+    assert!(!framework_word_gaps(&catalog, cs).contains("Missing Profile"), "a translated word is not listed");
+}
+
+/// The untranslated report checks the messages of the effects and of the crates whose errors the
+/// engine and the effects pass on.
+#[test]
+fn untranslated_report_checks_every_message_crate() {
     let reported = reported_messages();
     let passed_on = [
         ("effects", "the SVG filter has no primitives"),
         ("color", "not a swatch library (.vcswatches or .gpl)"),
         ("render", "invalid scale {scale}"),
         ("three-d", "3D effects require one to ten lights"),
-        ("pathops", "the shapes are too degenerate to combine"),
     ];
+    for m in ["the shapes are too degenerate to combine", "the shapes cross themselves and each other too often to combine"] {
+        assert!(reported.contains(m), "the report skips the path operation error {m}");
+    }
     for (krate, m) in passed_on {
         assert!(message_literals_in(&[krate]).contains(m), "{krate}: {m}");
         assert!(reported.contains(m), "the report skips {krate}: {m}");
-    }
-    for phrase in SCHEMA_PHRASES {
-        assert!(reported.contains(*phrase), "the report skips the schema phrase {phrase:?}");
     }
 }
 
@@ -1914,6 +2138,54 @@ fn f(p: &Value) -> Result<()> {
     assert_eq!(source_messages(code, &engine, &consts), ["the name is too long", "`path` is empty"]);
 }
 
+/// What the parameter schema's error says a value of `ty` must be, for `bad`, a value of another
+/// type.
+fn schema_expected(ty: vectorcraft_apischema::Type, bad: serde_json::Value) -> String {
+    use vectorcraft_apischema::{Param, ParamSchema, Problem};
+    let params: &'static [Param] = Box::leak(Box::new([Param::new("v", ty)]));
+    let refused = ParamSchema::new(params, "").validate(&serde_json::json!({ "v": bad }));
+    match refused {
+        Err(e) => match e.problem {
+            Problem::WrongType { expected, .. } => expected,
+            other => panic!("{ty:?} refused {other:?}, not a value of the wrong type"),
+        },
+        Ok(_) => panic!("{ty:?} took a value of another type"),
+    }
+}
+
+/// `text` with each of `values`, found in order, written as the next unnamed placeholder.
+fn with_placeholders(text: &str, values: &[&str]) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    for (n, value) in values.iter().enumerate() {
+        let at = rest.find(value).unwrap_or_else(|| panic!("{text:?} does not hold {value:?}"));
+        out.push_str(&rest[..at]);
+        out.push_str(&format!("{{_{}}}", n + 1));
+        rest = &rest[at + value.len()..];
+    }
+    out + rest
+}
+
+/// The phrase the parameter schema's error builds for a number's range and unit, an integer's
+/// range, a choice of names and a value with no range is one [`SCHEMA_PHRASES`] lists, with the
+/// schema's own values as placeholders.
+#[test]
+fn schema_phrases_hold_what_the_schema_error_says() {
+    use vectorcraft_apischema::{Bound, Type};
+    let cases: [(Type, serde_json::Value, &[&str]); 7] = [
+        (Type::NUMBER, "x".into(), &[]),
+        (Type::Number { min: Some(Bound::Inclusive(1.5)), max: Some(Bound::Inclusive(2.5)), unit: None }, "x".into(), &["1.5", "2.5"]),
+        (Type::Number { min: Some(Bound::Exclusive(1.5)), max: Some(Bound::Inclusive(2.5)), unit: Some("pt") }, "x".into(), &["1.5", "2.5", "pt"]),
+        (Type::Number { min: None, max: Some(Bound::Exclusive(2.5)), unit: Some("deg") }, "x".into(), &["2.5", "deg"]),
+        (Type::Integer { min: Some(3), max: None }, "x".into(), &["3"]),
+        (Type::Enum(&["left", "right"]), true.into(), &["\"left\", \"right\""]),
+        (Type::Array(&Type::String), "x".into(), &[]),
+    ];
+    for (ty, bad, values) in cases {
+        let phrase = with_placeholders(&schema_expected(ty, bad), values);
+        assert!(SCHEMA_PHRASES.contains(&phrase.as_str()), "{ty:?}: SCHEMA_PHRASES lacks {phrase:?}");
+    }
+}
+
 /// The phrases a parameter schema's error uses for what a value must be, as `@msg` sources: one
 /// for each type, and for a number each range and unit form.
 const SCHEMA_PHRASES: &[&str] = &[
@@ -1986,15 +2258,15 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
     "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
-    "nl", "da", "id", "bg",
+    "nl", "da", "id", "bg", "gu", "fa", "ar",
 ];
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
 /// engine and the effects pass on included (effects, swatch libraries, raster sizes and encoders,
-/// 3D solids, path operations).
+/// 3D solids). Path operation errors come from craft-libs ([`path_op_messages`]).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
-    "three-d", "pathops",
+    "three-d",
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.
@@ -2629,7 +2901,7 @@ fn pickers_name_file_types_in_the_interface_language() {
 /// (context, English source) of the labels [`untranslated_report`] lists for a language without
 /// their rows: the file dialogs' filter names, the status bar's timings, New Document's preset
 /// name, the contributor tooltips, the gradient kind in a swatch's description, the printer mark
-/// styles and the label of the 3D gizmo's light.
+/// styles, the label of the 3D gizmo's light and Preflight's Screen output.
 const RENDER_SITE_ROWS: &[(&str, &str)] = &[
     ("file-filter", "All readable files"),
     ("file-filter", "All placeable files"),
@@ -2657,4 +2929,5 @@ const RENDER_SITE_ROWS: &[(&str, &str)] = &[
     ("mark-style", "Japanese"),
     ("", "Roman"),
     ("lighting", "Light"),
+    ("preflight-output", "Screen"),
 ];

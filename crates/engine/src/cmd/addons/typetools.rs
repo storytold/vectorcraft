@@ -5,16 +5,19 @@
 //! (<https://helpx.adobe.com/illustrator/using/formatting-type.html>). Release Type on a Path
 //! splits type on a path into point type holding the same text and the plain path it was set on
 //! (#5532). The reference app has no command for it, so it goes beyond parity and changes no
-//! parity score. Its submenu (Object › Plug-ins › Type Tools) and dialogs are the UI's.
+//! parity score. Create Font Sheet ([`font_sheet`]) sets a line of sample text in every font. Its
+//! submenu (Object › Plug-ins › Type Tools) and dialogs are the UI's.
 
+pub mod font_sheet;
+pub mod numbers;
 #[cfg(test)]
 mod tests;
 
+use craft_geom::{Affine, ArcPath, Point};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_color::recolor::Rng;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, ArcPath, Point};
 use vectorcraft_text::edit;
 
 use super::super::menucmds::whole_or;
@@ -65,7 +68,19 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             release_path
         ),
+        cmd!(
+            "addon.type.numbers",
+            "Make Numbers Sequence…",
+            ["Object", "Plug-ins", "Type Tools"],
+            None,
+            "{start?: number (1), step?: number (1; its sign is set to run toward `end`; 0: every object gets `start`), end?: number (omitted: the numbers run to the last type object; given: they stop past `end`, and the objects after the last number keep their text), order?: \"stacking\" (stacking order, from the back) | \"rows\" (top to bottom, each row left to right) | \"columns\" (left to right, each column top to bottom) (\"stacking\"; rows and columns group objects whose centers are within half the median height or width), replace?: \"all\" (the whole text) | \"numbers\" (every number in the text: digits, with any `.` or `,` between digits and a `-` before them that does not follow a letter or digit) | \"placeholder\" (every {%n}, in any case) (\"all\"; with numbers or placeholder, objects that hold none are skipped, get no number and order leaves them out; the remaining objects are ordered before end limits the sequence, so objects past end still count for rows and columns; at most 10000 numbers or placeholders are replaced in one run (matches that already read their number do not count); more is an error), shuffle?: false (true: the numbers go to the objects in random order, and order is not used), seed?: whole number (0; the same seed gives the same order; checked even with shuffle off), leadingZeros?: true (non-negative numbers are padded with zeros to the whole digits of the widest of start and end, or of the last number), digits?: 1..30 (with leadingZeros, at least this many whole digits), trailingZeros?: false (true: every number gets as many decimal places as the one with the most), removeUnused?: false (true, with end: the objects left without a number are deleted, except a clipping mask), ids?: [id…], id? (instead of ids; neither: the selection)} number the type objects among the objects (inside groups too), as one undo step. Locked or hidden type is left alone. A frame of threaded type among them is an error, unless replace skips it because its story holds no number or placeholder. Values are -1e12..1e12, rounded to the most decimal places among start, step and end (at most 6). Replaced text takes the style of the text it replaces, and a match that already reads its number keeps its style. Objects that already read so are left as they are, and when nothing changes no undo step is made → {count (objects changed), ids (numbered, in order), removed}",
+            has_selection,
+            numbers::make_numbers
+        ),
     ]
+    .into_iter()
+    .chain(font_sheet::specs())
+    .collect()
 }
 
 /// Release Type on a Path's command (the id in [`specs`]).

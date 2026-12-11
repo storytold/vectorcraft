@@ -6,9 +6,9 @@
 //! either makes the shape a whole ellipse again. The Selection tool hits the widgets and the canvas
 //! draws them from the same geometry.
 
+use craft_geom::{Affine, Point};
 use serde_json::json;
 use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind, Selection};
-use vectorcraft_geom::{Affine, Point};
 
 use crate::{Action, Overlay, PointerEvent, ToolContext};
 

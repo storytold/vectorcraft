@@ -15,9 +15,9 @@ use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, PathData, SubPath};
 use serde_json::Value;
 use vectorcraft_color::{Paint, Swatch, SwatchGroup};
-use vectorcraft_geom::{Affine, Anchor, PathData, SubPath};
 
 use crate::live::{BlendSpec, EnvelopeKind};
 use crate::text::{ParaStyle, TextObject, TextRun, TextStyleDef};
@@ -447,7 +447,7 @@ fn json_bytes(v: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn doc_with_rects(n: usize) -> Document {
         let mut d = Document::new(1000.0, 1000.0);

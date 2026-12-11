@@ -5,6 +5,8 @@ use super::MetadataProvider;
 #[cfg(not(target_arch = "wasm32"))]
 use super::PathBuf;
 use super::build::{instanced, style_distance, style_italic, style_weight};
+#[cfg(not(target_arch = "wasm32"))]
+use super::face::file_stamp;
 use super::face::{FALLBACK_FAMILY, FontFace, MAX_LIVE_INSTANCES, Variation, VariationAxis};
 use super::glyph_pen::{FlipPen, svg_drawn};
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,7 +75,7 @@ impl FontDb {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let faces = self.catalog.styles(family);
+            let faces = self.catalog().styles(family);
             let off = |f: &craft::font_catalog::FaceInfo| (f.italic, (f.weight - 400.0).abs());
             let nearest = faces.iter().min_by(|a, b| {
                 let ((ai, aw), (bi, bw)) = (off(a), off(b));
@@ -89,7 +91,7 @@ impl FontDb {
 
     /// Is `family` an installed family's own name (any ASCII case)?
     fn is_installed(&self, family: &str) -> bool {
-        self.catalog.family(family).is_some_and(|f| f.eq_ignore_ascii_case(family))
+        self.catalog().family(family).is_some_and(|f| f.eq_ignore_ascii_case(family))
     }
 
     /// The family's own name and the style for a name given in a document: any of a family's
@@ -124,7 +126,7 @@ impl FontDb {
             self.read_faces().iter().flat_map(|f| Alias::of(&f.family, &f.style, &f.keys)).filter(|(k, _)| *k == key).map(|(_, a)| a).collect();
         // The installed face the name gives: by a family name in its family, by a legacy family
         // name with its legacy style, by a full or PostScript name whatever the style.
-        let installed = self.catalog.resolve(family, style);
+        let installed = self.catalog().resolve(family, style);
         let ns = norm(style);
         // A family and style split from a PostScript name by an importer that didn't have the font
         // (`Honoka-Mincho` → Honoka, Mincho): once it is installed, the face of that PostScript
@@ -147,7 +149,7 @@ impl FontDb {
         if let Some(a) = found.iter().find(|a| a.style.is_none()) {
             return (a.family.clone(), style.to_string());
         }
-        if let Some(installed_family) = self.catalog.family(family) {
+        if let Some(installed_family) = self.catalog().family(family) {
             return (installed_family, style.to_string());
         }
         if let Some(a) = found.iter().find(|a| a.paired.as_ref().is_some_and(|p| *p == ns) || a.paired.is_none()) {
@@ -278,7 +280,7 @@ impl FontDb {
         let key = norm(name);
         let mut families: Vec<String> = vec![first.family.clone()];
         let named = |f: &&FaceInfo| f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
-        for f in self.catalog.faces().iter().filter(named) {
+        for f in self.catalog().faces().iter().filter(named) {
             if families.len() < MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
                 families.push(f.family.clone());
             }
@@ -303,13 +305,14 @@ impl FontDb {
     /// The cataloged face of PostScript name `name`: an installed face before a bundled face of another family with the
     /// same name, as the installed faces alone answered before the bundled ones were cataloged.
     fn cataloged_postscript(&self, name: &str) -> Option<FaceInfo> {
-        let face = self.catalog.by_postscript_name(name)?;
+        let catalog = self.catalog();
+        let face = catalog.by_postscript_name(name)?;
         if face.source != Source::Bundled {
             return Some(face);
         }
         let key = norm(name);
         let named = |f: &&FaceInfo| f.source != Source::Bundled && f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
-        Some(self.catalog.faces().iter().find(named).cloned().unwrap_or(face))
+        Some(catalog.faces().iter().find(named).cloned().unwrap_or(face))
     }
 
     /// Load the files of the installed `family`, every cataloged version of its faces included,
@@ -317,16 +320,22 @@ impl FontDb {
     /// thread meanwhile.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_cataloged(&self, family: &str) -> bool {
-        let faces = self.catalog.styles(family);
-        let mut paths: Vec<PathBuf> = faces.iter().flat_map(|f| self.catalog.versions(f)).filter_map(|f| f.path).collect();
+        let catalog = self.catalog();
+        let faces = catalog.styles(family);
+        let mut paths: Vec<PathBuf> = faces.iter().flat_map(|f| catalog.versions(f)).filter_map(|f| f.path).collect();
         paths.sort();
         paths.dedup();
-        let files = paths.into_iter().flat_map(|p| font_files(&p).into_iter().map(move |data| (data, Some(p.clone()))));
+        // Each file's size and time are read before its bytes, so a file written meanwhile is seen
+        // as changed by the next rescan ([`FontDb::load_system_fonts`]).
+        let files = paths.into_iter().flat_map(|p| {
+            let stamp = file_stamp(&p);
+            font_files(&p).into_iter().map(move |data| (data, Some(p.clone()), stamp))
+        });
         self.add_fonts(files) > 0 || self.is_loaded(family)
     }
 
-    /// Resolve a family + style to a face, falling back to the closest style of the family, then to
-    /// Source Sans 3 Regular. Installed system fonts are found by name whatever ran before. `None`
+    /// Resolve a family + style to a face, falling back to the closest style of the family,
+    /// then to an installed metric substitute on Linux, then to Source Sans 3. `None`
     /// only if no font at all is loaded (the bundled fonts failed to parse, or were left out with
     /// the `bundled-fonts` feature and none was added), in which case text has no glyphs. A
     /// composite font gives its base font's face ([`Self::composite_base`]).
@@ -336,6 +345,18 @@ impl FontDb {
         }
         let (family, style) = self.canonical(family, style);
         let (family, style) = (family.as_str(), style.as_str());
+        let found = self.named_face(family, style);
+        #[cfg(target_os = "linux")]
+        let found =
+            found.or_else(|| craft::font_catalog::metric_family_candidates(family).iter().find_map(|candidate| self.named_face(candidate, style)));
+        found
+            .or_else(|| self.find(FALLBACK_FAMILY, style))
+            .or_else(|| self.find(FALLBACK_FAMILY, "Regular"))
+            .or_else(|| self.read_faces().first().cloned())
+    }
+
+    /// Find a canonical family and its best style without substituting another family.
+    fn named_face(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
         let found = self.find(family, style);
         if found.as_ref().is_some_and(|f| norm(&f.style) == norm(style)) {
             return found;
@@ -351,9 +372,6 @@ impl FontDb {
             }
         }
         found
-            .or_else(|| self.find(FALLBACK_FAMILY, style))
-            .or_else(|| self.find(FALLBACK_FAMILY, "Regular"))
-            .or_else(|| self.read_faces().first().cloned())
     }
 
     /// [`FontDb::face`] in version `version` of the family and style (a [`FontFace::version`]), when
@@ -403,7 +421,7 @@ impl FontDb {
     #[cfg(not(target_arch = "wasm32"))]
     fn is_cataloged(&self, family: &str, style: &str) -> bool {
         let ns = norm(style);
-        self.catalog.styles(family).iter().any(|f| norm(&f.style) == ns)
+        self.catalog().styles(family).iter().any(|f| norm(&f.style) == ns)
     }
 
     /// The loaded face with [`FontFace::id`] `id` (the face a laid-out glyph came from), an
@@ -420,15 +438,20 @@ impl FontDb {
     }
 
     /// The face of character style `st`: [`Self::face_version`] of its font, instanced at its
-    /// Variable Font settings ([`Self::instance`]).
+    /// Variable Font settings ([`Self::instance`]). Where type takes its face: when a host's font
+    /// index lists the face and it isn't drawn, it is asked of the host (RFC-0034). A lookup that
+    /// must ask nothing (a font menu's sample, a check) uses [`Self::face_version`].
     pub fn style_face(&self, st: &vectorcraft_doc::CharStyle) -> Option<Arc<FontFace>> {
         if let Some(id) = st.file_font_id
             && let Some(face) = self.read_file_faces().by_id.get(&id).and_then(std::sync::Weak::upgrade)
         {
             return Some(face);
         }
-        let face = self.face_version(&st.font_family, &st.font_style, st.font_version.as_deref())?;
-        Some(self.instance(&face, &st.font_axes))
+        let face = self.face_version(&st.font_family, &st.font_style, st.font_version.as_deref());
+        // Where type takes its face, a face a host's index lists is asked for (RFC-0034), also
+        // when the database has no face to draw it in meanwhile.
+        self.request_host_face(&st.font_family, &st.font_style, face.as_deref());
+        Some(self.instance(&face?, &st.font_axes))
     }
 
     /// The em size characters of style `st` are set at, in `vertical` type or not: its size, or
@@ -524,6 +547,12 @@ impl FontDb {
         let base = self.read_faces().iter().find(|f| f.id == base).cloned()?;
         let built = Arc::new(instanced(&base, variations, id)?);
         let mut inst = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        // A rescan that dropped the base while the face was built removed its recipe in the same
+        // locked step as the live face ([`FontDb::load_system_fonts`]): the face built from the old
+        // file is not kept.
+        if !inst.recipes.contains_key(&id) {
+            return None;
+        }
         if inst.live.len() >= MAX_LIVE_INSTANCES {
             inst.live.clear();
         }
@@ -680,17 +709,18 @@ impl FontDb {
             }
             sys.file_searches += 1;
         }
-        let mut paths: Vec<PathBuf> = self.catalog.faces().iter().filter_map(|f| f.path.clone()).collect();
+        let mut paths: Vec<PathBuf> = self.catalog().faces().iter().filter_map(|f| f.path.clone()).collect();
         paths.sort();
         paths.dedup();
         for p in paths {
             if std::fs::metadata(&p).map(|m| m.len() > 40 << 20).unwrap_or(true) {
                 continue;
             }
+            let stamp = file_stamp(&p);
             for data in font_files(&p) {
                 let hit =
                     enumerate_faces(&data).iter().any(|(i, _)| skrifa::FontRef::from_index(&data, *i).is_ok_and(|f| f.charmap().map(c).is_some()));
-                if hit && self.add_font_from(data, Some(&p)) > 0 && covered(self) {
+                if hit && self.add_font_from(data, Some(&p), stamp) > 0 && covered(self) {
                     return true;
                 }
             }

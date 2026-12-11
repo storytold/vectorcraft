@@ -33,6 +33,51 @@ fn drag_board2(cx: &ToolContext, t: &mut ArtboardTool, dx: f64, dy: f64) -> Valu
 }
 
 #[test]
+fn proportional_corner_resize_snaps_the_projected_handle_to_pixels() {
+    let mut d = two_boards();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    for snap_to_pixel in [false, true] {
+        let mut c = cx(&d, &s, &p);
+        c.smart_guides = false;
+        c.snap_to_pixel = snap_to_pixel;
+        c.pixel_snap.scaling = true;
+        let mut t = ArtboardTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 100.0, 100.0));
+        let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 200.0, 151.0).with_mods(shift)));
+        let width = v["width"].as_f64().unwrap();
+        let height = v["height"].as_f64().unwrap();
+        assert!((width - height).abs() < 1e-9, "{v}");
+        if snap_to_pixel {
+            assert!((width - width.round()).abs() < 1e-9 && (width - 175.5).abs() <= 0.5 + 1e-9, "{v}");
+        } else {
+            assert!((width - 175.5).abs() < 1e-9, "{v}");
+        }
+    }
+}
+
+#[test]
+fn proportional_corner_resize_aligns_the_artboard_and_bleed_with_smart_guides() {
+    let (mut d, object) = doc_with_rect();
+    d.remove(object).unwrap();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut target = d.artboards[0].clone();
+    target.rect = Rect::new(200.0, 300.0, 300.0, 400.0);
+    d.artboards.push(target);
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    for (bleed, x, y, expected) in [(0.0, 240.0, 156.0, 200.0), (10.0, 225.0, 131.0, 180.0)] {
+        d.setup.bleed = [bleed; 4];
+        let c = cx(&d, &s, &p);
+        let mut t = ArtboardTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 100.0, 100.0));
+        let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, x, y).with_mods(shift)));
+        assert_eq!((v["width"].as_f64(), v["height"].as_f64()), (Some(expected), Some(expected)), "{v}");
+    }
+}
+
+#[test]
 fn artboard_resize_readout_honors_transform_tools_guides() {
     let d = two_boards();
     let (s, p) = (Selection::default(), paint());
@@ -93,7 +138,7 @@ fn moving_never_snaps_to_itself_or_the_art_it_carries() {
     let mut d = two_boards();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let art = vectorcraft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
+    let art = craft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, art, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
@@ -109,6 +154,31 @@ fn moving_never_snaps_to_itself_or_the_art_it_carries() {
     assert_eq!(drag_board2(&c, &mut t, 52.0, 0.0)["dx"], 50.0);
 }
 
+#[test]
+fn multi_artboard_move_snaps_only_to_art_that_stays_in_place() {
+    let mut d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    // The dragged board's left edge approaches the rectangle's right edge at x = 200.
+    // No artboard edge or center is near any of the dragged board's three x positions.
+    let aligned_x = 700.0 + (200.0 - d.artboards[1].rect.x0);
+    let pointer_x = aligned_x + 2.0;
+    for (locked, copy, expected_x, moving) in
+        [(false, false, pointer_x, json!([0, 1])), (false, true, aligned_x, json!([0, 1])), (true, false, aligned_x, json!([1]))]
+    {
+        d.artboards[0].locked = locked;
+        let c = ToolContext { move_locked_with_artboard: true, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 700.0, 100.0).with_mods(shift));
+        t.pointer(&c, &ev(PointerKind::Up, 700.0, 100.0).with_mods(shift));
+        let mods = Mods { alt: copy, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 700.0, 100.0).with_mods(mods));
+        let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, pointer_x, 100.0).with_mods(mods)));
+        assert_eq!(v["indices"], moving);
+        assert_eq!(v["dx"].as_f64(), Some(expected_x - 700.0), "locked={locked}, copy={copy}");
+    }
+}
+
 /// Art that is also on a locked artboard stays behind when its artboard moves, so the move
 /// snaps to it, as to any art that stays.
 #[test]
@@ -120,7 +190,7 @@ fn moving_snaps_to_the_art_a_locked_artboard_keeps() {
     d.artboards.push(locked);
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let art = vectorcraft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
+    let art = craft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, art, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
@@ -513,7 +583,7 @@ fn scale_art_resizes_proportionally_without_snapping_to_its_art() {
     let mut d = two_boards();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let art = vectorcraft_geom::shapes::rectangle(Rect::new(700.0, 50.0, 710.0, 60.0));
+    let art = craft_geom::shapes::rectangle(Rect::new(700.0, 50.0, 710.0, 60.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, art, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);

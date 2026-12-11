@@ -2,10 +2,12 @@
 //! the document named with the date and time through File › Save a Copy's save; New Symbols from
 //! Layers makes a symbol of each layer's art as New Symbol does; Export All Open Documents writes a
 //! copy of every open document to one folder as Save a Copy does (#4920); Batch Trace Folder traces
-//! each image of a folder and saves the results to another ([`batch_trace`], #4921). Its submenu
+//! each image of a folder and saves the results to another ([`batch_trace`], #4921); Flood Fill
+//! Artboards puts an artboard-sized rectangle on a layer of its own ([`flood_fill`]). Its submenu
 //! (Object › Plug-ins › Document Tools) is the UI's.
 
 mod batch_trace;
+mod flood_fill;
 #[cfg(test)]
 mod tests;
 
@@ -60,7 +62,34 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             symbols_from_layers
         ),
+        cmd!(
+            "addon.document.floodFillArtboards",
+            "Flood Fill Artboards",
+            ["Object", "Plug-ins", "Document Tools"],
+            None,
+            "{artboards?: [index…] (default: the active artboard), all?: bool (true: every artboard; not with artboards), activeArtboard?: n (0-based index of an existing artboard; the journal records that default here, for a replay; takes precedence over the view's active artboard; ignored when artboards is given or all is true; omitted from recorded actions), color?: color (\"#rrggbb\", {c,m,y,k}, … as the paint commands take, #rrggbbaa and #rgba refused, as is a component too large to be finite; explicit RGB colors convert to the document's color model as paint.setFill does; default: the current fill, using the live fill after earlier batch steps or the fill the preview began with in a Flood Fill preview, an error when that is None), keepModel?: bool (as paint.setFill: true keeps an explicit RGB color in RGB), layer?: name (default: \"Flood Fill\"; trimmed, nonempty, at most 255 characters after trimming)} add an editable rectangle exactly the size of each artboard, painted with the color and no stroke, on top of the top-level layer of that name, made at the bottom of the layers when there is none. A destination layer that holds a clipping mask is rejected before any edit. A layer that already exists keeps its lock and visibility; the rectangles are selected unless that layer is locked, hidden or a template, in which case the prior selection stays. The current layer stays as it was. One undo step. Params must be an object or null (omitted options). Every option used is checked: null and values of the wrong type are errors. Refused in isolation mode or while a symbol, pattern or opacity mask is edited → {ids: [rectangle id…], layer: layer id, created: bool (a new layer was made)}",
+            flood_fill_enabled,
+            flood_fill::flood_fill_artboards
+        ),
     ]
+}
+
+fn flood_fill_enabled(s: &Session) -> std::result::Result<(), String> {
+    super::super::maskedit::outside_mask_editing(s)?;
+    let st = s.active().ok_or("no document open")?;
+    if st.doc.artboards.is_empty() {
+        return Err("the document has no artboards".into());
+    }
+    if st.doc.symbol_edit.is_some() {
+        return Err("finish editing the symbol before filling artboards".into());
+    }
+    if st.doc.pattern_edit.is_some() {
+        return Err("finish editing the pattern before filling artboards".into());
+    }
+    if st.isolation.is_some() {
+        return Err("exit isolation mode before filling artboards".into());
+    }
+    Ok(())
 }
 
 /// A document is open and the time can be told.

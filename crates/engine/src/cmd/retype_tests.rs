@@ -68,7 +68,7 @@ fn turned_bold_and_serif_type_keeps_its_font_and_angle() {
     assert_eq!(bold.first_style().font_style, "Bold");
     assert!(near(bold.first_style().size, 24.0, 0.01));
     // text.create turns as kurbo does: compare the turn the new type has with the old one's.
-    let turned = kurbo::Affine::translate((100.0, 200.0)) * vectorcraft_geom::rotate_deg(30.0);
+    let turned = kurbo::Affine::translate((100.0, 200.0)) * craft_geom::rotate_deg(30.0);
     for (x, y) in bold.xf.as_coeffs().iter().zip(turned.as_coeffs()) {
         assert!(near(*x, y, 1e-3), "{:?} vs {:?}", bold.xf, turned);
     }
@@ -102,10 +102,12 @@ fn a_mark_in_one_font_starts_its_line_as_another_fonts_character() {
     use vectorcraft_text::test_fonts::{SPACING_COMMA_FAMILY, spacing_comma_font};
     // The comma below of Source Sans 3 is only marks there, and a modifier letter in this face.
     vectorcraft_text::FontDb::global().add_font(spacing_comma_font().unwrap());
+    // Named, so it is among the fonts compared first, however many faces are loaded before it.
+    let fonts = json!([SPACING_COMMA_FAMILY]);
     let mut s = session();
     let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "\u{326}", "size": 40, "font": "Source Sans 3", "style": "Regular"}));
     s.execute("select.set", &json!({"ids": [g]})).unwrap();
-    let r = s.execute("type.retype", &json!({})).unwrap();
+    let r = s.execute("type.retype", &json!({"fonts": fonts})).unwrap();
     assert_eq!(r["texts"], json!(["\u{2bb}"]), "{r}");
     assert_eq!(r["fonts"][0]["family"], json!(SPACING_COMMA_FAMILY), "{r}");
     // After a base, it joins the line as the mark; moved off its base, the split leaves it first,
@@ -115,7 +117,7 @@ fn a_mark_in_one_font_starts_its_line_as_another_fonts_character() {
     s.execute("select.set", &json!({"ids": [mark]})).unwrap();
     s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
     s.execute("select.set", &json!({"ids": [g]})).unwrap();
-    let r = s.execute("type.retype", &json!({})).unwrap();
+    let r = s.execute("type.retype", &json!({"fonts": fonts})).unwrap();
     assert_eq!((&r["texts"], &r["unmatched"]), (&json!(["x", "\u{2bb}", "yz"]), &json!([])), "{r}");
     assert_eq!(r["fonts"][1]["family"], json!(SPACING_COMMA_FAMILY), "{r}");
 }
@@ -440,7 +442,7 @@ fn a_masked_glyph_stays_an_outline() {
     let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "AB", "size": 40}));
     let a = children_of(&s, g)[0];
     s.edit("test", |d, _| {
-        let art = vectorcraft_doc::Node::path(d.alloc_id(), vectorcraft_geom::PathData::default(), Default::default());
+        let art = vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::PathData::default(), Default::default());
         d.node_mut(NodeId(a)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         Ok(())
     })
@@ -626,7 +628,7 @@ fn nothing_retypable_reads_no_font() {
     let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "A", "size": 40}));
     let a = children_of(&s, g)[0];
     s.edit("test", |d, _| {
-        let art = vectorcraft_doc::Node::path(d.alloc_id(), vectorcraft_geom::PathData::default(), Default::default());
+        let art = vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::PathData::default(), Default::default());
         d.node_mut(NodeId(a)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         Ok(())
     })
@@ -752,7 +754,7 @@ fn simplify_paths(s: &mut Session, ids: &[NodeId], tol: f64) {
                 }
                 out.close_path();
             }
-            *data = vectorcraft_geom::PathData::from_bezpath(&out);
+            *data = craft_geom::PathData::from_bezpath(&out);
         }
         Ok(())
     })
@@ -814,7 +816,7 @@ fn exact_matches_with_a_small_leftover_still_score_one() {
             let p = data.to_bezpath();
             let c = kurbo::Shape::bounding_box(&p).center();
             let xf = kurbo::Affine::translate(c.to_vec2()) * kurbo::Affine::scale_non_uniform(1.001, 1.0) * kurbo::Affine::translate(-c.to_vec2());
-            *data = vectorcraft_geom::PathData::from_bezpath(&(xf * p));
+            *data = craft_geom::PathData::from_bezpath(&(xf * p));
         }
         Ok(())
     })
@@ -895,7 +897,7 @@ fn exact_glyphs_of_another_size_are_another_line_even_with_a_tolerance() {
         let xf = kurbo::Affine::translate(at) * kurbo::Affine::scale(1.04) * kurbo::Affine::translate(-at);
         for id in &paths {
             let data = d.node_mut(NodeId(*id)).unwrap().path_data_mut().unwrap();
-            *data = vectorcraft_geom::PathData::from_bezpath(&(xf * data.to_bezpath()));
+            *data = craft_geom::PathData::from_bezpath(&(xf * data.to_bezpath()));
         }
         Ok(())
     })
@@ -905,7 +907,9 @@ fn exact_glyphs_of_another_size_are_another_line_even_with_a_tolerance() {
     assert_eq!(r["texts"], json!(["Ti", "a"]), "{r}");
     let sizes: Vec<f64> = r["fonts"].as_array().unwrap().iter().map(|f| f["size"].as_f64().unwrap()).collect();
     assert!(near(sizes[0], 40.0, 0.01) && near(sizes[1], 41.6, 0.01), "{sizes:?}");
-    assert!(r["fonts"].as_array().unwrap().iter().all(|f| f["score"] == json!(1.0)), "{r}");
+    let fonts = r["fonts"].as_array().unwrap();
+    assert_eq!(fonts.len(), 2, "{r}");
+    assert!(fonts.iter().all(|f| f["score"] == json!(1.0)), "{r}");
 }
 
 #[test]
@@ -1099,7 +1103,9 @@ fn lines_that_do_not_stack_as_a_paragraph_stay_apart() {
     s.execute("select.set", &json!({"ids": [a]})).unwrap();
     let r = s.execute("type.retype", &json!({})).unwrap();
     assert_eq!(r["texts"], json!(["Top", "Far", "Askew"]), "{r}");
-    assert!(r["fonts"].as_array().unwrap().iter().all(|f| f["area"] == json!(false)), "{r}");
+    let fonts = r["fonts"].as_array().unwrap();
+    assert!(!fonts.is_empty(), "{r}");
+    assert!(fonts.iter().all(|f| f["area"] == json!(false)), "{r}");
 }
 
 #[test]
@@ -1222,7 +1228,7 @@ fn a_near_glyph_moved_by_more_than_the_tolerance_ends_the_line() {
         let m = *children_of(&s, g).last().unwrap();
         s.edit("test", |d, _| {
             let data = d.node_mut(NodeId(m)).unwrap().path_data_mut().unwrap();
-            *data = vectorcraft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * shift, 0.0)) * data.to_bezpath()));
+            *data = craft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * shift, 0.0)) * data.to_bezpath()));
             Ok(())
         })
         .unwrap();
@@ -1278,7 +1284,7 @@ fn a_near_glyph_whose_size_and_turn_differ_past_the_tolerance_ends_the_line() {
             let at = kurbo::Vec2::new(x0, 100.0);
             let xf = kurbo::Affine::translate(at) * kurbo::Affine::rotate(turn) * kurbo::Affine::scale(scale) * kurbo::Affine::translate(-at);
             let data = d.node_mut(NodeId(m)).unwrap().path_data_mut().unwrap();
-            *data = vectorcraft_geom::PathData::from_bezpath(&(xf * data.to_bezpath()));
+            *data = craft_geom::PathData::from_bezpath(&(xf * data.to_bezpath()));
             Ok(())
         })
         .unwrap();
@@ -1312,7 +1318,7 @@ fn an_exact_glyph_moved_splits_the_line_whatever_the_tolerance() {
     let m = *children_of(&s, g).last().unwrap();
     s.edit("test", |d, _| {
         let data = d.node_mut(NodeId(m)).unwrap().path_data_mut().unwrap();
-        *data = vectorcraft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * 0.03, 0.0)) * data.to_bezpath()));
+        *data = craft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * 0.03, 0.0)) * data.to_bezpath()));
         Ok(())
     })
     .unwrap();
@@ -1335,7 +1341,7 @@ fn an_exact_glyph_after_a_near_one_keeps_the_exact_limits() {
     let m = kids[2];
     s.edit("test", |d, _| {
         let data = d.node_mut(NodeId(m)).unwrap().path_data_mut().unwrap();
-        *data = vectorcraft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * 0.03, 0.0)) * data.to_bezpath()));
+        *data = craft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * 0.03, 0.0)) * data.to_bezpath()));
         Ok(())
     })
     .unwrap();
@@ -1486,13 +1492,13 @@ fn a_translucent_compound_whose_glyphs_overlap_stays_an_outline() {
                 let data = d.node_mut(NodeId(*p)).unwrap().path_data_mut().unwrap();
                 let b = data.to_bezpath();
                 if kurbo::Shape::area(&b) < 0.0 {
-                    *data = vectorcraft_geom::PathData::from_bezpath(&b.reverse_subpaths());
+                    *data = craft_geom::PathData::from_bezpath(&b.reverse_subpaths());
                 }
             }
             let n = d.node_mut(NodeId(c)).unwrap();
             n.opacity = opacity;
             if let NodeKind::Compound { rule, .. } = &mut n.kind {
-                *rule = vectorcraft_geom::FillRule::NonZero;
+                *rule = craft_geom::FillRule::NonZero;
             }
             Ok(())
         })
@@ -1578,7 +1584,7 @@ fn a_glyph_with_only_some_contours_turned_in_an_even_odd_compound_still_becomes_
         let p = paths[paths.len() - turned];
         s.edit("test", |d, _| {
             let data = d.node_mut(NodeId(p)).unwrap().path_data_mut().unwrap();
-            *data = vectorcraft_geom::PathData::from_bezpath(&data.to_bezpath().reverse_subpaths());
+            *data = craft_geom::PathData::from_bezpath(&data.to_bezpath().reverse_subpaths());
             Ok(())
         })
         .unwrap();
@@ -1918,19 +1924,28 @@ fn lines_in(s: &Session, g: u64) -> Vec<super::Line> {
     lines_in_family(s, g, None)
 }
 
-/// [`lines_in`] with the face of the first glyph's match in `family` when given.
+/// [`lines_in`] with the face of the first glyph's match in `family` when given. The family is
+/// compared first, as `type.retype`'s `fonts` puts it, so the faces loaded before it cannot leave it
+/// out of the fonts Retype compares.
 fn lines_in_family(s: &Session, g: u64, family: Option<&str>) -> Vec<super::Line> {
     let d = &s.doc().unwrap().doc;
     let (mut barrier, mut truncated, mut pieces) = (true, false, vec![]);
     super::collect(d.node(NodeId(g)).unwrap(), d.parent_of(NodeId(g)), 0, &mut barrier, &mut truncated, &mut pieces);
     let db = vectorcraft_text::FontDb::global();
     let wanted = pieces.iter().filter_map(|pc| vectorcraft_text::retype::shape_key(&pc.path)).collect();
-    let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &[]), &wanted);
-    let first = index.matches(&pieces[0].path);
-    let face = first.iter().find(|m| family.is_none_or(|f| m.face.family == f)).unwrap_or(&first[0]).face.id();
+    let fonts: Vec<String> = family.into_iter().map(str::to_string).collect();
+    let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &fonts), &wanted);
+    // Every match, as Retype reads them: the first MAX_CANDIDATES can all be faces drawn alike.
+    let first = index.all_matches(&pieces[0].path);
+    let face = match family {
+        Some(f) => first.iter().find(|m| m.face.family == f).unwrap_or_else(|| panic!("the first glyph matches no glyph of {f}")),
+        None => &first[0],
+    }
+    .face
+    .id();
     let mut lines: Vec<super::Line> = vec![];
     for pc in &pieces {
-        let cands: Vec<_> = index.matches(&pc.path).into_iter().filter(|m| m.face.id() == face).collect();
+        let cands: Vec<_> = index.all_matches(&pc.path).into_iter().filter(|m| m.face.id() == face).collect();
         if !lines.last_mut().is_some_and(|l| super::join(l, pc, &cands)) {
             lines.extend(super::new_line(pc, &cands, 0.0));
         }
@@ -2546,7 +2561,7 @@ fn empty_subpaths_of_a_text_wrap_object_count_as_wrap_work() {
     s.edit("test", |d, _| {
         if let NodeKind::Path { path, .. } = &mut d.node_mut(NodeId(rect)).unwrap().kind {
             for _ in 0..100 {
-                path.subpaths.push(vectorcraft_geom::SubPath::new(vec![], true));
+                path.subpaths.push(craft_geom::SubPath::new(vec![], true));
             }
         }
         Ok(())

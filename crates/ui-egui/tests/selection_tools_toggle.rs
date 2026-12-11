@@ -6,11 +6,11 @@ use std::sync::{Mutex, MutexGuard};
 
 use craft::ui::runtime::frame::take_output;
 use craft::ui::shell::embed;
+use craft_geom::PathData;
 use egui::{Event, Key, Modifiers};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::PathData;
 use vectorcraft_ui_egui::{UiState, VectorcraftApp, i18n};
 
 const SWITCH: &str = "tool.switchSelectionTools";

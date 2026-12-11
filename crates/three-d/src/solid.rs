@@ -4,12 +4,12 @@
 //! z-axis, about the centre of its bounds, at the art's own position and size. Planar faces (caps
 //! and the rotated plane) are drawn whole, holes included, so no triangulation is needed; curved
 //! faces are cut into small facets. Colored Inflate interpolates shared membrane normals;
-//! bevels and side walls retain their planar lighting.
+//! bevel bands interpolate shared normals for non-default materials, and side walls retain planar lighting.
 //!
 //! Visibility is a painter's algorithm, as for Revolve: faces of a closed solid that face away
 //! from the viewer are left out, the rest are drawn back to front.
 
-use vectorcraft_geom::{BezPath, FillRule, ParamCurve, PathData, Point, Rect, Vec2};
+use craft_geom::{BezPath, FillRule, ParamCurve, PathData, Point, Rect, Vec2};
 
 use crate::{MAX_FACES, MAX_SOLID_FACES, Revolve, V3, eye_distance, perspective_scale};
 
@@ -60,6 +60,8 @@ pub struct View {
     pub lights: Option<crate::Lights>,
     pub ambient: f64,
     pub shade: bool,
+    /// The surface's Roughness and Metallic, as Revolve's.
+    pub material: crate::Material,
 }
 
 impl Default for View {
@@ -79,6 +81,7 @@ impl Default for View {
             lights: r.lights,
             ambient: r.ambient,
             shade: r.shade,
+            material: r.material,
         }
     }
 }
@@ -88,6 +91,17 @@ impl View {
     pub fn has_colored_lights(self) -> bool {
         let view = self.revolve();
         view.lights.map_or(view.light_color != [1.0; 3], |lights| lights.iter().any(|light| light.color != [1.0; 3]))
+    }
+
+    /// The directional lights the view shades with ([`Revolve::active_lights`]).
+    pub fn active_lights(self) -> Vec<crate::Light> {
+        self.revolve().active_lights()
+    }
+
+    /// Whether the view shades with a material other than [`crate::Material::DEFAULT`], which also
+    /// needs RGB shading: its highlight ([`Facet::highlight`]) and a metal's tint.
+    pub fn shades_material(self) -> bool {
+        crate::material::shades(&self.revolve())
     }
 
     /// The same rotation, projection and lighting maths as Revolve's.
@@ -106,6 +120,7 @@ impl View {
             lights: self.lights,
             ambient: self.ambient,
             shade: self.shade,
+            material: self.material,
             ..Revolve::default()
         }
         .sanitized()
@@ -402,8 +417,12 @@ pub struct Facet {
     /// The face's unit normal in view space (x right, y down, z toward the viewer), turned to the
     /// side the viewer sees.
     pub normal: [f64; 3],
-    /// Smooth lighting on an inflated triangle, before clipping individual RGB channels.
+    /// Smooth lighting on an inflated triangle or a bevel-band triangle, before clipping
+    /// individual RGB channels.
     pub rgb_gradient: Option<crate::RgbGradient>,
+    /// The light a material other than [`crate::Material::DEFAULT`] reflects over the paint;
+    /// `None` for the default material and when the facet is not shaded.
+    pub highlight: Option<crate::Highlight>,
     /// The facet's outline with the profile's curves kept as cubics, for [`Facet::path`]. The
     /// contours stay the polygon that visibility and depth use.
     pub outline: Option<PathData>,
@@ -518,6 +537,7 @@ impl Facet {
             illumination: face.illumination,
             normal: face.normal,
             rgb_gradient: None,
+            highlight: face.highlight,
             outline: face.outline,
             side: !face.cap,
             // A revolved cap is not one of the planar faces graphics map onto.

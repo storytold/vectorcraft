@@ -222,13 +222,18 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
     if !matches!(arg(a, 3), Data::Undefined | Data::Bool(_)) {
         return Err(HostError::Type("doScript's dialogs must be true or false".into()));
     }
-    let found: Vec<&Playable> = h.actions.iter().filter(|p| p.set == *set && p.name == *action).take(2).collect();
+    // A palette's handler that a palette's `update()` runs plays the actions of the run that showed
+    // the palette, as the handler's own run would.
+    let handler = h.palette_actions.borrow();
+    let actions = handler.as_deref().unwrap_or(&h.actions);
+    let found: Vec<&Playable> = actions.iter().filter(|p| p.set == *set && p.name == *action).take(2).collect();
     let p = match found.as_slice() {
-        [p] => *p,
-        [] if !h.actions.iter().any(|p| p.set == *set) => return Err(HostError::Error(format!("there is no action set “{}”", shown(set)))),
+        [p] => (*p).clone(),
+        [] if !actions.iter().any(|p| p.set == *set) => return Err(HostError::Error(format!("there is no action set “{}”", shown(set)))),
         [] => return Err(HostError::Error(format!("the set “{}” has no action “{}”", shown(set), shown(action)))),
         _ => return Err(HostError::Error(format!("the set “{}” has more than one action “{}”", shown(set), shown(action)))),
     };
+    drop(handler);
     if p.steps.is_empty() {
         return Err(HostError::Error(format!("the action “{}” has no included steps", shown(&p.name))));
     }
@@ -253,11 +258,24 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         h.charge_call(16 + s.id.len() as u64 + s.bytes)?;
         // Saved steps run as they run in the Actions panel: keys their commands no longer read are
         // passed over.
-        let start = Start { active: &h.active_artboards, picks: h.artboard_picks.as_ref(), batch: s.artboard };
+        // A document whose active artboard the script chose, or whose artboards the script added or
+        // removed, uses its active artboard by id, not the index the run started with, nor the
+        // Artboard tool's selection from the start of the run.
+        let chosen = h.session.borrow().active().and_then(|st| {
+            h.dom.chosen_artboards.borrow().iter().find(|(uid, reverts)| *uid == st.uid && *reverts == st.reverts)?;
+            Some((st.uid, super::dom::active_artboard(st)))
+        });
+        let active = match &chosen {
+            Some(chosen) => std::slice::from_ref(chosen),
+            None => h.active_artboards.as_slice(),
+        };
+        let picks = h.artboard_picks.as_ref().filter(|(uid, _)| !chosen.as_ref().is_some_and(|(c, _)| c == uid));
+        let start = Start { active, picks, batch: s.artboard };
         let params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
         let outer = h.session.borrow_mut().set_replaying(true);
         let r = command(h, &s.id, &params);
         h.session.borrow_mut().set_replaying(outer);
+        super::dom::forget_removed(h)?;
         if let Err(e) = r {
             let named = |m: String| format!("action step {} of “{}” (`{}`) failed: {m}", s.place, shown(&p.name), shown(&s.id));
             return Err(match e {

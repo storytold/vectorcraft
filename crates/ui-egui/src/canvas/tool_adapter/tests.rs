@@ -48,6 +48,175 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>
     out.textures_delta.clear();
 }
 
+/// A frame where the canvas does not run, as with a dialog or another tab in front.
+fn frame_without_canvas(ctx: &egui::Context, events: Vec<egui::Event>) {
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+    let mut out = ctx.run_ui(raw, |_| {});
+    out.textures_delta.clear();
+}
+
+fn space_key(pressed: bool) -> egui::Event {
+    egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+/// Space let go while the canvas is away for long enough that the shortcut board drops its queued release (two
+/// frames) ends the momentary Hand at the canvas's next pass, and Space still held across such frames keeps it. The
+/// Rectangle tool runs through the session's tool, and the Zoom tool through the framework's.
+#[test]
+fn space_let_go_while_the_canvas_is_away_ends_the_momentary_hand() {
+    for tool in ["rectangle", "zoom"] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool(tool);
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![space_key(true)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(view_tool_held(&app), "{tool}: Space down holds the Hand");
+        frame_without_canvas(&ctx, vec![]);
+        frame_without_canvas(&ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(view_tool_held(&app), "{tool}: Space still down keeps the Hand across frames without the canvas");
+        frame_without_canvas(&ctx, vec![space_key(false)]);
+        frame_without_canvas(&ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!view_tool_held(&app), "{tool}: Space let go while the canvas was away ends the Hand");
+    }
+}
+
+/// When Space auto-repeats while the momentary Hand's press is down.
+#[derive(Clone, Copy, Debug)]
+enum SpaceRepeat {
+    /// After the pointer has moved part of the way.
+    MidDrag,
+    /// Right after the press, before the pointer moves.
+    AfterPress,
+    /// During a click: the pointer goes up where it went down.
+    DuringClick,
+}
+
+/// Holds Space over the canvas with the Rectangle tool, presses, lets Space auto-repeat at `repeat`, and lets Space go
+/// before the release (`space_up_first`) or after it. Once both Space and the button are up, the Hand is no longer
+/// held: a drag after that draws a rectangle and leaves the view where it was.
+fn space_repeat_then_release(repeat: SpaceRepeat, space_up_first: bool) {
+    let case = format!("{repeat:?}, Space up before the release {space_up_first}");
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("rectangle");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let view = app.canvas_view().unwrap();
+    let start = view.to_screen(Point::new(150.0, 100.0));
+    let end = view.to_screen(Point::new(250.0, 200.0));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let space_repeat = || {
+        vec![
+            egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::Text(" ".into()),
+        ]
+    };
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+    frame(&mut app, &ctx, vec![space_key(true)]);
+    frame(&mut app, &ctx, vec![]);
+    assert!(view_tool_held(&app), "{case}: Space down holds the Hand");
+    frame(&mut app, &ctx, vec![button(start, true)]);
+    let up_at = match repeat {
+        SpaceRepeat::MidDrag => {
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start.lerp(end, 0.5))]);
+            frame(&mut app, &ctx, space_repeat());
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+            end
+        }
+        SpaceRepeat::AfterPress => {
+            frame(&mut app, &ctx, space_repeat());
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+            end
+        }
+        SpaceRepeat::DuringClick => {
+            frame(&mut app, &ctx, space_repeat());
+            start
+        }
+    };
+    if space_up_first {
+        frame(&mut app, &ctx, vec![space_key(false)]);
+        frame(&mut app, &ctx, vec![button(up_at, false)]);
+    } else {
+        frame(&mut app, &ctx, vec![button(up_at, false)]);
+        frame(&mut app, &ctx, vec![space_key(false)]);
+    }
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+    frame(&mut app, &ctx, vec![]);
+    assert!(!view_tool_held(&app), "{case}: the Hand ends once Space and the button are up");
+    let paths = |app: &VectorcraftApp| {
+        let mut n = 0;
+        app.session.active().unwrap().doc.walk(|node| n += usize::from(node.path_data().is_some()));
+        n
+    };
+    let before = (app.canvas_view().unwrap().center, paths(&app));
+    assert_eq!(before.1, 0, "{case}: the Hand's drag drew nothing");
+    frame(&mut app, &ctx, vec![button(start, true)]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start.lerp(end, 0.5))]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    frame(&mut app, &ctx, vec![button(end, false)]);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.canvas_view().unwrap().center, before.0, "{case}: the drag after the key is up pans nothing");
+    assert_eq!(paths(&app), 1, "{case}: the drag after the key is up draws a rectangle");
+}
+
+/// A Space auto-repeat while the Hand's drag is under way, with Space let go before or after the release, does not keep
+/// the momentary Hand once both are up (#10346).
+#[test]
+fn a_space_repeat_mid_drag_does_not_keep_the_momentary_hand() {
+    for space_up_first in [false, true] {
+        space_repeat_then_release(SpaceRepeat::MidDrag, space_up_first);
+    }
+}
+
+/// A Space auto-repeat right after the Hand's press, before the pointer moves, does not keep the momentary Hand once
+/// Space and the button are up.
+#[test]
+fn a_space_repeat_after_the_press_does_not_keep_the_momentary_hand() {
+    for space_up_first in [false, true] {
+        space_repeat_then_release(SpaceRepeat::AfterPress, space_up_first);
+    }
+}
+
+/// A Space auto-repeat during a click that does not move does not keep the momentary Hand once Space and the button
+/// are up.
+#[test]
+fn a_space_repeat_during_a_click_does_not_keep_the_momentary_hand() {
+    for space_up_first in [false, true] {
+        space_repeat_then_release(SpaceRepeat::DuringClick, space_up_first);
+    }
+}
+
+/// A momentary Hand whose key is down at another physical position than the one its shortcut names (another keyboard
+/// layout) stays held across passes while that key is down, and ends once it goes up while the canvas is away.
+#[test]
+fn a_momentary_hand_from_another_layout_position_lasts_while_its_key_is_down() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("rectangle");
+    let ctx = crate::testing::ui_context();
+    let key = |pressed| egui::Event::Key {
+        key: egui::Key::Space,
+        physical_key: Some(egui::Key::Backtick),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![key(true)]);
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    assert!(view_tool_held(&app), "the key still down keeps the Hand");
+    frame_without_canvas(&ctx, vec![key(false)]);
+    frame_without_canvas(&ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    assert!(!view_tool_held(&app), "the key let go while the canvas was away ends the Hand");
+}
+
 /// With the Live Paint Bucket and the pointer still, an Alt-only pass changes the cursor and back.
 #[test]
 fn bucket_modifier_only_hover_updates_the_visible_cursor() {
@@ -151,4 +320,139 @@ fn the_caps_lock_command_before_the_first_frame_stays_in_place() {
     assert!(app.session.caps_lock, "the first host reading is only the baseline");
     frame(&mut app, &ctx, vec![]);
     assert!(app.session.caps_lock);
+}
+
+/// The moves of one pass reach the Pencil together: the pass previews the stroke once, and the path the release draws
+/// runs from the press to the last move.
+#[test]
+fn a_pencil_pass_of_four_moves_previews_once() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("pencil");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let view = app.canvas_view().unwrap();
+    let on_wave = |x: f64| Point::new(x, 150.0 + 20.0 * (x / 15.0).sin());
+    let at = |x: f64| view.to_screen(on_wave(x));
+    let button =
+        |x: f64, pressed| egui::Event::PointerButton { pos: at(x), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let moves = |from: f64, n: u32| (1..=n).map(|i| egui::Event::PointerMoved(at(from + 6.0 * f64::from(i)))).collect::<Vec<_>>();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at(100.0)), button(100.0, true)]);
+    frame(&mut app, &ctx, moves(100.0, 4));
+    // Each preview the pass runs moves the revision by the same amount.
+    let revision = |app: &VectorcraftApp| app.session.active().unwrap().revision;
+    let before = revision(&app);
+    frame(&mut app, &ctx, moves(124.0, 1));
+    let one = revision(&app) - before;
+    assert!(one > 0, "a pass of one move previews the stroke");
+    let before = revision(&app);
+    frame(&mut app, &ctx, moves(130.0, 4));
+    assert_eq!(revision(&app) - before, one, "a pass of 4 moves previews the stroke once, as a pass of one move does");
+    frame(&mut app, &ctx, vec![button(154.0, false)]);
+    let mut ends = vec![];
+    app.session.active().unwrap().doc.walk(|n| {
+        if let Some(pd) = n.path_data() {
+            ends.extend(pd.subpaths.iter().filter_map(|sp| Some((sp.anchors.first()?.p, sp.anchors.last()?.p))));
+        }
+    });
+    let near = |a: Point, x: f64| a.distance(on_wave(x)) < 0.5;
+    assert!(matches!(ends.as_slice(), [(first, last)] if near(*first, 100.0) && near(*last, 154.0)), "{ends:?}");
+}
+
+/// The release reaches the Pencil after the moves of its pass: a pass of 4 moves and the release previews the moves
+/// once, as a pass of one move and the release does, and the path runs from the press to the release.
+#[test]
+fn a_pencil_release_with_moves_previews_once() {
+    // The revision's change in the pass that releases after `last` moves, and the ends of the paths drawn.
+    let stroke = |last: u32| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool("pencil");
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let on_wave = |x: f64| Point::new(x, 150.0 + 20.0 * (x / 15.0).sin());
+        let at = |x: f64| view.to_screen(on_wave(x));
+        let button =
+            |x: f64, pressed| egui::Event::PointerButton { pos: at(x), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let moves = |from: f64, n: u32| (1..=n).map(|i| egui::Event::PointerMoved(at(from + 6.0 * f64::from(i)))).collect::<Vec<_>>();
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at(100.0)), button(100.0, true)]);
+        frame(&mut app, &ctx, moves(100.0, 4));
+        let before = app.session.active().unwrap().revision;
+        let end = 124.0 + 6.0 * f64::from(last);
+        let mut pass = moves(124.0, last);
+        pass.push(button(end, false));
+        frame(&mut app, &ctx, pass);
+        let changed = app.session.active().unwrap().revision - before;
+        let mut ends = vec![];
+        app.session.active().unwrap().doc.walk(|n| {
+            if let Some(pd) = n.path_data() {
+                ends.extend(pd.subpaths.iter().filter_map(|sp| Some((sp.anchors.first()?.p, sp.anchors.last()?.p))));
+            }
+        });
+        let near = |a: Point, x: f64| a.distance(on_wave(x)) < 0.5;
+        assert!(matches!(ends.as_slice(), [(first, last)] if near(*first, 100.0) && near(*last, end)), "{ends:?}");
+        changed
+    };
+    let one = stroke(1);
+    assert!(one > stroke(0), "a move in the release's pass previews the stroke");
+    assert_eq!(stroke(4), one, "a pass of 4 moves and the release previews the moves once, as a pass of one move does");
+}
+
+/// The Pencil draws the same path when the moves come in passes of 4, the last one with the release, as when each move
+/// comes in a pass of its own: the moves inside a pass bend the path.
+#[test]
+fn a_pencil_stroke_in_passes_of_four_keeps_every_bend() {
+    let stroke = |grouped: bool| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool("pencil");
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let start = view.to_screen(Point::new(80.0, 150.0));
+        let end = view.to_screen(Point::new(320.0, 150.0));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        // Every fourth move lies on the chord: a path made from the last move of each pass alone has no bend.
+        let moves: Vec<_> = (1..=12)
+            .zip([90.0, 210.0, 90.0, 150.0, 90.0, 210.0, 90.0, 150.0, 90.0, 210.0, 90.0, 150.0])
+            .map(|(i, y)| egui::Event::PointerMoved(view.to_screen(Point::new(80.0 + 20.0 * f64::from(i), y))))
+            .collect();
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        let pass_size = if grouped { 4 } else { 1 };
+        for (i, chunk) in moves.chunks(pass_size).enumerate() {
+            let mut events = chunk.to_vec();
+            if grouped && (i + 1) * pass_size == moves.len() {
+                events.push(button(end, false));
+            }
+            frame(&mut app, &ctx, events);
+        }
+        if !grouped {
+            frame(&mut app, &ctx, vec![button(end, false)]);
+        }
+        let mut paths = vec![];
+        app.session.active().unwrap().doc.walk(|n| {
+            if let Some(pd) = n.path_data() {
+                paths.push(pd.clone());
+            }
+        });
+        paths
+    };
+    let separate = stroke(false);
+    let grouped = stroke(true);
+    assert_eq!(grouped, separate, "grouping moves with the release preserves every path's data");
+    assert_eq!(separate.len(), 1, "the stroke creates one path");
+    assert_eq!(separate[0].subpaths.len(), 1, "the stroke creates one subpath");
+    let anchors = &separate[0].subpaths[0].anchors;
+    let first = anchors.first().unwrap().p;
+    let last = anchors.last().unwrap().p;
+    let chord = first.distance(last);
+    assert!(chord > 1.0, "the stroke has distinct endpoints");
+    assert!(
+        anchors.iter().any(|a| {
+            let cross = (last.x - first.x) * (a.p.y - first.y) - (last.y - first.y) * (a.p.x - first.x);
+            cross.abs() / chord > 1.0
+        }),
+        "the finished path has a bend more than 1 pt from its chord"
+    );
 }

@@ -7,6 +7,8 @@
 //! Objects boxes it was last confirmed with, so Enter, Enter repeats a move or a copy at the same
 //! spacing.
 
+use std::sync::Arc;
+
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId; // PLAN: assumed path of `DialogId` in the craft_ui facade
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
@@ -114,6 +116,8 @@ pub(crate) struct Open {
     pub origin: Option<Value>,
     /// The preview on the canvas.
     pub preview: LivePreview,
+    /// Names this opening to its Cancel hook, so a dialog it replaced does not cancel it.
+    token: Arc<()>,
 }
 
 impl Open {
@@ -150,27 +154,43 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: Kind, tool: &Value) {
     let document = app.session.active().map(|doc| (doc.uid, doc.reverts));
     let rows = rows(app, kind, &opening);
     let fields = fields_of(&rows, &opening);
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::new(&ctx, kind.command(), fields, move |f| {
         if kind == Kind::Move {
             link_distance_and_angle(f);
         }
         let dialog = ParamDialog::new(kind.command(), kind.title(), rows.clone()).previews(true).values(Bind::bound(f));
+        let dialog = match canvas {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        };
         if kind == Kind::Move { dialog.remember(MOVE_KEY) } else { dialog }
     });
     // A dialog this one replaces leaves its preview behind otherwise.
-    cancel_preview(app);
+    let replaced = app.object_dialogs.transform.take().map(|mut old| {
+        old.cancel_preview(app);
+        old.id
+    });
     let ok_ctx = ctx.clone();
-    let options = HeldOptions { parent: None, cancel: Some(Box::new(cancel_preview)) };
+    let token = Arc::new(());
+    let cancel_token = Arc::clone(&token);
+    let options = HeldOptions { parent: None, cancel: Some(Box::new(move |app| cancel_preview(app, &cancel_token))) };
     let Some(id) = open_held_with(app, dialog, move |app, result| ok(app, kind, &ok_ctx, result), options) else {
         app.status("no window".to_string());
         return;
     };
-    app.object_dialogs.transform = Some(Open { id, document, kind, origin: tool.get("origin").cloned(), preview: LivePreview::default() });
+    // A replaced dialog of another kind closes too; a reopened one of the same kind was replaced in place.
+    if let Some(old) = replaced.filter(|old| *old != id)
+        && let Some(dialogs) = app.dialogs()
+    {
+        dialogs.with(|h| h.cancel_by_id(&ctx, old));
+    }
+    app.object_dialogs.transform = Some(Open { id, document, kind, origin: tool.get("origin").cloned(), preview: LivePreview::default(), token });
 }
 
-/// Rolls the preview back and drops the record: Cancel, Esc and the close box.
-fn cancel_preview(app: &mut VectorcraftApp) {
-    if let Some(mut open) = app.object_dialogs.transform.take() {
+/// Rolls the preview back and drops the record of the opening `token` names: Cancel, Esc and the close box.
+fn cancel_preview(app: &mut VectorcraftApp, token: &Arc<()>) {
+    if let Some(mut open) = app.object_dialogs.transform.take_if(|open| Arc::ptr_eq(&open.token, token)) {
         open.cancel_preview(app);
     }
 }
@@ -484,7 +504,7 @@ mod tests {
             self.app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).and_then(|d| d.fields().bool(key))).unwrap()
         }
 
-        fn bounds(&self) -> vectorcraft_geom::Rect {
+        fn bounds(&self) -> craft_geom::Rect {
             self.app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].geometric_bounds().unwrap()
         }
 
@@ -629,6 +649,29 @@ mod tests {
         assert_eq!(rig.last_command().0, "object.rotate");
         rig.app.run("object.transformAgain", json!({})).unwrap();
         assert_eq!(rig.size(), (60.0, 20.0));
+    }
+
+    /// Rotate opened over a previewing Scale: Scale's dialog closes, and nothing it does afterwards ends
+    /// Rotate's preview.
+    #[test]
+    fn rotate_opened_over_scale_closes_scale_and_keeps_previewing() {
+        let mut rig = Rig::new();
+        let steps = rig.undo_steps();
+        rig.open("object.scale");
+        rig.set("sx", json!(200));
+        let scale = rig.id();
+        rig.open("object.rotate");
+        rig.set("angle", json!(90));
+        let dialogs = rig.app.dialogs().unwrap();
+        assert!(dialogs.with(|h| h.get_by_id::<HostedParamDialog>(scale).is_none()), "Scale's dialog stays open beside Rotate");
+        dialogs.with(|h| h.cancel_by_id(&rig.ctx, scale));
+        rig.frame();
+        assert!(rig.app.session.in_interaction());
+        assert_eq!(rig.size(), (20.0, 60.0), "Rotate's preview stays on the canvas");
+        rig.cancel();
+        rig.frame();
+        assert!(!rig.app.session.in_interaction());
+        assert_eq!((rig.size(), rig.undo_steps()), ((60.0, 20.0), steps));
     }
 
     /// A transform dialog sends its command's params: Reflect and Shear by name and by angle, and

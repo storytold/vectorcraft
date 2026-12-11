@@ -250,7 +250,8 @@ fn used_colors_give_no_swatch_for_a_stop_that_mixes_its_ink_with_process_inks() 
     assert_eq!(entry("cmyk 0 50 30 0")["swatch"], "Ink", "{r}");
     // recolor.colors keeps the swatch it lists.
     let listed = run(&mut s, "recolor.colors", json!({}));
-    assert!(listed["colors"].as_array().unwrap().iter().all(|c| c["swatch"] == "Ink"), "{listed}");
+    let colors = listed["colors"].as_array().unwrap();
+    assert!(!colors.is_empty() && colors.iter().all(|c| c["swatch"] == "Ink"), "{listed}");
 }
 
 #[test]
@@ -446,7 +447,9 @@ fn limit_to_library_snaps_new_colours() {
         let c = color_value(k).unwrap();
         c.to_rgb().iter().all(|v| ((v * 5.0).round() - v * 5.0).abs() < 1e-3)
     };
-    assert!(r["map"].as_array().unwrap().iter().all(|row| web(&row["to"])), "{r}");
+    let map = r["map"].as_array().unwrap();
+    assert_eq!(map.len(), 2, "a row for each color: {r}");
+    assert!(map.iter().all(|row| web(&row["to"])), "{r}");
     run(&mut s, "recolor.apply", json!({"map": {"#f01020": "#f01020"}, "limitTo": "Web Safe 216"}));
     let hexes: Vec<Value> = run(&mut s, "recolor.colors", json!({}))["colors"].as_array().unwrap().iter().map(|c| c["hex"].clone()).collect();
     assert!(hexes.contains(&json!("#ff0033")) && !hexes.contains(&json!("#f01020")), "{hexes:?}");
@@ -853,6 +856,263 @@ fn a_rows_tint_tints_the_spot_color_the_art_links_to() {
     assert_eq!(r["map"][0]["tint"], json!(40.0), "{r}");
     let e = s.execute("recolor.apply", &json!({"map": [{"from": ["rgb 224 32 16"], "to": "#ff0000", "tint": "40"}]})).unwrap_err();
     assert!(e.to_string().contains("`tint` must be a number"), "{e}");
+}
+
+/// A row's `swatch` (the swatch its new color was picked from) links its art to that swatch without
+/// Limit to Library: a spot or global swatch gives linked tints, and a process swatch, a swatch
+/// whose color is not the row's new color and a swatch that is not there link nothing. A `swatch`
+/// that is not `{name, library?}` is refused. Randomize moves the swatch with its color.
+#[test]
+fn a_rows_swatch_links_its_art_without_limit_to_library() {
+    for (options, linked) in [(json!({"spot": true}), true), (json!({"global": true}), true), (json!({}), false)] {
+        let mut s = session();
+        let mut w = json!({"name": "Ink", "color": "cmyk 0 100 0 0"});
+        w.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        run(&mut s, "swatch.new", w);
+        let dark = rect(&mut s, json!("gray 80"));
+        let light = rect(&mut s, json!("gray 40"));
+        select_all(&mut s);
+        let row = |swatch: Value| json!([{"from": ["gray 80", "gray 40"], "to": "cmyk 0 100 0 0", "swatch": swatch}]);
+        run(&mut s, "recolor.apply", json!({"map": row(json!({"name": "Ink"})), "method": "scaleTints"}));
+        let d = &s.doc().unwrap().doc;
+        let paint = |id: NodeId| match d.node(id).unwrap().appearance.fill_paint() {
+            vectorcraft_color::Paint::Solid { color, swatch, tint } => (color, swatch, tint),
+            p => panic!("{p:?}"),
+        };
+        let ((c1, l1, t1), (c2, l2, t2)) = (paint(dark), paint(light));
+        assert_eq!(l1.is_some() && l2.is_some(), linked, "{options}: {l1:?} {l2:?}");
+        // A process swatch's row keeps the art's gray model (see the next test).
+        if linked {
+            assert!(t1 > t2 && t2 > 0.0, "{options}: the lighter gray is a lighter tint: {t1} {t2}");
+            assert!(close(c1, Color::cmyk(0.0, 1.0, 0.0, 0.0)), "{options}: {c1:?}");
+        }
+        assert!(!close(c2, c1), "{options}: {c1:?} {c2:?}");
+        // Without the swatch the same row gives tints with no link.
+        run(&mut s, "edit.undo", json!({}));
+        select_all(&mut s);
+        run(&mut s, "recolor.apply", json!({"map": row(Value::Null), "method": "scaleTints"}));
+        assert_eq!(paint_link(&s, dark), None, "{options}: no swatch, no link");
+        run(&mut s, "edit.undo", json!({}));
+        select_all(&mut s);
+        // A swatch of another color than the row's new color links nothing.
+        let other = json!([{"from": ["gray 80", "gray 40"], "to": "#00ff00", "swatch": {"name": "Ink", "library": "document"}}]);
+        run(&mut s, "recolor.apply", json!({"map": other, "method": "scaleTints"}));
+        assert_eq!(paint_link(&s, dark), None, "{options}: another color");
+        run(&mut s, "edit.undo", json!({}));
+        select_all(&mut s);
+        // With a Global Adjust the art takes the adjusted colors, not the swatch.
+        let adjust = json!({"saturation": -40});
+        run(&mut s, "recolor.apply", json!({"map": row(json!({"name": "Ink"})), "method": "scaleTints", "globalAdjust": adjust}));
+        assert_eq!(paint_link(&s, dark), None, "{options}: adjusted");
+        assert!(!close(fill(&s, dark), Color::cmyk(0.0, 1.0, 0.0, 0.0)), "{options}: the adjustment applies");
+        run(&mut s, "edit.undo", json!({}));
+        select_all(&mut s);
+        // A swatch or library that is not there (deleted since the pick) links nothing, and the result
+        // names it.
+        for gone in [json!({"name": "Missing"}), json!({"name": "Ink", "library": "nowhere"})] {
+            let r = run(&mut s, "recolor.apply", json!({"map": row(gone.clone()), "method": "scaleTints"}));
+            assert_eq!(paint_link(&s, dark), None, "{options}: {gone}");
+            assert_eq!(r["swatchesNotFound"], json!([gone["name"]]), "{options}: {r}");
+            run(&mut s, "edit.undo", json!({}));
+            select_all(&mut s);
+        }
+        for bad in [json!("Ink"), json!({"name": ""}), json!({"name": "Ink", "library": 3})] {
+            let e = s.execute("recolor.apply", &json!({"map": row(bad.clone())})).unwrap_err();
+            assert!(e.to_string().contains("`swatch` must be"), "{bad}: {e}");
+        }
+        let two = json!([
+            {"from": ["gray 80"], "to": "cmyk 0 100 0 0", "swatch": {"name": "Ink"}},
+            {"from": ["gray 40"], "to": "#00ff00"},
+        ]);
+        let r = run(&mut s, "recolor.randomize", json!({"map": two, "seed": 3}));
+        let rows = r["map"].as_array().unwrap();
+        let ink = rows.iter().find(|r| r["to"] == "cmyk 0 100 0 0").unwrap();
+        let green = rows.iter().find(|r| r["to"] == "rgb 0 255 0").unwrap();
+        assert_eq!(ink["swatch"], json!({"name": "Ink", "library": "document"}), "{r}");
+        assert!(green.get("swatch").is_none(), "{r}");
+        let r = run(&mut s, "recolor.randomize", json!({"map": two, "order": false, "saturationBrightness": true, "seed": 3}));
+        let rows = r["map"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{r}");
+        assert!(rows.iter().all(|r| r.get("swatch").is_none()), "a changed color drops its swatch: {r}");
+    }
+}
+
+/// A swatch whose components are finer than a color key's hundredths still links the art of the row
+/// whose new color is its key.
+#[test]
+fn a_rows_swatch_with_a_finer_color_than_its_key_still_links() {
+    let mut s = session();
+    let ink = Color::cmyk(0.123_456, 0.876_543, 0.0, 0.0);
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": {"c": 0.123_456, "m": 0.876_543, "y": 0.0, "k": 0.0}, "spot": true}));
+    let id = rect(&mut s, json!("gray 50"));
+    select_all(&mut s);
+    let to = vectorcraft_color::recolor::ColorKey::of(&ink).to_string();
+    run(&mut s, "recolor.apply", json!({"map": [{"from": ["gray 50"], "to": to, "swatch": {"name": "Ink"}}], "method": "scaleTints"}));
+    assert_eq!(paint_link(&s, id).as_deref(), Some("Ink"));
+    assert!(close(fill(&s, id), ink), "the swatch's own color: {:?}", fill(&s, id));
+}
+
+/// A row's `swatch` that is a global swatch of the group being rewritten with another color links
+/// nothing: the row's art takes the row's new color as with no swatch, in its own model and without
+/// the row's tint of the swatch. A swatch of the group that keeps its color still links the art.
+#[test]
+fn a_rows_swatch_in_the_rewritten_group_keeps_the_rows_new_color() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Red Ink", "color": "#ff0000", "global": true}));
+    run(&mut s, "swatch.new", json!({"name": "Blue Ink", "color": "#0000ff", "global": true}));
+    run(&mut s, "swatch.newGroup", json!({"name": "G", "swatches": ["Red Ink", "Blue Ink"]}));
+    let red = rect(&mut s, json!("#ff0000"));
+    let blue = rect(&mut s, json!("#0000ff"));
+    select_all(&mut s);
+    let map = |first: &str| {
+        json!([
+            {"from": ["#ff0000"], "to": first},
+            {"from": ["#0000ff"], "to": "#ff0000", "swatch": {"name": "Red Ink"}},
+        ])
+    };
+    run(&mut s, "recolor.apply", json!({"map": map("#00ff00"), "group": "G"}));
+    let ink = |s: &Session| s.doc().unwrap().doc.swatch("Red Ink").unwrap().paint.color().unwrap().to_hex();
+    assert_eq!(ink(&s), "#00ff00", "the group is rewritten");
+    assert_eq!(fill(&s, red).to_hex(), "#00ff00");
+    assert_eq!(fill(&s, blue).to_hex(), "#ff0000", "the blue art keeps its row's new color");
+    assert_eq!(paint_link(&s, blue), None);
+    run(&mut s, "edit.undo", json!({}));
+    select_all(&mut s);
+    // Also at a row tint of 0, where Red Ink's old and new colors both show white.
+    let mut zero = map("#00ff00");
+    zero[1]["tint"] = json!(0);
+    run(&mut s, "recolor.apply", json!({"map": zero, "group": "G"}));
+    assert_eq!(paint_link(&s, blue), None, "at a tint of 0");
+    assert_eq!(fill(&s, blue).to_hex(), "#ff0000", "the row's new color, as with no swatch");
+    run(&mut s, "edit.undo", json!({}));
+    select_all(&mut s);
+    // Red Ink is rewritten with its own color, so the blue art links to it.
+    run(&mut s, "recolor.apply", json!({"map": map("#ff0000"), "group": "G"}));
+    assert_eq!(ink(&s), "#ff0000");
+    assert_eq!(fill(&s, blue).to_hex(), "#ff0000");
+    assert_eq!(paint_link(&s, blue).as_deref(), Some("Red Ink"));
+    run(&mut s, "edit.undo", json!({}));
+    // A CMYK swatch of a group rewritten with another color: the RGB art takes the row's new color
+    // as the row without the swatch gives it, in the art's own model.
+    run(&mut s, "swatch.new", json!({"name": "Cyan Ink", "color": "cmyk 100 0 0 0", "global": true}));
+    run(&mut s, "swatch.newGroup", json!({"name": "C", "swatches": ["Cyan Ink"]}));
+    let result = |s: &mut Session, swatch: Value| {
+        select_all(s);
+        let map = json!([{"from": ["#0000ff"], "to": "cmyk 100 0 0 0", "swatch": swatch}]);
+        let r = run(s, "recolor.apply", json!({"map": map, "group": "C", "groupColors": ["#00ff00"]}));
+        let out = (fill(s, blue), paint_link(s, blue), r.get("note").cloned());
+        run(s, "edit.undo", json!({}));
+        out
+    };
+    let alone = result(&mut s, Value::Null);
+    assert!(alone.2.is_some(), "the RGB art keeps its model: {alone:?}");
+    assert_eq!(result(&mut s, json!({"name": "Cyan Ink"})), alone);
+}
+
+/// A row's `swatch` from a loaded library links the art to it and adds it to the document's
+/// swatches; of two library swatches with the same name, the one with the row's new color is used,
+/// and rows that pick the same one link to one added swatch; of a process and a spot swatch with
+/// one name and color, the first is used; and a process swatch recolors as the row's new color
+/// alone does, in the color model `model` gives.
+#[test]
+fn a_rows_library_swatch_joins_the_document_and_a_process_swatch_changes_nothing() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "cmyk 0 100 0 0", "spot": true}));
+    run(&mut s, "swatch.new", json!({"name": "Twin", "color": "cmyk 100 0 0 0", "spot": true}));
+    let data = run(&mut s, "swatch.library.save", json!({"names": ["Ink", "Twin"], "name": "Inks"}))["data"].as_str().unwrap().to_string();
+    // Both of the library's swatches are named Ink.
+    let data = data.replace("\"Twin\"", "\"Ink\"");
+    let lib = run(&mut s, "swatch.library.load", json!({"data": data, "name": "inks.vcswatches"}))["library"].as_str().unwrap().to_string();
+    run(&mut s, "swatch.delete", json!({"names": ["Ink", "Twin"]}));
+    let id = rect(&mut s, json!("gray 50"));
+    select_all(&mut s);
+    let row = |to: &str| json!([{"from": ["gray 50"], "to": to, "swatch": {"name": "Ink", "library": lib}}]);
+    let r = run(&mut s, "recolor.apply", json!({"map": row("cmyk 100 0 0 0"), "method": "scaleTints"}));
+    assert_eq!(r["swatches"], json!(["Ink"]), "{r}");
+    let d = &s.doc().unwrap().doc;
+    let w = d.swatch("Ink").unwrap();
+    assert!(w.spot && close(w.paint.color().unwrap(), Color::cmyk(1.0, 0.0, 0.0, 0.0)), "the swatch of the row's color joined: {w:?}");
+    assert_eq!(paint_link(&s, id).as_deref(), Some("Ink"));
+    assert!(close(fill(&s, id), Color::cmyk(1.0, 0.0, 0.0, 0.0)), "{:?}", fill(&s, id));
+    run(&mut s, "edit.undo", json!({}));
+
+    // Three rows that pick the magenta, the cyan and again the cyan Ink: the two cyan rows link to
+    // one swatch added to the document.
+    let more = [rect(&mut s, json!("gray 20")), rect(&mut s, json!("gray 80"))];
+    select_all(&mut s);
+    let three = json!([
+        {"from": ["gray 50"], "to": "cmyk 0 100 0 0", "swatch": {"name": "Ink", "library": lib}},
+        {"from": ["gray 20"], "to": "cmyk 100 0 0 0", "swatch": {"name": "Ink", "library": lib}},
+        {"from": ["gray 80"], "to": "cmyk 100 0 0 0", "swatch": {"name": "Ink", "library": lib}},
+    ]);
+    let r = run(&mut s, "recolor.apply", json!({"map": three, "method": "scaleTints"}));
+    assert_eq!(r["swatches"].as_array().map(Vec::len), Some(2), "{r}");
+    let (a, b, c) = (paint_link(&s, id), paint_link(&s, more[0]), paint_link(&s, more[1]));
+    assert!(a.is_some() && b.is_some() && a != b && b == c, "{a:?} {b:?} {c:?}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // Of a process and a spot swatch with one name and color, the first, the process one, is used.
+    run(&mut s, "swatch.new", json!({"name": "Pair", "color": "cmyk 0 0 100 0"}));
+    run(&mut s, "swatch.new", json!({"name": "Pear", "color": "cmyk 0 0 100 0", "spot": true}));
+    let data = run(&mut s, "swatch.library.save", json!({"names": ["Pair", "Pear"], "name": "Pairs"}))["data"]
+        .as_str()
+        .unwrap()
+        .replace("\"Pear\"", "\"Pair\"");
+    let pairs = run(&mut s, "swatch.library.load", json!({"data": data, "name": "pairs.vcswatches"}))["library"].as_str().unwrap().to_string();
+    run(&mut s, "swatch.delete", json!({"names": ["Pair", "Pear"]}));
+    select_all(&mut s);
+    let map = json!([{"from": ["gray 50"], "to": "cmyk 0 0 100 0", "swatch": {"name": "Pair", "library": pairs}}]);
+    run(&mut s, "recolor.apply", json!({"map": map, "method": "scaleTints"}));
+    assert_eq!(paint_link(&s, id), None, "the process swatch");
+    run(&mut s, "edit.undo", json!({}));
+
+    // A global process Ink and a spot Ink of one color, from two libraries, while the document's Ink
+    // is another color: each row links to its own added swatch.
+    let mut libraries = vec![];
+    for (file, kind) in [("global.vcswatches", json!({"global": true})), ("spot.vcswatches", json!({"spot": true}))] {
+        let mut w = json!({"name": "Ink", "color": "cmyk 0 0 0 100"});
+        w.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+        run(&mut s, "swatch.new", w);
+        let data = run(&mut s, "swatch.library.save", json!({"names": ["Ink"], "name": file}))["data"].as_str().unwrap().to_string();
+        libraries.push(run(&mut s, "swatch.library.load", json!({"data": data, "name": file}))["library"].as_str().unwrap().to_string());
+        run(&mut s, "swatch.delete", json!({"names": ["Ink"]}));
+    }
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#00ff00"}));
+    select_all(&mut s);
+    let two = json!([
+        {"from": ["gray 50"], "to": "cmyk 0 0 0 100", "swatch": {"name": "Ink", "library": libraries[0]}},
+        {"from": ["gray 20"], "to": "cmyk 0 0 0 100", "swatch": {"name": "Ink", "library": libraries[1]}},
+    ]);
+    let r = run(&mut s, "recolor.apply", json!({"map": two, "method": "scaleTints"}));
+    assert_eq!(r["swatches"].as_array().map(Vec::len), Some(2), "{r}");
+    let (global, spot) = (paint_link(&s, id).unwrap(), paint_link(&s, more[0]).unwrap());
+    let d = &s.doc().unwrap().doc;
+    assert!(global != spot && !d.swatch(&global).unwrap().spot && d.swatch(&spot).unwrap().spot, "{global} {spot}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "swatch.delete", json!({"names": ["Ink"]}));
+    select_all(&mut s);
+
+    run(&mut s, "swatch.new", json!({"name": "Leaf", "color": "cmyk 60 0 100 10"}));
+    select_all(&mut s);
+    let fills = |s: &mut Session, swatch: Value, model: &str| {
+        let map = json!([{"from": ["gray 50"], "to": "cmyk 60 0 100 10", "swatch": swatch}]);
+        let r = run(s, "recolor.apply", json!({"map": map, "method": "scaleTints", "model": model}));
+        let paint = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint();
+        run(s, "edit.undo", json!({}));
+        select_all(s);
+        (paint, r.get("note").cloned())
+    };
+    for model in ["keep", "new", "document"] {
+        let alone = fills(&mut s, Value::Null, model);
+        assert_eq!(fills(&mut s, json!({"name": "Leaf"}), model), alone, "{model}: a process swatch is its color");
+    }
+}
+
+fn paint_link(s: &Session, id: NodeId) -> Option<String> {
+    match s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        vectorcraft_color::Paint::Solid { swatch, .. } => swatch,
+        p => panic!("{p:?}"),
+    }
 }
 
 /// Randomize order moves a row's tint with its new color; changing saturation and brightness
@@ -1333,10 +1593,11 @@ fn document_model_converts_the_colours_of_a_group_too() {
         g.swatches.iter().filter_map(|w| w.paint.color()).collect()
     };
     // Group-only edit from the rows, and with explicit group colours.
+    let cmyk = |cs: &[Color]| cs.len() == 1 && cs.iter().all(|c| c.model() == vectorcraft_color::cms::Model::Cmyk);
     run(&mut s, "recolor.apply", json!({"map": {"cmyk 0 0 0 50": "#ff0000"}, "group": "Theme", "model": "document"}));
-    assert!(group(&s).iter().all(|c| c.model() == vectorcraft_color::cms::Model::Cmyk), "{:?}", group(&s));
+    assert!(cmyk(&group(&s)), "{:?}", group(&s));
     run(&mut s, "recolor.apply", json!({"map": [], "group": "Theme", "groupColors": ["#00ff00"], "model": "document"}));
-    assert!(group(&s).iter().all(|c| c.model() == vectorcraft_color::cms::Model::Cmyk), "{:?}", group(&s));
+    assert!(cmyk(&group(&s)), "{:?}", group(&s));
 }
 
 fn stroke(s: &Session, id: NodeId) -> Color {
@@ -1484,7 +1745,7 @@ fn global_adjust_refuses_params_of_the_wrong_form() {
 
 /// A placed `w` × `h` px image whose left half is `left` and right half `right` (RGBA), and its
 /// bounds on the page.
-fn halves_image(s: &mut Session, w: u32, h: u32, left: [u8; 4], right: [u8; 4]) -> (NodeId, vectorcraft_geom::Rect) {
+fn halves_image(s: &mut Session, w: u32, h: u32, left: [u8; 4], right: [u8; 4]) -> (NodeId, craft_geom::Rect) {
     let img = image::RgbaImage::from_fn(w, h, |x, _| image::Rgba(if x < w / 2 { left } else { right }));
     let mut png = Vec::new();
     {
@@ -1620,7 +1881,7 @@ fn theme_picker_leaves_out_clear_pixels_and_unreadable_images() {
     let cut = super::menucmds::place_undecodable_png(&mut s);
     let cb = s.doc().unwrap().doc.node(cut).unwrap().visual_bounds().unwrap();
     let r = run(&mut s, "recolor.pickTheme", json!({"picks": [{"rect": [cb.x0, cb.y0, cb.x1, cb.y1]}]}));
-    assert!(r["colors"].as_array().unwrap().iter().all(|k| k == "rgb 255 0 0"), "the undecodable image adds nothing: {r}");
+    assert_eq!(r["colors"], json!(["rgb 255 0 0"]), "the undecodable image adds nothing to the red under it: {r}");
 }
 
 /// A large image is read through about 65,536 pixels: its palette still holds both halves.
@@ -1825,6 +2086,76 @@ fn theme_picker_leaves_out_art_a_curved_clipping_path_hides() {
     run(&mut s, "select.set", json!({"ids": [red.0, green.0, e.0]}));
     run(&mut s, "object.clippingMask.make", json!({}));
     assert_eq!(pick_theme(&mut s, all), ["rgb 255 0 0"], "the corner square is hidden");
+}
+
+/// A filled rectangle without a stroke.
+fn filled(s: &mut Session, [x, y, w, h]: [f64; 4], fill: &str) -> NodeId {
+    let id = NodeId(run(s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h}))["id"].as_u64().unwrap());
+    run(s, "paint.setFill", json!({"ids": [id.0], "color": fill}));
+    run(s, "paint.setStroke", json!({"ids": [id.0], "none": true}));
+    id
+}
+
+/// An enabled opacity mask that clips shows the art only where its mask art is lighter than black: white mask art over
+/// the red square of three lets red alone through, and black mask art hides all three. Inside a clip group, the masked
+/// art shows only where the mask and the clipping path both let it.
+#[test]
+fn theme_picker_reads_only_what_a_clipping_opacity_mask_shows() {
+    let all = json!({"picks": [{"rect": [-10, -10, 120, 110]}]});
+    // A red, a blue and a green square under one mask.
+    let masked = |[red, blue, green]: [[f64; 4]; 3], mask_art: [f64; 4], mask_fill: &str| {
+        let mut s = session();
+        let red = filled(&mut s, red, "#ff0000");
+        let blue = filled(&mut s, blue, "#0000ff");
+        let green = filled(&mut s, green, "#00ff00");
+        let mask = filled(&mut s, mask_art, mask_fill);
+        run(&mut s, "select.set", json!({"ids": [red.0, blue.0, green.0, mask.0]}));
+        let g = NodeId(run(&mut s, "transparency.makeOpacityMask", json!({"clip": true}))["id"].as_u64().unwrap());
+        (s, g)
+    };
+    // Red runs from x 10 to 25, blue from 40 to 55 and green from 70 to 85; the mask art covers red alone.
+    let in_a_row = [[10.0, 10.0, 15.0, 15.0], [40.0, 10.0, 15.0, 15.0], [70.0, 10.0, 15.0, 15.0]];
+    let over_red = [5.0, 5.0, 25.0, 25.0];
+    let (mut s, _) = masked(in_a_row, over_red, "#ffffff");
+    assert_eq!(pick_theme(&mut s, all.clone()), ["rgb 255 0 0"], "white mask art over the red square");
+    let (mut s, _) = masked(in_a_row, over_red, "#000000");
+    assert!(pick_theme(&mut s, all.clone()).is_empty(), "black mask art hides every square");
+    // Red sits in the top left corner of a 100 × 100 ellipse's box, outside the ellipse; blue and green are inside it.
+    // The mask art covers red and blue, and the ellipse clips the masked group.
+    let around_an_ellipse = [[0.0, 0.0, 8.0, 8.0], [40.0, 40.0, 15.0, 15.0], [70.0, 40.0, 15.0, 15.0]];
+    let (mut s, g) = masked(around_an_ellipse, [-5.0, -5.0, 65.0, 65.0], "#ffffff");
+    let e = NodeId(run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [g.0, e.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    assert_eq!(pick_theme(&mut s, all), ["rgb 0 0 255"], "only blue shows through both");
+}
+
+/// A blend a marquee touches is read whole: a marquee over a middle step alone takes the colors of both end objects,
+/// also when a clip group around the blend hides the end objects.
+#[test]
+fn theme_picker_reads_a_blend_whole() {
+    let mut s = session();
+    let circle = |s: &mut Session, x: f64, fill: &str| {
+        let id = NodeId(run(s, "shape.ellipse", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+        run(s, "paint.setFill", json!({"ids": [id.0], "color": fill}));
+        run(s, "paint.setStroke", json!({"ids": [id.0], "none": true}));
+        id
+    };
+    // The end objects are centered on x 20 and 260; the 3 steps between them on x 80, 140 and 200.
+    let (red, blue) = (circle(&mut s, 10.0, "#ff0000"), circle(&mut s, 250.0, "#0000ff"));
+    run(&mut s, "select.set", json!({"ids": [red.0, blue.0]}));
+    let blend = NodeId(run(&mut s, "object.blend.make", json!({"steps": 3}))["id"].as_u64().unwrap());
+    let middle = json!({"picks": [{"rect": [135, 15, 145, 25]}]});
+    let mut got = pick_theme(&mut s, middle.clone());
+    got.sort();
+    assert_eq!(got, ["rgb 0 0 255", "rgb 255 0 0"], "the middle step gives both end colors");
+    // A clipping path over the middle step alone.
+    let clip = filled(&mut s, [120.0, 5.0, 40.0, 30.0], "#00ff00");
+    run(&mut s, "select.set", json!({"ids": [blend.0, clip.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    let mut got = pick_theme(&mut s, middle);
+    got.sort();
+    assert_eq!(got, ["rgb 0 0 255", "rgb 255 0 0"], "the clip group around the blend leaves the end objects in");
 }
 
 /// In isolation mode a click and a marquee read only the isolated art.

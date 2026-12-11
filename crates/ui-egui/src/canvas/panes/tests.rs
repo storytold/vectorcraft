@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 
 use craft::behavior::CanvasView;
 use craft::ui::primitives::textures::{CachedTexture, TextureState};
+use craft_geom::{Point, Rect};
 use egui::{Color32, Pos2, Shape, pos2, vec2};
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::{Point, Rect};
 
 use super::*;
 use crate::menus::{Node, enabled};

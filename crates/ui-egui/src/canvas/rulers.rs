@@ -5,10 +5,10 @@ use craft::behavior::{Axis, EditEvent, GesturePhase, Mixed, RulerUnits, TickLabe
 use craft::ui::canvas::{CanvasRulers, GuideDrag, RulerText, Rulers, RulersOutput};
 use craft::ui::contract::Bind;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use super::BodyKind;
@@ -54,6 +54,11 @@ pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
 /// The document unit a ruler menu row stands for. Searched from the end so Feet, not Feet-Inches, answers Feet.
 fn unit_of(kind: UnitKind) -> Option<Unit> {
     Unit::ALL.iter().rev().copied().find(|unit| unit_kind(*unit) == kind)
+}
+
+/// Length fields use [`Unit::decimals`] for document units and the framework's maximum for other values of `kind`.
+pub(crate) fn length_decimals(kind: UnitKind) -> usize {
+    Unit::EAST_ASIAN.iter().rev().copied().find(|unit| unit_kind(*unit) == kind).map_or(*kind.decimals().end(), Unit::decimals)
 }
 
 /// The units the rulers' menu lists.

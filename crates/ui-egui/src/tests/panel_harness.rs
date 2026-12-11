@@ -126,6 +126,12 @@ impl Panel {
         self.aim(name, target)
     }
 
+    /// Moves the pointer over `name` without pressing a button.
+    pub(crate) fn hover(&mut self, name: &str) {
+        let at = self.find_aimed(name).center();
+        self.frame_with(vec![Event::PointerMoved(at)]);
+    }
+
     /// Clicks the control named `name`.
     pub(crate) fn click(&mut self, name: &str) {
         let target = self.find_aimed(name);
@@ -211,6 +217,23 @@ impl Panel {
         self.after();
     }
 
+    /// Presses at `pos` in the next frame without a preceding hover frame and keeps the button down until [`Panel::release`].
+    pub(crate) fn press_at_next_frame(&mut self, pos: Pos2) {
+        self.frame_with(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+    }
+
+    /// Clicks at `pos` with a primary press and release in the next frame, without a preceding hover frame.
+    pub(crate) fn click_at_next_frame(&mut self, pos: Pos2) {
+        self.frame_with(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+    }
+
     /// Presses on the control named `name` and keeps the button down until [`Panel::release`].
     pub(crate) fn press(&mut self, name: &str) {
         let target = self.find_aimed(name);
@@ -272,6 +295,45 @@ impl Panel {
     /// A key press and release.
     pub(crate) fn key(&mut self, key: Key, mods: Modifiers) {
         self.fixture.key(key, mods);
+        self.after();
+    }
+
+    /// A screen reader's action `kind` on the control of `role` named `name`.
+    pub(crate) fn access_role(&mut self, name: &str, role: Role, kind: craft::ui::testing::focus::AccessActionKind) {
+        self.frame();
+        let target = self.look_role(name, role);
+        self.take_input();
+        self.fixture.access(kind, &target);
+        self.after();
+    }
+
+    /// A screen reader's `ScrollIntoView` on the control named `name`: the scroll areas that hold it scroll it into view.
+    pub(crate) fn reveal(&mut self, name: &str) {
+        self.frame();
+        let target = self.look(name);
+        self.take_input();
+        self.fixture.access(craft::ui::testing::focus::AccessActionKind::ScrollIntoView, &target);
+        self.after();
+    }
+
+    /// Whether the control named `name` offers a screen reader its context menu (AccessKit `ShowContextMenu`).
+    pub(crate) fn offers_context_menu(&mut self, name: &str) -> bool {
+        let target = self.find(name);
+        let id = egui::accesskit::NodeId(target.node.raw());
+        let tree = self.fixture.tree();
+        tree.update().nodes.iter().any(|(node, n)| *node == id && n.supports_action(egui::accesskit::Action::ShowContextMenu))
+    }
+
+    /// A screen reader's `ShowContextMenu` on the control named `name`.
+    pub(crate) fn show_context_menu(&mut self, name: &str) {
+        let target = self.find(name);
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::ShowContextMenu,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: egui::accesskit::NodeId(target.node.raw()),
+            data: None,
+        };
+        self.frame_with(vec![Event::AccessKitActionRequest(request)]);
         self.after();
     }
 
@@ -353,6 +415,11 @@ impl Panel {
         self.fixture.advance(seconds);
     }
 
+    /// How many nodes the latest frame shows named `name`.
+    pub(crate) fn count_named(&self, name: &str) -> usize {
+        self.names().iter().filter(|n| *n == name).count()
+    }
+
     /// Whether the latest frame shows a control named `name`.
     pub(crate) fn shows(&self, name: &str) -> bool {
         self.fixture.by_label(name).is_some()
@@ -377,9 +444,29 @@ impl Panel {
         seen.is_some_and(|r| r.width() >= 0.0 && r.height() >= 0.0)
     }
 
+    /// The named control the latest frame lays out lowest, where its name finds that control: the control a reader
+    /// reaches last.
+    pub(crate) fn lowest(&self) -> Option<String> {
+        let mut names = self.names();
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .filter_map(|name| self.fixture.by_label(&name).map(|t| (name, t.rect.bottom())))
+            .filter(|(_, bottom)| bottom.is_finite())
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(name, _)| name)
+    }
+
     /// Whether the control named `name` takes input.
     pub(crate) fn enabled(&self, name: &str) -> bool {
         !self.fixture.tree().is_disabled_key(self.look(name).node)
+    }
+
+    /// Whether the control of `role` named `name` takes input, where nodes of other roles share the name (a field's
+    /// caption).
+    pub(crate) fn enabled_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
+        !self.fixture.tree().is_disabled_key(self.look_role(name, role).node)
     }
 
     /// Where the control named `name` is.
@@ -412,9 +499,36 @@ impl Panel {
         self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
     }
 
+    /// The clip rects the latest frame painted `text` under, one for each whole run.
+    pub(crate) fn painted_clips(&self, text: &str) -> Vec<Rect> {
+        self.fixture.texts().iter().filter(|t| t.text == text).map(|t| t.clip).collect()
+    }
+
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
     pub(crate) fn rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Rect {
         self.look_role(name, role).rect
+    }
+
+    /// The bounds the platform tree gives the control of `role` named `name` in the latest frame, cut by every clip above
+    /// it, or `None` when the tree has no bounds for it.
+    pub(crate) fn seen_rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<Rect> {
+        self.fixture.platform_tree().bounds_of(self.look_role(name, role).node)
+    }
+
+    /// The pointer-only part of a named control of `role`, such as a side label's filled reset dot.
+    pub(crate) fn part_rect_role(&self, name: &str, role: Role, part: impl Into<PartRef>) -> Option<Rect> {
+        part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
+    }
+
+    /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
+    pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
+        let tree = self.fixture.tree();
+        self.fixture
+            .by_role(role)
+            .into_iter()
+            .find(|target| tree.value_of(target.node) == Some(value))
+            .unwrap_or_else(|| panic!("no {role:?} with value {value:?}"))
+            .rect
     }
 
     /// The value text of the control named `name`.
@@ -426,6 +540,11 @@ impl Panel {
     /// beside its number box).
     pub(crate) fn value_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<String> {
         self.fixture.tree().value_of(self.look_role(name, role).node).map(str::to_owned)
+    }
+
+    /// The numeric value, range and step that the control of `role` named `name` reports to screen readers.
+    pub(crate) fn numeric_role(&self, name: &str, role: Role) -> Option<craft::ui::contract::Numeric> {
+        self.fixture.tree().numeric_of(self.look_role(name, role).node)
     }
 
     /// Whether a label named `name` has exactly `value`, where a field's static label may share its name and role.
@@ -464,6 +583,12 @@ impl Panel {
         self.fixture.tree().toggled_of(self.look(name).node)
     }
 
+    /// The selected state of the control of `role` named `name`, where nodes of other roles share the name (a list
+    /// option beside its tooltip).
+    pub(crate) fn selected_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<bool> {
+        self.fixture.tree().selected_of(self.look_role(name, role).node)
+    }
+
     /// The kind of popup the control named `name` reports that it opens.
     pub(crate) fn popup_kind(&self, name: &str) -> Option<craft::ui::contract::PopupKind> {
         self.fixture.tree().has_popup_of(self.look(name).node)
@@ -472,6 +597,16 @@ impl Panel {
     /// Whether the control named `name` has the focus.
     pub(crate) fn focused(&self, name: &str) -> bool {
         self.fixture.tree().focused_key() == self.look(name).node
+    }
+
+    /// Whether the control of `role` named `name` has the focus, where nodes of other roles share the name.
+    pub(crate) fn focused_role(&self, name: &str, role: Role) -> bool {
+        self.fixture.tree().focused_key() == self.look_role(name, role).node
+    }
+
+    /// Whether the row or item named `name` reports itself selected.
+    pub(crate) fn selected(&self, name: &str) -> bool {
+        self.fixture.tree().selected_of(self.look(name).node).unwrap_or(false)
     }
 
     /// Whether the zero-based control of `role` has focus, including rows with identical names.

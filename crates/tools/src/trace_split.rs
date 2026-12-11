@@ -2,9 +2,9 @@
 //! (in the image's own pixels) and the tracing result on its right. Drawing and hit testing share
 //! the document-space geometry here; a drag previews `imageTrace.setView` and commits it as one
 //! undo step.
+use craft_geom::{Affine, Point};
 use serde_json::json;
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection, TraceView};
-use vectorcraft_geom::{Affine, Point};
 
 use crate::{Action, Cursor, Mods, ToolContext};
 
@@ -227,7 +227,7 @@ mod tests {
             assert!(SplitDrag::hit(&c, Point::new(60.0 + 6.0 / zoom, 40.0), Mods::default()).is_none(), "zoom {zoom}");
             assert!(SplitDrag::hit(&c, on, Mods { alt: true, ..Default::default() }).is_none());
             let mut drag = SplitDrag::hit(&c, on, Mods::default()).unwrap();
-            assert!(drag.drag(&c, on + vectorcraft_geom::Vec2::new(1.0 / zoom, 0.0)).is_empty(), "under the drag threshold");
+            assert!(drag.drag(&c, on + craft_geom::Vec2::new(1.0 / zoom, 0.0)).is_empty(), "under the drag threshold");
             assert!(drag.drag(&c, Point::new(f64::NAN, 0.0)).is_empty());
             let out = drag.drag(&c, Point::new(85.0, 300.0));
             assert!(

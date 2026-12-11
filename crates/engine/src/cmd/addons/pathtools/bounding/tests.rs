@@ -3,9 +3,9 @@
 //! shapes of no size, clip groups and clipping sublayers, paths of compound paths, huge curves and
 //! small loops, and the errors that leave the document as it was.
 
+use craft_geom::{CubicBez, Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeId, NodeKind};
-use vectorcraft_geom::{CubicBez, Point, Rect, Vec2, shapes};
 
 use super::{CIRCLE, COMPACT_AT, Gathered, RECTANGLE, Splits};
 use crate::Session;
@@ -235,7 +235,7 @@ fn the_circle_holds_huge_curves() {
         let mut farthest: f64 = 0.0;
         for seg in path.segments() {
             for i in 0..=4000 {
-                let p = vectorcraft_geom::ParamCurve::eval(&seg, f64::from(i) / 4000.0);
+                let p = craft_geom::ParamCurve::eval(&seg, f64::from(i) / 4000.0);
                 farthest = farthest.max(p.distance(center));
             }
         }
@@ -361,14 +361,14 @@ fn a_curve_past_the_halvings_counts_by_its_hull_inside_its_bounding_box() {
     // With nothing left, `curve_points` takes no halving, so `none` stays as it is.
     let mut none = Splits { any: 0, early: 0 };
     let c = CubicBez::new((0.0, 0.0), (20.0, 400.0), (380.0, 500.0), (400.0, 0.0));
-    let b = vectorcraft_geom::kurbo::ParamCurveExtrema::bounding_box(&c);
+    let b = craft_geom::kurbo::ParamCurveExtrema::bounding_box(&c);
     let mut out = vec![];
     super::curve_points(c, 0, &mut out, &mut none);
     assert!(out.len() >= 4 && out.iter().all(|p| b.inflate(1e-9, 1e-9).contains(*p)), "{out:?} in {b:?}");
     assert!(out.iter().any(|p| (p.y - b.y1).abs() < 1e-9), "the curve's lowest point is reached: {out:?}");
     let (center, r) = shapes::enclosing_circle(&out).unwrap();
     for i in 0..=1000 {
-        let p = vectorcraft_geom::ParamCurve::eval(&c, f64::from(i) / 1000.0);
+        let p = craft_geom::ParamCurve::eval(&c, f64::from(i) / 1000.0);
         assert!(p.distance(center) <= r + 1e-9, "{p:?} outside");
     }
     // The handle at x = 4,000,000 stays out: the curve reaches x = 16,000,000 / 9.
@@ -514,7 +514,7 @@ fn a_large_circle_near_the_canvas_edge_gets_a_close_circle() {
     let mut farthest: f64 = 0.0;
     for seg in node(&s, e).path_data().unwrap().to_bezpath().segments() {
         for i in 0..=4000 {
-            farthest = farthest.max(vectorcraft_geom::ParamCurve::eval(&seg, f64::from(i) / 4000.0).distance(center));
+            farthest = farthest.max(craft_geom::ParamCurve::eval(&seg, f64::from(i) / 4000.0).distance(center));
         }
     }
     assert!(w / 2.0 >= farthest && w / 2.0 < farthest + 0.05, "radius {} for curves reaching {farthest}", w / 2.0);

@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Color Profile…",
             [],
             None,
-            "{path: .icc/.icm file of at most 32 MB} register an ICC profile (native only). The desktop app and vectorcraft-cli keep a copy of the file in the `Color Profiles` folder next to the preferences and register it again at every start (not with VECTORCRAFT_NO_PREFS, or in a confined `mcp --automation-*-root` server: there it lasts until the process ends) → {name, kind, remembered: whether a copy was kept}",
+            "{path: .icc/.icm file of at most 32 MB} register an ICC profile (native only). When a file replaces a working profile, its color space must match that working space. The desktop app and vectorcraft-cli keep a copy of the file in the `Color Profiles` folder next to the preferences and register it again at every start (not with VECTORCRAFT_NO_PREFS, or in a confined `mcp --automation-*-root` server: there it lasts until the process ends) → {name, kind, remembered: whether a copy was kept}",
             always,
             load_profile
         ),
@@ -285,13 +285,14 @@ fn load_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let path = text_param(p, "path", C)?.ok_or_else(|| bad(C, "missing `path`"))?;
     crate::file_access::check_read(path).map_err(EngineError::Other)?;
     let bytes = crate::store::read_capped(std::path::Path::new(path), crate::store::MAX_PROFILE_FILE).map_err(|e| bad(C, format!("{path}: {e}")))?;
-    let info = cms::register_icc(&bytes, None).map_err(|e| bad(C, e.to_string()))?;
+    let working = cms::working_settings();
+    let info = cms::register_icc_for_working_spaces(&bytes, &working).map_err(|e| bad(C, e.to_string()))?;
     // The bytes are kept, not the path: the file may move or go away.
     let remembered = s.store_profile(&info.name, &bytes);
     // A new file of a working space or of an assigned profile in use: the active settings still
     // hold the old one. A profile the front document is assigned, loaded after it was removed, is
     // in use again.
-    let (working, active) = (cms::working_settings(), cms::active_settings());
+    let active = cms::active_settings();
     let (rgb, cmyk) = s.active().map(|d| doc_profiles(&d.doc)).unwrap_or_default();
     let front = [rgb, cmyk].iter().any(|n| n.as_deref() == Some(info.name.as_str()));
     if front || [&working.rgb, &working.cmyk, &active.rgb, &active.cmyk].contains(&&info.name) {
@@ -1519,6 +1520,13 @@ fn store_view(s: &mut Session, v: proof::ProofView) {
         proof::set_view(v);
         touch_all(s);
     }
+}
+
+/// Turn Overprint Preview on, as `view.overprintPreview` with `on` true does.
+pub(crate) fn turn_on_overprint_preview(s: &mut Session) {
+    let mut v = proof::view();
+    v.overprint = true;
+    store_view(s, v);
 }
 
 fn toggle_view(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut proof::ProofView, Option<bool>)) -> Result<Value> {

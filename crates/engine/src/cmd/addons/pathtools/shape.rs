@@ -3,10 +3,10 @@
 //! shape is an ordinary path whose numbers sit in one entry of its object data
 //! (`vectorcraft_tools::addons::parametric_shape`), which SVG export leaves out.
 
+use craft_geom::{Affine, FillRule, PathData, Point};
+use craft_pathops::addons::pathtools::shapes::{ParametricShape, ShapeKind, recognise};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind, Scaling};
-use vectorcraft_geom::{Affine, FillRule, PathData, Point};
-use vectorcraft_pathops::addons::pathtools::shapes::{ParametricShape, ShapeKind, recognise};
 use vectorcraft_render::effects;
 use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read, stored, to_json};
 

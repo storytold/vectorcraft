@@ -4,6 +4,8 @@
 //! resolves, for each area text object, the outlines of the wrap objects above it into
 //! `TextObject::wrap` (text space); the layout engine subtracts them from each line's span.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId, NodeKind, TextWrap};
 
@@ -17,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Text Wrap"],
             None,
-            "{offset?: pt (6), invert?: bool, ids?} area type below the selected objects (same layer) wraps around them; offset -1000 to 1000 (a negative one lets the text that far into them); an offset outside that range or not a number, or an invert that is not true or false, is an error → {ids}",
+            "{offset?: pt (6), invert?: bool, ids?} area type below the selected objects (same layer) wraps around them; a selected type object with another selected object above it in its layer is the text to wrap, not a wrap object, and loses a wrap it had; offset -1000 to 1000 (a negative one lets the text that far into them); an offset outside that range or not a number, or an invert that is not true or false, is an error → {ids (the wrap objects), warning? (no area type lies below any of them)}",
             has_selection,
             make
         ),
@@ -27,12 +29,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Text Wrap Options…",
             ["Object", "Text Wrap"],
             None,
-            "{offset?: pt, invert?: bool, ids?} set the options of the selected wrap objects (offset -1000 to 1000; a negative one lets text into the objects); an offset outside that range or not a number, or an invert that is not true or false, is an error; no options (or null ones) → the current {offset, invert}",
+            "{offset?: pt, invert?: bool, ids?} set the options of the selected wrap objects, leaving out the type selected below them as Make does (offset -1000 to 1000; a negative one lets text into the objects); an offset outside that range or not a number, or an invert that is not true or false, is an error; no options (or null ones) → the current {offset, invert}",
             has_selection,
             options
         ),
     ]
 }
+
+/// The warning Make gives when no area type lies below any of its wrap objects in their layer.
+pub const NO_AREA_TYPE_BELOW: &str = "Text Wrap: no area type lies below these objects in their layer, so no text wraps around them. Move the objects above the area type with Object › Arrange › Bring to Front. Point type does not wrap.";
 
 /// The Offset a wrap object takes, in points.
 pub const TEXT_WRAP_OFFSET_RANGE: std::ops::RangeInclusive<f64> = -1000.0..=1000.0;
@@ -51,20 +56,70 @@ fn wrap_param(p: &Value, base: TextWrap, cmd: &str) -> Result<TextWrap> {
     Ok(TextWrap { offset, invert: switch_or(p, "invert", base.invert, cmd)? })
 }
 
+/// The type objects of `ids` that lie below another of `ids` in their layer: the text Make wraps
+/// when the wrap objects and the type are selected together. Make leaves them out of the wrap
+/// objects, and takes the wrap off any of them that has one.
+fn type_to_wrap(d: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
+    let wanted: HashSet<NodeId> = ids.iter().copied().collect();
+    // One pass in paint order: each selected type object with its layer and place, and the place of
+    // the topmost selected object other than a layer in each layer.
+    let mut texts = vec![];
+    let mut top: HashMap<usize, usize> = HashMap::new();
+    let mut at = 0usize;
+    for (layer, l) in d.layers.iter().enumerate() {
+        l.walk(&mut |n| {
+            if wanted.contains(&n.id) {
+                match n.kind {
+                    NodeKind::Layer { .. } => {}
+                    NodeKind::Text(_) => {
+                        texts.push((n.id, layer, at));
+                        top.insert(layer, at);
+                    }
+                    _ => {
+                        top.insert(layer, at);
+                    }
+                }
+            }
+            at += 1;
+        });
+    }
+    texts.into_iter().filter(|(_, layer, at)| top.get(layer).is_some_and(|t| t > at)).map(|(id, _, _)| id).collect()
+}
+
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_or_selection(s, p, "object.textWrap.make")?;
     let w = wrap_param(p, TextWrap::default(), "object.textWrap.make")?;
-    s.edit("Make Text Wrap", |d, _| {
-        for id in &ids {
-            let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
-            if matches!(n.kind, NodeKind::Layer { .. }) {
+    let (objects, text, changed) = {
+        let d = &s.doc()?.doc;
+        let text = type_to_wrap(d, &ids);
+        let objects: Vec<NodeId> = ids.iter().copied().filter(|i| !text.contains(i)).collect();
+        for id in &objects {
+            if d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. })) {
                 return Err(EngineError::Other("layers can't be wrap objects".into()));
             }
-            n.extras_mut().wrap = Some(w);
         }
-        Ok(())
-    })?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
+        let changed = objects.iter().any(|i| d.node(*i).is_some_and(|n| n.extras().wrap != Some(w)))
+            || text.iter().any(|i| d.node(*i).is_some_and(|n| n.extras().wrap.is_some()));
+        (objects, text, changed)
+    };
+    if changed {
+        s.edit("Make Text Wrap", |d, _| {
+            for id in &objects {
+                d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = Some(w);
+            }
+            for id in &text {
+                d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = None;
+            }
+            Ok(())
+        })?;
+    }
+    let mut out = json!({ "ids": objects.iter().map(|i| i.0).collect::<Vec<_>>() });
+    let mut wraps = false;
+    vectorcraft_doc::text::wrap_source_objects(&s.doc()?.doc, |_, sources| wraps |= sources.iter().any(|n| objects.contains(&n.id)));
+    if !wraps {
+        out["warning"] = json!(NO_AREA_TYPE_BELOW);
+    }
+    Ok(out)
 }
 
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
@@ -91,14 +146,25 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn options(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_or_selection(s, p, "object.textWrap.options")?;
-    let current = {
+    // The type selected below the wrap objects is the text they wrap, as in Make.
+    let (ids, current) = {
         let d = &s.doc()?.doc;
-        ids.iter().find_map(|i| d.node(*i).and_then(|n| n.extras().wrap)).unwrap_or_default()
+        let text = type_to_wrap(d, &ids);
+        let ids: Vec<NodeId> = ids.into_iter().filter(|i| !text.contains(i)).collect();
+        let current = ids.iter().find_map(|i| d.node(*i).and_then(|n| n.extras().wrap)).unwrap_or_default();
+        (ids, current)
     };
     if ["offset", "invert"].iter().all(|k| p.get(k).is_none_or(Value::is_null)) {
         return Ok(json!({ "offset": current.offset, "invert": current.invert }));
     }
     let w = wrap_param(p, current, "object.textWrap.options")?;
+    let changed = {
+        let d = &s.doc()?.doc;
+        ids.iter().any(|i| d.node(*i).is_some_and(|n| !matches!(n.kind, NodeKind::Layer { .. }) && n.extras().wrap != Some(w)))
+    };
+    if !changed {
+        return Ok(json!({ "offset": w.offset, "invert": w.invert }));
+    }
     s.edit("Text Wrap Options", |d, _| {
         for id in &ids {
             if let Some(n) = d.node_mut(*id)
@@ -285,6 +351,95 @@ mod tests {
         let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         d.node_mut(NodeId(id)).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 5000.0, invert: false });
         assert_eq!(s.execute("object.textWrap.options", &json!({"invert": true})).unwrap(), json!({"offset": 5000.0, "invert": true}));
+    }
+
+    fn wrap_of(s: &Session, id: u64) -> Option<vectorcraft_doc::TextWrap> {
+        s.doc().unwrap().doc.node(NodeId(id)).unwrap().extras().wrap
+    }
+
+    fn area_type(s: &mut Session) -> u64 {
+        s.execute("text.create", &json!({"x": 0, "y": 0, "text": "word ".repeat(300), "size": 12, "area": {"width": 400, "height": 400}}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn ellipse(s: &mut Session) -> u64 {
+        s.execute("shape.ellipse", &json!({"x": 150, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    /// Make with the wrap object and the area type below it selected together wraps the type: the
+    /// type is the text to wrap, not another wrap object (#3211).
+    #[test]
+    fn make_with_the_area_type_selected_wraps_it() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = area_type(&mut s);
+        let plain = lines(&s, t);
+        let c = ellipse(&mut s);
+        s.execute("select.set", &json!({"ids": [c, t]})).unwrap();
+        let r = s.execute("object.textWrap.make", &json!({})).unwrap();
+        assert_eq!(r, json!({"ids": [c]}), "{r}");
+        assert!(wrap_of(&s, c).is_some());
+        assert!(wrap_of(&s, t).is_none(), "the area type became a wrap object");
+        assert_ne!(lines(&s, t), plain, "the area type did not wrap");
+        // Make again with the same options changes nothing and records no undo step.
+        let steps = s.doc().unwrap().history.undo.len();
+        assert_eq!(s.execute("object.textWrap.make", &json!({})).unwrap(), json!({"ids": [c]}));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+        // Text Wrap Options with both still selected sets the wrap object's options only, and the
+        // type keeps wrapping; the same options again record no undo step.
+        let wrapped = lines(&s, t);
+        assert_eq!(s.execute("object.textWrap.options", &json!({"offset": 30})).unwrap()["offset"], json!(30.0));
+        assert_eq!(wrap_of(&s, c).map(|w| w.offset), Some(30.0));
+        assert!(wrap_of(&s, t).is_none(), "Options made the area type a wrap object");
+        assert_ne!(lines(&s, t), wrapped, "the type did not follow the new offset");
+        assert_ne!(lines(&s, t), plain);
+        let steps = s.doc().unwrap().history.undo.len();
+        s.execute("object.textWrap.options", &json!({"offset": 30})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+        s.execute("edit.undo", &json!({})).unwrap();
+        // One undo takes the wrap off again.
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(wrap_of(&s, c).is_none());
+        assert_eq!(lines(&s, t), plain);
+    }
+
+    /// Make with the object below the area type warns that no text wraps. After Bring to Front,
+    /// Make with both selected wraps the type, and the type that the first Make made a wrap object
+    /// is the text to wrap again (#3211).
+    #[test]
+    fn make_warns_when_the_object_is_below_the_type_and_wraps_after_bring_to_front() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let c = ellipse(&mut s);
+        let t = area_type(&mut s);
+        let plain = lines(&s, t);
+        s.execute("select.set", &json!({"ids": [c, t]})).unwrap();
+        let r = s.execute("object.textWrap.make", &json!({})).unwrap();
+        assert_eq!(r["warning"], json!(super::NO_AREA_TYPE_BELOW), "{r}");
+        assert_eq!(lines(&s, t), plain);
+        s.execute("select.set", &json!({"ids": [c]})).unwrap();
+        s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [c, t]})).unwrap();
+        let r = s.execute("object.textWrap.make", &json!({})).unwrap();
+        assert!(r.get("warning").is_none(), "{r}");
+        assert!(wrap_of(&s, t).is_none(), "the area type is still a wrap object");
+        assert_ne!(lines(&s, t), plain, "the area type did not wrap");
+    }
+
+    /// Point type below a wrap object does not wrap, so Make warns.
+    #[test]
+    fn make_warns_over_point_type() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let p = s.execute("text.create", &json!({"x": 0, "y": 100, "text": "point type", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 80, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [r, p]})).unwrap();
+        let out = s.execute("object.textWrap.make", &json!({})).unwrap();
+        assert_eq!(out["warning"], json!(super::NO_AREA_TYPE_BELOW), "{out}");
+        assert!(wrap_of(&s, r).is_some());
+        assert!(wrap_of(&s, p).is_none(), "the point type became a wrap object");
     }
 
     #[test]

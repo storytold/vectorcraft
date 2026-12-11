@@ -308,6 +308,29 @@ pub(super) fn path_mut(d: &mut Document, id: NodeId) -> Result<&mut PathData> {
     }
 }
 
+/// Run `f` on the anchors the anchor tools edit on `id` ([`Node::anchor_path`]): a path's, as
+/// [`path_mut`] gives them, or type on a path's path in document space. The type keeps the edited
+/// path and lays out again; an edit that leaves a subpath with fewer than two anchors, or a path
+/// that is not finite or reaches past the canvas, is an error and changes nothing.
+pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: impl FnOnce(&mut PathData) -> Result<R>) -> Result<R> {
+    if !matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        return f(path_mut(d, id)?);
+    }
+    let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+    let mut path = n.anchor_path().map(std::borrow::Cow::into_owned).ok_or_else(|| EngineError::Other(format!("object {id} is not a path")))?;
+    let r = f(&mut path)?;
+    let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
+    if path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2) || !within {
+        return Err(EngineError::Other(format!("type on a path keeps at least two anchors on its path, within the canvas (object {id})")));
+    }
+    let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::NoNode(id)) };
+    if !t.set_type_path(&path) {
+        return Err(EngineError::Other(format!("the path of object {id} would not be finite")));
+    }
+    crate::cmd::typecmd::refresh_bounds(t);
+    Ok(r)
+}
+
 pub(super) fn path_of(d: &Document, id: NodeId) -> Result<(PathData, FillRule)> {
     match d.node(id).map(|n| &n.kind) {
         Some(NodeKind::Path { path, rule, .. }) => Ok((path.clone(), *rule)),

@@ -437,9 +437,8 @@ fn per_fill_offset_path_renders() {
     let id = rect(&mut s, 100.0);
     run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
-    let render = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default())
-    };
+    let render =
+        |s: &Session| vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
     assert_eq!(render(&s).pixel(90, 150)[3], 0);
     run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 20}, "item": 0}));
     assert_eq!(node(&s, id).appearance.items[0].effects().len(), 1);
@@ -454,9 +453,8 @@ fn text_fill_items_composite_with_their_opacity() {
     run(&mut s, "select.set", json!({"ids": [t.0]}));
     run(&mut s, "appearance.addFill", json!({}));
     run(&mut s, "appearance.setItem", json!({"index": 0, "color": "#ff0000"}));
-    let render = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default())
-    };
+    let render =
+        |s: &Session| vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
     let opaque = render(&s);
     // A pixel the red fill covers fully (over the black character fill).
     let (x, y) = (0..400u32).flat_map(|y| (0..400u32).map(move |x| (x, y))).find(|&(x, y)| opaque.pixel(x, y) == [255, 0, 0, 255]).expect("red text");
@@ -886,6 +884,44 @@ fn apply_reports_the_index_in_the_object_whose_row_it_names() {
     let r = run(&mut s, "effect.apply", json!({"effect": "distort.twist", "item": 0}));
     assert_eq!(node(&s, c).appearance.items[0].effects().len(), 3);
     assert_eq!((r["item"].clone(), r["index"].clone()), (json!(0), json!(1)), "a's row 0 holds two effects");
+}
+
+#[test]
+fn aligned_effect_move_uses_the_shared_fill_or_stroke_in_each_target() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    for (id, item) in [(a, 1), (b, 2)] {
+        for effect in ["distort.twist", "distort.roughen"] {
+            run(&mut s, "effect.apply", json!({"ids": [id.0], "item": item, "effect": effect}));
+        }
+    }
+    run(&mut s, "select.set", json!({"ids": [b.0, a.0]}));
+    let appearances = |s: &Session| [a, b].map(|id| node(s, id).appearance.clone());
+    let before = appearances(&s);
+    for (params, reply_item) in [(json!({"from": 1, "to": 0, "aligned": true}), 2), (json!({"from": 1, "to": 0, "toItem": 1, "aligned": true}), 1)] {
+        run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+        let moved = run(&mut s, "effect.move", params);
+        assert_eq!(moved["item"], json!(reply_item), "the reply addresses the destination's anchor");
+        assert_eq!(moved["index"], json!(0));
+        for (appearance, item) in appearances(&s).iter().zip([1, 2]) {
+            let ids: Vec<_> = appearance.effects_at(Some(item)).unwrap().iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, ["distort.roughen", "distort.twist"]);
+            assert!(appearance.effects_at(Some(0)).unwrap().is_empty());
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(appearances(&s), before);
+    }
+
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    for destination in [0, 2] {
+        assert!(s.execute("effect.move", &json!({"from": 1, "to": 0, "toItem":destination, "aligned":true})).is_err());
+        assert_eq!(appearances(&s), before, "a different or invalid destination must not change either list");
+    }
+
+    run(&mut s, "effect.apply", json!({"ids": [a.0], "item": 1, "effect": "stylize.feather"}));
+    let before = appearances(&s);
+    assert!(s.execute("effect.move", &json!({"ids": [b.0, a.0], "fromItem": 2, "from": 1, "to": 0, "aligned": true})).is_err());
+    assert_eq!(appearances(&s), before, "no effect moves if a target lacks the shared row");
 }
 
 /// `effect.move`'s reply names where the effect landed in the object whose row the active item is
