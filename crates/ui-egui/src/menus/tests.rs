@@ -2046,6 +2046,26 @@ fn selection_tools_toggle_propagates_a_failed_valid_choice() {
     assert_eq!(failures, vec![Err(failure.to_string()), Err(failure.to_string())], "both failed valid choices must reach the command caller");
 }
 
+#[test]
+fn join_menu_follows_the_paths_the_action_can_join() {
+    let mut app = app_with_a_rectangle();
+    let context_has_join = |app: &VectorcraftApp| context_entries(app).iter().any(|entry| entry.command.as_deref() == Some("path.join"));
+    assert!(!enabled(&app, "path.join"), "Object › Path dims Join for a closed shape");
+    assert!(!context_has_join(&app), "the canvas menu omits Join for a closed shape");
+    let rectangle = app.session.active().unwrap().selection.objects[0];
+    let line = app.run("path.create", json!({"d": "M100 20 L160 45 L120 90"})).unwrap();
+    assert!(enabled(&app, "path.join"));
+    assert!(context_has_join(&app));
+
+    app.run("select.set", json!({"ids": [rectangle.0, line["id"]]})).unwrap();
+    app.run("object.compoundPath.make", json!({})).unwrap();
+    assert!(enabled(&app, "path.join"), "the compound has an open member path");
+    assert!(context_has_join(&app), "the canvas also offers Join on the compound");
+    invoke(&mut app, "path.join", json!({}));
+    assert!(!enabled(&app, "path.join"), "the open member path is now closed");
+    assert!(!context_has_join(&app));
+}
+
 /// #8363: while Trim View is on, View › Guides › Show/Hide Guides and View › Show/Hide Grid are
 /// greyed out (in the menu bar, on their keys and in the canvas context menu, where they stay
 /// listed), refuse to run and leave the choices they keep alone; turning it off brings them back.

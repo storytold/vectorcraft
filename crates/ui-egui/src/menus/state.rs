@@ -300,6 +300,9 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
     if let Some(b) = crate::panels::align::button(id) {
         return crate::panels::align::why_off(app, &b);
     }
+    if id == "path.join" {
+        return vectorcraft_engine::cmd::can_join_selection(&app.session).err().map(Some);
+    }
     if let Some(c) = vectorcraft_engine::find_command(id) {
         return match (c.enabled)(&app.session) {
             Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
