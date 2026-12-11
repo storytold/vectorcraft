@@ -380,6 +380,70 @@ fn test_move() -> crate::Effect {
     crate::Effect { id: "test.move".into(), params: serde_json::json!({}), visible: true }
 }
 
+#[test]
+fn blend_anchor_clipping_follows_live_regions_and_scoped_layer_preview() {
+    set_clip_region(moved_clip_region);
+    let mut d = Document::new(300.0, 200.0);
+    let layer = d.layers[0].id;
+    let (mut mask, art) = half_clipped(&mut d);
+    mask.appearance.effects.push(test_move());
+    let (group, mask_id, art_id) = (d.alloc_id(), mask.id, art.id);
+    let mut clip = Node::group(group, vec![Arc::new(mask), Arc::new(art)]);
+    clip.set_clips(true);
+    d.insert(Some(layer), 0, clip).unwrap();
+    let plain = Point::new(50.0, 50.0);
+    let moved = Point::new(150.0, 50.0);
+    let allowed = |d: &Document, p, opt| ancestor_clips_contain(d, art_id, p, opt);
+    assert!(allowed(&d, moved, HitOptions::default()));
+    assert!(!allowed(&d, plain, HitOptions::default()));
+    let outline = HitOptions { outline: true, ..Default::default() };
+    assert!(allowed(&d, plain, outline));
+    assert!(!allowed(&d, moved, outline));
+    assert!(ancestor_clips_contain(&d, mask_id, plain, HitOptions::default()), "a clipping path is exempt from its own region");
+    if let NodeKind::Layer { preview, .. } = &mut d.node_mut(layer).unwrap().kind {
+        *preview = false;
+    }
+    assert!(allowed(&d, plain, HitOptions::default()));
+    assert!(!allowed(&d, moved, HitOptions::default()));
+    for opt in [
+        HitOptions { ignore_layer_preview: true, ..Default::default() },
+        HitOptions { scope: Some(group), ..Default::default() },
+        HitOptions { scope: Some(layer), ..Default::default() },
+    ] {
+        assert!(allowed(&d, moved, opt));
+        assert!(!allowed(&d, plain, opt));
+    }
+    d.node_mut(mask_id).unwrap().appearance.effects[0].id = "test.empty".into();
+    let scoped = HitOptions { scope: Some(group), ..Default::default() };
+    assert!(!allowed(&d, moved, scoped));
+    assert!(!allowed(&d, plain, scoped), "an effect returning no region exposes no anchors");
+}
+
+#[test]
+fn blend_clip_boundaries_respect_curves_holes_and_canceled_contours() {
+    let leaf = |path| Arc::new(Node::path(NodeId(0), path, Appearance::default_art()));
+    let outer = leaf(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    let inner = leaf(shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0)));
+    let donut = Node::new(NodeId(0), NodeKind::Compound { children: vec![outer.clone(), inner], rule: FillRule::EvenOdd });
+    let canceled = Node::new(NodeId(0), NodeKind::Compound { children: vec![outer.clone(), outer], rule: FillRule::EvenOdd });
+    let curve = leaf(shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    let mut open = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    open.subpaths[0].closed = false;
+    let open = leaf(open);
+    let degenerate = leaf(PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false)));
+    for outline in [false, true] {
+        let donut = PreparedClip::new(&donut, outline);
+        assert!(donut.contains_inclusive(Point::new(25.0, 50.0)), "a hole edge borders visible fill");
+        assert!(!donut.contains_inclusive(Point::new(25.5, 50.0)), "the nearby hole interior stays hidden");
+        assert!(!PreparedClip::new(&canceled, outline).contains_inclusive(Point::new(100.0, 50.0)), "canceled contours have no visible boundary");
+        assert!(!PreparedClip::new(&degenerate, outline).contains_inclusive(Point::new(50.0, 0.0)), "a line has no clipping area");
+        assert!(PreparedClip::new(&open, outline).contains_inclusive(Point::new(0.0, 50.0)), "fill implicitly closes an open subpath");
+        let curve = PreparedClip::new(&curve, outline);
+        assert!(curve.contains_inclusive(Point::new(50.0, 100.0)), "curved fill boundaries are included");
+        assert!(!curve.contains_inclusive(Point::new(50.0, 100.000001)), "numerical contact does not become picking tolerance");
+    }
+}
+
 /// Clicks inside a clip group whose clipping path has a live effect fall in the region the
 /// registered [`ClipRegion`] gives it. The pointer moving over it evaluates the region once, and
 /// again after the clipping path changes; a clipping path without effects is not evaluated.

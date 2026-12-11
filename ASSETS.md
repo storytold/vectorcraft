@@ -31,7 +31,7 @@ Every non-code asset in this repository (icons, images, fonts, example art, colo
 
 Generated-in-code art is original and has no file to list. This covers the default swatches, brushes, symbols, patterns, graphic styles, image-trace presets and the Learn panel's practice samples (`crates/ui-egui/src/panels/learn/samples.rs`).
 
-The rectangle fixtures in `crates/tools/src/meshblend.rs` and `crates/engine/src/tests/blendopts.rs` are original geometry generated in memory by the tests. Their command inputs are original JSON values constructed in those tests.
+The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crates/doc/src/hit/tests.rs`, `crates/tools/src/meshblend.rs` and `crates/engine/src/tests/blendopts.rs` are original geometry generated in memory by the tests. Their command inputs are original JSON values constructed in those tests.
 
 **Font files are never committed here.** Fonts shared by the Crafting Apps live in [storytold/craft-fonts](https://github.com/storytold/craft-fonts). The small Latin UI/document fonts below predate that rule and stay.
 
