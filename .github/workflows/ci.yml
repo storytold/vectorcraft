@@ -112,29 +112,28 @@ jobs:
       os: '["windows-latest"]'
       # Same craft-fonts commit as `gate` and release.yml.
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
-      # The Windows build compiles every workspace crate (no crates cache): with four compiles at
-      # a time it reached the integration tests after about 90 minutes, on 2026-12-10.
+      # The Windows test build took 166 minutes with two compiles at a time on 2026-12-10.
       timeout-minutes: 240
       # As in `gate`: test binaries without debug info or symbols, and workspace crates without
       # line tables. A panic still names its file and line. These match print.yml, so both restore
       # the same Windows dependency entry.
       dev-strip: true
       dev-debug: "0"
-      # Two compiles at a time: with four, the integration tests of vectorcraft-ui-egui each map
-      # the vectorcraft-engine and vectorcraft-ui-egui rlibs, and rustc failed with "The paging
-      # file is too small for this operation to complete. (os error 1455)". The variable is set
-      # here, after the dependency cache is restored, because rust-cache keys on every CARGO_*
-      # variable and a new key would no longer match print.yml's entry.
-      setup-command: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+      # The script raises the Windows commit limit for the test build. If it fails, Cargo runs
+      # two compiles at a time. This step sets CARGO_BUILD_JOBS after the cache restore because
+      # rust-cache keys on every CARGO_* variable.
+      setup-command: |
+        if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+        fi
       # No wasm32 target: the Linux lint leg checks the wasm build.
       targets: ""
       test-shards: 5
       shard-command: cargo xtask ci shard
       archive-command: cargo xtask ci archive
       shard-archives: true
-      # The doctests only: the lint leg on Linux already compiles and lints the crates without
-      # the bundled fonts.
-      after-archive-command: cargo xtask ci doctests
+      # Doctests run in the Linux gate. On Windows they compile the workspace a second time,
+      # which took 71 minutes on 2026-12-10.
       select-tests: true
       shard-members: |
         vectorcraft-ui-egui
