@@ -505,7 +505,8 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
 
 /// The legacy `.ai` `bytes` run as a PostScript program (VectorCraft's PostScript reader, with the
 /// file's prolog) draws as `doc`, written with options `o` (its first artboard the file's), prints
-/// ([`as_printed`]): the same art in the same places, in the same colours.
+/// ([`as_printed`]): the same art in the same places, in the same colours. Both are drawn in the
+/// color mode the program's page opens in, since a CMYK document draws its colors as inks.
 fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let text = String::from_utf8_lossy(bytes);
     let nums = |key: &str| -> Vec<f64> {
@@ -518,10 +519,11 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let board = doc.artboards[0].rect;
     let there = Rect::new(board.x0 + llx, board.y0 + top - ury, board.x0 + urx, board.y0 + top - lly);
     let scale = 300.0 / (urx - llx).max(ury - lly).max(1.0);
-    let want = vectorcraft_render::Renderer::new().render_region(&as_printed(doc, o), there, scale, true);
+    let mut printed = as_printed(doc, o);
     let drew = match crate::import_with(bytes, false) {
         Ok(page) => {
             assert!(!page.preview, "read as its program");
+            printed.color_mode = page.document.color_mode;
             vectorcraft_render::Renderer::new().render_region(&page.document, Rect::new(0.0, 0.0, urx - llx, ury - lly), scale, true)
         }
         // A page that marks nothing (type alone): blank.
@@ -530,6 +532,7 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
         }
         Err(e) => panic!("the file doesn't run as PostScript: {e}"),
     };
+    let want = vectorcraft_render::Renderer::new().render_region(&printed, there, scale, true);
     assert_eq!((drew.width, drew.height), (want.width, want.height));
     let differ = drew
         .pixels

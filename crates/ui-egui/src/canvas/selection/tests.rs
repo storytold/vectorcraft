@@ -914,8 +914,8 @@ fn anchor_size_scales_anchors_and_handles() {
 }
 
 /// The anchor squares and the handle-end dots `mark_shapes` draws for the marks of `app`'s selection under `look`,
-/// each mark's fill and edge as two shapes, without the halo rings under them (the shapes filled in `look.halo`), on a
-/// canvas of `rect` in a view that shows the document's points unchanged.
+/// each mark's fill and edge as two shapes, on a canvas of `rect` in a view that shows the document's points unchanged.
+/// Each mark must have a larger halo behind it; the returned shapes contain its fill and edge.
 fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Vec<egui::epaint::RectShape>, Vec<egui::epaint::CircleShape>) {
     let anchors = marks(app);
     let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0));
@@ -924,8 +924,46 @@ fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Ve
     for set in mark_sets(&anchors) {
         mark_shapes(&mut shapes, &set, &view, rect, look, None);
     }
-    let squares = shapes.iter().filter_map(|s| if let Shape::Rect(r) = s { Some(r.clone()) } else { None }).filter(|r| r.fill != look.halo).collect();
-    let dots = shapes.iter().filter_map(|s| if let Shape::Circle(c) = s { Some(*c) } else { None }).filter(|c| c.fill != look.halo).collect();
+    let square_edges: Vec<_> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    let dot_edges: Vec<_> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Circle(c) if c.stroke.width > 0.0 => Some((c.center, c.radius)),
+            _ => None,
+        })
+        .collect();
+    for edge in &square_edges {
+        assert!(shapes.iter().any(
+            |s| matches!(s, Shape::Rect(r) if r.fill == look.halo && r.stroke == Stroke::NONE && r.rect != *edge && r.rect.contains_rect(*edge))
+        ));
+    }
+    for (center, radius) in &dot_edges {
+        assert!(
+            shapes.iter().any(
+                |s| matches!(s, Shape::Circle(c) if c.fill == look.halo && c.stroke == Stroke::NONE && c.center == *center && c.radius > *radius)
+            )
+        );
+    }
+    let squares = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r) if square_edges.contains(&r.rect) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    let dots = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Circle(c) if dot_edges.contains(&(c.center, c.radius)) => Some(*c),
+            _ => None,
+        })
+        .collect();
     (squares, dots)
 }
 
@@ -934,13 +972,13 @@ fn squares_and_dots(app: &VectorcraftApp, look: &MarkLook) -> (Vec<egui::epaint:
     squares_and_dots_in(app, look, Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0)))
 }
 
-/// A look with the theme's handle ends 6 and 8 pt across, a 1 pt gray halo, and `reach`.
+/// A look with the theme's handle ends 6 and 8 pt across, a 1 pt white halo, and `reach`.
 fn mark_look(reach: f32) -> MarkLook {
     MarkLook {
         line: Color32::BLACK,
         fill: Color32::WHITE,
         edge: Color32::BLACK,
-        halo: Color32::GRAY,
+        halo: Color32::WHITE,
         halo_width: 1.0,
         anchor: 6.0,
         large: 8.0,
@@ -1860,6 +1898,14 @@ fn a_whole_pixel_move_keeps_the_mesh_only_when_every_square_edge_rounds_by_those
     let mut six = kept_at_one_pixel_per_point();
     six.key.look.anchor = 6.0;
     assert!(six.translate(by, [Point::new(center, 10.0)], &options), "a square whose width changes by its rounding");
+    // Their halo squares are 9 pt across: the 6 pt square, its 1 pt edge and the 1 pt ring on each side. An anchor at
+    // x = 3.0000002 (the `f32` just over 3) moves to 4 in `f32`; the 6 pt squares' edges round one pixel on, but the halo
+    // square's left edge goes from -1.4999998 to -0.5, which round to -1 and -1.
+    let over = f64::from(3.0_f32 + 2.0_f32.powi(-22));
+    let mut six = kept_at_one_pixel_per_point();
+    six.key.look.anchor = 6.0;
+    assert!(!six.translate(by, [Point::new(over, 10.0)], &options), "a halo square whose edge does not round one pixel on");
+    assert_eq!(six.moved, [0.0; 2], "the refused move leaves the mesh where it was");
     // A 7 pt square at x = 253.6493 is 6.9999847 wide in `f32`, and 7 wide two pixels to the left. An edge 3.249995 pt
     // wide covers a square up to 2 × 3.249995 + 0.5 × 1 = 6.99999 pt across, so the moved square is drawn another way.
     let at = Point::new(f64::from(253.649_3_f32), 10.0);

@@ -261,6 +261,14 @@ enum Pending<'s> {
     /// `Window`: `(` and a string literal with the window's type may follow.
     Window(Option<usize>),
     WindowType(Option<usize>),
+    /// `ExternalObject`: a member (`.name`, or a string literal in brackets), or `(`, a string
+    /// literal with the library's name and `)`, may follow.
+    External(Option<usize>),
+    ExternalMember(Option<usize>),
+    ExternalIndex(Option<usize>),
+    ExternalIndexName(Option<usize>, &'s str),
+    ExternalArg(Option<usize>),
+    ExternalLibrary(Option<usize>, &'s str),
     /// `.executeMenuCommand(`: a string literal and `)` may follow, with a trailing comma
     /// between them.
     Menu(Option<usize>),

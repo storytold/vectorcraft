@@ -150,6 +150,13 @@ pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
     options
 }
 
+/// The side of the bounding box's corner and side handles: `theme_side` (the theme's `size.handle.md`) at the default
+/// Size, one point bigger or smaller per step of Selection & Anchor Display › Size, as the anchors grow. The tools take
+/// a press on the handles at the same side ([`vectorcraft_tools::box_handle_side`]).
+pub(super) fn box_handle_side(prefs: &Prefs, theme_side: f32) -> f32 {
+    vectorcraft_tools::box_handle_side(f64::from(theme_side), prefs.anchor_size) as f32
+}
+
 /// Points bigger (or smaller) than the default size, per step of Size.
 fn grow(prefs: &Prefs) -> f32 {
     prefs.anchor_size.clamp(1, 7) as f32 - DEFAULT_SIZE as f32
@@ -659,8 +666,7 @@ struct AnchorMarksStyle {
     fill: craft::ui::style::Stateful<craft::ui::style::StyleColor>,
     /// The edge of an anchor or a handle's end, for a path without a color of its own.
     edge: craft::ui::style::StyleColor,
-    /// The ring just outside an anchor's or a handle end's edge, so a light fill shows on a light canvas and the edge
-    /// on a dark one.
+    /// The ring just outside an anchor's or a handle end's edge.
     halo: craft::ui::style::StyleColor,
     /// The width of that ring.
     halo_width: f32,
@@ -747,10 +753,10 @@ impl KeptMesh {
     /// and `options` the Path Options they are drawn with. The mesh moves when the marks' whole move since they were
     /// tessellated is a whole number of physical pixels on screen, and when every point's `f32` screen position moves
     /// by this move's whole pixels too, within the `f32` rounding of the two positions. Every square [`mark_shapes`]
-    /// could draw at a point, at the anchor side and at the handle side and the halo square under each, must take the
-    /// same way through the tessellator before and after the move (its edge drawn as a fill or not) and have each edge
-    /// round to pixels as the tessellator rounds it, moved by the same whole pixels; a square thin enough for the
-    /// tessellator to draw as a line is tessellated again. Within that, the moved mesh differs from a new tessellation only by the `f32` rounding of
+    /// could draw at a point, at the anchor side and at the handle side and the halo squares under them, must take the same way through the tessellator
+    /// before and after the move (its edge drawn as a fill or not) and have each edge round to pixels as the tessellator
+    /// rounds it, moved by the same whole pixels; a square thin enough for the tessellator to draw as a line is
+    /// tessellated again. Within that, the moved mesh differs from a new tessellation only by the `f32` rounding of
     /// the positions, a small fraction of a pixel. It also needs every point inside the canvas before and after the
     /// move, so the marks are drawn near and inside the clip on both sides and no anchor, handle or outline is left out
     /// or culled.
@@ -783,8 +789,7 @@ impl KeptMesh {
         let lands = |from: f32, to: f32, px: f64| snapped(to) - snapped(from) == px;
         let [anchor, handle] = mark_sides(options, &key.look);
         // The marks' squares, then the halo squares under them.
-        let halo = key.look.thin + 2.0 * key.look.halo_width;
-        let sides = [anchor, handle, anchor + halo, handle + halo];
+        let sides = [anchor, handle, halo_side(anchor, &key.look), halo_side(handle, &key.look)];
         // Below this side the tessellator draws a filled square as a line, which it rounds other ways.
         let feathering = if key.options.feathering { key.options.feathering_size_in_pixels / ppp_f32 } else { 0.0 };
         if sides.iter().any(|side| *side <= 2.0 * feathering) {
@@ -1018,6 +1023,11 @@ fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
     [anchor, handle_end_side(options.handles, anchor, look.anchor, look.large)]
 }
 
+/// The side of the halo ring under a mark `side` across: the mark, its edge and the ring on each side.
+fn halo_side(side: f32, look: &MarkLook) -> f32 {
+    side + look.thin + 2.0 * look.halo_width
+}
+
 /// The side of a direction handle's end beside anchors `anchor` wide, so that Selection & Anchor Display › Size sizes
 /// the handle ends with the anchors: the anchor's side, or with Large handles the anchor's side grown as the theme's
 /// large handle end (`large`) is to its small one (`small`). A theme whose small handle end is not above 0 gives Large
@@ -1036,7 +1046,8 @@ fn handle_end_fill(style: HandleStyle) -> MarkFill {
 /// ends are sized with the anchors ([`handle_end_side`]) and Solid and Large ends are filled with the path's color
 /// ([`handle_end_fill`]): every outline, the selected segment, then of the anchors and handles near `rect` and the
 /// handles of the other paths' selected anchors that reach near `rect`: every handle's line, then every handle's end,
-/// then every anchor. Each anchor and handle end sits on its halo ring; its fill and edge are one shape under `joins`.
+/// then every anchor. Each anchor and handle end paints over a ring in the halo color just outside its edge, and its
+/// fill and edge are one shape under `joins`.
 fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect: Rect, look: &MarkLook, joins: Option<Joins>) {
     let options = set.options;
     let option_color = options.color.map(|[r, g, b]| Color32::from(Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)));
@@ -1087,16 +1098,16 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             MarkFill::Path => color.unwrap_or(look.line),
         };
         let edge = Stroke::new(look.thin, color.unwrap_or(look.edge));
-        let sized = |side: f32, fill: Color32, stroke: Stroke| {
+        let shape = |side: f32, fill: Color32, stroke: Stroke| {
             if circle {
                 Shape::Circle(egui::epaint::CircleShape { center: at, radius: side / 2.0, fill, stroke })
             } else {
                 Shape::Rect(egui::epaint::RectShape::new(Rect::from_center_size(at, egui::Vec2::splat(side)), 0.0, fill, stroke, StrokeKind::Inside))
             }
         };
-        let shape = |fill: Color32, stroke: Stroke| sized(side, fill, stroke);
-        // The halo ring just outside the edge.
-        out.push(sized(side + look.thin + 2.0 * look.halo_width, look.halo, Stroke::NONE));
+        // The halo ring under the mark, just outside its edge.
+        out.push(shape(halo_side(side, look), look.halo, Stroke::NONE));
+        let shape = |fill: Color32, stroke: Stroke| shape(side, fill, stroke);
         if Joins::join(joins, edge) {
             out.push(shape(fill, edge));
         } else {
@@ -1116,8 +1127,8 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     };
     let selected = Selected::of(set.selection);
     let near = rect.expand(look.reach);
-    // A handle end is near `rect` within the reach, or within its half side, edge and halo and one point for its
-    // feathered edge when that is further.
+    // A handle end is near `rect` within the reach, or within its half side, edge, halo and one point for its feathered
+    // edge when that is further.
     let ends_near = rect.expand(look.reach.max(handle_side / 2.0 + look.thin + look.halo_width + 1.0));
     let shown = if circles { Vec::new() } else { shown_handles(set.paths, set.selection, &selected, set.handles, view) };
     let mut handles = shown.iter().peekable();
