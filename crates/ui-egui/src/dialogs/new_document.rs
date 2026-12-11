@@ -278,7 +278,7 @@ impl DocumentSettings for VcNewDocument {
                 let from = cx.values.entry_units.unwrap_or(now.units);
                 let chosen = (s.name.as_str(), s.width, s.height, s.units) == (now.name.as_str(), now.width, now.height, from);
                 let shown = DocSettings { units: if chosen { now.units } else { s.units }, ..s.clone() };
-                DocumentCard::new(text(preset_name(&s.name)), card_line(&shown), recent.clone(), CardSource::Recent)
+                DocumentCard::new(text(card_name(&s.name)), card_line(&shown), recent.clone(), CardSource::Recent)
             })
             .collect()
     }
@@ -446,7 +446,7 @@ fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Opti
     }
     let line = s.size_label();
     let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None, entry_units: None };
-    DocumentCard::new(text(preset_name(&preset.name)), line, value, CardSource::preset(None))
+    DocumentCard::new(text(card_name(&preset.name)), line, value, CardSource::preset(None))
 }
 
 /// The longest size line, in characters, that a Recent card shows whole in a narrow dialog.
@@ -1046,6 +1046,19 @@ fn is_builtin_preset(name: &str) -> bool {
 /// A preset's name as shown: a built-in one translated, the user's as it is.
 pub(crate) fn preset_name(name: &str) -> &str {
     if is_builtin_preset(name) { tl!(name) } else { name }
+}
+
+/// A preset's name on its card: [`preset_name`] without the pixel size it ends with, which the card's size line shows.
+/// A built-in name that only its size tells from another of its category (Phone 390×844, Web 1920×1080) keeps it.
+fn card_name(name: &str) -> &str {
+    let whole = preset_name(name);
+    let size_only_repeats = newdoc::CATEGORIES.iter().any(|(_, _, _, presets)| {
+        let kind = presets.iter().find(|(n, ..)| *n == name).and_then(|&(n, w, h, _)| n.strip_suffix(format!(" {w}×{h}").as_str()));
+        kind.is_some_and(|kind| presets.iter().filter(|(n, ..)| n.starts_with(kind)).count() == 1)
+    });
+    // A translation may write the size in its own digits, or with spaces round the ×.
+    let kind = whole.trim_end_matches(|c: char| c.is_numeric() || c.is_whitespace() || c == '×');
+    if size_only_repeats && !kind.is_empty() && whole[kind.len()..].contains('×') { kind } else { whole }
 }
 
 #[cfg(test)]
@@ -1995,6 +2008,51 @@ mod tests {
         assert_eq!(card_line(&huge), "16383 × 16384 pt", "whole numbers when no decimals fit");
         let thin = DocSettings { width: 0.25, height: 1000.25, units: Unit::Points, ..DocSettings::default() };
         assert_eq!(card_line(&thin), "0.25 × 1000 pt", "no side reads 0");
+    }
+
+    /// A Social card's name leaves its size to the card's size line, so a long translation is not cut. Presets that
+    /// only their sizes tell apart keep them in their names.
+    #[test]
+    fn social_cards_draw_their_names_whole_in_german() {
+        use crate::i18n::LangExt as _;
+        let lang = crate::i18n::Lang::from_code("de").unwrap();
+        let mut app = app();
+        app.session.prefs.interface_language = "de".into();
+        crate::i18n::set_current(lang);
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1440.0, 900.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        panel.click(crate::i18n::tr(lang, "Social"));
+        panel.frame();
+        let cut = panel.cut_texts();
+        let shown = panel.texts();
+        let post = crate::i18n::tr(lang, "Social Square Post 1080×1080").strip_suffix(" 1080×1080").unwrap();
+        assert_eq!(panel.painted(post).len(), 1, "the name without its size: {shown:?}");
+        assert!(!cut.iter().any(|t| t == post), "the name is whole: {cut:?}");
+        let size = |t: &str| t.starts_with("1080 × 1080 ");
+        assert_eq!(shown.iter().filter(|(t, _)| size(t)).count(), 1, "the size is on its own line: {shown:?}");
+        assert!(!cut.iter().any(|t| size(t)), "the size is whole: {cut:?}");
+        panel.click(crate::i18n::tr(lang, "Mobile"));
+        panel.frame();
+        let phone = crate::i18n::tr(lang, "Phone 390×844");
+        assert!(phone.ends_with("390×844"));
+        assert_eq!(panel.painted(phone).len(), 1, "one phone of several keeps its size: {:?}", panel.texts());
+    }
+
+    /// Every language's Social names drop the size they end with, whatever digits it is written in.
+    #[test]
+    fn social_card_names_drop_the_size_in_every_language() {
+        use crate::i18n::{Lang, LangExt as _};
+        let social = newdoc::CATEGORIES.iter().find(|c| c.0 == "Social").unwrap().3;
+        for lang in Lang::all() {
+            crate::i18n::set_current(lang);
+            for (name, ..) in social {
+                let shown = card_name(name);
+                assert!(!shown.is_empty() && !shown.contains('×'), "{name} in {}: {shown}", lang.code());
+            }
+        }
     }
 
     /// Edit opens a profile as a document and closes the dialog, Reset does not; the rows list every
