@@ -1363,10 +1363,11 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<u
         table = table.per_row(n);
     }
     let out = table.show_all(ui);
-    // A secondary click selects a cell without activating it, and picks it too.
+    // A secondary click neither selects nor activates a cell: the table reports it as the cell's context request, and
+    // it picks the cell too.
     let secondary =
         || ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary) || i.pointer.button_released(egui::PointerButton::Secondary));
-    let picked = out.open.or_else(|| out.selected.filter(|_| secondary()));
+    let picked = out.open.or_else(|| out.context.filter(|_| secondary()));
     // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
     picked.and_then(|i| stored.get(i).copied())
 }
