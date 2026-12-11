@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Vec2};
+use craft_pathops::BoolOp;
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_pathops::BoolOp;
 use vectorcraft_three_d::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshedSolid, PlanarFace, SolidFaces, View,
 };
@@ -1431,7 +1431,7 @@ fn clip_to_side(outline: &PathData, c: &[Point], values: &[f64], sign: f64) -> O
     side.line_to(q0 + along * reach + across * reach);
     side.line_to(q0 - along * reach + across * reach);
     side.close_path();
-    let kept = vectorcraft_pathops::boolean(outline, FillRule::NonZero, &PathData::from_bezpath(&side), FillRule::NonZero, BoolOp::Intersect);
+    let kept = craft_pathops::boolean(outline, FillRule::NonZero, &PathData::from_bezpath(&side), FillRule::NonZero, BoolOp::Intersect);
     kept.bounds().is_some().then_some(kept)
 }
 

@@ -274,6 +274,219 @@ fn run_gradient(p: &Paint) -> &GradientPaint {
 }
 
 #[test]
+fn stop_patch_keeps_coincident_stops_in_order_when_location_is_unchanged() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"stops": [{"offset": 0.5, "color": "#ff0000"}, {"offset": 0.5, "color": "#0000ff"}]}})).unwrap();
+    let before = fill_gradient(&s, id);
+    assert_eq!(before.gradient.stops.len(), 2);
+    assert_ne!(before.gradient.stops[0].color, before.gradient.stops[1].color);
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "offset": 0.5}})).unwrap();
+    assert_eq!(fill_gradient(&s, id), before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn review_11354_art_stop_noop_keeps_defaults_and_remembered_gradient() {
+    let mut s = session();
+    let solid = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let original = node(&s, solid).appearance.clone();
+    s.execute("paint.editGradient", &json!({"kind": "linear", "defaultsOnly": true})).unwrap();
+    let default = s.paint.fill.clone();
+    let remembered = s.last_gradient.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let patch = json!({"index": 0, "opacity": 0.25});
+    s.execute("paint.editGradient", &json!({"id": solid.0, "stop": patch})).unwrap();
+    assert_eq!(node(&s, solid).appearance, original);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(s.paint.fill, default, "a stop edit that skips all art must preserve the default");
+    assert_eq!(s.last_gradient, remembered);
+    let next = rect(&mut s, 120.0, 0.0, 100.0, 100.0);
+    assert_eq!(fill_gradient(&s, next).gradient, run_gradient(&default).gradient);
+
+    s.execute("paint.editGradient", &json!({"stop": patch})).unwrap();
+    s.execute("paint.editGradient", &json!({"defaultsOnly": true, "stop": {"index": 0, "opacity": 0.75}})).unwrap();
+    let remembered = s.last_gradient.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("paint.editGradient", &json!({"id": next.0, "stop": patch})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(run_gradient(&s.paint.fill).gradient.stops[0].opacity, 0.75, "an already matching art stop must preserve the default");
+    assert_eq!(s.last_gradient, remembered, "an already matching art stop must preserve the remembered gradient");
+
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.editGradient", &json!({"stop": patch})).unwrap();
+    assert_eq!(run_gradient(&s.paint.fill).gradient.stops[0].opacity, 0.25);
+}
+
+#[test]
+fn stop_patch_preserves_distinct_text_runs_and_undo() {
+    for stroke in [false, true] {
+        let mut s = session();
+        let id = text(&mut s, 100.0, 200.0);
+        s.execute(
+            "paint.editGradient",
+            &json!({"stroke": stroke, "stops": [
+                {"offset": 0, "color": "#ff0000", "opacity": 0.4},
+                {"offset": 1, "color": "#0000ff", "midpoint": 0.3}
+            ]}),
+        )
+        .unwrap();
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let vectorcraft_doc::NodeKind::Text(t) = &mut node.kind else { panic!("the fixture must contain text") };
+        if stroke {
+            t.runs[0].style.stroke_width = 0.0;
+        }
+        let mut other = t.runs[0].clone();
+        other.text = "Other".into();
+        let paint = if stroke { &mut other.style.stroke } else { &mut other.style.fill };
+        let Paint::Gradient(g) = paint else { panic!("the fixture must contain a gradient") };
+        g.gradient.kind = GradientKind::Radial;
+        g.gradient.stops[0].offset = 0.2;
+        g.gradient.stops[0].opacity = 0.7;
+        g.gradient.stops[1].color = Color::BLACK;
+        t.runs.push(other);
+        let before = s.doc().unwrap().doc.clone();
+        let runs = text_obj(&s, id).runs.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let params = json!({"stroke": stroke, "stop": {"index": 0, "color": "#00ff00"}, "keepModel": true});
+        s.execute("paint.editGradient", &params).unwrap();
+        for (was, now) in runs.iter().zip(&text_obj(&s, id).runs) {
+            let mut expected = was.clone();
+            let paint = if stroke { &mut expected.style.stroke } else { &mut expected.style.fill };
+            let Paint::Gradient(g) = paint else { panic!("the fixture must contain a gradient") };
+            g.gradient.stops[0].set_color(Color::from_hex("#00ff00").unwrap(), None);
+            g.swatch = None;
+            assert_eq!(now, &expected);
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+        s.execute("paint.editGradient", &params).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "an unchanged stop adds no undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn stop_patch_preserves_lower_appearance_rows_in_a_group() {
+    for grouped in [false, true] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        let top = node(&s, a).appearance.items.iter().rposition(|row| row.is_fill()).unwrap();
+        s.execute("paint.setFill", &json!({"item": top, "color": "#00ff00"})).unwrap();
+        let b = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+        s.execute("paint.editGradient", &json!({"item": 0, "kind": "radial"})).unwrap();
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        let top = node(&s, b).appearance.items.iter().rposition(|row| row.is_fill()).unwrap();
+        s.execute("paint.setFill", &json!({"item": top, "color": "#0000ff"})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        if grouped {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("paint.editGradient", &json!({"item": 0, "target": "contents", "stop": {"index": 0, "color": "#ff00ff"}})).unwrap();
+        for id in [a, b] {
+            let mut expected = before.node(id).unwrap().appearance.clone();
+            let Paint::Gradient(mut g) = expected.paint_at(Some(0), true).unwrap().clone() else { panic!("the fixture must contain a gradient") };
+            g.gradient.stops[0].set_color(Color::from_hex("#ff00ff").unwrap(), None);
+            g.swatch = None;
+            expected.set_paint_at(Some(0), true, Paint::Gradient(g));
+            assert_eq!(node(&s, id).appearance, expected);
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn stop_patch_rejects_invalid_fields_without_edits() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#003399"})).unwrap();
+    s.execute("paint.editGradient", &json!({})).unwrap();
+    for stop in [
+        json!({}),
+        json!({"index": -1, "color": "#ff0000"}),
+        json!({"index": 0, "color": "invalid"}),
+        json!({"index": 0, "colorMode": "unknown"}),
+        json!({"index": 0, "opacity": "half"}),
+        json!({"index": 0, "opacity": -1}),
+        json!({"index": 0, "opacity": 101}),
+        json!({"index": 0, "offset": -0.1}),
+        json!({"index": 0, "offset": 1.1}),
+        json!({"index": 0, "swatch": "Ink", "tint": -1}),
+        json!({"index": 0, "swatch": "Ink", "tint": 101}),
+        json!({"index": 0, "swatch": ""}),
+        json!({"index": 0, "swatch": "Missing"}),
+        json!({"index": 0, "swatch": "Ink", "color": "invalid"}),
+        json!({"index": 0, "color": "#ff0000", "extra": true}),
+        json!({"index": 0, "colorMode": "rgb", "color": "#ff0000"}),
+    ] {
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        assert!(s.execute("paint.editGradient", &json!({"stop": stop})).is_err(), "{stop}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    }
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    assert!(s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#ff0000"}})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn stop_patch_preserves_other_points_in_a_freeform_default() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    s.execute("paint.freeform.addPoint", &json!({"at": [20, 30], "color": "#0000ff"})).unwrap();
+    let mut expected = fill_gradient(&s, id);
+    s.execute("select.none", &json!({})).unwrap();
+    s.paint.fill = Paint::Gradient(Box::new(expected.clone()));
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#ff0000"}, "keepModel": true})).unwrap();
+    let mut freeform = expected.freeform.clone().unwrap();
+    freeform.points[0].color = Color::from_hex("#ff0000").unwrap();
+    expected.set_freeform(freeform);
+    expected.swatch = None;
+    assert_eq!(s.paint.fill, Paint::Gradient(Box::new(expected)));
+}
+
+#[test]
+fn stop_patch_keeps_existing_models_and_stores_new_colors_in_the_document_mode() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute(
+        "paint.setFill",
+        &json!({"gradient": {"stops": [
+        {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
+    ]}, "keepModel": true}),
+    )
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let mut expected = fill_gradient(&s, id);
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#00ff00"}})).unwrap();
+    let now = fill_gradient(&s, id);
+    assert!(matches!(now.gradient.stops[0].color, Color::Cmyk { .. }));
+    expected.gradient.stops[0].color = now.gradient.stops[0].color;
+    assert_eq!(now, expected, "the other stop keeps its native RGB model");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
 fn gradient_vector_follows_the_active_proxy_or_an_item_index() {
     let mut s = session();
     let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);

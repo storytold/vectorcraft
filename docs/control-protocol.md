@@ -302,7 +302,8 @@ new colour group (`swatch.newGroup`, named by the `groupName` field).
 
 Color panel options: `ui.colorPanel {mode?, options?, recentColors?, rgbPercent?}` picks the panel's mode as its
 panel menu does (`grayscale`, `rgb`, `hsb`, `cmyk` or `websafe`; the active color converts to the mode's model as one
-undo step), shows (`options: true`) or hides (`false`) the options, and checks (`recentColors: true`) or unchecks
+undo step, and a rejected conversion leaves the previous mode selected), shows (`options: true`) or hides (`false`)
+the options, and checks (`recentColors: true`) or unchecks
 (`false`) Show Recent Colors, which shows or hides the panel's Recent Colors row. Applied colors still join the list
 while the row is hidden, and the Swatches panel keeps its own row. `rgbPercent: true` shows the RGB mode's R, G and B
 in percent and `false` shows them from 0 to 255, as a double-click right of an RGB field switches them; the color does
