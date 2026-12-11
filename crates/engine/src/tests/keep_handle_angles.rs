@@ -1,11 +1,11 @@
-//! General › Keep Handle Angles When Reshaping Segments (`reshapeKeepsHandleAngles`). With it on,
-//! a dragged curved segment keeps both of its handles' directions and only changes their lengths.
-//! Off (the default), both handles move with the drag.
+//! Selection & Anchor Display › Keep Handle Angles When Reshaping Segments
+//! (`reshapeKeepsHandleAngles`). With it on, a dragged curved segment keeps both of its handles'
+//! directions and only changes their lengths. Off (the default), both handles move with the drag.
 
+use craft_geom::kurbo::ParamCurveNearest;
+use craft_geom::{ParamCurve, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::kurbo::ParamCurveNearest;
-use vectorcraft_geom::{ParamCurve, Point, SubPath, Vec2};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use super::history;
@@ -84,6 +84,18 @@ fn keep_angles_overrides_the_preference_and_perpendicular_wins_over_it() {
     let r = s.execute("path.reshapeSegment", &json!({"id": id.0, "segment": 0, "dy": 10, "keepAngles": "true"}));
     assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`keepAngles` must be true or false"), "{r:?}");
     assert_eq!(subpath(&s, id), before);
+}
+
+/// The preference sits in Selection & Anchor Display: resetting that pane turns it off again, and
+/// resetting General leaves it on.
+#[test]
+fn the_preference_belongs_to_selection_and_anchor_display() {
+    let mut s = session();
+    keep_angles(&mut s, true);
+    s.execute("prefs.reset", &json!({"category": "General"})).unwrap();
+    assert!(s.prefs.reshape_keeps_handle_angles, "General's reset leaves it on");
+    s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
+    assert!(!s.prefs.reshape_keeps_handle_angles, "its own pane's reset turns it off");
 }
 
 /// A saved step without `keepAngles` was recorded before the preference existed: it bends as it

@@ -483,7 +483,7 @@ pub(crate) fn interpolates_handles(s: &mut Session, p: &Value, cmd: &str) -> Res
 }
 
 /// Keep Handle Angles: does a segment reshape keep its handles' directions (`keepAngles` param,
-/// else General › Keep Handle Angles When Reshaping Segments)? Noted in the journal as
+/// else Selection & Anchor Display › Keep Handle Angles When Reshaping Segments)? Noted in the journal as
 /// [`interpolates_handles`] notes its param, and a saved step without it bends as it did before
 /// the preference existed.
 pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Result<bool> {

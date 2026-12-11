@@ -55,11 +55,6 @@ pub struct Prefs {
     /// re-mapped by the turn, scale and move that take its old ends to its new ends. Off (the
     /// default), the handles of a moved anchor move with it and the other handles stay.
     pub interpolate_control_points: bool,
-    /// General › Keep Handle Angles When Reshaping Segments: the default of the `keepAngles` param
-    /// of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved segment dragged
-    /// with Direct Selection or the Anchor Point tool). On, both handles keep their directions and
-    /// only change length. Off (the default), they move with the drag.
-    pub reshape_keeps_handle_angles: bool,
     /// General › Delete Removes Anchor Points and Keeps Paths Joined: the default of the
     /// `keepJoined` param of `edit.clear` (the Delete and Backspace keys and Edit › Clear). On,
     /// Clear removes the direct-selected anchors of a path as Remove Anchor Points does, refitting
@@ -154,6 +149,11 @@ pub struct Prefs {
     pub ctrl_click_selects_behind: bool,
     pub zoom_to_selection: bool,
     pub move_locked_with_artboard: bool,
+    /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
+    /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
+    /// segment dragged with Direct Selection or the Anchor Point tool). On, both handles keep their
+    /// directions and only change length. Off (the default), they move with the drag.
+    pub reshape_keeps_handle_angles: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -603,7 +603,6 @@ impl Default for Prefs {
             corner_radius: 12.0,
             disable_auto_add_delete: false,
             interpolate_control_points: false,
-            reshape_keeps_handle_angles: false,
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             use_precise_cursors: false,
@@ -644,6 +643,7 @@ impl Default for Prefs {
             ctrl_click_selects_behind: true,
             zoom_to_selection: true,
             move_locked_with_artboard: false,
+            reshape_keeps_handle_angles: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,

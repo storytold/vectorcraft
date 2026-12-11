@@ -11524,7 +11524,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   as it did when it was recorded. Align and
   Distribute, and the anchors of type paths and area type frames (`text.reshapePath`, `text.reshapeArea`), move as
   before. Off, the handles of a moved anchor move with it and the other handles stay where they are.
-- `reshapeKeepsHandleAngles` (General › Keep Handle Angles When Reshaping Segments, off by default): the default of
+- `reshapeKeepsHandleAngles` (Selection & Anchor Display › Keep Handle Angles When Reshaping Segments, off by default): the default of
   the `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved segment dragged
   with Direct Selection, the Anchor Point tool or the Pen with Alt). On, both of the segment's handles keep their
   directions and only change length, so that the point at `t` follows the pointer; a retracted handle points from its

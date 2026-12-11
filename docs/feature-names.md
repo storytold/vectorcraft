@@ -7,7 +7,7 @@ record, not trademark clearance; finding nothing doesn't mean a name is free.
 
 ## Keep Handle Angles When Reshaping Segments
 
-General › Options preference (`reshapeKeepsHandleAngles`): dragging a curved segment keeps both of its handles'
+Selection & Anchor Display › Selection preference (`reshapeKeepsHandleAngles`): dragging a curved segment keeps both of its handles'
 directions and only changes their lengths.
 
 - **Date:** 2026-11-30.
