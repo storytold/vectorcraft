@@ -440,7 +440,7 @@ pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, St
         return Err("`max_side` applies to a window capture (`window: true`); size an artboard render with `scale`".into());
     }
     let viewport = match a.get("viewport") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(v) => Some(v.as_str().ok_or("`viewport` must be a string")?),
     };
     if viewport.is_some() && !window {

@@ -361,12 +361,14 @@ fn window_captures_pass_the_viewport_on() {
         assert_eq!(r["isError"], false, "{name}: {r}");
         assert_eq!(last().map(|p| p["viewport"].clone()), Some(json!("swatches")), "{name}");
         let count = sent.lock().unwrap().len();
-        let mut bad = args.clone();
-        bad["viewport"] = json!(2);
-        let r = call(&mut s, name, bad);
-        assert_eq!(r["isError"], true, "{name}: {r}");
-        assert!(r["content"][0]["text"].as_str().unwrap().contains("`viewport`"), "{name}: {r}");
-        assert_eq!(sent.lock().unwrap().len(), count, "{name}: nothing is captured");
+        for value in [json!(null), json!(2), json!(false), json!([]), json!({})] {
+            let mut bad = args.clone();
+            bad["viewport"] = value;
+            let r = call(&mut s, name, bad);
+            assert_eq!(r["isError"], true, "{name}: {r}");
+            assert!(r["content"][0]["text"].as_str().unwrap().contains("`viewport`"), "{name}: {r}");
+            assert_eq!(sent.lock().unwrap().len(), count, "{name}: nothing is captured");
+        }
     }
     let count = sent.lock().unwrap().len();
     let r = call(&mut s, "screenshot", json!({"viewport": "preferences"}));

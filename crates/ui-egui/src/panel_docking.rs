@@ -65,6 +65,8 @@ pub(crate) struct Runtime {
     columns: Vec<(String, egui::Rect)>,
     /// The OS windows the floating windows showed in last pass, each named by its first panel.
     windows: Vec<(String, egui::ViewportId)>,
+    /// Whether the shell allowed floating windows last pass; absent before the first draw.
+    floating_visible: Option<bool>,
     /// What the dock reads of the panels, kept up to date by [`refresh_specs`].
     specs: Tracked<Specs>,
     /// The tool rails of the layout, which Shift+Tab keeps shown, kept up to date by [`refresh_specs`].
@@ -1376,6 +1378,17 @@ pub(crate) fn window_viewport(app: &VectorcraftApp, panel: &str) -> Option<egui:
     app.dock_rt.windows.iter().find(|(p, _)| p == first).map(|(_, viewport)| *viewport)
 }
 
+/// Can the floating window draw under the main window's shell? Shift+Tab keeps floating tool rails.
+pub(crate) fn floating_window_shown(app: &VectorcraftApp, panel: &str) -> bool {
+    let Some(window) = floating_window(layout_of(&app.ui), panel) else { return false };
+    let chrome = app.ui_ctx.as_ref().map(|ctx| chrome_state(ctx, egui::ViewportId::ROOT)).unwrap_or_default();
+    app.ui.screen_mode < 3
+        && app.dock_rt.floating_visible.unwrap_or(true)
+        && !chrome.hidden
+        && !chrome.chrome_hidden
+        && (!chrome.panels_hidden || window.panels().any(|panel| is_rail(panel)))
+}
+
 /// Whether the OS window of a floating panel lies at `pos`, a point of the main window: a palette
 /// window stays in front of the main window. A hidden or minimized palette window does not count.
 pub(crate) fn os_window_at(app: &VectorcraftApp, ctx: &egui::Context, pos: egui::Pos2) -> bool {
@@ -1409,9 +1422,11 @@ pub(crate) fn continue_move(app: &mut VectorcraftApp, panel: &str, grab: egui::V
 
 /// Draw the canvas, the tool rails and the panels below the bars, and apply what the user did to
 /// them. Tab and Shift+Tab hide the panels through the window's shell; Shift+Tab keeps the rails.
-/// Presentation Mode hides every panel and rail; the canvas stays. `keeps_tools`: the shell around the dock hides the
-/// panels and keeps the tools (Shift+Tab), as its `ShellCx` says; [`chrome_state`] is for code outside its pass.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, keeps_tools: bool) {
+/// Presentation Mode hides every panel and rail; the canvas stays. `shell` gives the visibility of this pass;
+/// [`chrome_state`] is for code outside its pass.
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&craft::ui::runtime::env::ShellCx>) {
+    let keeps_tools = shell.is_some_and(|shell| shell.panels_hidden());
+    app.dock_rt.floating_visible = Some(shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible()));
     let ctx = ui.ctx().clone();
     if let Some(panel) = app.dock_rt.raise.take() {
         raise(app, &ctx, &panel);

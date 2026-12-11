@@ -307,12 +307,219 @@ fn a_screenshot_captures_the_window_its_viewport_names() {
         let error = refused(shot(&mut h, params.clone()));
         assert!(error.contains(&format!("`{key}`")), "{params}: {error}");
     }
-    assert!(refused(shot(&mut h, json!({"viewport": 1}))).contains("`viewport`"), "a name that is not a string");
+    for value in [json!(null), json!(1), json!(false), json!([]), json!({})] {
+        assert!(refused(shot(&mut h, json!({"viewport": value}))).contains("`viewport`"), "a name that is not a string");
+    }
     crate::prefs_dialog::open(&mut h.app, None);
     h.frames(3);
     let prefs = aimed_at(shot(&mut h, json!({"viewport": "preferences", "focus": false})));
     assert_ne!(prefs, ViewportId::ROOT, "the Preferences window shows in a window of its own");
     assert!(h.host.borrow().windows.get(&prefs).is_some_and(|w| w.frames > 0), "the capture is aimed at the window it drew in");
+}
+
+/// A capture queued with a window's open command waits for its first draw. Closing it or reaching the
+/// request deadline during that wait answers an error and lets the next request run.
+#[test]
+fn screenshots_wait_for_new_windows_to_draw() {
+    for panel in ["preferences", "swatches"] {
+        for finish in ["draw", "close", "expire"] {
+            let mut h = Harness::new();
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app = h.app.with_control(rx);
+            let (command, params) = if panel == "preferences" {
+                ("edit.preferences", json!({}))
+            } else {
+                ("window.panel.float", json!({"panel": panel}))
+            };
+            let (open, opened) = craft::automation::ControlRequest::new("ui.menu.invoke", json!({"command": command, "params": params}));
+            tx.send(open).unwrap();
+            let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": panel}));
+            tx.send(shot).unwrap();
+            let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+            tx.send(next).unwrap();
+            h.app.run_control(&h.ctx);
+            assert_eq!(opened.try_recv().unwrap()["ok"], true, "{panel}");
+            assert!(captured.try_recv().is_err(), "{panel}: wait for the first draw");
+            assert!(continued.try_recv().is_err(), "queue order is preserved");
+            assert!(h.app.deferred_control.is_some(), "{panel}: the capture waits in the queue");
+            match finish {
+                "draw" => {
+                    h.frames(3);
+                    let viewport = crate::control::screenshot_viewport(&h.app, &json!({"viewport": panel})).unwrap().unwrap();
+                    assert_ne!(viewport, ViewportId::ROOT, "{panel}: a window of its own");
+                    assert!(h.host.borrow().windows[&viewport].focus_requests > 0, "{panel}: capture targets the drawn window");
+                }
+                "close" => {
+                    if panel == "preferences" {
+                        crate::prefs_dialog::cancel(&mut h.app);
+                    } else {
+                        h.app.run("window.panel.dock", json!({"panel": panel})).unwrap();
+                    }
+                    h.app.run_control(&h.ctx);
+                    let reply = captured.try_recv().unwrap();
+                    assert_eq!(reply["ok"], false, "{reply}");
+                    assert!(reply["error"].as_str().unwrap().contains("window is open"), "{reply}");
+                }
+                "expire" => {
+                    h.app.deferred_control.as_mut().unwrap().deadline = Some(h.app.instant());
+                    h.app.run_control(&h.ctx);
+                    let reply = captured.try_recv().unwrap();
+                    assert_eq!(reply["ok"], false, "{reply}");
+                    assert_eq!(reply["error"], craft::automation::control::expired_error(), "{reply}");
+                }
+                _ => unreachable!(),
+            }
+            assert!(h.app.deferred_control.is_none(), "{panel}: {finish} ends the wait");
+            assert_eq!(continued.try_recv().unwrap()["ok"], true, "the queue continues after {finish}");
+        }
+    }
+}
+
+/// A hidden main window must ask the host for a UI pass before a newly opened target can
+/// report its viewport. Repaints alone run only the control logic while hidden.
+#[test]
+fn screenshots_waiting_for_first_draw_paint_while_main_window_is_hidden() {
+    for panel in ["preferences", "swatches"] {
+        for hidden in ["minimized", "occluded"] {
+            let mut h = Harness::new();
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app = h.app.with_control(rx);
+            let (command, params) = if panel == "preferences" {
+                ("edit.preferences", json!({}))
+            } else {
+                ("window.panel.float", json!({"panel": panel}))
+            };
+            let (open, opened) = craft::automation::ControlRequest::new("ui.menu.invoke", json!({"command": command, "params": params}));
+            let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": panel}));
+            assert!(shot.deadline.is_none());
+            let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+            tx.send(open).unwrap();
+            tx.send(shot).unwrap();
+            tx.send(next).unwrap();
+            let mut input = egui::RawInput { screen_rect: Some(SCREEN), ..Default::default() };
+            let root = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+            root.minimized = Some(hidden == "minimized");
+            root.occluded = Some(hidden == "occluded");
+            // The host initially runs only logic. Repeat it to cover a held request as well as
+            // admission; each iteration must be able to wake a hidden window's UI.
+            for _ in 0..2 {
+                let full = h.ctx.run_ui(input.clone(), |_| h.app.run_control(&h.ctx));
+                assert!(
+                    full.viewport_output[&ViewportId::ROOT].commands.iter().any(|cmd| matches!(cmd, ViewportCommand::RequestPaintWhileHidden)),
+                    "{panel}, {hidden}: first-draw wait must wake the UI"
+                );
+                assert!(h.app.deferred_control.is_some());
+                assert!(captured.try_recv().is_err());
+                assert!(continued.try_recv().is_err(), "queue order is preserved");
+            }
+            assert_eq!(opened.try_recv().unwrap()["ok"], true);
+            // Honor the host request: draw the UI with the main window still hidden.
+            for _ in 0..3 {
+                crate::testing::app_frame(&mut h.app, &h.ctx, input.clone());
+            }
+            let viewport = crate::control::screenshot_viewport(&h.app, &json!({"viewport": panel})).unwrap().unwrap();
+            assert_ne!(viewport, ViewportId::ROOT);
+            assert!(h.host.borrow().windows[&viewport].focus_requests > 0, "capture targets the newly drawn window");
+            assert!(h.app.deferred_control.is_none());
+            assert_eq!(continued.try_recv().unwrap()["ok"], true, "the queue continues without a deadline");
+        }
+    }
+}
+
+/// Hidden floating panels fail immediately, including when hidden during a first-draw wait, so a
+/// later request can restore the panels even when the capture has no deadline.
+#[test]
+fn hidden_floating_screenshots_do_not_block_the_control_queue() {
+    for hide in ["tab", "shift-tab", "presentation", "full-screen"] {
+        for waiting in [false, true] {
+            let mut h = Harness::new();
+            h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app = h.app.with_control(rx);
+            let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": "swatches"}));
+            assert!(shot.deadline.is_none());
+            let mut shot = Some(shot);
+            if waiting {
+                tx.send(shot.take().unwrap()).unwrap();
+                h.app.run_control(&h.ctx);
+                assert!(h.app.deferred_control.is_some(), "the visible window awaits its first draw");
+            } else {
+                h.frames(3);
+            }
+            if matches!(hide, "presentation" | "full-screen") {
+                h.app.ui.screen_mode = if hide == "presentation" { 3 } else { 2 };
+            } else {
+                let toggle = if hide == "tab" { ChromeToggle::Panels } else { ChromeToggle::PanelsKeepTools };
+                request_chrome_toggle(&h.ctx, ViewportId::ROOT, toggle);
+            }
+            h.frame(vec![]);
+            if let Some(shot) = shot {
+                tx.send(shot).unwrap();
+            }
+            assert!(!floating_window_shown(&h.app, "swatches"), "{hide}: the shell hides the floating window");
+            assert!(floating_window(layout_of(&h.app.ui), "swatches").is_some(), "the saved layout still contains the panel");
+            let (command, params) = match hide {
+                "presentation" => ("view.presentation", json!({})),
+                "full-screen" => ("view.screenMode", json!({"mode": 0})),
+                _ => ("window.panel", json!({"panel": "swatches"})),
+            };
+            let (show, shown) = craft::automation::ControlRequest::new("ui.menu.invoke", json!({"command": command, "params": params}));
+            tx.send(show).unwrap();
+            h.app.run_control(&h.ctx);
+            let reply = captured.try_recv().expect("a hidden target must fail without waiting for a deadline");
+            assert_eq!(reply["ok"], false, "{hide}: {reply}");
+            assert!(reply["error"].as_str().unwrap().contains("hidden"), "{reply}");
+            assert_eq!(shown.try_recv().unwrap()["ok"], true, "the command behind the capture runs");
+            assert!(h.app.deferred_control.is_none());
+            h.frames(3);
+            assert!(
+                crate::control::screenshot_viewport(&h.app, &json!({"viewport": "swatches"})).unwrap().is_some(),
+                "the restored window can be captured"
+            );
+        }
+    }
+}
+
+/// Shift+Tab keeps floating tool rails; Tab hides them too.
+#[test]
+fn screenshots_allow_floating_tool_rails_while_panels_are_hidden() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": crate::toolbar::TOOLS})).unwrap();
+    h.frames(3);
+    request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::PanelsKeepTools);
+    h.frames(3);
+    let viewport = h.viewport(crate::toolbar::TOOLS);
+    assert_eq!(crate::control::screenshot_viewport(&h.app, &json!({"viewport": crate::toolbar::TOOLS})).unwrap(), Some(viewport));
+    request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::ShowPanels);
+    h.frames(3);
+    request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::Panels);
+    h.frames(3);
+    assert!(
+        crate::control::screenshot_viewport(&h.app, &json!({"viewport": crate::toolbar::TOOLS})).is_err(),
+        "Tab hides the tool rail too"
+    );
+}
+
+/// A floating panel embedded in the main window will never report a separate viewport.
+#[test]
+fn screenshots_of_embedded_floating_panels_do_not_wait_for_a_viewport() {
+    let mut h = Harness::new();
+    h.ctx.set_embed_viewports(true);
+    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+    h.frames(3);
+    assert!(window_viewport(&h.app, "swatches").is_none());
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app = h.app.with_control(rx);
+    let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": "swatches"}));
+    let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+    tx.send(shot).unwrap();
+    tx.send(next).unwrap();
+    h.app.run_control(&h.ctx);
+    let reply = captured.try_recv().expect("an embedded panel cannot acquire a separate viewport");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("no separate window"), "{reply}");
+    assert_eq!(continued.try_recv().unwrap()["ok"], true);
+    assert!(h.app.deferred_control.is_none());
 }
 
 /// `window.panel.float` with a rect moves an OS window the panel already has, in each of the modes

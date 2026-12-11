@@ -1171,20 +1171,32 @@ fn coord(p: &Value, key: &str, default: f32) -> Result<f32, String> {
     crate::menus::opt_number(p, key).map(|n| n.map_or(default, |n| n as f32))
 }
 
-/// The OS window a `ui.screenshot` captures, from its `viewport` param: `"main"` (also when omitted or null) for the
+/// The OS window a `ui.screenshot` captures, from its `viewport` param: `"main"` (also when omitted) for the
 /// main window, `"preferences"` for the Preferences window, or the id of a panel in a floating window for that window
-/// (as `ui.docking` lists them). A window that is not open is an error.
-fn screenshot_viewport(app: &VectorcraftApp, p: &Value) -> Result<egui::ViewportId, String> {
+/// (as `ui.docking` lists them). An open window awaiting its first pass returns `None` so the control drain can
+/// defer the request. A window that is not open or is hidden by the shell is an error.
+pub(crate) fn screenshot_viewport(app: &VectorcraftApp, p: &Value) -> Result<Option<egui::ViewportId>, String> {
     let name = match p.get("viewport") {
-        None | Some(Value::Null) => return Ok(egui::ViewportId::ROOT),
+        None => return Ok(Some(egui::ViewportId::ROOT)),
         Some(v) => v.as_str().ok_or("`viewport` must be a string")?,
     };
-    let viewport = match name {
-        "main" => Some(egui::ViewportId::ROOT),
-        "preferences" => crate::prefs_dialog::viewport(app),
-        panel => crate::panel_docking::window_viewport(app, panel),
-    };
-    viewport.ok_or_else(|| format!("`viewport`: no `{name}` window is open"))
+    match name {
+        "main" => Ok(Some(egui::ViewportId::ROOT)),
+        "preferences" if crate::prefs_dialog::is_open(app) => Ok(crate::prefs_dialog::viewport(app)),
+        panel if crate::panel_docking::floating_window(crate::panel_docking::layout_of(&app.ui), panel).is_some() => {
+            if !crate::panel_docking::floating_window_shown(app, panel) {
+                return Err(format!("`viewport`: the `{name}` window is hidden"));
+            }
+            if app.ui_ctx.as_ref().is_some_and(|ctx| {
+                let host = craft::ui::runtime::windows::WindowHost::of(ctx);
+                !host.opens_windows() || !host.positions_reported()
+            }) {
+                return Err(format!("`viewport`: the `{name}` panel has no separate window on this platform"));
+            }
+            Ok(crate::panel_docking::window_viewport(app, panel))
+        }
+        _ => Err(format!("`viewport`: no `{name}` window is open")),
+    }
 }
 
 /// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
@@ -1698,7 +1710,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Some(Err(e)) = s("path").map(vectorcraft_engine::file_access::check_write) {
                 return err(e);
             }
-            let (focus, viewport) = match crate::menus::opt_bool(p, "focus").and_then(|focus| Ok((focus, screenshot_viewport(app, p)?))) {
+            let given = (|| {
+                let focus = crate::menus::opt_bool(p, "focus")?;
+                let viewport = screenshot_viewport(app, p)?.ok_or("`viewport`: the window has not drawn yet")?;
+                Ok::<_, String>((focus, viewport))
+            })();
+            let (focus, viewport) = match given {
                 Ok(given) => given,
                 Err(e) => return err(e),
             };
