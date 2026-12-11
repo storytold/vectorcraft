@@ -1947,7 +1947,9 @@ fn a_field_taken_back_at_the_page_limit_leaves_no_image_behind() {
     // A many-sided shape whose stroke passes the limit after its fill's field was placed.
     let big = |d: &mut Document, stroke: Paint| {
         let paint = freeform(&[(60.0, 100.0, Color::rgb(0.0, 1.0, 0.0)), (140.0, 100.0, red)]);
-        path(d, shapes::polygon(Point::new(100.0, 100.0), 90.0, 2000, 0.0), paint, stroke, 1.0)
+        let mut outline = shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.0);
+        outline.subpaths.extend(shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.18).subpaths);
+        path(d, outline, paint, stroke, 1.0)
     };
     let filled = doc_with(|d| vec![big(d, Paint::None)]);
     let stroked = doc_with(|d| vec![big(d, Paint::solid(Color::rgb(0.0, 0.0, 0.0)))]);
