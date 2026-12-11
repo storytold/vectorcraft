@@ -498,6 +498,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             // editor's copy and its File Info.
             let opened = vectorcraft_pdf::open_pdf(bytes, opts.password.as_deref());
             editor_copy = opened.as_ref().is_ok_and(super::carries_copy);
+            let recovery_opts = opts;
             // Without `textAs`, `textAsDefault` decides the text of a PDF that carries neither an
             // editor's copy of its art nor a VectorCraft document ([`LoadOptions::text_as_for`]).
             let with_default;
@@ -586,7 +587,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         .inspect(|_| editing_data = true),
                     // A PDF part that can't be read (a stream the import refuses): the editing copy
                     // alone where it reads, else the error.
-                    Err(e) => without_pdf_part(bytes, opts, e).inspect(|_| editing_data = true),
+                    Err(e) => without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
+                        editing_data = true;
+                        editor_copy = true;
+                        text_as = recovery_opts.text_as;
+                    }),
                 }
             })?;
             // The File Info of a file read from its pages or its editing copy.

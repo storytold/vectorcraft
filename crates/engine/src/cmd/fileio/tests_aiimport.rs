@@ -1074,10 +1074,14 @@ fn a_file_whose_pdf_part_cant_be_read_outlines_its_type_when_asked() {
     let mut s = Session::new();
     let r = open(&mut s, name, &file, json!({})).unwrap();
     assert_eq!(texts_and_paths(&s).0, 1, "by default the editing data's type is type: {r}");
-    let r = open(&mut s, name, &file, json!({"textAs": "outlines"})).unwrap();
+    let r = open(&mut s, "recovered.pdf", &file, json!({"textAsDefault": "outlines"})).unwrap();
+    assert_eq!(texts_and_paths(&s).0, 1, "the PDF default does not outline recovered editing data: {r}");
+    assert_eq!(s.active().unwrap().opened_text_as, vectorcraft_pdf::TextAs::Text);
+    let r = open(&mut s, "recovered.pdf", &file, json!({"textAs": "outlines", "textAsDefault": "text"})).unwrap();
     let (texts, paths) = texts_and_paths(&s);
     assert_eq!(texts, 0, "no type left: {r}");
     assert!(paths > 0, "the outlines are there: {r}");
+    assert_eq!(s.active().unwrap().opened_text_as, vectorcraft_pdf::TextAs::Outlines);
 }
 
 /// An image whose data is cut short in the editing data of a file whose PDF part can't be read is
