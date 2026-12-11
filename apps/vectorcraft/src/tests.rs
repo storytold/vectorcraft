@@ -85,14 +85,13 @@ fn desktop_titlebar_opt_in_keeps_caption_overrides_on_tiling_desktops() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn saved_titlebar_opt_in_reads_the_tiling_desktops_caption_layout_before_focus() {
+fn saved_titlebar_layout_survives_focus_and_follows_desktop_without_an_override() {
     const CHILD: &str = "VECTORCRAFT_TITLEBAR_LAYOUT_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let config = tempfile::tempdir().unwrap();
         std::fs::create_dir(config.path().join("gtk-3.0")).unwrap();
-        std::fs::write(config.path().join("gtk-3.0/settings.ini"), "[Settings]\ngtk-decoration-layout=close:maximize,minimize\n").unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::saved_titlebar_opt_in_reads_the_tiling_desktops_caption_layout_before_focus", "--nocapture"])
+            .args(["--exact", "tests::saved_titlebar_layout_survives_focus_and_follows_desktop_without_an_override", "--nocapture"])
             .env(CHILD, "1")
             .env("XDG_CONFIG_HOME", config.path())
             .env_remove("VECTORCRAFT_CAPTION_LAYOUT")
@@ -108,22 +107,95 @@ fn saved_titlebar_opt_in_reads_the_tiling_desktops_caption_layout_before_focus()
         return;
     }
     use craft::host::target::{Os, Runtime, WindowKind};
-    use craft::window::Button;
+    use craft::ui::runtime::windows::WindowHost;
+    use craft::window::Layout;
     use craft::window::policy::{Desktop, DesktopKind, Frame, decide};
 
-    let backend = Backend::Wayland;
-    let desktop = Desktop { kind: DesktopKind::Tiling, ssd: Some(true), gtk_theme: None, icon_theme: None };
-    let (decision, _) = window_frame::startup_titlebar(
-        backend,
-        true,
-        |key| (key == "appTitleBar").then_some(serde_json::Value::Bool(true)),
-        |key| std::env::var(key).ok(),
-        |pref| decide(Os::Linux, Runtime::Native, backend, &desktop, WindowKind::Main, pref, None),
-    );
-    let Frame::Integrated(captions) = decision.frame else { panic!("the saved opt-in draws the title bar") };
-    assert_eq!(captions.layout.left, [Button::Close]);
-    assert_eq!(captions.layout.right, [Button::Maximize, Button::Minimize]);
-    assert_eq!(decision.overridden, None);
+    let settings = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("gtk-3.0/settings.ini");
+    let initial = "close:maximize,minimize";
+    let changed = "maximize:minimize,close";
+    for (app, shared, explicit) in [
+        (Some("minimize,maximize:close"), Some(initial), Some("minimize,maximize:close")),
+        (None, Some("minimize:close"), Some("minimize:close")),
+        (Some(initial), None, Some(initial)),
+        (None, None, None),
+        (Some("invalid"), Some("minimize:close"), None),
+        (Some(""), None, None),
+        (None, Some("invalid"), None),
+    ] {
+        std::fs::write(&settings, format!("[Settings]\ngtk-decoration-layout={initial}\n")).unwrap();
+        let read_env = |key: &str| match key {
+            "VECTORCRAFT_CAPTION_STYLE" => Some("breeze".into()),
+            "VECTORCRAFT_CAPTION_LAYOUT" => app.map(str::to_owned),
+            "CRAFT_CAPTION_LAYOUT" => shared.map(str::to_owned),
+            _ => None,
+        };
+        let backend = Backend::Wayland;
+        let desktop = Desktop { kind: DesktopKind::Tiling, ssd: Some(true), gtk_theme: None, icon_theme: None };
+        let (decision, _) = window_frame::startup_titlebar(
+            backend,
+            true,
+            |key| (key == "appTitleBar").then_some(serde_json::Value::Bool(true)),
+            read_env,
+            |pref| decide(Os::Linux, Runtime::Native, backend, &desktop, WindowKind::Main, pref, None),
+        );
+        let Frame::Integrated(captions) = &decision.frame else { panic!("the saved opt-in draws the title bar") };
+        assert_eq!(captions.layout, Layout::parse(explicit.unwrap_or(initial)), "startup: {app:?}, {shared:?}");
+        assert_eq!(decision.overridden, None);
+        let family = captions.family;
+        let ctx = egui::Context::default();
+        let spec = main_window_spec(desktop_shell_info(backend, false), Arc::new(craft::window::system::NoWindows), |_| Ok(())).frame(decision);
+        craft::ui::install(&ctx, spec).unwrap();
+        window_frame::install_caption_layout(&ctx, read_env);
+        let host = WindowHost::of(&ctx);
+        let frame = |focused| {
+            let mut raw = egui::RawInput { focused, ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().focused = Some(focused);
+            raw.events.push(egui::Event::WindowFocused(focused));
+            window_frame::caption_layout_input(&ctx, &mut raw);
+            let mut output = ctx.run_ui(raw, |_| {});
+            output.textures_delta.clear();
+        };
+        frame(true);
+        assert!(matches!(host.frame(), Frame::Integrated(c) if c.layout == Layout::parse(explicit.unwrap_or(initial))));
+        frame(false);
+        std::fs::write(&settings, format!("[Settings]\ngtk-decoration-layout={changed}\n")).unwrap();
+        frame(false);
+        assert!(
+            matches!(host.frame(), Frame::Integrated(c) if c.layout == Layout::parse(explicit.unwrap_or(initial))),
+            "no refresh without focus gain"
+        );
+        frame(true);
+        let Frame::Integrated(captions) = host.frame() else { panic!("focus keeps the integrated frame") };
+        assert_eq!(captions.layout, Layout::parse(explicit.unwrap_or(changed)), "focus: {app:?}, {shared:?}");
+        assert_eq!(captions.family, family, "a layout override keeps the caption style");
+        let mut hidden = egui::RawInput { focused: false, ..Default::default() };
+        let root = hidden.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        // Keep viewport focus unknown to exercise the raw focus fallback without a UI pass.
+        root.minimized = Some(true);
+        window_frame::caption_layout_input(&ctx, &mut hidden);
+        let _ = ctx.run_logic(&hidden, |_| {});
+        std::fs::remove_file(&settings).unwrap();
+        frame(true);
+        let expected = explicit.map(Layout::parse).unwrap_or_default();
+        assert!(
+            matches!(host.frame(), Frame::Integrated(c) if c.layout == expected),
+            "focus after a hidden frame with missing settings: {app:?}, {shared:?}"
+        );
+        let child = egui::ViewportId::from_hash_of("caption-layout-child");
+        std::fs::write(&settings, format!("[Settings]\ngtk-decoration-layout={initial}\n")).unwrap();
+        let mut raw = egui::RawInput { viewport_id: child, focused: false, ..Default::default() };
+        raw.viewports.insert(child, egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), ..Default::default() });
+        window_frame::caption_layout_input(&ctx, &mut raw);
+        let mut output = ctx.run_ui(raw, |_| {});
+        output.textures_delta.clear();
+        frame(true);
+        assert!(matches!(host.frame(), Frame::Integrated(c) if c.layout == expected && c.family == family), "a child pass keeps the root captions");
+        assert!(host.set_root_frame(craft::window::policy::Decision { frame: Frame::Native, overridden: Some(false), desktop }));
+        frame(false);
+        frame(true);
+        assert_eq!(host.frame(), Frame::Native, "the layout override never enables an integrated frame");
+    }
 }
 
 /// The main window's install spec hands each link the app opens to the link opener once: Help › Discord reaches it,

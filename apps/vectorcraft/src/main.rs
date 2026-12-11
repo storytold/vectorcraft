@@ -795,9 +795,8 @@ fn main() -> std::process::ExitCode {
     let forced_to_x11 = opens_through_xwayland(engine_pref("linuxDisplayServer").as_ref().and_then(serde_json::Value::as_str));
     #[cfg(not(target_os = "linux"))]
     let forced_to_x11 = false;
-    // A window forced onto XWayland runs on X11, whose window manager draws the frame: the
-    // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
-    // Preferences › User Interface › System Title Bar.
+    // A window forced onto XWayland runs on X11. Resolve the frame for that backend, the saved
+    // title bar options and `VECTORCRAFT_TITLEBAR` before creating the window.
     let shell_info = desktop_shell_info(Backend::from_env(), forced_to_x11);
     // On Wayland with no cursor theme and no cursor-shape protocol, the system pointer stays and no
     // tool cursor is painted beside it (#2450, #5311, #11557).
@@ -998,6 +997,7 @@ fn main() -> std::process::ExitCode {
                 app.desktop_keeps_frame = desktop_keeps_frame;
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
+                window_frame::install_caption_layout(ctx, |key| std::env::var(key).ok());
                 egui_extras::install_image_loaders(ctx);
                 host.clone().install(ctx);
                 app.host = Arc::new(host);
