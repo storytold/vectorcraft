@@ -179,3 +179,39 @@ fn halftone_refuses_a_param_of_the_wrong_type() {
     let p = json!({"frequency": null, "angle": null, "shape": null, "mode": null, "color": null, "invert": null, "clip": null, "keepOriginal": null});
     assert!(s.execute("object.vectorHalftone", &p).is_ok());
 }
+
+/// A hole smaller than one cell stays clear in both forms of halftone output. Disabling
+/// Clip to Art fills it, which confirms that the source samples alone cannot preserve it.
+#[test]
+fn halftone_keeps_a_compound_hole_inside_one_cell() {
+    use craft_geom::hit::fill_contains;
+    use craft_geom::{FillRule, PathData, Point, Rect, shapes};
+    for live in [false, true] {
+        for clip in [false, true] {
+            for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+                let mut s = session();
+                let id = red_rect(&mut s);
+                s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+                let mut outline = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)).to_bezpath();
+                let hole = shapes::rectangle(Rect::new(41.2, 41.2, 41.4, 41.4)).to_bezpath();
+                outline.extend(if rule == FillRule::NonZero { hole.reverse_subpaths() } else { hole });
+                std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().kind =
+                    NodeKind::Path { path: PathData::from_bezpath(&outline), rule, live: None, clipping: false, guide: false };
+                let params = json!({"shape": "merging", "frequency": 18, "angle": 0, "clip": clip});
+                let g = if live {
+                    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": params})).unwrap();
+                    let d = &s.doc().unwrap().doc;
+                    vectorcraft_render::addons::halftone::art(d, d.node(id).unwrap()).unwrap()
+                } else {
+                    let result = s.execute("object.vectorHalftone", &params).unwrap();
+                    node(&s, NodeId(result["id"].as_u64().unwrap()))
+                };
+                let paths: Vec<_> = g.children().unwrap().iter().filter_map(|n| n.path_data()).collect();
+                assert!(!paths.is_empty());
+                let covered = |p| paths.iter().any(|path| fill_contains(&path.to_bezpath(), FillRule::NonZero, p));
+                assert_eq!(covered(Point::new(41.3, 41.3)), !clip, "live {live}, clip {clip}, {rule:?}");
+                assert!(covered(Point::new(42.0, 42.0)), "the surrounding ink stays");
+            }
+        }
+    }
+}

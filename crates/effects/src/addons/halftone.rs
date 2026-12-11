@@ -168,10 +168,10 @@ impl DotShape {
         matches!(self, DotShape::Euclidean | DotShape::Elliptical | DotShape::Merging)
     }
 
-    /// The corner tone past which a cell darkens its part of the corner, around the corner's hole
+    /// Whether a cell darkens its part of the corner, around the corner's hole
     /// ([`Self::path_at`]); only shapes whose holes sit on the corners use it.
-    fn corner_dark_from(self) -> f64 {
-        if self == DotShape::Merging { TOUCH } else { 0.5 }
+    fn corner_has_ink(self, tone: f64) -> bool {
+        if self == DotShape::Merging { merging_radius(tone) > 1.0 } else { tone > 0.5 }
     }
 }
 
@@ -180,7 +180,8 @@ const TOUCH: f64 = std::f64::consts::FRAC_PI_4;
 
 /// The radius, in half cells, of the Merging circle for tone `u` (0..1): the circle of that area
 /// up to [`TOUCH`] (radius 1), then the circle whose part inside the cell covers it (as
-/// [`CellKind::Circle`] sizes it), up to the cell's corner (radius √2) at full tone.
+/// [`CellKind::Circle`] sizes it), up to the cell's corner (radius √2) at full tone. The
+/// interpolated size can stay clamped to 1 just past touching; a corner has ink only above 1.
 fn merging_radius(u: f64) -> f64 {
     if u <= TOUCH { (u.max(0.0) / TOUCH).sqrt() } else { cell_size(u, CellKind::Circle).clamp(1.0, std::f64::consts::SQRT_2) }
 }
@@ -203,7 +204,7 @@ fn merging(t: f64, corners: [f64; 4], h: f64) -> BezPath {
         out
     };
     // The quarter of the clipped circle of a dark corner, from the x axis to the y axis.
-    let neck = |c: f64| (c > TOUCH).then(|| CellKind::Circle.quadrant(merging_radius(c)));
+    let neck = |c: f64| DotShape::Merging.corner_has_ink(c).then(|| merging_quadrant(merging_radius(c)));
     // Each corner's quarter as the first quadrant's curves map to it, kept counterclockwise.
     let quarter = |k: usize, curves: &[CubicBez]| -> Vec<CubicBez> {
         match k {
@@ -239,6 +240,30 @@ fn merging(t: f64, corners: [f64; 4], h: f64) -> BezPath {
         bp.close_path();
     }
     bp
+}
+
+/// A scaled copy of the touching circle's cubic, clipped to the cell sides. Subdivision
+/// preserves the common curve, so even a radius just above 1 stays outside the touching arc.
+fn merging_quadrant(r: f64) -> Vec<CubicBez> {
+    use craft_geom::kurbo::ParamCurve;
+    let k = 4.0 / 3.0 * (std::f64::consts::FRAC_PI_2 / 4.0).tan();
+    let curve = CubicBez::new((r, 0.0), (r, k * r), (k * r, r), (0.0, r));
+    // Both coordinates are monotone. Find where x first reaches the cell's right side;
+    // symmetry gives the crossing of its top side.
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..50 {
+        let mid = (lo + hi) / 2.0;
+        if curve.eval(mid).x > 1.0 { lo = mid } else { hi = mid }
+    }
+    let t = (lo + hi) / 2.0;
+    if t >= 0.5 {
+        return vec![segment(Point::new(1.0, 0.0), Point::new(1.0, 1.0)), segment(Point::new(1.0, 1.0), Point::new(0.0, 1.0))];
+    }
+    let mut arc = curve.subsegment(t..1.0 - t);
+    // Keep neighboring cells' endpoints exactly on their common sides.
+    arc.p0.x = 1.0;
+    arc.p3.y = 1.0;
+    vec![segment(Point::new(1.0, 0.0), arc.p0), arc, segment(arc.p3, Point::new(0.0, 1.0))]
 }
 
 /// The Elliptical dot's height over its width: a dot as wide as its cell covers 40% of it
@@ -1001,7 +1026,7 @@ fn screen_dots(
                 }
             };
             // A light cell gets no dot, but still draws its part of a dark corner around a hole.
-            if t < MIN_TONE && corners.iter().all(|v| *v <= shape.corner_dark_from()) {
+            if t < MIN_TONE && !corners.iter().any(|v| shape.corner_has_ink(*v)) {
                 continue;
             }
             let t = if t < MIN_TONE { 0.0 } else { t };
@@ -1017,14 +1042,35 @@ pub fn art_outline(nodes: &[Node]) -> Option<(BezPath, FillRule)> {
     crate::clip_outline(&Node::group(NodeId(u64::MAX), nodes.iter().cloned().map(Arc::new).collect()))
 }
 
+/// Conservative boundary boxes, including the implicit closing edge of every filled subpath.
+fn outline_segments(bp: &BezPath) -> Vec<Rect> {
+    use craft_geom::kurbo::ParamCurveExtrema;
+    let mut closed = BezPath::new();
+    for el in bp.elements() {
+        if matches!(el, PathEl::MoveTo(_)) && !closed.is_empty() {
+            closed.close_path();
+        }
+        closed.push(*el);
+    }
+    if !closed.is_empty() {
+        closed.close_path();
+    }
+    closed.segments().map(|seg| seg.bounding_box()).collect()
+}
+
+/// The bounds of a dot are inside the fill only if they contain a filled point and no
+/// outline boundary can enter them. Corner tests alone miss enclosed holes and concave cuts.
+fn bounds_inside(bp: &BezPath, rule: FillRule, boundary: &[Rect], db: Rect) -> bool {
+    !boundary.iter().any(|b| b.x0 <= db.x1 && b.x1 >= db.x0 && b.y0 <= db.y1 && b.y1 >= db.y0) && fill_contains(bp, rule, db.center())
+}
+
 /// `dots` as one path, clipped to `outline` when given (dots wholly inside it need no clipping).
 fn merged(dots: Vec<PathData>, outline: Option<&(BezPath, FillRule)>) -> PathData {
+    let boundary = outline.map(|(bp, _)| outline_segments(bp));
     let (mut inside, mut edge) = (vec![], vec![]);
     for dot in dots {
         let whole = match (outline, dot.control_bounds()) {
-            (Some((bp, rule)), Some(db)) => [db.origin(), Point::new(db.x1, db.y0), Point::new(db.x1, db.y1), Point::new(db.x0, db.y1)]
-                .iter()
-                .all(|q| fill_contains(bp, *rule, *q)),
+            (Some((bp, rule)), Some(db)) => bounds_inside(bp, *rule, boundary.as_deref().unwrap_or_default(), db),
             _ => true,
         };
         if whole { inside.push(dot) } else { edge.push(dot) }
@@ -1414,6 +1460,95 @@ mod tests {
         assert!(dots.len() >= 30, "{}", dots.len());
         for (dot, c, _) in &dots {
             assert!(!dot.is_empty(), "an empty dot at {c:?}");
+        }
+    }
+
+    /// Corner creation and screen retention agree even in the radius table's clamped band.
+    #[test]
+    fn merging_radius_one_corners_draw_no_ink() {
+        for tone in [0.0, TOUCH, TOUCH + 1e-8, 0.7855898, 0.787, 0.9, 1.0] {
+            let dot = DotShape::Merging.path_at(0.0, [tone, 0.0, 0.0, 0.0], 2.0);
+            let ink = merging_radius(tone) > 1.0;
+            assert_eq!(DotShape::Merging.corner_has_ink(tone), ink, "retention at {tone}");
+            assert_eq!(!dot.is_empty(), ink, "geometry at {tone}");
+        }
+    }
+
+    /// Even the first positive-area contours stay outside the touching circle.
+    #[test]
+    fn merging_corner_contours_stay_outside_the_unit_arc() {
+        use craft_geom::kurbo::ParamCurve;
+        let touching = DotShape::Merging.path(TOUCH, 2.0).to_bezpath();
+        // Find the first small positive contour beyond the radius table's clamped band.
+        let (mut lo, mut hi) = (TOUCH, 0.787);
+        for _ in 0..50 {
+            let mid = (lo + hi) / 2.0;
+            if merging_radius(mid) < 1.0 + 1e-6 { lo = mid } else { hi = mid }
+        }
+        for tone in [(lo + hi) / 2.0, 0.787, 0.9, 1.0] {
+            let dot = DotShape::Merging.path_at(0.0, [tone, 0.0, 0.0, 0.0], 2.0);
+            // At a fixed height, the touching curve divides the dark corner from the center.
+            // No point on that curve may lie inside a corner-only contour.
+            for seg in touching.segments() {
+                for k in 1..1000 {
+                    let p = seg.eval(f64::from(k) / 1000.0);
+                    if p.x > 0.0 && p.y > 0.0 {
+                        let inward = Point::new(p.x - 1e-8, p.y);
+                        assert!(!fill_contains(&dot.to_bezpath(), FillRule::NonZero, inward), "{tone} at {inward:?}");
+                    }
+                }
+            }
+            assert!(dot.to_bezpath().area() > 0.0, "{tone}");
+        }
+    }
+
+    /// Only boxes separated from every boundary can take the containment shortcut.
+    #[test]
+    fn halftone_containment_requires_no_boundary_inside_the_dot_bounds() {
+        let mut outline = shapes::rectangle(Rect::new(0.0, 0.0, 12.0, 12.0)).to_bezpath();
+        let inside = Rect::new(1.0, 1.0, 3.0, 3.0);
+        assert!(bounds_inside(&outline, FillRule::NonZero, &outline_segments(&outline), inside));
+        for b in [Rect::new(-3.0, -3.0, -1.0, -1.0), Rect::new(-1.0, 1.0, 1.0, 3.0), Rect::new(0.0, 1.0, 2.0, 3.0)] {
+            assert!(!bounds_inside(&outline, FillRule::NonZero, &outline_segments(&outline), b), "{b:?}");
+        }
+        // An open triangular hole's closing edge crosses the box although its two explicit
+        // sides do not. Fill closes it, and containment must include that boundary too.
+        outline.move_to((0.5, 0.5));
+        outline.line_to((8.0, 0.5));
+        outline.line_to((8.0, 8.0));
+        let b = Rect::new(3.0, 2.9, 3.1, 3.4);
+        assert!(!bounds_inside(&outline, FillRule::EvenOdd, &outline_segments(&outline), b));
+        let empty = BezPath::new();
+        assert!(!bounds_inside(&empty, FillRule::NonZero, &[], inside));
+        let curved = shapes::ellipse(Rect::new(0.0, 0.0, 12.0, 12.0)).to_bezpath();
+        assert!(!bounds_inside(&curved, FillRule::NonZero, &outline_segments(&curved), Rect::new(8.0, 8.0, 12.0, 12.0)));
+    }
+
+    /// A hole inside one cell survives clipping for every shape and either fill rule.
+    #[test]
+    fn halftone_clipping_preserves_holes_inside_a_cell() {
+        let outer = Rect::new(-4.0, -4.0, 12.0, 12.0);
+        let hole = Rect::new(1.2, 1.2, 1.4, 1.4);
+        for shape in [
+            DotShape::Circle,
+            DotShape::Ellipse,
+            DotShape::Square,
+            DotShape::Diamond,
+            DotShape::Line,
+            DotShape::Euclidean,
+            DotShape::Elliptical,
+            DotShape::Merging,
+        ] {
+            let dot = shape.path(1.0, 4.0).transformed(Affine::translate((2.0, 2.0)));
+            for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+                let mut outline = shapes::rectangle(outer).to_bezpath();
+                let cut = shapes::rectangle(hole).to_bezpath();
+                outline.extend(if rule == FillRule::NonZero { cut.reverse_subpaths() } else { cut });
+                let clipped = merged(vec![dot.clone()], Some(&(outline, rule)));
+                assert!(!covers_path(&clipped, (1.3, 1.3)), "{shape:?} {rule:?}");
+                assert!(covers_path(&clipped, (2.0, 2.0)), "{shape:?} {rule:?}");
+            }
+            assert_eq!(merged(vec![dot.clone()], None), dot, "no clip");
         }
     }
 
