@@ -1525,6 +1525,45 @@ fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
 }
 
+/// In an icon-column flyout short of room, a tab whose name does not fit ends its name in an ellipsis inside the tab,
+/// and hovering it shows the whole name.
+#[test]
+fn a_cut_flyout_tab_name_ends_in_an_ellipsis_and_shows_whole_on_hover() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    const NAME: &str = "Transform";
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    // A fourth tab leaves the Transform, Align and Pathfinder flyout short of room.
+    app.run("window.panel.dock", json!({"panel": "navigator", "onto": "align"})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(SCREEN.size());
+    window.app().ui.open_panel = Some("align".to_owned());
+    for _ in 0..3 {
+        window.frame();
+    }
+    let tab = window.rect_role(NAME, Role::TAB);
+    let (shapes, _) = window.paint_at(1.0);
+    let shown: Vec<String> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Text(text) if tab.expand(0.5).contains_rect(text.visual_bounding_rect()) => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        shown.iter().any(|text| text.strip_suffix('\u{2026}').is_some_and(|kept| !kept.is_empty() && NAME.starts_with(kept))),
+        "the {NAME} tab {tab:?} shows the start of its name and an ellipsis: {shown:?}"
+    );
+    let before = window.painted(NAME).len();
+    window.frame_with(vec![Event::PointerMoved(tab.center())]);
+    window.advance(craft::ui::contract::tooltip::DELAY);
+    window.frame();
+    window.frame();
+    let after = window.painted(NAME);
+    assert_eq!(after.len(), before + 1, "hovering the tab shows its whole name once more: {after:?}");
+}
+
 /// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not
 /// replayed, so the rerun reads the open state saved on the discarded pass; the save runs on
 /// every pass. A closed popover's body still runs through its exit fade, so the last check is
