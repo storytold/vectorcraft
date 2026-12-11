@@ -992,9 +992,8 @@ fn a_key_opened_flyout_leaves_its_search_field_unfocused() {
     h.f7();
     h.frames(2);
     assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "F7 opens the Layers flyout");
-    let focused = h.focused_node().map(|node| node.role());
-    assert!(focused.is_some(), "a control in the flyout has the focus");
-    assert_ne!(focused, Some(egui::accesskit::Role::TextInput), "the search field does not take the focus");
+    let focused = h.focused_node().map(|node| (node.role(), node.label()));
+    assert_eq!(focused, Some((egui::accesskit::Role::Button, Some("Filter"))), "the control after the search field takes the focus");
     h.f7();
     assert_eq!(h.app.ui.open_panel, None, "a second F7 closes the flyout");
 }
@@ -1012,9 +1011,8 @@ fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
     h.frames(2);
     assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
     assert!(h.node_named("Cycle Display Sizes").is_some(), "the flyout's tab strip shows Cycle Display Sizes");
-    let focused = h.focused_node().map(|node| (node.role(), node.label().map(str::to_owned)));
-    assert!(focused.is_some(), "a control in the flyout has the focus");
-    assert_ne!(focused.and_then(|(_, label)| label).as_deref(), Some("Cycle Display Sizes"), "Cycle Display Sizes does not take the focus");
+    let focused = h.focused_node().map(|node| (node.role(), node.label()));
+    assert_eq!(focused, Some((egui::accesskit::Role::CheckBox, Some("Scale Corners"))), "the first enabled control of the body takes the focus");
 }
 
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
