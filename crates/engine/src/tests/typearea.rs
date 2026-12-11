@@ -531,3 +531,25 @@ fn unchanged_area_type_options_add_no_undo_step() {
     s.execute("text.areaOptions", &json!({"verticalAlign": "center", "width": 180})).unwrap();
     assert_eq!(undo_len(&s), n + 1);
 }
+
+#[test]
+fn painting_a_direct_selected_area_frame_preserves_character_styles() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, "Frame test");
+    let before = text(&s, id);
+    s.execute("select.none", &json!({})).unwrap();
+
+    // Pick the bottom edge, away from the text and from its frame handles.
+    let edge = Point::new(120.0, 140.0);
+    drag(&mut s, "directSelection", edge, edge);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
+    s.execute("paint.setFill", &json!({"color":"#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color":"#0000ff"})).unwrap();
+    assert_eq!(text(&s, id).runs, before.runs);
+    s.execute("select.none", &json!({})).unwrap();
+    let preview = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 240, 180, Affine::IDENTITY, &Default::default());
+    let fill = preview.pixel(120, 100);
+    let stroke = preview.pixel(120, 139);
+    assert!(fill[0] > fill[2], "the frame interior shows its red fill: {fill:?}");
+    assert!(stroke[2] > stroke[0], "the frame edge shows its blue stroke: {stroke:?}");
+}
