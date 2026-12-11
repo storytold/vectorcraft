@@ -1,10 +1,11 @@
 //! The preferences file: opened before the window, sampled while the app runs and saved on exit.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SectionError, SettingsStore, SharedSettings};
+use craft::settings::{
+    LegacyFile, LoadReport, Location, OpenOptions, ReadOnlyReason, SaveStatus, SectionError, SettingsError, SettingsStore, SharedSettings,
+};
 use craft::window::restore::{FILE_NAME as PLACEMENT_FILE, Store};
 use vectorcraft_ui_egui::{AppSettings, from_app, parse_legacy};
 
@@ -100,29 +101,113 @@ pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSet
     vectorcraft_ui_egui::prefs_dialog::restore(app);
 }
 
+/// Tells the user in the status bar that the preferences file does not take their changes.
+#[derive(Default)]
+pub(crate) struct Unsaved {
+    /// The message, while changes are not being saved.
+    message: Option<String>,
+    /// The message has been shown.
+    shown: bool,
+    /// The engine preferences at the last sample with a message.
+    prefs: Option<serde_json::Value>,
+    /// When [`save_tick`] last sampled the settings.
+    sampled: Option<Instant>,
+}
+
+impl Unsaved {
+    /// For the store that opened with `report`.
+    pub(crate) fn new(report: &LoadReport) -> Self {
+        let message = report.read_only.as_ref().map(|why| match why {
+            ReadOnlyReason::NewerSchema { .. } => {
+                "A newer version of VectorCraft saved these preferences, so changes to them are not saved".to_string()
+            }
+            why => Self::because(&why.to_string()),
+        });
+        Self { message, ..Self::default() }
+    }
+
+    fn because(why: &str) -> String {
+        format!("Changes to the preferences are not being saved: {why}")
+    }
+
+    /// A save failed with `e`. A save that begins to fail is news, shown at once.
+    fn failed(&mut self, e: &SettingsError) -> bool {
+        let why = match e {
+            SettingsError::ReadOnly(why) | SettingsError::Serialize(why) => why.clone(),
+            SettingsError::Io(e) => e.to_string(),
+        };
+        let message = Self::because(&why);
+        if self.message.as_ref() == Some(&message) {
+            return false;
+        }
+        log::warn!("the preferences were not saved: {e}");
+        self.message = Some(message);
+        true
+    }
+
+    /// The file took the changes: the message leaves the status bar. Says whether it was there.
+    fn saved(&mut self, app: &mut VectorcraftApp) -> bool {
+        (self.shown, self.prefs) = (false, None);
+        let was_up = self.message.take().is_some_and(|message| message == app.ui.status);
+        if was_up {
+            app.status("");
+        }
+        was_up
+    }
+
+    /// Whether the engine preferences in `sample` differ from the last sample's.
+    fn changed(&mut self, sample: &AppSettings) -> bool {
+        let prefs = &sample.ui.engine_prefs;
+        if self.message.is_none() || self.prefs.as_ref() == Some(prefs) {
+            return false;
+        }
+        self.prefs.replace(prefs.clone()).is_some()
+    }
+
+    /// Shows the message when a change was made that is not saved (`now`), or once when the status
+    /// bar is free. Says whether it did. File › Exit's "quit" stays: the status carries it to the
+    /// window.
+    fn show(&mut self, app: &mut VectorcraftApp, now: bool) -> bool {
+        let wanted = app.ui.status != "quit" && (now || (!self.shown && app.ui.status.is_empty()));
+        let Some(message) = self.message.as_ref().filter(|_| wanted) else { return false };
+        app.status(message.clone());
+        self.shown = true;
+        true
+    }
+}
+
 /// How often [`save_tick`] samples the UI state for changes.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 
 /// Once per frame: hand the store the current settings when a preference was confirmed (#1747) or
 /// every [`SAVE_EVERY`] (the workspace, panels, toolbars and the other UI settings change without
 /// the dialog, #4625), then let the store write what it holds. The store decides when to write and
-/// merges another window's changes; a sample equal to what it holds saves nothing.
-pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>, now: Instant) {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+/// merges another window's changes; a sample equal to what it holds saves nothing. A file that does
+/// not take the changes is reported in the status bar ([`Unsaved`]). Returns when the next frame is
+/// due: `now` to draw that report, later to write what waits in the store.
+pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved, now: Instant) -> Option<Instant> {
     let confirmed = app.take_prefs_changed();
-    let sample = {
-        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-        let sample = confirmed || last.is_none_or(|t| now.duration_since(t) >= SAVE_EVERY);
-        if sample {
-            *last = Some(now);
-        }
-        sample
-    };
-    let mut store = store.lock();
-    if sample && store.is_persistent() {
-        store.set(from_app(app));
+    let sample = confirmed || unsaved.sampled.is_none_or(|t| now.duration_since(t) >= SAVE_EVERY);
+    if sample {
+        unsaved.sampled = Some(now);
     }
-    store.tick(now);
+    let mut store = store.lock();
+    let mut changed = confirmed;
+    if sample && store.is_persistent() {
+        let settings = from_app(app);
+        changed |= unsaved.changed(&settings);
+        store.set(settings);
+    }
+    let tick = store.tick(now);
+    let redraw = match tick.status {
+        SaveStatus::Saved => unsaved.saved(app),
+        SaveStatus::Failed(e) => {
+            let failed = unsaved.failed(&e);
+            unsaved.show(app, changed || failed)
+        }
+        SaveStatus::Idle | SaveStatus::Pending => unsaved.show(app, changed),
+    };
+    if redraw { Some(now) } else { tick.next_deadline }
 }
 
 /// On exit: save the app's last state, with what changed since the last sample.
@@ -181,6 +266,118 @@ mod tests {
 
     fn set_names(settings: &AppSettings) -> Vec<String> {
         settings.ui.actions.sets().into_iter().map(str::to_string).collect()
+    }
+
+    /// Preferences a newer version saved: the window says changes are not saved, at start and on
+    /// each change to a preference, and leaves the file as it was.
+    #[test]
+    fn preferences_a_newer_version_saved_say_that_changes_are_not_saved() {
+        let dir = temp();
+        let file = dir.path().join("config.toml");
+        let text = "schema_version = 999\n";
+        std::fs::write(&file, text).unwrap();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut now = Instant::now();
+        app.ui.status.clear();
+        assert!(save_tick(&mut app, &store, &mut unsaved, now).is_some(), "a frame draws the notice");
+        let notice = std::mem::take(&mut app.ui.status);
+        assert!(notice.contains("not saved"), "{notice}");
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(app.ui.status.is_empty(), "nothing changed");
+        app.run("prefs.set", serde_json::json!({"key": "showToolTips", "value": false})).unwrap();
+        app.ui.status = "Saved".to_string();
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, notice);
+        app.run("prefs.set", serde_json::json!({"key": "showToolTips", "value": true})).unwrap();
+        app.ui.status = "quit".to_string();
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, "quit", "File › Exit still ends the app");
+        flush(&app, &store);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "the newer file is left as it was");
+    }
+
+    /// A preferences file that stops taking changes while the window is open is reported once, and
+    /// a file that takes them is not.
+    #[test]
+    fn a_save_that_fails_while_the_app_runs_is_reported() {
+        let dir = temp();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.status.clear();
+        // Each tick is past the store's quiet period, which it counts from the real time.
+        let later = |now: Instant| now + Duration::from_secs(3600);
+        let mut now = later(Instant::now());
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(dir.path().join("config.toml").is_file(), "the file takes the settings");
+        assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+        std::fs::write(dir.path().join("config.toml"), "schema_version = 999\n").unwrap();
+        app.ui.status_bar = !app.ui.status_bar;
+        app.ui.status = "Saved".to_string();
+        now = later(now);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+        app.ui.status = "Saved".to_string();
+        now = later(now);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, "Saved", "reported once");
+    }
+
+    /// A change that waits in the store for its quiet period asks for the frame that writes it.
+    #[test]
+    fn a_change_that_waits_to_be_saved_asks_for_a_frame() {
+        let dir = temp();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let now = Instant::now();
+        assert!(save_tick(&mut app, &store, &mut unsaved, now).is_some());
+        assert!(!dir.path().join("config.toml").exists(), "the change waits");
+    }
+
+    /// A save that fails and then works: the message leaves the status bar with the save that works.
+    #[test]
+    fn a_save_that_works_again_takes_the_message_away() {
+        let dir = temp();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        // A folder in the file's place.
+        let in_the_way = dir.path().join("config.toml");
+        std::fs::create_dir(&in_the_way).unwrap();
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.status.clear();
+        let mut now = Instant::now() + Duration::from_secs(3600);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+        std::fs::remove_dir(&in_the_way).unwrap();
+        now += Duration::from_secs(3600);
+        assert!(save_tick(&mut app, &store, &mut unsaved, now).is_some(), "a frame clears the message");
+        assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    }
+
+    /// A save that fails for another reason than the last one: the message gives the new reason.
+    #[test]
+    fn a_save_that_fails_for_a_different_reason_updates_the_message() {
+        let dir = temp();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let file = dir.path().join("config.toml");
+        std::fs::create_dir(&file).unwrap();
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.status.clear();
+        let mut now = Instant::now() + Duration::from_secs(3600);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "schema_version = 999\n").unwrap();
+        now += Duration::from_secs(3600);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(app.ui.status.contains("schema version 999"), "{}", app.ui.status);
     }
 
     /// The status line and open palette reset at start: a window that has them up neither saves

@@ -73,7 +73,10 @@ impl eframe::App for App {
         file_access::unconfined(|| self.app.ui(ui));
         // Preferences are written when confirmed, not only at exit: a session ended any other way
         // (the system shutting down, the process ended or crashing) used to lose them (#1747).
-        file_access::unconfined(|| save_tick(&mut self.app, &self.settings, std::time::Instant::now()));
+        let now = std::time::Instant::now();
+        if let Some(due) = file_access::unconfined(|| save_tick(&mut self.app, &self.settings, &mut self.unsaved, now)) {
+            ui.ctx().request_repaint_after(due.saturating_duration_since(now));
+        }
         // The native dialogs the app asked for in this frame show now, over the window, in the
         // interface language.
         let lang = vectorcraft_ui_egui::i18n::current();
