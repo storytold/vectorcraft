@@ -144,6 +144,46 @@ fn a_3d_row_sets_its_param_previews_and_applies_in_one_step() {
     }
 }
 
+/// The classic effects' Cap is a Boolean on every page: each page previews and has no refusal, with Preview on or
+/// off, and OK pressed on it applies the cap chosen on the Object page.
+#[test]
+fn the_classic_cap_stays_a_boolean_on_every_page() {
+    use craft::ui::dialog::StackDialog as _;
+
+    use super::super::three_d;
+
+    let mut h = ThreeD::new(app_with(SQUARE));
+    h.settle();
+    for effect in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        for solid in [true, false] {
+            for page in ["rotation", "lighting", "mapArt"] {
+                let name = format!("{effect}, {page}, cap {solid}");
+                reopen(&mut h, json!({"effect": effect, "item": null}));
+                if !solid {
+                    h.choose("Cap", "Solid", "Hollow");
+                    let ctx = h.fixture.ctx().clone();
+                    for wrong in [json!("hollow"), json!("true"), json!(1), Value::Null] {
+                        let set = three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, "cap", wrong.clone()));
+                        assert!(matches!(set, Some(Err(_))), "{name}: cap refuses {wrong}");
+                    }
+                }
+                h.set("__page", json!(page));
+                for preview in [false, true] {
+                    h.set("preview", json!(preview));
+                    let refusal = three_d::with_fields(&mut h.app(), |d| d.held_state()).flatten();
+                    assert!(refusal.is_none(), "{name}, preview {preview}: {refusal:?}");
+                }
+                assert_eq!(h.json("cap"), json!(solid), "{name}: the dialog's value");
+                assert_eq!(stored(&h, effect)["cap"], json!(solid), "{name}: the preview");
+                h.ok();
+                assert!(h.app().three_d_dialog.is_none(), "{name}: OK closes the dialog");
+                assert_eq!(stored(&h, effect)["cap"], json!(solid), "{name}: OK");
+                undo(&h);
+            }
+        }
+    }
+}
+
 #[test]
 fn map_art_maps_a_symbol_onto_a_surface_of_extrude_and_bevel_classic() {
     let mut h = opened(with_symbol("M50 50L150 50L150 150L50 150Z"), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
