@@ -1105,8 +1105,12 @@ impl PathPair {
     /// twist least. Between entirely open keys, a picked end sets its key's direction and the
     /// other key matches it unless its end was picked too. Each turned key reverses as a whole.
     pub fn new(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>)) -> Self {
+        Self::with_open_turns(a, b, starts, true)
+    }
+
+    fn with_open_turns(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>), turn_open: bool) -> Self {
         let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
-        let open_turns = open_key_turns(a, b, la, lb);
+        let open_turns = turn_open.then(|| open_key_turns(a, b, la, lb)).flatten();
         let n = a.subpaths.len().max(b.subpaths.len());
         let ca = a.bounds().map(|r| r.center()).unwrap_or_default();
         let cb = b.bounds().map(|r| r.center()).unwrap_or_default();
@@ -1461,7 +1465,28 @@ impl Lerp {
             }
             _ => match (node_path(a), node_path(b)) {
                 (Some((pa, ra, ma)), Some((pb, rb, mb))) => {
-                    Shape::Path { pair: PathPair::new(&pa, &pb, starts), rules: (ra, rb), members: ma.zip(mb) }
+                    let total = pa.subpaths.len().max(pb.subpaths.len());
+                    let compatible = |node: &Node, own: usize| {
+                        let heads = node
+                            .appearance
+                            .items
+                            .iter()
+                            .filter_map(|item| match item {
+                                AppearanceItem::Stroke(stroke) => Some(stroke),
+                                _ => None,
+                            })
+                            .fold((false, false), |(start, end), stroke| (start || stroke.start_arrow.is_some(), end || stroke.end_arrow.is_some()));
+                        if !heads.0 || !heads.1 || own >= total {
+                            return true;
+                        }
+                        let grouped_together = [ma.as_ref(), mb.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|counts| counts.len() > 1 && counts.iter().sum::<usize>() == total && !counts.contains(&0) && counts[0] >= own);
+                        own > 1 && !grouped_together
+                    };
+                    let turn_open = starts != (None, None) || (compatible(a, pa.subpaths.len()) && compatible(b, pb.subpaths.len()));
+                    Shape::Path { pair: PathPair::with_open_turns(&pa, &pb, starts, turn_open), rules: (ra, rb), members: ma.zip(mb) }
                 }
                 _ => Shape::Other,
             },
@@ -3019,6 +3044,27 @@ mod tests {
         // B's turned one, whose start head is on the line at y = 20, inside A's second member.
         let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
         assert_eq!(member_ys(&step), vec![vec![20.0, 32.5], vec![0.0]]);
+    }
+
+    #[test]
+    fn automatic_turning_does_not_move_a_single_contours_start_head_to_padding() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), arrowed(None, None));
+        let b = Node::path(NodeId(2), PathData::new(lines(110.0, 100.0, &[0.0])), arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at_eased(0.75, 0.75);
+        let heads = arrowheads(&step);
+        let diamond = heads.iter().find(|head| head.0 == Arrowhead::Diamond).unwrap();
+        assert_eq!(diamond.1.y, 0.0, "the original start head stays on its original contour");
+    }
+
+    #[test]
+    fn automatic_turning_keeps_a_grouped_start_head_off_an_added_member() {
+        let a = compound_lines(0.0, 10.0, &[&[0.0, 20.0], &[40.0]], arrowed(None, None));
+        let b = compound_lines(110.0, 100.0, &[&[0.0, 20.0]], arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
+        let heads = arrowheads(&step);
+        let diamond = heads.iter().find(|head| head.0 == Arrowhead::Diamond).unwrap();
+        assert_eq!(diamond.1.y, 0.0, "the original start head stays in its original member");
+        assert_eq!(step.children().unwrap().len(), 2, "the member grouping is preserved");
     }
 
     #[test]
