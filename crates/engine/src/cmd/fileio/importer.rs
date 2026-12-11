@@ -297,7 +297,18 @@ pub(super) fn load(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value) -> Resu
         set_artboards(&mut doc, artboards);
     }
     doc.title = file_name(name);
-    Ok(Loaded { doc, format, warnings, restored: false, converted: false, preview_only: false, editing_data: false, native_pdf_compatible: None })
+    Ok(Loaded {
+        doc,
+        format,
+        warnings,
+        restored: false,
+        converted: false,
+        preview_only: false,
+        editing_data: false,
+        editor_copy: false,
+        text_as: vectorcraft_pdf::TextAs::default(),
+        native_pdf_compatible: None,
+    })
 }
 
 /// Puts `objects`, what an importer at plug-in API level 4 returned, into `doc`, a new document of
