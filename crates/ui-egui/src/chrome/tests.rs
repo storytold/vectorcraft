@@ -3752,7 +3752,7 @@ fn control_bar_panel_links_open_anchored_popovers() {
 }
 
 /// The Transparency panel the Control bar's Opacity: link opens lays out across the popover's body: its two dividers
-/// run the width of the Blend Mode and Opacity row, and the Opacity field shows whole, with nothing cut off.
+/// visibly cover both ends of the Blend Mode and Opacity row, and the Opacity field shows whole, with nothing cut off.
 #[test]
 fn the_control_bar_transparency_popover_lays_its_panel_out_across_the_body() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -3760,29 +3760,35 @@ fn the_control_bar_transparency_popover_lays_its_panel_out_across_the_body() {
     app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
     let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
     app.run("select.set", json!({ "ids": [id] })).unwrap();
-    let mut bar = crate::tests::panel_harness::Panel::new(app, super::control_bar);
-    bar.room(egui::vec2(2400.0, 700.0));
-    bar.frame();
-    bar.click_role("Opacity:", Role::LINK);
-    bar.frame();
-    let blend = bar.rect_role("Blend Mode", Role::COMBO_BOX);
-    let field = bar.rect_role("Opacity", Role::SPIN_BUTTON);
-    let isolate = bar.rect("Isolate Blending");
-    let seen = bar.seen_rect_role("Opacity", Role::SPIN_BUTTON).expect("the Opacity field has bounds");
-    assert!((seen.right() - field.right()).abs() < 0.5, "the Opacity field {field:?} shows whole, not cut at {seen:?}");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 700.0)).settle();
+    bar.click("Opacity:").settle();
+    let shapes = bar.fixture.frame_clipped_shapes();
+    let control = |name, role| {
+        bar.fixture.by_role(role).into_iter().find(|t| bar.tree().name_of(t.node) == Some(name)).expect("the panel control has bounds")
+    };
+    let blend = control("Blend Mode", Role::COMBO_BOX).rect;
+    let field = control("Opacity", Role::SPIN_BUTTON);
+    let isolate = bar.find("Isolate Blending").expect("the panel shows Isolate Blending").rect;
+    let seen = bar.fixture.visible(&field).expect("the Opacity field is visible").rect.intersect(bar.fixture.ctx().content_rect());
+    let field = field.rect;
+    assert!(seen.contains_rect(field), "the Opacity field {field:?} shows whole, not cut at {seen:?}");
 
-    let row = field.right() - blend.left();
-    let (shapes, _) = bar.paint_at(1.0);
     let dividers: Vec<egui::Rect> = shapes
-        .iter()
-        .map(egui::Shape::visual_bounding_rect)
-        .filter(|r| r.height() <= 2.0 && r.width() >= 8.0)
+        .into_iter()
+        .map(|(clip, shape)| shape.visual_bounding_rect().intersect(clip).intersect(bar.fixture.ctx().content_rect()))
+        .filter(|r| r.height() > 0.0 && r.height() <= 2.0 && r.width() >= 8.0)
         .filter(|r| r.top() >= blend.bottom() && r.bottom() <= isolate.top())
         .filter(|r| r.left() >= blend.left() - 40.0 && r.left() <= field.right())
         .collect();
-    assert_eq!(dividers.len(), 2, "two dividers between the Blend Mode row and Isolate Blending: {dividers:?}");
+    assert_eq!(dividers.len(), 2, "two visible dividers between the Blend Mode row and Isolate Blending: {dividers:?}");
     for divider in dividers {
-        assert!(divider.width() >= row - 1.0, "the divider {divider:?} runs the {row} pt of the Blend Mode and Opacity row");
+        assert!(
+            divider.left() <= blend.left() + 1.0 && divider.right() >= field.right() - 1.0,
+            "the visible divider {divider:?} covers the Blend Mode and Opacity row from {} to {}",
+            blend.left(),
+            field.right()
+        );
     }
 }
 
