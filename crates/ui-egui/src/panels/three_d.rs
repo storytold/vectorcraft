@@ -388,6 +388,16 @@ pub(crate) fn apply(app: &mut VectorcraftApp, params: &[Param], input: &DialogFi
     }
 }
 
+/// Effect › 3D and Materials › Materials… reveals the panel on its Materials page.
+pub(crate) fn open_materials(app: &mut VectorcraftApp) -> Result<Value, String> {
+    if app.ui.screen_mode >= 3 {
+        return Err("panels can't be shown in Presentation Mode".into());
+    }
+    let result = crate::panel_docking::reveal_panel(app, ID)?;
+    app.three_d.page = "materials".into();
+    Ok(result)
+}
+
 /// The 3D and Materials panel.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let target = target(app);
