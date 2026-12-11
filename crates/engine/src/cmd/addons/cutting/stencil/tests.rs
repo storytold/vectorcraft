@@ -286,7 +286,7 @@ fn art_too_detailed_to_bridge_is_refused_with_a_message_that_says_so() {
             // More anchors than Stencil Bridges measures.
             let mut zigzag = kurbo::BezPath::new();
             zigzag.move_to((100.0, 100.0));
-            for i in 1..=vectorcraft_pathops::addons::stencil::MAX_STENCIL_SEGMENTS {
+            for i in 1..=craft_pathops::addons::stencil::MAX_STENCIL_SEGMENTS {
                 zigzag.line_to((100.0 + i as f64 * 0.001, if i % 2 == 0 { 100.0 } else { 101.0 }));
             }
             zigzag.close_path();

@@ -2,17 +2,17 @@
 //! convex closed paths (ellipses at any rotation and scale, and convex Bézier paths) without
 //! crossing into either, added as separate open paths, with the line joining their centers if
 //! asked. One of the two may be a point (a path of one anchor) instead: the lines then run from it
-//! to where they touch the path. The geometry is `vectorcraft_pathops::addons::pathtools::common_tangents`.
+//! to where they touch the path. The geometry is `craft_pathops::addons::pathtools::common_tangents`.
 
 #[cfg(test)]
 mod tests;
 
 use craft_geom::kurbo::Affine;
 use craft_geom::{FillRule, PathData, Point, SubPath};
+use craft_pathops::addons::pathtools as pt;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LiveShape, Node, NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools as pt;
 
 use super::super::super::object::choice;
 use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_selection, switch_or};

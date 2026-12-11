@@ -5,7 +5,13 @@
 .DESCRIPTION
   Produces, in $env:DIST (default: dist/release):
     vectorcraft-<version>-windows-<arch>.msi            per-machine installer (WiX v5)
-    vectorcraft-<version>-windows-<arch>-portable.zip   vectorcraft.exe + vectorcraft-cli.exe + portable.txt
+    vectorcraft-<version>-windows-<arch>-portable.zip   vectorcraft.exe + vectorcraft-cli.exe +
+                                                        vectorcraft_thumbnail_handler.dll + portable.txt
+
+  vectorcraft_thumbnail_handler.dll is the Explorer thumbnail handler for .vectorcraft, .drawcraft
+  and .vctemplate files. It runs vectorcraft-cli.exe from its own folder, so both packages put the
+  two side by side. The MSI registers the handler in the installation's scope; in the portable
+  zip, `regsvr32 vectorcraft_thumbnail_handler.dll` registers it for the current user.
 
   The binaries link the C runtime statically (+crt-static), so neither the MSI nor the portable
   zip needs the Visual C++ redistributable. Signing is delegated to sign.ps1 (skipped with a
@@ -76,7 +82,7 @@ if (-not $SkipBuild) {
   [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
   # Fail the build (rather than warn) if the icon/VERSIONINFO can't be embedded.
   $env:VECTORCRAFT_REQUIRE_WINRES = '1'
-  Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p vectorcraft -p vectorcraft-cli --target $Target }
+  Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p vectorcraft -p vectorcraft-cli -p vectorcraft-thumbnail-handler --target $Target }
 }
 
 $Bin = Join-Path $TargetDir "$Target\release"
@@ -100,7 +106,11 @@ if ($productName -cne 'VectorCraft') {
 function Get-PeHeader([string] $Path) {
   $bytes = [System.IO.File]::ReadAllBytes($Path)
   $pe = [BitConverter]::ToInt32($bytes, 0x3C)
-  return @{ Machine = [BitConverter]::ToUInt16($bytes, $pe + 4); Subsystem = [BitConverter]::ToUInt16($bytes, $pe + 0x5C) }
+  return @{
+    Machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+    Characteristics = [BitConverter]::ToUInt16($bytes, $pe + 0x16)
+    Subsystem = [BitConverter]::ToUInt16($bytes, $pe + 0x5C)
+  }
 }
 $Machine = switch ($Arch) { 'x64' { 0x8664 } 'x86' { 0x14C } 'arm64' { 0xAA64 } }
 foreach ($check in @(@('vectorcraft.exe', 2), @('vectorcraft-cli.exe', 3))) {
@@ -109,12 +119,19 @@ foreach ($check in @(@('vectorcraft.exe', 2), @('vectorcraft-cli.exe', 3))) {
   if ($h.Subsystem -ne $check[1]) { throw "$($check[0]) has PE subsystem $($h.Subsystem), expected $($check[1])" }
   Write-Output "ok $($check[0]): $Arch, PE subsystem $($h.Subsystem)"
 }
+# The thumbnail handler is a DLL (IMAGE_FILE_DLL, 0x2000) for the same machine: Explorer loads it
+# in a process of its own architecture.
+$HandlerDll = 'vectorcraft_thumbnail_handler.dll'
+$h = Get-PeHeader (Join-Path $Bin $HandlerDll)
+if ($h.Machine -ne $Machine) { throw "$HandlerDll is for machine 0x$('{0:X}' -f $h.Machine), expected 0x$('{0:X}' -f $Machine) ($Arch)" }
+if (-not ($h.Characteristics -band 0x2000)) { throw "$HandlerDll is not a DLL (PE characteristics 0x$('{0:X}' -f $h.Characteristics))" }
+Write-Output "ok ${HandlerDll}: $Arch, DLL"
 $Stage = Join-Path $TargetDir "windows-package\$Arch"
 Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
-Copy-Item (Join-Path $Bin 'vectorcraft.exe'), (Join-Path $Bin 'vectorcraft-cli.exe') $Stage
+Copy-Item (Join-Path $Bin 'vectorcraft.exe'), (Join-Path $Bin 'vectorcraft-cli.exe'), (Join-Path $Bin $HandlerDll) $Stage
 
-& (Join-Path $PSScriptRoot 'sign.ps1') (Join-Path $Stage 'vectorcraft.exe') (Join-Path $Stage 'vectorcraft-cli.exe')
+& (Join-Path $PSScriptRoot 'sign.ps1') (Join-Path $Stage 'vectorcraft.exe') (Join-Path $Stage 'vectorcraft-cli.exe') (Join-Path $Stage $HandlerDll)
 
 # Documentation and dependency licences shared by the MSI and portable ZIP.
 $Docs = Join-Path $Stage 'docs'
@@ -190,7 +207,7 @@ Remove-Item -Force -ErrorAction SilentlyContinue ([IO.Path]::ChangeExtension($Ms
 $Portable = Join-Path $TargetDir "windows-package\vectorcraft-$Version-windows-$Arch-portable"
 Remove-Item -Recurse -Force $Portable -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Portable | Out-Null
-Copy-Item (Join-Path $Stage '*.exe') $Portable
+Copy-Item (Join-Path $Stage '*.exe'), (Join-Path $Stage $HandlerDll) $Portable
 Copy-Item -Recurse (Join-Path $Docs '*') $Portable
 # portable.txt beside vectorcraft.exe switches on portable mode: settings, libraries, recovery
 # files and logs go to VectorCraftData\ next to the exe instead of %APPDATA% (#1366; see profile.rs).
@@ -206,5 +223,25 @@ if ($Arch -ne 'arm64' -or $HostArch -eq 'arm64') {
   Invoke-Native 'vectorcraft-cli --version' { & (Join-Path $Stage 'vectorcraft-cli.exe') --version }
 } else {
   Write-Output "skipping vectorcraft-cli --version: an $Arch build doesn't run on this $HostArch machine"
+}
+# Load the thumbnail handler and find its four COM exports when this process has its architecture
+# (a DLL loads only into a process of the same architecture). This registers nothing.
+$ProcessArch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant()
+if ($ProcessArch -eq $Arch) {
+  Add-Type -Namespace CraftPackage -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr LoadLibraryW(string path);
+[DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)] public static extern IntPtr GetProcAddress(IntPtr module, string name);
+[DllImport("kernel32.dll")] public static extern bool FreeLibrary(IntPtr module);
+'@
+  $module = [CraftPackage.Native]::LoadLibraryW((Join-Path $Stage $HandlerDll))
+  if ($module -eq [IntPtr]::Zero) { throw "$HandlerDll does not load (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+  try {
+    foreach ($export in 'DllGetClassObject', 'DllCanUnloadNow', 'DllRegisterServer', 'DllUnregisterServer') {
+      if ([CraftPackage.Native]::GetProcAddress($module, $export) -eq [IntPtr]::Zero) { throw "$HandlerDll does not export $export" }
+    }
+  } finally { [void][CraftPackage.Native]::FreeLibrary($module) }
+  Write-Output "ok ${HandlerDll}: loads and exports its COM entry points"
+} else {
+  Write-Output "skipping the $HandlerDll load check: an $Arch DLL doesn't load into this $ProcessArch process"
 }
 Get-Item $Msi, $Zip | Format-Table Name, Length
