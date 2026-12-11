@@ -1035,6 +1035,7 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
 /// Art Has Basic Appearance off, new art copies the first selected object's appearance after any
 /// command, its opacity included. An opacity that would go only to type
 /// characters, to an object selected in a symbol instance, or to no target at all is an error.
+/// A selection span places a gradient once on the targeted object or type path paint bounds.
 fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity: Option<f32>, fill: bool) -> Result<Value> {
     let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
     let for_tool = tool_color_params(s, p, cmd, !fill)?;
@@ -1137,6 +1138,23 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         if opacity.is_some() && paint.is_none() && !type_paths.iter().any(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(has_item)) {
             return Err(bad(cmd, "no target has that fill or stroke to take the opacity"));
         }
+        let paint = match paint {
+            Some(paint) if span => {
+                let d = &s.doc()?.doc;
+                let bounds = type_paths.iter().filter_map(|id| {
+                    let mut n = super::typepath::shape_of(d.node(*id)?)?;
+                    if n.appearance.paint_at(index, fill).is_none() {
+                        n.appearance.set_paint_at(index, fill, Paint::None);
+                    }
+                    if !fill {
+                        restore_unpainted_stroke(&mut n.appearance, index, &paint);
+                    }
+                    item_paint_bounds(&n, index, fill)
+                });
+                Some(placed_across(bounds, paint.clone(), p))
+            }
+            paint => paint,
+        };
         let label = match &paint {
             None => "Opacity",
             Some(_) if fill => "Fill Color",
@@ -1197,7 +1215,11 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
                 let (Some(it), Some(n)) = (it, d.node(*id)) else { continue };
                 spanned.push((*id, it.resolve(&n.appearance, fill, cmd)?));
             }
-            Some(placed_across(d, &spanned, paint, p, fill))
+            let bounds = spanned.iter().filter_map(|(id, index)| {
+                let n = d.node(*id)?;
+                item_paint_bounds(n, *index, fill).or_else(|| n.geometric_bounds())
+            });
+            Some(placed_across(bounds, paint, p))
         }
         paint => paint,
     };
@@ -1669,17 +1691,11 @@ fn spans_targets(p: &Value, paint: &Paint) -> std::result::Result<bool, String> 
     Ok(true)
 }
 
-/// `paint` placed once on the union of the bounds of `ids` (each one's fill box, or the box the
-/// stroke it edits paints: the row given with it, `None` for the topmost), at the gradient's angle
-/// and aspect: every target gets the same vector in document coordinates, so the ramp runs on
-/// across them (#2127).
-fn placed_across(d: &Document, ids: &[(NodeId, Option<usize>)], paint: Paint, p: &Value, fill: bool) -> Paint {
-    let union = ids
-        .iter()
-        .filter_map(|(id, index)| Some((d.node(*id)?, *index)))
-        .filter_map(|(n, index)| item_paint_bounds(n, index, fill).or_else(|| n.geometric_bounds()))
-        .filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
-        .reduce(|a, b| a.union(b));
+/// `paint` placed once on the union of finite `bounds`, at the gradient's angle and aspect.
+/// Callers supply each targeted object's or type path's fill box or edited stroke's paint box,
+/// so every target gets the same vector in document coordinates (#2127).
+fn placed_across(bounds: impl Iterator<Item = craft_geom::Rect>, paint: Paint, p: &Value) -> Paint {
+    let union = bounds.filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())).reduce(|a, b| a.union(b));
     let (Some(union), Paint::Gradient(g)) = (union, &paint) else { return paint };
     // An `aspect` places a radial gradient on the box already; otherwise fit it there.
     match place_paint(&paint, p, Some(union)) {

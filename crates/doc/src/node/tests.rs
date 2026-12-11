@@ -575,6 +575,29 @@ fn type_path_gradients_follow_rotation() {
     }
 }
 
+/// Rotation with a uniform scale pins type path gradients to the original paint bounds before
+/// scaling stroke widths, then moves their vectors with the geometry.
+#[test]
+fn type_path_gradients_pin_before_scaling_strokes() {
+    let a = Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(2.0);
+    for on_path in [false, true] {
+        let mut n = gradient_type_path_node(on_path, false);
+        let before = n.type_path_shape().unwrap();
+        let bounds = before.geometric_bounds().unwrap();
+        let stroke_bounds = before.appearance.stroke().unwrap().paint_bounds(bounds);
+        let geoms: Vec<_> = before.appearance.gradients().zip([bounds, stroke_bounds]).map(|(g, b)| g.resolve(b)).collect();
+        n.transform(a, Scaling { strokes: true, ..Default::default() });
+        let after = n.type_path_shape().unwrap();
+        assert!(after.appearance.stroke_width() > before.appearance.stroke_width());
+        for (g, old) in after.appearance.gradients().zip(&geoms) {
+            let moved = g.geom.expect("rotation pins the gradient before scaling strokes");
+            assert!(moved.start.distance(a * old.start) < 1e-9, "{on_path}: {moved:?}");
+            assert!(moved.end.distance(a * old.end) < 1e-9, "{on_path}: {moved:?}");
+        }
+        assert_eq!(after.appearance.gradients().count(), geoms.len());
+    }
+}
+
 /// Flattening leaves fitted type path gradients unplaced only when requested. Already placed
 /// gradients still follow the transform, and disabling the exception pins fitted gradients.
 #[test]

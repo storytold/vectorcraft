@@ -998,8 +998,11 @@ perspective and other objects. While only type paths are selected, `paint.setFil
 `paint.swap`, `paint.default`, `paint.invert`, `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`,
 `stroke.set`, `stroke.weightUp` and `stroke.weightDown` without `ids` paint the type path's own fill and stroke and
 leave the characters as they are; `item` names a fill or stroke of the type path, and `paint.proxies` and the Stroke
-panel show its paint and stroke. A click or a marquee on a type path's visible fill or stroke reaches the type. The
-Appearance panel lists it as Path with its fill and stroke rows, which `appearance.setItem` edits. Its `index` names
+panel show its paint and stroke. For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient
+once across the targeted type paths' bounds: geometric bounds for fills, stroke paint bounds for strokes. The
+default `span: "object"` fits each path separately; invalid span values are refused. A click or a marquee on a type
+path's visible fill or stroke reaches the type. The Appearance panel lists it as Path with its fill and stroke rows,
+which `appearance.setItem` edits. Its `index` names
 the first listed type path's row; each other type path edits the row of the same kind and rank in paint order, and a
 type path without that row is skipped. A missing first row is an error. `transparency.set` without `ids` or `id`
 edits only that row's `opacity` and `blend`, using `item` or the Appearance panel's active row and the same row

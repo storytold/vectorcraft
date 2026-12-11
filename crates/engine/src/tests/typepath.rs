@@ -519,6 +519,75 @@ fn gradient_edits_paint_the_selected_type_path_and_leave_the_runs_unchanged() {
     assert_eq!(text(&s, id).runs, original.runs);
 }
 
+/// Selected type paths fit gradients to their own paint bounds by default, while a selection
+/// span gives every path the same placed vector across their union, including stroke widths.
+#[test]
+fn type_path_gradients_span_selection_or_each_path() {
+    use vectorcraft_color::{GradientGeom, GradientKind};
+    for fill in [true, false] {
+        let mut s = session();
+        let a = area(&mut s);
+        let b = id_of(
+            &s.execute("text.create", &json!({"x": 300, "y": 60, "size": 12, "area": {"width": 100, "height": 80}, "text": "B"}))
+                .unwrap(),
+        );
+        let ids = [a, b];
+        if !fill {
+            for (id, weight) in ids.into_iter().zip([10, 30]) {
+                s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+                s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+                s.execute("stroke.set", &json!({"weight": weight})).unwrap();
+            }
+        }
+        s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+        let bounds = ids.map(|id| {
+            let frame = text(&s, id).type_path_outline().unwrap().bounds().unwrap();
+            if fill { frame } else { type_path(&s, id).stroke().unwrap().paint_bounds(frame) }
+        });
+        let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
+        s.execute(cmd, &json!({"gradient": {"kind": "linear"}})).unwrap();
+        let mut vectors = Vec::new();
+        for (id, bounds) in ids.into_iter().zip(bounds) {
+            let ap = type_path(&s, id);
+            let paint = if fill { ap.fill_paint() } else { ap.stroke_paint() };
+            let Paint::Gradient(g) = paint else { panic!("a gradient") };
+            let vector = g.resolve(bounds);
+            let want = GradientGeom::fit(GradientKind::Linear, bounds, 0.0);
+            assert!(vector.start.distance(want.start) < 1e-9);
+            assert!(vector.end.distance(want.end) < 1e-9);
+            vectors.push(vector);
+        }
+        assert_ne!(vectors[0], vectors[1], "the default span fits each path separately");
+        let n = undo_len(&s);
+        s.execute(cmd, &json!({"gradient": {"kind": "linear"}, "span": "selection"})).unwrap();
+        assert_eq!(undo_len(&s), n + 1, "one edit paints both paths");
+        let want = GradientGeom::fit(GradientKind::Linear, bounds[0].union(bounds[1]), 0.0);
+        for id in ids {
+            let ap = type_path(&s, id);
+            let paint = if fill { ap.fill_paint() } else { ap.stroke_paint() };
+            let Paint::Gradient(g) = paint else { panic!("a gradient") };
+            let vector = g.geom.expect("a selection span places the gradient");
+            assert!(vector.start.distance(want.start) < 1e-9);
+            assert!(vector.end.distance(want.end) < 1e-9);
+        }
+    }
+}
+
+/// An invalid span on selected type paths fails without changing their paint or undo history.
+#[test]
+fn type_path_gradients_refuse_invalid_span_without_an_undo_step() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    let before = type_path(&s, id);
+    let n = undo_len(&s);
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        assert!(s.execute(cmd, &json!({"gradient": {"kind": "linear"}, "span": "invalid"})).is_err());
+        assert_eq!(undo_len(&s), n);
+        assert_eq!(type_path(&s, id), before);
+    }
+}
+
 #[test]
 fn create_outlines_keeps_a_painted_type_path_behind_the_characters() {
     let mut plain = session();

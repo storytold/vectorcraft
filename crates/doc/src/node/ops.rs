@@ -1187,10 +1187,17 @@ impl Node {
 
 /// The fills and strokes of type `t`'s type path under transform `a` (mean scale `k` when it
 /// scales), as a path's own: what `sc` scales scales, and gradients move with the type path,
-/// fixed first to its bounds when refitting would not follow `a`.
+/// pinned to the original geometry and stroke bounds before scaling the appearance when refitting
+/// would not follow `a`.
 fn transform_type_path_paint(t: &mut crate::TextObject, a: Affine, k: Option<f64>, sc: &Scaling) {
     let frame = t.type_path_outline().and_then(|p| p.bounds());
     let Some(ap) = t.type_path_paint.as_deref_mut() else { return };
+    if !keeps_gradient_fit(a)
+        && !(sc.keep_fit_when_flat && flattens(a))
+        && let Some(b) = frame
+    {
+        ap.pin_gradients(b);
+    }
     if let Some(k) = k
         && sc.strokes
     {
@@ -1200,12 +1207,6 @@ fn transform_type_path_paint(t: &mut crate::TextObject, a: Affine, k: Option<f64
         }
     }
     if ap.gradients().next().is_some() {
-        if !keeps_gradient_fit(a)
-            && !(sc.keep_fit_when_flat && flattens(a))
-            && let Some(b) = frame
-        {
-            ap.pin_gradients(b);
-        }
         ap.transform_gradients(a);
     }
 }
