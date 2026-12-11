@@ -653,19 +653,20 @@ fn reverse_closed(sp: &mut SubPath) {
     sp.anchors.rotate_right(1);
 }
 
+fn picked_open_end(path: &PathData, at: Option<(usize, usize)>) -> Option<bool> {
+    let (subpath, anchor) = at?;
+    let sp = path.subpaths.get(subpath)?;
+    let last = sp.anchors.len().checked_sub(1)?;
+    (!sp.closed && last > 0 && (anchor == 0 || anchor == last) && point_of(sp).is_none()).then_some(anchor == last)
+}
+
 /// Choose one direction for each entirely open key, so its contours keep their relative winding
 /// and one oriented stroke still fits them all. A picked end sets that key's direction.
 fn open_key_turns(a: &PathData, b: &PathData, la: Option<(usize, usize)>, lb: Option<(usize, usize)>) -> Option<(bool, bool)> {
     if a.subpaths.iter().chain(&b.subpaths).any(|sp| sp.closed) {
         return None;
     }
-    let picked = |path: &PathData, at: Option<(usize, usize)>| {
-        let (subpath, anchor) = at?;
-        let sp = path.subpaths.get(subpath)?;
-        let last = sp.anchors.len().checked_sub(1)?;
-        (last > 0 && (anchor == 0 || anchor == last) && point_of(sp).is_none()).then_some(anchor == last)
-    };
-    let (pa, pb) = (picked(a, la), picked(b, lb));
+    let (pa, pb) = (picked_open_end(a, la), picked_open_end(b, lb));
     let (mut ta, mut tb) = (pa.unwrap_or(false), pb.unwrap_or(false));
     if pa.is_none() || pb.is_none() {
         // For endpoint pairs the dot product compares the summed squared distances. It also
@@ -1479,13 +1480,17 @@ impl Lerp {
                         if !heads.0 || !heads.1 || own >= total {
                             return true;
                         }
-                        let grouped_together = [ma.as_ref(), mb.as_ref()]
-                            .into_iter()
-                            .flatten()
-                            .any(|counts| counts.len() > 1 && counts.iter().sum::<usize>() == total && !counts.contains(&0) && counts[0] >= own);
+                        let grouped_together = ma.is_some()
+                            && mb.is_some()
+                            && [ma.as_ref(), mb.as_ref()]
+                                .into_iter()
+                                .flatten()
+                                .any(|counts| counts.len() > 1 && counts.iter().sum::<usize>() == total && !counts.contains(&0) && counts[0] >= own);
                         own > 1 && !grouped_together
                     };
-                    let turn_open = starts != (None, None) || (compatible(a, pa.subpaths.len()) && compatible(b, pb.subpaths.len()));
+                    let picked_end = picked_open_end(&pa, starts.0.and_then(|s| locate(&pa, s))).is_some()
+                        || picked_open_end(&pb, starts.1.and_then(|s| locate(&pb, s))).is_some();
+                    let turn_open = picked_end || (compatible(a, pa.subpaths.len()) && compatible(b, pb.subpaths.len()));
                     Shape::Path { pair: PathPair::with_open_turns(&pa, &pb, starts, turn_open), rules: (ra, rb), members: ma.zip(mb) }
                 }
                 _ => Shape::Other,
@@ -3044,6 +3049,37 @@ mod tests {
         // B's turned one, whose start head is on the line at y = 20, inside A's second member.
         let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
         assert_eq!(member_ys(&step), vec![vec![20.0, 32.5], vec![0.0]]);
+    }
+
+    #[test]
+    fn arrowhead_guard_allows_a_plain_step_between_compound_and_plain_keys() {
+        let a = compound_lines(0.0, 10.0, &[&[0.0, 20.0], &[40.0]], arrowed(None, None));
+        let b = Node::path(NodeId(2), PathData::new(lines(110.0, 100.0, &[0.0, 20.0])), arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        for swap in [false, true] {
+            let step = if swap { Lerp::new(&b, &a, (None, None)).at_eased(0.5, 0.25) } else { Lerp::new(&a, &b, (None, None)).at_eased(0.5, 0.75) };
+            let path = step.path_data().unwrap();
+            let contour = &path.subpaths[0];
+            assert!(contour.anchors[0].p.distance(contour.anchors.last().unwrap().p) > 5.0, "paired lines retain their length");
+            let heads = arrowheads(&step);
+            let diamond = heads.iter().find(|head| head.0 == Arrowhead::Diamond).unwrap();
+            assert_eq!(diamond.1.y, 0.0, "the start head stays on its original contour");
+        }
+    }
+
+    #[test]
+    fn arrowhead_guard_applies_to_middle_and_unknown_anchor_picks() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), arrowed(None, None));
+        let b = Node::path(
+            NodeId(2),
+            PathData::single(SubPath::polyline(&[Point::new(110.0, 0.0), Point::new(105.0, 0.0), Point::new(100.0, 0.0)], false)),
+            arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)),
+        );
+        for pick in [1, usize::MAX] {
+            let step = Lerp::new(&a, &b, (None, Some(pick))).at_eased(0.75, 0.75);
+            let heads = arrowheads(&step);
+            let diamond = heads.iter().find(|head| head.0 == Arrowhead::Diamond).unwrap();
+            assert_eq!(diamond.1.y, 0.0, "a non-endpoint pick keeps the original start head off padding");
+        }
     }
 
     #[test]
