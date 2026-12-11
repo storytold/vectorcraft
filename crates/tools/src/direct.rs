@@ -1298,11 +1298,7 @@ impl Tool for DirectSelectionTool {
                     return self.press_center(cx, ev, p, id, center);
                 }
                 if let Some((id, anchors)) = hit_frame_edge(cx, p, tol) {
-                    self.frame.clear();
-                    self.frame_paint = Some(id);
-                    let mut actions = self.press_type_area(cx, id, vec![(id, anchors)], p, ev.mods.shift);
-                    actions.push(Action::Notify(FRAME_EDGE_PICKED.into()));
-                    return actions;
+                    return self.press_area_frame_edge(cx, id, anchors, p, ev.mods.shift);
                 }
                 // A curved segment of a selected blend's spine reshapes, as a path's does.
                 if let Some((id, seg, t, false)) = hit_spine_segment(cx, p, tol) {
@@ -1670,6 +1666,19 @@ impl DirectSelectionTool {
         self.frame_click = (on && !shift).then_some((id, anchor));
         out.push(Action::Notify(FRAME_PICKED.into()));
         out
+    }
+
+    fn press_area_frame_edge(&mut self, cx: &ToolContext, id: NodeId, anchors: Vec<AnchorRef>, p: Point, shift: bool) -> Vec<Action> {
+        self.frame.clear();
+        self.frame_paint = Some(id);
+        let mut actions = self.press_type_area(cx, id, vec![(id, anchors)], p, shift);
+        if actions.is_empty() {
+            self.frame_paint_revision = cx.revision;
+        } else {
+            // A selection action can change the revision. Capture it after that action.
+            actions.push(Action::Notify(FRAME_EDGE_PICKED.into()));
+        }
+        actions
     }
 
     /// Press on area type's frame anchors (a corner, or an edge's two ends) or an anchor of type
