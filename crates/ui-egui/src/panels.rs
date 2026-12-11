@@ -1034,16 +1034,25 @@ pub(crate) fn active_paint(app: &VectorcraftApp) -> Paint {
     if app.session.fill_active { f } else { s }
 }
 
-/// The Fill/Stroke proxy: fill and stroke wells (the stroke a ring), the active one in front, with
+/// The Fill and Stroke wells of a proxy, for this proxy and the Color panel's pair: a color, a
+/// gradient or None drawn as itself, a pattern as the well's plain fill (no texture is supplied), "?"
+/// when the selected objects' paints differ, and the stroke as a ring.
+pub(crate) fn proxy_wells(app: &VectorcraftApp, ctx: &egui::Context) -> [PairWell; 2] {
+    let (fill, stroke) = current_paints(app);
+    let mixed = mixed_paints(app, ctx);
+    let well = |label: &'static str, paint: &Paint, mixed: bool| {
+        PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
+    };
+    [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)]
+}
+
+/// The Fill/Stroke proxy: fill and stroke wells ([`proxy_wells`]), the active one in front, with
 /// the Swap and Default buttons. Its clicks run commands ([`proxy_events`]); a paint dropped on a
 /// well that is not "?" paints that proxy.
 pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (fill, stroke) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
-    let well = |label: &'static str, paint: &Paint, mixed: bool| {
-        PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
-    };
-    let wells = [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)];
+    let wells = proxy_wells(app, ui.ctx());
     let active = if app.session.fill_active { Well::Primary } else { Well::Secondary };
     let current = app.session.active().map(|st| (st.uid, st.reverts));
     let out = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
